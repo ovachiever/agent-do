@@ -1,0 +1,94 @@
+# Stream Deck XL Acme Droids Profile
+# 59 Acme organizational droids
+
+categories:
+  - name: "Executives"
+    color: "#ffd700"  # Gold
+    droids:
+      - acme-exec-ceo
+      - acme-exec-president
+      - acme-exec-coo
+      - acme-exec-cfo
+      - acme-exec-cio
+      - acme-exec-cpo
+      - acme-exec-evp
+      - acme-general-counsel
+
+  - name: "SVP/VP"
+    color: "#c0c0c0"  # Silver
+    droids:
+      - acme-svp-sales-marketing
+      - acme-vp-finance
+      - acme-vp-fpa
+      - acme-vp-corporate-controller
+      - acme-vp-accounting-west
+      - acme-vp-supply-chain
+      - acme-vp-grain-feed-ops
+      - acme-vp-national-layer-ops
+      - acme-vp-ops-performance
+      - acme-vp-sales-marketing
+      - acme-vp-special-projects
+
+  - name: "Sr Directors"
+    color: "#cd7f32"  # Bronze
+    droids:
+      - acme-sr-dir-nutrition
+      - acme-sr-dir-safety
+      - acme-sr-dir-tax
+      - acme-sr-dir-veterinary
+
+  - name: "Directors"
+    color: "#00d9ff"  # Cyan
+    droids:
+      - acme-dir-business-information
+      - acme-dir-business-systems
+      - acme-dir-construction
+      - acme-dir-feed-grain
+      - acme-dir-go-to-market
+      - acme-dir-ingredient-supply
+      - acme-dir-internal-audit
+      - acme-dir-learning-dev
+      - acme-dir-live-production
+      - acme-dir-nutrition
+      - acme-dir-payroll-comp
+      - acme-dir-processing-performance
+      - acme-dir-production-performance
+      - acme-dir-risk-management
+      - acme-dir-strategic-projects
+      - acme-dir-sustainability
+      - acme-dir-talent-acquisition
+      - acme-dir-technical-feed-mill
+      - acme-dir-technical-services
+      - acme-dir-acme-lab
+
+  - name: "General Managers"
+    color: "#00ff88"  # Green
+    droids:
+      - acme-dgm-ohio
+      - acme-gm-division
+      - acme-gm-facility
+
+  - name: "Managers & Specialists"
+    color: "#ff9500"  # Orange
+    droids:
+      - acme-production-manager
+      - acme-quality-assurance-manager
+      - acme-supply-chain-manager
+      - acme-finance-analyst
+      - acme-hr-coordinator
+      - acme-it-systems-admin
+      - acme-maintenance-engineer
+      - acme-marketing-specialist
+      - acme-sales-account-manager
+
+  - name: "Compliance & Safety"
+    color: "#ff3b30"  # Red
+    droids:
+      - acme-compliance-officer
+      - acme-animal-welfare-officer
+      - acme-veterinarian
+
+  - name: "Orchestration"
+    color: "#bf5af2"  # Purple
+    droids:
+      - acme-orchestrator
