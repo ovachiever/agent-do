@@ -430,11 +430,15 @@ When Claude Code session hooks are installed, session start now silently renews 
 
 When you need GitHub pull request and review state across repos:
 
+Use `awaiting` for the queue, then add `--audit --replies` when the goal is review decision support instead of just discovery. The audit path inspects PR metadata, checks, unresolved threads, diff content, lockfile blast radius, deployment/env hints, and optional Render/Vercel env-key presence, then drafts engineering review text with concrete fix guidance.
+
 ```bash
 agent-do gh inbox
 agent-do gh awaiting --owner Acme-Intelligence-Division --author christyrrell
+agent-do gh awaiting --owner Acme-Intelligence-Division --author christyrrell --audit --replies --probe-deploys
 agent-do gh prs --state open
 agent-do gh review ovachiever/agent-do#3 --summary
+agent-do gh audit ovachiever/agent-do#3 --reply --probe-deploys
 agent-do gh threads ovachiever/agent-do#3
 agent-do gh approve ovachiever/agent-do#2 --body "LGTM"
 ```
