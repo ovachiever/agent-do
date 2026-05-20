@@ -1,0 +1,650 @@
+#!/usr/bin/env bash
+# agent-betterstack - Better Stack Uptime monitoring and incident management
+
+set -euo pipefail
+
+BETTERSTACK_API_V2="https://uptime.betterstack.com/api/v2"
+BETTERSTACK_API_V3="https://uptime.betterstack.com/api/v3"
+
+show_help() {
+    cat << 'EOF'
+agent-betterstack - Better Stack Uptime monitoring and incident management
+
+MONITORS
+  monitors / ls                 List all monitors with status
+  show <monitor>                Detailed monitor info (by name or ID)
+  availability <monitor>        Availability summary for a monitor
+  response-times <monitor>      Response time data for a monitor
+  pause <monitor>               Pause a monitor
+  resume <monitor>              Resume a monitor
+
+INCIDENTS
+  incidents [--active]          List incidents (--active = unresolved only)
+  incident <id>                 Detailed incident info
+  ack <id>                      Acknowledge an incident
+  resolve <id>                  Resolve an incident
+
+HEARTBEATS
+  heartbeats                    List all heartbeats with status
+
+STATUS PAGES
+  status-pages                  List all status pages
+
+ON-CALL
+  on-call                       List on-call schedules
+
+ACCOUNT
+  snapshot                      Full account state as JSON
+
+Monitors can be referenced by pronounceable name or numeric ID.
+
+Environment:
+  BETTERSTACK_API_TOKEN         API token (Bearer auth)
+
+Examples:
+  agent-betterstack monitors
+  agent-betterstack show vms-web
+  agent-betterstack incidents --active
+  agent-betterstack availability acme-chat
+  agent-betterstack pause vms-web
+  agent-betterstack snapshot
+EOF
+}
+
+# --- Helpers ---
+
+bs_token() {
+    local token="${BETTERSTACK_API_TOKEN:-}"
+    if [[ -z "$token" ]]; then
+        echo "Error: BETTERSTACK_API_TOKEN not set" >&2
+        return 1
+    fi
+    printf '%s' "$token"
+}
+
+bs_get() {
+    local url="$1"
+    local token
+    token=$(bs_token) || return 1
+    curl -sS -H "Authorization: Bearer $token" -H "Accept: application/json" "$url"
+}
+
+bs_patch() {
+    local url="$1"
+    local data="$2"
+    local token
+    token=$(bs_token) || return 1
+    curl -sS -X PATCH -H "Authorization: Bearer $token" \
+        -H "Accept: application/json" \
+        -H "Content-Type: application/json" \
+        -d "$data" "$url"
+}
+
+bs_post() {
+    local url="$1"
+    local data="${2:-}"
+    local token
+    token=$(bs_token) || return 1
+    local args=(-sS -X POST -H "Authorization: Bearer $token" \
+        -H "Accept: application/json" \
+        -H "Content-Type: application/json")
+    if [[ -n "$data" ]]; then
+        args+=(-d "$data")
+    fi
+    curl "${args[@]}" "$url"
+}
+
+resolve_monitor() {
+    local name_or_id="$1"
+
+    # If purely numeric, treat as ID
+    if [[ "$name_or_id" =~ ^[0-9]+$ ]]; then
+        echo "$name_or_id"
+        return 0
+    fi
+
+    # Resolve by pronounceable_name
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/monitors?pronounceable_name=${name_or_id}") || return 1
+
+    local monitor_id
+    monitor_id=$(echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if items:
+    print(items[0].get('id', ''))
+else:
+    print('')
+" 2>/dev/null)
+
+    if [[ -z "$monitor_id" ]]; then
+        echo "Error: Monitor '$name_or_id' not found" >&2
+        return 1
+    fi
+
+    echo "$monitor_id"
+}
+
+# --- Commands ---
+
+cmd_monitors() {
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/monitors") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if not items:
+    print('No monitors found.')
+    sys.exit(0)
+fmt = '{:<10} {:<30} {:<12} {:<50}'
+print(fmt.format('ID', 'NAME', 'STATUS', 'URL'))
+print('-' * 102)
+for item in items:
+    a = item.get('attributes', {})
+    print(fmt.format(
+        item.get('id', ''),
+        a.get('pronounceable_name', '')[:30],
+        a.get('status', ''),
+        a.get('url', '')[:50],
+    ))
+"
+}
+
+cmd_show() {
+    local name_or_id="${1:?Usage: agent-betterstack show <monitor>}"
+    local monitor_id
+    monitor_id=$(resolve_monitor "$name_or_id") || return 1
+
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/monitors/${monitor_id}") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+a = d.get('data', {}).get('attributes', {})
+print(json.dumps({
+    'id': d.get('data', {}).get('id', ''),
+    'name': a.get('pronounceable_name', ''),
+    'url': a.get('url', ''),
+    'status': a.get('status', ''),
+    'monitor_type': a.get('monitor_type', ''),
+    'check_frequency': a.get('check_frequency', ''),
+    'regions': a.get('regions', []),
+    'last_checked_at': a.get('last_checked_at', ''),
+    'paused_at': a.get('paused_at'),
+    'verify_ssl': a.get('verify_ssl', ''),
+    'confirmation_period': a.get('confirmation_period', ''),
+    'recovery_period': a.get('recovery_period', ''),
+    'monitor_group_id': a.get('monitor_group_id'),
+    'policy_id': a.get('policy_id'),
+    'created_at': a.get('created_at', ''),
+    'updated_at': a.get('updated_at', ''),
+}, indent=2))
+"
+}
+
+cmd_availability() {
+    local name_or_id="${1:?Usage: agent-betterstack availability <monitor>}"
+    local monitor_id
+    monitor_id=$(resolve_monitor "$name_or_id") || return 1
+
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/monitors/${monitor_id}/sla") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+print(json.dumps(d, indent=2))
+"
+}
+
+cmd_response_times() {
+    local name_or_id="${1:?Usage: agent-betterstack response-times <monitor>}"
+    local monitor_id
+    monitor_id=$(resolve_monitor "$name_or_id") || return 1
+
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/monitors/${monitor_id}/response-times") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+print(json.dumps(d, indent=2))
+"
+}
+
+cmd_incidents() {
+    local url="${BETTERSTACK_API_V3}/incidents"
+    local active_only=false
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --active) active_only=true; shift ;;
+            *) echo "Unknown option: $1" >&2; return 1 ;;
+        esac
+    done
+
+    if [[ "$active_only" == "true" ]]; then
+        url="${url}?resolved=false"
+    fi
+
+    local result
+    result=$(bs_get "$url") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if not items:
+    print('No incidents found.')
+    sys.exit(0)
+fmt = '{:<10} {:<35} {:<12} {:<24} {:<24}'
+print(fmt.format('ID', 'NAME', 'STATUS', 'STARTED', 'RESOLVED'))
+print('-' * 105)
+for item in items:
+    a = item.get('attributes', {})
+    resolved = a.get('resolved_at', '') or '-'
+    print(fmt.format(
+        item.get('id', ''),
+        a.get('name', '')[:35],
+        a.get('status', ''),
+        (a.get('started_at', '') or '')[:24],
+        resolved[:24],
+    ))
+"
+}
+
+cmd_incident() {
+    local incident_id="${1:?Usage: agent-betterstack incident <id>}"
+
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V3}/incidents/${incident_id}") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+a = d.get('data', {}).get('attributes', {})
+monitor = d.get('data', {}).get('relationships', {}).get('monitor', {}).get('data', {})
+print(json.dumps({
+    'id': d.get('data', {}).get('id', ''),
+    'name': a.get('name', ''),
+    'url': a.get('url', ''),
+    'cause': a.get('cause', ''),
+    'status': a.get('status', ''),
+    'started_at': a.get('started_at', ''),
+    'acknowledged_at': a.get('acknowledged_at'),
+    'acknowledged_by': a.get('acknowledged_by'),
+    'resolved_at': a.get('resolved_at'),
+    'resolved_by': a.get('resolved_by'),
+    'monitor_id': monitor.get('id') if monitor else None,
+    'regions': a.get('regions', []),
+    'screenshot_url': a.get('screenshot_url'),
+}, indent=2))
+"
+}
+
+cmd_heartbeats() {
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/heartbeats") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if not items:
+    print('No heartbeats found.')
+    sys.exit(0)
+fmt = '{:<10} {:<30} {:<12} {:<24}'
+print(fmt.format('ID', 'NAME', 'STATUS', 'LAST PING'))
+print('-' * 76)
+for item in items:
+    a = item.get('attributes', {})
+    print(fmt.format(
+        item.get('id', ''),
+        a.get('name', '')[:30],
+        a.get('status', ''),
+        (a.get('last_pinged_at', '') or '-')[:24],
+    ))
+"
+}
+
+cmd_status_pages() {
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/status-pages") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if not items:
+    print('No status pages found.')
+    sys.exit(0)
+for item in items:
+    a = item.get('attributes', {})
+    print(json.dumps({
+        'id': item.get('id', ''),
+        'company_name': a.get('company_name', ''),
+        'subdomain': a.get('subdomain', ''),
+        'custom_domain': a.get('custom_domain'),
+        'aggregate_state': a.get('aggregate_state', ''),
+    }, indent=2))
+"
+}
+
+cmd_on_call() {
+    local result
+    result=$(bs_get "${BETTERSTACK_API_V2}/on-call-calendars") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+items = d.get('data', [])
+if not items:
+    print('No on-call schedules found.')
+    sys.exit(0)
+for item in items:
+    a = item.get('attributes', {})
+    print(json.dumps({
+        'id': item.get('id', ''),
+        'name': a.get('name', ''),
+        'on_call_users': a.get('on_call_users', []),
+        'default_calendar_id': a.get('default_calendar_id'),
+    }, indent=2))
+"
+}
+
+cmd_pause() {
+    local name_or_id="${1:?Usage: agent-betterstack pause <monitor>}"
+    local monitor_id
+    monitor_id=$(resolve_monitor "$name_or_id") || return 1
+
+    local result
+    result=$(bs_patch "${BETTERSTACK_API_V2}/monitors/${monitor_id}" '{"paused":true}') || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+mid = d.get('data', {}).get('id', '')
+a = d.get('data', {}).get('attributes', {})
+name = a.get('pronounceable_name', '')
+status = a.get('status', '')
+print(f'Monitor \"{name}\" (id: {mid}): status now {status}')
+"
+}
+
+cmd_resume() {
+    local name_or_id="${1:?Usage: agent-betterstack resume <monitor>}"
+    local monitor_id
+    monitor_id=$(resolve_monitor "$name_or_id") || return 1
+
+    local result
+    result=$(bs_patch "${BETTERSTACK_API_V2}/monitors/${monitor_id}" '{"paused":false}') || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+mid = d.get('data', {}).get('id', '')
+a = d.get('data', {}).get('attributes', {})
+name = a.get('pronounceable_name', '')
+status = a.get('status', '')
+print(f'Monitor \"{name}\" (id: {mid}): status now {status}')
+"
+}
+
+cmd_ack() {
+    local incident_id="${1:?Usage: agent-betterstack ack <incident_id>}"
+
+    local result
+    result=$(bs_post "${BETTERSTACK_API_V3}/incidents/${incident_id}/acknowledge") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+a = d.get('data', {}).get('attributes', {})
+print(f'Incident {d.get(\"data\", {}).get(\"id\", \"\")}: acknowledged at {a.get(\"acknowledged_at\", \"\")}')
+"
+}
+
+cmd_resolve() {
+    local incident_id="${1:?Usage: agent-betterstack resolve <incident_id>}"
+
+    local result
+    result=$(bs_post "${BETTERSTACK_API_V3}/incidents/${incident_id}/resolve") || return 1
+
+    echo "$result" | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+a = d.get('data', {}).get('attributes', {})
+print(f'Incident {d.get(\"data\", {}).get(\"id\", \"\")}: resolved at {a.get(\"resolved_at\", \"\")}')
+"
+}
+
+cmd_snapshot() {
+    local token="${BETTERSTACK_API_TOKEN:-}"
+    if [[ -z "$token" ]]; then
+        echo '{"error": "BETTERSTACK_API_TOKEN not set"}'
+        return 1
+    fi
+
+    python3 -c "
+import json, sys
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+API_V2 = 'https://uptime.betterstack.com/api/v2'
+API_V3 = 'https://uptime.betterstack.com/api/v3'
+TOKEN = '$token'
+
+def api_get(url):
+    req = Request(url, headers={
+        'Authorization': 'Bearer ' + TOKEN,
+        'Accept': 'application/json',
+    })
+    try:
+        with urlopen(req) as resp:
+            return json.loads(resp.read())
+    except HTTPError as e:
+        if e.code == 401:
+            return {'error': 'unauthorized'}
+        return {'error': str(e)}
+    except Exception as e:
+        return {'error': str(e)}
+
+def fetch_all(url):
+    \"\"\"Paginate through all pages of a Better Stack API endpoint.\"\"\"
+    all_items = []
+    while url:
+        d = api_get(url)
+        if isinstance(d, dict) and 'error' in d:
+            return d
+        items = d.get('data', [])
+        all_items.extend(items)
+        url = d.get('pagination', {}).get('next')
+    return all_items
+
+token_valid = True
+
+# Monitors
+raw_monitors = fetch_all(API_V2 + '/monitors')
+if isinstance(raw_monitors, dict) and 'error' in raw_monitors:
+    token_valid = False
+    monitors = []
+else:
+    monitors = []
+    by_status = {}
+    for item in raw_monitors:
+        a = item.get('attributes', {})
+        st = a.get('status', '?')
+        by_status[st] = by_status.get(st, 0) + 1
+        monitors.append({
+            'id': item.get('id', ''),
+            'name': a.get('pronounceable_name', ''),
+            'url': a.get('url', ''),
+            'status': st,
+            'monitor_type': a.get('monitor_type', ''),
+            'check_frequency': a.get('check_frequency'),
+            'last_checked_at': a.get('last_checked_at', ''),
+            'paused_at': a.get('paused_at'),
+            'regions': a.get('regions', []),
+        })
+
+# Incidents (v3) — recent and active
+raw_incidents = fetch_all(API_V3 + '/incidents')
+incidents = []
+active_incidents = 0
+if isinstance(raw_incidents, list):
+    for item in raw_incidents:
+        a = item.get('attributes', {})
+        resolved = a.get('resolved_at')
+        if not resolved:
+            active_incidents += 1
+        monitor_rel = item.get('relationships', {}).get('monitor', {}).get('data', {})
+        incidents.append({
+            'id': item.get('id', ''),
+            'name': a.get('name', ''),
+            'cause': a.get('cause', ''),
+            'status': a.get('status', ''),
+            'started_at': a.get('started_at', ''),
+            'resolved_at': resolved,
+            'acknowledged_at': a.get('acknowledged_at'),
+            'monitor_id': monitor_rel.get('id') if monitor_rel else None,
+        })
+
+# Heartbeats
+raw_heartbeats = fetch_all(API_V2 + '/heartbeats')
+heartbeats = []
+if isinstance(raw_heartbeats, list):
+    for item in raw_heartbeats:
+        a = item.get('attributes', {})
+        heartbeats.append({
+            'id': item.get('id', ''),
+            'name': a.get('name', ''),
+            'status': a.get('status', ''),
+            'period': a.get('period'),
+            'grace': a.get('grace'),
+            'last_pinged_at': a.get('last_pinged_at'),
+            'created_at': a.get('created_at', ''),
+        })
+
+# Status pages
+raw_pages = fetch_all(API_V2 + '/status-pages')
+status_pages = []
+if isinstance(raw_pages, list):
+    for item in raw_pages:
+        a = item.get('attributes', {})
+        status_pages.append({
+            'id': item.get('id', ''),
+            'company_name': a.get('company_name', ''),
+            'subdomain': a.get('subdomain', ''),
+            'custom_domain': a.get('custom_domain'),
+            'aggregate_state': a.get('aggregate_state', ''),
+        })
+
+# On-call schedules
+raw_oncall = fetch_all(API_V2 + '/on-call-calendars')
+on_call = []
+if isinstance(raw_oncall, list):
+    for item in raw_oncall:
+        a = item.get('attributes', {})
+        on_call.append({
+            'id': item.get('id', ''),
+            'name': a.get('name', ''),
+            'on_call_users': a.get('on_call_users', []),
+        })
+
+snapshot = {
+    'monitors': {
+        'count': len(monitors),
+        'by_status': by_status if token_valid else {},
+        'items': monitors,
+    },
+    'incidents': {
+        'count': len(incidents),
+        'active': active_incidents,
+        'items': incidents,
+    },
+    'heartbeats': {
+        'count': len(heartbeats),
+        'items': heartbeats,
+    },
+    'status_pages': {
+        'count': len(status_pages),
+        'items': status_pages,
+    },
+    'on_call': {
+        'count': len(on_call),
+        'items': on_call,
+    },
+    'token_valid': token_valid,
+}
+
+print(json.dumps(snapshot, indent=2))
+"
+}
+
+# --- Main ---
+
+case "${1:-help}" in
+    monitors|ls|list)
+        cmd_monitors
+        ;;
+    show|get)
+        shift
+        cmd_show "$@"
+        ;;
+    availability)
+        shift
+        cmd_availability "$@"
+        ;;
+    response-times)
+        shift
+        cmd_response_times "$@"
+        ;;
+    incidents)
+        shift || true
+        cmd_incidents "$@"
+        ;;
+    incident)
+        shift
+        cmd_incident "$@"
+        ;;
+    heartbeats)
+        cmd_heartbeats
+        ;;
+    status-pages)
+        cmd_status_pages
+        ;;
+    on-call)
+        cmd_on_call
+        ;;
+    pause)
+        shift
+        cmd_pause "$@"
+        ;;
+    resume)
+        shift
+        cmd_resume "$@"
+        ;;
+    ack|acknowledge)
+        shift
+        cmd_ack "$@"
+        ;;
+    resolve)
+        shift
+        cmd_resolve "$@"
+        ;;
+    snapshot|snap)
+        cmd_snapshot
+        ;;
+    help|--help|-h)
+        show_help
+        ;;
+    *)
+        echo "Unknown command: $1"
+        echo "Try: agent-betterstack --help"
+        exit 1
+        ;;
+esac
