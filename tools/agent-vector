@@ -3,7 +3,7 @@
 
 set -euo pipefail
 
-VECTOR_REPO="${VECTOR_REPO:-~/Documents/AI/Custom_Coding/acme-vector}"
+VECTOR_REPO="${VECTOR_REPO:-$HOME/acme-vector}"
 VECTOR_ENV_FILE="${VECTOR_ENV_FILE:-$HOME/.config/vector/sync.env}"
 
 if [[ -f "$VECTOR_ENV_FILE" ]]; then
