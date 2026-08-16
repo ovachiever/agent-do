@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-agent-do is a universal automation CLI for AI agents with 95 specialized tools. Two modes:
+agent-do is a universal automation CLI for AI agents with 96 specialized tools. Two modes:
 - **Structured API** (AI/scripts): `agent-do <tool> <command> [args...]` (instant, no LLM)
 - **Natural Language** (humans): `agent-do -n "what you want"` (LLM-routed via Claude)
 
@@ -42,6 +42,11 @@ agent-do is a universal automation CLI for AI agents with 95 specialized tools. 
 ./agent-do harness contracts surface --json  # Safety buckets for orchestrators (read_only/destructive/sensitive/...)
 ./agent-do harness contracts drift     # Registry promises vs tool --help; fails on phantom verbs
 ./agent-do harness contracts audit --out .handoff/contracts-audit.md  # Behavioral probe of the read surface (scheduled weekly via launchd)
+./agent-do harness quantity lookup anthropic.claude-sonnet-5.max_tokens  # Published ceiling + provenance; never a literal
+./agent-do harness quantity keys --prefix anthropic  # Every authority key that can be looked up
+./agent-do harness census lines registry.yaml       # How many exist right now; exact or exit 2, never estimated
+./agent-do harness census entries tools --glob 'agent-*'
+./agent-do harness census rows --via "manna list --json" --path issues
 ./agent-do harness nudges effectiveness --since 7d  # Review hook follow/ignore/expire telemetry
 ./agent-do harness evidence build <session-or-run>  # Build drill-down evidence bundle
 ./agent-do harness manifest new <change-id>         # Start falsifiable harness change manifest
@@ -132,7 +137,7 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │       ├── filter.js       # filterEntries: removes static assets, CDN, deduplicates
 │       ├── auth.js         # extractAuth: identifies auth patterns in captured traffic
 │       └── generator.js    # generateSkill: writes skill package to ~/.agent-do/skills/
-├── tools/agent-*           # 95 tools (standalone scripts + directory-based tools)
+├── tools/agent-*           # 96 tools (standalone scripts + directory-based tools)
 └── registry.yaml           # Master tool catalog: tool descriptions, commands, examples
 ```
 
@@ -175,13 +180,14 @@ Registries merge in reverse priority order (higher-priority wins):
 | `agent-hardware` | Bash | Unified hardware family surface over serial, bluetooth, USB, printers, and MIDI. `snapshot` gives one combined view, and `hardware <serial|bluetooth|usb|printer|midi> ...` delegates through a stable family tool without breaking the legacy leaf commands. |
 | `agent-meetings` | Bash | Unified enterprise meeting surface over Zoom, Google Meet, and Microsoft Teams. `snapshot` reports provider readiness and active meeting state, `join` auto-detects meeting URLs and codes, generic controls like `mute` and `share` route to the active provider, and provider passthroughs stay available under one family tool. |
 | `agent-slack` | Python | Slack messaging over user tokens, bot tokens, and incoming webhooks. `dm --as-user` resolves people by name, email, user ID, or existing DM ID, opens one-to-one conversations, and posts as the authenticated Slack user. `send --as-bot` preserves channel/app delivery, while `resolve-user`, `channels`, `snapshot`, `upload`, and `webhook` keep the Slack surface scriptable. |
+| `agent-brief` | Python | Estate briefing engine. Joins gh inbox rows ↔ manna items (`Manna:` trailers, title mn-ids) ↔ live coord sessions ↔ last commits ↔ claim state into ranked threads whose reasons ride with the score. `holy` emits the versioned full-shape JSON contract for the Holy panel (honest degradations, never absent fields); `now`/`ask` speak through the model adapter when a credential is configured (receipts-only grounding, citations verified) and fall back to deterministic human prose, annotated. `pin`/`snooze`/`observe` feed the behavior journal; until-changed snoozes self-clear. Every source degrades to an annotation carrying its full reason; the GitHub sweep budget self-calibrates from its last measured duration. |
 | `agent-gh` | Python | GitHub repository, pull request, review, and merge work-state across accessible repos. Uses the GitHub CLI as transport, caches accessible repo inventory under `~/.agent-do/gh/`, supports `inbox`, `awaiting`, `prs`, `pr`, `diff`, `threads`, `checks`, `review`, `approve`, `request-changes`, `comment`, `merge`, `ready`, and `draft`, and keeps GitHub PR/review operations separate from local `agent-git` and workflow-level `agent-ci`. |
 | `agent-coord` | Python | Project-local state-and-interrupt broker for parallel agents (v2). Identity is a session UUID anchored to pid + process start time (a recycled tmux pane never inherits a dead session; thread-env identities keep their v1 form). Presence is liveness-verified — `peers` renders active/idle/dead/stopped/stale with last_seen age, plus `--active-only`/`--writers` filters and `stop`/`bye` lifecycle verbs for Stop hooks. Roles (`role set builder\|auditor\|researcher\|overseer`) declare exclusive-writer territories: overlapping writers get a contention interrupt on both sides, auditors on a writer's paths emit a courtesy notice. Structured focus carries goal/phase/note/blocking_on/last_ship (v1 `focus set <goal> --path` still valid). `drop add`/`drops --for-me` hand file pointers between agents (board, not mailbox), `guard install` drops a warn-only pre-commit hook over live claims/territories, and `history` reads the events journal. v1 records are read as-is and upgraded lazily on write. |
 | `agent-obsidian` | Bash + Python | Obsidian vault surface with obsidian-cli fallback plus local SQLite FTS5 and semantic chunk index mode. With `AGENT_OBSIDIAN_VAULT_PATH` or `--vault /path/to/vault`, supports `refresh`, `embed status|refresh`, keyword/semantic/hybrid `search`, `context build`, `chat`, structured `read/query/relate/summarize`, conventions-backed `save/save-group`, unified tasks, graph/audit, templates, journaled move/delete, and `+live` eval/dev/plugin escape hatches. |
 | `bin/notify` + `lib/notify.py` | Python | Root notification contract over `sms`, `email`, `slack`, `messenger`, and `pipe`. Supports recipient aliases and groups under `~/.agent-do/notify/recipients.json`, event rules under `~/.agent-do/notify/rules.json`, cooldown state under `~/.agent-do/notify/state.json`, append-only delivery history in `~/.agent-do/notify/history.jsonl`, built-in templates for common rule types, provider preference order, fallback routing, cooldown-aware `emit`, `history`, `reset-state`, `delete-rule`, dry-run planning, and live-gated Messenger delivery without adding another public registry tool. |
 | `agent-dpt` | Bash + Python | Design Perception Tensor: visual quality scoring across 5 perception layers (72 rules, 0-100 score). |
 | `agent-context/` | Bash + Python | **Knowledge library.** Fetches external reference docs (URLs, HTML sites, llms.txt, GitHub repos, local skills). SQLite FTS5 index with BM25 + trust-tier and version-currency ranking. Token-budgeted retrieval (knapsack). Annotations, feedback-influenced scoring, bounded HTML crawl, version checks, and local HTML dashboard. Storage: `~/.agent-do/context/` (global, per-user). |
-| `agent-zpc/` | Bash + Python | **Experience journal.** Structured lessons (context/problem/solution/takeaway), architectural decisions (options/chosen/rationale/confidence), pattern consolidation via harvest. Git history review, swarm checkpoints, lesson promotion (local → team → global). Storage: `.zpc/` (per-project). Sources `lib/json-output.sh` + `lib/snapshot.sh`. |
+| `agent-zpc/` | Bash + Python | **Experience journal.** Structured lessons (context/problem/solution/takeaway), architectural decisions (options/chosen/rationale/confidence), pattern consolidation via harvest. Git history review, swarm checkpoints, lesson promotion (local → team → global). `position` holds a verdict with its falsifier and refuses (exit 2) any flip that names no evidence; `counsel` spawns a fresh `claude -p` whose whole input is a receipts-only brief, so a second opinion exists that never saw the argument. `inject` (and counsel's auto-brief) fit themselves to a budget resolved at call time from the quantity authority — `min(max_tokens)`, one delivery's worth, held in bytes because no token is shorter than one byte — cut whole records in value order, and state the magnitude of everything they drop; `--max-tokens` hands the budget to the caller. Storage: `.zpc/` (per-project). Sources `lib/json-output.sh` + `lib/snapshot.sh` + `lib/quantities.py`. |
 | `agent-pdf2md` | Bash | PDF-to-Markdown converter. Auto-detects tabular vs prose PDFs. Uses `pdftotext -layout` for tables, `markitdown` for prose. |
 | `agent-tail` | Bash | Wraps dev commands, captures output to log files for AI agents. Multi-service, timestamped sessions, `latest` symlink. |
 | `agent-sessions` | Bash + Python | AI coding session history search. FTS5 full-text search across transcripts and summaries. |
@@ -208,7 +214,7 @@ Every tool in `registry.yaml` declares a `concurrency` field:
 | `write` | Has state-mutating commands | Must run serially |
 | `mixed` | Some commands read, some write | Orchestrator checks per-command |
 
-17 read-only tools (ocr, vision, metrics, dns, etc.) can run concurrently. 17 write tools (render, vercel, namecheap, manna, etc.) must run serially. 61 mixed tools require per-command classification (screen, resend, and harness moved read → mixed once contracts review showed they carry write verbs). When spawning parallel agents, assign read-only tools freely; gate write tools behind sequential execution. Per-command read/write truth lives in `contracts:` blocks — snapshot/verify verbs are reads; connect/interact/save verbs are writes (verbs flagged `own_state` write only their own cache and stay parallel-safe). Orchestrators: `agent-do harness contracts surface --json` returns the full machine-readable safety surface (read_only/write/destructive/sensitive/long_running/passthrough/own_state verb lists).
+17 read-only tools (ocr, vision, metrics, dns, etc.) can run concurrently. 17 write tools (render, vercel, namecheap, manna, etc.) must run serially. 62 mixed tools require per-command classification (screen, resend, and harness moved read → mixed once contracts review showed they carry write verbs). When spawning parallel agents, assign read-only tools freely; gate write tools behind sequential execution. Per-command read/write truth lives in `contracts:` blocks — snapshot/verify verbs are reads; connect/interact/save verbs are writes (verbs flagged `own_state` write only their own cache and stay parallel-safe). Orchestrators: `agent-do harness contracts surface --json` returns the full machine-readable safety surface (read_only/write/destructive/sensitive/long_running/passthrough/own_state verb lists).
 
 ### Universal Tool Pattern
 
@@ -218,6 +224,7 @@ All tools follow: **Connect → Snapshot → Interact → Verify → Save**
 
 The board (`.manna/`) is the single backlog. The grammar is universal (track | item | dream); full doctrine and machinery: ARCHITECTURE.md's Manna Subsystem section. Schema: `type: track|item|dream` (default `item`), `track: <mn-id>` edge on items, `source: <citation>` for provenance, `prompt: <path>` pairing an issue with its work order. Set fields through the manna CLI (`--type/--track/--source/--prompt`); never hand-edit `.manna/issues.jsonl`.
 
+- **Dream gate:** dreams stay visible in `list` and `context`, every row marked `[DREAM: not claimable, needs conversion]`, and `claim` refuses one (exit 2, nothing written) until Erik converts it with `agent-do manna update <id> --type item`; the refusal is the gate, not hiding.
 - **Trailer rule:** any commit advancing an item carries a `Manna: mn-xxxxxx` trailer (same mechanic as `Co-Authored-By`).
 - **Single-truth rule:** memories and handoff docs point at mn- IDs; they never carry their own checklists.
 - **This project's vocabulary** (data, not grammar): track rows mn-b7a0cc "Agentic Work OS" and mn-69368a "Companion / Second Chair"; item titles keep their program names ("Moon trunk A" through "Moon trunk G", "Companion: ...", "Charter Law N: ...", "Harness: ..."). The old title-prefix grammar built from those names was interim scaffolding; the typed fields replaced it, and prefixes surviving in titles are display only.
@@ -227,15 +234,30 @@ The board (`.manna/`) is the single backlog. The grammar is universal (track | i
 1. Create executable at `tools/agent-<name>` (must support `--help` flag)
 2. Add entry to `registry.yaml` with `description`, `capabilities`, `commands`, `examples`
    - add `routing` metadata for discovery keywords, raw CLI equivalents, readiness hints, and project signals when the tool should participate in `suggest`, UserPromptSubmit AI catalog routing, or PreToolUse hard nudges
-3. **Declare `contracts:` — mandatory.** Map each command verb to its beats (`connect`/`snapshot`/`interact`/`verify`/`save`) plus `attributes:` flags where they apply (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`). Draft it with `agent-do harness contracts propose --tool <name>`; the gate (`tests/test_contracts_gate.py`, run by `./test.sh` and CI) fails any registry tool without a contracts block. All 95 tools declare contracts; contract warnings must stay at zero.
+3. **Declare `contracts:` — mandatory.** Map each command verb to its beats (`connect`/`snapshot`/`interact`/`verify`/`save`) plus `attributes:` flags where they apply (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`). Draft it with `agent-do harness contracts propose --tool <name>`; the gate (`tests/test_contracts_gate.py`, run by `./test.sh` and CI) fails any registry tool without a contracts block. All 96 tools declare contracts; contract warnings must stay at zero.
 4. `--list` auto-discovers tools via filesystem scan of `tools/agent-*`
+
+### Quantity authority
+
+Numbers come from an authority, never from a literal. `models.yaml` holds looked-up ceilings (`models:` records refreshed by `models doctor`; hand-maintained `limits:` entries each carrying `source` + `verified` in data, because `--fix` strips comments); `lib/quantities.py` resolves them by stable dotted key (`<namespace>.<subject>.<quantity>`); `harness quantity` and `harness census` are the read surface. A census never estimates: exact, or exit 2 with the reason and no total. An unknown key exits 1 naming the key, never a default and never zero. Full contract, output shapes, and refusal rules: ARCHITECTURE.md's Quantity Authority section.
 
 ### Contracts layer
 
 - The five-beat mental model (Connect → Snapshot → Interact → Verify → Save) is machine-readable: tools declare `contracts:` blocks in `registry.yaml`; verbs that resist a single beat carry `attributes:` instead of inventing new beats.
 - `lib/contracts-lexicon.yaml` is the canonical verb→beat/attribute mapping (with per-tool `overrides:`); `agent-do harness contracts propose` regenerates draft declarations from it — the inventory is a build product, never hand-edited.
-- `agent-do harness contracts validate` is the gate: registry shape errors + full-coverage enforcement (the grandfather baseline emptied 2026-06-11 and was deleted; every tool declares).
+- `agent-do harness contracts validate` is the gate: registry shape errors + full-coverage enforcement (the grandfather baseline emptied 2026-06-11 and was deleted; every tool declares) + bound provenance.
 - Multi-word contract verbs ("embed status") match commands by first token (`lib/registry.py:_contract_command_exists`).
+
+### Bounds layer (`lib/bounds.py`)
+
+The second property the contracts machine holds: a command that caps its output declares where the cap came from, beside its `contracts:` block.
+
+- **Declaration.** `bounds:` maps a verb (or `*` for caps in shared library code) to `{source: registry|derived|measured|none, ref, why}`. `registry` means the literal IS a published ceiling and must equal it; `derived` means an expression over authority keys, and the factor in the expression is the explanation; `measured` means counted at call time, so no literal may ship; `none` means no ceiling governs it — an explicit exemption from the capacity checks only, still held to carrying its totals.
+- **Detection is evidence-based.** A command is bounding because a numeric literal sits in a bounding position in its implementation, at a file and line the gate prints. Never because a description sounded like it returns a lot of rows.
+- **Gate reach = authority reach.** `contracts validate` demands a receipt only for units the authority can answer in (`bounds.mark_gate_eligible`), computed each run. Bounds in units it cannot answer are inventoried on every run, never suppressed — there is no grandfather list. When the authority learns a unit, those sites gate the same day with no code change.
+- **Drift** (`agent-do harness bounds drift`) checks every declared bound against the value it cites, and fails a bound that resolves below the authority's own **delivery floor**: `min(max_tokens / max_input_tokens)` over every model record, recomputed each run and never stored. A bound below it is smaller than any delivery ceiling any provider in the authority published. Same command checks router coverage: every model a `roles.*.chain` can select must have an authority record (mn-b7cb18).
+- **Audit** (`agent-do harness bounds audit`) probes declared read verbs and grades whether output carries its total, and whether a truncation marker carries magnitude (`[truncated: 30 of 197 shown]`, never a bare cut).
+- **Outward scan** (`agent-do harness bounds scan <path>`) runs the same detector over any project and reports bare bounding literals near LLM/DB/HTTP calls with the published ceiling, or names the authority record that is owed. Report-only; it never rewrites a file.
 
 ## Dependencies
 
@@ -266,7 +288,7 @@ The board (`.manna/`) is the single backlog. The grammar is universal (track | i
 - `CLOUDFLARE_ACCOUNT_ID`: Account ID for agent-cloudflare (Workers, Pages, R2)
 - `CLERK_SECRET_KEY`: Secret key for agent-clerk (Clerk, sk_test_... or sk_live_...)
 - `OKTA_API_TOKEN`: SSWS API token for agent-okta (Okta)
-- `OKTA_DOMAIN`: Okta domain for agent-okta (e.g., acme.okta.com)
+- `OKTA_DOMAIN`: Okta domain for agent-okta (e.g., example.okta.com)
 - `NAMECHEAP_API_USER`: API username for agent-namecheap
 - `NAMECHEAP_API_KEY`: API key for agent-namecheap
 - `NAMECHEAP_CLIENT_IP`: Whitelisted IP for agent-namecheap (auto-detected if not set)
