@@ -123,6 +123,8 @@ select a different runtime deliberately.
 ./install.sh                # Install; auto-installs Codex hooks if ~/.codex/ exists
 ./install.sh --codex        # Force Codex hook install even without ~/.codex/
 ./install.sh --no-codex     # Skip Codex install even when ~/.codex/ is present
+./install.sh --antigravity  # Force the Antigravity CLI hook install even without agy
+./install.sh --no-antigravity  # Skip it even when agy is installed
 ./install.sh --uninstall    # Remove symlink, breadcrumb, generated index, and hook wrappers
 ```
 
@@ -133,10 +135,11 @@ What the installer actually does, in order:
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
 4. Writes the Claude hook **wrappers** to `~/.claude/hooks/`; `CLAUDE_HOOK_SPECS` in `install.sh` lists the sources, including `agent-do-quantity-check.py` and `agent-do-prose-lint.py`
 5. Optionally writes five Codex wrappers to `~/.codex/hooks/` (the three event hooks plus `stop-quality-gate.sh`/`.py`)
+5b. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 6. Installs Python dependencies through one Python 3.10+ interpreter and records that exact runtime at `~/.agent-do/python-path`
 7. Interactively offers `npm install` for browse/unbrowse and `cargo build --release` for manna
 8. Runs `agent-do --health`
-9. Prints the Claude `settings.json` snippet, the Codex `hooks.json` template when Codex install ran, and a project CLAUDE.md snippet
+9. Prints the Claude `settings.json` snippet, the Codex `hooks.json` template when Codex install ran, the Antigravity `hooks.json` entry when that install ran (or registers it, under the same consent as Claude's), and a project CLAUDE.md snippet
 
 Claude registration is required: **Claude Code does not auto-discover hooks**.
 The installer asks before merging `settings.json` in an interactive terminal;
@@ -272,6 +275,23 @@ Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks
 
 Codex supports `hookSpecificOutput.additionalContext` on PreToolUse (May 2026 hooks release), so the same PreToolUse hook serves both runtimes. Codex parses but does not enforce `permissionDecision: "deny"`, so block mode is effectively Claude-only. The Codex Stop hook is advisory DPT scoring of the active `agent-do browse` session; no Claude equivalent ships, though nothing in the script is Codex-specific beyond its install path.
 
+## Antigravity registration (hooks.json)
+
+The Antigravity CLI (`agy`) reads its global hooks from `~/.gemini/config/hooks.json`, a JSON object of named hooks shared with the Antigravity app and IDE ([hooks reference](https://antigravity.google/docs/hooks/)). agent-do owns one name in it, `agent-do`:
+
+```bash
+./install.sh --antigravity --register-hooks   # install the wrapper and merge the entry
+./install.sh --antigravity --print-only       # install the wrapper and print the entry to merge by hand
+```
+
+The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, and `Stop`, each running the one wrapper with the event name as its argument and Antigravity's default timeout.
+
+This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation only on its hooks' stdin, so the hook binds that `conversationId` to the `agy` process and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry. Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
+
+`agy` can run the agent's commands inside a terminal sandbox, where an agent-do under your home directory cannot be executed and the process table cannot be read. Hooks run outside it, so binding is unaffected, but the agent's own `agent-do` commands need a `command(agent-do)` allow rule in Antigravity's permissions. A shell that carries `agy`'s `ANTIGRAVITY_CONVERSATION_ID` with no runtime visible above it is refused an identity (exit 2) by Manna and coord alike.
+
+The installer ends by saying what is in place: whether `agy` was found (it is never run), whether the wrapper exists, and whether the entry is registered, stale, or switched off. Antigravity has no session-end, prompt-submit or notification event, so there is no `coord stop` on exit (the `agy` process ending retires the session) and no `needs-user` pulse from this hook. Registering it signs nobody in and starts nothing.
+
 ## Environment the hooks establish
 
 SessionStart writes three exports to `CLAUDE_ENV_FILE`, which Claude Code sources for every subsequent Bash call in the session:
@@ -289,7 +309,11 @@ the same proof path as Claude. An orchestrator that pins one identity per lane
 must set both Manna variables. Codex has no hook environment export channel, so
 Manna derives the same private proof on each invocation from `CODEX_THREAD_ID`
 and a mode-0600 key under `$AGENT_DO_HOME/manna/`; plain shells without a host
-identity fail closed.
+identity fail closed. Antigravity has no environment channel either and no
+variable of its own to read: its hook binds the conversation to the `agy`
+process instead (previous section), and beneath that process none of the
+variables above is read for identity, so one a launcher left behind cannot name
+the session.
 
 ## Presence gating
 
@@ -453,4 +477,4 @@ To block instead of nudge, edit `hooks/claude/agent-do-pretooluse-check.py` to e
 ./install.sh --uninstall
 ```
 
-Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), and the agent-do hook wrappers from both `~/.claude/hooks/` and `~/.codex/hooks/`, touching nothing else in those directories. Hook entries in `~/.claude/settings.json` and `~/.codex/hooks.json` must be removed manually.
+Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), and the agent-do hook wrappers from both `~/.claude/hooks/` and `~/.codex/hooks/`, touching nothing else in those directories. Hook entries in `~/.claude/settings.json` and `~/.codex/hooks.json` must be removed manually. The Antigravity wrapper and its one `agent-do` entry in `~/.gemini/config/hooks.json` are removed together; every other entry in that file stays.

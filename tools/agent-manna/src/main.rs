@@ -15,6 +15,7 @@ mod managed_cli;
 use manna_core::age::{age_of, dated};
 use manna_core::error::MannaError;
 use manna_core::federation::{self, MannaUri, Relation, RelationKind};
+use manna_core::host::{self, HostSession};
 use manna_core::id::generate_unique_id;
 use manna_core::issue::{
     dream_claim_refusal, is_default_type, Issue, IssueStatus, IssueType, SessionIdentity,
@@ -132,6 +133,12 @@ enum Commands {
     Identity {
         #[arg(long)]
         json: bool,
+        /// Hook-only: bind the conversation in a runtime's hook payload (stdin
+        /// JSON) to the runtime process above this one. Only `antigravity`
+        /// binds this way; it reads `conversationId` and takes no identity
+        /// from arguments or the environment
+        #[arg(long = "bind-hook", value_name = "RUNTIME")]
+        bind_hook: Option<String>,
     },
 
     /// Grant, revoke, or list scoped coordinator authority
@@ -759,6 +766,20 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
         (None, None) => {}
     }
 
+    // A runtime whose session is bound to its process (the Antigravity CLI)
+    // is decided by the ancestry alone. Nothing below this point runs for it:
+    // the environment a launching Claude or Codex session left behind names
+    // that session, not this one, and a terminal on stdin is the agent's
+    // pseudo-terminal, not the operator's keyboard.
+    match host_session() {
+        HostSession::Bound { host, binding } => {
+            return runtime_session_identity(host.runtime, &binding.conversation);
+        }
+        HostSession::Unbound { host, reason } => return Err(host::unbound_message(host, reason)),
+        HostSession::Unverified { reason, .. } => return Err(host::unverified_message(reason)),
+        HostSession::Environment => {}
+    }
+
     // Codex cannot persist arbitrary environment returned by SessionStart,
     // but it does pin one opaque thread identifier across every shell. Derive
     // a private proof under a machine-local key while exposing only coord's
@@ -794,6 +815,13 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
     )
 }
 
+/// The host session of this process, read once: the ancestry and the binding
+/// store are the same for every identity question one invocation asks.
+fn host_session() -> &'static HostSession {
+    static HOST_SESSION: std::sync::OnceLock<HostSession> = std::sync::OnceLock::new();
+    HOST_SESSION.get_or_init(host::resolve_host_session)
+}
+
 /// True when the operator derivation may run: stdin is a terminal and the
 /// operator has not opted out with `MANNA_OPERATOR=0`.
 fn operator_fallback_enabled() -> bool {
@@ -825,6 +853,15 @@ fn current_session_label() -> Option<String> {
         if !id.trim().is_empty() {
             return Some(id);
         }
+    }
+    match host_session() {
+        HostSession::Bound { host, binding } => {
+            return runtime_session_label(host.runtime, &binding.conversation).ok();
+        }
+        // Unbound or unverified under a host-bound runtime: no label, and
+        // never a parent's.
+        HostSession::Unbound { .. } | HostSession::Unverified { .. } => return None,
+        HostSession::Environment => {}
     }
     for (runtime, variable) in [
         ("codex", "CODEX_THREAD_ID"),
@@ -3973,7 +4010,7 @@ fn main() {
         } => cmd_create(title, description, issue_type, track, source, prompt),
         Commands::Claim { id } => cmd_claim(id),
         Commands::Done { id, assessment } => cmd_done(id, assessment),
-        Commands::Identity { json } => managed_cli::cmd_identity(json),
+        Commands::Identity { json, bind_hook } => managed_cli::cmd_identity(json, bind_hook),
         Commands::Coordinator { command } => managed_cli::cmd_coordinator(command),
         Commands::Managed { command } => managed_cli::cmd_managed(command),
         Commands::Submit {

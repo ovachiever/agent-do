@@ -561,8 +561,8 @@ Boards with track rows render a track tree: one section per track, then Untracke
 
 Project-local state-and-interrupt broker for parallel agents. State lives under `<git-dir>/agent-do/coord/` (JSON files plus an `events.jsonl` journal, one flock-guarded lock file); outside a git repo it falls back to `$AGENT_DO_HOME/projects/<path-hash>/coord/`.
 
-- **Identity anchoring**: precedence is `AGENT_DO_COORD_SESSION` (pinned by the SessionStart hook from the Claude session id) → thread env vars (`CODEX_THREAD_ID`, `CLAUDE_THREAD_ID`, `CLAUDE_SESSION_ID`, `CLAUDE_AGENT_ID`) → a session UUID minted at first contact, keyed to the anchoring process (tmux pane or host + pid + process start time). A recycled pane therefore never inherits a dead session's identity; the previous occupants of a re-anchored pane are tombstoned dead when their anchor is verifiably gone.
-- **Liveness classification**: presence is verified, not assumed. `kill -0` plus a `ps lstart` start-time match distinguishes a live process from a recycled pid, and only a verified anchor may prove death: the runtime process the ancestry walk found (`claude`, `codex`, or a name in `AGENT_DO_COORD_ANCHOR_NAMES`) or an explicit `AGENT_DO_COORD_PID` pin, with a known start time (`anchor: runtime|explicit`, `anchor_verified: true` on the record). A coord call from an orphaned process, such as the pulse hook's backgrounded and disowned subshell, has an ancestry that ends at launchd, falls back to a session leader that is gone in milliseconds, and is recorded unverified (`session-leader`/`parent`); such a registration refreshes presence but never replaces a verified anchor on the same record, its liveness is unverifiable rather than false, and the owning session's next foreground call repairs the anchor (mn-dd9be1: before this rule every pulse rewrote a live Claude lane's record to an exited shell's pid, and peers read the lane dead). A record written before the anchor kind existed keeps the process check when it carries a start time and is unverifiable when it does not. Peers render as `active` (lease current), `idle` (seen within the idle window, default 48h), `dead` (verified gone or tombstoned), `stopped` (retired via `stop`/`bye`), or `stale`; `peers --json` rows carry `anchor` (kind, verified, liveness: `alive`/`gone`/`unverifiable`) and the text view marks `liveness:unverifiable`. `peers --active-only` and `--writers` filter; `stop` and `bye` are Stop-hook-safe lifecycle verbs.
+- **Identity anchoring**: under a host-bound runtime (the Antigravity CLI: `agy` is the nearest runtime process above the call) the session is the conversation Manna has bound to that process, and no variable is read for it; a hook payload's own `session_id` outranks even that. Everywhere else precedence is `AGENT_DO_COORD_SESSION` (pinned by the SessionStart hook from the Claude session id) → thread env vars (`CODEX_THREAD_ID`, `CLAUDE_THREAD_ID`, `CLAUDE_SESSION_ID`, `CLAUDE_AGENT_ID`) → a session UUID minted at first contact, keyed to the anchoring process (tmux pane or host + pid + process start time). A recycled pane therefore never inherits a dead session's identity; the previous occupants of a re-anchored pane are tombstoned dead when their anchor is verifiably gone.
+- **Liveness classification**: presence is verified, not assumed. `kill -0` plus a `ps lstart` start-time match distinguishes a live process from a recycled pid, and only a verified anchor may prove death: the runtime process the ancestry walk found (`claude`, `codex`, `agy`, or a name in `AGENT_DO_COORD_ANCHOR_NAMES`) or an explicit `AGENT_DO_COORD_PID` pin, with a known start time (`anchor: runtime|explicit`, `anchor_verified: true` on the record). A coord call from an orphaned process, such as the pulse hook's backgrounded and disowned subshell, has an ancestry that ends at launchd, falls back to a session leader that is gone in milliseconds, and is recorded unverified (`session-leader`/`parent`); such a registration refreshes presence but never replaces a verified anchor on the same record, its liveness is unverifiable rather than false, and the owning session's next foreground call repairs the anchor (mn-dd9be1: before this rule every pulse rewrote a live Claude lane's record to an exited shell's pid, and peers read the lane dead). A record written before the anchor kind existed keeps the process check when it carries a start time and is unverifiable when it does not. Peers render as `active` (lease current), `idle` (seen within the idle window, default 48h), `dead` (verified gone or tombstoned), `stopped` (retired via `stop`/`bye`), or `stale`; `peers --json` rows carry `anchor` (kind, verified, liveness: `alive`/`gone`/`unverifiable`) and the text view marks `liveness:unverifiable`. `peers --active-only` and `--writers` filter; `stop` and `bye` are Stop-hook-safe lifecycle verbs.
 - **Roles and territories**: `role set builder|auditor|researcher|overseer [--mode writer|read-only] --territory <path>...` declares exclusive write domains (builder defaults to writer; the rest to read-only). Overlapping writers generate a contention interrupt on both sides; an auditor on a writer's paths generates a courtesy notice.
 - **Structured focus**: goal, phase (`building|gating|watching|quiet|blocked|stopped`), note, `blocking_on`, `last_ship`.
 - **Board primitives**: advisory `claims` on paths, `needs` (declared dependencies), `publishes` (produced artifacts), and `drops` (file pointers handed to a peer, role, or anyone; pointers, never content). Interrupts are computed from this state (contention/notice/dependency/novelty), not delivered as chat.
@@ -639,6 +639,54 @@ Manna therefore derives a stable ownership proof from `CODEX_THREAD_ID` under
 `$AGENT_DO_HOME/manna/session-identity.key`, a mode-0600 machine-local secret.
 The board stores only the compact coord-compatible owner label and a digest of
 that proof. The raw thread id and key never enter repository state.
+
+### Antigravity CLI
+
+`hooks/antigravity/agent-do-antigravity-hook.py` is one adapter for every event
+agent-do registers in `~/.gemini/config/hooks.json` (`SessionStart`,
+`PreInvocation`, `PreToolUse` for `run_command`, `Stop`). `agy` exports no
+session id to the shells it runs; the conversation id exists only as
+`conversationId` on a hook's stdin. Identity is therefore bound to the process
+rather than carried in the environment (mn-9c9959):
+
+- The adapter pipes the payload to `manna identity --bind-hook antigravity`.
+  Manna (`src/host.rs`) walks its own ancestry to the nearest runtime process,
+  requires it to be `agy`, and records the conversation against that pid and
+  its start time in `$AGENT_DO_HOME/manna/host-sessions/antigravity/<pid>.json`
+  (mode 0600; `ps` runs under a pinned locale and time zone so the start time
+  is one string for the writer and every reader).
+- `get_session_identity` asks the same question before it reads any variable:
+  a complete explicit pin still wins; otherwise, when the nearest runtime is
+  `agy`, the bound conversation is the session (`antigravity-<16>`, proof
+  derived exactly as for Claude and Codex) or, with nothing bound, the call
+  fails closed with exit 2. It never falls through to `CODEX_THREAD_ID` or
+  `CLAUDE_SESSION_ID`, and a terminal on stdin never makes it the operator.
+- Coord does the same walk it already did for liveness, asks Manna
+  (`identity --json`, whose `host` block names the conversation) and derives
+  `session-<12>` with `runtime: antigravity`, anchored to the `agy` process. An
+  unbound session is keyed to that process and says so (`whoami`:
+  `native_identity`). Inherited `AGENT_DO_COORD_*` values, a model label and
+  `CLAUDECODE` are not read beneath `agy`.
+- The adapter then registers presence (`coord touch`) when a process is first
+  bound and forwards the event to the shared pulse hook with the environment
+  cleared of every identity variable, because that write is backgrounded and
+  outlives the ancestry.
+
+`agy` also sets `ANTIGRAVITY_CONVERSATION_ID` for its hooks and commands. It
+is never an identity (a command line can set it); it is a marker for the case
+the walk cannot settle. Inside `agy`'s terminal sandbox `ps` is not permitted,
+so a shell that carries the marker and shows no runtime above it gets
+`HostSession::Unverified` in Manna and `IdentityRefused` in coord: exit 2, and
+neither the environment nor a terminal on stdin (which every `agy` command
+has) decides. Without the marker an unreadable process table means what it
+always meant, the environment path.
+
+The nearest runtime decides in both directions, so a Claude session started
+inside `agy` is still Claude. A binding belongs to one process incarnation, so
+a recycled pane or pid inherits nothing, while a resumed conversation derives
+the same proof from the same id on its new process. The contract a launcher
+follows, and the limits (no session-end event, per-process rather than
+per-subagent), are in docs/LAUNCH-IDENTITY.md.
 
 ## Framework Libraries
 

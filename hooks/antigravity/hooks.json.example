@@ -1,0 +1,33 @@
+{
+  "agent-do": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py SessionStart"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreInvocation"
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py Stop"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreToolUse"
+          }
+        ]
+      }
+    ]
+  }
+}

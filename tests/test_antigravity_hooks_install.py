@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""The Antigravity hook registration owns one entry in hooks.json and nothing else (mn-9c9959).
+
+Executed against throwaway files: the register helper install.sh calls, the
+wrapper install.sh generates, and the coherence of what is registered with
+what the adapter handles and the launch contract publishes. Nothing here
+reads or writes the developer's ~/.gemini.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REGISTER = ROOT / "hooks" / "antigravity" / "agent-do-antigravity-register.py"
+HOOK = ROOT / "hooks" / "antigravity" / "agent-do-antigravity-hook.py"
+INSTALL = ROOT / "install.sh"
+CONTRACT = ROOT / "lib" / "launch-identity.json"
+REFUSED = 3
+
+USER_HOOKS = {
+    "my-linter-hook": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]},
+    "safety-gate": {"enabled": False, "PreToolUse": [{"matcher": "run_command", "hooks": [{"command": "./scripts/safety-check.sh"}]}]},
+}
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def register(mode: str, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run([sys.executable, str(REGISTER), mode, *args], text=True, capture_output=True, check=False, env=env)
+
+
+def kinds(proc: subprocess.CompletedProcess) -> list[str]:
+    return [line.split("|", 1)[0] for line in proc.stdout.splitlines() if line.strip()]
+
+
+def backups(target: Path) -> list[Path]:
+    return sorted(target.parent.glob(f"{target.name}.bak.*"))
+
+
+def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
+    command = str(root / "agent do home" / "agent-do-antigravity-hook.py")  # a path with a space
+    target = root / "config" / "hooks.json"
+
+    # No file yet: apply creates it with the one entry.
+    proc = register("apply", "--command", command, "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["ADDED", "WROTE"], f"first apply adds and writes: {proc.stdout}{proc.stderr}")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    require(list(data) == ["agent-do"], f"a new file holds only the agent-do entry: {list(data)}")
+    entry = data["agent-do"]
+    require(sorted(entry) == ["PreInvocation", "PreToolUse", "SessionStart", "Stop"], f"the registered events: {sorted(entry)}")
+    require(entry["PreToolUse"][0]["matcher"] == "run_command", f"tool events are scoped to the shell tool: {entry['PreToolUse']}")
+    handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0]]
+    require(all(h["type"] == "command" and "timeout" not in h for h in handlers), f"handlers take the runtime's default timeout: {handlers}")
+    require(
+        entry["SessionStart"][0]["command"] == f"'{command}' SessionStart",
+        f"the command is quoted and names its event: {entry['SessionStart'][0]['command']}",
+    )
+    require(not backups(target), "nothing existed to back up")
+
+    # Beside a user's own hooks: theirs survive untouched, in order.
+    target.write_text(json.dumps(USER_HOOKS, indent=4) + "\n", encoding="utf-8")
+    proc = register("apply", "--command", command, "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["ADDED", "BACKUP", "WROTE"], f"apply beside user hooks backs up first: {proc.stdout}")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    require(list(data) == ["my-linter-hook", "safety-gate", "agent-do"], f"user entries keep their order, ours goes last: {list(data)}")
+    require({k: v for k, v in data.items() if k != "agent-do"} == USER_HOOKS, "user entries are unchanged")
+    require(len(backups(target)) == 1 and json.loads(backups(target)[0].read_text()) == USER_HOOKS, "the backup is the file as it was")
+
+    # Idempotent: a second apply writes nothing.
+    before = target.read_bytes()
+    proc = register("apply", "--command", command, "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["PRESENT", "NOCHANGE"], f"second apply changes nothing: {proc.stdout}")
+    require(target.read_bytes() == before and len(backups(target)) == 1, "the file and its backups are untouched")
+
+    # A moved install updates the entry; the user's off switch survives it.
+    data["agent-do"]["enabled"] = False
+    target.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    moved = str(root / "elsewhere" / "agent-do-antigravity-hook.py")
+    proc = register("apply", "--command", moved, "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["UPDATED", "BACKUP", "WROTE"], f"a changed command updates the entry: {proc.stdout}")
+    data = json.loads(target.read_text(encoding="utf-8"))
+    require(data["agent-do"]["enabled"] is False and moved in data["agent-do"]["Stop"][0]["command"], f"updated, still switched off: {data['agent-do']}")
+    proc = register("status", "--command", moved, "--hooks-json", str(target))
+    require("DISABLED" in kinds(proc), f"status says the hook is switched off: {proc.stdout}")
+
+    # Remove takes only ours.
+    proc = register("remove", "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["REMOVED", "BACKUP", "WROTE"], f"remove drops the entry: {proc.stdout}")
+    require(json.loads(target.read_text(encoding="utf-8")) == USER_HOOKS, "after remove the file is the user's again")
+    proc = register("remove", "--hooks-json", str(target))
+    require(proc.returncode == 0 and kinds(proc) == ["NOCHANGE"], f"a second remove changes nothing: {proc.stdout}")
+    print("  ok: apply adds one named entry beside the user's, updates it in place, keeps an off switch; remove takes only that entry; both are idempotent and back up first")
+
+
+def test_a_file_it_cannot_parse_is_never_replaced(root: Path) -> None:
+    command = str(root / "hook.py")
+    for label, content in (("invalid JSON", "{ not json"), ("an array", "[]"), ("a string", '"hooks"')):
+        target = root / f"refuse-{label.replace(' ', '-')}.json"
+        target.write_text(content, encoding="utf-8")
+        for mode in ("apply", "remove"):
+            args = ["--command", command] if mode == "apply" else []
+            proc = register(mode, *args, "--hooks-json", str(target))
+            require(proc.returncode == REFUSED and "refusing to write" in proc.stderr, f"{mode} refuses {label}: {proc.returncode} {proc.stderr}")
+            require(target.read_text(encoding="utf-8") == content and not backups(target), f"{mode} left {label} exactly as it was")
+        proc = register("status", "--command", command, "--hooks-json", str(target))
+        require(proc.returncode == 0 and "INVALID" in kinds(proc), f"status reports {label} instead of failing: {proc.stdout}")
+
+    # A file saved with a byte order mark is a valid hooks.json to Antigravity.
+    bom = root / "bom.json"
+    bom.write_bytes(b"\xef\xbb\xbf" + json.dumps(USER_HOOKS).encode("utf-8"))
+    proc = register("apply", "--command", command, "--hooks-json", str(bom))
+    require(proc.returncode == 0 and "ADDED" in kinds(proc), f"a BOM is read, not refused: {proc.stdout}{proc.stderr}")
+    require({k: v for k, v in json.loads(bom.read_text(encoding="utf-8")).items() if k != "agent-do"} == USER_HOOKS, "and the user's entries survive it")
+    print("  ok: invalid JSON, an array and a string are refused untouched (exit 3) and reported by status; a BOM is read")
+
+
+def test_status_says_what_is_missing(root: Path) -> None:
+    command = root / "installed" / "agent-do-antigravity-hook.py"
+    target = root / "status" / "hooks.json"
+    empty_home = root / "empty-home"
+    empty_home.mkdir()
+    nowhere = {**os.environ, "HOME": str(empty_home), "PATH": "/usr/bin:/bin"}
+    proc = register("status", "--command", str(command), "--hooks-json", str(target), env=nowhere)
+    require(kinds(proc) == ["NOAGY", "NOHOOK", "UNREGISTERED"], f"no CLI, no wrapper, no registration, each said: {proc.stdout}")
+
+    bindir = root / "bin"
+    bindir.mkdir()
+    fake = bindir / "agy"
+    fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake.chmod(0o755)
+    command.parent.mkdir(parents=True)
+    command.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    present = {**nowhere, "PATH": f"{bindir}:/usr/bin:/bin"}
+    register("apply", "--command", str(command), "--hooks-json", str(target), env=present)
+    proc = register("status", "--command", str(command), "--hooks-json", str(target), env=present)
+    require(kinds(proc) == ["AGY", "REGISTERED"] and str(fake) in proc.stdout, f"found without being run, and registered: {proc.stdout}")
+    proc = register("status", "--command", str(root / "other" / "hook.py"), "--hooks-json", str(target), env=present)
+    require("STALE" in kinds(proc), f"an entry for another install is called out of date: {proc.stdout}")
+    print("  ok: status names a missing CLI, a missing wrapper, a missing, stale or switched-off registration; it never runs agy")
+
+
+def test_registered_events_are_handled_and_published() -> None:
+    printed = json.loads(register("print", "--command", "/x/hook.py").stdout)["agent-do"]
+    registered = set(printed)
+    hook_source = HOOK.read_text(encoding="utf-8")
+    bind = set(re.search(r"BIND_EVENTS = \{([^}]*)\}", hook_source).group(1).replace('"', "").replace(" ", "").split(","))
+    # SessionStart starts a new conversation, PreInvocation is the first event of
+    # a resumed one, PreToolUse precedes the shell that may run agent-do: all
+    # three must be registered, and whatever is registered must bind.
+    require({"SessionStart", "PreInvocation", "PreToolUse"} <= registered and registered <= bind, f"every registered event binds: registered {sorted(registered)} bind {sorted(bind)}")
+    contract = json.loads(CONTRACT.read_text(encoding="utf-8"))["runtimes"]["antigravity"]
+    require(set(contract["hook_events"]) == registered, f"the contract publishes the registered events: {contract['hook_events']} vs {sorted(registered)}")
+    require(contract["hooks_file"] == "~/.gemini/config/hooks.json", f"the contract names the hooks file: {contract['hooks_file']}")
+
+    install = INSTALL.read_text(encoding="utf-8")
+    for needle in ("--antigravity)", "--no-antigravity)", "antigravity_hooks_register apply", "antigravity_hooks_register remove", "antigravity_hooks_register print", "antigravity_hooks_register status"):
+        require(needle in install, f"install.sh wires {needle}")
+    uninstall = install[install.index("uninstall() {"):install.index("# 1. Symlink")]
+    require('rm "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"' in uninstall and "antigravity_hooks_register remove" in uninstall, "uninstall removes the wrapper and the registration")
+    require((ROOT / "hooks" / "antigravity" / "agent-do-antigravity-hook.py").is_file(), "the wrapper's source exists")
+    example = json.loads((ROOT / "hooks" / "antigravity" / "hooks.json.example").read_text(encoding="utf-8"))
+    placeholder = "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py"
+    require(example == json.loads(register("print", "--command", placeholder).stdout), "hooks.json.example is what the installer registers")
+    print(f"  ok: registered events {sorted(registered)} are handled by the adapter, published by the contract, installed and uninstalled by install.sh")
+
+
+def test_the_generated_wrapper_runs_the_adapter(root: Path) -> None:
+    """install.sh's own wrapper generator, run for the Antigravity hook, then fed a payload the way agy feeds a hook."""
+    wrapper = root / "wrapper" / "agent-do-antigravity-hook.py"
+    wrapper.parent.mkdir()
+    script = (
+        'eval "$(sed -n \'/^install_py_wrapper() {/,/^}/p\' "$1")"; '
+        'WRAPPER_VERSION=test; install_py_wrapper hooks/antigravity/agent-do-antigravity-hook.py "$2"'
+    )
+    made = subprocess.run(["bash", "-c", script, "wrapper", str(INSTALL), str(wrapper)], text=True, capture_output=True, check=False)
+    require(made.returncode == 0 and wrapper.is_file() and os.access(wrapper, os.X_OK), f"install.sh generated the wrapper: {made.stderr}")
+
+    log = root / "hook.log"
+    home = root / "wrapper-home"
+    home.mkdir()
+    env = {**os.environ, "AGENT_DO_REPO": str(ROOT), "AGENT_DO_HOME": str(home), "AGENT_DO_ANTIGRAVITY_HOOK_LOG": str(log), "MANNA_OPERATOR": "0"}
+    body = {"conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587", "workspacePaths": [str(root)], "modelName": "gemini-3.6-flash-medium", "lastUserInput": "a prompt that must not be logged"}
+    replies = {}
+    for event in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
+        proc = subprocess.run([str(wrapper), event], input=json.dumps(body), text=True, capture_output=True, check=False, env=env, cwd=str(root))
+        require(proc.returncode == 0, f"the wrapper never fails the session ({event}): {proc.stderr}")
+        replies[event] = json.loads(proc.stdout)
+    require(
+        replies == {"SessionStart": {}, "PreInvocation": {}, "PreToolUse": {"decision": "allow"}, "PostToolUse": {}, "Stop": {"decision": "allow"}},
+        f"each event gets the reply that changes nothing: {replies}",
+    )
+    # Garbage on stdin is answered too.
+    proc = subprocess.run([str(wrapper), "PreToolUse"], input="not json", text=True, capture_output=True, check=False, env=env, cwd=str(root))
+    require(proc.returncode == 0 and json.loads(proc.stdout) == {"decision": "allow"}, f"an unreadable payload still lets the tool run: {proc.stdout}{proc.stderr}")
+
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    start = next(line for line in lines if line["event"] == "SessionStart")
+    under_agy = "bound" in start
+    require(under_agy or "nearest agent runtime" in start.get("bind_error", ""), f"outside agy the trace says why nothing was bound: {start}")
+    if not under_agy:
+        # Antigravity's hooks file is shared with its app and IDE, where no agy
+        # process is above the hook: there the adapter must do nothing at all.
+        require(all("bind_error" in line and "coord" not in line and "touched" not in line for line in lines if line.get("conversation")),
+                f"with nothing bound the adapter touched no coord state on any event: {lines}")
+    require("a prompt that must not be logged" not in log.read_text(encoding="utf-8"), "the trace never carries the prompt")
+    print(f"  ok: install.sh's generated wrapper ran the adapter for five events with neutral replies; trace recorded {'a bind' if under_agy else 'the refusal to bind outside agy'} and no prompt text")
+
+
+def test_a_failed_turn_is_told_from_a_finished_one() -> None:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("antigravity_hook", HOOK)
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    # The Stop payload agy 1.5.9 sent for a normal end (native run, 2026-11-16).
+    finished = {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}
+    require(hook.stopped_on_error(finished) is False, "a normal stop is not a failure")
+    require(hook.stopped_on_error({"terminationReason": "error", "error": "quota exceeded"}) is True, "the documented error stop is a failure")
+    require(hook.stopped_on_error({"terminationReason": "ERROR"}) is True, "whatever the case of the reason")
+    require(hook.stopped_on_error({"terminationReason": "max_steps_exceeded", "error": ""}) is False, "a step limit is not a system error")
+    require(hook.reply_for("PreToolUse") == {"decision": "allow"} and hook.reply_for("Stop") == {"decision": "allow"} and hook.reply_for("SessionStart") == {}, "neutral replies")
+    require(hook.BIND_EVENTS >= set(hook.PULSE_EVENTS), "every event that forwards a pulse binds first")
+    print("  ok: a Stop with an error message or the error reason is a failed turn; NO_TOOL_CALL and a step limit are not")
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        print("antigravity hook registration:")
+        test_apply_and_remove_touch_only_their_entry(root)
+        test_a_file_it_cannot_parse_is_never_replaced(root)
+        test_status_says_what_is_missing(root)
+        test_registered_events_are_handled_and_published()
+        test_the_generated_wrapper_runs_the_adapter(root)
+        test_a_failed_turn_is_told_from_a_finished_one()
+    print("antigravity hook install tests passed")
+
+
+if __name__ == "__main__":
+    main()

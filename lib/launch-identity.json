@@ -1,0 +1,113 @@
+{
+  "contract": "launch-identity/1",
+  "document": "docs/LAUNCH-IDENTITY.md",
+  "clear": [
+    {
+      "name": "MANNA_SESSION_ID",
+      "read_by": "manna",
+      "why": "explicit Manna session pin; with MANNA_SESSION_TOKEN it outranks every derived identity"
+    },
+    {
+      "name": "MANNA_SESSION_TOKEN",
+      "read_by": "manna",
+      "why": "the secret half of the explicit pin; a child holding the pair is that session"
+    },
+    {
+      "name": "CODEX_THREAD_ID",
+      "read_by": "manna, coord",
+      "why": "Codex's own thread id; first environment candidate for Manna and for coord"
+    },
+    {
+      "name": "CLAUDE_THREAD_ID",
+      "read_by": "manna, coord",
+      "why": "environment candidate for a Claude session"
+    },
+    {
+      "name": "CLAUDE_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "exported by the Claude and Cursor session-start hooks; the Claude hook leaves an inherited value in place"
+    },
+    {
+      "name": "CLAUDE_AGENT_ID",
+      "read_by": "manna, coord",
+      "why": "environment candidate for a Claude session"
+    },
+    {
+      "name": "AGENT_DO_COORD_SESSION",
+      "read_by": "coord",
+      "why": "explicit coord session pin; the Claude session-start hook leaves an inherited value in place"
+    },
+    {
+      "name": "AGENT_DO_COORD_PID",
+      "read_by": "coord",
+      "why": "explicit liveness anchor; an inherited value ties the child's liveness to the launcher's process"
+    },
+    {
+      "name": "AGENT_DO_COORD_PID_START",
+      "read_by": "coord",
+      "why": "start time paired with AGENT_DO_COORD_PID"
+    },
+    {
+      "name": "AGENT_DO_COORD_RUNTIME",
+      "read_by": "coord",
+      "why": "runtime override; an inherited value mislabels the child's runtime"
+    },
+    {
+      "name": "AGENT_DO_COORD_MODEL",
+      "read_by": "coord",
+      "why": "model label recorded on the presence record"
+    },
+    {
+      "name": "AGENT_DO_COORD_ANCHOR_NAMES",
+      "read_by": "coord",
+      "why": "extra process names the liveness walk anchors on"
+    },
+    {
+      "name": "CLAUDECODE",
+      "read_by": "coord",
+      "why": "runtime heuristic; an inherited value labels a non-Claude child as claude"
+    },
+    {
+      "name": "ANTIGRAVITY_CONVERSATION_ID",
+      "read_by": "manna, coord",
+      "why": "set by agy for its own hooks and commands; never read as an identity, but a shell that carries it with no agent runtime visible above it is refused one, so inherited by a non-Antigravity child it can only cost that child its identity"
+    }
+  ],
+  "launcher_supplies": [],
+  "runtimes": {
+    "claude": {
+      "executable": "claude",
+      "session": "the SessionStart hook payload's session_id",
+      "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE, each only when unset",
+      "manna_label": "claude-<first 16 alphanumerics of the session id>",
+      "coord_agent": "session-<first 12 alphanumerics of the session id>"
+    },
+    "codex": {
+      "executable": "codex",
+      "session": "the thread id Codex exports to every shell",
+      "carried_by": "environment: CODEX_THREAD_ID",
+      "manna_label": "codex-<first 16 alphanumerics of the thread id>",
+      "coord_agent": "codex-<first 16 alphanumerics of the thread id>"
+    },
+    "antigravity": {
+      "executable": "agy",
+      "session": "the conversationId in the payload of the hooks agy runs",
+      "carried_by": "process: `manna identity --bind-hook antigravity` binds the conversation to the agy process (pid and start time) above the hook; every call under that process resolves it by ancestry and reads no identity from the environment",
+      "manna_label": "antigravity-<first 16 alphanumerics of the conversation id>",
+      "coord_agent": "session-<first 12 alphanumerics of the conversation id>",
+      "resume": [
+        "--conversation",
+        "<conversation id>"
+      ],
+      "hooks_file": "~/.gemini/config/hooks.json",
+      "hook_events": [
+        "SessionStart",
+        "PreInvocation",
+        "PreToolUse",
+        "Stop"
+      ],
+      "unbound": "Manna refuses with exit 2 and names the hook; coord reports native_identity.status unbound and keys the session to the agy process; neither reads an inherited variable or becomes the operator",
+      "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord both refuse with exit 2; agent-do must be allowed to run outside the sandbox"
+    }
+  }
+}

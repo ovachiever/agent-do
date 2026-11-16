@@ -8,12 +8,16 @@
 #   4. Copies Claude Code hooks to ~/.claude/hooks/
 #   5. Optional: Codex hooks to ~/.codex/hooks/ (--codex or auto-detected)
 #   5b. Optional: Cursor adapters to ~/.cursor/hooks/ (--cursor or auto-detected)
+#   5c. Optional: Antigravity CLI hook to ~/.agent-do/hooks/antigravity/
+#       (--antigravity or auto-detected)
 #   6. Installs Python dependencies
 #   7. Optional: npm install for browse/unbrowse
 #   8. Optional: cargo build for manna
 #   9. Runs agent-do --health
 #  10. Registers the hooks in Claude settings.json (or prints the snippet)
 #  11. Prints Codex hooks.json snippet if Codex install ran
+#  11b. Registers the Antigravity hook in ~/.gemini/config/hooks.json (or prints
+#       the entry) if the Antigravity install ran
 #  12. Prints CLAUDE.md snippet for projects
 #
 # Usage:
@@ -24,7 +28,9 @@
 #   ./install.sh --no-codex       # Skip Codex install even when ~/.codex/ exists
 #   ./install.sh --cursor         # Force Cursor install even without ~/.cursor/
 #   ./install.sh --no-cursor      # Skip Cursor install even when ~/.cursor/ exists
-#   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, and Cursor)
+#   ./install.sh --antigravity    # Force the Antigravity CLI hook install even without agy
+#   ./install.sh --no-antigravity # Skip it even when agy is installed
+#   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, Cursor, and Antigravity)
 
 set -euo pipefail
 
@@ -46,6 +52,13 @@ HOOKS_DIR="$REPO_DIR/hooks"
 CODEX_HOOKS_SRC="$HOOKS_DIR/codex"
 CURSOR_HOOKS_DIR="$HOME/.cursor/hooks"
 CURSOR_HOOKS_SRC="$HOOKS_DIR/cursor"
+# The Antigravity CLI (agy). Its hook wrapper lives under agent-do's own home;
+# only the one named registration goes into Antigravity's config
+# (https://antigravity.google/docs/hooks/: the CLI's global hooks file).
+ANTIGRAVITY_HOOKS_SRC="$HOOKS_DIR/antigravity"
+ANTIGRAVITY_HOOKS_DIR="$AGENT_DO_HOME/hooks/antigravity"
+ANTIGRAVITY_HOOK_NAME="agent-do-antigravity-hook.py"
+ANTIGRAVITY_HOOKS_JSON="${AGENT_DO_ANTIGRAVITY_HOOKS_JSON:-$HOME/.gemini/config/hooks.json}"
 
 # Decide whether to install Codex hooks. Default: auto (yes if ~/.codex/ exists).
 INSTALL_CODEX="auto"
@@ -53,12 +66,16 @@ INSTALL_CODEX="auto"
 # stdin is not a terminal, so piped installs never modify settings unasked).
 REGISTER_HOOKS="ask"
 INSTALL_CURSOR="auto"
+# Default: auto (yes if the Antigravity CLI or its state directory is present).
+INSTALL_ANTIGRAVITY="auto"
 for arg in "$@"; do
     case "$arg" in
         --codex)          INSTALL_CODEX="yes" ;;
         --no-codex)       INSTALL_CODEX="no"  ;;
         --cursor)         INSTALL_CURSOR="yes" ;;
         --no-cursor)      INSTALL_CURSOR="no"  ;;
+        --antigravity)    INSTALL_ANTIGRAVITY="yes" ;;
+        --no-antigravity) INSTALL_ANTIGRAVITY="no"  ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     REGISTER_HOOKS="no"  ;;
     esac
@@ -325,11 +342,41 @@ report_settings_merge() {
     while IFS='|' read -r kind field_a field_b; do
         case "$kind" in
             ADDED)    info "Registered ${field_a}: ${field_b}" ;;
+            UPDATED)  info "Updated registration ${field_a}: ${field_b}" ;;
             REMOVED)  info "Unregistered ${field_a}: ${field_b}" ;;
             PRESENT)  info "Already registered ${field_a}: ${field_b}" ;;
             BACKUP)   info "Backed up settings to ${field_a}" ;;
             WROTE)    info "Updated ${field_a}" ;;
-            NOCHANGE) info "No settings.json change needed (${field_a})" ;;
+            NOCHANGE) info "No registration change needed (${field_a})" ;;
+        esac
+    done
+}
+
+# The Antigravity registration is one named entry in Antigravity's hooks.json.
+# The helper owns that entry and nothing else in the file; modes are print,
+# apply, remove and status, with the same idempotence and backup rules as the
+# Claude merge above.
+antigravity_hooks_register() {
+    local mode="$1"
+    python3 "$ANTIGRAVITY_HOOKS_SRC/agent-do-antigravity-register.py" "$mode" \
+        --command "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME" \
+        --hooks-json "$ANTIGRAVITY_HOOKS_JSON"
+}
+
+# Say plainly what is and is not in place for the Antigravity hook: the CLI
+# itself, the installed wrapper, and the registration.
+report_antigravity_status() {
+    local kind detail
+    while IFS='|' read -r kind detail; do
+        case "$kind" in
+            AGY)          info "Antigravity CLI found: ${detail}" ;;
+            NOAGY)        warn "Antigravity CLI not found (${detail}); the hook is installed but nothing runs it yet" ;;
+            NOHOOK)       warn "Hook wrapper missing: ${detail}" ;;
+            REGISTERED)   info "Hook registered in ${detail}" ;;
+            DISABLED)     warn "Hook registered but switched off (\"enabled\": false) in ${detail}" ;;
+            UNREGISTERED) warn "Hook not registered: ${detail}. Antigravity sessions hold no agent-do identity until it is" ;;
+            STALE)        warn "Hook registration is out of date: ${detail}" ;;
+            INVALID)      warn "Cannot read the hooks file: ${detail}" ;;
         esac
     done
 }
@@ -425,6 +472,22 @@ uninstall() {
             fi
         fi
     done
+
+    # Remove the Antigravity hook wrapper and its one registration entry. The
+    # registration goes first for the same reason as Claude's below: an entry
+    # naming a command that no longer exists fails on every event.
+    if [ -f "$ANTIGRAVITY_HOOKS_SRC/agent-do-antigravity-register.py" ]; then
+        local antigravity_output
+        if antigravity_output=$(antigravity_hooks_register remove); then
+            printf '%s\n' "$antigravity_output" | report_settings_merge
+        else
+            warn "Could not edit $ANTIGRAVITY_HOOKS_JSON; remove the \"agent-do\" entry by hand"
+        fi
+    fi
+    if [ -f "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME" ]; then
+        rm "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
+        info "Removed Antigravity hook $ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
+    fi
 
     # Unregister from settings.json. Removing the wrappers without removing the
     # entries would leave Claude Code invoking commands that no longer exist,
@@ -777,6 +840,36 @@ else
     info "Skipped Cursor install (use --cursor to force, or install ~/.cursor/ first)"
 fi
 
+# 3d. Optional: the Antigravity CLI hook (wrapper-based, same upgrade model).
+# One command serves every event; the registration names the event as its
+# argument. It binds the conversation agy names on its hooks' stdin to the agy
+# process, which is the only way an Antigravity session gets an agent-do
+# identity (docs/LAUNCH-IDENTITY.md).
+should_install_antigravity="no"
+case "$INSTALL_ANTIGRAVITY" in
+    yes)  should_install_antigravity="yes" ;;
+    auto)
+        if command -v agy >/dev/null 2>&1 || [ -x "$HOME/.local/bin/agy" ] || [ -d "$HOME/.gemini/antigravity-cli" ]; then
+            should_install_antigravity="yes"
+        fi
+        ;;
+esac
+
+if [ "$should_install_antigravity" = "yes" ]; then
+    step "Installing the Antigravity CLI hook (wrapper-based)"
+    ANTIGRAVITY_HOOK_REL="hooks/antigravity/$ANTIGRAVITY_HOOK_NAME"
+    if [ -f "$REPO_DIR/$ANTIGRAVITY_HOOK_REL" ]; then
+        mkdir -p "$ANTIGRAVITY_HOOKS_DIR"
+        install_py_wrapper "$ANTIGRAVITY_HOOK_REL" "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
+        info "Installed Antigravity wrapper: $ANTIGRAVITY_HOOK_NAME → $ANTIGRAVITY_HOOK_REL"
+    else
+        err "Antigravity hook source not found: $REPO_DIR/$ANTIGRAVITY_HOOK_REL"
+        should_install_antigravity="no"
+    fi
+else
+    info "Skipped Antigravity install (use --antigravity to force, or install agy first)"
+fi
+
 # 5. Python dependencies
 step "Installing Python dependencies"
 PYTHON_BIN=""
@@ -934,6 +1027,53 @@ if [ "$should_install_cursor" = "yes" ]; then
     echo ""
 fi
 
+# 9d. Register the Antigravity hook (or print the entry). Same consent as the
+# Claude registration above: --register-hooks applies, --print-only prints, and
+# an interactive install asks. Antigravity's hooks.json is shared by its CLI,
+# app and IDE, so the installer adds one named entry and leaves the rest.
+antigravity_registered="no"
+if [ "$should_install_antigravity" = "yes" ]; then
+    step "Antigravity hooks.json configuration"
+    ANTIGRAVITY_DISPLAY="$(display_path "$ANTIGRAVITY_HOOKS_JSON")"
+
+    print_antigravity_snippet() {
+        echo ""
+        echo "Add this entry to $ANTIGRAVITY_DISPLAY (a JSON object of named hooks;"
+        echo "keep every entry already there):"
+        echo ""
+        antigravity_hooks_register print
+        echo ""
+    }
+
+    do_register_antigravity="$REGISTER_HOOKS"
+    if [ "$do_register_antigravity" = "ask" ]; then
+        if [ -t 0 ]; then
+            read -rp "Register the agent-do hook in $ANTIGRAVITY_DISPLAY? [y/N] " answer || answer=""
+            if [[ "$answer" =~ ^[Yy] ]]; then do_register_antigravity="yes"; else do_register_antigravity="no"; fi
+        else
+            do_register_antigravity="no"
+            info "Non-interactive shell — not touching $ANTIGRAVITY_DISPLAY (use --register-hooks)"
+        fi
+    fi
+
+    if [ "$do_register_antigravity" = "yes" ]; then
+        if merge_output=$(antigravity_hooks_register apply); then
+            printf '%s\n' "$merge_output" | report_settings_merge
+            antigravity_registered="yes"
+        else
+            err "Could not register the hook automatically — falling back to the entry"
+            print_antigravity_snippet
+        fi
+    else
+        print_antigravity_snippet
+    fi
+
+    # What is actually in place now, whichever path ran. Registering a hook
+    # signs nobody in and starts no session: agy uses its own sign-in.
+    antigravity_hooks_register status | report_antigravity_status
+    info "Check inside agy with /hooks; a session started before the hook was registered stays unbound until it is restarted or resumed"
+fi
+
 # 10. Print CLAUDE.md snippet
 step "Project CLAUDE.md snippet"
 echo ""
@@ -974,7 +1114,11 @@ fi
 if [ "$should_install_codex" = "yes" ]; then
     echo "  1c. Merge the Codex hooks.json snippet into ~/.codex/hooks.json"
 fi
+if [ "$should_install_antigravity" = "yes" ] && [ "$antigravity_registered" != "yes" ]; then
+    echo "  1d. Add the Antigravity entry above to $(display_path "$ANTIGRAVITY_HOOKS_JSON")"
+    echo "     (or re-run: ./install.sh --register-hooks)"
+fi
 echo "  2. Optionally add the CLAUDE.md snippet to your project"
-echo "  3. Restart the harness (Claude Code / Cursor / Codex) to pick up the new hooks"
+echo "  3. Restart the harness (Claude Code / Cursor / Codex / agy) to pick up the new hooks"
 echo ""
 echo "Verify: agent-do --list"

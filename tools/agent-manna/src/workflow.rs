@@ -1596,7 +1596,7 @@ fn legacy_migration_signature(
     Ok(format!("hmac-sha256:{}", hex))
 }
 
-fn resolve_missing_leaf(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn resolve_missing_leaf(path: PathBuf) -> Result<PathBuf, String> {
     let name = path
         .file_name()
         .ok_or_else(|| format!("path has no file name: {}", path.display()))?
