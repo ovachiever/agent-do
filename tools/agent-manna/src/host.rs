@@ -46,9 +46,11 @@
 //!   difference. A subagent's conversation runs inside its parent's `agy`
 //!   process: its hooks and its commands are that process's children,
 //!   interleaved with the parent's, and the process holds no presence lock
-//!   for it (measured with agy 1.5.9 on 2026-11-17; Antigravity documents
-//!   subagents as running "asynchronously in the background" and as
-//!   re-awakened by a message once idle,
+//!   for it (measured with agy 1.5.9 in a native run on 2026-11-16, where
+//!   the parent ran a command between two events of its own subagent;
+//!   Antigravity documents the CLI's subagents as parallel background work
+//!   the primary agent delegates while the session goes on, and as open to
+//!   new instructions afterwards,
 //!   https://antigravity.google/docs/subagents). Nothing the kernel records
 //!   tells a subagent's command from its parent's, so a process that has
 //!   hosted one identifies neither (mn-9c9959, independent re-review of
