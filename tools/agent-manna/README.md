@@ -783,7 +783,9 @@ machine-local key outside the repository. A plain interactive shell (stdin is
 a terminal, nothing pinned) derives the operator identity `operator-<login>`
 under the same key; the operator is the estate's root and `require_owner`
 never refuses it. Agent hosts run on pipes and never reach that branch;
-`MANNA_OPERATOR=0` opts a terminal out. Scripted lanes on pipes must export
+`MANNA_OPERATOR=0` opts a terminal out. The branch also needs Manna to see
+that no agent runtime is above the shell: where the system's `ps` cannot be
+run, or its rows do not reach the root, a terminal names nobody. Scripted lanes on pipes must export
 both pins explicitly. A visible owner label alone cannot complete, abandon,
 or edit its claim.
 

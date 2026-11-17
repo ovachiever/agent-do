@@ -193,9 +193,15 @@ fn executable_name(command: &str) -> String {
 ///
 /// `Ok(None)` is a process that does not exist; `Err` is a `ps` that could
 /// not run or answer at all (a sandbox that does not permit it).
+///
+/// Only the system's own `ps` is asked, by its path. One found through
+/// `PATH` would be whatever the caller put there, and what it printed would
+/// decide whether an agent runtime is above the caller: a command that kept
+/// the system's from starting could supply its own and be shown a clean
+/// ancestry.
 fn ps_rows(selector: &[&str]) -> Result<Option<String>, String> {
-    let mut failure = "no ps executable found".to_string();
-    for program in ["/bin/ps", "/usr/bin/ps", "ps"] {
+    let mut failure = "no system ps at /bin/ps or /usr/bin/ps".to_string();
+    for program in ["/bin/ps", "/usr/bin/ps"] {
         let result = Command::new(program)
             .args(selector)
             .args(["-o", "pid=,ppid=,lstart=,comm="])
@@ -210,8 +216,15 @@ fn ps_rows(selector: &[&str]) -> Result<Option<String>, String> {
                 return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
             }
             // `ps -p <pid>` exits 1 with nothing to say when no such process
-            // exists. Anything it does say on stderr is a real failure.
-            Ok(output) if output.stderr.iter().all(u8::is_ascii_whitespace) => return Ok(None),
+            // exists. Anything it does say on stderr is a real failure, and
+            // so is any other way of ending (a signal, another status): a
+            // `ps` that died says nothing about whether the process exists.
+            Ok(output)
+                if output.status.code() == Some(1)
+                    && output.stderr.iter().all(u8::is_ascii_whitespace) =>
+            {
+                return Ok(None)
+            }
             Ok(output) => {
                 failure = format!(
                     "{} exited {}: {}",
@@ -341,6 +354,26 @@ impl ProcessTable {
             cursor = row.ppid;
         }
         None
+    }
+
+    /// True when the table shows `from` and every ancestor of it up to the
+    /// root. A table that cannot say what is above a process (it does not
+    /// show the process, or the chain stops at a parent it has no row for)
+    /// cannot say that no agent runtime is above it either.
+    pub fn reaches_root(&self, from: u32) -> bool {
+        let mut seen = HashSet::new();
+        let mut cursor = from;
+        // Bounded by the table: every step visits a pid not seen before.
+        while seen.insert(cursor) {
+            let Some(row) = self.rows.get(&cursor) else {
+                return false;
+            };
+            if row.ppid <= 1 {
+                return true;
+            }
+            cursor = row.ppid;
+        }
+        false
     }
 
     /// True while `pid` is the same incarnation that started at `start`.
@@ -501,12 +534,24 @@ pub enum HostSession {
         outer: HostRuntime,
     },
     /// The shell carries a host-bound runtime's marker, and no runtime could
-    /// be found above it (the process table is unreadable, or shows none).
-    /// Identity fails closed: neither the environment nor a terminal decides.
+    /// be found above it (the process table is unreadable, or shows none),
+    /// or a host-bound runtime is above it and what is above that could not
+    /// be read. Identity fails closed: neither the environment nor a
+    /// terminal decides.
     Unverified {
         runtime: &'static str,
         reason: String,
     },
+    /// No marker, and what this process runs under could not be seen: the
+    /// process table could not be read, or does not show this process's
+    /// ancestry to the root. A session id in the environment still names a
+    /// session, as it did before host-bound runtimes existed (a sandboxed
+    /// Claude or Codex shell reads this way). A terminal on stdin does not
+    /// make this the operator: a command beneath `agy` holds `agy`'s
+    /// terminal, can drop the marker, and can keep `ps` from starting (a
+    /// process limit in its own shell is enough), and would otherwise be
+    /// handed root authority over the board.
+    Unseen { reason: String },
 }
 
 /// The marker this process carries, when it carries one.
@@ -1443,6 +1488,12 @@ pub fn host_session_from(
                 reason: "no agent runtime is visible among this process's ancestors".to_string(),
             };
         }
+        if !table.reaches_root(pid) {
+            return HostSession::Unseen {
+                reason: "the process table does not show this process's ancestry to the root"
+                    .to_string(),
+            };
+        }
         return HostSession::Environment;
     };
     // A runtime with a host-bound runtime anywhere above it is not a session
@@ -1451,8 +1502,28 @@ pub fn host_session_from(
     if let Some(outer) = host_bound_above(table, host.pid) {
         return HostSession::Nested { inner: host, outer };
     }
+    // No host-bound runtime was found above the nearest runtime. That is
+    // only a finding when the table shows everything above it.
+    let seen_above = table.reaches_root(host.pid);
     if !is_host_bound_runtime(host.runtime) {
+        if !seen_above {
+            return HostSession::Unseen {
+                reason: format!(
+                    "the process table does not show what is above the {} process (pid {})",
+                    host.runtime, host.pid
+                ),
+            };
+        }
         return HostSession::Environment;
+    }
+    if !seen_above {
+        return HostSession::Unverified {
+            runtime: ANTIGRAVITY,
+            reason: format!(
+                "the process table does not show what is above the agy process (pid {}), so whether it was itself started beneath another agy is unknown",
+                host.pid
+            ),
+        };
     }
     match read_binding(dir, &host) {
         // Decided before the marker is looked at: beneath a process whose
@@ -1486,9 +1557,11 @@ pub fn host_session_from(
 /// The host session of the calling process.
 ///
 /// Without a host-bound runtime's marker in the environment, a process table
-/// that cannot be read says nothing, and the environment path applies exactly
-/// as it did before host-bound runtimes existed. With the marker, an
-/// unreadable table is the terminal sandbox and nobody is identified.
+/// that cannot be read says nothing about a runtime: a session id in the
+/// environment still names the session, as it did before host-bound
+/// runtimes existed, and a terminal on stdin names nobody
+/// ([`HostSession::Unseen`]). With the marker, an unreadable table is the
+/// terminal sandbox and nobody is identified.
 pub fn resolve_host_session() -> HostSession {
     let marker = marker_value();
     let table = match ProcessTable::ancestry(std::process::id()) {
@@ -1499,7 +1572,11 @@ pub fn resolve_host_session() -> HostSession {
                 reason: format!("the process table cannot be read ({})", reason),
             };
         }
-        Err(_) => return HostSession::Environment,
+        Err(reason) => {
+            return HostSession::Unseen {
+                reason: format!("the process table cannot be read ({})", reason),
+            }
+        }
     };
     let pid = std::process::id();
     // The binding store is consulted only when a host-bound runtime is the
@@ -1546,6 +1623,19 @@ fn pending_reason(binding: &HostBinding) -> String {
     format!(
         "its hook named conversation {} and that conversation has not been taken: as of {}, {}; its next hook event asks again",
         binding.conversation, at, why
+    )
+}
+
+/// What refusing the operator's identity to a process whose ancestry could
+/// not be seen says.
+pub fn unseen_message(reason: &str) -> String {
+    format!(
+        "Manna session identity is not pinned, and Manna could not see what this process runs under: {reason}. \
+A terminal on stdin makes a shell the operator's only when no agent runtime is above it, and that cannot be told here: \
+a command an agent runs can hold its runtime's terminal and keep the process table from being read. \
+So this is nobody. Run from your own terminal where `ps` works, start through an agent-do session hook, \
+or export both MANNA_SESSION_ID and a secret MANNA_SESSION_TOKEN",
+        reason = reason
     )
 }
 
@@ -1650,6 +1740,15 @@ pub fn hook_host(runtime: &str) -> Result<HostRuntime, BindRefusal> {
         })?;
     if let Some(outer) = host_bound_above(&table, host.pid) {
         return Err(BindRefusal::new("nested", nested_message(&host, &outer)));
+    }
+    if !table.reaches_root(host.pid) {
+        return Err(BindRefusal::new(
+            "unavailable",
+            format!(
+                "the process table does not show what is above the agy process (pid {}), so whether it was itself started beneath another agy is unknown; nothing was bound",
+                host.pid
+            ),
+        ));
     }
     hook_provenance(&host).map_err(|detail| {
         BindRefusal::new(
@@ -2544,6 +2643,99 @@ mod tests {
         assert_eq!(
             read_binding(&dir, &runtime).unwrap().unwrap().conversation,
             OTHER
+        );
+    }
+
+    #[test]
+    fn an_ancestry_that_cannot_be_seen_is_not_a_clean_one() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let whole = table(NESTED);
+        assert!(whole.reaches_root(301) && whole.reaches_root(400) && whole.reaches_root(50));
+        assert!(!whole.reaches_root(999));
+
+        // A plain shell with nothing above it but tmux and launchd, all of
+        // it shown: the environment path, where a terminal is the operator's.
+        assert_eq!(
+            host_session_from(&whole, &dir, 50, None),
+            HostSession::Environment
+        );
+        // The caller is not in its own table at all (`ps` could not be
+        // started, or said nothing): what is above it is unknown.
+        let nothing = table("");
+        assert!(matches!(
+            host_session_from(&nothing, &dir, 301, None),
+            HostSession::Unseen { .. }
+        ));
+        // With agy's marker the same blindness is the terminal sandbox.
+        assert!(matches!(
+            host_session_from(&nothing, &dir, 301, Some(CONVERSATION)),
+            HostSession::Unverified { .. }
+        ));
+
+        // The chain stops below the root: the tool and its shell are shown
+        // and the shell's parent (the agy process) is not.
+        let cut_below_agy = table(
+            "  300   200 Mon Nov 16 09:12:05 2026 /bin/zsh
+  301   300 Mon Nov  2 09:12:06 2026 /Users/someone/Application Support/tool
+",
+        );
+        assert!(!cut_below_agy.reaches_root(301));
+        assert!(matches!(
+            host_session_from(&cut_below_agy, &dir, 301, None),
+            HostSession::Unseen { .. }
+        ));
+
+        // Claude is the nearest runtime and what is above it is not shown:
+        // an agy there would make this a nested session, so it is not the
+        // environment path with a terminal either.
+        let cut_above_claude = table(
+            "  100    50 Mon Nov 16 09:11:52 2026 /opt/homebrew/bin/claude
+  400   100 Mon Nov 16 09:13:00 2026 -zsh
+",
+        );
+        match host_session_from(&cut_above_claude, &dir, 400, None) {
+            HostSession::Unseen { reason } => assert!(reason.contains("claude"), "{}", reason),
+            other => panic!(
+                "an unseen ancestry above claude must be unseen: {:?}",
+                other
+            ),
+        }
+
+        // agy is the nearest runtime and what is above it is not shown: it
+        // may itself have been started beneath another agy. Nobody.
+        let cut_above_agy = table(
+            "  200   150 Mon Nov 16 09:12:01 2026 /Users/someone/.local/bin/agy
+  300   200 Mon Nov 16 09:12:05 2026 /bin/zsh
+  301   300 Mon Nov  2 09:12:06 2026 /Users/someone/Application Support/tool
+",
+        );
+        let runtime = cut_above_agy.nearest_runtime(301).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
+        for marker in [None, Some(CONVERSATION)] {
+            match host_session_from(&cut_above_agy, &dir, 301, marker) {
+                HostSession::Unverified { reason, .. } => {
+                    assert!(reason.contains("above the agy process"), "{}", reason)
+                }
+                other => panic!(
+                    "a bound agy whose own ancestry is unseen identifies nobody: {:?}",
+                    other
+                ),
+            }
+        }
+        // The same process with its ancestry shown is bound as ever.
+        assert!(matches!(
+            host_session_from(&whole, &dir, 301, None),
+            HostSession::Bound { .. }
+        ));
+
+        let message = unseen_message("the process table cannot be read (fork failed)");
+        assert!(
+            message.contains("fork failed")
+                && message.contains("operator")
+                && message.contains("MANNA_SESSION_TOKEN"),
+            "{}",
+            message
         );
     }
 

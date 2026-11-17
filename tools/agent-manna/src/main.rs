@@ -829,6 +829,10 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
     // the environment a launching Claude or Codex session left behind names
     // that session, not this one, and a terminal on stdin is the agent's
     // pseudo-terminal, not the operator's keyboard.
+    //
+    // When what this process runs under could not be seen at all, a terminal
+    // on stdin proves nothing either: `unseen` carries why.
+    let mut unseen: Option<&str> = None;
     match host_session() {
         HostSession::Bound { host, binding } => {
             return runtime_session_identity(host.runtime, &binding.conversation)
@@ -879,6 +883,7 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
                 host::unverified_message(reason),
             ))
         }
+        HostSession::Unseen { reason } => unseen = Some(reason.as_str()),
         HostSession::Environment => {}
     }
 
@@ -910,6 +915,18 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
     // the same machine-local key, labelled by login name. Agent hosts run
     // their shells on pipes and never reach this branch. `MANNA_OPERATOR=0`
     // opts a terminal out (a script that must act as a pinned lane).
+    //
+    // It is the operator's shell only when Manna can see that no agent
+    // runtime is above it. A command beneath `agy` holds `agy`'s terminal,
+    // and one that drops the marker and keeps `ps` from starting would
+    // otherwise arrive here as the operator.
+    if let Some(reason) = unseen {
+        return Err(IdentityRefusal::new(
+            "unpinned",
+            None,
+            host::unseen_message(reason),
+        ));
+    }
     if operator_fallback_enabled() {
         if let Some(user) = operator_user() {
             return runtime_session_identity("operator", &user)
@@ -985,7 +1002,7 @@ fn current_session_label() -> Option<String> {
         | HostSession::Mismatch { .. }
         | HostSession::Nested { .. }
         | HostSession::Unverified { .. } => return None,
-        HostSession::Environment => {}
+        HostSession::Unseen { .. } | HostSession::Environment => {}
     }
     for (runtime, variable) in [
         ("codex", "CODEX_THREAD_ID"),
@@ -998,6 +1015,11 @@ fn current_session_label() -> Option<String> {
                 return Some(label);
             }
         }
+    }
+    // The operator's label, like the operator's identity, needs an ancestry
+    // Manna can see.
+    if matches!(host_session(), HostSession::Unseen { .. }) {
+        return None;
     }
     if operator_fallback_enabled() {
         if let Some(label) =

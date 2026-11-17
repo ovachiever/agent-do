@@ -176,7 +176,8 @@
         "nested": "another runtime (claude, codex, or another agy) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there, and such an agy binds nothing",
         "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord refuse with exit 2",
         "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane in Manna, as under every runtime. In coord beneath agy it is named by its proof and by nothing it says: a session it names (AGENT_DO_COORD_SESSION, or a hook payload) is accepted only when that session's record already carries the same proof, and is refused with exit 2 when it is bound to another proof, carries none, has no record, or the store cannot be read; naming none, it is the session coord minted for the proof. Checked when the caller is identified and again under the store lock in every section that writes"
-      }
+      },
+      "unseen_ancestry": "where Manna cannot read the process table, or it does not show the caller's ancestry to the root, and the shell carries no marker, Manna cannot know whether a runtime is above it: a session id in the environment is read as under Claude or Codex, and a terminal on stdin never makes the caller the operator (the refusal is unpinned and says why). Manna asks only the system's ps by path, never one found through PATH. Clearing the variables above at launch is what keeps a command that blinds Manna from reading its launcher's"
     }
   }
 }

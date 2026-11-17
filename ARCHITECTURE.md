@@ -675,6 +675,12 @@ process rather than carried in the environment (mn-9c9959):
   lock is held around each read-and-write and released while the system is
   asked about the process, so recording a second conversation never waits
   on another process's checks.
+- An ancestry Manna cannot see is not a clean one. When the system's `ps`
+  (asked by path, never through `PATH`) cannot run, or the rows do not reach
+  the root, a marked shell is `unverified` and an unmarked one is read from
+  its environment as before, with one difference: a terminal on stdin names
+  nobody. A bound `agy` whose own ancestry is not shown identifies nobody,
+  since it may have been started beneath another.
 - One conversation is one process at a time. A conversation still bound to
   another running `agy` process is not taken (`elsewhere`); a resume takes it
   once that process has ended. An `agy` started beneath another `agy` binds

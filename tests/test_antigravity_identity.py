@@ -62,6 +62,11 @@ Scenarios:
  10. the terminal sandbox: a shell that carries agy's marker and has no agent
      runtime visible above it is refused an identity by Manna and by coord,
      with or without a terminal, whatever else its environment says
+ 19. an unseen ancestry: a command beneath a bound agy that keeps `ps` from
+     starting (a process limit in its own shell) is unverified with agy's
+     marker and nobody without it, on a terminal and on a pipe. It is never
+     the operator, though agy gave it a terminal, and no claim moves; an
+     ordinary terminal with nothing above it still is the operator
  11. two conversations and one process: a second conversation's hook never
      rebinds; the process is conflicted and identifies nobody (the first
      conversation's delayed command, the second's, one with no marker), no
@@ -1269,6 +1274,74 @@ def terminal_sandbox(estate: fx.Estate, root: Path, base: dict[str, str]) -> Non
     print(f"  ok: {label}: with agy's marker and no runtime above, manna and coord refused (exit {NEEDS_AUTHORIZATION}) three ways; unmarked, pinned and read-only calls behaved as before")
 
 
+MANNA_CORE = ROOT / "tools" / "agent-manna" / "target" / "release" / "manna-core"
+UNSEEN = "could not see what this process runs under"
+
+
+def an_unseen_ancestry(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
+    """A command that keeps Manna from reading the process table is not handed the terminal it holds.
+
+    agy gives every command a terminal. A command beneath a bound agy
+    process can drop the marker, and can keep `ps` from starting with a
+    process limit set in its own shell: nothing is detached, the agy process
+    is still above it. Manna then cannot see what the command runs under.
+    That used to be read as "nothing is above it", and with a terminal on
+    stdin the command was the operator.
+    """
+    label = "an unseen ancestry"
+    conversation = str(uuid.uuid4())
+    bound = Runtime(root, base, ["agy"], "blinded", runs=[conversation])
+    bound.hook("SessionStart", payload(conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    b = identity(bound, estate, f"{label}: the bound session")
+    item = estate.create(f"antigravity: {label}")
+    bound.ok([MANNA, "claim", item], cwd=estate.primary, what=f"{label}: the bound session claims")
+    other = estate.create(f"antigravity: {label} (nobody's)")
+    drain_background_writers(root)
+    rows = {name: estate.row(name) for name in (item, other)}
+    require(MANNA_CORE.is_file(), f"{label}: the Manna binary this suite runs is at {MANNA_CORE}")
+
+    def blind(*argv: str) -> list:
+        """The Manna binary itself, in a shell that cannot start another process: `ps` never runs."""
+        return ["/bin/bash", "-c", 'ulimit -u 1; exec "$0" "$@"', MANNA_CORE, *argv]
+
+    # The operator fallback as an installation has it (this suite switches it off everywhere else).
+    as_installed = ["MANNA_OPERATOR"]
+    # Seen, the same command is the bound conversation, terminal or not, marker or not, and never the operator.
+    seen = bound.json([MANNA_CORE, "identity", "--json"], cwd=estate.primary, unset=[MARKER, *as_installed], pty=True, what=f"{label}: the command with its ancestry seen")
+    require(seen["proof"] == b["proof"] and seen["operator"] is False and seen["resolution"]["source"] == "host", f"{label}: seen, it is the bound conversation: {seen}")
+    # Blinded with the marker still on it: the terminal sandbox's answer.
+    text = refused(bound, estate, blind("identity", "--json"), f"{label}: blinded, the marker kept", saying=MARKER, unset=as_installed, pty=True)
+    require(refusal_state(text) == "unverified", f"{label}: blinded with the marker it is unverified: {text}")
+    # Blinded with the marker dropped: nobody, on a terminal and on a pipe.
+    for terminal in (True, False):
+        where = "on a terminal" if terminal else "on a pipe"
+        text = refused(bound, estate, blind("identity", "--json"), f"{label}: blinded, the marker dropped, {where}", saying=UNSEEN, unset=[MARKER, *as_installed], pty=terminal)
+        require(
+            refusal_state(text) == "unpinned" and '"operator":true' not in text.replace(" ", "") and "cannot be read" in text,
+            f"{label}: blinded {where} it is nobody, and told the table could not be read: {text}",
+        )
+        # Under that limit Manna cannot start git either, so a verb may stop
+        # before it asks who is calling. Either way it must move nothing.
+        for verb in ("done", "abandon", "claim"):
+            for name in (item, other):
+                result = bound.run(blind(verb, name), cwd=estate.primary, unset=[MARKER, *as_installed], pty=terminal)
+                require(result["code"] != 0 and "success: true" not in result["stdout"], f"{label}: blinded {where}, it cannot {verb} {name}: {result}")
+    require({name: estate.row(name) for name in rows} == rows, f"{label}: no claim moved and nothing was claimed: {[estate.row(name) for name in rows]}")
+
+    # The premise: where the ancestry is seen and nothing is above the shell
+    # (no agy, no marker), a terminal is still the operator's. Without this
+    # the refusals above could be a fallback that is simply switched off.
+    plain = {key: value for key, value in base.items() if key != "MANNA_OPERATOR"}
+    if not under_real_agy():
+        code, text = run_detached(root, [MANNA, "identity", "--json"], cwd=estate.primary, env=plain, label="unseen-control-operator", terminal=True)
+        require(code == 0 and json.loads(text)["operator"] is True and json.loads(text)["resolution"]["source"] == "operator", f"{label}: an ordinary terminal with nothing above it is still the operator: {code} {text}")
+    still = identity(bound, estate, f"{label}: the bound session afterwards")
+    require(still["proof"] == b["proof"], f"{label}: the bound session is unchanged: {still}")
+    bound.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the bound session releases its own item")
+    bound.end()
+    print(f"  ok: {label}: beneath agy pid {bound.named('agy')['pid']}, a command that kept ps from starting was unverified with agy's marker and nobody without it, on a terminal and on a pipe; never the operator, and no claim moved")
+
+
 def binding(base: dict[str, str], pid: int) -> dict:
     """The record for a process, or nothing at all when it has none: a check on a missing field then fails as a check."""
     path = binding_file(base, pid)
@@ -2418,6 +2491,7 @@ def main() -> None:
             runtime.end()
             print("where the ancestry cannot be read:")
             terminal_sandbox(estate, root, base)
+            an_unseen_ancestry(estate, root, base)
             print("one process is one conversation:")
             one_process_two_conversations(estate, root, base)
             a_subagent_beside_its_parent(estate, root, base)
