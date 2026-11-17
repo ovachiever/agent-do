@@ -575,7 +575,14 @@ def find_runtime_anchor() -> tuple[int, str, str | None, str | None]:
     pid = os.getpid()
     anchor: tuple[int, str, str | None] | None = None
     nearest: tuple[int, str, str | None] | None = None
-    for _ in range(25):
+    # The walk goes to the root, as Manna's does, and ends only there or where
+    # the table has no parent to give. A fixed depth would let a chain of
+    # wrappers longer than it hide the runtime from coord while Manna still
+    # saw it, and coord would then read the environment for a caller Manna
+    # knows to be beneath agy. `seen` ends a cycle a damaged table could hold.
+    seen: set[int] = set()
+    while pid not in seen:
+        seen.add(pid)
         entry = table.get(pid)
         if entry is None:
             break
@@ -654,10 +661,13 @@ def process_anchor() -> dict[str, Any]:
         }
     elif host_runtime:
         native = host_bound_identity(host_runtime, None if nested else walked_pid, nested=nested)
+    pinned: dict[str, Any] | None = None
     if host_runtime and (native or {}).get("status") == "pinned":
         # A scripted lane holding its own secret Manna pin, which Manna
         # itself resolved: its environment is its own, here as under any
-        # other runtime.
+        # other runtime. What it may name with it is checked against the
+        # pin's proof once the session is known.
+        pinned = native.get("manna")
         host_runtime = None
     pid_env = os.environ.get("AGENT_DO_COORD_PID")
     pid: int | None = None
@@ -689,6 +699,9 @@ def process_anchor() -> dict[str, Any]:
         # pinned lane), and what Manna said about the caller beneath it.
         "host_runtime": host_runtime,
         "native": native if host_runtime else None,
+        # A pin resolved beneath a host-bound runtime: the Manna session and
+        # proof it is, so the coord session it names can be held to them.
+        "pinned": pinned,
     }
 
 
@@ -857,7 +870,21 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
             pinned_id = os.environ.get("MANNA_SESSION_ID", "")
             pinned_token = os.environ.get("MANNA_SESSION_TOKEN", "")
             if pinned_id.strip() and pinned_token.strip() and session == pinned_id:
-                return {"status": "pinned", "runtime": runtime}
+                # A pin is self-made: anyone can choose an id and a token. So
+                # it is carried forward with its proof, and the coord session
+                # it then names must be one that proof already holds
+                # (`CoordStore`), not any label the environment offers.
+                return {
+                    "status": "pinned",
+                    "runtime": runtime,
+                    "manna": {
+                        "session": session,
+                        "proof": proof,
+                        "operator": False,
+                        "source": "manna identity --json in this process environment",
+                        "bound_at": now_iso(),
+                    },
+                }
             return refused(
                 "this shell runs under the Antigravity CLI, and manna named an explicitly pinned session that this "
                 "process does not hold both MANNA_SESSION_ID and MANNA_SESSION_TOKEN for; nobody is identified"
@@ -1369,6 +1396,7 @@ class CoordStore:
         self.storage = paths["storage"]
 
         self.coord_root.mkdir(parents=True, exist_ok=True)
+        self.agents_path = self.coord_root / "agents.json"
 
         # What a host-bound runtime's binding said (bound with the
         # conversation, or unbound with the reason). None everywhere else.
@@ -1388,6 +1416,25 @@ class CoordStore:
             if isinstance(native, dict):
                 self._manna_identity = native.get("manna") if native.get("status") == "bound" else None
                 self.native_identity = {key: value for key, value in native.items() if key != "manna"}
+            pinned = self.anchor.get("pinned")
+            if isinstance(pinned, dict):
+                # Beneath a host-bound runtime nothing in the environment
+                # names the session, and a pin is the one exception. A pin is
+                # self-made, so the exception is held to its own proof: the
+                # coord session the pinned caller names (by variable or by
+                # hook payload) must not already belong to another proof.
+                # Without this, three variables on a command line would make
+                # any command beneath agy any session coord knows.
+                held = self._load_agents().get(self.agent_id)
+                bound = held.get("manna") if isinstance(held, dict) else None
+                other = bound.get("proof") if isinstance(bound, dict) else None
+                if other and other != pinned.get("proof"):
+                    raise IdentityRefused(
+                        f"this shell holds an explicit Manna pin beneath the Antigravity CLI and names coord session "
+                        f"{self.agent_id}, which is bound to another Manna proof. Beneath agy a pinned lane is only "
+                        "ever itself: it cannot act as a session whose proof it does not hold"
+                    )
+                self._manna_identity = pinned
             self.runtime = detect_runtime(self.identity_source, self.anchor.get("host_runtime"))
             # Under a host-bound runtime a model label in the environment is
             # the launcher's. The runtime's own hook reports the model in its
@@ -1404,7 +1451,6 @@ class CoordStore:
             self.runtime = "other"
             self.model = None
 
-        self.agents_path = self.coord_root / "agents.json"
         self.focus_path = self.coord_root / "focus.json"
         self.claims_path = self.coord_root / "claims.json"
         self.needs_path = self.coord_root / "needs.json"

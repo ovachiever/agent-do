@@ -288,7 +288,7 @@ The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates
 
 This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation to its hooks, so the hook nominates that `conversationId` for the `agy` process above it, and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry. Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
 
-The nomination is taken only on the kernel's word: the caller runs in the `agy` process's own session (a hook, not a command the agent ran), that process runs the signed Antigravity CLI, and it holds Antigravity's presence lock for that conversation. One process is one conversation; a second one it really runs conflicts it, and nobody is identified beneath it until the conversation is resumed in a process of its own. The installer writes the one fact this needs into agent-do's own home (`$AGENT_DO_HOME/manna/host-runtimes.json`: where the Antigravity CLI keeps its state) and writes nothing of Antigravity's for it.
+The nomination is taken only on the kernel's word: the caller runs in the `agy` process's own session (a hook, not a command the agent ran), that process runs the signed Antigravity CLI, and it holds Antigravity's presence lock for that conversation. One process is one conversation; a second one it really runs conflicts it, and nobody is identified beneath it until the conversation is resumed in a process of its own. One conversation is one process at a time, and an `agy` started beneath another `agy` binds nothing. The installer writes the one fact this needs into agent-do's own home (`$AGENT_DO_HOME/manna/host-runtimes.json`: where the Antigravity CLI keeps its state) and writes nothing of Antigravity's for it.
 
 `agy` can run the agent's commands inside a terminal sandbox, and does so in `auto` mode, the mode a session with no saved mode starts in. There an agent-do under your home directory cannot be executed and the process table cannot be read, so the agent's own `agent-do` commands identify nobody (exit 2 from agent-do where it can run at all; never the launching session). Hooks run outside the sandbox, so binding is unaffected. The sandbox is a setting of the session: an allow rule such as `command(agent-do)` decides whether `agy` asks before running a command, not where it runs. A session whose agent should take part in agent-do is started with the sandbox off; [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) gives the settings that were run and what turning it off means for every other command.
 
@@ -314,9 +314,10 @@ and a mode-0600 key under `$AGENT_DO_HOME/manna/`; plain shells without a host
 identity fail closed. Antigravity is not read from the environment at all:
 its hook binds the conversation to the `agy` process instead (previous
 section), and beneath that process none of the variables above is read for
-identity, so one a launcher left behind cannot name the session. A Claude or
-Codex started beneath an `agy` process is refused an identity for the same
-reason: its variables may have come down through `agy`.
+identity, so one a launcher left behind cannot name the session. A Claude,
+Codex or second `agy` started beneath an `agy` process is refused an identity
+for the same reason: its variables may have come down through `agy`, and an
+`agy` process's tree is one session.
 
 ## Presence gating
 

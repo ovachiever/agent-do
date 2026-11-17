@@ -19,10 +19,14 @@ What it does, in order:
    Manna accepts the bind because this hook runs where `agy` runs its hooks:
    in the `agy` process's own session. A command the agent runs is started
    in a session of its own and is refused, so running this script as a tool
-   binds nothing. One process binds one conversation: when an event names a
-   second one (a subagent, `/new`, a side question), Manna records the
-   conflict and gives nobody an identity beneath that process until the
-   conversation is resumed in a process of its own.
+   binds nothing. Manna also requires the process above to be the signed
+   Antigravity CLI holding that conversation's presence lock, so a subagent's
+   event, which names a conversation the process only hosts, binds nothing
+   and costs the session nothing. One process binds one conversation: when
+   it comes to run a second one itself (`/new`, `/resume`), Manna records
+   the conflict and gives nobody an identity beneath that process until the
+   conversation is resumed in a process of its own. A conversation still
+   bound to another running process is not taken a second time.
 2. Registers coord presence the first time a process is bound to a
    conversation (and on every SessionStart), in projects that already use
    coord.

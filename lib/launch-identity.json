@@ -118,10 +118,12 @@
       "carried_by": "process: agy's own hook binds the conversation to the agy process (pid and start time) through `manna identity --bind-hook antigravity`; every call under that process resolves it by ancestry and reads no identity from the environment",
       "binds": "only a process agy started as a hook, for the conversation that agy process is itself running. A hook nominates a conversation; what the kernel says about the agy process decides",
       "bound_when": [
+        "the agy process was not itself started beneath another agy process",
         "the caller shares the agy process's POSIX session (it is a hook, not a command)",
         "the code that process runs satisfies code_requirement, read from the kernel's record of the process (macOS; elsewhere nothing binds)",
         "that process holds Antigravity's presence lock for the named conversation open: <app data dir>/presence/<conversation id>.lock",
-        "the process has taken no other conversation"
+        "the process has taken no other conversation",
+        "no other running agy process is bound to the conversation: a resume takes it once the earlier process has ended"
       ],
       "code_requirement": "identifier \"cli\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"",
       "trust_record": "$AGENT_DO_HOME/manna/host-runtimes.json: {\"antigravity\": {\"code_requirement\": optional, \"app_data_dir\": the Antigravity CLI's state directory}}; written by ./install.sh --antigravity, kept beside the session identity key",
@@ -162,9 +164,9 @@
         "unbound": "agy is the nearest runtime and no hook has bound it: Manna refuses with exit 2 and names the hook; coord keys a session to the agy process that holds no Manna identity",
         "conflict": "this one process came to run two conversations: Manna and coord refuse with exit 2 for every command beneath it, whichever conversation it belongs to",
         "mismatch": "the process is bound to one conversation and this command's ANTIGRAVITY_CONVERSATION_ID names another: Manna and coord refuse with exit 2 for that command and change nothing",
-        "nested": "another runtime (claude, codex) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there",
+        "nested": "another runtime (claude, codex, or another agy) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there, and such an agy binds nothing",
         "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord refuse with exit 2",
-        "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane, as under every runtime"
+        "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane, as under every runtime. Beneath agy it is only ever itself: coord refuses a pinned caller that names a coord session bound to another Manna proof"
       }
     }
   }

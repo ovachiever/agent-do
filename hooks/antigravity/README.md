@@ -8,12 +8,13 @@ Claude Code and Codex put a session id in the environment of every shell they ru
 
 ## What makes a bind count
 
-The hook only nominates a conversation. Manna takes it when the kernel agrees on four things, and refuses otherwise:
+The hook only nominates a conversation. Manna takes it when these hold, and refuses otherwise:
 
 1. The caller is a hook: it runs in the `agy` process's own session. `agy` starts every tool command in a session of its own, so running this hook (or the bind) as a command binds nothing.
 2. The process above it is the signed Antigravity CLI, not merely something named `agy`.
 3. That process holds Antigravity's presence lock for the named conversation, so it is really running it. A hook cannot name a conversation its own process is not running.
 4. The process has taken no other conversation. A second one it really runs marks it conflicted, and nobody is identified beneath it until the conversation is resumed in a process of its own. A conversation it merely hosts (a subagent) is never taken and changes nothing.
+5. No other running `agy` process is bound to the conversation, and the `agy` process was not itself started beneath another one. A resume takes a conversation once the earlier process has ended; an `agy` an agent starts from its own tools binds nothing.
 
 The contract, including what a launcher must clear and how `agy` must be started, is in [docs/LAUNCH-IDENTITY.md](../../docs/LAUNCH-IDENTITY.md).
 
@@ -77,4 +78,4 @@ agent-do manna identity --json  # label, proof, how it was resolved, and a host 
 AGENT_DO_ANTIGRAVITY_HOOK_LOG=/tmp/agy-hook.log agy   # one line per hook run: event, conversation, bound or why not
 ```
 
-The trace records event names, the conversation id and outcomes. When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `not-genuine`, `not-this-process`, `conflict`, `unavailable`, `payload`). It never records the prompt or a tool's arguments.
+The trace records event names, the conversation id and outcomes. When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `conflict`, `unavailable`, `payload`). It never records the prompt or a tool's arguments.

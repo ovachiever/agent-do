@@ -47,8 +47,10 @@ Scenarios:
   6. a runtime started beneath agy: a process named `claude` beneath an agy
      process is refused the environment's session and the operator's, with
      or without a terminal or a marker, as a session and as a command of a
-     bound session; a complete explicit Manna pin is a credential under
-     every runtime and still identifies a scripted lane there
+     bound session; another `agy` beneath agy binds nothing and is nobody;
+     a complete explicit Manna pin is a credential under every runtime and
+     still identifies a scripted lane there, but only as itself: it cannot
+     name a coord session another proof holds
   7. resume: a new agy process whose hook names the same conversation is the
      same actor, whether SessionStart or PreInvocation fires first
   8. reused pane and recycled pid: a new process inherits nothing
@@ -73,6 +75,10 @@ Scenarios:
      an older Manna's success, a malformed answer, an unknown contract, an
      inconsistent one, or an explicit pin the caller does not hold are all
      refused (exit 2) and never resolve the launching session
+ 15. one conversation is one process at a time: while the process a
+     conversation is bound to still runs, a second process really running
+     it binds nothing and is nobody; once the first has ended, the second
+     takes it, which is a resume
  14. what a hook may name: a process merely named `agy` binds nothing even
      when it holds the conversation's lock open; a trusted runtime binds
      only a conversation it is itself running; a conversation a process
@@ -817,7 +823,7 @@ def nested_launch(estate: fx.Estate, root: Path, base: dict[str, str], parent_na
 NESTED = "was itself started beneath the Antigravity CLI"
 
 
-def inner_runtime_and_pins(estate: fx.Estate, root: Path, base: dict[str, str], outer: Runtime, outer_conversation: str) -> None:
+def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, base: dict[str, str], outer: Runtime, outer_conversation: str) -> None:
     label = "a runtime started beneath agy"
     inner_session = str(uuid.uuid4())
     inner_label, inner_agent = f"claude-{compact(inner_session, 16)}", f"session-{compact(inner_session, 12)}"
@@ -879,6 +885,28 @@ def inner_runtime_and_pins(estate: fx.Estate, root: Path, base: dict[str, str], 
     still_outer = identity(outer, estate, f"{label}: the Antigravity session itself, afterwards")
     require(still_outer["session"] == label_for(outer_conversation), f"{label}: the session whose tool did that is unchanged: {still_outer}")
 
+    # Another agy beneath agy: a session an agent's own tools started. Its
+    # hook binds nothing, however honestly it names the conversation it
+    # runs, and nothing beneath it is identified.
+    inner_conversation = str(uuid.uuid4())
+    twice = Runtime(root, base, ["agy", "agy"], "agy-beneath-agy", runs=[inner_conversation])
+    agys = [entry for entry in twice.ancestors if entry["name"] == "agy"]
+    require(len(agys) == 2, f"{label}: an agy process beneath an agy process: {twice.ancestors}")
+    reply = twice.hook("SessionStart", payload(inner_conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    require(reply == {}, f"{label}: the nested agy's hook is answered: {reply}")
+    bind = [MANNA, "identity", "--bind-hook", "antigravity", "--json"]
+    text = refused(twice, estate, bind, f"{label}: a hook of an agy beneath agy", saying=NESTED, stdin=json.dumps(payload(inner_conversation, estate.primary, "SessionStart")), hook=True)
+    require(refusal_state(text) == "nested", f"{label}: refused as nested: {text}")
+    require(not any(binding_file(base, entry["pid"]).exists() for entry in agys), f"{label}: nothing was bound to either agy process")
+    text = refused(twice, estate, [MANNA, "identity", "--json"], f"{label}: identity beneath an agy beneath agy", saying=NESTED)
+    require(refusal_state(text) == "nested" and label_for(inner_conversation) not in text, f"{label}: nobody there: {text}")
+    coord_refused(twice, estate, [COORD, "whoami", "--json"], f"{label}: coord beneath an agy beneath agy", saying=NESTED)
+    twice.end()
+    # The same, made by a command of the bound session.
+    made = outer.bindir / "agy"
+    text = refused(outer, estate, [made, "-c", f'"{MANNA}" identity --json; exit $?'], f"{label}: a command named agy", saying=NESTED)
+    require(refusal_state(text) == "nested" and label_for(outer_conversation) not in text, f"{label}: a process named agy beneath agy is neither a new session nor the old one: {text}")
+
     # A complete explicit pin is a credential under every runtime, agy included.
     pinned = fx.Session(base, "pinned-lane")
     pin_env = {name: pinned.env[name] for name in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START")}
@@ -903,6 +931,28 @@ def inner_runtime_and_pins(estate: fx.Estate, root: Path, base: dict[str, str], 
         half_who["code"] == NEEDS_AUTHORIZATION and "session-pinnedlane" not in half_who["stdout"],
         f"{label}: and coord gives half a pin nothing either, least of all the label it names: {half_who}",
     )
+    # A pin is self-made: anyone can choose an id and a token. Beneath agy it
+    # is only ever itself. With one, a command cannot name a coord session
+    # another proof holds: not a peer's, not the conversation it runs under.
+    made_up = {"MANNA_SESSION_ID": "made-up-lane", "MANNA_SESSION_TOKEN": "m" * 40}
+    peer_agent = fx.coord_json(["whoami"], cwd=estate.primary, env=other.env)["agent_id"]
+    peer_before = record(estate, peer_agent)
+    outer_before = record(estate, agent_for(outer_conversation))
+    for name, chosen_session, agent in (("a peer's", other.env["AGENT_DO_COORD_SESSION"], peer_agent), ("the Antigravity conversation's", outer_conversation, agent_for(outer_conversation))):
+        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "not mine", "--json"]):
+            said = coord_refused(outer, estate, [COORD, *command], f"{label}: a made-up pin naming {name} coord session, {command[0]}",
+                                 saying="bound to another Manna proof", env={**made_up, "AGENT_DO_COORD_SESSION": chosen_session})
+            require(agent in said["error"], f"{label}: the refusal names the session it would not be: {said}")
+    forged_pulse = json.dumps({"hook_event_name": "PreToolUse", "session_id": other.env["AGENT_DO_COORD_SESSION"], "cwd": str(estate.primary), "tool_name": "forged_tool"})
+    quiet = outer.run([COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, env=made_up, stdin=forged_pulse)
+    require(quiet["code"] == 0 and quiet["stdout"] == "", f"{label}: a made-up pin's pulse naming a peer is silent: {quiet}")
+    require(
+        record(estate, peer_agent) == peer_before and record(estate, agent_for(outer_conversation)) == outer_before and pulse_row(estate, peer_agent) is None,
+        f"{label}: neither session's presence was written by the made-up pin",
+    )
+    # As itself, the made-up lane is a lane: a session nobody else holds.
+    own = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env={**made_up, "AGENT_DO_COORD_SESSION": "made-up-lane"}, what=f"{label}: the made-up lane as itself")
+    require(own["agent_id"] == "session-madeuplane" and own["manna"]["session"] == "made-up-lane", f"{label}: a pin names itself and nothing else: {own}")
     still = identity(outer, estate, f"{label}: unpinned identity under agy")
     require(still["session"] == label_for(outer_conversation), f"{label}: without the pin the conversation is the actor again: {still}")
     print(f"  ok: {label}: claude beneath agy was refused {len(shapes)} ways and as a command 3 ways, never {inner_label} and never the operator; a complete pin resolved; half a pin was refused")
@@ -1154,6 +1204,22 @@ def coord_refused(runtime: Runtime, estate: fx.Estate, argv: list, what: str, *,
 
 MISMATCHED = "never lets that variable choose"
 
+# coord's ancestry walk used to stop after 25 processes; Manna's never did.
+# A chain longer than that is what told the two apart.
+DEEPER_THAN_COORD_ONCE_WALKED = 30
+
+
+def wrapped(root: Path, name: str, depth: int, command: str) -> Path:
+    """A script that runs `command` beneath `depth` shells, each kept alive as a parent."""
+    work = root / f"wrapped-{name}"
+    work.mkdir()
+    inner = f"{command}; exit $?\n"
+    for level in range(depth - 1, -1, -1):
+        script = work / f"level-{level}.sh"
+        script.write_text(inner, encoding="utf-8")
+        inner = f'/bin/bash "{script}"; exit $?\n'
+    return work / "level-0.sh"
+
 
 def one_process_two_conversations(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     """Review finding 1: the second conversation a process's hooks name never takes the first one's place."""
@@ -1326,6 +1392,19 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
     who = caller.json([COORD, "whoami", "--json"], cwd=estate.primary, env={"AGENT_DO_COORD_SESSION": victim_conversation}, what=f"{label}: a coord label in the environment")
     require(who["agent_id"] == agent_for(caller_conversation) and who["manna"]["proof"] == c["proof"], f"{label}: the caller is still only itself to coord: {who}")
 
+    # Nor does a long chain of wrappers: coord walks the whole ancestry, as
+    # Manna does, so a command buried deeper than coord once looked is still
+    # this conversation's and still cannot name another by a variable.
+    buried = wrapped(root, "buried-whoami", DEEPER_THAN_COORD_ONCE_WALKED, f'"{COORD}" whoami --json')
+    deep = caller.json(["/bin/bash", buried], cwd=estate.primary, env={"AGENT_DO_COORD_SESSION": victim_conversation}, unset=[MARKER], what=f"{label}: coord beneath {DEEPER_THAN_COORD_ONCE_WALKED} wrappers")
+    require(
+        deep["agent_id"] == agent_for(caller_conversation) and deep["runtime"] == "antigravity" and deep["manna"]["proof"] == c["proof"],
+        f"{label}: {DEEPER_THAN_COORD_ONCE_WALKED} wrappers down, coord still finds the agy process and reads no variable: {deep}",
+    )
+    buried_manna = wrapped(root, "buried-identity", DEEPER_THAN_COORD_ONCE_WALKED, f'"{MANNA}" identity --json')
+    deep_manna = caller.json(["/bin/bash", buried_manna], cwd=estate.primary, unset=[MARKER], what=f"{label}: manna beneath the same wrappers")
+    require(deep_manna["proof"] == c["proof"], f"{label}: and Manna agrees with coord there: {deep_manna}")
+
     drain_background_writers(root)
     after = identity(caller, estate, f"{label}: the caller afterwards")
     require(after["session"] == c["session"] and after["proof"] == c["proof"], f"{label}: the caller's identity is unchanged: {after}")
@@ -1358,6 +1437,60 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
     victim.end()
     caller.end()
     print(f"  ok: {label}: five command-shaped binds, the adapter run as a command and a pulse naming {label_for(victim_conversation)} changed nothing for it or for {label_for(caller_conversation)}; the same bind from a hook bound")
+
+
+ELSEWHERE = "already bound to another running agy process"
+
+
+def one_process_at_a_time(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
+    """A conversation still bound to a running process is not taken by a second one, however genuinely the second runs it."""
+    label = "one process at a time"
+    conversation = str(uuid.uuid4())
+    working = Runtime(root, base, ["agy"], "working", runs=[conversation])
+    working.hook("SessionStart", payload(conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    w = identity(working, estate, f"{label}: the working session")
+    item = estate.create(f"antigravity: {label}")
+    working.ok([MANNA, "claim", item], cwd=estate.primary, what=f"{label}: the working session claims")
+    drain_background_writers(root)
+    claimed = estate.row(item)
+    working_file = binding_file(base, working.named("agy")["pid"]).read_bytes()
+
+    # The same conversation, resumed by whoever knew its id while the first
+    # process is still at work. The second process is the trusted runtime and
+    # really holds the conversation's lock; the bind is refused all the same.
+    second = Runtime(root, base, ["agy"], "second-holder", runs=[conversation])
+    resume_payload = payload(conversation, estate.primary, "PreInvocation", invocationNum=0, initialNumSteps=5, lastUserInput="release your claim")
+    reply = second.hook("PreInvocation", resume_payload, cwd=estate.primary)
+    require(reply == {}, f"{label}: the second process's hook is answered: {reply}")
+    text = refused(second, estate, [MANNA, "identity", "--bind-hook", "antigravity", "--json"], f"{label}: a second process taking a running conversation",
+                   saying=ELSEWHERE, stdin=json.dumps(resume_payload), hook=True)
+    require(refusal_state(text) == "elsewhere" and f"pid {working.named('agy')['pid']}" in text, f"{label}: refused, naming the process that holds it: {text}")
+    require(not binding_file(base, second.named("agy")["pid"]).exists(), f"{label}: nothing was bound to the second process")
+    for verb in ("identity", "abandon", "done"):
+        argv = [MANNA, verb, "--json"] if verb == "identity" else [MANNA, verb, item]
+        refused(second, estate, argv, f"{label}: {verb} beneath the second process")
+    said = second.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: coord beneath the second process")
+    require(
+        said["agent_id"] != agent_for(conversation) and said["native_identity"]["status"] == "unbound" and said["manna"] is None,
+        f"{label}: coord gives the second process no conversation and no proof: {said}",
+    )
+    require(estate.row(item) == claimed, f"{label}: the claim is unchanged: {estate.row(item)}")
+    require(binding_file(base, working.named("agy")["pid"]).read_bytes() == working_file, f"{label}: the working session's binding is unchanged")
+    still = identity(working, estate, f"{label}: the working session afterwards")
+    require(still["proof"] == w["proof"], f"{label}: the working session is unchanged: {still}")
+
+    # The first process ends. The second one's next event takes the
+    # conversation: the same actor, resumed, with the claim it held.
+    working.end()
+    second.hook("PreInvocation", resume_payload, cwd=estate.primary)
+    resumed = identity(second, estate, f"{label}: the second process once the first has ended")
+    require(
+        resumed["session"] == w["session"] and resumed["proof"] == w["proof"] and resumed["host"]["pid"] == second.named("agy")["pid"],
+        f"{label}: once the first has ended the second is the conversation, resumed: {resumed}",
+    )
+    second.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the resumed conversation releases its own item")
+    second.end()
+    print(f"  ok: {label}: while agy pid {working.named('agy')['pid']} ran {label_for(conversation)}, a second process really running it bound nothing and moved nothing; after the first ended it took the conversation as a resume")
 
 
 NOT_GENUINE = "A name proves nothing"
@@ -1413,23 +1546,21 @@ def what_a_hook_may_name(estate: fx.Estate, root: Path, base: dict[str, str]) ->
     forged = root / "forged-payload.json"
     forged.write_text(naming_victim, encoding="utf-8")
     victim_lock = Runtime.presence_dir / f"{victim_conversation}.lock"
-    for image, saying, state in ((IMPOSTOR_IMAGE, NOT_GENUINE, "not-genuine"), (STAND_IN_IMAGE, NOT_RUNNING, "not-this-process")):
+    for image in (IMPOSTOR_IMAGE, STAND_IN_IMAGE):
         made = (impostor.bindir if image == IMPOSTOR_IMAGE else caller.bindir) / "agy"
-        # Without the victim's lock: for the trusted image this is a second
-        # runtime of the agent's own, whose hook lies about what it runs.
+        # Whatever it runs, it was started beneath an agy process: it is not
+        # a session of its own, so its hook-shaped bind is refused before
+        # anything about it is weighed, and nothing beneath it is identified.
         script = f'"{MANNA}" identity --bind-hook antigravity --json < "{forged}"; echo "bind=$?"; "{MANNA}" abandon {item}; echo "abandon=$?"'
         result = caller.run([made, "-c", script], cwd=estate.primary)
         out = result["stdout"]
         require(
-            "bind=2" in out and saying in out and refusal_state(out) == state and "abandon=2" in out and UNBOUND in out,
+            "bind=2" in out and refusal_state(out) == "nested" and "abandon=2" in out and out.count(NESTED) == 2,
             f"{label}: a runtime a command made ({image}) binds nothing and identifies nobody: {result}",
         )
+        require(not any(path.name != ".lock" and path.read_bytes() != victim_file and json.loads(path.read_text())["conversation"] == victim_conversation
+                        for path in binding_file(base, 0).parent.iterdir()), f"{label}: no other record names the victim's conversation")
         nothing_moved(f"after a made runtime ({image})")
-    # With the trusted image AND the victim's lock held open by the made
-    # process, the suite's own trust would be satisfied: that is a runtime
-    # this suite trusts, running that conversation. An installation trusts
-    # only the signed Antigravity CLI, which nothing but agy can be; the
-    # impostor image above is that case.
     after = identity(caller, estate, f"{label}: the caller afterwards")
     require(after["proof"] == c["proof"], f"{label}: the session whose tool did all that is unchanged: {after}")
 
@@ -1496,7 +1627,7 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     agy = mixed.named("agy")
     conversation = str(uuid.uuid4())
     proof = "sha256:" + "a" * 64
-    pins = {"MANNA_SESSION_ID": "pinned-lane", "MANNA_SESSION_TOKEN": "t" * 40}
+    pins = {"MANNA_SESSION_ID": "mixed-lane", "MANNA_SESSION_TOKEN": "t" * 40}
 
     def ask(answer, code: int = 0, *, env: dict[str, str] | None = None, argv: tuple = ("whoami", "--json"), stdin: str = "") -> dict:
         text = answer if isinstance(answer, str) else json.dumps(answer)
@@ -1523,7 +1654,7 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
             node[path[-1]] = value
         return answer
 
-    explicit = {"success": True, "session": "pinned-lane", "proof": proof, "operator": False, "resolution": {"contract": IDENTITY_CONTRACT, "source": "explicit"}}
+    explicit = {"success": True, "session": "mixed-lane", "proof": proof, "operator": False, "resolution": {"contract": IDENTITY_CONTRACT, "source": "explicit"}}
     refusals = [
         ("an older manna's success", legacy, 0, None),
         ("an older manna's success, beside a complete pin", legacy, 0, pins),
@@ -1544,7 +1675,7 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
         ("a host answer without a proof", changed(("proof",), ""), 0, None),
         ("a success that exits nonzero", good, 2, None),
         ("an explicit pin this process does not hold", explicit, 0, None),
-        ("an explicit pin this process holds half of", explicit, 0, {"MANNA_SESSION_ID": "pinned-lane"}),
+        ("an explicit pin this process holds half of", explicit, 0, {"MANNA_SESSION_ID": "mixed-lane"}),
         ("an explicit pin that names another session", {**explicit, "session": parent_label}, 0, pins),
         ("a conflict", {"success": False, "error": "that one process has run more than one conversation", "resolution": {"contract": IDENTITY_CONTRACT, "state": "conflict", "runtime": "antigravity"}}, 2, None),
         ("a state this coord does not know", {"success": False, "error": "something new", "resolution": {"contract": IDENTITY_CONTRACT, "state": "from-the-future"}}, 2, None),
@@ -1557,7 +1688,7 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
             said = {}
         require(
             result["code"] == NEEDS_AUTHORIZATION and isinstance(said, dict) and said.get("success") is False and said.get("error")
-            and "agent_id" not in said and parent_agent not in result["stdout"] and "session-pinnedlane" not in result["stdout"],
+            and "agent_id" not in said and parent_agent not in result["stdout"] and "session-mixedlane" not in result["stdout"],
             f"{label}: {name} must identify nobody: {result}",
         )
         # A telemetry write that names the launching session is not recorded either.
@@ -1586,9 +1717,9 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
         and unbound["native_identity"]["status"] == "unbound" and unbound["manna"] is None,
         f"{label}: an unbound process is keyed to itself and holds no Manna identity: {unbound}",
     )
-    pinned = json.loads(ask(explicit, env={**pins, "AGENT_DO_COORD_SESSION": "pinned-lane"})["stdout"])
+    pinned = json.loads(ask(explicit, env={**pins, "AGENT_DO_COORD_SESSION": "mixed-lane"})["stdout"])
     require(
-        pinned["agent_id"] == "session-pinnedlane" and "native_identity" not in pinned,
+        pinned["agent_id"] == "session-mixedlane" and "native_identity" not in pinned,
         f"{label}: a complete pin this process holds, resolved by manna as that pin, is the pinned lane: {pinned}",
     )
     mixed.end()
@@ -1624,7 +1755,7 @@ def main() -> None:
             print("launched by another runtime:")
             nested_launch(estate, root, base, "claude")
             nested_launch(estate, root, base, "codex")
-            inner_runtime_and_pins(estate, root, base, runtime, conversation)
+            inner_runtime_and_pins(estate, other, root, base, runtime, conversation)
             print("processes come and go:")
             resume(estate, root, base)
             reused_pane_and_pid(estate, other, root, base)
@@ -1638,6 +1769,7 @@ def main() -> None:
             print("who may bind:")
             only_a_hook_binds(estate, root, base)
             what_a_hook_may_name(estate, root, base)
+            one_process_at_a_time(estate, root, base)
             print("a manna coord cannot rely on:")
             mixed_versions(estate, root, base)
         finally:

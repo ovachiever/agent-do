@@ -170,8 +170,8 @@ struct IdentityData {
 /// `state` is one of `unbound`, `conflict`, `mismatch`, `nested`,
 /// `unverified` (beneath a host-bound runtime, named in `runtime`),
 /// `half-pinned`, `invalid-pin`, `unpinned` or `error`; a refused bind adds
-/// `not-a-hook`, `not-genuine`, `not-this-process`, `unavailable`, `payload`
-/// and `runtime`.
+/// `not-a-hook`, `not-genuine`, `not-this-process`, `elsewhere`,
+/// `unavailable`, `payload` and `runtime`.
 #[derive(Serialize)]
 struct ResolutionData {
     contract: &'static str,
