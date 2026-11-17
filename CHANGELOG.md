@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `design`: connect HTML-first briefs, optional image direction, frozen baseline/reference assets, linked verbatim-feedback rounds and local interactive prototypes with real browser behavior/state checks. Keep local-only review and explicit owner selection. (Manna: mn-f6b537)
+
+- Design briefs support complete narrative image prompts, frozen PNG/JPEG reference inputs, explicit model pins and verified protected-pixel regions. Reference rounds use the Image API edit endpoint; original model images and preservation receipts remain separate from composed review candidates. (mn-fd9577)
+
 - Design ballots now start a persistent local review server and open the default browser automatically. Notes and explicit selections are saved locally, all comparison parts remain required, and private round files are never served. `--no-open` prints the URL; `--prepare-only` remains headless. External Artifact publishing, peer handoff and receipt imports are forbidden and removed; local review has no external publishing-size cap. (mn-fd9577)
 
 - Design image authority now selects the latest catalogued Sunburst generation (currently GPT Image 2.6) even when an older catalog entry retains "most capable" wording. Quality parsing recognizes the guide's explicit family-level maximum settings and refuses undocumented generations. (mn-fd9577)

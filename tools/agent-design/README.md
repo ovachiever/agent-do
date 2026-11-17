@@ -1,21 +1,56 @@
 # agent-do design
 
-Image-first design rounds. The owner supplies copy and facts, chooses images, and rules on finished pages. This tool measures and verifies; it does not compute taste.
+A connected local design loop. Freeze the brief, optionally explore images, build working HTML alternatives, review them in a browser, and refine from the owner’s recorded feedback. Images supply direction, not completion. Mechanical checks never compute taste or approve a design.
 
-Implementation order: polish, brief, imagine, measure, reproduce, ballot. The approved amendments are recorded under `.handoff/image-first-design/`. Retired tools are not dependencies.
+## The complete loop
+
+```bash
+# Start directly in HTML. No image generation is required.
+agent-do design brief --copy approved.md --facts facts.json --round .dev/design/r1
+agent-do design reproduce --round .dev/design/r1 --candidates 3
+agent-do design ballot pages --round .dev/design/r1
+# Save notes and explicit selections in the local browser.
+agent-do design brief --from-round .dev/design/r1 --round .dev/design/r2
+agent-do design reproduce --round .dev/design/r2 --candidates 3
+agent-do design ballot pages --round .dev/design/r2
+```
+
+Use `brief --start images` when visual exploration would help, then `imagine`, `ballot images`, and the owner's selection. `reproduce` receives the actual selected image bytes and exact notes; `measure` is optional supporting evidence. To revise after rejecting all images, start a linked HTML round. Notes-only reviews can also seed a new round, without inventing a selection. `--feedback notes.md` adds explicit instructions from outside the local review. Copy and facts are inherited unless replaced explicitly; prior rounds remain immutable.
+
+The optional `design` object in facts records the product brief, behavior and change boundaries:
+
+```json
+{
+  "design": {
+    "brief": "Refine the project sidebar of an existing desktop app.",
+    "behavior": ["Existing sorting and session selection stay the same."],
+    "may_change": ["Typography, controls, spacing and surface treatment."],
+    "must_keep": ["The terminal and its behavior."],
+    "direction": "A coherent native desktop interface, not a palette swap.",
+    "baseline_image": "current.png",
+    "direction_images": [{"path": "chosen.png", "note": "Keep the toolbar treatment, not the colors."}],
+    "interactive": true,
+    "interactions": [{"action": "click", "selector": "#expand", "expect": {"selector": "#children", "visible": true}}]
+  }
+}
+```
+
+`baseline_image` and `direction_images` are optional PNG/JPEG files, frozen by bytes with the brief. A baseline is shown separately in the comparison, never as a candidate vote. Externally chosen images need no generated-image ballot. Linked rounds carry the actual reviewed images, prior HTML/renders, blind-label-to-candidate mapping, selections and verbatim notes, including rejected sources clearly labeled as not selected. The builder must retain prior liked decisions and honor newer feedback where it changes them. This preserves evidence; it does not automatically infer a taste rule or claim visual consistency has been proven.
+
+Interactive mockups use self-contained inline scripts and native controls, served for checks under an isolated origin with a sandbox and restrictive content policy. No live backend, external scripts or network requests. The review embeds the same audited page in an opaque `allow-scripts` sandbox, without same-origin privileges. Interaction checks use real browser `click` or `fill` actions and explicit `text`, `value` or `visible` expectations; every resulting state is checked for copy/facts, wrapping, clipping, alignment and overflow at every declared viewport. Declare labels that appear only in conditional states as `required: false`; they still require exact content whenever shown. An interactive brief without behavior checks refuses. Passing these checks proves only the declared states, not every possible interaction or aesthetic quality.
 
 ## Brief and round records
 
 ```bash
-agent-do design brief --copy approved.md --facts facts.json --round .dev/design/new-surface --dry-run
-agent-do design brief --copy approved.md --facts facts.json --round .dev/design/new-surface
+agent-do design brief --copy approved.md --facts facts.json --start images --round .dev/design/new-surface --dry-run
+agent-do design brief --copy approved.md --facts facts.json --start images --round .dev/design/new-surface
 ```
 
 Facts use the node-tagged brief shape: `nodes` have stable IDs, roles and literal allowed text or structured `data`; `groups` describe content order; `frame` carries approved house tokens; `viewports` declares every required render size. Narrative lives only in the copy file; an empty copy file is valid for label-only dashboards. Source metadata, superseded sentences and forbidden examples are never an allowlist. Numeric data leaves receive stable fact IDs under their node. Supply source paths on nodes and provenance with measured house tokens.
 
-Each prompt contains the whole copy verbatim and all labels and facts once. Absolute source paths and the duplicate flattened verification index remain local. Both brief and imagine dry runs report actual compiled character counts and refuse prompts over the Images API maximum of 32,000 characters. Validation repeats before credential access and transport. Exact records a specific two-column composition and house tokens (an optional `exact_design` replaces those design choices). Half releases numeric geometry. Open releases the complete visual design while retaining all content. These are prompt directions, not layout-engine primitives or beauty rules.
+Each prompt contains the whole copy verbatim and all labels and facts once. Absolute source paths and the duplicate flattened verification index remain local. Both brief and imagine dry runs report actual compiled character counts and refuse prompts over the Images API maximum of 32,000 characters. Validation repeats before credential access and transport. The legacy exact prompt supplies a default composition and house tokens (an optional `exact_design` replaces those design choices). Authored `image_prompts` are preferable when the brief needs a specific art direction. Half releases numeric geometry. Open releases the complete visual design while retaining all content. These are prompt directions, not layout-engine primitives or beauty rules.
 
-Rounds freeze inputs and prompts by hash, retain every manifest revision, and use a process-held mutation lock. Stages advance from brief to images, image ballot, ruling, measurements, pages, page ballot and final ruling. Changed approved inputs require a new round. The copy checker reads rendered text boundaries, requires every paragraph once in order, rejects even short invented lines, and binds displayed figures to specific source facts.
+Rounds freeze inputs and prompts by hash, retain every manifest revision, and use a process-held mutation lock. HTML-first rounds go from brief to pages, page review and ruling. Optional image-first rounds insert images and image review; measurements can inform construction. A new linked round continues refinement without overwriting the previous one. Changed approved inputs require a new round. The copy checker reads rendered text boundaries, requires every paragraph once in order, rejects even short invented lines, and binds displayed figures to specific source facts.
 
 ## Imagine
 
@@ -23,6 +58,8 @@ Rounds freeze inputs and prompts by hash, retain every manifest revision, and us
 agent-do design imagine --round .dev/design/new-surface --dry-run
 agent-do design imagine --round .dev/design/new-surface --per-level 2
 ```
+
+For authored art direction, facts may include `image_prompts` with complete `exact`, `half` and `open` strings. These are frozen verbatim, with provider-length validation; no generic style restrictions or fact dump are appended. Put all visible-content and scope requirements in those narratives. Optional `reference_image` names a PNG/JPEG: its bytes are frozen before generation and sent through the Image API edit endpoint. `image_model` pins an explicit model and disables automatic availability fallback. Optional `preserve_regions` contains `[x,y,width,height]` source-pixel rectangles. With an existing ImageMagick installation, the tool copies those original pixels into the final canvas, verifies decoded RGBA equality, and retains the untouched model output and a preservation receipt. Rectangles must fit both reference and requested output. No dependency is installed automatically.
 
 Each invocation refreshes OpenAI's official model catalog, selected model page and image guide through `agent-do context`. For images it selects the latest numbered Sunburst alias in the catalog, rather than relying on an older entry retaining the words "most capable". Text selection still requires one uniquely described most capable model. It uses maximum published quality and the largest supported raster matching the first viewport aspect ratio, and freezes the source documents. Unreadable or ambiguous capability changes are reported, never replaced by guessed defaults. New briefs default to `framing: "viewport"`; use `framing: "scroll"` for a complete portrait scrolling page. Frozen legacy contracts without a framing field keep their original portrait behavior. `--size` accepts any supported dimensions for viewport briefs. Only an explicit model-availability error permits `gpt-image-2`; auth, rate-limit and server errors stop with their receipts.
 
@@ -46,9 +83,9 @@ agent-do design reproduce --round .dev/design/new-surface --dry-run
 agent-do design reproduce --round .dev/design/new-surface
 ```
 
-One isolated vision-capable frontend builder receives each selected image, observations and frozen content contract. The current strongest text model is looked up, uses maximum supported reasoning and the full published output allowance, and writes ordinary HTML/CSS/inline SVG. There is no design grammar or aesthetic score. Builders see their prior page, actual renders and independently measured failures on repair. Repairs have no iteration limit. Network failures retain their evidence and stop safely; they never select a weaker model.
+An isolated vision-capable frontend builder receives the frozen brief, actual visual references, exact human feedback and prior pages. HTML-first defaults to three alternatives; image-first defaults to one per selected image. `--candidates N` sets a frozen count for either path. The current strongest text model is looked up, uses maximum supported reasoning and the full published output allowance, and writes ordinary HTML/CSS/inline SVG. There is no universal style grammar or aesthetic score. The brief controls icons, materials, typography and other visual choices. Builders see their prior page, actual renders and independently measured failures on repair. Repairs have no iteration limit. Network failures retain their evidence and stop safely; they never select a weaker model.
 
-This reproduction surface is inspectable static HTML with navigation, rather than executable app code. Scripts, frames, canvas, raster text and editable form values cannot stand in for auditable page content. Every viewport must pass the exact copy/fact checker and complete live polish before a page becomes a ballot candidate. Each attempt, implementation decision, audit, render and provider usage receipt is retained. A page ballot is still the owner's judgment; passing mechanical checks is not approval.
+By default reproduction creates inspectable HTML with navigation. `design.interactive` enables local prototype scripts and form controls with declared behavioral checks. Frames, canvas and rasterized text cannot replace auditable content. Mockups are not connected to production services. Every viewport must pass the exact copy/fact checker and complete live polish before a page becomes a ballot candidate. Each attempt, implementation decision, audit, render and provider usage receipt is retained. A page ballot is still the owner's judgment; passing mechanical checks is not approval.
 
 ## Local review only
 
@@ -76,10 +113,10 @@ The prepared HTML is a static export; its save button directs readers to the loc
 
 | Verb | Connect | Snapshot | Interact | Verify | Save |
 | --- | --- | --- | --- | --- | --- |
-| brief | Approved copy and node-tagged facts | Original bytes and hashes | Compile three prompts | Complete copy, IDs, order and viewports | Inputs, prompts, manifest |
+| brief | Content, behavior, boundaries and optional prior review | Source bytes, baseline and feedback lineage | Freeze HTML or image entry | Content, viewports, interactions and reference provenance | Inputs, optional prompts, context, manifest |
 | imagine | Refreshed official model authority and private creds | Request and capability evidence | Each requested image generation | PNG content, dimensions and request outcome | Images, errors, raw usage and provider receipts |
 | measure | Owner-selected images | Original pixels and sourced regions | Canvas samples and TSV OCR | Real bounds, confidence and unavailable fields | JSON measurements, OCR, SVG overlay |
-| reproduce | Image ruling, measurements and strongest text model | Isolated image/content packet | Frontend construction and uncapped repair | Independent copy, facts and live polish at every viewport | All attempts, final HTML, renders and usage |
+| reproduce | Brief, optional images, owner feedback and strongest text model | Isolated brief, visual and prior-page packet | Frontend construction and repair | Independent copy, facts, live polish and declared interactions at every viewport | All attempts, final HTML, state renders and usage |
 | ballot | Passing candidates and local review or saved local input | Shuffled key and immutable public payload | Serve/open local review or import saved input | Candidate identity, audits, local receipt, origin and explicit choices | Persistent preview or append-only ruling and unsealed key |
 | polish | Dedicated browse session | Actual viewport, fonts and rendered text | Read-only geometry measurement | Sourced/relative thresholds and coverage | Complete clean/findings/incomplete audit |
 

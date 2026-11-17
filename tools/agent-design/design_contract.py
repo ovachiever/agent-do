@@ -17,6 +17,28 @@ def digest(data):
 def compile_contract(copy, facts, source='facts.json'):
     if not isinstance(facts, dict) or not isinstance(facts.get('nodes'), list) or not facts['nodes']:
         raise DesignError('facts must use the approved node-tagged brief shape with a nonempty nodes array')
+    design=facts.get('design',{})
+    if not isinstance(design,dict):raise DesignError('design must be an object')
+    for key in ('brief','direction'):
+        if key in design and not isinstance(design[key],str):raise DesignError('design.'+key+' must be text')
+    for key in ('behavior','may_change','must_keep'):
+        if key in design and (not isinstance(design[key],list) or any(not isinstance(v,str) for v in design[key])):
+            raise DesignError('design.'+key+' must be a list of statements')
+    if 'interactive' in design and type(design['interactive'])!=bool:raise DesignError('design.interactive must be boolean')
+    interactions=design.get('interactions',[])
+    if not isinstance(interactions,list):raise DesignError('design.interactions must be a list')
+    for step in interactions:
+        if (not isinstance(step,dict) or step.get('action') not in ('click','fill') or
+                not isinstance(step.get('selector'),str) or not step['selector'] or
+                not isinstance(step.get('expect'),dict) or not step['expect'].get('selector') or
+                not set(step['expect']).intersection({'text','value','visible'})):
+            raise DesignError('each interaction needs click/fill, selector and an observable text/value/visible expectation')
+        if step['action']=='fill' and not isinstance(step.get('value'),str):raise DesignError('fill requires a string value')
+        if 'visible' in step['expect'] and type(step['expect']['visible'])!=bool:raise DesignError('visible expectation must be boolean')
+        if not isinstance(step['expect']['selector'],str):raise DesignError('expect.selector must be text')
+        for key in ('text','value'):
+            if key in step['expect'] and not isinstance(step['expect'][key],str):raise DesignError('expect.'+key+' must be text')
+    if design.get('interactive') and not interactions:raise DesignError('interactive mockups require declared interaction checks')
     paragraphs=[{'id':f'p{i+1}','text':text} for i,text in enumerate(re.split(r'\n\s*\n',copy.strip())) if text.strip()]
     whole=normalize(copy)
     nodes=[]; values={}; ids=set()
@@ -53,7 +75,9 @@ def compile_contract(copy, facts, source='facts.json'):
     return {'schema':1,'id':facts.get('id'),'title':facts.get('title') or facts.get('surface'),
             'copy_sha256':digest(copy),'paragraphs':paragraphs,'nodes':nodes,'facts':values,'groups':groups,
             'frame':facts.get('frame',{}),'viewports':views,'polish':facts.get('polish',{}),
-            'exact_design':facts.get('exact_design'),
+            'exact_design':facts.get('exact_design'),'design':design,
+            'image_prompts':facts.get('image_prompts'),'image_model':facts.get('image_model'),
+            'preserve_regions':facts.get('preserve_regions',[]),
             'content_order':[p['id'] for p in paragraphs],
             'source':source,'framing':facts.get('framing','viewport')}
 
@@ -72,6 +96,13 @@ def validate_prompts(compiled):
 
 
 def prompts(copy, contract):
+    authored=contract.get('image_prompts')
+    if authored is not None:
+        if (not isinstance(authored,dict) or set(authored)!={'exact','half','open'} or
+                any(not isinstance(v,str) or not v.strip() for v in authored.values())):
+            raise DesignError('image_prompts must contain nonempty exact, half and open narrative prompts')
+        validate_prompts(authored)
+        return authored
     # Provenance remains in the local contract. Send each display value once,
     # without filesystem paths or the duplicate flattened verification index.
     nodes=[{k:v for k,v in node.items() if k!='source'} for node in contract['nodes']]
@@ -88,12 +119,12 @@ def prompts(copy, contract):
              'and must not appear as page text. '
              + composition + 'All text must be sharp and spelled exactly as supplied. '
              'The intended product and content are specified below. A product name is plain text, never a decorative logo.\n\n')
-    laws=('No icons, gradients, stock imagery, device frames, decorative logos, mottos, taglines, or invented text. '
+    laws=('Choose graphics, icons, materials and typography to serve this particular brief. No invented text. '
           'No added sentences, captions, figures, or claims. Draw diagrams of the subject using only the supplied facts. '
           'If data for a quantitative plot is absent, show a nonquantitative mechanism supported by the supplied content. '
           'Include every approved paragraph verbatim, once, in its given order, and every supplied label and factual display. '
           'Nothing may be omitted to fit the image.\n\n')
-    frozen=('APPROVED COPY, VERBATIM\n<approved-copy>\n'+copy+'\n</approved-copy>\n\n'
+    frozen=('DESIGN BRIEF AND BOUNDARIES\n'+json.dumps({k:v for k,v in contract.get('design',{}).items() if k not in ('baseline_image','direction_images')},ensure_ascii=False)+'\nAPPROVED COPY, VERBATIM\n<approved-copy>\n'+copy+'\n</approved-copy>\n\n'
             'FACTS AND LABELS (identifiers and source paths are metadata, not visible copy)\n'+content+'\n')
     layout=(contract.get('exact_design') or
             ('Use the supplied viewport as a dashboard canvas. Arrange navigation, controls, summaries and repeated data groups in a clear grid. Use only the supplied labels and values; do not add introductory prose.' if not contract['paragraphs'] else None) or

@@ -258,10 +258,17 @@ async function designPolish(config = {}) {
     const hash=[...new Uint8Array(bytes)].map(b=>b.toString(16).padStart(2,'0')).join('');
     if (hash===proof.sha256) verifiedFrames.push({selector:proof.selector,source_sha256:hash,audit_sha256:proof.audit_sha256,viewport:{width:proof.width,height:proof.height}});
   }
+  const inspectedControlValues=[];
+  const uninspectedControlValues=all.filter(e=>e.matches('input:not([type=hidden]),textarea') && (e.value || e.getAttribute('placeholder'))).filter(e=>{
+    const proof=(config.control_values || []).find(p=>typeof p.selector==='string' && e.matches(p.selector) && p.source && typeof p.value==='string' && e.value===p.value);
+    // A user-entered value is a verified interaction result, not page prose. Placeholders remain auditable content.
+    if (!proof || e.getAttribute('placeholder')) return true;
+    inspectedControlValues.push({selector:selector(e),value:e.value,expected:proof.value,source:proof.source});return false;
+  }).map(e=>selector(e));
   const coverage={text_runs:runs.length,svg_text_runs:runs.filter(r=>r.selector.includes('text')).length,fonts:document.fonts.status,font_failures:fontFailures,uninspected_frames:frames.length-verifiedFrames.length,independently_verified_frames:verifiedFrames,shadow_roots:all.filter(e=>e.shadowRoot).length,
     intentional_clamps:[...clamps].map(([el,control])=>({selector:selector(el),control:selector(control),axis:'y',source:'data-polish-clamp with a related enabled aria-expanded=false control'})),
     uninspected_generated_content:generated,uninspected_canvas:all.filter(e=>e.localName==='canvas').length,
-    uninspected_clipping:[...unsupportedClips],uninspected_control_values:all.filter(e=>e.matches('input:not([type=hidden]),textarea') && (e.value || e.getAttribute('placeholder'))).map(e=>selector(e))};
+    uninspected_clipping:[...unsupportedClips],uninspected_control_values:uninspectedControlValues,inspected_control_values:inspectedControlValues};
   const complete=fontFailures.length===0 && coverage.uninspected_frames===0 && coverage.shadow_roots===0 && generated.length===0 && coverage.uninspected_canvas===0 && coverage.uninspected_control_values.length===0 && unsupportedClips.size===0;
   return {schema:1,url:location.href,viewport:{width:innerWidth,height:innerHeight,device_pixel_ratio:devicePixelRatio},coverage,complete,
     clean:complete && Object.values(findings).every(a=>a.length===0),findings,runs,text:{rendered,copies,bindings},

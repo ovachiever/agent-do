@@ -1,4 +1,5 @@
 """Append-only stage receipts with a locked, replaceable manifest projection."""
+import base64
 from copy import deepcopy
 from datetime import datetime, timezone
 import fcntl
@@ -57,11 +58,23 @@ class Round:
         if self.lock:
             fcntl.flock(self.lock,fcntl.LOCK_UN);self.lock.close();self.lock=None
 
-    def initialize(self,copy,facts,source='facts.json',raw_facts=None):
+    def initialize(self,copy,facts,source='facts.json',raw_facts=None,reference_data=None,start=None,design_context=None):
         if self.state is not None:raise DesignError('round already initialized; use a new round for changed inputs')
         contract=compile_contract(copy,facts,source)
-        compiled=prompts(copy,contract) # Validate before writing an initialization intent.
-        intent={'copy':copy,'facts':facts,'source':source,'raw_facts':raw_facts}
+        if start not in (None,'html','images'):raise DesignError('start must be html or images')
+        compiled={} if start=='html' else prompts(copy,contract) # Validate before writing an initialization intent.
+        reference=None;mime=None
+        if facts.get('reference_image'):
+            if reference_data is None:
+                reference_data=base64.b64encode(Path(facts['reference_image']).expanduser().read_bytes()).decode()
+            reference=base64.b64decode(reference_data,validate=True)
+            mime='image/png' if reference.startswith(b'\x89PNG\r\n\x1a\n') else 'image/jpeg' if reference.startswith(b'\xff\xd8\xff') else None
+            if mime is None:raise DesignError('reference_image must be a PNG or JPEG')
+        intent={'copy':copy,'facts':facts,'source':source,'raw_facts':raw_facts,'reference_data':reference_data}
+        # Existing initialization intents without a reference remain replayable.
+        if reference_data is None:intent.pop('reference_data')
+        if start is not None:intent['start']=start
+        if design_context is not None:intent['design_context']=design_context
         marker=self.path/'initialization.json'
         if marker.exists():
             if json.loads(marker.read_text())!=intent:raise DesignError('interrupted brief inputs do not match the current inputs')
@@ -70,17 +83,21 @@ class Round:
             write_new(marker,intent);sync_directory(self.path)
         self.state={'schema':1,'id':self.path.name,'created_at':now(),'stage':'briefed','inputs':{},'images':[],'measurements':{},'pages':[],'ballots':{},'usage':[]}
         def preserve(path,data):
-            raw=(data if isinstance(data,str) else json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode()
+            raw=data if isinstance(data,bytes) else (data if isinstance(data,str) else json.dumps(data,ensure_ascii=False,indent=2)+'\n').encode()
             if path.exists():
                 if path.read_bytes()!=raw:raise DesignError('interrupted brief output changed: '+str(path))
                 return {'path':str(path.relative_to(self.path)),'sha256':digest(raw),'bytes':len(raw)}
             receipt=write_new(path,raw);receipt['path']=str(path.relative_to(self.path));return receipt
         for name,data in [('copy.md',copy),('facts.json',raw_facts if raw_facts is not None else facts),('contract.json',contract)]:
             self.state['inputs'][name]=preserve(self.path/'inputs'/name,data)
+        if reference is not None:
+            self.state['inputs']['reference-image']={**preserve(self.path/'inputs/reference-image',reference),'mime':mime}
+        if start is not None:self.state['start']=start
+        if design_context is not None:self.state['inputs']['design-context']=preserve(self.path/'inputs/design-context.json',design_context)
         self.state['prompts']={}
         for level,text in compiled.items():
             self.state['prompts'][level]=preserve(self.path/'prompts'/(level+'.txt'),text)
-        self.save('approved inputs compiled into three prompts')
+        self.save('approved brief and design sources frozen')
         return self.state
 
     def verify_inputs(self):
@@ -111,7 +128,8 @@ class Round:
 
     def transition(self,stage):
         old=self.state['stage']
-        if stage not in STAGES or STAGES.index(stage)!=STAGES.index(old)+1:raise DesignError('illegal stage transition: '+old+' -> '+stage)
+        html_entry=stage=='pages_ready' and (old=='images_ruled' or (old=='briefed' and self.state.get('start')=='html'))
+        if not html_entry and (stage not in STAGES or STAGES.index(stage)!=STAGES.index(old)+1):raise DesignError('illegal stage transition: '+old+' -> '+stage)
         self.state['stage']=stage;self.save('stage '+stage)
 
     def attempt(self,kind):

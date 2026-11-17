@@ -60,6 +60,35 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaises(DesignError):image_limits(guide,'gpt-image-2.7-sunburst')
         with self.assertRaises(DesignError):image_limits(GUIDE,'gpt-image-2.6-sunburst')
 
+    def test_authored_prompts_frozen_reference_and_pinned_model(self):
+        with tempfile.TemporaryDirectory(dir=TOOL.parents[1]/'.dev') as tmp:
+            root=Path(tmp);reference=root/'reference.png'
+            raw=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=')
+            reference.write_bytes(raw)
+            f={**facts(),'reference_image':str(reference),'image_model':'gpt-image-2.6-sunburst',
+               'image_prompts':{k:'Native sidebar direction '+k for k in ('exact','half','open')}}
+            with Round(root/'round',create=True) as r:
+                r.initialize('',f);reference.write_bytes(b'changed outside the frozen round')
+                self.assertEqual(r.resolve(r.state['prompts']['open']['path']).read_text(),f['image_prompts']['open'])
+                class Edited(FakeProvider):
+                    def post(self,endpoint,payload,folder):
+                        self_endpoint=endpoint
+                        assert self_endpoint=='images/edits'
+                        assert base64.b64decode(payload['images'][0]['image_url'].split(',')[1])==raw
+                        return super().post(endpoint,payload,folder)
+                def pinned(kind,model=None):
+                    return {**lookup(kind),'model':model or 'gpt-image-2.5-sunburst'}
+                provider=Edited(APIError(404,'model_not_found','fixture'))
+                with self.assertRaises(APIError):imagine(r,per_level=1,provider=provider,lookup=pinned)
+                self.assertEqual(len(provider.calls),1)
+                result=imagine(r,per_level=1,provider=Edited(),lookup=pinned)
+                self.assertEqual(len(result['images']),3)
+                self.assertTrue(all(i['model_requested']=='gpt-image-2.6-sunburst' for i in result['images']))
+            with Round(root/'round') as r:
+                r.resolve(r.state['inputs']['reference-image']['path']).write_bytes(b'changed')
+            with self.assertRaises(DesignError):
+                with Round(root/'round'):pass
+
     def test_strongest_models_not_speed_tiers(self):
         self.assertEqual(select_model(CATALOG,'image'),'gpt-image-2.5-sunburst')
         self.assertEqual(select_model(CATALOG,'text'),'gpt-6-astra')

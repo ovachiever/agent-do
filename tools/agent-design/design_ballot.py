@@ -63,11 +63,11 @@ def public_html(source):
     source=re.sub(r'<!--[\s\S]*?-->','',source)
     source=re.sub(r'<title\b[^>]*>[\s\S]*?</title>','<title>Candidate</title>',source,flags=re.I)
     def meta(match):
-        return match[0] if re.search(r'\bcharset\s*=|\bname\s*=\s*["\']viewport["\']',match[0],re.I) else ''
+        return match[0] if 'content-security-policy' in match[0].lower() or re.search(r'\bcharset\s*=|\bname\s*=\s*["\']viewport["\']',match[0],re.I) else ''
     return re.sub(r'<meta\b[^>]*>',meta,source,flags=re.I)
 
 
-def make_ballot(key,candidates):
+def make_ballot(key,candidates,baseline=None):
     head='''<!doctype html>
 <html lang="en"><head><title>Design ballot</title><script type="application/json" id="fb-state">{"feedback":{},"submitted_at":null}</script>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -78,6 +78,8 @@ textarea{box-sizing:border-box;display:block;width:100%;min-height:6em;backgroun
 footer{position:sticky;bottom:0;padding:1em;background:#171717;border-top:1px solid #777}button{font:inherit;padding:.5em 1em}#fb-status{margin-right:1em}</style></head><body>
 <main><h1>View each candidate and leave your ruling below.</h1>'''
     parts=[head]
+    if baseline:
+        parts.append('<section><h2>Current design (baseline, not a candidate)</h2><div class="candidate"><img alt="Current design baseline" src="data:'+baseline['mime']+';base64,'+baseline['data']+'"></div></section>')
     for candidate in candidates:
         label=candidate['label'];field=key+'-'+label
         if candidate['kind']=='images':
@@ -92,20 +94,20 @@ footer{position:sticky;bottom:0;padding:1em;background:#171717;border-top:1px so
     return ''.join(parts)
 
 
-def ballot_parts(key,candidates):
+def ballot_parts(key,candidates,baseline=None):
     groups=[];current=[]
     for candidate in candidates:
         group_key=key+'-part'+str(len(groups)+1)
-        if BALLOT_MAX_BYTES is not None and len(make_ballot(group_key,current+[candidate]).encode())>BALLOT_MAX_BYTES and current:
+        if BALLOT_MAX_BYTES is not None and len(make_ballot(group_key,current+[candidate],baseline).encode())>BALLOT_MAX_BYTES and current:
             groups.append(current);current=[]
             group_key=key+'-part'+str(len(groups)+1)
         current.append(candidate)
-        validate_ballot_size(make_ballot(group_key,current))
+        validate_ballot_size(make_ballot(group_key,current,baseline))
     if current:groups.append(current)
     result=[]
     for index,group in enumerate(groups):
         part_key=key if len(groups)==1 else key+'-part'+str(index+1)
-        source=make_ballot(part_key,group)
+        source=make_ballot(part_key,group,baseline)
         validate_ballot_size(source)
         result.append({'file':'ballot.html' if index==0 else f'ballot-{index+1}.html',
                        'source':source,'sha256':digest(source),'fingerprint':ballot_fingerprint(source),
@@ -191,7 +193,9 @@ def prepare_ballot(record,kind,dry_run=False,prepare_only=False):
             mapping[label]={'id':original['id'],'source_sha256':original['sha256'],'public_sha256':public_hash}
             public.append(candidate)
         write_new(folder/'blind-key.json',{'sealed':True,'mapping':mapping})
-        parts=ballot_parts(key,public)
+        from design_continuity import context_for
+        baseline=next((a for a in context_for(record).get('assets',[]) if a['role']=='baseline'),None)
+        parts=ballot_parts(key,public,baseline)
         browser=Browser()
         try:
             for part in parts:

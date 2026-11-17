@@ -164,7 +164,7 @@ class Provider:
         return value
 
     def post(self,endpoint,payload,folder):
-        if endpoint=='images/generations':validate_prompts({'request':payload.get('prompt','')})
+        if endpoint in ('images/generations','images/edits'):validate_prompts({'request':payload.get('prompt','')})
         folder=Path(folder);folder.mkdir(parents=True,exist_ok=True)
         if self._key is None:
             self._key=agent_do('creds','get','OPENAI_API_KEY','--reveal').strip()

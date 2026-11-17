@@ -1,4 +1,4 @@
-"""Image-first design rounds, with owner copy and measured verification."""
+"""Local design rounds: optional image exploration, working HTML and human feedback."""
 import argparse
 import json
 from pathlib import Path
@@ -25,9 +25,12 @@ def viewport(value):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='agent-do design', description=__doc__)
     commands = parser.add_subparsers(dest='verb', required=True)
-    brief = commands.add_parser('brief', help='Freeze approved copy and node-tagged facts; emit exact, half and open image prompts')
-    brief.add_argument('--copy', type=Path, required=True)
-    brief.add_argument('--facts', type=Path, required=True)
+    brief = commands.add_parser('brief', help='Freeze content, behavior, baseline and change boundaries; optionally inherit a reviewed round')
+    brief.add_argument('--copy', type=Path)
+    brief.add_argument('--facts', type=Path)
+    brief.add_argument('--start', choices=('html','images'), default='html', help='Start with HTML by default; images are optional exploration')
+    brief.add_argument('--from-round', type=Path, help='Carry saved feedback and selected sources into a new round')
+    brief.add_argument('--feedback', type=Path, help='Explicit feedback text to carry alongside saved local review notes')
     brief.add_argument('--round', type=Path, required=True)
     brief.add_argument('--dry-run', action='store_true')
     brief.add_argument('--json', action='store_true')
@@ -44,8 +47,9 @@ def main(argv=None):
     measurement.add_argument('--selected', action='store_true', help='Only owner-selected images are ever measured')
     measurement.add_argument('--dry-run', action='store_true')
     measurement.add_argument('--json', action='store_true')
-    builder = commands.add_parser('reproduce', help='Build each chosen image with the strongest vision model; repair until live checks pass')
+    builder = commands.add_parser('reproduce', help='Build HTML alternatives from the brief, optional images and recorded feedback; verify renders and interactions')
     builder.add_argument('--round', type=Path, required=True)
+    builder.add_argument('--candidates', type=int, help='HTML variants, default three for HTML-first or one per selected image')
     builder.add_argument('--selected', action='store_true', help='Only owner-selected images are ever built')
     builder.add_argument('--dry-run', action='store_true')
     builder.add_argument('--retry-uncertain', action='store_true')
@@ -89,7 +93,7 @@ def main(argv=None):
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if args.verb == 'reproduce':
             with Round(args.round) as record:
-                result=reproduce(record,args.dry_run,args.retry_uncertain)
+                result=reproduce(record,args.dry_run,args.retry_uncertain,candidates=args.candidates)
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if args.verb == 'measure':
             with Round(args.round) as record:
@@ -100,14 +104,38 @@ def main(argv=None):
                 result=imagine(record,args.per_level,args.size,args.dry_run,args.retry_uncertain)
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         if args.verb == 'brief':
-            copy=args.copy.read_text();raw_facts=args.facts.read_text();facts=json.loads(raw_facts)
+            from design_continuity import continuation,freeze_context
+            packet=None
+            if args.from_round:
+                if args.from_round.resolve()==args.round.resolve():raise DesignError('continuations require a new round directory')
+                with Round(args.from_round) as previous:
+                    packet=continuation(previous,args.feedback.read_text() if args.feedback else None)
+                    copy=previous.resolve('inputs/copy.md').read_text()
+                    raw_facts=previous.resolve('inputs/facts.json').read_text()
+            else:
+                if not args.copy or not args.facts:raise DesignError('supply --copy and --facts, or --from-round')
+                packet={'history':[{'source':'explicit feedback file','feedback':args.feedback.read_text()}] if args.feedback else [],'assets':[]}
+            if args.copy:copy=args.copy.read_text()
+            if args.facts:raw_facts=args.facts.read_text()
+            facts=json.loads(raw_facts)
+            # Inherited image bytes are already frozen; do not re-read old source paths.
+            packet=freeze_context(facts,packet) if args.facts or not args.from_round else packet
+            contract=compile_contract(copy,facts,str(args.facts.resolve()) if args.facts else 'inherited facts')
+            compiled=prompts(copy,contract) if args.start=='images' else {}
             if args.dry_run:
-                contract=compile_contract(copy,facts,str(args.facts.resolve()))
-                result={'dry_run':True,'round':str(args.round),'paragraphs':len(contract['paragraphs']),
-                        'nodes':len(contract['nodes']),'levels':list(prompts(copy,contract)),'prompt_characters':validate_prompts(prompts(copy,contract)),'paid_requests':0}
+                result={'dry_run':True,'round':str(args.round),'start':args.start,'paragraphs':len(contract['paragraphs']),
+                        'nodes':len(contract['nodes']),'levels':list(compiled),'prompt_characters':validate_prompts(compiled),'paid_requests':0,
+                        'design_assets':len(packet['assets']),'feedback_records':len(packet['history'])}
             else:
                 with Round(args.round,create=True) as record:
-                    result=record.initialize(copy,facts,str(args.facts.resolve()),raw_facts)
+                    reference_data=None
+                    if args.from_round and not args.facts and facts.get('reference_image'):
+                        import base64
+                        with Round(args.from_round) as previous:
+                            ref=previous.state['inputs'].get('reference-image')
+                            if ref:reference_data=base64.b64encode(previous.resolve(ref['path']).read_bytes()).decode()
+                    result=record.initialize(copy,facts,str(args.facts.resolve()) if args.facts else 'inherited facts',raw_facts,
+                                             reference_data=reference_data,start=args.start,design_context=packet)
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0
         config = json.loads(args.config.read_text()) if args.config else {}
         options = settle_options(config)

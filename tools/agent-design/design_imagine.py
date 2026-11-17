@@ -1,4 +1,5 @@
 """Resumable image generation: one original provider receipt per image request."""
+import base64
 import json
 from pathlib import Path
 
@@ -6,21 +7,25 @@ from design_browser import DesignError
 from design_contract import digest, validate_prompts
 from design_provider import authority, image_size, Provider, APIError, FALLBACK, image_from_response
 from design_state import write_new
+from design_reference import check_regions,compose
 
 
 def imagine(record,per_level=2,size=None,dry_run=False,retry_uncertain=False,provider=None,lookup=authority):
     record.require('briefed','images_ready')
+    if record.state.get('start')=='html':raise DesignError('this round starts in HTML; use reproduce, or create a new brief --start images')
     if isinstance(per_level,bool) or not isinstance(per_level,int) or per_level<=0:raise DesignError('per-level must be a positive integer')
     compiled={level:record.resolve(value['path']).read_text() for level,value in record.state['prompts'].items()}
     lengths=validate_prompts(compiled)
     contract=record.contract()
     view=contract['viewports'][0] if contract.get('framing')=='viewport' else None
-    current=lookup('image');selected_size=image_size(current['limits'],size,view)
+    current=lookup('image',model=contract['image_model']) if contract.get('image_model') else lookup('image');selected_size=image_size(current['limits'],size,view)
+    check_regions(record,selected_size)
     plan={'per_level':per_level,'size':size,'levels':list(record.state['prompts'])}
+    if contract.get('image_model'):plan['model']=contract['image_model']
     old=record.state.get('image_plan')
     if old and old!=plan:raise DesignError('generation plan is frozen; resume with its original count/size or start a new round')
     if dry_run:return {'dry_run':True,'model':current['model'],'quality':current['limits']['quality'],'size':selected_size,
-                      'prompt_characters':lengths,'requests':per_level*len(plan['levels']),'completed':len(record.state['images']),'paid_requests':0,'authority':current}
+                      'prompt_characters':lengths,'requests':per_level*len(plan['levels']),'completed':len(record.state['images']),'paid_requests':0,'reference_image':record.state['inputs'].get('reference-image'),'authority':current}
     if record.state['stage']=='images_ready':return record.state
     if not old:
         record.state['image_plan']=plan;record.save('image request count and level plan frozen')
@@ -53,12 +58,19 @@ def imagine(record,per_level=2,size=None,dry_run=False,retry_uncertain=False,pro
                     attempt=record.attempt(str(slot.relative_to(record.path)))
                     chosen_size=image_size(chosen['limits'],size,view)
                     request={'model':chosen['model'],'prompt':prompt,'size':chosen_size,'quality':chosen['limits']['quality'],'n':1,'output_format':'png'}
+                    endpoint='images/generations'
+                    reference=record.state['inputs'].get('reference-image')
+                    if reference:
+                        data=record.resolve(reference['path']).read_bytes()
+                        if digest(data)!=reference['sha256']:raise DesignError('frozen reference image changed')
+                        request['images']=[{'image_url':'data:'+reference['mime']+';base64,'+base64.b64encode(data).decode()}]
+                        endpoint='images/edits'
                     write_new(attempt/'authority.json',chosen)
                     try:
-                        receipt=provider.post('images/generations',request,attempt);break
+                        receipt=provider.post(endpoint,request,attempt);break
                     except APIError as error:
                         if (attempt/'error.json').exists():record.record_usage(attempt/'error.json',json.loads((attempt/'error.json').read_text()),'imagine')
-                        if chosen['model']!=FALLBACK and error.model_unavailable():
+                        if not contract.get('image_model') and chosen['model']!=FALLBACK and error.model_unavailable():
                             chosen=lookup('image',model=FALLBACK)
                             write_new(attempt/'fallback.json',{'to':FALLBACK,'reason':str(error),'authority_checked_at':chosen['checked_at']})
                             continue
@@ -73,6 +85,7 @@ def imagine(record,per_level=2,size=None,dry_run=False,retry_uncertain=False,pro
                           'response_sha256':digest((attempt/'response.json').read_bytes()),
                           'status':'invalid image retained; a later invocation can issue a new request for this slot'})
                 raise
+            data=compose(record,data,attempt,request['size'])
             image_path=attempt/'image.png'
             if image_path.exists():
                 if image_path.read_bytes()!=data:raise DesignError('saved image differs from original provider response')

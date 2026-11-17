@@ -50,7 +50,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [db](#db) | Control database clients | mixed | 5 |
 | [deai](#deai) | Offline prose-tell linter with measured ceilings and explicit register policies | mixed | 5 |
 | [debug](#debug) | Control debuggers | read | 5 |
-| [design](#design) | Image-first design workflow with approved copy and measured browser polish | mixed | 6 |
+| [design](#design) | Local design loop with optional images, interactive HTML and recorded human feedback | mixed | 6 |
 | [discord](#discord) | Control Discord | mixed | 2 |
 | [dns](#dns) | DNS lookups and resolution diagnostics (read-only; record writes live in namecheap/cloudflare) | read | 2 |
 | [docker](#docker) | Control Docker containers | write | 7 |
@@ -1518,25 +1518,26 @@ agent-do debug print x
 
 ### design
 
-Image-first design workflow with approved copy and measured browser polish
+Local design loop with optional images, interactive HTML and recorded human feedback
 
 Concurrency: `mixed`
 
 **Capabilities**
 
-- freeze owner copy and facts into exact, half and open image prompts
+- freeze real content, behavior, change boundaries and baseline; start in HTML or optional image exploration
 - generate images with current strongest-model authority and actual usage receipts
-- measure chosen images and reproduce them with independent browser repair checks
+- build HTML alternatives from actual images and owner notes, with independent render and interaction checks
+- link rounds with exact feedback, selected and rejected sources, and prior HTML without inventing approval
 - open local interactive ballots automatically and preserve explicit owner rulings; external Artifact hosting is forbidden
 - measure rendered typography, inline text, SVG captions, clipping, controls and overflow
 - preserve audit evidence with viewport and threshold provenance
 
 **Commands**
 
-- `brief`: brief --copy COPY --facts FACTS --round ROUND [--dry-run] [--json]
+- `brief`: brief --round ROUND [--copy COPY --facts FACTS] [--start html|images] [--from-round ROUND] [--feedback TEXT] [--dry-run] [--json]
 - `imagine`: imagine --round ROUND [--per-level N] [--size WIDTHxHEIGHT] [--dry-run] [--retry-uncertain] [--json]
 - `measure`: measure --round ROUND [--regions JSON] [--selected] [--dry-run] [--json]
-- `reproduce`: reproduce --round ROUND [--selected] [--dry-run] [--retry-uncertain] [--json]
+- `reproduce`: reproduce --round ROUND [--candidates N] [--selected] [--dry-run] [--retry-uncertain] [--json]
 - `ballot`: ballot images|pages --round ROUND [--prepare-only] [--no-open] [--submitted HTML --receipt JSON] [--dry-run] [--json]
 - `polish`: polish \<url|html> --viewport WIDTHxHEIGHT [--session NAME] [--config JSON] [--out JSON] [--render PNG] [--dry-run] [--json]
 

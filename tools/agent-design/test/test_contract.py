@@ -29,7 +29,7 @@ class ContractTests(unittest.TestCase):
             self.assertIn(copy,text)
             self.assertIn('42%',text)
             self.assertIn('Open',text)
-            self.assertIn('No icons',text)
+            self.assertIn('Choose graphics, icons, materials and typography',text)
             self.assertIn('viewport width of 800 CSS pixels',text)
         self.assertNotIn('#111111',p['open'])
         self.assertIn('palette, typefaces',p['open'])
