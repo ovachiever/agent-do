@@ -4,7 +4,7 @@ What a launcher must do so that the agent it starts is itself in Manna and coord
 
 The machine-readable form is [`lib/launch-identity.json`](../lib/launch-identity.json). This page explains it. `tests/test_antigravity_identity.py` builds its leaked environment from that file's `clear` list, so the list is exercised, not just declared.
 
-Version 2 replaces `launch-identity/1`, the first submission of `mn-9c9959`, which an independent review did not accept and which never landed. A second review found one more way through, a subagent passing for its parent, and that is corrected here before version 2 has landed anywhere. What changed is in [What version 2 corrected](#what-version-2-corrected).
+Version 2 replaces `launch-identity/1`, the first submission of `mn-9c9959`, which an independent review did not accept and which never landed. A second review found one more way through, a subagent passing for its parent. That is corrected here, with two more of the same family found while correcting it, before version 2 has landed anywhere. What changed is in [What version 2 corrected](#what-version-2-corrected).
 
 ## Who a session is
 
@@ -167,7 +167,7 @@ The same pass found a command that stayed beneath `agy`, dropped the marker and 
 
 `agy` 1.5.9 on macOS, consumer Google sign-in, model `gemini-4-carbon-medium`, 2026-11-16. A disposable repository with the hook registered in that repository's own `.agents/hooks.json`, an agent-do home of its own with a trust record naming the real `~/.gemini/antigravity-cli`, and `agy` started from inside a Claude session whose environment carried another session's `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION`. Settings were passed for one session with `--settings` and never saved. Recorders ran inside the real hook and command processes. Two rounds: the first against version 1, the second (eight headless turns) against this version.
 
-Six of the eight turns ran commit `0fac9b7`. Later commits to this version added refusals whose conditions did not arise in any turn (an `agy` started beneath another `agy`; a conversation still bound to another running process; an explicit pin beneath `agy` naming a coord session whose record does not carry its proof) and made coord walk the whole ancestry instead of a fixed depth. The last of them changed what a subagent does to its parent, which one turn did exercise. Two results below would read differently now, and each says so where it stands: the shell named `agy`, and the subagent. The stand-in suite covers every addition; the real CLI has not run them.
+Six of the eight turns ran commit `0fac9b7`. Later commits to this version added refusals whose conditions did not arise in any turn (an `agy` started beneath another `agy`; a conversation still bound to another running process; an explicit pin beneath `agy` naming a coord session whose record does not carry its proof) and made coord walk the whole ancestry instead of a fixed depth. One of them changed what a subagent does to its parent, which one turn did exercise; others changed whom coord takes a conversation's label from, and what a terminal means where Manna cannot see what is above a process. Two results below would read differently now, and each says so where it stands: the shell named `agy`, and the subagent. The stand-in suite covers every addition; the real CLI has not run them.
 
 **How `agy` starts things, and what it holds.**
 
