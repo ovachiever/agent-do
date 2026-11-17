@@ -296,13 +296,13 @@ def effective_agent_do_home() -> str | None:
     return None
 
 
-def agent_do_home_is_the_users_own() -> bool:
-    """True when the home this process reads is the user's own, wherever the
-    environment says it is. A home a command made up is never that one."""
-    own, effective = users_own_agent_do_home(), effective_agent_do_home()
-    if own is None or effective is None:
-        return False
-    return os.path.realpath(effective) == os.path.realpath(own)
+def resolved_agent_do_home() -> str | None:
+    """That home with every symlink resolved, read once. Coord hands Manna
+    this path and judges this path, so what it later calls the user's own
+    home (or not) is the very directory Manna read, not whatever a link
+    pointed at a moment before or after."""
+    home = effective_agent_do_home()
+    return os.path.realpath(home) if home is not None else None
 
 
 class IdentityRefused(Exception):
@@ -850,10 +850,15 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
                answers from the environment lands here, never in `pinned`.
     """
 
-    def refused(reason: str) -> dict[str, Any]:
-        return {"status": "refused", "runtime": runtime, "reason": reason}
+    manna_home = resolved_agent_do_home()
 
-    code, payload, text = manna_answer(["identity", "--json"], cwd=Path.cwd())
+    def refused(reason: str) -> dict[str, Any]:
+        return {"status": "refused", "runtime": runtime, "reason": reason, "home": manna_home}
+
+    asked_under = dict(os.environ)
+    if manna_home is not None:
+        asked_under["AGENT_DO_HOME"] = manna_home
+    code, payload, text = manna_answer(["identity", "--json"], cwd=Path.cwd(), env=asked_under)
     if code is None:
         return refused(f"this shell runs under the Antigravity CLI, and manna could not be asked which conversation it is: {text}")
     resolution = payload.get("resolution") if payload else None
@@ -899,6 +904,8 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
                 "conversation": conversation,
                 "bound_at": host.get("bound_at"),
                 "event": host.get("event"),
+                # The agent-do home Manna was told to read for this answer.
+                "home": manna_home,
                 "manna": {
                     "session": session,
                     "proof": proof,
@@ -943,7 +950,7 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
     if not isinstance(message, str) or not message:
         message = text or f"manna identity exited {code}"
     if resolution.get("state") == "unbound":
-        return {"status": "unbound", "runtime": runtime, "reason": message}
+        return {"status": "unbound", "runtime": runtime, "reason": message, "home": manna_home}
     return refused(message)
 
 
@@ -1508,6 +1515,8 @@ class CoordStore:
         # conversation. The coord session that conversation is named after
         # must carry it. None everywhere else.
         self._conversation_proof: str | None = None
+        # The agent-do home Manna was told to read when it gave that answer.
+        self._manna_home: str | None = None
 
         if identify:
             self.anchor = process_anchor()
@@ -1519,7 +1528,8 @@ class CoordStore:
             native = ident.get("native")
             if isinstance(native, dict):
                 self._manna_identity = native.get("manna") if native.get("status") == "bound" else None
-                self.native_identity = {key: value for key, value in native.items() if key != "manna"}
+                self.native_identity = {key: value for key, value in native.items() if key not in ("manna", "home")}
+                self._manna_home = native.get("home") if isinstance(native.get("home"), str) else None
                 if isinstance(self._manna_identity, dict):
                     # Held to that proof from here on, as a pin is: now, so
                     # that a read is refused as well as a write, and again
@@ -1671,7 +1681,7 @@ class CoordStore:
             "home is the conversation only once the session's record carries its proof. The conversation's own "
             "Antigravity hook (it runs in the agy process's own session, which no command can enter) and a caller reading "
             f"this user's own agent-do home ({users_own_agent_do_home()}) are not held to the record; this caller reads "
-            f"{effective_agent_do_home()!r}. Nothing was written. The hook proves the record when the conversation is "
+            f"{self._manna_home!r}. Nothing was written. The hook proves the record when the conversation is "
             "started or resumed in a project that uses coord"
         )
 
@@ -1717,7 +1727,9 @@ class CoordStore:
         of its own, so a command is never in it; a hook runs with the
         environment agy itself was started with. And a caller whose agent-do
         home is this user's own, as the password database gives it: the
-        binding Manna read there was written by the session's hook.
+        binding Manna read there was written by the session's hook. The home
+        is the path coord resolved and handed to Manna, never one read from
+        the environment afterwards.
         """
         runtime_pid = self.anchor.get("pid")
         if isinstance(runtime_pid, int):
@@ -1726,7 +1738,13 @@ class CoordStore:
                     return True
             except OSError:
                 pass
-        return agent_do_home_is_the_users_own()
+        # Compared with the path Manna was handed, resolved before it was
+        # asked: a link that pointed elsewhere while Manna read cannot point
+        # home in time for this.
+        own = users_own_agent_do_home()
+        if own is None or self._manna_home is None:
+            return False
+        return self._manna_home == os.path.realpath(own)
 
     def _save_agents(self, agents: dict[str, dict[str, Any]]) -> None:
         self._write_json(self.agents_path, {"agents": agents})

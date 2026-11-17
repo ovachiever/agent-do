@@ -2096,13 +2096,49 @@ def a_pin_under_the_lock(root: Path) -> None:
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         conversation = str(uuid.uuid4())
         spoken = agent_for(conversation)
-        resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart",
+        # The home Manna was handed when it gave this answer, as coord carries it.
+        the_home = str(root / "the-home-manna-read")
+        resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart", "home": the_home,
                     "manna": {"session": label_for(conversation), "proof": mine, "operator": False, "source": "fixture", "bound_at": "2026-11-17T00:00:00Z"}}
         require(os.getsid(0) != os.getsid(1), f"{label}: this process is not in init's session, so a caller anchored to init is a command")
         as_hook = {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
         as_command = {**as_hook, "pid": 1, "pid_start": fx.lstart(1)}
         real_own = coord.users_own_agent_do_home
         somebody_elses = str(root / "somebody-elses-home")
+
+        # The home is resolved before Manna is asked and handed to it by that
+        # path, and that path is the one judged afterwards: a link that
+        # points at a made-up home while Manna reads and at the user's own a
+        # moment later decides nothing.
+        made_up_target = root / "lock-made-up-home"
+        made_up_target.mkdir()
+        link = root / "lock-home-link"
+        link.symlink_to(made_up_target)
+        real_answer = coord.manna_answer
+        asked: dict = {}
+
+        def recorded_answer(args, *, cwd, env=None):
+            asked["home"] = (env or {}).get("AGENT_DO_HOME")
+            link.unlink()
+            link.symlink_to(root / "somewhere-else-entirely")
+            return 2, {"success": False, "error": "no Antigravity conversation is bound to that process",
+                       "resolution": {"contract": IDENTITY_CONTRACT, "state": "unbound", "runtime": "antigravity"}}, ""
+
+        kept_home = os.environ.get("AGENT_DO_HOME")
+        os.environ["AGENT_DO_HOME"] = str(link)
+        coord.manna_answer = recorded_answer
+        try:
+            answered = coord.host_bound_identity("antigravity", me)
+        finally:
+            coord.manna_answer = real_answer
+            if kept_home is None:
+                os.environ.pop("AGENT_DO_HOME", None)
+            else:
+                os.environ["AGENT_DO_HOME"] = kept_home
+        require(
+            asked.get("home") == str(made_up_target) and answered.get("home") == str(made_up_target),
+            f"{label}: Manna is handed the directory the link pointed at when coord resolved it, and that is the home coord judges, wherever the link points afterwards: {asked} {answered}",
+        )
 
         # No record. A command whose home is not the user's own is refused;
         # under the user's own home it is the conversation; so is the
@@ -2111,7 +2147,7 @@ def a_pin_under_the_lock(root: Path) -> None:
         coord.process_anchor = lambda: dict(as_command)
         refused(lambda: coord.CoordStore(project), NO_COORD_RECORD, "a command with no record, under a home that is not the user's own")
         require(spoken not in records(), f"{label}: and nothing was registered")
-        coord.users_own_agent_do_home = lambda: coord.effective_agent_do_home()
+        coord.users_own_agent_do_home = lambda: the_home
         require(coord.CoordStore(project).agent_id == spoken, f"{label}: under the user's own home a command is the conversation with no record at all")
         coord.users_own_agent_do_home = lambda: somebody_elses
         coord.process_anchor = lambda: dict(as_hook)
