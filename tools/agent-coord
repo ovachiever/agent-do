@@ -174,8 +174,9 @@ Identity:
   above a call, the process tree decides and no inherited variable is read, so a session
   launched from inside another one never acts as its launcher. Beneath agy coord asks Manna and
   acts only on an answer stated under the identity contract it knows; anything else, an older
-  Manna's answer included, identifies nobody (exit 2). The same exit 2 meets a process that has
-  come to run two conversations, a command whose ANTIGRAVITY_CONVERSATION_ID names another
+  Manna's answer included, identifies nobody (exit 2). The same exit 2 meets a process whose
+  hooks have named two conversations (a session that started a subagent is one, until it is
+  resumed in a process of its own), a command whose ANTIGRAVITY_CONVERSATION_ID names another
   conversation than the bound one, a Claude or Codex started beneath agy, and a shell that
   carries the variable with no agent runtime visible above it (agy's terminal sandbox does not
   permit ps). A hook payload beneath agy may name only the conversation bound to that process.
@@ -808,7 +809,8 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
                can see that it does, and Manna resolved that pin
       unbound  Manna says no conversation is bound to the process (`reason`)
       refused  nobody can be identified here (`reason`): the process has run
-               two conversations, this command's marker names another one,
+               two conversations (a subagent's beside its parent's counts),
+               this command's marker names another one,
                the ancestry cannot be read, Manna could not be asked, or its
                answer is not one this coord can act on. An older Manna that
                answers from the environment lands here, never in `pinned`.

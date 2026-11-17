@@ -20,13 +20,18 @@ What it does, in order:
    in the `agy` process's own session. A command the agent runs is started
    in a session of its own and is refused, so running this script as a tool
    binds nothing. Manna also requires the process above to be the signed
-   Antigravity CLI holding that conversation's presence lock, so a subagent's
-   event, which names a conversation the process only hosts, binds nothing
-   and costs the session nothing. One process binds one conversation: when
-   it comes to run a second one itself (`/new`, `/resume`), Manna records
-   the conflict and gives nobody an identity beneath that process until the
-   conversation is resumed in a process of its own. A conversation still
-   bound to another running process is not taken a second time.
+   Antigravity CLI holding that conversation's presence lock. One process
+   binds one conversation, the first its hooks name. When this hook is run
+   for any other conversation in the same process, Manna records the
+   conflict and gives nobody an identity beneath that process for as long
+   as it runs. That is what a subagent's first event does: a subagent runs
+   inside its parent's `agy` process, its commands cannot be told from the
+   parent's there, and so from that event on neither is identified until
+   the parent conversation is resumed in a process of its own. Any other
+   conversation the process's hooks come to name does the same. Delivering
+   that event to Manna is this hook's part in it, and it is why the hook is
+   registered for every event that comes before a command. A conversation
+   still bound to another running process is not taken a second time.
 2. Registers coord presence the first time a process is bound to a
    conversation (and on every SessionStart), in projects that already use
    coord.
@@ -147,7 +152,8 @@ def bind(root: Path, raw: str) -> dict:
     resolution = answer.get("resolution") if isinstance(answer, dict) else None
     if isinstance(resolution, dict) and isinstance(resolution.get("state"), str):
         # Which refusal it was: `conflict` (a second conversation on this
-        # process), `not-a-hook` (run as a command), `unavailable`, `payload`.
+        # process, a subagent's included), `not-a-hook` (run as a command),
+        # `unavailable`, `payload`.
         refusal["state"] = resolution["state"]
     return refusal
 

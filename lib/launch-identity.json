@@ -1,7 +1,7 @@
 {
   "contract": "launch-identity/2",
   "document": "docs/LAUNCH-IDENTITY.md",
-  "supersedes": "launch-identity/1, the first submission of mn-9c9959 (3de8041), which review did not accept and which never landed",
+  "supersedes": "launch-identity/1, the first submission of mn-9c9959 (3de8041), which review did not accept and which never landed. A second review (2026-11-17, of 87d8767) found a hosted conversation passing for its host; that is corrected within this version, which has not landed either",
   "identity_contract": {
     "name": "manna-identity/1",
     "where": "the `resolution` block of `agent-do manna identity --json`, on a success and on a refusal",
@@ -122,12 +122,20 @@
         "the caller shares the agy process's POSIX session (it is a hook, not a command)",
         "the code that process runs satisfies code_requirement, read from the kernel's record of the process (macOS; elsewhere nothing binds)",
         "that process holds Antigravity's presence lock for the named conversation open: <app data dir>/presence/<conversation id>.lock",
-        "the process has taken no other conversation",
+        "it is the only conversation that process's hooks have named, and the first: any other one named there, of whatever kind, conflicts the process",
         "no other running agy process is bound to the conversation: a resume takes it once the earlier process has ended"
       ],
+      "named_before_checked": "what a hook names goes on the process's record before anything is asked about it. A conversation that fails a check is on record as named and not taken: it identifies nobody, its next hook event asks again, and a different conversation named meanwhile is a second one",
       "code_requirement": "identifier \"cli\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"",
       "trust_record": "$AGENT_DO_HOME/manna/host-runtimes.json: {\"antigravity\": {\"code_requirement\": optional, \"app_data_dir\": the Antigravity CLI's state directory}}; written by ./install.sh --antigravity, kept beside the session identity key",
-      "one_conversation_per_process": "the first conversation taken is that process's. When the process comes to run a second one (it holds a second presence lock), nothing rebinds: the process is conflicted, and every identity call beneath it is refused until a conversation is resumed in a process of its own. A conversation the process merely hosts (a subagent) is never taken and changes nothing",
+      "one_conversation_per_process": "the first conversation a process's hooks name is the only one that process can be. When a hook of the same process names another, nothing rebinds and nothing is checked: the process is conflicted, and every identity call beneath it is refused for as long as it runs, until a conversation is resumed in a process of its own. It makes no difference what the second one is, and agent-do does not ask: a subagent's conversation, which the process hosts beside the first (measured with agy 1.5.9), or any other conversation that process's hooks come to name. A hosted conversation's hooks and commands are that same agy process's children, interleaved with its host's, so nothing the kernel records tells their commands apart, and ANTIGRAVITY_CONVERSATION_ID is each command's own to change",
+      "subagents": {
+        "rule": "a session that starts a subagent has no agent-do identity for the rest of that agy process; its claims stay held by the same proof and it acts on them again once resumed in a process of its own",
+        "from": "the subagent's first hook event (SessionStart or PreInvocation come before its model is first called, PreToolUse before each of its commands)",
+        "launcher": "a worker that must keep its claims does not start subagents; a launcher that reads conflict resumes the conversation by its native id",
+        "why_not_the_marker": "a command that carries the bound conversation's id in ANTIGRAVITY_CONVERSATION_ID, or no id, has shown nothing: either is one env away for a hosted conversation's command",
+        "not_built": "mn-77b683: a credential the hook hands each command, so a hosted conversation's command can be told from its host's"
+      },
       "manna_label": "antigravity-<first 16 alphanumerics of the conversation id>",
       "coord_agent": "session-<first 12 alphanumerics of the conversation id>",
       "resume": [
@@ -159,10 +167,11 @@
         "PreToolUse",
         "Stop"
       ],
+      "hook_events_are_all_required": "each registered event delivers the conversation it names to Manna, and that delivery is what marks a process that has met a second conversation; an entry trimmed to fewer events is not this contract",
       "states": {
         "bound": "the hook has run for this agy process: Manna resolves antigravity-<16> with its proof and a host block; coord resolves session-<12>, runtime antigravity, anchored to the agy process",
-        "unbound": "agy is the nearest runtime and no hook has bound it: Manna refuses with exit 2 and names the hook; coord keys a session to the agy process that holds no Manna identity",
-        "conflict": "this one process came to run two conversations: Manna and coord refuse with exit 2 for every command beneath it, whichever conversation it belongs to",
+        "unbound": "agy is the nearest runtime and nothing is bound to it (no hook has run, or the conversation its hook named has not been taken): Manna refuses with exit 2 and names the hook and the reason; coord keys a session to the agy process that holds no Manna identity",
+        "conflict": "the hooks of this one process have named two conversations (a subagent's beside its parent's, or any other second one): Manna and coord refuse with exit 2 for every command beneath it, whichever conversation it belongs to and whatever its environment says, for as long as the process runs",
         "mismatch": "the process is bound to one conversation and this command's ANTIGRAVITY_CONVERSATION_ID names another: Manna and coord refuse with exit 2 for that command and change nothing",
         "nested": "another runtime (claude, codex, or another agy) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there, and such an agy binds nothing",
         "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord refuse with exit 2",

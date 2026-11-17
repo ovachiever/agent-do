@@ -805,8 +805,12 @@ that the process runs the signed Antigravity CLI (a process merely named
 conversation (a hook cannot name a conversation its process is not running).
 The state directory, and optionally a replacement code requirement, come from
 `$AGENT_DO_HOME/manna/host-runtimes.json`, which `./install.sh --antigravity`
-writes beside the identity key. One process is one conversation: a second one
-it really runs never rebinds and leaves the process conflicted. One
+writes beside the identity key. One process is one conversation, the first
+its hooks name. A second one never rebinds and leaves the process conflicted
+for as long as it runs, whatever the second one is: a subagent's conversation
+runs inside its parent's `agy` process, and nothing tells its commands from
+the parent's there, so a session that starts a subagent has no identity
+until it is resumed in a process of its own. One
 conversation is one process at a time: while the process it is bound to still
 runs, a second process is refused, and a resume takes it once the first has
 ended.
@@ -814,8 +818,9 @@ ended.
 `manna identity --json` states how the caller was resolved in a `resolution`
 block under the contract `manna-identity/1`: `source` is `explicit`, `host`,
 `environment` (with the `variable`) or `operator`, and a refusal carries
-`state` instead: `unbound` (nothing bound; names the hook), `conflict` (the
-process came to run two conversations), `mismatch` (the command's
+`state` instead: `unbound` (nothing bound, or the conversation named has not
+been taken; names the hook and the reason), `conflict` (the process's hooks
+have named two conversations, a subagent's included), `mismatch` (the command's
 `ANTIGRAVITY_CONVERSATION_ID` names another conversation), `nested` (a
 `claude`, `codex` or second `agy` started beneath `agy`), `unverified` (the marker with no
 runtime visible above it, as inside `agy`'s terminal sandbox, where the

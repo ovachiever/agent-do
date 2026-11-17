@@ -662,11 +662,19 @@ process rather than carried in the environment (mn-9c9959):
   zone so the start time is one string for the writer and every reader). The
   state directory and an optional replacement requirement come from
   `$AGENT_DO_HOME/manna/host-runtimes.json`, beside the identity key.
-- One process is one conversation. The same conversation again is a no-op
-  with no checks. A conversation the process does not hold a lock for is
-  refused and changes nothing. A second one it does hold a lock for never
-  rebinds: the record gains `conflict` and every identity question beneath
-  that process is refused from then on.
+- One process is one conversation: the first its hooks name, which goes on
+  the record before anything is asked about it (`pending` until the checks
+  pass, and identifying nobody until then). The same conversation again,
+  once taken, is a no-op with no checks. Any other conversation named by a
+  hook of that process never rebinds and is never checked: the record gains
+  `conflict` and every identity question beneath that process is refused for
+  as long as it runs. A subagent's conversation is such a second one: it
+  runs inside its parent's `agy` process, its commands cannot be told from
+  the parent's there, and a marker in the environment is the command's own
+  to change, so from its first hook event neither is identified. The store
+  lock is held around each read-and-write and released while the system is
+  asked about the process, so recording a second conversation never waits
+  on another process's checks.
 - One conversation is one process at a time. A conversation still bound to
   another running `agy` process is not taken (`elsewhere`); a resume takes it
   once that process has ended. An `agy` started beneath another `agy` binds

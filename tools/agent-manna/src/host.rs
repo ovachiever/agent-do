@@ -37,11 +37,23 @@
 //!   conversation is taken only when the kernel's open-file table shows this
 //!   process holding its lock. A hook cannot name a conversation its own
 //!   `agy` process is not running.
-//! - **One process is one conversation.** The first conversation taken is
-//!   the process's. When the process comes to hold a second conversation's
-//!   lock, nothing rebinds: the binding is conflicted and every identity
-//!   question beneath the process is refused. A conversation the process
-//!   merely hosts (a subagent) is never taken and changes nothing.
+//! - **One process is one conversation.** The first conversation a process's
+//!   hooks name is the only one it can ever be, and it is remembered before
+//!   anything is asked about it. When a hook of the same process names
+//!   another, nothing rebinds and nothing is checked: the record gains
+//!   `conflict`, and every identity question beneath the process is refused
+//!   for as long as it runs. What the second conversation is makes no
+//!   difference. A subagent's conversation runs inside its parent's `agy`
+//!   process: its hooks and its commands are that process's children,
+//!   interleaved with the parent's, and the process holds no presence lock
+//!   for it (measured with agy 1.5.9 on 2026-11-17; Antigravity documents
+//!   subagents as running "asynchronously in the background" and as
+//!   re-awakened by a message once idle,
+//!   https://antigravity.google/docs/subagents). Nothing the kernel records
+//!   tells a subagent's command from its parent's, so a process that has
+//!   hosted one identifies neither (mn-9c9959, independent re-review of
+//!   2026-11-17: a hosted conversation that was merely passed over could
+//!   take its parent's identity by changing one variable).
 //! - **One conversation is one process at a time.** A conversation still
 //!   bound to another running `agy` process is not taken a second time. A
 //!   resume takes it once the earlier process has ended.
@@ -51,7 +63,9 @@
 //! - **A variable can only take identity away.** `agy` puts the conversation
 //!   id in every command's environment. It is never used to choose a session.
 //!   When it is present and names another conversation than the bound one,
-//!   the command is refused.
+//!   the command is refused. When it is absent, or names the bound one, it
+//!   says nothing: a command sets its own variables, so only what the
+//!   process's hooks named decides.
 //! - **An `agy` process's tree is one session.** A runtime started beneath
 //!   an `agy` process is not a session of its own. A `claude` or `codex`
 //!   there would resolve from the environment and could hold a terminal;
@@ -100,11 +114,21 @@ const ANTIGRAVITY_EVENT_FIELD: &str = "hookEventName";
 ///   rather than the environment's or the terminal's.
 /// - Beneath an `agy` process that is bound to one conversation, a command
 ///   whose marker names another is not that conversation's command.
+///
+/// Its absence, and the bound conversation's own id in it, prove nothing:
+/// either is one `env` away for any command beneath the process.
 pub const ANTIGRAVITY_MARKER_ENV: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
-/// Version 2 added `conflict`. A binary that knows only version 1 refuses a
-/// version 2 record instead of reading past the field that withdraws it.
-const BINDING_VERSION: u32 = 2;
+/// Version 2 added `conflict`; version 3 added `pending`. A binary that
+/// knows only an earlier version refuses a later record instead of reading
+/// past the field that withholds or withdraws the identity.
+const BINDING_VERSION: u32 = 3;
+
+/// Version 2 is still read: it says everything it said when it was written
+/// (a conversation that was taken, and the conflict that withdrew it), and
+/// forgetting a conflict because the format moved on would hand the process
+/// back an identity. It is rewritten as version 3 the next time it changes.
+const READABLE_BINDING_VERSIONS: [u32; 2] = [2, BINDING_VERSION];
 
 /// Executable names the ancestry walk recognizes, and the runtime each is.
 /// `claude` and `codex` are listed so the *nearest* runtime decides: an `agy`
@@ -382,7 +406,9 @@ pub fn hook_provenance(host: &HostRuntime) -> Result<(), String> {
     ))
 }
 
-/// A second conversation a hook of the same process named.
+/// A second conversation a hook of the same process named: one the process
+/// went on to run itself, or one it hosts beside the first (a subagent's).
+/// The record does not say which, because it decides nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingConflict {
     pub conversation: String,
@@ -392,18 +418,40 @@ pub struct BindingConflict {
     pub event: Option<String>,
 }
 
-/// A conversation bound to one incarnation of a runtime process.
+/// Why the first conversation a process's hooks named is not its session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pending {
+    /// `unchecked` while the checks are being made, then the refusal that
+    /// answered them: `not-genuine`, `not-this-process`, `elsewhere` or
+    /// `unavailable`.
+    pub state: String,
+    /// When the record came to say so.
+    pub at: String,
+}
+
+/// What the hooks of one incarnation of a runtime process have named.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBinding {
     pub version: u32,
     pub runtime: String,
     pub pid: u32,
     pub pid_start: String,
+    /// The first conversation a hook of this process named. It is the
+    /// process's session once it has been taken (`pending` is absent), and
+    /// it is never replaced by another.
     pub conversation: String,
+    /// When the conversation was taken; while it is pending, when it was
+    /// first named.
     pub bound_at: String,
-    /// The hook event that wrote the binding, when the payload named one.
+    /// The hook event that wrote that, when the payload named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+    /// Set while the conversation is on record and has not been taken. It
+    /// identifies nobody until a later event of the same conversation takes
+    /// it; it is kept so that a different conversation named meanwhile is
+    /// seen to be a second one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<Pending>,
     /// Set once a hook of this process named another conversation. A
     /// conflicted binding identifies nobody and is never cleared: the process
     /// has run two conversations and no command beneath it can be told apart.
@@ -423,10 +471,14 @@ pub enum HostSession {
         binding: HostBinding,
     },
     /// The nearest runtime is host-bound and nothing usable is bound to this
-    /// incarnation. Identity fails closed; `reason` says why.
+    /// incarnation: no hook has named a conversation, the one named has not
+    /// been taken, or the record cannot be trusted. Identity fails closed;
+    /// `reason` says why.
     Unbound { host: HostRuntime, reason: String },
-    /// Hooks of this one process have named two conversations. Identity
-    /// fails closed for every command beneath it, whichever it belongs to.
+    /// Hooks of this one process have named two conversations, of whatever
+    /// kind (a second one of its own, or a subagent's it hosts). Identity
+    /// fails closed for every command beneath it, whichever it belongs to
+    /// and whatever its environment says.
     Conflict {
         host: HostRuntime,
         binding: HostBinding,
@@ -557,7 +609,7 @@ pub fn read_binding(dir: &Path, host: &HostRuntime) -> Result<Option<HostBinding
         .map_err(|error| format!("failed to read {}: {}", path.display(), error))?;
     let binding: HostBinding = serde_json::from_str(&text)
         .map_err(|error| format!("invalid host session binding {}: {}", path.display(), error))?;
-    if binding.version != BINDING_VERSION {
+    if !READABLE_BINDING_VERSIONS.contains(&binding.version) {
         return Err(format!(
             "unsupported host session binding version {} in {}",
             binding.version,
@@ -594,7 +646,10 @@ pub fn read_binding(dir: &Path, host: &HostRuntime) -> Result<Option<HostBinding
 /// Serialize binds for one runtime. Two hooks of one process can race (two
 /// conversations starting tools at once); the read, the decision and the
 /// write must be one step, or the later rename would silently replace the
-/// earlier conversation instead of recording the conflict.
+/// earlier conversation instead of recording the conflict. The lock is held
+/// only around those steps, never while the system is asked about a
+/// process: a hook that has a second conversation to record must not wait
+/// behind another process's code-signing check.
 fn lock_bindings(runtime_dir: &Path) -> Result<fs::File, String> {
     use fs2::FileExt;
     let path = runtime_dir.join(".lock");
@@ -922,8 +977,11 @@ impl RuntimeWitness for SystemWitness {
 
 /// Another incarnation's record that names `conversation` (as the one it
 /// took, or as the one that conflicted it) while that incarnation is still
-/// running. A record that cannot be read binds nobody and is passed over; an
-/// incarnation whose liveness cannot be told is an error, never "gone".
+/// running. A conversation another process only has pending was never taken
+/// there and holds nothing: two processes waiting on one conversation would
+/// otherwise each keep the other out for good. A record that cannot be read
+/// binds nobody and is passed over; an incarnation whose liveness cannot be
+/// told is an error, never "gone".
 fn bound_elsewhere(
     dir: &Path,
     host: &HostRuntime,
@@ -944,12 +1002,14 @@ fn bound_elsewhere(
         let Ok(other) = serde_json::from_str::<HostBinding>(&text) else {
             continue;
         };
-        if other.version != BINDING_VERSION
+        if !READABLE_BINDING_VERSIONS.contains(&other.version)
             || (other.pid == host.pid && other.pid_start == host.start)
         {
             continue;
         }
-        let names_it = same_conversation(&other.conversation, conversation)
+        let took_it =
+            other.pending.is_none() && same_conversation(&other.conversation, conversation);
+        let names_it = took_it
             || other
                 .conflict
                 .as_ref()
@@ -1009,15 +1069,102 @@ fn store_binding(dir: &Path, binding: &HostBinding) -> Result<(), String> {
     )
 }
 
+/// What the first locked step of a bind found for the conversation named.
+enum Named {
+    /// It is already this process's session.
+    Taken(HostBinding),
+    /// It is on record for this process and has not been taken.
+    Pending,
+}
+
+/// Put what a hook named on the record, asking nothing of the system.
+///
+/// A second conversation is recorded as the conflict here, before anything
+/// else happens and without a check that could fail or stall: this write is
+/// what keeps a hosted conversation's command from being its host's, and a
+/// hook is the only thing that sees the second conversation coming.
+fn note_named(
+    dir: &Path,
+    host: &HostRuntime,
+    conversation: &str,
+    event: Option<&str>,
+    now: &str,
+) -> Result<Named, BindRefusal> {
+    let store = |error: String| BindRefusal::new("unavailable", error);
+    match read_binding(dir, host) {
+        Ok(Some(current)) => {
+            if current.conflict.is_some() {
+                return Err(BindRefusal::new(
+                    "conflict",
+                    conflict_message(host, &current),
+                ));
+            }
+            if !same_conversation(&current.conversation, conversation) {
+                // It never replaces the first, taken or pending, and what it
+                // is to the process is not asked: beneath one process the
+                // two cannot be told apart either way.
+                let conflicted = HostBinding {
+                    version: BINDING_VERSION,
+                    conflict: Some(BindingConflict {
+                        conversation: conversation.to_string(),
+                        at: now.to_string(),
+                        event: event.map(str::to_string),
+                    }),
+                    ..current
+                };
+                store_binding(dir, &conflicted).map_err(store)?;
+                return Err(BindRefusal::new(
+                    "conflict",
+                    conflict_message(host, &conflicted),
+                ));
+            }
+            if current.pending.is_none() {
+                return Ok(Named::Taken(current));
+            }
+            Ok(Named::Pending)
+        }
+        // Nothing on record, or a record that cannot be read (another
+        // incarnation's, an unknown format, a damaged file): it binds
+        // nobody, and what this hook names replaces it.
+        Ok(None) | Err(_) => {
+            let named = HostBinding {
+                version: BINDING_VERSION,
+                runtime: host.runtime.to_string(),
+                pid: host.pid,
+                pid_start: host.start.clone(),
+                conversation: conversation.to_string(),
+                bound_at: now.to_string(),
+                event: event.map(str::to_string),
+                pending: Some(Pending {
+                    state: "unchecked".to_string(),
+                    at: now.to_string(),
+                }),
+                conflict: None,
+            };
+            store_binding(dir, &named).map_err(store)?;
+            Ok(Named::Pending)
+        }
+    }
+}
+
 /// Bind `conversation` to this incarnation of `host`, when `witness` shows
 /// that process to be the runtime and to be running that conversation.
 ///
-/// The first conversation taken is the process's. The same one again changes
-/// nothing and checks nothing. Another one is never taken in its place: when
-/// the process is shown to be running it too, the record keeps the first
-/// conversation, gains `conflict`, and stays that way for the life of the
-/// process; when it is not, nothing changes at all. The caller must already
-/// be known to be a hook of `host` ([`hook_provenance`]).
+/// The first conversation a hook names is the only one the process can be,
+/// and it goes on the record before anything is asked about it. It is taken
+/// once the process is shown to be the runtime and to be running it, and no
+/// other running process holds it; until then it is pending, identifies
+/// nobody, and is asked about again at its next event. The same conversation
+/// again, once taken, changes nothing and checks nothing. Another one is
+/// never taken in its place and is never checked: the record keeps the
+/// first, gains `conflict`, and stays that way for the life of the process,
+/// whether the second is a conversation the process runs itself or one it
+/// hosts. The caller must already be known to be a hook of `host`
+/// ([`hook_provenance`]).
+///
+/// The store lock is held around each read-and-write and released while the
+/// system is asked about the process, so recording a second conversation
+/// never waits on another process's checks.
 pub fn bind_conversation(
     dir: &Path,
     host: &HostRuntime,
@@ -1046,117 +1193,143 @@ pub fn bind_conversation(
     })?;
     restrict(dir, 0o700).map_err(store)?;
     restrict(&runtime_dir, 0o700).map_err(store)?;
-    let _serialized = lock_bindings(&runtime_dir).map_err(store)?;
-
-    let not_running = |conversation: &str| {
-        BindRefusal::new(
-            "not-this-process",
-            format!(
-                "agy pid {} is not running conversation {}: it does not hold Antigravity's presence lock for it. \
-A conversation is taken only when Antigravity's own state shows this very process running it; one the process merely hosts \
-(a subagent, a side question) has no identity of its own. Nothing was bound and nothing was changed.",
-                host.pid, conversation
-            ),
-        )
-    };
-    let unchecked = |error: String| {
-        BindRefusal::new(
-            "unavailable",
-            format!(
-                "whether agy pid {} is running conversation {} could not be checked ({}); nothing was bound and nothing was changed",
-                host.pid, conversation, error
-            ),
-        )
-    };
-
     let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
-    // A record that cannot be read (another incarnation's, an older format, a
-    // damaged file) binds nobody, and a witnessed bind replaces it.
-    if let Ok(Some(current)) = read_binding(dir, host) {
-        if current.conflict.is_some() {
-            return Err(BindRefusal::new(
-                "conflict",
-                conflict_message(host, &current),
-            ));
-        }
-        if same_conversation(&current.conversation, conversation) {
+
+    // One: what the hook named, on the record.
+    {
+        let _serialized = lock_bindings(&runtime_dir).map_err(store)?;
+        if let Named::Taken(binding) = note_named(dir, host, conversation, event, &now)? {
             return Ok(BindOutcome {
-                binding: current,
+                binding,
                 changed: false,
             });
         }
-        // Another conversation is named for a process that already has one.
-        // It never replaces the first. What it does depends on whether the
-        // process is really running it.
-        return match witness.holds(host, conversation) {
-            Ok(false) => Err(not_running(conversation)),
-            Err(error) => Err(unchecked(error)),
-            Ok(true) => {
-                let conflicted = HostBinding {
-                    conflict: Some(BindingConflict {
-                        conversation: conversation.to_string(),
-                        at: now,
-                        event: event.map(str::to_string),
-                    }),
-                    ..current
-                };
-                store_binding(dir, &conflicted).map_err(store)?;
-                Err(BindRefusal::new(
-                    "conflict",
-                    conflict_message(host, &conflicted),
-                ))
-            }
-        };
     }
-    witness.genuine(host).map_err(|detail| {
-        BindRefusal::new(
-            "not-genuine",
-            format!(
-                "the process named agy above this hook (pid {}) is not the Antigravity CLI agent-do trusts: {}. \
+
+    // Two: what the kernel says of the process, with the lock released.
+    let verdict = witness
+        .genuine(host)
+        .map_err(|detail| {
+            BindRefusal::new(
+                "not-genuine",
+                format!(
+                    "the process named agy above this hook (pid {}) is not the Antigravity CLI agent-do trusts: {}. \
 A name proves nothing; the code a process runs does. Nothing was bound.",
-                host.pid, detail
-            ),
-        )
-    })?;
-    match witness.holds(host, conversation) {
-        Ok(true) => {}
-        Ok(false) => return Err(not_running(conversation)),
-        Err(error) => return Err(unchecked(error)),
+                    host.pid, detail
+                ),
+            )
+        })
+        .and_then(|()| match witness.holds(host, conversation) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(BindRefusal::new(
+                "not-this-process",
+                format!(
+                    "agy pid {} is not running conversation {}: it does not hold Antigravity's presence lock for it. \
+A conversation is taken only when Antigravity's own state shows this very process running it. Nothing was bound: \
+the conversation is on record as the first this process's hooks named, no command beneath the process has an identity, \
+and its next hook event asks again. A different conversation named here meanwhile leaves the process without one for good.",
+                    host.pid, conversation
+                ),
+            )),
+            Err(error) => Err(BindRefusal::new(
+                "unavailable",
+                format!(
+                    "whether agy pid {} is running conversation {} could not be checked ({}); nothing was bound, \
+and its next hook event asks again",
+                    host.pid, conversation, error
+                ),
+            )),
+        });
+
+    // Three: the record as it stands now, and the verdict applied to it.
+    let _serialized = lock_bindings(&runtime_dir).map_err(store)?;
+    let current = match read_binding(dir, host) {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            return Err(store(format!(
+                "the record of agy pid {} was removed while conversation {} was being checked; nothing was bound, \
+and its next hook event asks again",
+                host.pid, conversation
+            )))
+        }
+        Err(error) => return Err(store(error)),
+    };
+    if current.conflict.is_some() {
+        // Another conversation's hook ran while this one was being checked.
+        return Err(BindRefusal::new(
+            "conflict",
+            conflict_message(host, &current),
+        ));
+    }
+    if !same_conversation(&current.conversation, conversation) {
+        return Err(store(format!(
+            "the record of agy pid {} came to name conversation {} while {} was being checked; nothing was bound",
+            host.pid, current.conversation, conversation
+        )));
+    }
+    if current.pending.is_none() {
+        // Another event of this conversation took it meanwhile.
+        return Ok(BindOutcome {
+            binding: current,
+            changed: false,
+        });
     }
     // One conversation is one process at a time. While another process it
     // is bound to is still running, a second process taking it would be a
     // second actor under the first one's proof: the same conversation
     // resumed by whoever knew its id, beside the session already working.
-    match bound_elsewhere(dir, host, conversation, witness) {
-        Ok(None) => {}
-        Ok(Some(other)) => {
-            return Err(BindRefusal::new(
+    // Asked under the lock, so two processes cannot each find it free.
+    let refusal = match verdict {
+        Err(refusal) => Some(refusal),
+        Ok(()) => match bound_elsewhere(dir, host, conversation, witness) {
+            Ok(None) => None,
+            Ok(Some(other)) => Some(BindRefusal::new(
                 "elsewhere",
                 format!(
                     "conversation {} is already bound to another running agy process (pid {}, since {}). \
 A conversation is one process at a time: end that process, and this one's next hook event takes the conversation. \
-Nothing was bound and nothing was changed.",
+Nothing was bound.",
                     conversation, other.pid, other.bound_at
                 ),
-            ))
-        }
-        Err(error) => return Err(store(error)),
-    }
-    let binding = HostBinding {
-        version: BINDING_VERSION,
-        runtime: host.runtime.to_string(),
-        pid: host.pid,
-        pid_start: host.start.clone(),
-        conversation: conversation.to_string(),
-        bound_at: now,
-        event: event.map(str::to_string),
-        conflict: None,
+            )),
+            Err(error) => Some(store(error)),
+        },
     };
-    store_binding(dir, &binding).map_err(store)?;
-    Ok(BindOutcome {
-        binding,
-        changed: true,
-    })
+    match refusal {
+        Some(refusal) => {
+            // The record says why, for the command that asks who it is.
+            let already = current
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.state == refusal.state);
+            if !already {
+                let noted = HostBinding {
+                    version: BINDING_VERSION,
+                    pending: Some(Pending {
+                        state: refusal.state.to_string(),
+                        at: now,
+                    }),
+                    ..current
+                };
+                store_binding(dir, &noted).map_err(store)?;
+            }
+            Err(refusal)
+        }
+        None => {
+            let binding = HostBinding {
+                version: BINDING_VERSION,
+                bound_at: now,
+                event: event.map(str::to_string),
+                pending: None,
+                ..current
+            };
+            store_binding(dir, &binding).map_err(store)?;
+            Ok(BindOutcome {
+                binding,
+                changed: true,
+            })
+        }
+    }
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
@@ -1280,7 +1453,14 @@ pub fn host_session_from(
         return HostSession::Environment;
     }
     match read_binding(dir, &host) {
+        // Decided before the marker is looked at: beneath a process whose
+        // hooks have named two conversations, a command that carries the
+        // first one's id, or none, is no more the first one's than any other.
         Ok(Some(binding)) if binding.conflict.is_some() => HostSession::Conflict { host, binding },
+        Ok(Some(binding)) if binding.pending.is_some() => HostSession::Unbound {
+            reason: pending_reason(&binding),
+            host,
+        },
         Ok(Some(binding)) => match marker {
             // The marker never chooses a session. It can only show that this
             // command is not the bound conversation's.
@@ -1346,6 +1526,27 @@ If this is not an Antigravity shell at all, unset {marker}.",
     )
 }
 
+/// Why a conversation that is on record and has not been taken leaves its
+/// process unbound.
+fn pending_reason(binding: &HostBinding) -> String {
+    let (state, at) = binding
+        .pending
+        .as_ref()
+        .map(|pending| (pending.state.as_str(), pending.at.as_str()))
+        .unwrap_or(("unchecked", binding.bound_at.as_str()));
+    let why = match state {
+        "not-genuine" => "the process is not the Antigravity CLI agent-do trusts",
+        "not-this-process" => "the process does not hold Antigravity's presence lock for it",
+        "elsewhere" => "it is still bound to another running agy process",
+        "unchecked" => "the checks that decide had not finished",
+        _ => "the checks that decide could not be made",
+    };
+    format!(
+        "its hook named conversation {} and that conversation has not been taken: as of {}, {}; its next hook event asks again",
+        binding.conversation, at, why
+    )
+}
+
 /// What refusing an unbound host session tells the reader to do.
 pub fn unbound_message(host: &HostRuntime, reason: &str) -> String {
     format!(
@@ -1366,10 +1567,13 @@ pub fn conflict_message(host: &HostRuntime, binding: &HostBinding) -> String {
         .unwrap_or(("another conversation", "an earlier time"));
     format!(
         "this shell runs under the Antigravity CLI (agy pid {pid}), and that one process has run more than one conversation: \
-{first} first, then {second} at {at}. agent-do cannot tell which of them a command beneath it belongs to, so it gives none of them \
-an identity here: one agy process is one agent-do session. Nothing was changed for either conversation. To go on as one of them, \
-end this agy process and resume that conversation in a process of its own (`agy --conversation <conversation id>`); \
-its claims are still held by the same proof.",
+its hooks named {first} first, then {second} at {at}. It makes no difference what the second is to the first \
+(a subagent the session started, or any other conversation this process came to run): their commands run beneath \
+the same process, and agent-do cannot tell which of them a command belongs to, whatever the command's environment says. \
+So it gives none of them an identity here, for as long as this process runs: one agy process is one agent-do session. \
+Nothing was changed for either conversation. To go on as one of them, end this agy process and resume that conversation \
+in a process of its own (`agy --conversation <conversation id>`); its claims are still held by the same proof. \
+A session that needs its agent-do identity does not start subagents.",
         pid = host.pid,
         first = binding.conversation,
         second = second,
@@ -1382,7 +1586,7 @@ pub fn mismatch_message(host: &HostRuntime, binding: &HostBinding, marker: &str)
     format!(
         "this command's {env} names conversation {marker}, and the agy process above it (pid {pid}) is bound to conversation {bound}. \
 agent-do never lets that variable choose a session, and a command that is not the bound conversation's gets no identity. \
-A second conversation of the same agy process (a subagent, a side question) has none here; run it in an agy process of its own.",
+Nothing was changed by asking.",
         env = ANTIGRAVITY_MARKER_ENV,
         marker = marker,
         pid = host.pid,
@@ -1831,49 +2035,238 @@ mod tests {
         assert_eq!(clean.binding.conversation, OTHER);
     }
 
+    /// Every marker a command beneath the process could carry: its own
+    /// conversation's, the other one's, and none at all.
+    fn nobody_is_identified(parsed: &ProcessTable, dir: &Path, first: &str, second: &str) {
+        for marker in [Some(first), Some(second), None] {
+            match host_session_from(parsed, dir, 301, marker) {
+                HostSession::Conflict { host, binding } => {
+                    assert_eq!(host.pid, 200);
+                    assert_eq!(binding.conversation, first);
+                    assert_eq!(binding.conflict.as_ref().unwrap().conversation, second);
+                }
+                other => panic!(
+                    "with marker {:?} a process that has met a second conversation must identify nobody: {:?}",
+                    marker, other
+                ),
+            }
+        }
+    }
+
     #[test]
-    fn a_conversation_the_process_is_not_running_is_never_taken() {
+    fn a_conversation_the_process_only_hosts_ends_identity_beneath_it() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let parsed = table(NESTED);
         let runtime = parsed.nearest_runtime(301).unwrap();
-        // The process runs CONVERSATION and nothing else.
+        // The process runs CONVERSATION and holds no lock for anything else:
+        // OTHER is a subagent's conversation, hosted inside it.
+        let witness = Witness::running(&[CONVERSATION]);
+        let bound = bind_conversation(&dir, &runtime, CONVERSATION, Some("SessionStart"), &witness)
+            .unwrap();
+        assert!(bound.changed && bound.binding.pending.is_none());
+        // Before the subagent exists, its parent's command is its parent's,
+        // with the marker agy sets or with none.
+        for marker in [Some(CONVERSATION), None] {
+            assert!(matches!(
+                host_session_from(&parsed, &dir, 301, marker),
+                HostSession::Bound { .. }
+            ));
+        }
+
+        // The subagent's first event. It is recorded without asking the
+        // system anything: a witness that would refuse or fail every
+        // question changes nothing about the outcome.
+        let unasked = Witness {
+            genuine: Err("not asked".to_string()),
+            running: Vec::new(),
+            broken: true,
+            others_live: None,
+        };
+        let refusal =
+            bind_conversation(&dir, &runtime, OTHER, Some("SessionStart"), &unasked).unwrap_err();
+        assert_eq!(refusal.state, "conflict");
+        assert!(
+            refusal.message.contains(CONVERSATION)
+                && refusal.message.contains(OTHER)
+                && refusal.message.contains("subagent"),
+            "{}",
+            refusal.message
+        );
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(stored.conversation, CONVERSATION);
+        assert_eq!(stored.conflict.as_ref().unwrap().conversation, OTHER);
+        assert_eq!(stored.version, BINDING_VERSION);
+
+        // The finding: the subagent's command with its marker removed, or
+        // rewritten to its parent's, was the parent. Now it is nobody, and
+        // so is every other command beneath that process.
+        nobody_is_identified(&parsed, &dir, CONVERSATION, OTHER);
+
+        // Never cleared: the parent's next event, the subagent's, a third.
+        for again in [CONVERSATION, OTHER, THIRD] {
+            let refusal =
+                bind_conversation(&dir, &runtime, again, Some("Stop"), &witness).unwrap_err();
+            assert_eq!(refusal.state, "conflict", "{} was not refused", again);
+            assert_eq!(read_binding(&dir, &runtime).unwrap().unwrap(), stored);
+        }
+
+        // The parent resumed in a process of its own, once this one has
+        // ended, is itself again.
+        let resumed = host(260, "Mon Nov 16 10:00:00 2026");
+        let fresh = bind_conversation(
+            &dir,
+            &resumed,
+            CONVERSATION,
+            Some("PreInvocation"),
+            &witness,
+        )
+        .unwrap();
+        assert!(fresh.changed && fresh.binding.conflict.is_none());
+    }
+
+    #[test]
+    fn a_hosted_conversation_named_first_is_never_taken_and_still_counts() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
         let witness = Witness::running(&[CONVERSATION]);
 
-        // Named first, for a process that has no binding yet: nothing is written.
+        // The first event this process's hooks deliver is the subagent's
+        // (its parent's earlier ones were refused, or the hook is new here).
         let refusal =
             bind_conversation(&dir, &runtime, OTHER, Some("SessionStart"), &witness).unwrap_err();
         assert_eq!(refusal.state, "not-this-process");
         assert!(refusal.message.contains(OTHER) && refusal.message.contains("presence lock"));
-        assert_eq!(read_binding(&dir, &runtime), Ok(None));
+        // It is on record, pending, and identifies nobody.
+        let noted = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(noted.conversation, OTHER);
+        assert_eq!(
+            noted.pending.as_ref().map(|pending| pending.state.as_str()),
+            Some("not-this-process")
+        );
+        for marker in [Some(OTHER), Some(CONVERSATION), None] {
+            match host_session_from(&parsed, &dir, 301, marker) {
+                HostSession::Unbound { reason, .. } => assert!(
+                    reason.contains(OTHER) && reason.contains("presence lock"),
+                    "{}",
+                    reason
+                ),
+                other => panic!("a pending conversation must identify nobody: {:?}", other),
+            }
+        }
+        // Asked again, it is still not taken, and the record is not rewritten.
+        assert_eq!(
+            bind_conversation(&dir, &runtime, OTHER, Some("PreInvocation"), &witness)
+                .unwrap_err()
+                .state,
+            "not-this-process"
+        );
+        assert_eq!(read_binding(&dir, &runtime).unwrap().unwrap(), noted);
+
+        // Then the conversation the process really runs is named. It is a
+        // second conversation here, so it is not taken either: had the first
+        // been forgotten, the subagent's command already running beneath
+        // this process would have become its parent.
+        let refusal = bind_conversation(
+            &dir,
+            &runtime,
+            CONVERSATION,
+            Some("PreInvocation"),
+            &witness,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.state, "conflict");
+        nobody_is_identified(&parsed, &dir, OTHER, CONVERSATION);
+    }
+
+    #[test]
+    fn a_conversation_named_before_it_can_be_shown_is_taken_once_it_can() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+
+        // Its lock does not show yet, then the listing fails, then it shows.
+        let not_yet = Witness::running(&[]);
+        let first = bind_conversation(&dir, &runtime, CONVERSATION, Some("SessionStart"), &not_yet)
+            .unwrap_err();
+        assert_eq!(first.state, "not-this-process");
+        let blind = Witness {
+            broken: true,
+            ..Witness::running(&[])
+        };
+        let second = bind_conversation(&dir, &runtime, CONVERSATION, Some("PreInvocation"), &blind)
+            .unwrap_err();
+        assert_eq!(second.state, "unavailable");
+        let noted = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(
+            noted.pending.as_ref().map(|pending| pending.state.as_str()),
+            Some("unavailable")
+        );
         assert!(matches!(
-            host_session_from(&parsed, &dir, 301, None),
+            host_session_from(&parsed, &dir, 301, Some(CONVERSATION)),
             HostSession::Unbound { .. }
         ));
 
-        // The conversation it does run is taken.
-        let bound = bind_conversation(&dir, &runtime, CONVERSATION, Some("SessionStart"), &witness)
-            .unwrap();
-        assert!(bound.changed);
-
-        // Named afterwards (a subagent's event, or a payload someone made
-        // up): refused, and the process is neither rebound nor conflicted.
-        for stray in [OTHER, THIRD] {
-            let refusal =
-                bind_conversation(&dir, &runtime, stray, Some("PreToolUse"), &witness).unwrap_err();
-            assert_eq!(refusal.state, "not-this-process");
-            assert_eq!(
-                read_binding(&dir, &runtime).unwrap().unwrap(),
-                bound.binding
-            );
-        }
+        // The same conversation is not a second one: it is taken.
+        let taken = bind(&dir, &runtime, CONVERSATION, Some("PreToolUse")).unwrap();
+        assert!(
+            taken.changed && taken.binding.pending.is_none() && taken.binding.conflict.is_none()
+        );
+        assert_eq!(taken.binding.event.as_deref(), Some("PreToolUse"));
         match host_session_from(&parsed, &dir, 301, Some(CONVERSATION)) {
-            HostSession::Bound { binding, .. } => assert_eq!(binding, bound.binding),
-            other => panic!(
-                "the process's own conversation must still resolve: {:?}",
-                other
-            ),
+            HostSession::Bound { binding, .. } => assert_eq!(binding, taken.binding),
+            other => panic!("once shown, the conversation must resolve: {:?}", other),
         }
+    }
+
+    #[test]
+    fn a_version_two_record_says_what_it_said() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+        bind(&dir, &runtime, CONVERSATION, Some("SessionStart")).unwrap();
+        let path = binding_path(&dir, ANTIGRAVITY, 200);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+
+        // A taken conversation, as the build before `pending` wrote it.
+        value["version"] = serde_json::json!(2);
+        fs::write(&path, value.to_string()).unwrap();
+        assert!(matches!(
+            host_session_from(&parsed, &dir, 301, None),
+            HostSession::Bound { .. }
+        ));
+        // The same conversation again leaves the older record as it is.
+        assert!(!bind(&dir, &runtime, CONVERSATION, None).unwrap().changed);
+        assert_eq!(read_binding(&dir, &runtime).unwrap().unwrap().version, 2);
+
+        // Its conflict is not forgotten because the format moved on.
+        value["conflict"] =
+            serde_json::json!({ "conversation": OTHER, "at": "2026-11-16T00:00:00Z" });
+        fs::write(&path, value.to_string()).unwrap();
+        nobody_is_identified(&parsed, &dir, CONVERSATION, OTHER);
+        assert_eq!(
+            bind(&dir, &runtime, CONVERSATION, None).unwrap_err().state,
+            "conflict"
+        );
+
+        // And an unconflicted one that meets a second conversation is
+        // rewritten in the current format with the conflict on it.
+        value.as_object_mut().unwrap().remove("conflict");
+        fs::write(&path, value.to_string()).unwrap();
+        assert_eq!(
+            bind(&dir, &runtime, THIRD, Some("SessionStart"))
+                .unwrap_err()
+                .state,
+            "conflict"
+        );
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(stored.version, BINDING_VERSION);
+        assert_eq!(stored.conflict.unwrap().conversation, THIRD);
     }
 
     #[test]
@@ -1904,10 +2297,20 @@ mod tests {
             "{}",
             refusal.message
         );
-        assert_eq!(read_binding(&dir, &second), Ok(None));
-        // A conversation nobody else holds is taken as ever.
-        assert!(bind_conversation(&dir, &second, OTHER, None, &while_live).is_ok());
-        fs::remove_file(binding_path(&dir, ANTIGRAVITY, 260)).unwrap();
+        // It is on record for the second process as named and not taken.
+        let pending_state = |runtime: &HostRuntime| {
+            read_binding(&dir, runtime)
+                .unwrap()
+                .unwrap()
+                .pending
+                .map(|pending| pending.state)
+        };
+        assert_eq!(pending_state(&second).as_deref(), Some("elsewhere"));
+        // A conversation nobody else holds is taken as ever, by a process
+        // that has named no other.
+        let apart = host(261, "Mon Nov 16 10:00:30 2026");
+        assert!(bind_conversation(&dir, &apart, OTHER, None, &while_live).is_ok());
+        fs::remove_file(binding_path(&dir, ANTIGRAVITY, 261)).unwrap();
 
         // Whether the first is still running cannot be told: nothing is
         // taken on a guess.
@@ -1917,11 +2320,34 @@ mod tests {
         };
         let refusal = bind_conversation(&dir, &second, CONVERSATION, None, &unknown).unwrap_err();
         assert_eq!(refusal.state, "unavailable");
-        assert_eq!(read_binding(&dir, &second), Ok(None));
+        assert_eq!(pending_state(&second).as_deref(), Some("unavailable"));
 
-        // The first process has ended: this is a resume, and it binds.
+        // A process that only has the conversation pending holds nothing: a
+        // third process waiting on the same conversation is refused for the
+        // first one's sake, never for the second's.
+        let waiting = host(262, "Mon Nov 16 10:01:00 2026");
+        let refusal =
+            bind_conversation(&dir, &waiting, CONVERSATION, None, &while_live).unwrap_err();
+        assert_eq!(refusal.state, "elsewhere");
+        assert!(refusal.message.contains("pid 200"), "{}", refusal.message);
+        fs::remove_file(binding_path(&dir, ANTIGRAVITY, 200)).unwrap();
+        // With the first one's record gone, both are waiting on nobody: the
+        // one whose event comes first takes it, and then the other is kept out.
+        let taken = bind_conversation(&dir, &waiting, CONVERSATION, None, &while_live).unwrap();
+        assert!(taken.changed);
+        let refusal =
+            bind_conversation(&dir, &second, CONVERSATION, None, &while_live).unwrap_err();
+        assert_eq!(refusal.state, "elsewhere");
+        assert!(refusal.message.contains("pid 262"), "{}", refusal.message);
+        fs::remove_file(binding_path(&dir, ANTIGRAVITY, 262)).unwrap();
+
+        // The earlier processes have ended: this is a resume, and it binds.
         let resumed = bind(&dir, &second, CONVERSATION, Some("PreInvocation")).unwrap();
-        assert!(resumed.changed && resumed.binding.conflict.is_none());
+        assert!(
+            resumed.changed
+                && resumed.binding.conflict.is_none()
+                && resumed.binding.pending.is_none()
+        );
 
         // A process that came to run the conversation as its second one (and
         // is conflicted by it) holds it just the same while it runs.
@@ -1948,7 +2374,8 @@ mod tests {
     fn a_process_that_is_not_the_runtime_is_never_bound() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
-        let runtime = host(200, "Mon Nov 16 09:12:01 2026");
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
         // Something named agy that even holds the conversation's lock open.
         let impostor = Witness {
             genuine: Err(
@@ -1973,12 +2400,37 @@ mod tests {
             "{}",
             refusal.message
         );
-        assert_eq!(read_binding(&dir, &runtime), Ok(None));
-        assert!(!binding_path(&dir, ANTIGRAVITY, 200).exists());
+        // What its hook named is on record and was not taken: nobody is
+        // identified beneath it, and no running process is kept out of the
+        // conversation by it.
+        let noted = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(
+            noted.pending.as_ref().map(|pending| pending.state.as_str()),
+            Some("not-genuine")
+        );
+        match host_session_from(&parsed, &dir, 301, Some(CONVERSATION)) {
+            HostSession::Unbound { reason, .. } => {
+                assert!(reason.contains("not the Antigravity CLI"), "{}", reason)
+            }
+            other => panic!(
+                "a process that is not the runtime must stay unbound: {:?}",
+                other
+            ),
+        }
+        let real = host(260, "Mon Nov 16 10:00:00 2026");
+        let while_live = Witness {
+            others_live: Some(true),
+            ..Witness::running(&[CONVERSATION])
+        };
+        assert!(
+            bind_conversation(&dir, &real, CONVERSATION, None, &while_live)
+                .unwrap()
+                .changed
+        );
     }
 
     #[test]
-    fn a_check_that_cannot_be_made_changes_nothing() {
+    fn a_check_that_cannot_be_made_takes_nothing() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let runtime = host(200, "Mon Nov 16 09:12:01 2026");
@@ -1988,21 +2440,26 @@ mod tests {
             broken: true,
             others_live: Some(false),
         };
-        // No binding yet: none is written on a guess.
+        // No binding yet: nothing is taken on a guess.
         let refusal = bind_conversation(&dir, &runtime, CONVERSATION, None, &blind).unwrap_err();
         assert_eq!(refusal.state, "unavailable");
-        assert_eq!(read_binding(&dir, &runtime), Ok(None));
-        // Bound already: another conversation that cannot be checked neither
-        // replaces the first nor conflicts it. Its next event asks again.
+        assert!(refusal.message.contains("could not be checked"));
+        let noted = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(
+            noted.pending.as_ref().map(|pending| pending.state.as_str()),
+            Some("unavailable")
+        );
+        // Bound already: a second conversation needs no check to be a
+        // second conversation. A system that answers nothing cannot delay
+        // or lose the record of it.
         let bound = bind(&dir, &runtime, CONVERSATION, None).unwrap();
+        assert!(bound.changed);
         let refusal =
             bind_conversation(&dir, &runtime, OTHER, Some("PreToolUse"), &blind).unwrap_err();
-        assert_eq!(refusal.state, "unavailable");
-        assert!(refusal.message.contains("could not be checked"));
-        assert_eq!(
-            read_binding(&dir, &runtime).unwrap().unwrap(),
-            bound.binding
-        );
+        assert_eq!(refusal.state, "conflict");
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(stored.conversation, CONVERSATION);
+        assert_eq!(stored.conflict.unwrap().conversation, OTHER);
     }
 
     #[test]
@@ -2095,8 +2552,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let runtime = host(200, "Mon Nov 16 09:12:01 2026");
-        // Two conversations racing for one process: exactly one is bound and
-        // the other is the conflict, whichever thread wins.
+        // Two conversations racing for one process: one is named first and
+        // the other is the conflict, whichever thread wins. The first is
+        // taken only if its checks finished before the second was named;
+        // either way the second is on the record and nobody is identified.
         let workers: Vec<_> = [CONVERSATION, OTHER]
             .into_iter()
             .map(|conversation| {
@@ -2109,14 +2568,16 @@ mod tests {
             .into_iter()
             .map(|worker| worker.join().unwrap())
             .collect();
-        // One was taken; the other was refused as the conflict.
-        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
-        assert!(outcomes.iter().any(|outcome| outcome
-            .as_ref()
-            .is_err_and(|refusal| refusal.state == "conflict")));
+        assert!(outcomes.iter().filter(|outcome| outcome.is_ok()).count() <= 1);
+        assert!(outcomes
+            .iter()
+            .filter_map(|outcome| outcome.as_ref().err())
+            .all(|refusal| refusal.state == "conflict"));
+        assert!(outcomes.iter().any(|outcome| outcome.is_err()));
         let stored = read_binding(&dir, &runtime).unwrap().unwrap();
         let conflict = stored
             .conflict
+            .clone()
             .expect("the second bind is recorded, never lost");
         let pair = [stored.conversation.as_str(), conflict.conversation.as_str()];
         assert!(
@@ -2124,6 +2585,10 @@ mod tests {
             "{:?}",
             pair
         );
+        for outcome in outcomes.iter().flatten() {
+            // The one that was taken is the one named first.
+            assert_eq!(outcome.binding.conversation, stored.conversation);
+        }
         let lock = dir.join(ANTIGRAVITY).join(".lock");
         assert_eq!(
             fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
