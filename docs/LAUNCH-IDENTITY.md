@@ -80,7 +80,7 @@ Visible in `agent-do manna identity --json` as `resolution.state` on a refusal (
 | `mismatch` | the command's `ANTIGRAVITY_CONVERSATION_ID` names another conversation than the bound one | refuses, exit 2; nothing changes | refuses, exit 2 |
 | `nested` | `claude`, `codex` or another `agy` is nearest and was itself started beneath `agy` | refuses, exit 2; such an `agy` binds nothing | refuses, exit 2 |
 | `unverified` | the shell carries `agy`'s marker and no runtime is visible above it: inside the terminal sandbox, or a job detached from `agy` | refuses, exit 2, naming the sandbox setting | refuses, exit 2 |
-| `pinned` | a complete explicit Manna pin is set | the pinned lane; `resolution.source: explicit` | that lane's own coord pins, as under any runtime |
+| `pinned` | a complete explicit Manna pin is set | the pinned lane; `resolution.source: explicit` | the session whose record already carries the pin's proof, or the one coord minted for that proof; never a session the pin merely names |
 
 What follows from binding to pid and start time:
 
@@ -93,7 +93,7 @@ What follows from binding to pid and start time:
 
 `manna identity --json` states how it resolved the caller in a `resolution` block under the contract `manna-identity/1`. Beneath `agy`, coord acts only on an answer that carries exactly that contract and agrees with what coord can see for itself (the `agy` process it found, the label of the conversation, both halves of a pin in its own environment). An older Manna answers without the block, from whatever a launching session left in the environment; coord refuses that answer and identifies nobody. So a Manna binary that was not rebuilt with coord costs an Antigravity session its identity, and never hands it its launcher's. Land the two together: `cargo build --release` in `tools/agent-manna` is part of landing this change.
 
-A pin beneath `agy` is only ever itself. A complete `MANNA_SESSION_ID` and `MANNA_SESSION_TOKEN` is something any command can make up, so coord holds a pinned caller there to the pin's own proof: the coord session it names, by variable or by hook payload, must not already be bound to another Manna proof.
+A pin beneath `agy` is named by its proof, and by nothing it says. A complete `MANNA_SESSION_ID` and `MANNA_SESSION_TOKEN` is something any command can make up, and the id is only a word; what the caller can show is the proof Manna derives from the token. So coord accepts a session a pinned caller names (by `AGENT_DO_COORD_SESSION`, or by a hook payload) only when that session's record already carries the same proof. A session bound to another proof, one with no proof, one with no record and a store that cannot be read are all refusals (exit 2). Naming no session, the caller is the session coord minted for its proof, a name nobody chose. The check is made when the caller is identified and again with the store lock taken, in every section that writes.
 
 ### Hooks
 
@@ -117,7 +117,7 @@ Registering a hook signs nobody in and starts nothing. `agy` uses its own sign-i
 - **Not per-subagent.** A subagent's conversation is never bound. Its commands are refused when they carry its own conversation id, and are indistinguishable from the parent's when they carry none.
 - **Not the desktop app, and not other platforms.** Only a process named `agy` running the signed Antigravity CLI is recognized, and code identity is read on macOS only.
 - **Not a fix for sessions already running.** A Claude session that inherited another session's `CLAUDE_SESSION_ID` keeps it until a launcher clears the variable; the Claude session-start hook still leaves an inherited value in place (`mn-5eb799`).
-- **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record.
+- **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record. Two coord writes identify nobody under any runtime, by design of their callers, and take the session they act on from their input: an explicit pulse (`pulse record --session`) and the doorbell (`bell check --from-hook`). A command beneath `agy` can use them as any other process can.
 
 ## What version 2 corrected
 
@@ -135,7 +135,7 @@ The review of `launch-identity/1` reproduced three ways for one conversation to 
 
 `agy` 1.5.9 on macOS, consumer Google sign-in, model `gemini-4-carbon-medium`, 2026-11-16. A disposable repository with the hook registered in that repository's own `.agents/hooks.json`, an agent-do home of its own with a trust record naming the real `~/.gemini/antigravity-cli`, and `agy` started from inside a Claude session whose environment carried another session's `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION`. Settings were passed for one session with `--settings` and never saved. Recorders ran inside the real hook and command processes. Two rounds: the first against version 1, the second (eight headless turns) against this version.
 
-Six of the eight turns ran commit `0fac9b7`, the one before the last change to this version. That last change added three refusals whose conditions did not arise in any turn (an `agy` started beneath another `agy`; a conversation still bound to another running process; an explicit pin beneath `agy` naming a coord session another proof holds) and made coord walk the whole ancestry instead of a fixed depth. One result below would read differently now: the shell named `agy` was refused as `not-genuine`, and is refused today one step earlier, as `nested`, because a command started it beneath an `agy` process. The stand-in suite covers the additions; the real CLI has not run them.
+Six of the eight turns ran commit `0fac9b7`. Two later commits to this version added refusals whose conditions did not arise in any turn (an `agy` started beneath another `agy`; a conversation still bound to another running process; an explicit pin beneath `agy` naming a coord session whose record does not carry its proof) and made coord walk the whole ancestry instead of a fixed depth. One result below would read differently now: the shell named `agy` was refused as `not-genuine`, and is refused today one step earlier, as `nested`, because a command started it beneath an `agy` process. The stand-in suite covers the additions; the real CLI has not run them.
 
 **How `agy` starts things, and what it holds.**
 

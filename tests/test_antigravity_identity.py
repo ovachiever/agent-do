@@ -49,8 +49,11 @@ Scenarios:
      or without a terminal or a marker, as a session and as a command of a
      bound session; another `agy` beneath agy binds nothing and is nobody;
      a complete explicit Manna pin is a credential under every runtime and
-     still identifies a scripted lane there, but only as itself: it cannot
-     name a coord session another proof holds
+     still identifies a scripted lane there. To coord it is named by its
+     proof and by nothing it says: a session it names must already carry
+     that proof (another's, one with no proof, one with no record and a
+     store that cannot be read are all refused), and naming none it is the
+     session coord minted for the proof, which no pin can choose
   7. resume: a new agy process whose hook names the same conversation is the
      same actor, whether SessionStart or PreInvocation fires first
   8. reused pane and recycled pid: a new process inherits nothing
@@ -75,6 +78,10 @@ Scenarios:
      an older Manna's success, a malformed answer, an unknown contract, an
      inconsistent one, or an explicit pin the caller does not hold are all
      refused (exit 2) and never resolve the launching session
+ 16. a pin under the lock: in process, a pinned caller that was let in is
+     refused at the next write when its record is no longer its own, by a
+     writer that never registers, with the store lock taken; nobody else
+     is held to anything
  15. one conversation is one process at a time: while the process a
      conversation is bound to still runs, a second process really running
      it binds nothing and is nobody; once the first has ended, the second
@@ -90,6 +97,7 @@ Nothing here touches the developer's repositories or $HOME.
 from __future__ import annotations
 
 import copy
+import importlib.machinery
 import importlib.util
 import json
 import os
@@ -863,8 +871,12 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
     inner_pin = {name: pinned_inner.env[name] for name in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "AGENT_DO_COORD_SESSION", "AGENT_DO_COORD_PID", "AGENT_DO_COORD_PID_START")}
     got = inner.json([MANNA, "identity", "--json"], cwd=estate.primary, env=inner_pin, what=f"{label}: a pinned lane beneath claude beneath agy")
     require(got["session"] == "pinned-inner" and got["resolution"]["source"] == "explicit", f"{label}: the pin is the lane: {got}")
+    # To coord a session the lane names is only a claim until its record
+    # carries the lane's proof. Registered where the lane lives, it does.
+    coord_refused(inner, estate, [COORD, "whoami", "--json"], f"{label}: a pinned lane naming a session it never registered", saying=NO_RECORD, env=inner_pin)
+    fx.coord_json(["touch"], cwd=estate.primary, env=pinned_inner.env)
     who = inner.json([COORD, "whoami", "--json"], cwd=estate.primary, env=inner_pin, what=f"{label}: the pinned lane's coord session")
-    require(who["agent_id"] == "session-pinnedinner" and who["manna"]["session"] == "pinned-inner", f"{label}: and coord follows the pin: {who}")
+    require(who["agent_id"] == "session-pinnedinner" and who["manna"]["session"] == "pinned-inner", f"{label}: and coord follows the pin to the session that carries its proof: {who}")
     inner.end()
 
     # The same thing made by a command: a process named claude, started by a
@@ -915,10 +927,12 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
         got["session"] == "pinned-lane" and "host" not in got and got["resolution"] == {"contract": IDENTITY_CONTRACT, "source": "explicit"},
         f"{label}: the pin outranks the binding, and says so by its source and by omitting the host block: {got}",
     )
+    coord_refused(outer, estate, [COORD, "whoami", "--json"], f"{label}: a pinned lane naming a session it never registered", saying=NO_RECORD, env=pin_env)
+    fx.coord_json(["touch"], cwd=estate.primary, env=pinned.env)
     who = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env=pin_env, what=f"{label}: pinned whoami under agy")
     require(
         who["agent_id"] == "session-pinnedlane" and who["anchor"] == "explicit" and who["manna"]["session"] == "pinned-lane" and "native_identity" not in who,
-        f"{label}: a scripted lane's coord pins are its own beneath agy as anywhere: {who}",
+        f"{label}: a scripted lane's coord session is its own beneath agy once its record carries the lane's proof: {who}",
     )
     # Half a pin is nobody, beneath agy as anywhere.
     half = outer.run([MANNA, "identity", "--json"], cwd=estate.primary, env={"MANNA_SESSION_ID": "pinned-lane"})
@@ -931,31 +945,82 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
         half_who["code"] == NEEDS_AUTHORIZATION and "session-pinnedlane" not in half_who["stdout"],
         f"{label}: and coord gives half a pin nothing either, least of all the label it names: {half_who}",
     )
-    # A pin is self-made: anyone can choose an id and a token. Beneath agy it
-    # is only ever itself. With one, a command cannot name a coord session
-    # another proof holds: not a peer's, not the conversation it runs under.
+    # A pin is self-made: anyone can choose an id and a token. Beneath agy
+    # coord names it by its proof and by nothing it says.
     made_up = {"MANNA_SESSION_ID": "made-up-lane", "MANNA_SESSION_TOKEN": "m" * 40}
+    made_up_proof = outer.json([MANNA, "identity", "--json"], cwd=estate.primary, env=made_up, what=f"{label}: the made-up pin in manna")["proof"]
     peer_agent = fx.coord_json(["whoami"], cwd=estate.primary, env=other.env)["agent_id"]
-    peer_before = record(estate, peer_agent)
-    outer_before = record(estate, agent_for(outer_conversation))
-    for name, chosen_session, agent in (("a peer's", other.env["AGENT_DO_COORD_SESSION"], peer_agent), ("the Antigravity conversation's", outer_conversation, agent_for(outer_conversation))):
-        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "not mine", "--json"]):
-            said = coord_refused(outer, estate, [COORD, *command], f"{label}: a made-up pin naming {name} coord session, {command[0]}",
-                                 saying="bound to another Manna proof", env={**made_up, "AGENT_DO_COORD_SESSION": chosen_session})
-            require(agent in said["error"], f"{label}: the refusal names the session it would not be: {said}")
-    forged_pulse = json.dumps({"hook_event_name": "PreToolUse", "session_id": other.env["AGENT_DO_COORD_SESSION"], "cwd": str(estate.primary), "tool_name": "forged_tool"})
-    quiet = outer.run([COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, env=made_up, stdin=forged_pulse)
-    require(quiet["code"] == 0 and quiet["stdout"] == "", f"{label}: a made-up pin's pulse naming a peer is silent: {quiet}")
-    require(
-        record(estate, peer_agent) == peer_before and record(estate, agent_for(outer_conversation)) == outer_before and pulse_row(estate, peer_agent) is None,
-        f"{label}: neither session's presence was written by the made-up pin",
+    # A session with a record and no Manna proof at all: a shell nobody identified.
+    nobody_env = {**base, "AGENT_DO_COORD_SESSION": "proofless-lane", "AGENT_DO_COORD_PID": str(os.getpid()), "AGENT_DO_COORD_PID_START": fx.lstart(os.getpid())}
+    proofless_agent = fx.coord_json(["touch"], cwd=estate.primary, env=nobody_env)["agent_id"]
+    require(not (record(estate, proofless_agent).get("manna") or {}).get("proof"), f"{label}: fixture: {proofless_agent} carries no proof: {record(estate, proofless_agent)}")
+    drain_background_writers(root)
+    store = coord_dir(estate) / "agents.json"
+    before = store.read_bytes()
+    pulse_before = (coord_dir(estate) / "pulse.json").read_bytes() if (coord_dir(estate) / "pulse.json").exists() else None
+    named = (
+        ("a peer's", other.env["AGENT_DO_COORD_SESSION"], peer_agent, "bound to another Manna proof"),
+        ("the Antigravity conversation's", outer_conversation, agent_for(outer_conversation), "bound to another Manna proof"),
+        ("a proofless", "proofless-lane", proofless_agent, "carries no Manna proof"),
+        ("a nonexistent", "nobody-yet", agent_for("nobody-yet"), NO_RECORD),
+        ("its own id as a", "made-up-lane", agent_for("made-up-lane"), NO_RECORD),
     )
-    # As itself, the made-up lane is a lane: a session nobody else holds.
-    own = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env={**made_up, "AGENT_DO_COORD_SESSION": "made-up-lane"}, what=f"{label}: the made-up lane as itself")
-    require(own["agent_id"] == "session-madeuplane" and own["manna"]["session"] == "made-up-lane", f"{label}: a pin names itself and nothing else: {own}")
+    for name, chosen_session, agent, why in named:
+        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "not mine", "--json"], ["stop", "--json"]):
+            said = coord_refused(outer, estate, [COORD, *command], f"{label}: a made-up pin naming {name} coord session, {command[0]}",
+                                 saying=why, env={**made_up, "AGENT_DO_COORD_SESSION": chosen_session})
+            require(agent in said["error"], f"{label}: the refusal names the session it would not be: {said}")
+        forged_pulse = json.dumps({"hook_event_name": "PreToolUse", "session_id": chosen_session, "cwd": str(estate.primary), "tool_name": "forged_tool"})
+        quiet = outer.run([COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, env=made_up, stdin=forged_pulse)
+        require(quiet["code"] == 0 and quiet["stdout"] == "", f"{label}: a made-up pin's pulse naming {name} session is silent: {quiet}")
+    # A store that cannot be read holds nobody to anything, so nobody is let in.
+    try:
+        store.write_text("{ not json", encoding="utf-8")
+        for env in (made_up, {**made_up, "AGENT_DO_COORD_SESSION": other.env["AGENT_DO_COORD_SESSION"]}):
+            coord_refused(outer, estate, [COORD, "touch", "--json"], f"{label}: a made-up pin and a store that cannot be read", saying="cannot be read", env=env, unset=[] if "AGENT_DO_COORD_SESSION" in env else ["AGENT_DO_COORD_SESSION"])
+        require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: the unreadable store was left as it was")
+    finally:
+        store.write_bytes(before)
+    require(
+        store.read_bytes() == before and ((coord_dir(estate) / "pulse.json").read_bytes() if pulse_before is not None else None) == pulse_before,
+        f"{label}: {len(named)} sessions named by a made-up pin, in five ways each, and nothing in the store moved: no record written, none created, no pulse row",
+    )
+
+    # Naming none, the made-up lane is the session coord minted for its
+    # proof: a name nobody chose, so it is nobody else's, now or later.
+    lane = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env=made_up, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: the made-up lane naming no session")
+    taken = {peer_agent, agent_for(outer_conversation), proofless_agent, agent_for("made-up-lane"), agent_for("nobody-yet")}
+    require(
+        lane["agent_id"] not in taken and lane["identity_source"] == "manna-pin" and (lane["manna"]["session"], lane["manna"]["proof"]) == ("made-up-lane", made_up_proof) and "native_identity" not in lane,
+        f"{label}: the session minted for the proof, carrying it: {lane}",
+    )
+    outer.ok([COORD, "focus", "set", "a lane of its own", "--json"], cwd=estate.primary, env=made_up, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: the made-up lane sets a focus")
+    again = outer.json([COORD, "touch", "--json"], cwd=estate.primary, env=made_up, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: the made-up lane again")
+    focus = json.loads((coord_dir(estate) / "focus.json").read_text(encoding="utf-8"))["focus"]
+    require(
+        again["agent_id"] == lane["agent_id"] and record(estate, lane["agent_id"])["manna"]["proof"] == made_up_proof and focus[lane["agent_id"]]["goal"] == "a lane of its own",
+        f"{label}: the same session on every call, bound to the proof, with the focus it set: {again}",
+    )
+    by_name = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env={**made_up, "AGENT_DO_COORD_SESSION": lane["session"]}, what=f"{label}: the made-up lane naming its minted session")
+    require(by_name["agent_id"] == lane["agent_id"], f"{label}: named, the session that carries its proof is accepted: {by_name}")
+    # The same id under another token is another proof: not that lane.
+    other_token = {"MANNA_SESSION_ID": "made-up-lane", "MANNA_SESSION_TOKEN": "n" * 40}
+    said = coord_refused(outer, estate, [COORD, "touch", "--json"], f"{label}: the same pin id under another token, naming the first one's session", saying="bound to another Manna proof",
+                         env={**other_token, "AGENT_DO_COORD_SESSION": lane["session"]})
+    require(lane["agent_id"] in said["error"], f"{label}: refused by name: {said}")
+    second = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env=other_token, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: the same pin id under another token, naming none")
+    require(second["agent_id"] not in taken | {lane["agent_id"]} and second["manna"]["session"] == "made-up-lane", f"{label}: a session of its own, the same word notwithstanding: {second}")
+    # A pin under a peer's very name is still only its own proof.
+    as_peer = {"MANNA_SESSION_ID": other.env["MANNA_SESSION_ID"], "MANNA_SESSION_TOKEN": "p" * 40}
+    peer_before = record(estate, peer_agent)
+    borrowed = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env=as_peer, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: a made-up pin under a peer's name")
+    require(
+        borrowed["agent_id"] not in taken | {lane["agent_id"], second["agent_id"]} and record(estate, peer_agent) == peer_before,
+        f"{label}: the peer's name on a made-up pin names a new session and leaves the peer's alone: {borrowed}",
+    )
     still = identity(outer, estate, f"{label}: unpinned identity under agy")
     require(still["session"] == label_for(outer_conversation), f"{label}: without the pin the conversation is the actor again: {still}")
-    print(f"  ok: {label}: claude beneath agy was refused {len(shapes)} ways and as a command 3 ways, never {inner_label} and never the operator; a complete pin resolved; half a pin was refused")
+    print(f"  ok: {label}: claude beneath agy was refused {len(shapes)} ways and as a command 3 ways, never {inner_label} and never the operator; a complete pin resolved; half a pin was refused; a made-up pin naming {len(named)} sessions that were not its own was refused each, and naming none was {lane['agent_id']}, minted for its proof")
 
 
 def binding_file(base: dict[str, str], pid: int) -> Path:
@@ -1203,6 +1268,7 @@ def coord_refused(runtime: Runtime, estate: fx.Estate, argv: list, what: str, *,
 
 
 MISMATCHED = "never lets that variable choose"
+NO_RECORD = "has no record here"
 
 # coord's ancestry walk used to stop after 25 processes; Manna's never did.
 # A chain longer than that is what told the two apart.
@@ -1439,6 +1505,101 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
     print(f"  ok: {label}: five command-shaped binds, the adapter run as a command and a pulse naming {label_for(victim_conversation)} changed nothing for it or for {label_for(caller_conversation)}; the same bind from a hook bound")
 
 
+def a_pin_under_the_lock(root: Path) -> None:
+    """A pinned caller beneath agy is held to its proof where records are written, not only where it is identified.
+
+    In process, because the moment between being let in and writing cannot
+    be held open from a command line. `process_anchor` is replaced by what
+    it returns for a caller whose explicit pin Manna resolved beneath agy.
+    """
+    label = "a pin under the lock"
+    loader = importlib.machinery.SourceFileLoader("agent_coord_under_test", str(COORD))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    coord = importlib.util.module_from_spec(spec)
+    sys.modules[loader.name] = coord
+    loader.exec_module(coord)
+
+    project = root / "pin-under-lock"
+    project.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(project)], check=True, capture_output=True)
+    mine, theirs = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+    me = os.getpid()
+    anchor_now = {"pid": me, "pid_start": fx.lstart(me), "anchor": "explicit", "anchor_verified": True, "pane": None, "host": "fixture", "host_runtime": None, "native": None}
+    kept = {name: os.environ.pop(name) for name in ("AGENT_DO_COORD_SESSION",) if name in os.environ}
+    real_anchor = coord.process_anchor
+
+    def refused(act, saying: str, what: str) -> None:
+        try:
+            act()
+        except coord.IdentityRefused as refusal:
+            require(saying in str(refusal), f"{label}: {what}: refused for another reason: {refusal}")
+            return
+        raise AssertionError(f"{label}: {what}: was not refused")
+
+    try:
+        coord.process_anchor = lambda: {**anchor_now, "pinned": {"session": "lock-lane", "proof": mine}}
+        first = coord.CoordStore(project)
+        agent = first.agent_id
+        store = first.agents_path
+        require(first.identity_source == coord.PIN_IDENTITY_SOURCE and not store.exists(), f"{label}: naming none, first contact as the minted session {agent}")
+        first.register_self()
+
+        def records() -> dict:
+            return json.loads(store.read_text(encoding="utf-8"))["agents"]
+
+        def rewrite(change) -> None:
+            payload = json.loads(store.read_text(encoding="utf-8"))
+            change(payload["agents"])
+            store.write_text(json.dumps(payload), encoding="utf-8")
+
+        require(records()[agent]["manna"] == {"session": "lock-lane", "proof": mine}, f"{label}: the record carries the pin's proof: {records()}")
+        let_in = coord.CoordStore(project)
+        require(let_in.agent_id == agent, f"{label}: the same session on the next call")
+
+        # Let in, and then the record stops being its own before it writes.
+        # `stop` never registers: it takes the lock and writes the record.
+        rewrite(lambda agents: agents[agent]["manna"].update(proof=theirs))
+        was = store.read_bytes()
+        refused(lambda: let_in.stop("not mine to stop"), "bound to another Manna proof", "a writer that never registers, the record now another's")
+        refused(lambda: let_in.register_self(bind=True), "bound to another Manna proof", "registration, the record now another's")
+        refused(lambda: let_in.set_focus("not mine", []), "bound to another Manna proof", "focus, the record now another's")
+        require(store.read_bytes() == was and not let_in.focus_path.exists(), f"{label}: nothing was written over the other holder's record")
+        rewrite(lambda agents: agents[agent].pop("manna"))
+        was = store.read_bytes()
+        refused(lambda: let_in.stop(None), "carries no Manna proof", "the record now without a proof")
+        require(store.read_bytes() == was, f"{label}: nothing was written over a record with no proof")
+        store.write_text("{ not json", encoding="utf-8")
+        refused(lambda: let_in.stop(None), "cannot be read", "the store now unreadable")
+        require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: an unreadable store is not overwritten")
+        store.write_text(json.dumps({"agents": {agent: {"agent_id": agent, "manna": {"session": "lock-lane", "proof": mine}}}}), encoding="utf-8")
+        stopped = let_in.stop("mine to stop")
+        require(stopped.get("stopped") is True and records()[agent]["stopped"] is True, f"{label}: its own again, the same call writes: {stopped}")
+
+        # A session it named, let in on a record carrying its proof, and the record then gone.
+        os.environ["AGENT_DO_COORD_SESSION"] = "named-lane"
+        named_agent = "session-namedlane"
+        refused(lambda: coord.CoordStore(project), NO_RECORD, "a named session with no record")
+        rewrite(lambda agents: agents.update({named_agent: {"agent_id": named_agent, "manna": {"session": "lock-lane", "proof": mine}}}))
+        named = coord.CoordStore(project)
+        require(named.agent_id == named_agent, f"{label}: a named session whose record carries the proof is accepted")
+        rewrite(lambda agents: agents.pop(named_agent))
+        refused(lambda: named.stop(None), NO_RECORD, "a named session whose record is gone")
+        require(named_agent not in records(), f"{label}: no record was made for a name the pin could not prove")
+
+        # Nobody else is held to anything: coord stays advisory where it was.
+        coord.process_anchor = lambda: dict(anchor_now, pinned=None)
+        os.environ["AGENT_DO_COORD_SESSION"] = "plain-lane"
+        plain = coord.CoordStore(project)
+        rewrite(lambda agents: agents.update({plain.agent_id: {"agent_id": plain.agent_id, "manna": {"session": "someone", "proof": theirs}}}))
+        require(plain.stop("an unpinned session")["stopped"] is True, f"{label}: an unpinned caller is not held to a proof")
+    finally:
+        coord.process_anchor = real_anchor
+        os.environ.pop("AGENT_DO_COORD_SESSION", None)
+        os.environ.update(kept)
+        sys.modules.pop(loader.name, None)
+    print(f"  ok: {label}: let in as {agent}, a pinned caller was refused at the write three ways when its record became another's, lost its proof or could not be read, and wrote nothing; its own again, it wrote")
+
+
 ELSEWHERE = "already bound to another running agy process"
 
 
@@ -1629,9 +1790,9 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     proof = "sha256:" + "a" * 64
     pins = {"MANNA_SESSION_ID": "mixed-lane", "MANNA_SESSION_TOKEN": "t" * 40}
 
-    def ask(answer, code: int = 0, *, env: dict[str, str] | None = None, argv: tuple = ("whoami", "--json"), stdin: str = "") -> dict:
+    def ask(answer, code: int = 0, *, env: dict[str, str] | None = None, argv: tuple = ("whoami", "--json"), stdin: str = "", unset: tuple = ()) -> dict:
         text = answer if isinstance(answer, str) else json.dumps(answer)
-        return mixed.run([coord_copy, *argv], cwd=estate.primary, stdin=stdin, conversation=conversation,
+        return mixed.run([coord_copy, *argv], cwd=estate.primary, stdin=stdin, conversation=conversation, unset=list(unset),
                          env={"FAKE_MANNA_ANSWER": text, "FAKE_MANNA_CODE": str(code), **(env or {})})
 
     # What manna printed before host-bound runtimes existed: the environment's session and nothing about how.
@@ -1717,10 +1878,20 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
         and unbound["native_identity"]["status"] == "unbound" and unbound["manna"] is None,
         f"{label}: an unbound process is keyed to itself and holds no Manna identity: {unbound}",
     )
-    pinned = json.loads(ask(explicit, env={**pins, "AGENT_DO_COORD_SESSION": "mixed-lane"})["stdout"])
+    # A complete pin this process holds, resolved by manna as that pin. The
+    # launcher's leftover AGENT_DO_COORD_SESSION names a session the pin
+    # cannot prove is its own, so beside it the pin is refused; without it
+    # the pin is the session minted for its proof.
+    beside = ask(explicit, env=pins)
     require(
-        pinned["agent_id"] == "session-mixedlane" and "native_identity" not in pinned,
-        f"{label}: a complete pin this process holds, resolved by manna as that pin, is the pinned lane: {pinned}",
+        beside["code"] == NEEDS_AUTHORIZATION and NO_RECORD in beside["stdout"] and parent_agent in beside["stdout"] and "Unset AGENT_DO_COORD_SESSION" in beside["stdout"],
+        f"{label}: a pin beside the launcher's coord session is refused that session and told how to be itself: {beside}",
+    )
+    pinned = json.loads(ask(explicit, env=pins, unset=("AGENT_DO_COORD_SESSION",))["stdout"])
+    require(
+        pinned["agent_id"] not in (parent_agent, agent_for(conversation), "session-mixedlane") and pinned["identity_source"] == "manna-pin"
+        and (pinned["manna"]["session"], pinned["manna"]["proof"]) == ("mixed-lane", proof) and "native_identity" not in pinned,
+        f"{label}: a complete pin this process holds, resolved by manna as that pin, is the session minted for its proof: {pinned}",
     )
     mixed.end()
     print(f"  ok: {label}: {len(refusals)} answers coord cannot act on beneath agy pid {agy['pid']} each exited {NEEDS_AUTHORIZATION} and wrote nothing; never {parent_agent}; a contract answer, an unbound one and a held pin resolved")
@@ -1772,6 +1943,8 @@ def main() -> None:
             one_process_at_a_time(estate, root, base)
             print("a manna coord cannot rely on:")
             mixed_versions(estate, root, base)
+            print("a pin is held to its proof:")
+            a_pin_under_the_lock(root)
         finally:
             # A stand-in left running by a failed scenario, and the hook's
             # backgrounded writes, must both be gone before the estate is.

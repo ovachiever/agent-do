@@ -166,7 +166,7 @@
         "mismatch": "the process is bound to one conversation and this command's ANTIGRAVITY_CONVERSATION_ID names another: Manna and coord refuse with exit 2 for that command and change nothing",
         "nested": "another runtime (claude, codex, or another agy) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there, and such an agy binds nothing",
         "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord refuse with exit 2",
-        "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane, as under every runtime. Beneath agy it is only ever itself: coord refuses a pinned caller that names a coord session bound to another Manna proof"
+        "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane in Manna, as under every runtime. In coord beneath agy it is named by its proof and by nothing it says: a session it names (AGENT_DO_COORD_SESSION, or a hook payload) is accepted only when that session's record already carries the same proof, and is refused with exit 2 when it is bound to another proof, carries none, has no record, or the store cannot be read; naming none, it is the session coord minted for the proof. Checked when the caller is identified and again under the store lock in every section that writes"
       }
     }
   }
