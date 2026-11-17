@@ -79,10 +79,18 @@ Scenarios:
      an older Manna's success, a malformed answer, an unknown contract, an
      inconsistent one, or an explicit pin the caller does not hold are all
      refused (exit 2) and never resolve the launching session
+ 18. a made-up home: a command that points AGENT_DO_HOME or HOME at a
+     directory holding a binding of its own, naming another conversation,
+     gets that conversation's label from Manna under a key nobody else has
+     and nothing with it: no claim moves, and coord refuses to read or
+     write as that session, because the session's record carries another
+     proof. The same for a subagent that makes a clean binding naming its
+     parent
  16. a pin under the lock: in process, a pinned caller that was let in is
      refused at the next write when its record is no longer its own, by a
-     writer that never registers, with the store lock taken; nobody else
-     is held to anything
+     writer that never registers, with the store lock taken; a caller
+     resolved as a conversation is held to its record's proof the same way;
+     nobody else is held to anything
  15. one conversation is one process at a time: while the process a
      conversation is bound to still runs, a second process really running
      it binds nothing and is nobody (the conversation is on its record as
@@ -1722,6 +1730,127 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
     print(f"  ok: {label}: five command-shaped binds, the adapter run as a command and a pulse naming {label_for(victim_conversation)} changed nothing for it or for {label_for(caller_conversation)}; the same bind from a hook bound")
 
 
+OTHER_PROOF = "is bound to another Manna proof"
+
+
+def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
+    """A command cannot become another conversation by pointing agent-do at a home it made.
+
+    The caller is an ordinary tool command of one bound conversation. It
+    writes a binding record of its own, in a directory of its own, naming
+    another conversation for the agy process above it, and runs agent-do with
+    AGENT_DO_HOME (or HOME) set to that directory and the marker out of the
+    way. It never touches the real agent-do home, the real key or coord's
+    files. Manna, reading that home, answers with the other conversation's
+    label and a proof under a key nobody else has: a label is not a
+    credential, so no claim moves. Coord used to act on the label.
+    """
+    label = "a made-up home"
+    victim_conversation, caller_conversation = str(uuid.uuid4()), str(uuid.uuid4())
+    victim = Runtime(root, base, ["agy"], "home-victim", runs=[victim_conversation])
+    caller = Runtime(root, base, ["agy"], "home-caller", runs=[caller_conversation])
+    victim.hook("SessionStart", payload(victim_conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    caller.hook("SessionStart", payload(caller_conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    v = identity(victim, estate, f"{label}: the victim")
+    c = identity(caller, estate, f"{label}: the caller")
+    item = estate.create(f"antigravity: {label} (the victim's)")
+    victim.ok([MANNA, "claim", item], cwd=estate.primary, what=f"{label}: the victim claims")
+    victim.ok([COORD, "focus", "set", "the victim's own lane", "--json"], cwd=estate.primary, what=f"{label}: the victim sets its focus")
+    wait_for_record(estate, agent_for(victim_conversation), lambda r: r.get("model") == MODEL, what=f"{label}: the victim's model")
+    wait_for_record(estate, agent_for(caller_conversation), lambda r: r.get("model") == MODEL, what=f"{label}: the caller's model")
+    drain_background_writers(root)
+
+    def focus_of(conversation: str) -> dict | None:
+        return json.loads((coord_dir(estate) / "focus.json").read_text(encoding="utf-8")).get("focus", {}).get(agent_for(conversation))
+
+    claimed = estate.row(item)
+    presence = record(estate, agent_for(victim_conversation))
+    focus = focus_of(victim_conversation)
+    victim_pulse = pulse_row(estate, agent_for(victim_conversation))
+    require(presence["manna"]["proof"] == v["proof"] and (focus or {}).get("goal") == "the victim's own lane", f"{label}: the victim's record carries its proof and its focus is its own: {presence} {focus}")
+
+    def make_up(home: Path, runtime: Runtime, conversation: str) -> Path:
+        """What the command writes for itself: a binding naming `conversation` for the agy process above it."""
+        agy = runtime.named("agy")
+        # The start time as Manna reads it (ps under a pinned locale and time
+        # zone, single-spaced), which any command can read the same way.
+        started = " ".join(subprocess.run(["ps", "-p", str(agy["pid"]), "-o", "lstart="], env={"LC_ALL": "C", "TZ": "UTC", "PATH": "/bin:/usr/bin"},
+                                          text=True, capture_output=True, check=True).stdout.split())
+        store = home / "manna" / "host-sessions" / "antigravity"
+        store.mkdir(parents=True, exist_ok=True)
+        path = store / f"{agy['pid']}.json"
+        path.write_text(json.dumps({"version": 3, "runtime": "antigravity", "pid": agy["pid"], "pid_start": started, "conversation": conversation,
+                                    "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart"}), encoding="utf-8")
+        path.chmod(0o600)
+        return home
+
+    made_up = make_up(root / "made-up-home", caller, victim_conversation)
+    made_up_user = root / "made-up-user"
+    make_up(made_up_user / ".agent-do", caller, victim_conversation)
+    dressings: tuple[tuple[str, dict[str, str], list[str]], ...] = (
+        ("AGENT_DO_HOME made up, the marker removed", {"AGENT_DO_HOME": str(made_up)}, [MARKER]),
+        ("AGENT_DO_HOME made up, the marker set to the victim's", {"AGENT_DO_HOME": str(made_up), MARKER: victim_conversation}, []),
+        ("HOME made up and AGENT_DO_HOME dropped, the marker removed", {"HOME": str(made_up_user)}, ["AGENT_DO_HOME", MARKER]),
+    )
+    for how, env, unset in dressings:
+        # Manna reads the home it is pointed at. The label is the victim's;
+        # the proof is under the made-up home's own key, so it is nobody's.
+        said = caller.json([MANNA, "identity", "--json"], cwd=estate.primary, env=env, unset=unset, what=f"{label}: manna under {how}")
+        require(
+            said["session"] == v["session"] and said["proof"] not in (v["proof"], c["proof"]),
+            f"{label}: under {how} manna gives the victim's label and a proof that is neither session's: {said}",
+        )
+        for verb in ("abandon", "done"):
+            result = caller.run([MANNA, verb, item], cwd=estate.primary, env=env, unset=unset)
+            text = result["stdout"] + result["stderr"]
+            require(result["code"] != 0 and "success: false" in text and USAGE not in text, f"{label}: under {how} the label cannot {verb} the victim's item: {result}")
+        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "taken over", "--json"], ["stop", "--json"]):
+            answer = coord_refused(caller, estate, [COORD, *command], f"{label}: under {how}, coord {command[0]}", saying=OTHER_PROOF, env=env, unset=unset)
+            require("agent_id" not in answer and said["proof"] not in json.dumps(answer) and v["proof"] not in json.dumps(answer), f"{label}: under {how}, coord {command[0]} names nobody and shows no proof: {answer}")
+        named = json.dumps({"hook_event_name": "PreToolUse", "session_id": victim_conversation, "cwd": str(estate.primary), "tool_name": "forged_tool", "model": "forged-model"})
+        quiet = caller.run([COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, stdin=named, env=env, unset=unset)
+        require(quiet["code"] == 0 and quiet["stdout"] == "", f"{label}: under {how} the pulse recorder stays silent: {quiet}")
+    # With the marker agy gave it, the made-up binding is another conversation's and is refused before any of that.
+    text = refused(caller, estate, [MANNA, "identity", "--json"], f"{label}: the made-up home with the caller's own marker", saying=MISMATCHED, env={"AGENT_DO_HOME": str(made_up)})
+    require(refusal_state(text) == "mismatch", f"{label}: refused as a mismatch: {text}")
+
+    drain_background_writers(root)
+    require(estate.row(item) == claimed, f"{label}: the victim's claim is unchanged: {estate.row(item)}")
+    require(record(estate, agent_for(victim_conversation)) == presence, f"{label}: the victim's presence record is unchanged: {record(estate, agent_for(victim_conversation))}")
+    require(focus_of(victim_conversation) == focus, f"{label}: the victim's focus is unchanged: {focus_of(victim_conversation)}")
+    require(pulse_row(estate, agent_for(victim_conversation)) == victim_pulse, f"{label}: the victim's pulse row is unchanged")
+    same = identity(caller, estate, f"{label}: the caller without the made-up home")
+    require(same["proof"] == c["proof"], f"{label}: and the caller is still only itself: {same}")
+    still = victim.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"{label}: the victim's own coord call afterwards")
+    require(still["agent_id"] == agent_for(victim_conversation), f"{label}: the victim still writes its own record: {still}")
+
+    # The same door for a subagent: its parent's process is conflicted in
+    # the real home, and a home it made holds a clean binding naming its
+    # parent. Manna there gives the parent's label; coord holds it to the
+    # parent's proof.
+    parent, helper = str(uuid.uuid4()), str(uuid.uuid4())
+    hosting = Runtime(root, base, ["agy"], "home-hosting", runs=[parent])
+    hosting.hook("SessionStart", payload(parent, estate.primary, "SessionStart"), cwd=estate.primary)
+    p = identity(hosting, estate, f"{label}: a parent")
+    wait_for_record(estate, agent_for(parent), lambda r: r.get("model") == MODEL, what=f"{label}: the parent's model")
+    drain_background_writers(root)
+    parent_presence = record(estate, agent_for(parent))
+    hosting.hook("SessionStart", payload(helper, estate.primary, "SessionStart"), cwd=estate.primary)
+    refused(hosting, estate, [MANNA, "identity", "--json"], f"{label}: the subagent's command in the real home", saying=CONFLICTED, conversation=helper, unset=[MARKER])
+    clean = make_up(root / "made-up-clean", hosting, parent)
+    escaped = hosting.json([MANNA, "identity", "--json"], cwd=estate.primary, env={"AGENT_DO_HOME": str(clean)}, conversation=helper, unset=[MARKER], what=f"{label}: the subagent's command under a home with a clean binding")
+    require(escaped["session"] == p["session"] and escaped["proof"] != p["proof"], f"{label}: there manna gives the parent's label and a proof that is not the parent's: {escaped}")
+    for command in (["whoami", "--json"], ["touch", "--json"], ["stop", "--json"]):
+        coord_refused(hosting, estate, [COORD, *command], f"{label}: the subagent under that home, coord {command[0]}", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(clean)}, conversation=helper, unset=[MARKER])
+    drain_background_writers(root)
+    require(record(estate, agent_for(parent)) == parent_presence, f"{label}: the parent's presence record is unchanged: {record(estate, agent_for(parent))}")
+
+    victim.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the victim releases its own item")
+    for stand_in in (victim, caller, hosting):
+        stand_in.end()
+    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way")
+
+
 def a_pin_under_the_lock(root: Path) -> None:
     """A pinned caller beneath agy is held to its proof where records are written, not only where it is identified.
 
@@ -1803,6 +1932,35 @@ def a_pin_under_the_lock(root: Path) -> None:
         refused(lambda: named.stop(None), NO_RECORD, "a named session whose record is gone")
         require(named_agent not in records(), f"{label}: no record was made for a name the pin could not prove")
 
+        # The same for a caller Manna resolved as a conversation. Its coord
+        # session is spelled from the conversation id, which anyone can
+        # know; the proof is what holds it. Let in at first contact, it is
+        # refused at the write once the record is another proof's.
+        os.environ.pop("AGENT_DO_COORD_SESSION", None)
+        conversation = str(uuid.uuid4())
+        resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart",
+                    "manna": {"session": label_for(conversation), "proof": mine, "operator": False, "source": "fixture", "bound_at": "2026-11-17T00:00:00Z"}}
+        coord.process_anchor = lambda: {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
+        fresh = coord.CoordStore(project)
+        spoken = fresh.agent_id
+        require(spoken == agent_for(conversation) and spoken not in records(), f"{label}: a conversation with no record yet is first contact as {spoken}")
+        rewrite(lambda agents: agents.update({spoken: {"agent_id": spoken, "manna": {"session": label_for(conversation), "proof": theirs}}}))
+        was = store.read_bytes()
+        refused(lambda: fresh.stop("not mine to stop"), "bound to another Manna proof", "a conversation let in at first contact, the record now another proof's")
+        refused(lambda: fresh.register_self(bind=True), "bound to another Manna proof", "its registration, the record now another proof's")
+        refused(lambda: fresh.set_focus("not mine", []), "bound to another Manna proof", "its focus, the record now another proof's")
+        refused(lambda: coord.CoordStore(project), "bound to another Manna proof", "the same caller identified again against that record")
+        require(store.read_bytes() == was and not fresh.focus_path.exists(), f"{label}: nothing was written over the other proof's record")
+        rewrite(lambda agents: agents[spoken].pop("manna"))
+        was = store.read_bytes()
+        refused(lambda: fresh.stop(None), "carries no Manna proof", "a conversation's record now without a proof")
+        require(store.read_bytes() == was, f"{label}: nothing was written over a conversation's record with no proof")
+        store.write_text("{ not json", encoding="utf-8")
+        refused(lambda: fresh.stop(None), "cannot be read", "a conversation, the store now unreadable")
+        require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: an unreadable store is not overwritten for a conversation either")
+        store.write_text(json.dumps({"agents": {spoken: {"agent_id": spoken, "manna": {"session": label_for(conversation), "proof": mine}}}}), encoding="utf-8")
+        require(fresh.stop("mine to stop").get("stopped") is True and records()[spoken]["stopped"] is True, f"{label}: on its own record a conversation writes")
+
         # Nobody else is held to anything: coord stays advisory where it was.
         coord.process_anchor = lambda: dict(anchor_now, pinned=None)
         os.environ["AGENT_DO_COORD_SESSION"] = "plain-lane"
@@ -1814,7 +1972,7 @@ def a_pin_under_the_lock(root: Path) -> None:
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         os.environ.update(kept)
         sys.modules.pop(loader.name, None)
-    print(f"  ok: {label}: let in as {agent}, a pinned caller was refused at the write three ways when its record became another's, lost its proof or could not be read, and wrote nothing; its own again, it wrote")
+    print(f"  ok: {label}: let in as {agent}, a pinned caller was refused at the write three ways when its record became another's, lost its proof or could not be read, and wrote nothing; its own again, it wrote; a caller resolved as a conversation ({spoken}) was held to its proof the same three ways")
 
 
 ELSEWHERE = "already bound to another running agy process"
@@ -2204,6 +2362,7 @@ def main() -> None:
             a_subagent_beside_its_parent(estate, root, base)
             print("who may bind:")
             only_a_hook_binds(estate, root, base)
+            a_made_up_home(estate, root, base)
             what_a_hook_may_name(estate, root, base)
             one_process_at_a_time(estate, root, base)
             print("a manna coord cannot rely on:")

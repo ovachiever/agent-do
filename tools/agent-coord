@@ -180,6 +180,9 @@ Identity:
   conversation than the bound one, a Claude or Codex started beneath agy, and a shell that
   carries the variable with no agent runtime visible above it (agy's terminal sandbox does not
   permit ps). A hook payload beneath agy may name only the conversation bound to that process.
+  A conversation's coord session answers to the proof Manna derives for it: once that session
+  has a record, a caller Manna resolves as the conversation under another agent-do home (and
+  so another key) is refused, exit 2.
   A caller holding an explicit Manna pin beneath agy is named by its proof and by nothing it
   says: a session it names must already carry that proof, and naming none it is the session
   coord minted for the proof.
@@ -1470,6 +1473,10 @@ class CoordStore:
         # is the one minted for its proof). Both None everywhere else.
         self._pin: dict[str, Any] | None = None
         self._pin_names: str | None = None
+        # The proof Manna derived for a caller it resolved as a host-bound
+        # conversation. The coord session that conversation is named after
+        # must carry it. None everywhere else.
+        self._conversation_proof: str | None = None
 
         if identify:
             self.anchor = process_anchor()
@@ -1482,6 +1489,12 @@ class CoordStore:
             if isinstance(native, dict):
                 self._manna_identity = native.get("manna") if native.get("status") == "bound" else None
                 self.native_identity = {key: value for key, value in native.items() if key != "manna"}
+                if isinstance(self._manna_identity, dict):
+                    # Held to that proof from here on, as a pin is: now, so
+                    # that a read is refused as well as a write, and again
+                    # inside every locked section.
+                    self._conversation_proof = str(self._manna_identity.get("proof") or "")
+                    self._hold_conversation()
             pinned = ident.get("pinned")
             if isinstance(pinned, dict):
                 # Held to the pin's proof from here on: now, so that a read
@@ -1525,11 +1538,12 @@ class CoordStore:
         with self.lock_path.open("a+") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
             try:
-                # A pinned caller beneath a host-bound runtime is held to its
-                # proof here, with the lock taken: whatever this section
-                # writes, it writes as a session whose record is still its
-                # own. Nobody else pays for the read.
+                # A caller beneath a host-bound runtime, pinned or resolved
+                # as a conversation, is held to its proof here, with the lock
+                # taken: whatever this section writes, it writes as a session
+                # whose record is still its own. Nobody else pays for the read.
                 self._hold_pin()
+                self._hold_conversation()
                 yield
             finally:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
@@ -1566,16 +1580,51 @@ class CoordStore:
             payload = json.loads(self.agents_path.read_text())
         except (OSError, ValueError) as exc:
             raise IdentityRefused(
-                f"the coord store {self.agents_path} cannot be read ({exc}), so a caller holding an explicit Manna pin "
-                "beneath the Antigravity CLI cannot be held to its own record; nobody is identified"
+                f"the coord store {self.agents_path} cannot be read ({exc}), so a caller beneath the Antigravity CLI "
+                "cannot be held to the proof on its own record; nobody is identified"
             )
         agents = payload.get("agents") if isinstance(payload, dict) else None
         if not isinstance(agents, dict):
             raise IdentityRefused(
-                f"the coord store {self.agents_path} holds no agent records in a shape coord knows, so a caller holding "
-                "an explicit Manna pin beneath the Antigravity CLI cannot be held to its own record; nobody is identified"
+                f"the coord store {self.agents_path} holds no agent records in a shape coord knows, so a caller beneath "
+                "the Antigravity CLI cannot be held to the proof on its own record; nobody is identified"
             )
         return agents
+
+    def _hold_conversation(self) -> None:
+        """Refuse a caller Manna resolved as a host-bound conversation whose coord record is another proof's.
+
+        The coord session of a conversation is spelled from its id, and the
+        id is public. What Manna answers depends on the agent-do home the
+        caller's environment names: a command can point that at a directory
+        it made, holding a binding of its own that names any conversation
+        for the agy process above it, and Manna then answers with that
+        conversation's label. The proof is what it cannot make up: it is
+        derived under the key in that home, and a made-up home has a key
+        nobody else has. So once the session has a record, the record must
+        carry the caller's proof.
+
+        Fails closed, as `_hold_pin` does: a record bound to another proof,
+        a record with no proof, and a store that cannot be read are all
+        refusals. No record at all is first contact.
+        """
+        if self._conversation_proof is None:
+            return
+        held = self._agents_strictly().get(self.agent_id)
+        if held is None:
+            return
+        bound = held.get("manna") if isinstance(held, dict) else None
+        proof = bound.get("proof") if isinstance(bound, dict) else None
+        if proof and proof == self._conversation_proof:
+            return
+        what = "is bound to another Manna proof" if proof else "carries no Manna proof to hold the conversation to"
+        raise IdentityRefused(
+            f"this shell runs under the Antigravity CLI and Manna resolved it as conversation {self.session}, and coord "
+            f"session {self.agent_id} {what}. A conversation's coord session answers to the proof Manna derives for it "
+            "under this machine's key, and to nothing else that names it: a caller whose agent-do home (AGENT_DO_HOME, "
+            "or HOME) is not the one that session was registered under derives another proof and is not that session. "
+            "Nothing was written"
+        )
 
     def _hold_pin(self) -> None:
         """Refuse a pinned caller beneath a host-bound runtime that is not the session it would act as.
