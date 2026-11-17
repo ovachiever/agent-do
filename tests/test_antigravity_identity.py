@@ -1018,6 +1018,14 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
         borrowed["agent_id"] not in taken | {lane["agent_id"], second["agent_id"]} and record(estate, peer_agent) == peer_before,
         f"{label}: the peer's name on a made-up pin names a new session and leaves the peer's alone: {borrowed}",
     )
+    # Either kind of pinned lane retires itself, and a name it once held is
+    # not kept by having been accepted: with its record gone it is only a
+    # name again.
+    outer.ok([COORD, "bye", "--json"], cwd=estate.primary, env=other_token, unset=["AGENT_DO_COORD_SESSION"], what=f"{label}: a minted pinned lane leaves the board")
+    outer.ok([COORD, "bye", "--json"], cwd=estate.primary, env=pin_env, what=f"{label}: a named pinned lane leaves the board")
+    left = json.loads(store.read_text(encoding="utf-8"))["agents"]
+    require(second["agent_id"] not in left and "session-pinnedlane" not in left and lane["agent_id"] in left, f"{label}: both left, and nobody else did: {sorted(left)}")
+    coord_refused(outer, estate, [COORD, "whoami", "--json"], f"{label}: the named lane after it left", saying=NO_RECORD, env=pin_env)
     still = identity(outer, estate, f"{label}: unpinned identity under agy")
     require(still["session"] == label_for(outer_conversation), f"{label}: without the pin the conversation is the actor again: {still}")
     print(f"  ok: {label}: claude beneath agy was refused {len(shapes)} ways and as a command 3 ways, never {inner_label} and never the operator; a complete pin resolved; half a pin was refused; a made-up pin naming {len(named)} sessions that were not its own was refused each, and naming none was {lane['agent_id']}, minted for its proof")

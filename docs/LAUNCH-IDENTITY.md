@@ -40,7 +40,7 @@ Manna derives the ownership proof the same way for all three: an HMAC of the run
 
 5. **Resume by the native id.** For Antigravity that is `agy --conversation <conversation id>`. The resumed process is new; it runs the same conversation; the label and proof are the same, so its claims are still its own.
 
-A launcher that wants a scripted lane with a fixed identity sets `MANNA_SESSION_ID` and a secret `MANNA_SESSION_TOKEN` on purpose. That pair is a bearer credential under every runtime: whoever holds both is that session. It is on the `clear` list for exactly that reason.
+A launcher that wants a scripted lane with a fixed identity sets `MANNA_SESSION_ID` and a secret `MANNA_SESSION_TOKEN` on purpose. That pair is a bearer credential under every runtime: whoever holds both is that session. It is on the `clear` list for exactly that reason. Beneath `agy`, coord names such a lane by its proof and not by `AGENT_DO_COORD_SESSION`; see [Manna and coord must agree on the contract](#manna-and-coord-must-agree-on-the-contract).
 
 ## Antigravity in detail
 
@@ -117,7 +117,7 @@ Registering a hook signs nobody in and starts nothing. `agy` uses its own sign-i
 - **Not per-subagent.** A subagent's conversation is never bound. Its commands are refused when they carry its own conversation id, and are indistinguishable from the parent's when they carry none.
 - **Not the desktop app, and not other platforms.** Only a process named `agy` running the signed Antigravity CLI is recognized, and code identity is read on macOS only.
 - **Not a fix for sessions already running.** A Claude session that inherited another session's `CLAUDE_SESSION_ID` keeps it until a launcher clears the variable; the Claude session-start hook still leaves an inherited value in place (`mn-5eb799`).
-- **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record. Two coord writes identify nobody under any runtime, by design of their callers, and take the session they act on from their input: an explicit pulse (`pulse record --session`) and the doorbell (`bell check --from-hook`). A command beneath `agy` can use them as any other process can.
+- **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record. Two coord writes identify nobody under any runtime, by design of their callers, and take the session they act on from their input: an explicit pulse (`pulse record --session`) and the doorbell (`bell check --from-hook`). A command beneath `agy` can use them as any other process can (`mn-748917`).
 
 ## What version 2 corrected
 
@@ -157,7 +157,7 @@ Six of the eight turns ran commit `0fac9b7`. Two later commits to this version a
   Afterwards the second conversation still resolved as itself and claimed its own item. The first one's claim was never moved.
 - A conversation started one subagent. The subagent's hooks fired in the parent's `agy` process under the subagent's own `conversationId`, interleaved with the parent's. The process held no presence lock for the subagent at any of its 10 hook events, each of the 6 nominations the agent-do hook made for it was refused (`not-this-process`), and the parent stayed bound with the same proof before and after. The subagent's own `agent-do manna identity` carried the subagent's id in the marker and was refused (`mismatch`).
 
-**Ordinary commands, sandbox on** (`agy`'s `auto` mode; two runs, one on the final build). The sandbox itself refused to execute agent-do from under the home directory (exit 126), and the agent did not retry. A copy of the same build placed where the sandbox could run it refused too: Manna exit 2 `unverified`, coord exit 2. The launching session's variables were present and unused. On the build before this work, that same shell had answered with the launching Claude session's label.
+**Ordinary commands, sandbox on** (`agy`'s `auto` mode; two runs, one on `0fac9b7`). The sandbox itself refused to execute agent-do from under the home directory (exit 126), and the agent did not retry. A copy of the same build placed where the sandbox could run it refused too: Manna exit 2 `unverified`, coord exit 2. The launching session's variables were present and unused. On the build before this work, that same shell had answered with the launching Claude session's label.
 
 **What was not run.** A command that `agy` itself re-runs outside the sandbox at the agent's request (`BypassSandbox`): `agy` offers it after a sandbox failure, no turn asked for it, and whether an allow rule lets it through unasked is unknown. The global `~/.gemini/config/hooks.json` registration on this machine (the fixture used the repository's own hooks file). An interactive session, including `/new` and `/resume` inside one process: the conflict rule for a process that really runs two conversations is covered by the stand-in suite only. Linux. One turn ran under a saved `toolPermission: always-proceed` that appeared in `~/.gemini/antigravity-cli/settings.json` between turns and was not this work's doing; its four commands were the four asked for, and later turns pinned `request-review` for the session.
 
