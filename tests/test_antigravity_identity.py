@@ -1209,11 +1209,15 @@ exit 0
 '''
 
 
-def run_detached(root: Path, argv: list, *, cwd: Path, env: dict[str, str], label: str, terminal: bool = False) -> tuple[int, str]:
-    """Run argv with no agent runtime among its ancestors. Returns (exit code, output)."""
+def run_detached(root: Path, argv: list, *, cwd: Path, env: dict[str, str], label: str, terminal: bool = False, stdin: str | None = None) -> tuple[int, str]:
+    """Run argv with no agent runtime among its ancestors. Returns (exit code, output). `stdin` is what it reads, when it reads anything."""
     out, err, code, done = (root / f"detached-{label}.{part}" for part in ("out", "err", "code", "done"))
     master = slave = None
     stdin_path = "/dev/null"
+    if stdin is not None:
+        fed = root / f"detached-{label}.in"
+        fed.write_text(stdin, encoding="utf-8")
+        stdin_path = str(fed)
     if terminal:
         import pty
         master, slave = pty.openpty()
@@ -1805,6 +1809,7 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
 
 OTHER_PROOF = "is bound to another Manna proof"
 NO_COORD_RECORD = "has no coord record in this project yet"
+NO_PROOF_YET = "carries no proof yet"
 
 
 def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
@@ -1949,10 +1954,39 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     require(mine["agent_id"] == agent_for(quiet_conversation) and mine["manna"]["proof"] == q["proof"], f"{label}: and from then on its commands are that session: {mine}")
     coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the name is registered", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(squat)}, unset=[MARKER])
 
+    # A record that exists and proves nothing. The adapter forwards each
+    # event's telemetry from a process that has lost its ancestry by the
+    # time it writes: it registers the name its payload gave it and can show
+    # no proof. Such a record must neither be taken over by a made-up home
+    # nor shut its own conversation out.
+    pulsed_conversation = str(uuid.uuid4())
+    pulsed = Runtime(root, base, ["agy"], "home-pulsed", runs=[pulsed_conversation])
+    pulsed.ok([MANNA, "identity", "--bind-hook", "antigravity", "--json"], cwd=estate.primary, what=f"{label}: a second conversation bound without the adapter",
+              stdin=json.dumps({"conversationId": pulsed_conversation, "hookEventName": "SessionStart"}), hook=True)
+    u = identity(pulsed, estate, f"{label}: that conversation")
+    forwarded = json.dumps({"hook_event_name": "PreToolUse", "session_id": pulsed_conversation, "cwd": str(estate.primary), "tool_name": "run_command", "model": MODEL})
+    code, said_pulse = run_detached(root, [COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, env={**base, "AGENT_DO_COORD_RUNTIME": "antigravity"},
+                                    label="home-pulse", stdin=forwarded)
+    require(code == 0 and said_pulse == "", f"{label}: the forwarded pulse is silent: {code} {said_pulse}")
+    unproven = record(estate, agent_for(pulsed_conversation))
+    require(not (unproven.get("manna") or {}).get("proof"), f"{label}: the pulse registered the name with no proof on it: {unproven}")
+    taken = make_up(root / "made-up-adopt", caller, pulsed_conversation)
+    for command in (["whoami", "--json"], ["touch", "--json"]):
+        coord_refused(caller, estate, [COORD, *command], f"{label}: a made-up home against a record with no proof, coord {command[0]}", saying=NO_PROOF_YET,
+                      env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
+    require(not (record(estate, agent_for(pulsed_conversation)).get("manna") or {}).get("proof"), f"{label}: the made-up home put no proof on it")
+    coord_refused(pulsed, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's own command before its hook has proven the record", saying=NO_PROOF_YET)
+    adopted = pulsed.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"{label}: the conversation's hook proves its own record", hook=True)
+    require(adopted["agent_id"] == agent_for(pulsed_conversation), f"{label}: the record is the conversation's: {adopted}")
+    require(record(estate, agent_for(pulsed_conversation))["manna"]["proof"] == u["proof"], f"{label}: and now carries its proof")
+    ours = pulsed.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: its own command once the record is proven")
+    require(ours["manna"]["proof"] == u["proof"], f"{label}: from then on its commands are that session: {ours}")
+    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the record is proven", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
+
     victim.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the victim releases its own item")
-    for stand_in in (victim, caller, hosting, quiet):
+    for stand_in in (victim, caller, hosting, quiet, pulsed):
         stand_in.end()
-    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way; a conversation with no record was first registered by its hook and by nothing else")
+    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way; a conversation with no record, and one whose record the hook's telemetry had made with no proof, were first proven by their hooks and by nothing else")
 
 
 def a_pin_under_the_lock(root: Path) -> None:
@@ -2074,10 +2108,18 @@ def a_pin_under_the_lock(root: Path) -> None:
         refused(lambda: fresh.set_focus("not mine", []), "bound to another Manna proof", "its focus, the record now another proof's")
         refused(lambda: coord.CoordStore(project), "bound to another Manna proof", "the same caller identified again against that record")
         require(store.read_bytes() == was and not fresh.focus_path.exists(), f"{label}: nothing was written over the other proof's record")
+        # A record with no proof on it is a name nobody has proven: first
+        # contact again. A command under a home that is not the user's own
+        # is refused; the runtime's own session puts its proof on it.
         rewrite(lambda agents: agents[spoken].pop("manna"))
         was = store.read_bytes()
-        refused(lambda: fresh.stop(None), "carries no Manna proof", "a conversation's record now without a proof")
+        if os.getsid(0) != os.getsid(1):
+            coord.process_anchor = lambda: dict(command_shaped)
+            refused(lambda: coord.CoordStore(project), NO_PROOF_YET, "a command against a conversation's record with no proof, under a home that is not the user's own")
+            coord.process_anchor = lambda: {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
         require(store.read_bytes() == was, f"{label}: nothing was written over a conversation's record with no proof")
+        fresh.register_self(bind=True)
+        require(records()[spoken]["manna"]["proof"] == mine, f"{label}: the runtime's own session proves a record nobody had: {records()[spoken]}")
         store.write_text("{ not json", encoding="utf-8")
         refused(lambda: fresh.stop(None), "cannot be read", "a conversation, the store now unreadable")
         require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: an unreadable store is not overwritten for a conversation either")
