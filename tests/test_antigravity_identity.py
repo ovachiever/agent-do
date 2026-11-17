@@ -1983,10 +1983,23 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     require(ours["manna"]["proof"] == u["proof"], f"{label}: from then on its commands are that session: {ours}")
     coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the record is proven", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
 
+    # A record that carries someone else's proof. Outside agy coord still
+    # names a session by a label, so a session that names this conversation
+    # can put its own proof on the record. That must not shut the
+    # conversation out: its hook is not held to the record and takes it back.
+    squatter = fx.Session(base, "label-squatter")
+    fx.coord_json(["touch"], cwd=estate.primary, env={**squatter.env, "AGENT_DO_COORD_SESSION": pulsed_conversation})
+    squatted = (record(estate, agent_for(pulsed_conversation)).get("manna") or {}).get("proof")
+    require(squatted and squatted != u["proof"], f"{label}: a labelled session outside agy put its own proof on the record: {squatted}")
+    coord_refused(pulsed, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's command against a record carrying another proof, under a home that is not the user's own", saying=OTHER_PROOF)
+    pulsed.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"{label}: the conversation's hook takes its record back", hook=True)
+    require(record(estate, agent_for(pulsed_conversation))["manna"]["proof"] == u["proof"], f"{label}: the record carries the conversation's proof again")
+    pulsed.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: and its command is that session again")
+
     victim.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the victim releases its own item")
     for stand_in in (victim, caller, hosting, quiet, pulsed):
         stand_in.end()
-    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way; a conversation with no record, and one whose record the hook's telemetry had made with no proof, were first proven by their hooks and by nothing else")
+    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way; a conversation with no record, and one whose record the hook's telemetry had made with no proof, were first proven by their hooks and by nothing else, and a record another session had put its proof on was taken back by the conversation's hook")
 
 
 def a_pin_under_the_lock(root: Path) -> None:
@@ -2070,61 +2083,72 @@ def a_pin_under_the_lock(root: Path) -> None:
         refused(lambda: named.stop(None), NO_RECORD, "a named session whose record is gone")
         require(named_agent not in records(), f"{label}: no record was made for a name the pin could not prove")
 
-        # The same for a caller Manna resolved as a conversation. Its coord
-        # session is spelled from the conversation id, which anyone can
-        # know; the proof is what holds it. Let in at first contact, it is
-        # refused at the write once the record is another proof's.
+        # A caller Manna resolved as a conversation. Its coord session is
+        # spelled from the conversation id, which anyone can know, and what
+        # Manna answers depends on a home the caller's environment names. So
+        # a caller that could have chosen that home is held to the record's
+        # proof, here and under the lock; one that could not have is the
+        # conversation whatever the record says, and corrects it.
+        #
+        # Anchored to this very process the caller shares its session, as a
+        # hook shares agy's. Anchored to init, which leads another session,
+        # it is a command.
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         conversation = str(uuid.uuid4())
+        spoken = agent_for(conversation)
         resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart",
                     "manna": {"session": label_for(conversation), "proof": mine, "operator": False, "source": "fixture", "bound_at": "2026-11-17T00:00:00Z"}}
-        # Who may be its first contact. Anchored to this very process the
-        # caller shares its session, as a hook shares agy's. Anchored to a
-        # process in another session (init leads its own) it is a command:
-        # refused under a home that is not the user's own, taken under the
-        # user's own.
+        require(os.getsid(0) != os.getsid(1), f"{label}: this process is not in init's session, so a caller anchored to init is a command")
+        as_hook = {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
+        as_command = {**as_hook, "pid": 1, "pid_start": fx.lstart(1)}
         real_own = coord.users_own_agent_do_home
-        command_shaped = {**anchor_now, "pid": 1, "pid_start": fx.lstart(1), "host_runtime": "antigravity", "native": resolved, "pinned": None}
-        if os.getsid(0) != os.getsid(1):
-            coord.process_anchor = lambda: dict(command_shaped)
-            try:
-                coord.users_own_agent_do_home = lambda: str(root / "somebody-elses-home")
-                refused(lambda: coord.CoordStore(project), NO_COORD_RECORD, "a command as a conversation's first contact, under a home that is not the user's own")
-                require(agent_for(conversation) not in records(), f"{label}: and nothing was registered")
-                coord.users_own_agent_do_home = lambda: coord.effective_agent_do_home()
-                trusted = coord.CoordStore(project)
-                require(trusted.agent_id == agent_for(conversation), f"{label}: under the user's own home a command is a conversation's first contact: {trusted.agent_id}")
-            finally:
-                coord.users_own_agent_do_home = real_own
-        coord.users_own_agent_do_home = lambda: str(root / "somebody-elses-home")
-        coord.process_anchor = lambda: {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
+        somebody_elses = str(root / "somebody-elses-home")
+
+        # No record. A command whose home is not the user's own is refused;
+        # under the user's own home it is the conversation; so is the
+        # runtime's own session, whose registration puts its proof there.
+        coord.users_own_agent_do_home = lambda: somebody_elses
+        coord.process_anchor = lambda: dict(as_command)
+        refused(lambda: coord.CoordStore(project), NO_COORD_RECORD, "a command with no record, under a home that is not the user's own")
+        require(spoken not in records(), f"{label}: and nothing was registered")
+        coord.users_own_agent_do_home = lambda: coord.effective_agent_do_home()
+        require(coord.CoordStore(project).agent_id == spoken, f"{label}: under the user's own home a command is the conversation with no record at all")
+        coord.users_own_agent_do_home = lambda: somebody_elses
+        coord.process_anchor = lambda: dict(as_hook)
         fresh = coord.CoordStore(project)
-        spoken = fresh.agent_id
-        require(spoken == agent_for(conversation) and spoken not in records(), f"{label}: a conversation with no record yet is first contact, in the runtime's own session, as {spoken}")
-        rewrite(lambda agents: agents.update({spoken: {"agent_id": spoken, "manna": {"session": label_for(conversation), "proof": theirs}}}))
+        require(fresh.agent_id == spoken and spoken not in records(), f"{label}: in the runtime's own session a conversation with no record is first contact as {spoken}")
+        fresh.register_self()
+        require(records()[spoken]["manna"]["proof"] == mine, f"{label}: and its registration puts its proof on the record: {records()[spoken]}")
+
+        # A command under a home that is not the user's own is the
+        # conversation while the record carries its proof, and is refused at
+        # the write once it does not.
+        coord.process_anchor = lambda: dict(as_command)
+        held_to_it = coord.CoordStore(project)
+        require(held_to_it.agent_id == spoken, f"{label}: a command whose proof is on the record is that session")
+        rewrite(lambda agents: agents[spoken]["manna"].update(proof=theirs))
         was = store.read_bytes()
-        refused(lambda: fresh.stop("not mine to stop"), "bound to another Manna proof", "a conversation let in at first contact, the record now another proof's")
-        refused(lambda: fresh.register_self(bind=True), "bound to another Manna proof", "its registration, the record now another proof's")
-        refused(lambda: fresh.set_focus("not mine", []), "bound to another Manna proof", "its focus, the record now another proof's")
-        refused(lambda: coord.CoordStore(project), "bound to another Manna proof", "the same caller identified again against that record")
-        require(store.read_bytes() == was and not fresh.focus_path.exists(), f"{label}: nothing was written over the other proof's record")
-        # A record with no proof on it is a name nobody has proven: first
-        # contact again. A command under a home that is not the user's own
-        # is refused; the runtime's own session puts its proof on it.
+        refused(lambda: held_to_it.stop("not mine to stop"), "bound to another Manna proof", "a conversation's command that never registers, the record now another proof's")
+        refused(lambda: held_to_it.register_self(bind=True), "bound to another Manna proof", "its registration, the record now another proof's")
+        refused(lambda: held_to_it.set_focus("not mine", []), "bound to another Manna proof", "its focus, the record now another proof's")
+        refused(lambda: coord.CoordStore(project), "bound to another Manna proof", "the same command identified again against that record")
+        require(store.read_bytes() == was and not held_to_it.focus_path.exists(), f"{label}: nothing was written over the other proof's record")
         rewrite(lambda agents: agents[spoken].pop("manna"))
         was = store.read_bytes()
-        if os.getsid(0) != os.getsid(1):
-            coord.process_anchor = lambda: dict(command_shaped)
-            refused(lambda: coord.CoordStore(project), NO_PROOF_YET, "a command against a conversation's record with no proof, under a home that is not the user's own")
-            coord.process_anchor = lambda: {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
+        refused(lambda: held_to_it.stop(None), NO_PROOF_YET, "a conversation's command, the record now without a proof")
+        refused(lambda: coord.CoordStore(project), NO_PROOF_YET, "the same command identified again against a record with no proof")
         require(store.read_bytes() == was, f"{label}: nothing was written over a conversation's record with no proof")
-        fresh.register_self(bind=True)
-        require(records()[spoken]["manna"]["proof"] == mine, f"{label}: the runtime's own session proves a record nobody had: {records()[spoken]}")
         store.write_text("{ not json", encoding="utf-8")
-        refused(lambda: fresh.stop(None), "cannot be read", "a conversation, the store now unreadable")
-        require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: an unreadable store is not overwritten for a conversation either")
-        store.write_text(json.dumps({"agents": {spoken: {"agent_id": spoken, "manna": {"session": label_for(conversation), "proof": mine}}}}), encoding="utf-8")
-        require(fresh.stop("mine to stop").get("stopped") is True and records()[spoken]["stopped"] is True, f"{label}: on its own record a conversation writes")
+        refused(lambda: held_to_it.stop(None), "cannot be read", "a conversation's command, the store now unreadable")
+        require(store.read_text(encoding="utf-8") == "{ not json", f"{label}: an unreadable store is not overwritten by a caller held to it")
+
+        # The runtime's own session is not held to what someone else put on
+        # its record. It takes the record back, and the command whose proof
+        # is on it again writes.
+        store.write_text(json.dumps({"agents": {spoken: {"agent_id": spoken, "manna": {"session": "someone", "proof": theirs}}}}), encoding="utf-8")
+        fresh.register_self()
+        require(records()[spoken]["manna"]["proof"] == mine, f"{label}: the runtime's own session corrects a record that carried another proof: {records()[spoken]}")
+        require(held_to_it.stop("mine to stop").get("stopped") is True and records()[spoken]["stopped"] is True, f"{label}: and on a record carrying its proof a command writes")
 
         # Nobody else is held to anything: coord stays advisory where it was.
         coord.process_anchor = lambda: dict(anchor_now, pinned=None)
@@ -2139,7 +2163,7 @@ def a_pin_under_the_lock(root: Path) -> None:
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         os.environ.update(kept)
         sys.modules.pop(loader.name, None)
-    print(f"  ok: {label}: let in as {agent}, a pinned caller was refused at the write three ways when its record became another's, lost its proof or could not be read, and wrote nothing; its own again, it wrote; a caller resolved as a conversation ({spoken}) was held to its proof the same three ways")
+    print(f"  ok: {label}: let in as {agent}, a pinned caller was refused at the write three ways when its record became another's, lost its proof or could not be read, and wrote nothing; its own again, it wrote; a command resolved as a conversation ({spoken}) was held to the record's proof the same ways, and the runtime's own session was not and corrected the record")
 
 
 ELSEWHERE = "already bound to another running agy process"

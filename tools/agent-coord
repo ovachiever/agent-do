@@ -181,10 +181,10 @@ Identity:
   conversation than the bound one, a Claude or Codex started beneath agy, and a shell that
   carries the variable with no agent runtime visible above it (agy's terminal sandbox does not
   permit ps). A hook payload beneath agy may name only the conversation bound to that process.
-  A conversation's coord session answers to the proof Manna derives for it: once that session
-  has a record, a caller Manna resolves as the conversation under another agent-do home (and
-  so another key) is refused, exit 2. Its first registration in a project is taken only from
-  its own Antigravity hook or from a caller reading this user's own agent-do home.
+  What Manna answers depends on the agent-do home the caller's environment names, so beneath
+  agy a caller that could have chosen that home is a conversation only once the session's
+  record carries its Manna proof; otherwise exit 2. The conversation's own Antigravity hook,
+  and a caller reading this user's own agent-do home, are not held to the record.
   A caller holding an explicit Manna pin beneath agy is named by its proof and by nothing it
   says: a session it names must already carry that proof, and naming none it is the session
   coord minted for the proof.
@@ -1623,7 +1623,7 @@ class CoordStore:
         return agents
 
     def _hold_conversation(self) -> None:
-        """Refuse a caller Manna resolved as a host-bound conversation whose coord record is another proof's.
+        """Refuse a caller Manna resolved as a host-bound conversation that may have chosen the home Manna read.
 
         The coord session of a conversation is spelled from its id, and the
         id is public. What Manna answers depends on the agent-do home the
@@ -1632,48 +1632,47 @@ class CoordStore:
         for the agy process above it, and Manna then answers with that
         conversation's label. The proof is what it cannot make up: it is
         derived under the key in that home, and a made-up home has a key
-        nobody else has. So once the session has a record, the record must
-        carry the caller's proof.
+        nobody else has.
 
-        Fails closed: a record bound to another proof and a store that
-        cannot be read are refusals.
+        So there are two ways to be the conversation here. A caller that
+        could not have chosen its home (`_could_not_have_chosen_its_home`)
+        is the conversation, whatever the record says: the binding Manna
+        read for it was written by the session's own hook. Anything else on
+        the record (no proof yet, or a proof someone else put there) is
+        replaced by its own at its next registration. Any other caller is
+        the conversation only when the session's record already carries its
+        proof: no record, a record with no proof, a record with another
+        proof and a store that cannot be read are refusals.
 
-        No record, or a record that carries no proof yet, is first contact:
-        nobody has proven that name here. The second arises on its own: the
-        hook's telemetry is forwarded from a process that has lost its
-        ancestry by the time it writes, registers the name its payload gave
-        it, and can show no proof. A proof nobody has seen before proves
-        nothing about who brings it, so first contact is taken only from a
-        caller that could not have made its home up
-        (`_first_contact_is_trusted`). Otherwise a made-up home could put
-        its proof on a conversation's name before the conversation does, act
-        under it, and leave the real one refused by its own record.
+        A record with no proof arises on its own. The hook forwards each
+        event's telemetry from a process that has lost its ancestry by the
+        time it writes; that process registers the name its payload gave it
+        and can show no proof.
         """
         if self._conversation_proof is None:
+            return
+        if self._could_not_have_chosen_its_home():
             return
         held = self._agents_strictly().get(self.agent_id)
         bound = held.get("manna") if isinstance(held, dict) else None
         proof = bound.get("proof") if isinstance(bound, dict) else None
-        if proof:
-            if proof == self._conversation_proof:
-                return
-            raise IdentityRefused(
-                f"this shell runs under the Antigravity CLI and Manna resolved it as conversation {self.session}, and "
-                f"coord session {self.agent_id} is bound to another Manna proof. A conversation's coord session answers "
-                "to the proof Manna derives for it under this machine's key, and to nothing else that names it: a caller "
-                "whose agent-do home (AGENT_DO_HOME, or HOME) is not the one that session was registered under derives "
-                "another proof and is not that session. Nothing was written"
-            )
-        if self._first_contact_is_trusted():
+        if proof and proof == self._conversation_proof:
             return
-        what = "has no coord record in this project yet" if held is None else "has a coord record in this project that carries no proof yet"
+        if held is None:
+            what = f"which has no coord record in this project yet (coord session {self.agent_id})"
+        elif not proof:
+            what = f"which has a coord record in this project that carries no proof yet (coord session {self.agent_id})"
+        else:
+            what = f"and coord session {self.agent_id} is bound to another Manna proof"
         raise IdentityRefused(
-            f"this shell runs under the Antigravity CLI and Manna resolved it as conversation {self.session}, which "
-            f"{what} (coord session {self.agent_id}). That name is spelled from the conversation id, which is not a "
-            "secret, so the first proof on it is taken only from the conversation's own Antigravity hook (it runs in "
-            "the agy process's own session, which no command can enter) or from a caller reading this user's own "
-            f"agent-do home ({users_own_agent_do_home()}); this caller reads {effective_agent_do_home()!r}. Nothing was "
-            "written. The hook registers the conversation at its next event in a project that uses coord"
+            f"this shell runs under the Antigravity CLI and Manna resolved it as conversation {self.session}, {what}. "
+            "That name is spelled from the conversation id, which is not a secret, and what Manna answers depends on the "
+            "agent-do home the caller's environment names (AGENT_DO_HOME, or HOME). A caller that could have chosen that "
+            "home is the conversation only once the session's record carries its proof. The conversation's own "
+            "Antigravity hook (it runs in the agy process's own session, which no command can enter) and a caller reading "
+            f"this user's own agent-do home ({users_own_agent_do_home()}) are not held to the record; this caller reads "
+            f"{effective_agent_do_home()!r}. Nothing was written. The hook proves the record when the conversation is "
+            "started or resumed in a project that uses coord"
         )
 
     def _hold_pin(self) -> None:
@@ -1709,16 +1708,16 @@ class CoordStore:
             + (". Unset AGENT_DO_COORD_SESSION to be that one" if self._pin_names == "AGENT_DO_COORD_SESSION" else "")
         )
 
-    def _first_contact_is_trusted(self) -> bool:
-        """Whether this caller may be a conversation's first contact with this store.
+    def _could_not_have_chosen_its_home(self) -> bool:
+        """Whether this caller's agent-do home is certainly not of its own choosing.
 
-        Two callers cannot have pointed Manna at a home of their own making.
-        A hook of the agy process: it shares that process's POSIX session,
-        which is entered only at fork, and agy starts every tool command in
-        a session of its own, so a command is never in it; a hook runs with
-        the environment agy itself was started with. And a caller whose
-        agent-do home is this user's own, as the password database gives
-        it: the binding Manna read there was written by the session's hook.
+        Two callers cannot have pointed Manna at a home they made up. A hook
+        of the agy process: it shares that process's POSIX session, which is
+        entered only at fork, and agy starts every tool command in a session
+        of its own, so a command is never in it; a hook runs with the
+        environment agy itself was started with. And a caller whose agent-do
+        home is this user's own, as the password database gives it: the
+        binding Manna read there was written by the session's hook.
         """
         runtime_pid = self.anchor.get("pid")
         if isinstance(runtime_pid, int):
@@ -1967,7 +1966,18 @@ class CoordStore:
         # Until a proof is bound every call retries: a hook process without the
         # session's env fails fast and leaves nothing, so the shell's first
         # coord call (focus, claim, touch) is the one that binds.
-        bind_now = bind or not has_proof
+        #
+        # A caller resolved as a conversation that got this far is that
+        # conversation (`_hold_conversation`). A record carrying some other
+        # proof was not written by it (a session named by a label outside
+        # agy, an earlier machine key) and is corrected here.
+        stale_proof = (
+            self._conversation_proof is not None
+            and isinstance(existing, dict)
+            and has_proof
+            and existing["manna"].get("proof") != self._conversation_proof
+        )
+        bind_now = bind or not has_proof or stale_proof
         if bind_now:
             binding = self._bind_manna_identity(existing)
         with self.locked():
