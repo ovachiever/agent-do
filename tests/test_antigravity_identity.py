@@ -1731,6 +1731,7 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
 
 
 OTHER_PROOF = "is bound to another Manna proof"
+NO_COORD_RECORD = "has no coord record in this project yet"
 
 
 def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
@@ -1845,10 +1846,40 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     drain_background_writers(root)
     require(record(estate, agent_for(parent)) == parent_presence, f"{label}: the parent's presence record is unchanged: {record(estate, agent_for(parent))}")
 
+    # A conversation coord has no record of. Bound by Manna alone here (no
+    # adapter ran, so nothing registered it), it is a name nobody holds yet:
+    # the made-up home must not be the one to register it. A first contact
+    # is taken from the conversation's hook, or from a caller reading the
+    # user's own agent-do home; this suite's home is not that, so here even
+    # the conversation's own command waits for its hook.
+    quiet_conversation = str(uuid.uuid4())
+    quiet = Runtime(root, base, ["agy"], "home-quiet", runs=[quiet_conversation])
+    quiet.ok([MANNA, "identity", "--bind-hook", "antigravity", "--json"], cwd=estate.primary, what=f"{label}: a conversation bound without the adapter",
+             stdin=json.dumps({"conversationId": quiet_conversation, "hookEventName": "SessionStart"}), hook=True)
+    q = identity(quiet, estate, f"{label}: the unregistered conversation")
+    agents = json.loads((coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))["agents"]
+    require(agent_for(quiet_conversation) not in agents, f"{label}: coord has no record of it")
+    squat = make_up(root / "made-up-squat", caller, quiet_conversation)
+    for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "squatting", "--json"]):
+        answer = coord_refused(caller, estate, [COORD, *command], f"{label}: a made-up home as a conversation's first contact, coord {command[0]}", saying=NO_COORD_RECORD,
+                               env={"AGENT_DO_HOME": str(squat)}, unset=[MARKER])
+        require("agent_id" not in answer, f"{label}: the first contact names nobody: {answer}")
+    answer = coord_refused(quiet, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's own command before its hook has registered it", saying=NO_COORD_RECORD)
+    require(str(squat) not in json.dumps(answer) and base["AGENT_DO_HOME"] in json.dumps(answer), f"{label}: the refusal names the home this caller reads: {answer}")
+    agents = json.loads((coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))["agents"]
+    require(agent_for(quiet_conversation) not in agents, f"{label}: nothing registered the name")
+    # Its hook is its first contact: the same call, made in the agy process's own session.
+    first = quiet.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"{label}: the conversation's first contact, from its hook", hook=True)
+    require(first["agent_id"] == agent_for(quiet_conversation), f"{label}: registered by its hook: {first}")
+    require(record(estate, agent_for(quiet_conversation))["manna"]["proof"] == q["proof"], f"{label}: under its own proof")
+    mine = quiet.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: its own command once registered")
+    require(mine["agent_id"] == agent_for(quiet_conversation) and mine["manna"]["proof"] == q["proof"], f"{label}: and from then on its commands are that session: {mine}")
+    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the name is registered", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(squat)}, unset=[MARKER])
+
     victim.ok([MANNA, "abandon", item], cwd=estate.primary, what=f"{label}: the victim releases its own item")
-    for stand_in in (victim, caller, hosting):
+    for stand_in in (victim, caller, hosting, quiet):
         stand_in.end()
-    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way")
+    print(f"  ok: {label}: three ways of pointing agent-do at a home with a binding of its own gave {label_for(caller_conversation)} the label {label_for(victim_conversation)} in manna and nothing with it: no claim moved, and coord refused every write and read as that session; a subagent trying the same for its parent was refused the same way; a conversation with no record was first registered by its hook and by nothing else")
 
 
 def a_pin_under_the_lock(root: Path) -> None:
@@ -1940,10 +1971,29 @@ def a_pin_under_the_lock(root: Path) -> None:
         conversation = str(uuid.uuid4())
         resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart",
                     "manna": {"session": label_for(conversation), "proof": mine, "operator": False, "source": "fixture", "bound_at": "2026-11-17T00:00:00Z"}}
+        # Who may be its first contact. Anchored to this very process the
+        # caller shares its session, as a hook shares agy's. Anchored to a
+        # process in another session (init leads its own) it is a command:
+        # refused under a home that is not the user's own, taken under the
+        # user's own.
+        real_own = coord.users_own_agent_do_home
+        command_shaped = {**anchor_now, "pid": 1, "pid_start": fx.lstart(1), "host_runtime": "antigravity", "native": resolved, "pinned": None}
+        if os.getsid(0) != os.getsid(1):
+            coord.process_anchor = lambda: dict(command_shaped)
+            try:
+                coord.users_own_agent_do_home = lambda: str(root / "somebody-elses-home")
+                refused(lambda: coord.CoordStore(project), NO_COORD_RECORD, "a command as a conversation's first contact, under a home that is not the user's own")
+                require(agent_for(conversation) not in records(), f"{label}: and nothing was registered")
+                coord.users_own_agent_do_home = lambda: coord.effective_agent_do_home()
+                trusted = coord.CoordStore(project)
+                require(trusted.agent_id == agent_for(conversation), f"{label}: under the user's own home a command is a conversation's first contact: {trusted.agent_id}")
+            finally:
+                coord.users_own_agent_do_home = real_own
+        coord.users_own_agent_do_home = lambda: str(root / "somebody-elses-home")
         coord.process_anchor = lambda: {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
         fresh = coord.CoordStore(project)
         spoken = fresh.agent_id
-        require(spoken == agent_for(conversation) and spoken not in records(), f"{label}: a conversation with no record yet is first contact as {spoken}")
+        require(spoken == agent_for(conversation) and spoken not in records(), f"{label}: a conversation with no record yet is first contact, in the runtime's own session, as {spoken}")
         rewrite(lambda agents: agents.update({spoken: {"agent_id": spoken, "manna": {"session": label_for(conversation), "proof": theirs}}}))
         was = store.read_bytes()
         refused(lambda: fresh.stop("not mine to stop"), "bound to another Manna proof", "a conversation let in at first contact, the record now another proof's")
@@ -1969,6 +2019,8 @@ def a_pin_under_the_lock(root: Path) -> None:
         require(plain.stop("an unpinned session")["stopped"] is True, f"{label}: an unpinned caller is not held to a proof")
     finally:
         coord.process_anchor = real_anchor
+        if "real_own" in locals():
+            coord.users_own_agent_do_home = real_own
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         os.environ.update(kept)
         sys.modules.pop(loader.name, None)
@@ -2212,9 +2264,9 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     proof = "sha256:" + "a" * 64
     pins = {"MANNA_SESSION_ID": "mixed-lane", "MANNA_SESSION_TOKEN": "t" * 40}
 
-    def ask(answer, code: int = 0, *, env: dict[str, str] | None = None, argv: tuple = ("whoami", "--json"), stdin: str = "", unset: tuple = ()) -> dict:
+    def ask(answer, code: int = 0, *, env: dict[str, str] | None = None, argv: tuple = ("whoami", "--json"), stdin: str = "", unset: tuple = (), hook: bool = False) -> dict:
         text = answer if isinstance(answer, str) else json.dumps(answer)
-        return mixed.run([coord_copy, *argv], cwd=estate.primary, stdin=stdin, conversation=conversation, unset=list(unset),
+        return mixed.run([coord_copy, *argv], cwd=estate.primary, stdin=stdin, conversation=conversation, unset=list(unset), hook=hook,
                          env={"FAKE_MANNA_ANSWER": text, "FAKE_MANNA_CODE": str(code), **(env or {})})
 
     # What manna printed before host-bound runtimes existed: the environment's session and nothing about how.
@@ -2262,6 +2314,10 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
         ("an explicit pin that names another session", {**explicit, "session": parent_label}, 0, pins),
         ("a conflict", {"success": False, "error": "that one process has run more than one conversation", "resolution": {"contract": IDENTITY_CONTRACT, "state": "conflict", "runtime": "antigravity"}}, 2, None),
         ("a state this coord does not know", {"success": False, "error": "something new", "resolution": {"contract": IDENTITY_CONTRACT, "state": "from-the-future"}}, 2, None),
+        # A sound answer, for a conversation coord has no record of, from a
+        # command whose agent-do home is not the user's own (this suite's is
+        # not): a first contact nothing vouches for.
+        ("a contract answer for a conversation with no record yet, from a command", good, 0, None),
     ]
     for name, answer, code, env in refusals:
         result = ask(answer, code, env=env)
@@ -2287,13 +2343,18 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     )
     require(pulse_row(estate, parent_agent) is None, f"{label}: and no pulse row for the launching session")
 
-    # The controls: an answer under the contract that agrees with the process coord found is acted on.
-    bound = json.loads(ask(good)["stdout"])
+    # The controls: an answer under the contract that agrees with the process
+    # coord found is acted on. The first one comes the way a hook comes, in
+    # the agy process's own session, which is who a first contact is taken
+    # from here; after it the same answer from a command is that session.
+    bound = json.loads(ask(good, hook=True)["stdout"])
     require(
         bound["agent_id"] == agent_for(conversation) and bound["runtime"] == "antigravity" and bound["pid"] == agy["pid"]
         and bound["native_identity"]["status"] == "bound" and bound["manna"]["proof"] == proof,
         f"{label}: a contract answer for this very process is the conversation: {bound}",
     )
+    again = json.loads(ask(good)["stdout"])
+    require(again["agent_id"] == bound["agent_id"] and again["manna"]["proof"] == proof, f"{label}: registered, the same answer from a command is that session: {again}")
     unbound = json.loads(ask({"success": False, "error": "no Antigravity conversation is bound to that process", "resolution": {"contract": IDENTITY_CONTRACT, "state": "unbound", "runtime": "antigravity"}}, 2)["stdout"])
     require(
         unbound["agent_id"] not in (parent_agent, agent_for(conversation)) and unbound["runtime"] == "antigravity"

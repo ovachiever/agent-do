@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -182,7 +183,8 @@ Identity:
   permit ps). A hook payload beneath agy may name only the conversation bound to that process.
   A conversation's coord session answers to the proof Manna derives for it: once that session
   has a record, a caller Manna resolves as the conversation under another agent-do home (and
-  so another key) is refused, exit 2.
+  so another key) is refused, exit 2. Its first registration in a project is taken only from
+  its own Antigravity hook or from a caller reading this user's own agent-do home.
   A caller holding an explicit Manna pin beneath agy is named by its proof and by nothing it
   says: a session it names must already carry that proof, and naming none it is the session
   coord minted for the proof.
@@ -272,6 +274,35 @@ MANNA_IDENTITY_CONTRACT = "manna-identity/1"
 # Antigravity conversation ids are UUIDs (its hooks documentation: "The unique
 # UUID of the active agent conversation").
 CONVERSATION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def users_own_agent_do_home() -> str | None:
+    """`~/.agent-do` for the user this process runs as, read from the password
+    database. Nothing in a command's environment can move it."""
+    try:
+        return os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".agent-do")
+    except (KeyError, OSError):
+        return None
+
+
+def effective_agent_do_home() -> str | None:
+    """The agent-do home Manna reads for this process, resolved exactly as
+    Manna resolves it: `AGENT_DO_HOME` when it is set at all (an empty value
+    included, which names the working directory), else `HOME/.agent-do`."""
+    if "AGENT_DO_HOME" in os.environ:
+        return os.environ["AGENT_DO_HOME"]
+    if "HOME" in os.environ:
+        return os.path.join(os.environ["HOME"], ".agent-do")
+    return None
+
+
+def agent_do_home_is_the_users_own() -> bool:
+    """True when the home this process reads is the user's own, wherever the
+    environment says it is. A home a command made up is never that one."""
+    own, effective = users_own_agent_do_home(), effective_agent_do_home()
+    if own is None or effective is None:
+        return False
+    return os.path.realpath(effective) == os.path.realpath(own)
 
 
 class IdentityRefused(Exception):
@@ -1606,13 +1637,30 @@ class CoordStore:
 
         Fails closed, as `_hold_pin` does: a record bound to another proof,
         a record with no proof, and a store that cannot be read are all
-        refusals. No record at all is first contact.
+        refusals.
+
+        No record at all is first contact, and a proof nobody has seen
+        before proves nothing about who brings it. So first contact is taken
+        only from a caller that could not have made its home up
+        (`_first_contact_is_trusted`). Otherwise a made-up home could
+        register a conversation's name before the conversation does, act
+        under it, and leave the real one refused by its own record.
         """
         if self._conversation_proof is None:
             return
         held = self._agents_strictly().get(self.agent_id)
         if held is None:
-            return
+            if self._first_contact_is_trusted():
+                return
+            raise IdentityRefused(
+                f"this shell runs under the Antigravity CLI and Manna resolved it as conversation {self.session}, which "
+                f"has no coord record in this project yet (coord session {self.agent_id}). That name is spelled from the "
+                "conversation id, which is not a secret, so a conversation's first registration is taken only from its "
+                "own Antigravity hook (it runs in the agy process's own session, which no command can enter) or from a "
+                f"caller reading this user's own agent-do home ({users_own_agent_do_home()}); this caller reads "
+                f"{effective_agent_do_home()!r}. Nothing was written. The hook registers the conversation at its next "
+                "event in a project that uses coord"
+            )
         bound = held.get("manna") if isinstance(held, dict) else None
         proof = bound.get("proof") if isinstance(bound, dict) else None
         if proof and proof == self._conversation_proof:
@@ -1658,6 +1706,26 @@ class CoordStore:
             "already carries that proof, or, naming none, as the session coord minted for it"
             + (". Unset AGENT_DO_COORD_SESSION to be that one" if self._pin_names == "AGENT_DO_COORD_SESSION" else "")
         )
+
+    def _first_contact_is_trusted(self) -> bool:
+        """Whether this caller may be a conversation's first contact with this store.
+
+        Two callers cannot have pointed Manna at a home of their own making.
+        A hook of the agy process: it shares that process's POSIX session,
+        which is entered only at fork, and agy starts every tool command in
+        a session of its own, so a command is never in it; a hook runs with
+        the environment agy itself was started with. And a caller whose
+        agent-do home is this user's own, as the password database gives
+        it: the binding Manna read there was written by the session's hook.
+        """
+        runtime_pid = self.anchor.get("pid")
+        if isinstance(runtime_pid, int):
+            try:
+                if os.getsid(0) == os.getsid(runtime_pid):
+                    return True
+            except OSError:
+                pass
+        return agent_do_home_is_the_users_own()
 
     def _save_agents(self, agents: dict[str, dict[str, Any]]) -> None:
         self._write_json(self.agents_path, {"agents": agents})
