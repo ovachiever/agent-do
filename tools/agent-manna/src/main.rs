@@ -135,8 +135,9 @@ enum Commands {
         json: bool,
         /// Hook-only: bind the conversation in a runtime's hook payload (stdin
         /// JSON) to the runtime process above this one. Only `antigravity`
-        /// binds this way; it reads `conversationId` and takes no identity
-        /// from arguments or the environment
+        /// binds this way, and only from a process agy itself started as a
+        /// hook: a command an agent runs is refused before its input is read.
+        /// One process binds one conversation; a second one conflicts
         #[arg(long = "bind-hook", value_name = "RUNTIME")]
         bind_hook: Option<String>,
     },
@@ -733,14 +734,62 @@ struct DriftReport {
 // Helper Functions
 // ============================================================================
 
-/// Load the pinned, authenticated session identity used for ownership.
+/// The contract `identity` states its answer under. A reader that must not
+/// act on an answer it does not understand (coord beneath a host-bound
+/// runtime) accepts this exact value and refuses anything else, a missing
+/// block included: an older binary answers without one.
+pub(crate) const IDENTITY_CONTRACT: &str = "manna-identity/1";
+
+/// How a session identity was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentitySource {
+    /// A complete `MANNA_SESSION_ID` + `MANNA_SESSION_TOKEN` pin.
+    Explicit,
+    /// The conversation a host-bound runtime's hook bound to its process.
+    Host { runtime: &'static str },
+    /// An opaque session id a runtime exported to its shells.
+    Environment {
+        runtime: &'static str,
+        variable: &'static str,
+    },
+    /// The human at a terminal.
+    Operator,
+}
+
+/// A session identity and where it came from.
+pub(crate) struct ResolvedIdentity {
+    pub identity: SessionIdentity,
+    pub source: IdentitySource,
+}
+
+/// Why no identity was given: a word a caller can branch on, the host-bound
+/// runtime the caller runs under when that is why, and the sentence a person
+/// reads.
+pub(crate) struct IdentityRefusal {
+    pub state: &'static str,
+    pub runtime: Option<&'static str>,
+    pub message: String,
+}
+
+impl IdentityRefusal {
+    fn new(state: &'static str, runtime: Option<&'static str>, message: impl Into<String>) -> Self {
+        Self {
+            state,
+            runtime,
+            message: message.into(),
+        }
+    }
+}
+
+/// Resolve the pinned, authenticated session identity used for ownership,
+/// and say how it was resolved.
 ///
 /// Per-process fallbacks make separate `claim` and `done` invocations appear
 /// to be different sessions. They also turn a visible owner label into a
 /// forgeable credential. Mutations therefore fail closed unless both values
 /// were pinned explicitly or an agent host supplies an opaque runtime identity
 /// whose proof can be derived under the machine-local Manna key.
-fn get_session_identity() -> Result<SessionIdentity, String> {
+pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRefusal> {
     // Empty counts as unset: hooks neutralize a stale half-pinned pair by
     // blanking it, so derivation below can take over after a restart.
     let id = std::env::var("MANNA_SESSION_ID")
@@ -750,18 +799,27 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
         .ok()
         .filter(|value| !value.trim().is_empty());
     match (id, token) {
-        (Some(id), Some(token)) => return SessionIdentity::from_token(&id, &token),
+        (Some(id), Some(token)) => {
+            return SessionIdentity::from_token(&id, &token)
+                .map(|identity| ResolvedIdentity {
+                    identity,
+                    source: IdentitySource::Explicit,
+                })
+                .map_err(|message| IdentityRefusal::new("invalid-pin", None, message));
+        }
         (Some(_), None) => {
-            return Err(
-                "MANNA_SESSION_ID is pinned but MANNA_SESSION_TOKEN is missing; ownership requires both values. Restart-durable alternative: unset MANNA_SESSION_ID and export CLAUDE_SESSION_ID — its proof re-derives under the machine-local key after any process restart"
-                    .to_string(),
-            )
+            return Err(IdentityRefusal::new(
+                "half-pinned",
+                None,
+                "MANNA_SESSION_ID is pinned but MANNA_SESSION_TOKEN is missing; ownership requires both values. Restart-durable alternative: unset MANNA_SESSION_ID and export CLAUDE_SESSION_ID — its proof re-derives under the machine-local key after any process restart",
+            ))
         }
         (None, Some(_)) => {
-            return Err(
-                "MANNA_SESSION_TOKEN is pinned but MANNA_SESSION_ID is missing; ownership requires both values"
-                    .to_string(),
-            )
+            return Err(IdentityRefusal::new(
+                "half-pinned",
+                None,
+                "MANNA_SESSION_TOKEN is pinned but MANNA_SESSION_ID is missing; ownership requires both values",
+            ))
         }
         (None, None) => {}
     }
@@ -773,10 +831,54 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
     // pseudo-terminal, not the operator's keyboard.
     match host_session() {
         HostSession::Bound { host, binding } => {
-            return runtime_session_identity(host.runtime, &binding.conversation);
+            return runtime_session_identity(host.runtime, &binding.conversation)
+                .map(|identity| ResolvedIdentity {
+                    identity,
+                    source: IdentitySource::Host {
+                        runtime: host.runtime,
+                    },
+                })
+                .map_err(|message| IdentityRefusal::new("error", Some(host.runtime), message));
         }
-        HostSession::Unbound { host, reason } => return Err(host::unbound_message(host, reason)),
-        HostSession::Unverified { reason, .. } => return Err(host::unverified_message(reason)),
+        HostSession::Unbound { host, reason } => {
+            return Err(IdentityRefusal::new(
+                "unbound",
+                Some(host.runtime),
+                host::unbound_message(host, reason),
+            ))
+        }
+        HostSession::Conflict { host, binding } => {
+            return Err(IdentityRefusal::new(
+                "conflict",
+                Some(host.runtime),
+                host::conflict_message(host, binding),
+            ))
+        }
+        HostSession::Mismatch {
+            host,
+            binding,
+            marker,
+        } => {
+            return Err(IdentityRefusal::new(
+                "mismatch",
+                Some(host.runtime),
+                host::mismatch_message(host, binding, marker),
+            ))
+        }
+        HostSession::Nested { inner, outer } => {
+            return Err(IdentityRefusal::new(
+                "nested",
+                Some(outer.runtime),
+                host::nested_message(inner, outer),
+            ))
+        }
+        HostSession::Unverified { runtime, reason } => {
+            return Err(IdentityRefusal::new(
+                "unverified",
+                Some(runtime),
+                host::unverified_message(reason),
+            ))
+        }
         HostSession::Environment => {}
     }
 
@@ -793,7 +895,12 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
     ] {
         if let Ok(opaque_id) = std::env::var(variable) {
             if !opaque_id.trim().is_empty() {
-                return runtime_session_identity(runtime, &opaque_id);
+                return runtime_session_identity(runtime, &opaque_id)
+                    .map(|identity| ResolvedIdentity {
+                        identity,
+                        source: IdentitySource::Environment { runtime, variable },
+                    })
+                    .map_err(|message| IdentityRefusal::new("error", None, message));
             }
         }
     }
@@ -805,14 +912,27 @@ fn get_session_identity() -> Result<SessionIdentity, String> {
     // opts a terminal out (a script that must act as a pinned lane).
     if operator_fallback_enabled() {
         if let Some(user) = operator_user() {
-            return runtime_session_identity("operator", &user).map(SessionIdentity::into_operator);
+            return runtime_session_identity("operator", &user)
+                .map(|identity| ResolvedIdentity {
+                    identity: identity.into_operator(),
+                    source: IdentitySource::Operator,
+                })
+                .map_err(|message| IdentityRefusal::new("error", None, message));
         }
     }
 
-    Err(
-        "Manna session identity is not pinned; start through an agent-do session hook, run from your own terminal (operator identity), or export both MANNA_SESSION_ID and a secret MANNA_SESSION_TOKEN"
-            .to_string(),
-    )
+    Err(IdentityRefusal::new(
+        "unpinned",
+        None,
+        "Manna session identity is not pinned; start through an agent-do session hook, run from your own terminal (operator identity), or export both MANNA_SESSION_ID and a secret MANNA_SESSION_TOKEN",
+    ))
+}
+
+/// The session identity alone, for the many callers that only need to act.
+fn get_session_identity() -> Result<SessionIdentity, String> {
+    resolve_session_identity()
+        .map(|resolved| resolved.identity)
+        .map_err(|refusal| refusal.message)
 }
 
 /// The host session of this process, read once: the ancestry and the binding
@@ -858,9 +978,13 @@ fn current_session_label() -> Option<String> {
         HostSession::Bound { host, binding } => {
             return runtime_session_label(host.runtime, &binding.conversation).ok();
         }
-        // Unbound or unverified under a host-bound runtime: no label, and
-        // never a parent's.
-        HostSession::Unbound { .. } | HostSession::Unverified { .. } => return None,
+        // Unbound, conflicted, mismatched, nested or unverified under a
+        // host-bound runtime: no label, and never a parent's.
+        HostSession::Unbound { .. }
+        | HostSession::Conflict { .. }
+        | HostSession::Mismatch { .. }
+        | HostSession::Nested { .. }
+        | HostSession::Unverified { .. } => return None,
         HostSession::Environment => {}
     }
     for (runtime, variable) in [

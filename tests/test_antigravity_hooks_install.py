@@ -149,6 +149,78 @@ def test_status_says_what_is_missing(root: Path) -> None:
     print("  ok: status names a missing CLI, a missing wrapper, a missing, stale or switched-off registration; it never runs agy")
 
 
+def test_the_trust_record_is_agent_dos_own(root: Path) -> None:
+    """`trust` records where the CLI keeps its state, in agent-do's home and nowhere else."""
+    home = root / "trust home"
+    record = home / "manna" / "host-runtimes.json"
+    state = root / "gemini" / "antigravity-cli"
+    hooks_json = root / "trust-config" / "hooks.json"
+
+    # No state directory yet (the CLI was never started): nothing is recorded.
+    proc = register("trust", "--agent-do-home", str(home), "--app-data-dir", str(state))
+    require(proc.returncode == 0 and kinds(proc) == ["NOSTATE"] and not record.exists(), f"nothing is recorded for a directory that does not exist: {proc.stdout}{proc.stderr}")
+
+    state.mkdir(parents=True)
+    link = root / "state-link"
+    link.symlink_to(state)
+    proc = register("trust", "--agent-do-home", str(home), "--app-data-dir", str(link))
+    require(proc.returncode == 0 and kinds(proc) == ["TRUSTED"], f"trust writes the record: {proc.stdout}{proc.stderr}")
+    data = json.loads(record.read_text(encoding="utf-8"))
+    require(data == {"antigravity": {"app_data_dir": str(state.resolve())}}, f"the resolved directory and nothing else: {data}")
+    require(record.stat().st_mode & 0o077 == 0, f"the record is the owner's alone: {oct(record.stat().st_mode)}")
+    before = record.read_bytes()
+    proc = register("trust", "--agent-do-home", str(home), "--app-data-dir", str(state))
+    require(proc.returncode == 0 and kinds(proc) == ["NOCHANGE"] and record.read_bytes() == before, f"a second trust changes nothing: {proc.stdout}")
+
+    # What an operator put there stays: another runtime's entry, a replaced requirement.
+    record.write_text(json.dumps({"codex": {"note": "theirs"}, "antigravity": {"code_requirement": "anchor apple", "app_data_dir": "/somewhere/old"}}), encoding="utf-8")
+    proc = register("trust", "--agent-do-home", str(home), "--app-data-dir", str(state))
+    data = json.loads(record.read_text(encoding="utf-8"))
+    require(
+        proc.returncode == 0 and data == {"codex": {"note": "theirs"}, "antigravity": {"code_requirement": "anchor apple", "app_data_dir": str(state.resolve())}},
+        f"only the directory is brought up to date: {data}",
+    )
+    proc = register("trust-status", "--agent-do-home", str(home), env={**os.environ, "HOME": str(root / "nobody"), "PATH": "/usr/bin:/bin"})
+    require({"NOAGY", "TRUST", "OVERRIDE"} == set(kinds(proc)), f"status says there is no CLI, what the record holds, and that the requirement is replaced: {proc.stdout}")
+
+    # A record that is not an object is refused, untouched.
+    for content in ("[]", "{ not json", json.dumps({"antigravity": "yes"})):
+        record.write_text(content, encoding="utf-8")
+        proc = register("trust", "--agent-do-home", str(home), "--app-data-dir", str(state))
+        require(proc.returncode == REFUSED and record.read_text(encoding="utf-8") == content, f"trust refuses {content!r}: {proc.returncode} {proc.stderr}")
+
+    # status with a CLI that is not the signed one, and remove.
+    record.write_text(json.dumps({"codex": {"note": "theirs"}, "antigravity": {"app_data_dir": str(state.resolve())}}), encoding="utf-8")
+    bindir = root / "trust-bin"
+    bindir.mkdir()
+    fake = bindir / "agy"
+    fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake.chmod(0o755)
+    proc = register("trust-status", "--agent-do-home", str(home), env={**os.environ, "HOME": str(root / "nobody"), "PATH": f"{bindir}:/usr/bin:/bin"})
+    expected = "UNSIGNED" if sys.platform == "darwin" else "NOCODESIGN"
+    require(set(kinds(proc)) == {expected, "TRUST"}, f"a file named agy that is not the signed CLI is called that, without being run: {proc.stdout}")
+    proc = register("remove", "--hooks-json", str(hooks_json), "--agent-do-home", str(home))
+    require(proc.returncode == 0 and kinds(proc) == ["UNTRUSTED", "NOCHANGE"], f"remove drops the entry: {proc.stdout}{proc.stderr}")
+    require(json.loads(record.read_text(encoding="utf-8")) == {"codex": {"note": "theirs"}}, "and leaves the rest of the record")
+    record.write_text(json.dumps({"antigravity": {"app_data_dir": str(state.resolve())}}), encoding="utf-8")
+    register("remove", "--hooks-json", str(hooks_json), "--agent-do-home", str(home))
+    require(not record.exists(), "a record that held nothing else is removed")
+
+    # One requirement: the contract publishes the value the Manna binary carries.
+    contract = json.loads(CONTRACT.read_text(encoding="utf-8"))["runtimes"]["antigravity"]
+    source = (ROOT / "tools" / "agent-manna" / "src" / "host.rs").read_text(encoding="utf-8")
+    prefix = 'pub const ANTIGRAVITY_CODE_REQUIREMENT: &str = "'
+    constant = next((line[len(prefix):] for line in source.splitlines() if line.startswith(prefix)), None)
+    require(constant is not None, "the Manna binary carries a code requirement")
+    require(constant.endswith('";'), f"the constant is one line: {constant}")
+    carried = constant[: -len('";')].replace(chr(92) + '"', '"')
+    require(carried == contract["code_requirement"], f"the contract's requirement is the binary's: {contract['code_requirement']} vs {carried}")
+    install = INSTALL.read_text(encoding="utf-8")
+    for needle in ("antigravity_hooks_register trust)", "antigravity_hooks_register trust-status", '--agent-do-home "$AGENT_DO_HOME"'):
+        require(needle in install, f"install.sh wires {needle}")
+    print("  ok: trust records the resolved state directory in agent-do's home only, keeps what else is there, refuses a record it cannot read; status names an unsigned agy without running it; remove drops the entry; one code requirement in contract and binary")
+
+
 def test_registered_events_are_handled_and_published() -> None:
     printed = json.loads(register("print", "--command", "/x/hook.py").stdout)["agent-do"]
     registered = set(printed)
@@ -239,6 +311,7 @@ def main() -> None:
         test_apply_and_remove_touch_only_their_entry(root)
         test_a_file_it_cannot_parse_is_never_replaced(root)
         test_status_says_what_is_missing(root)
+        test_the_trust_record_is_agent_dos_own(root)
         test_registered_events_are_handled_and_published()
         test_the_generated_wrapper_runs_the_adapter(root)
         test_a_failed_turn_is_told_from_a_finished_one()

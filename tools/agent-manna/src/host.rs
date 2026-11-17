@@ -17,6 +17,44 @@
 //!    Claude or Codex session's variables therefore never name the actor, and
 //!    neither does a terminal on stdin.
 //!
+//! A bind rests on what the kernel says, never on what a caller says
+//! (mn-9c9959, independent review of 2026-11-16). The hook only nominates a
+//! conversation; it is taken when all of these hold:
+//!
+//! - **The caller is a hook.** `agy` starts its hooks in its own process
+//!   session and every tool command as the leader of a new one (measured with
+//!   agy 1.5.9 on 2026-11-16, sandbox on and off). A process enters a session
+//!   only by being forked into it, so nothing a tool command starts can ever
+//!   share the `agy` process's session. A caller that does not is refused
+//!   before its payload is read.
+//! - **The process is the Antigravity CLI.** A process named `agy` proves
+//!   nothing: any command can start one. The code the process runs must be
+//!   the signed Antigravity CLI, checked against the kernel's own record of
+//!   that process ([`SystemWitness`]).
+//! - **That process is running that conversation.** Antigravity keeps a
+//!   presence lock per conversation and the process running it holds the
+//!   lock open (measured: from `SessionStart` through `Stop`). The named
+//!   conversation is taken only when the kernel's open-file table shows this
+//!   process holding its lock. A hook cannot name a conversation its own
+//!   `agy` process is not running.
+//! - **One process is one conversation.** The first conversation taken is
+//!   the process's. When the process comes to hold a second conversation's
+//!   lock, nothing rebinds: the binding is conflicted and every identity
+//!   question beneath the process is refused. A conversation the process
+//!   merely hosts (a subagent) is never taken and changes nothing.
+//!
+//! Resolution adds two refusals of its own:
+//!
+//! - **A variable can only take identity away.** `agy` puts the conversation
+//!   id in every command's environment. It is never used to choose a session.
+//!   When it is present and names another conversation than the bound one,
+//!   the command is refused.
+//! - **Nothing started beneath `agy` borrows another runtime's path.** A
+//!   process named `claude` or `codex` beneath an `agy` process would resolve
+//!   from the environment and could hold a terminal; whatever is in that
+//!   environment may have come through `agy`, and the terminal is `agy`'s.
+//!   It is refused.
+//!
 //! A different `agy` process has a different pid or start time, so a recycled
 //! pane or pid finds no binding and fails closed until its own hook runs. A
 //! resumed conversation (`agy --conversation <id>`) is a new process whose
@@ -24,8 +62,8 @@
 //!
 //! The binding is a same-user file under `$AGENT_DO_HOME/manna/host-sessions`.
 //! Like the machine-local key beside it, it prevents inheritance and confusion
-//! between sessions; it is not a defense against a hostile process running as
-//! the same user.
+//! between sessions; it is not a defense against a process that writes that
+//! file or reads that key directly.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -49,15 +87,20 @@ const ANTIGRAVITY_EVENT_FIELD: &str = "hookEventName";
 
 /// A variable `agy` sets in the environment of every hook and every command
 /// it runs (observed with agy 1.5.9 on 2026-11-16 in both). It is never read
-/// as an identity: a command line can set it to anything. It is read as a
-/// marker only, for the one case the ancestry cannot settle. Inside agy's
-/// terminal sandbox `ps` is not permitted on macOS and host processes are
-/// hidden on Linux, so a shell that carries this marker and cannot be shown to
-/// run under a known runtime holds no identity at all, rather than the
-/// environment's or the terminal's.
+/// as an identity: a command line can set it to anything. It only ever takes
+/// identity away, in two cases:
+///
+/// - Inside agy's terminal sandbox `ps` is not permitted on macOS and host
+///   processes are hidden on Linux, so a shell that carries this marker and
+///   cannot be shown to run under a known runtime holds no identity at all,
+///   rather than the environment's or the terminal's.
+/// - Beneath an `agy` process that is bound to one conversation, a command
+///   whose marker names another is not that conversation's command.
 pub const ANTIGRAVITY_MARKER_ENV: &str = "ANTIGRAVITY_CONVERSATION_ID";
 
-const BINDING_VERSION: u32 = 1;
+/// Version 2 added `conflict`. A binary that knows only version 1 refuses a
+/// version 2 record instead of reading past the field that withdraws it.
+const BINDING_VERSION: u32 = 2;
 
 /// Executable names the ancestry walk recognizes, and the runtime each is.
 /// `claude` and `codex` are listed so the *nearest* runtime decides: an `agy`
@@ -180,10 +223,13 @@ impl ProcessTable {
         Ok(Self::parse(&text).rows.remove(&pid))
     }
 
-    /// The rows from `pid` up to the nearest agent runtime, or to the root
-    /// when there is none: one `ps` per ancestor instead of one over every
-    /// process on the machine (measured 2026-11-16 with 1,655 processes: 3.5
-    /// ms per ancestor against 70 ms for the whole table).
+    /// The rows from `pid` up to the root: one `ps` per ancestor instead of
+    /// one over every process on the machine (measured 2026-11-16 with 1,655
+    /// processes: 3.5 ms per ancestor against 70 ms for the whole table).
+    ///
+    /// The walk does not stop at the nearest runtime. What is above it
+    /// matters: a `claude` or `codex` beneath an `agy` process is not an
+    /// ordinary Claude or Codex session ([`HostSession::Nested`]).
     pub fn ancestry(pid: u32) -> Result<Self, String> {
         let mut rows = HashMap::new();
         let mut cursor = pid;
@@ -193,11 +239,7 @@ impl ProcessTable {
                 break;
             };
             let parent = row.ppid;
-            let is_runtime = cursor != pid && runtime_for_executable(&row.name).is_some();
             rows.insert(cursor, row);
-            if is_runtime {
-                break;
-            }
             cursor = parent;
         }
         Ok(Self { rows })
@@ -287,6 +329,65 @@ fn incarnation_is_live(pid: u32, start: &str) -> Option<bool> {
     }
 }
 
+/// The POSIX session a process belongs to (`getsid(2)`).
+///
+/// A session is entered only at `fork`, from a parent already in it, or
+/// created by `setsid`; no call moves a process into an existing one. That is
+/// what makes it usable as provenance: see [`hook_provenance`].
+#[cfg(unix)]
+pub fn session_of(pid: u32) -> Result<u32, String> {
+    extern "C" {
+        fn getsid(pid: i32) -> i32;
+    }
+    let pid = i32::try_from(pid).map_err(|_| format!("pid {} is out of range", pid))?;
+    // SAFETY: getsid takes a pid by value, reads no memory of ours, and
+    // reports failure through its return value and errno.
+    let session = unsafe { getsid(pid) };
+    u32::try_from(session).map_err(|_| {
+        format!(
+            "getsid({}) failed: {}",
+            pid,
+            std::io::Error::last_os_error()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+pub fn session_of(_pid: u32) -> Result<u32, String> {
+    Err("process sessions are not available on this platform".to_string())
+}
+
+/// Whether the calling process is one of `host`'s own hook processes.
+///
+/// `agy` starts a hook as a plain child in its own session and starts every
+/// tool command as the leader of a new session on a pseudo-terminal (measured
+/// with agy 1.5.9 on 2026-11-16: 16 hook processes and 3 tool commands with
+/// the sandbox off, the same shape with it on). Whatever a tool command runs
+/// inherits the tool's session or starts a newer one, so it can never be in
+/// the session the `agy` process is in. A caller that shares it was started
+/// by `agy` itself, outside any tool.
+pub fn hook_provenance(host: &HostRuntime) -> Result<(), String> {
+    let mine = session_of(std::process::id())?;
+    let theirs = session_of(host.pid)?;
+    if mine == theirs {
+        return Ok(());
+    }
+    Err(format!(
+        "this process runs in session {}, and the agy process (pid {}) runs in session {}",
+        mine, host.pid, theirs
+    ))
+}
+
+/// A second conversation a hook of the same process named.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BindingConflict {
+    pub conversation: String,
+    pub at: String,
+    /// The hook event that named it, when the payload named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+}
+
 /// A conversation bound to one incarnation of a runtime process.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostBinding {
@@ -299,6 +400,11 @@ pub struct HostBinding {
     /// The hook event that wrote the binding, when the payload named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<String>,
+    /// Set once a hook of this process named another conversation. A
+    /// conflicted binding identifies nobody and is never cleared: the process
+    /// has run two conversations and no command beneath it can be told apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<BindingConflict>,
 }
 
 /// What the ancestry and the binding store say about this process.
@@ -315,6 +421,27 @@ pub enum HostSession {
     /// The nearest runtime is host-bound and nothing usable is bound to this
     /// incarnation. Identity fails closed; `reason` says why.
     Unbound { host: HostRuntime, reason: String },
+    /// Hooks of this one process have named two conversations. Identity
+    /// fails closed for every command beneath it, whichever it belongs to.
+    Conflict {
+        host: HostRuntime,
+        binding: HostBinding,
+    },
+    /// The process is bound to one conversation and this command's marker
+    /// names another. Identity fails closed for this command only.
+    Mismatch {
+        host: HostRuntime,
+        binding: HostBinding,
+        marker: String,
+    },
+    /// Claude or Codex is the nearest runtime, and a host-bound runtime is
+    /// further up. The environment's session may have come through that
+    /// runtime, and a terminal on stdin is that runtime's, so neither names
+    /// the caller. Identity fails closed.
+    Nested {
+        inner: HostRuntime,
+        outer: HostRuntime,
+    },
     /// The shell carries a host-bound runtime's marker, and no runtime could
     /// be found above it (the process table is unreadable, or shows none).
     /// Identity fails closed: neither the environment nor a terminal decides.
@@ -324,8 +451,17 @@ pub enum HostSession {
     },
 }
 
-fn marker_present() -> bool {
-    std::env::var(ANTIGRAVITY_MARKER_ENV).is_ok_and(|value| !value.trim().is_empty())
+/// The marker this process carries, when it carries one.
+fn marker_value() -> Option<String> {
+    std::env::var(ANTIGRAVITY_MARKER_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Conversation ids are UUIDs: hexadecimal, so letter case carries nothing.
+fn same_conversation(left: &str, right: &str) -> bool {
+    left.trim().eq_ignore_ascii_case(right.trim())
 }
 
 /// Antigravity conversation ids are UUIDs (hooks documentation: "The unique
@@ -439,7 +575,10 @@ pub fn read_binding(dir: &Path, host: &HostRuntime) -> Result<Option<HostBinding
         // process's: the same answer as no binding at all.
         return Ok(None);
     }
-    if !is_conversation_id(&binding.conversation) {
+    let conflicting = binding.conflict.as_ref().map(|c| c.conversation.as_str());
+    if !is_conversation_id(&binding.conversation)
+        || conflicting.is_some_and(|id| !is_conversation_id(id))
+    {
         return Err(format!(
             "host session binding {} carries a malformed conversation id",
             path.display()
@@ -448,65 +587,494 @@ pub fn read_binding(dir: &Path, host: &HostRuntime) -> Result<Option<HostBinding
     Ok(Some(binding))
 }
 
-/// What a bind changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindOutcome {
-    pub binding: HostBinding,
-    /// False when this incarnation was already bound to this conversation.
-    pub changed: bool,
-    /// The conversation this incarnation was bound to before, when different.
-    pub previous: Option<String>,
+/// Serialize binds for one runtime. Two hooks of one process can race (two
+/// conversations starting tools at once); the read, the decision and the
+/// write must be one step, or the later rename would silently replace the
+/// earlier conversation instead of recording the conflict.
+fn lock_bindings(runtime_dir: &Path) -> Result<fs::File, String> {
+    use fs2::FileExt;
+    let path = runtime_dir.join(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("failed to open {}: {}", path.display(), error))?;
+    file.lock_exclusive()
+        .map_err(|error| format!("failed to lock {}: {}", path.display(), error))?;
+    Ok(file)
 }
 
-/// Bind `conversation` to this incarnation of `host`. The runtime's own hook
-/// is the caller: it fires before the tool it gates, so the newest event is
-/// the conversation the next tool call belongs to.
-pub fn write_binding(
+/// The code-signing requirement the Antigravity CLI's code satisfies: the
+/// designated requirement of agy 1.5.9 as `codesign -d -r-` printed it on
+/// 2026-11-16 (Developer ID, Google LLC, team EQHXZ8M8AV, identifier `cli`).
+/// A trust record can replace it ([`RuntimeTrust`]).
+pub const ANTIGRAVITY_CODE_REQUIREMENT: &str = "identifier \"cli\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"";
+
+/// Where the Antigravity CLI keeps its state beneath the user's home
+/// (https://antigravity.google/docs/hooks/, `transcriptPath`:
+/// "`~/.gemini/antigravity-cli` for Antigravity CLI").
+const ANTIGRAVITY_APP_DATA: [&str; 2] = [".gemini", "antigravity-cli"];
+
+/// A conversation's presence lock beneath the app data directory. Observed
+/// with agy 1.5.9 on 2026-11-16: `presence/<conversation id>.lock`, held
+/// open by the process running the conversation, in an interactive session
+/// and in a headless run from `SessionStart` through `Stop`. A subagent's
+/// conversation has none.
+fn presence_lock(app_data_dir: &Path, conversation: &str) -> PathBuf {
+    app_data_dir
+        .join("presence")
+        .join(format!("{}.lock", conversation))
+}
+
+/// What agent-do trusts about a host-bound runtime, kept beside the session
+/// identity key in `$AGENT_DO_HOME/manna/host-runtimes.json`:
+///
+/// ```json
+/// {"antigravity": {"code_requirement": "<codesign requirement>",
+///                  "app_data_dir": "/Users/me/.gemini/antigravity-cli"}}
+/// ```
+///
+/// Both fields are optional. The record lives in the same tree as the key
+/// every proof is derived under, so pointing agent-do at another tree to
+/// change what is trusted changes every proof with it and gains nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RuntimeTrust {
+    /// The code requirement the runtime process's code must satisfy.
+    /// Absent: [`ANTIGRAVITY_CODE_REQUIREMENT`].
+    #[serde(default)]
+    pub code_requirement: Option<String>,
+    /// Where the runtime keeps its own state. Absent: derived from `HOME`,
+    /// and only when the agent-do home is derived from `HOME` too.
+    #[serde(default)]
+    pub app_data_dir: Option<PathBuf>,
+}
+
+/// `$AGENT_DO_HOME/manna/host-runtimes.json`.
+pub fn runtime_trust_path() -> Result<PathBuf, String> {
+    resolve_missing_leaf(agent_do_home()?.join("manna").join("host-runtimes.json"))
+}
+
+#[cfg(unix)]
+fn writable_by_others(path: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(path)
+        .map_err(|error| format!("failed to inspect {}: {}", path.display(), error))?
+        .permissions()
+        .mode();
+    Ok(mode & 0o022 != 0)
+}
+
+#[cfg(not(unix))]
+fn writable_by_others(_path: &Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Read the trust record for `runtime`. No file is no record; a file that
+/// cannot be trusted or read is an error, never a default.
+pub fn load_runtime_trust(path: &Path, runtime: &str) -> Result<RuntimeTrust, String> {
+    reject_symlink_components(path, "host runtime trust record")?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RuntimeTrust::default())
+        }
+        Err(error) => return Err(format!("failed to read {}: {}", path.display(), error)),
+    };
+    if writable_by_others(path)? {
+        return Err(format!(
+            "host runtime trust record {} must not be writable by group or others",
+            path.display()
+        ));
+    }
+    let record: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+        format!(
+            "invalid host runtime trust record {}: {}",
+            path.display(),
+            error
+        )
+    })?;
+    match record.get(runtime) {
+        None | Some(serde_json::Value::Null) => Ok(RuntimeTrust::default()),
+        Some(entry) => serde_json::from_value(entry.clone()).map_err(|error| {
+            format!(
+                "invalid {} entry in host runtime trust record {}: {}",
+                runtime,
+                path.display(),
+                error
+            )
+        }),
+    }
+}
+
+/// What can be established about a runtime process without taking anyone's
+/// word for it. The bind consults nothing else.
+pub trait RuntimeWitness {
+    /// The process runs the runtime's own code.
+    fn genuine(&self, host: &HostRuntime) -> Result<(), String>;
+    /// The runtime's own state shows this very process running `conversation`.
+    fn holds(&self, host: &HostRuntime, conversation: &str) -> Result<bool, String>;
+}
+
+/// The witness the real bind uses: the kernel's record of the code a process
+/// runs (through `codesign`) and of the files it holds open (through `lsof`).
+pub struct SystemWitness {
+    code_requirement: String,
+    app_data_dir: PathBuf,
+}
+
+impl SystemWitness {
+    /// The witness for `runtime`, from the trust record and its defaults.
+    pub fn for_runtime(runtime: &str) -> Result<Self, String> {
+        let path = runtime_trust_path()?;
+        let record = load_runtime_trust(&path, runtime)?;
+        let code_requirement = record
+            .code_requirement
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| ANTIGRAVITY_CODE_REQUIREMENT.to_string());
+        let app_data_dir = match record.app_data_dir {
+            Some(dir) => dir,
+            // The default follows HOME, so it is offered only when the
+            // agent-do home follows HOME too: an agent-do home named on its
+            // own beside a HOME of the caller's choosing would let a process
+            // point this check at state it made up.
+            None if std::env::var_os("AGENT_DO_HOME").is_some() => {
+                return Err(format!(
+                    "AGENT_DO_HOME is set, and its trust record ({}) does not say where the Antigravity CLI keeps its state; \
+`./install.sh --antigravity` records it",
+                    path.display()
+                ))
+            }
+            None => {
+                let home = std::env::var_os("HOME").ok_or_else(|| {
+                    "cannot locate the Antigravity CLI's state without HOME".to_string()
+                })?;
+                ANTIGRAVITY_APP_DATA
+                    .iter()
+                    .fold(PathBuf::from(home), |dir, part| dir.join(part))
+            }
+        };
+        // The kernel reports open files by their resolved paths.
+        let app_data_dir = fs::canonicalize(&app_data_dir).map_err(|error| {
+            format!(
+                "the Antigravity CLI's state directory {} cannot be resolved: {}",
+                app_data_dir.display(),
+                error
+            )
+        })?;
+        Ok(Self {
+            code_requirement,
+            app_data_dir,
+        })
+    }
+}
+
+/// The lines `codesign -d` prints about one piece of code.
+#[cfg(target_os = "macos")]
+struct CodeDisplay {
+    executable: Option<PathBuf>,
+    cdhash: Option<String>,
+}
+
+/// `target` is a path, or `+<pid>` for the code a running process was
+/// started from as the kernel holds it (codesign(1): "dynamic validation is
+/// performed on that process"; it prints `Format=pid diskrep`).
+#[cfg(target_os = "macos")]
+fn codesign_display(target: &str) -> Result<CodeDisplay, String> {
+    let output = Command::new("/usr/bin/codesign")
+        .args(["-d", "--verbose=4", target])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("codesign could not run: {}", error))?;
+    // codesign writes what it displays to stderr.
+    let text = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(format!(
+            "codesign could not describe {}: {}",
+            target,
+            text.trim()
+        ));
+    }
+    let mut display = CodeDisplay {
+        executable: None,
+        cdhash: None,
+    };
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("Executable=") {
+            display.executable = Some(PathBuf::from(value));
+        } else if let Some(value) = line.strip_prefix("CDHash=") {
+            display.cdhash = Some(value.trim().to_string());
+        }
+    }
+    Ok(display)
+}
+
+/// The process `pid` runs code that satisfies `requirement`.
+///
+/// Three steps, so that neither a name nor a path is taken on trust: the
+/// kernel's record of the running code gives its executable and code
+/// directory hash; the file at that path must satisfy the requirement (a
+/// requirement anchored at Apple's root cannot be met by a signature someone
+/// made up); and that file's hash must be the hash the process is running,
+/// so a file swapped in after the process started proves nothing.
+#[cfg(target_os = "macos")]
+fn verify_running_code(pid: u32, requirement: &str) -> Result<(), String> {
+    let running = codesign_display(&format!("+{}", pid))?;
+    let executable = running
+        .executable
+        .ok_or_else(|| format!("codesign named no executable for pid {}", pid))?;
+    let running_hash = running
+        .cdhash
+        .ok_or_else(|| format!("codesign named no code directory hash for pid {}", pid))?;
+    let verified = Command::new("/usr/bin/codesign")
+        .arg("--verify")
+        .arg(format!("-R={}", requirement))
+        .arg(&executable)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("codesign could not run: {}", error))?;
+    if !verified.status.success() {
+        return Err(format!(
+            "pid {} runs {}, which does not satisfy the code requirement ({})",
+            pid,
+            executable.display(),
+            String::from_utf8_lossy(&verified.stderr).trim()
+        ));
+    }
+    let on_disk = codesign_display(&executable.to_string_lossy())?.cdhash;
+    if on_disk.as_deref() != Some(running_hash.as_str()) {
+        return Err(format!(
+            "pid {} is not running the code now at {}",
+            pid,
+            executable.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn verify_running_code(_pid: u32, _requirement: &str) -> Result<(), String> {
+    Err(
+        "this platform offers no code-signing identity to check a runtime process against; \
+the Antigravity CLI is identified on macOS only"
+            .to_string(),
+    )
+}
+
+/// The files `pid` holds open, as the kernel lists them.
+fn open_files(pid: u32) -> Result<Vec<PathBuf>, String> {
+    let mut failure = "no lsof executable found".to_string();
+    for program in ["/usr/sbin/lsof", "/usr/bin/lsof", "lsof"] {
+        match Command::new(program)
+            .args(["-a", "-p", &pid.to_string(), "-Fn"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) => {
+                // lsof exits nonzero when it could not describe every file
+                // and still lists the rest; a listing is what counts.
+                let files: Vec<PathBuf> = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| line.strip_prefix('n'))
+                    .map(PathBuf::from)
+                    .collect();
+                if !files.is_empty() {
+                    return Ok(files);
+                }
+                failure = format!(
+                    "{} listed no open files for pid {} ({})",
+                    program,
+                    pid,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Err(error) => failure = format!("{}: {}", program, error),
+        }
+    }
+    Err(failure)
+}
+
+impl RuntimeWitness for SystemWitness {
+    fn genuine(&self, host: &HostRuntime) -> Result<(), String> {
+        verify_running_code(host.pid, &self.code_requirement)
+    }
+
+    fn holds(&self, host: &HostRuntime, conversation: &str) -> Result<bool, String> {
+        let lock = presence_lock(&self.app_data_dir, conversation);
+        Ok(open_files(host.pid)?.iter().any(|file| file == &lock))
+    }
+}
+
+/// Why a bind was refused, in a word a caller can branch on and a sentence a
+/// person can act on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindRefusal {
+    /// `runtime`, `unavailable`, `not-a-hook`, `payload`, `not-genuine`,
+    /// `not-this-process` or `conflict`.
+    pub state: &'static str,
+    pub message: String,
+}
+
+impl BindRefusal {
+    fn new(state: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            state,
+            message: message.into(),
+        }
+    }
+}
+
+/// What a bind did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindOutcome {
+    /// The record as it stands.
+    pub binding: HostBinding,
+    /// False when this process was already bound to this conversation.
+    pub changed: bool,
+}
+
+fn store_binding(dir: &Path, binding: &HostBinding) -> Result<(), String> {
+    let mut body = serde_json::to_string_pretty(binding)
+        .map_err(|error| format!("failed to encode host session binding: {}", error))?;
+    body.push('\n');
+    write_private(
+        &binding_path(dir, &binding.runtime, binding.pid),
+        body.as_bytes(),
+    )
+}
+
+/// Bind `conversation` to this incarnation of `host`, when `witness` shows
+/// that process to be the runtime and to be running that conversation.
+///
+/// The first conversation taken is the process's. The same one again changes
+/// nothing and checks nothing. Another one is never taken in its place: when
+/// the process is shown to be running it too, the record keeps the first
+/// conversation, gains `conflict`, and stays that way for the life of the
+/// process; when it is not, nothing changes at all. The caller must already
+/// be known to be a hook of `host` ([`hook_provenance`]).
+pub fn bind_conversation(
     dir: &Path,
     host: &HostRuntime,
     conversation: &str,
     event: Option<&str>,
-) -> Result<BindOutcome, String> {
+    witness: &dyn RuntimeWitness,
+) -> Result<BindOutcome, BindRefusal> {
     if !is_conversation_id(conversation) {
-        return Err(format!(
-            "{} must be a conversation UUID; refusing to bind anything else",
-            ANTIGRAVITY_CONVERSATION_FIELD
+        return Err(BindRefusal::new(
+            "payload",
+            format!(
+                "{} must be a conversation UUID; refusing to bind anything else",
+                ANTIGRAVITY_CONVERSATION_FIELD
+            ),
         ));
     }
-    let existing = read_binding(dir, host).unwrap_or(None);
-    if let Some(current) = &existing {
-        if current.conversation == conversation {
+    let store = |error: String| BindRefusal::new("unavailable", error);
+    let runtime_dir = dir.join(host.runtime);
+    reject_symlink_components(&runtime_dir, "host session directory").map_err(store)?;
+    fs::create_dir_all(&runtime_dir).map_err(|error| {
+        store(format!(
+            "failed to create {}: {}",
+            runtime_dir.display(),
+            error
+        ))
+    })?;
+    restrict(dir, 0o700).map_err(store)?;
+    restrict(&runtime_dir, 0o700).map_err(store)?;
+    let _serialized = lock_bindings(&runtime_dir).map_err(store)?;
+
+    let not_running = |conversation: &str| {
+        BindRefusal::new(
+            "not-this-process",
+            format!(
+                "agy pid {} is not running conversation {}: it does not hold Antigravity's presence lock for it. \
+A conversation is taken only when Antigravity's own state shows this very process running it; one the process merely hosts \
+(a subagent, a side question) has no identity of its own. Nothing was bound and nothing was changed.",
+                host.pid, conversation
+            ),
+        )
+    };
+    let unchecked = |error: String| {
+        BindRefusal::new(
+            "unavailable",
+            format!(
+                "whether agy pid {} is running conversation {} could not be checked ({}); nothing was bound and nothing was changed",
+                host.pid, conversation, error
+            ),
+        )
+    };
+
+    let now = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+    // A record that cannot be read (another incarnation's, an older format, a
+    // damaged file) binds nobody, and a witnessed bind replaces it.
+    if let Ok(Some(current)) = read_binding(dir, host) {
+        if current.conflict.is_some() {
+            return Err(BindRefusal::new(
+                "conflict",
+                conflict_message(host, &current),
+            ));
+        }
+        if same_conversation(&current.conversation, conversation) {
             return Ok(BindOutcome {
-                binding: current.clone(),
+                binding: current,
                 changed: false,
-                previous: None,
             });
         }
+        // Another conversation is named for a process that already has one.
+        // It never replaces the first. What it does depends on whether the
+        // process is really running it.
+        return match witness.holds(host, conversation) {
+            Ok(false) => Err(not_running(conversation)),
+            Err(error) => Err(unchecked(error)),
+            Ok(true) => {
+                let conflicted = HostBinding {
+                    conflict: Some(BindingConflict {
+                        conversation: conversation.to_string(),
+                        at: now,
+                        event: event.map(str::to_string),
+                    }),
+                    ..current
+                };
+                store_binding(dir, &conflicted).map_err(store)?;
+                Err(BindRefusal::new(
+                    "conflict",
+                    conflict_message(host, &conflicted),
+                ))
+            }
+        };
     }
-    let runtime_dir = dir.join(host.runtime);
-    reject_symlink_components(&runtime_dir, "host session directory")?;
-    fs::create_dir_all(&runtime_dir)
-        .map_err(|error| format!("failed to create {}: {}", runtime_dir.display(), error))?;
-    restrict(dir, 0o700)?;
-    restrict(&runtime_dir, 0o700)?;
+    witness.genuine(host).map_err(|detail| {
+        BindRefusal::new(
+            "not-genuine",
+            format!(
+                "the process named agy above this hook (pid {}) is not the Antigravity CLI agent-do trusts: {}. \
+A name proves nothing; the code a process runs does. Nothing was bound.",
+                host.pid, detail
+            ),
+        )
+    })?;
+    match witness.holds(host, conversation) {
+        Ok(true) => {}
+        Ok(false) => return Err(not_running(conversation)),
+        Err(error) => return Err(unchecked(error)),
+    }
     let binding = HostBinding {
         version: BINDING_VERSION,
         runtime: host.runtime.to_string(),
         pid: host.pid,
         pid_start: host.start.clone(),
         conversation: conversation.to_string(),
-        bound_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        bound_at: now,
         event: event.map(str::to_string),
+        conflict: None,
     };
-    let mut body = serde_json::to_string_pretty(&binding)
-        .map_err(|error| format!("failed to encode host session binding: {}", error))?;
-    body.push('\n');
-    let path = binding_path(dir, host.runtime, host.pid);
-    write_private(&path, body.as_bytes())?;
+    store_binding(dir, &binding).map_err(store)?;
     Ok(BindOutcome {
         binding,
         changed: true,
-        previous: existing.map(|current| current.conversation),
     })
 }
 
@@ -574,18 +1142,32 @@ pub fn prune_bindings_where(dir: &Path, runtime: &str, gone: impl Fn(u32, &str) 
 }
 
 /// Drop bindings of processes that have ended, asking `ps` about each one.
+/// Takes the bind lock, so a removal never lands on a record a hook of a new
+/// process with a recycled pid is writing at that moment.
 pub fn prune_bindings(dir: &Path, runtime: &str) {
+    let runtime_dir = dir.join(runtime);
+    if !runtime_dir.is_dir() {
+        return;
+    }
+    let Ok(_serialized) = lock_bindings(&runtime_dir) else {
+        return;
+    };
     prune_bindings_where(dir, runtime, |pid, start| {
         incarnation_is_live(pid, start) == Some(false)
     });
 }
 
 /// Decide the host session from a process table and a binding directory.
-/// `marker` is whether the caller's environment carries a host-bound
-/// runtime's marker ([`ANTIGRAVITY_MARKER_ENV`]).
-pub fn host_session_from(table: &ProcessTable, dir: &Path, pid: u32, marker: bool) -> HostSession {
+/// `marker` is the value of a host-bound runtime's marker in the caller's
+/// environment ([`ANTIGRAVITY_MARKER_ENV`]), when it carries one.
+pub fn host_session_from(
+    table: &ProcessTable,
+    dir: &Path,
+    pid: u32,
+    marker: Option<&str>,
+) -> HostSession {
     let Some(host) = table.nearest_runtime(pid) else {
-        if marker {
+        if marker.is_some() {
             return HostSession::Unverified {
                 runtime: ANTIGRAVITY,
                 reason: "no agent runtime is visible among this process's ancestors".to_string(),
@@ -594,10 +1176,34 @@ pub fn host_session_from(table: &ProcessTable, dir: &Path, pid: u32, marker: boo
         return HostSession::Environment;
     };
     if !is_host_bound_runtime(host.runtime) {
+        // Claude or Codex is nearest and keeps its environment-borne
+        // session, unless a host-bound runtime is anywhere above it.
+        let mut cursor = host.pid;
+        while let Some(above) = table.nearest_runtime(cursor) {
+            if is_host_bound_runtime(above.runtime) {
+                return HostSession::Nested {
+                    inner: host,
+                    outer: above,
+                };
+            }
+            cursor = above.pid;
+        }
         return HostSession::Environment;
     }
     match read_binding(dir, &host) {
-        Ok(Some(binding)) => HostSession::Bound { host, binding },
+        Ok(Some(binding)) if binding.conflict.is_some() => HostSession::Conflict { host, binding },
+        Ok(Some(binding)) => match marker {
+            // The marker never chooses a session. It can only show that this
+            // command is not the bound conversation's.
+            Some(marker) if !same_conversation(marker, &binding.conversation) => {
+                HostSession::Mismatch {
+                    host,
+                    binding,
+                    marker: marker.to_string(),
+                }
+            }
+            _ => HostSession::Bound { host, binding },
+        },
         Ok(None) => HostSession::Unbound {
             reason: "no conversation is bound to this process".to_string(),
             host,
@@ -613,10 +1219,10 @@ pub fn host_session_from(table: &ProcessTable, dir: &Path, pid: u32, marker: boo
 /// as it did before host-bound runtimes existed. With the marker, an
 /// unreadable table is the terminal sandbox and nobody is identified.
 pub fn resolve_host_session() -> HostSession {
-    let marker = marker_present();
+    let marker = marker_value();
     let table = match ProcessTable::ancestry(std::process::id()) {
         Ok(table) => table,
-        Err(reason) if marker => {
+        Err(reason) if marker.is_some() => {
             return HostSession::Unverified {
                 runtime: ANTIGRAVITY,
                 reason: format!("the process table cannot be read ({})", reason),
@@ -625,26 +1231,29 @@ pub fn resolve_host_session() -> HostSession {
         Err(_) => return HostSession::Environment,
     };
     let pid = std::process::id();
-    match table.nearest_runtime(pid) {
+    // The binding store is consulted only when a host-bound runtime is the
+    // nearest one; every other answer comes from the ancestry alone.
+    let dir = match table.nearest_runtime(pid) {
         Some(host) if is_host_bound_runtime(host.runtime) => match host_sessions_dir() {
-            Ok(dir) => host_session_from(&table, &dir, pid, marker),
-            Err(reason) => HostSession::Unbound { host, reason },
+            Ok(dir) => dir,
+            Err(reason) => return HostSession::Unbound { host, reason },
         },
-        // Claude or Codex is nearest: its own session, whatever an outer
-        // agy left in the environment.
-        Some(_) => HostSession::Environment,
-        None => host_session_from(&table, Path::new(""), pid, marker),
-    }
+        _ => PathBuf::new(),
+    };
+    host_session_from(&table, &dir, pid, marker.as_deref())
 }
 
 /// What refusing an unverified host session tells the reader to do.
 pub fn unverified_message(reason: &str) -> String {
     format!(
-        "this shell carries the Antigravity CLI's {} but cannot be shown to run under agy: {}. \
+        "this shell carries the Antigravity CLI's {marker} but cannot be shown to run under agy: {reason}. \
 Inside agy's terminal sandbox the process table is not readable, so agent-do cannot tell which session this is and gives it none: \
-neither a variable in the environment nor a terminal on stdin decides. Let agent-do run outside the sandbox \
-(a `command(agent-do)` allow rule in Antigravity's permissions), or, if this is not an Antigravity shell at all, unset {}.",
-        ANTIGRAVITY_MARKER_ENV, reason, ANTIGRAVITY_MARKER_ENV
+neither a variable in the environment nor a terminal on stdin decides. agent-do identifies an Antigravity session only when its \
+commands run outside that sandbox, which is a setting of the session (enableTerminalSandbox off; agy's auto mode turns it on). \
+An allow rule such as command(agent-do) decides whether agy asks before running a command, not where the command runs. \
+If this is not an Antigravity shell at all, unset {marker}.",
+        marker = ANTIGRAVITY_MARKER_ENV,
+        reason = reason
     )
 }
 
@@ -659,24 +1268,117 @@ Nothing inherited from a launching Claude or Codex session is used here, and a t
     )
 }
 
-/// Bind the conversation named by a runtime hook payload to the runtime
-/// process above the caller.
-pub fn bind_from_hook(runtime: &str, payload: &serde_json::Value) -> Result<BindOutcome, String> {
+/// What refusing a conflicted host session tells the reader to do.
+pub fn conflict_message(host: &HostRuntime, binding: &HostBinding) -> String {
+    let (second, at) = binding
+        .conflict
+        .as_ref()
+        .map(|conflict| (conflict.conversation.as_str(), conflict.at.as_str()))
+        .unwrap_or(("another conversation", "an earlier time"));
+    format!(
+        "this shell runs under the Antigravity CLI (agy pid {pid}), and that one process has run more than one conversation: \
+{first} first, then {second} at {at}. agent-do cannot tell which of them a command beneath it belongs to, so it gives none of them \
+an identity here: one agy process is one agent-do session. Nothing was changed for either conversation. To go on as one of them, \
+end this agy process and resume that conversation in a process of its own (`agy --conversation <conversation id>`); \
+its claims are still held by the same proof.",
+        pid = host.pid,
+        first = binding.conversation,
+        second = second,
+        at = at
+    )
+}
+
+/// What refusing a command whose marker names another conversation says.
+pub fn mismatch_message(host: &HostRuntime, binding: &HostBinding, marker: &str) -> String {
+    format!(
+        "this command's {env} names conversation {marker}, and the agy process above it (pid {pid}) is bound to conversation {bound}. \
+agent-do never lets that variable choose a session, and a command that is not the bound conversation's gets no identity. \
+A second conversation of the same agy process (a subagent, a side question) has none here; run it in an agy process of its own.",
+        env = ANTIGRAVITY_MARKER_ENV,
+        marker = marker,
+        pid = host.pid,
+        bound = binding.conversation
+    )
+}
+
+/// What refusing a runtime started beneath a host-bound runtime says.
+pub fn nested_message(inner: &HostRuntime, outer: &HostRuntime) -> String {
+    format!(
+        "this shell runs under {inner} (pid {inner_pid}), which was itself started beneath the Antigravity CLI (agy pid {outer_pid}). \
+Whatever names a session in this environment may have come through that agy process, and a terminal on stdin here is agy's, \
+so agent-do gives this process no identity: not the environment's, not the operator's, and not the Antigravity conversation's, \
+which is another session. Start {inner} outside agy, or give a scripted lane an explicit MANNA_SESSION_ID and MANNA_SESSION_TOKEN.",
+        inner = inner.runtime,
+        inner_pid = inner.pid,
+        outer_pid = outer.pid
+    )
+}
+
+/// The runtime process a hook of `runtime` may bind: the nearest agent
+/// runtime above the caller, when it is that runtime and the caller is one
+/// of its own hook processes. Decided before any payload is looked at, so a
+/// caller that is not a hook learns nothing about what it sent.
+pub fn hook_host(runtime: &str) -> Result<HostRuntime, BindRefusal> {
     if !is_host_bound_runtime(runtime) {
-        return Err(format!(
-            "{} sessions ride the environment; only {} binds through its hook",
-            runtime, ANTIGRAVITY
+        return Err(BindRefusal::new(
+            "runtime",
+            format!(
+                "{} sessions ride the environment; only {} binds through its hook",
+                runtime, ANTIGRAVITY
+            ),
         ));
     }
+    let table = ProcessTable::ancestry(std::process::id()).map_err(|error| {
+        BindRefusal::new(
+            "unavailable",
+            format!(
+                "cannot read the process table to find the agy process: {}",
+                error
+            ),
+        )
+    })?;
+    let host = table
+        .nearest_runtime(std::process::id())
+        .filter(|host| host.runtime == runtime)
+        .ok_or_else(|| {
+            BindRefusal::new(
+                "unavailable",
+                "no agy process is the nearest agent runtime above this process; this is not an Antigravity CLI hook, and nothing was bound",
+            )
+        })?;
+    hook_provenance(&host).map_err(|detail| {
+        BindRefusal::new(
+            "not-a-hook",
+            format!(
+                "identity --bind-hook is run by agy's own hooks and by nothing else: {}. agy starts its hooks in its own session \
+and every tool command in a new one, so this is a command, not a hook. Nothing was read and nothing was bound; \
+a session is whichever conversation agy's hooks named for its process, and no command chooses it.",
+                detail
+            ),
+        )
+    })?;
+    Ok(host)
+}
+
+/// Bind the conversation named by a runtime hook payload to `host`, which
+/// [`hook_host`] returned for this caller. The payload nominates; the
+/// system witness decides.
+pub fn bind_from_hook(
+    host: &HostRuntime,
+    payload: &serde_json::Value,
+) -> Result<BindOutcome, BindRefusal> {
     let conversation = payload
         .get(ANTIGRAVITY_CONVERSATION_FIELD)
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            format!(
-                "the hook payload carries no {}; nothing was bound",
-                ANTIGRAVITY_CONVERSATION_FIELD
+            BindRefusal::new(
+                "payload",
+                format!(
+                    "the hook payload carries no {}; nothing was bound",
+                    ANTIGRAVITY_CONVERSATION_FIELD
+                ),
             )
         })?;
     let event = payload
@@ -684,25 +1386,14 @@ pub fn bind_from_hook(runtime: &str, payload: &serde_json::Value) -> Result<Bind
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let table = ProcessTable::ancestry(std::process::id()).map_err(|error| {
-        format!(
-            "cannot read the process table to find the agy process: {}",
-            error
-        )
-    })?;
-    let host = table
-        .nearest_runtime(std::process::id())
-        .filter(|host| host.runtime == runtime)
-        .ok_or_else(|| {
-            "no agy process is the nearest agent runtime above this process; this is not an Antigravity CLI hook, and nothing was bound"
-                .to_string()
-        })?;
-    let dir = host_sessions_dir()?;
-    let outcome = write_binding(&dir, &host, conversation, event)?;
+    let unavailable = |error: String| BindRefusal::new("unavailable", error);
+    let dir = host_sessions_dir().map_err(unavailable)?;
+    let witness = SystemWitness::for_runtime(host.runtime).map_err(unavailable)?;
+    let outcome = bind_conversation(&dir, host, conversation, event, &witness)?;
     if outcome.changed {
-        // A new binding is when an earlier process's may have been left
-        // behind; an unchanged one has nothing new to sweep after.
-        prune_bindings(&dir, runtime);
+        // A first bind is when an earlier process's record may have been
+        // left behind; an unchanged one has nothing new to sweep after.
+        prune_bindings(&dir, host.runtime);
     }
     Ok(outcome)
 }
@@ -714,6 +1405,50 @@ mod tests {
 
     const CONVERSATION: &str = "ec33ebf9-0cba-4100-8142-c61503f6c587";
     const OTHER: &str = "055a398f-db14-4c5f-abbb-1bf03f8120a7";
+    const THIRD: &str = "11111111-2222-4333-8444-555555555555";
+
+    /// A witness that says what the test tells it to.
+    struct Witness {
+        genuine: Result<(), String>,
+        running: Vec<&'static str>,
+        broken: bool,
+    }
+
+    impl Witness {
+        fn running(conversations: &[&'static str]) -> Self {
+            Self {
+                genuine: Ok(()),
+                running: conversations.to_vec(),
+                broken: false,
+            }
+        }
+    }
+
+    impl RuntimeWitness for Witness {
+        fn genuine(&self, _host: &HostRuntime) -> Result<(), String> {
+            self.genuine.clone()
+        }
+
+        fn holds(&self, _host: &HostRuntime, conversation: &str) -> Result<bool, String> {
+            if self.broken {
+                return Err("the open files could not be listed".to_string());
+            }
+            Ok(self.running.contains(&conversation))
+        }
+    }
+
+    /// Bind with a witness that vouches for the process and for every
+    /// conversation these tests name: what is exercised is the store's own
+    /// rules. The witness's refusals have tests of their own.
+    fn bind(
+        dir: &Path,
+        host: &HostRuntime,
+        conversation: &'static str,
+        event: Option<&str>,
+    ) -> Result<BindOutcome, BindRefusal> {
+        let witness = Witness::running(&[CONVERSATION, OTHER, THIRD]);
+        bind_conversation(dir, host, conversation, event, &witness)
+    }
 
     fn table(text: &str) -> ProcessTable {
         ProcessTable::parse(text)
@@ -771,6 +1506,45 @@ mod tests {
         );
         assert_eq!(parsed.nearest_runtime(270).unwrap().runtime, "codex");
         assert_eq!(parsed.nearest_runtime(250).unwrap().runtime, ANTIGRAVITY);
+        // Codex is nearest, but it was started beneath agy: it does not get
+        // the environment's session (or a terminal's), with or without a
+        // marker, and it is never the Antigravity conversation either.
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let outer = parsed.nearest_runtime(250).unwrap();
+        bind(&dir, &outer, CONVERSATION, None).unwrap();
+        for marker in [None, Some(CONVERSATION), Some(OTHER)] {
+            match host_session_from(&parsed, &dir, 270, marker) {
+                HostSession::Nested { inner, outer } => {
+                    assert_eq!((inner.runtime, inner.pid), ("codex", 260));
+                    assert_eq!((outer.runtime, outer.pid), (ANTIGRAVITY, 200));
+                }
+                other => panic!("a runtime beneath agy must be refused: {:?}", other),
+            }
+        }
+        let message = nested_message(
+            &parsed.nearest_runtime(270).unwrap(),
+            &parsed.nearest_runtime(260).unwrap(),
+        );
+        assert!(
+            message.contains("codex") && message.contains("agy pid 200"),
+            "{}",
+            message
+        );
+        // However deep the nesting, a host-bound runtime anywhere above decides.
+        let deeper = table(
+            "    1     0 Thu Nov 12 22:42:56 2026 /sbin/launchd
+  200     1 Mon Nov 16 09:12:01 2026 agy
+  250   200 Mon Nov 16 09:12:02 2026 /bin/zsh
+  260   250 Mon Nov 16 09:12:03 2026 claude
+  270   260 Mon Nov 16 09:12:04 2026 codex
+  280   270 Mon Nov 16 09:12:05 2026 /bin/bash
+",
+        );
+        assert!(matches!(
+            host_session_from(&deeper, &dir, 280, None),
+            HostSession::Nested { .. }
+        ));
     }
 
     #[test]
@@ -815,9 +1589,10 @@ mod tests {
         let first = host(200, "Mon Nov 16 09:12:01 2026");
         assert_eq!(read_binding(&dir, &first), Ok(None));
 
-        let outcome = write_binding(&dir, &first, CONVERSATION, Some("SessionStart")).unwrap();
-        assert!(outcome.changed && outcome.previous.is_none());
+        let outcome = bind(&dir, &first, CONVERSATION, Some("SessionStart")).unwrap();
+        assert!(outcome.changed && outcome.binding.conflict.is_none());
         let stored = read_binding(&dir, &first).unwrap().unwrap();
+        assert_eq!(stored, outcome.binding);
         assert_eq!(stored.conversation, CONVERSATION);
         assert_eq!(stored.event.as_deref(), Some("SessionStart"));
 
@@ -832,22 +1607,350 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_reports_what_changed() {
+    fn the_same_conversation_again_changes_nothing() {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let runtime = host(200, "Mon Nov 16 09:12:01 2026");
-        write_binding(&dir, &runtime, CONVERSATION, None).unwrap();
-        let same = write_binding(&dir, &runtime, CONVERSATION, Some("PreToolUse")).unwrap();
-        assert!(!same.changed);
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
+        let same = bind(&dir, &runtime, CONVERSATION, Some("PreToolUse")).unwrap();
+        assert!(!same.changed && same.binding.conflict.is_none());
         // An unchanged bind keeps the record it found.
         assert_eq!(same.binding.event, None);
-        let moved = write_binding(&dir, &runtime, OTHER, Some("PreToolUse")).unwrap();
-        assert!(moved.changed);
-        assert_eq!(moved.previous.as_deref(), Some(CONVERSATION));
+        // Letter case is not a second conversation, and the same
+        // conversation again asks the witness nothing: one that would refuse
+        // everything changes nothing.
+        let upper = CONVERSATION.to_ascii_uppercase();
+        let nobody = Witness {
+            genuine: Err("not asked".to_string()),
+            running: Vec::new(),
+            broken: true,
+        };
+        let cased = bind_conversation(&dir, &runtime, &upper, None, &nobody).unwrap();
+        assert!(!cased.changed && cased.binding.conflict.is_none());
+        assert_eq!(cased.binding.conversation, CONVERSATION);
+    }
+
+    #[test]
+    fn a_second_conversation_the_process_runs_conflicts_and_never_rebinds() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+        bind(&dir, &runtime, CONVERSATION, Some("SessionStart")).unwrap();
+
+        let refusal = bind(&dir, &runtime, OTHER, Some("PreToolUse")).unwrap_err();
+        assert_eq!(refusal.state, "conflict");
+        assert!(
+            refusal.message.contains(CONVERSATION)
+                && refusal.message.contains(OTHER)
+                && refusal.message.contains("agy --conversation"),
+            "{}",
+            refusal.message
+        );
+        // The first conversation stays on the record; the second is the conflict.
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert_eq!(stored.conversation, CONVERSATION);
+        let conflict = stored.conflict.clone().unwrap();
+        assert_eq!(conflict.conversation, OTHER);
+        assert_eq!(conflict.event.as_deref(), Some("PreToolUse"));
+
+        // Nobody is identified beneath that process: not the first
+        // conversation's command, not the second's, not one with no marker.
+        for marker in [Some(CONVERSATION), Some(OTHER), None] {
+            match host_session_from(&parsed, &dir, 301, marker) {
+                HostSession::Conflict { host, binding } => {
+                    assert_eq!(host.pid, 200);
+                    assert_eq!(binding.conflict.as_ref().unwrap().conversation, OTHER);
+                }
+                other => panic!("a conflicted process must identify nobody: {:?}", other),
+            }
+        }
+
+        // It is never cleared: the first conversation again, the second
+        // again, a third. The record keeps the conflict it first recorded.
+        for again in [CONVERSATION, OTHER, THIRD] {
+            let refusal = bind(&dir, &runtime, again, Some("Stop")).unwrap_err();
+            assert_eq!(refusal.state, "conflict", "{} was not refused", again);
+            assert_eq!(read_binding(&dir, &runtime).unwrap().unwrap(), stored);
+        }
+
+        // Another process (the same conversation resumed, or the second one
+        // started on its own) has its own record and is unaffected.
+        let resumed = host(260, "Mon Nov 16 10:00:00 2026");
+        let fresh = bind(&dir, &resumed, CONVERSATION, Some("PreInvocation")).unwrap();
+        assert!(fresh.changed && fresh.binding.conflict.is_none());
+        // And a later incarnation with the conflicted process's pid starts clean.
+        let recycled = host(200, "Mon Nov 16 12:00:00 2026");
+        let clean = bind(&dir, &recycled, OTHER, None).unwrap();
+        assert!(clean.changed && clean.binding.conflict.is_none());
+        assert_eq!(clean.binding.conversation, OTHER);
+    }
+
+    #[test]
+    fn a_conversation_the_process_is_not_running_is_never_taken() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+        // The process runs CONVERSATION and nothing else.
+        let witness = Witness::running(&[CONVERSATION]);
+
+        // Named first, for a process that has no binding yet: nothing is written.
+        let refusal =
+            bind_conversation(&dir, &runtime, OTHER, Some("SessionStart"), &witness).unwrap_err();
+        assert_eq!(refusal.state, "not-this-process");
+        assert!(refusal.message.contains(OTHER) && refusal.message.contains("presence lock"));
+        assert_eq!(read_binding(&dir, &runtime), Ok(None));
+        assert!(matches!(
+            host_session_from(&parsed, &dir, 301, None),
+            HostSession::Unbound { .. }
+        ));
+
+        // The conversation it does run is taken.
+        let bound = bind_conversation(&dir, &runtime, CONVERSATION, Some("SessionStart"), &witness)
+            .unwrap();
+        assert!(bound.changed);
+
+        // Named afterwards (a subagent's event, or a payload someone made
+        // up): refused, and the process is neither rebound nor conflicted.
+        for stray in [OTHER, THIRD] {
+            let refusal =
+                bind_conversation(&dir, &runtime, stray, Some("PreToolUse"), &witness).unwrap_err();
+            assert_eq!(refusal.state, "not-this-process");
+            assert_eq!(
+                read_binding(&dir, &runtime).unwrap().unwrap(),
+                bound.binding
+            );
+        }
+        match host_session_from(&parsed, &dir, 301, Some(CONVERSATION)) {
+            HostSession::Bound { binding, .. } => assert_eq!(binding, bound.binding),
+            other => panic!(
+                "the process's own conversation must still resolve: {:?}",
+                other
+            ),
+        }
+    }
+
+    #[test]
+    fn a_process_that_is_not_the_runtime_is_never_bound() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let runtime = host(200, "Mon Nov 16 09:12:01 2026");
+        // Something named agy that even holds the conversation's lock open.
+        let impostor = Witness {
+            genuine: Err(
+                "pid 200 runs /bin/bash, which does not satisfy the code requirement".to_string(),
+            ),
+            running: vec![CONVERSATION],
+            broken: false,
+        };
+        let refusal = bind_conversation(
+            &dir,
+            &runtime,
+            CONVERSATION,
+            Some("SessionStart"),
+            &impostor,
+        )
+        .unwrap_err();
+        assert_eq!(refusal.state, "not-genuine");
+        assert!(
+            refusal.message.contains("/bin/bash")
+                && refusal.message.contains("A name proves nothing"),
+            "{}",
+            refusal.message
+        );
+        assert_eq!(read_binding(&dir, &runtime), Ok(None));
+        assert!(!binding_path(&dir, ANTIGRAVITY, 200).exists());
+    }
+
+    #[test]
+    fn a_check_that_cannot_be_made_changes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let runtime = host(200, "Mon Nov 16 09:12:01 2026");
+        let blind = Witness {
+            genuine: Ok(()),
+            running: Vec::new(),
+            broken: true,
+        };
+        // No binding yet: none is written on a guess.
+        let refusal = bind_conversation(&dir, &runtime, CONVERSATION, None, &blind).unwrap_err();
+        assert_eq!(refusal.state, "unavailable");
+        assert_eq!(read_binding(&dir, &runtime), Ok(None));
+        // Bound already: another conversation that cannot be checked neither
+        // replaces the first nor conflicts it. Its next event asks again.
+        let bound = bind(&dir, &runtime, CONVERSATION, None).unwrap();
+        let refusal =
+            bind_conversation(&dir, &runtime, OTHER, Some("PreToolUse"), &blind).unwrap_err();
+        assert_eq!(refusal.state, "unavailable");
+        assert!(refusal.message.contains("could not be checked"));
+        assert_eq!(
+            read_binding(&dir, &runtime).unwrap().unwrap(),
+            bound.binding
+        );
+    }
+
+    #[test]
+    fn a_marker_only_ever_takes_identity_away() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
+
+        // No marker, or the bound conversation's (in any letter case): bound.
+        let upper = CONVERSATION.to_ascii_uppercase();
+        for marker in [None, Some(CONVERSATION), Some(upper.as_str())] {
+            match host_session_from(&parsed, &dir, 301, marker) {
+                HostSession::Bound { binding, .. } => {
+                    assert_eq!(binding.conversation, CONVERSATION)
+                }
+                other => panic!("expected bound with marker {:?}, got {:?}", marker, other),
+            }
+        }
+        // Another conversation's marker, or something that is no id at all:
+        // refused, and never resolved as the conversation the marker names.
+        for marker in [OTHER, "gemini-3.6-flash-medium", "claude-0123456789abcdef"] {
+            match host_session_from(&parsed, &dir, 301, Some(marker)) {
+                HostSession::Mismatch {
+                    binding,
+                    marker: carried,
+                    ..
+                } => {
+                    assert_eq!(binding.conversation, CONVERSATION);
+                    assert_eq!(carried, marker);
+                }
+                other => panic!("marker {:?} must be refused, got {:?}", marker, other),
+            }
+        }
+        // Looking changed nothing: the record is as the hook left it.
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        assert!(stored.conversation == CONVERSATION && stored.conflict.is_none());
+        let message = mismatch_message(&runtime, &stored, OTHER);
+        assert!(
+            message.contains(ANTIGRAVITY_MARKER_ENV)
+                && message.contains(OTHER)
+                && message.contains(CONVERSATION),
+            "{}",
+            message
+        );
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_binds_nobody_and_is_replaced_by_the_hook() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let parsed = table(NESTED);
+        let runtime = parsed.nearest_runtime(301).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
+        let path = binding_path(&dir, ANTIGRAVITY, 200);
+
+        // The format before `conflict` existed: this build does not read it.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        value["version"] = serde_json::json!(1);
+        fs::write(&path, value.to_string()).unwrap();
+        match host_session_from(&parsed, &dir, 301, None) {
+            HostSession::Unbound { reason, .. } => {
+                assert!(reason.contains("unsupported"), "{}", reason)
+            }
+            other => panic!("an older record must not resolve: {:?}", other),
+        }
+        // A conflict naming something that is not a conversation id.
+        value["version"] = serde_json::json!(BINDING_VERSION);
+        value["conflict"] = serde_json::json!({ "conversation": "not-an-id", "at": "now" });
+        fs::write(&path, value.to_string()).unwrap();
+        assert!(matches!(
+            host_session_from(&parsed, &dir, 301, None),
+            HostSession::Unbound { .. }
+        ));
+        // The hook's next bind replaces what could not be read.
+        let outcome = bind(&dir, &runtime, OTHER, Some("PreInvocation")).unwrap();
+        assert!(outcome.changed && outcome.binding.conflict.is_none());
         assert_eq!(
             read_binding(&dir, &runtime).unwrap().unwrap().conversation,
             OTHER
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bind_lock_is_private_and_binds_do_not_interleave() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path().canonicalize().unwrap();
+        let runtime = host(200, "Mon Nov 16 09:12:01 2026");
+        // Two conversations racing for one process: exactly one is bound and
+        // the other is the conflict, whichever thread wins.
+        let workers: Vec<_> = [CONVERSATION, OTHER]
+            .into_iter()
+            .map(|conversation| {
+                let dir = dir.clone();
+                let runtime = runtime.clone();
+                std::thread::spawn(move || bind(&dir, &runtime, conversation, None))
+            })
+            .collect();
+        let outcomes: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        // One was taken; the other was refused as the conflict.
+        assert_eq!(outcomes.iter().filter(|outcome| outcome.is_ok()).count(), 1);
+        assert!(outcomes.iter().any(|outcome| outcome
+            .as_ref()
+            .is_err_and(|refusal| refusal.state == "conflict")));
+        let stored = read_binding(&dir, &runtime).unwrap().unwrap();
+        let conflict = stored
+            .conflict
+            .expect("the second bind is recorded, never lost");
+        let pair = [stored.conversation.as_str(), conflict.conversation.as_str()];
+        assert!(
+            pair == [CONVERSATION, OTHER] || pair == [OTHER, CONVERSATION],
+            "{:?}",
+            pair
+        );
+        let lock = dir.join(ANTIGRAVITY).join(".lock");
+        assert_eq!(
+            fs::metadata(&lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The lock file is never mistaken for a binding.
+        prune_bindings_where(&dir, ANTIGRAVITY, |_, _| false);
+        assert!(lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_shares_the_runtime_session_and_a_command_cannot() {
+        let me = std::process::id();
+        let mine = session_of(me).expect("getsid answers for this process");
+        // A plain child is forked into this session, as agy forks its hooks.
+        let mut child = Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .expect("a child to ask about");
+        assert_eq!(session_of(child.id()), Ok(mine));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // This process stands in for the runtime: a caller in its session passes.
+        assert_eq!(hook_provenance(&host(me, "any")), Ok(()));
+        // A process in another session (init leads its own) is not a hook of
+        // it, and the refusal names both sessions.
+        if mine != 1 {
+            assert_eq!(session_of(1), Ok(1));
+            let refusal = hook_provenance(&host(1, "any")).unwrap_err();
+            assert!(
+                refusal.contains(&format!("session {}", mine)) && refusal.contains("session 1"),
+                "{}",
+                refusal
+            );
+        }
+        // A pid that names no process answers with an error, never a match.
+        let mut ended = Command::new("true").spawn().unwrap();
+        let gone = ended.id();
+        ended.wait().unwrap();
+        assert!(session_of(gone).is_err());
+        assert!(hook_provenance(&host(gone, "any")).is_err());
     }
 
     #[test]
@@ -855,8 +1958,13 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let runtime = host(200, "Mon Nov 16 09:12:01 2026");
-        let error = write_binding(&dir, &runtime, "gemini-3.6-flash-medium", None).unwrap_err();
-        assert!(error.contains("conversation UUID"), "{}", error);
+        let error = bind(&dir, &runtime, "gemini-3.6-flash-medium", None).unwrap_err();
+        assert_eq!(error.state, "payload");
+        assert!(
+            error.message.contains("conversation UUID"),
+            "{}",
+            error.message
+        );
         assert_eq!(read_binding(&dir, &runtime), Ok(None));
     }
 
@@ -867,7 +1975,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let dir = temp.path().canonicalize().unwrap();
         let runtime = host(200, "Mon Nov 16 09:12:01 2026");
-        write_binding(&dir, &runtime, CONVERSATION, None).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
         let path = binding_path(&dir, ANTIGRAVITY, 200);
         assert_eq!(
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
@@ -894,14 +2002,14 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap();
         let parsed = table(NESTED);
         let runtime = parsed.nearest_runtime(301).unwrap();
-        write_binding(&dir, &runtime, CONVERSATION, None).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
         let path = binding_path(&dir, ANTIGRAVITY, 200);
 
         let mut value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-        value["conversation"] = serde_json::json!("claude-d108daca9f2d4c07");
+        value["conversation"] = serde_json::json!("claude-0123456789abcdef");
         fs::write(&path, value.to_string()).unwrap();
-        match host_session_from(&parsed, &dir, 301, false) {
+        match host_session_from(&parsed, &dir, 301, None) {
             HostSession::Unbound { reason, .. } => {
                 assert!(reason.contains("malformed"), "{}", reason)
             }
@@ -912,7 +2020,7 @@ mod tests {
         value["pid"] = serde_json::json!(999);
         fs::write(&path, value.to_string()).unwrap();
         assert!(matches!(
-            host_session_from(&parsed, &dir, 301, false),
+            host_session_from(&parsed, &dir, 301, None),
             HostSession::Unbound { .. }
         ));
     }
@@ -923,23 +2031,23 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap();
         let parsed = table(NESTED);
         // Under agy with nothing bound: unbound, never the environment.
-        match host_session_from(&parsed, &dir, 301, false) {
+        match host_session_from(&parsed, &dir, 301, None) {
             HostSession::Unbound { host, .. } => assert_eq!(host.pid, 200),
             other => panic!("expected unbound, got {:?}", other),
         }
         let runtime = parsed.nearest_runtime(301).unwrap();
-        write_binding(&dir, &runtime, CONVERSATION, Some("SessionStart")).unwrap();
-        match host_session_from(&parsed, &dir, 301, false) {
+        bind(&dir, &runtime, CONVERSATION, Some("SessionStart")).unwrap();
+        match host_session_from(&parsed, &dir, 301, None) {
             HostSession::Bound { binding, .. } => assert_eq!(binding.conversation, CONVERSATION),
             other => panic!("expected bound, got {:?}", other),
         }
         // The Claude session's own tool, and a shell under no runtime, are untouched.
         assert_eq!(
-            host_session_from(&parsed, &dir, 400, false),
+            host_session_from(&parsed, &dir, 400, None),
             HostSession::Environment
         );
         assert_eq!(
-            host_session_from(&parsed, &dir, 50, false),
+            host_session_from(&parsed, &dir, 50, None),
             HostSession::Environment
         );
     }
@@ -951,36 +2059,44 @@ mod tests {
         let parsed = table(NESTED);
         // A shell under tmux with no runtime above it: with agy's marker in
         // its environment it is unverified; without it, the environment path.
-        match host_session_from(&parsed, &dir, 50, true) {
+        match host_session_from(&parsed, &dir, 50, Some(OTHER)) {
             HostSession::Unverified { runtime, .. } => assert_eq!(runtime, ANTIGRAVITY),
             other => panic!("expected unverified, got {:?}", other),
         }
         assert_eq!(
-            host_session_from(&parsed, &dir, 50, false),
+            host_session_from(&parsed, &dir, 50, None),
             HostSession::Environment
         );
         // A pid the table does not show at all (a namespace that hides the host).
         assert!(matches!(
-            host_session_from(&parsed, &dir, 999, true),
+            host_session_from(&parsed, &dir, 999, Some(OTHER)),
             HostSession::Unverified { .. }
         ));
-        // Under agy the marker changes nothing: the binding decides.
+        // Under agy a marker never stands in for a binding: with nothing
+        // bound the process is unbound whatever the marker says, and once a
+        // hook has bound the conversation the marker names, it agrees.
         assert!(matches!(
-            host_session_from(&parsed, &dir, 301, true),
+            host_session_from(&parsed, &dir, 301, Some(CONVERSATION)),
             HostSession::Unbound { .. }
         ));
         let runtime = parsed.nearest_runtime(301).unwrap();
-        write_binding(&dir, &runtime, CONVERSATION, None).unwrap();
+        bind(&dir, &runtime, CONVERSATION, None).unwrap();
         assert!(matches!(
-            host_session_from(&parsed, &dir, 301, true),
+            host_session_from(&parsed, &dir, 301, Some(CONVERSATION)),
             HostSession::Bound { .. }
         ));
-        // The refusal names the marker and both ways out.
+        // The refusal names the marker, the setting that decides, and the
+        // way out for a shell that is not Antigravity's at all. It does not
+        // offer an allow rule as a way out of the sandbox.
         let message = unverified_message("the process table cannot be read");
         assert!(
             message.contains(ANTIGRAVITY_MARKER_ENV)
-                && message.contains("outside the sandbox")
-                && message.contains("unset")
+                && message.contains("outside that sandbox")
+                && message.contains("enableTerminalSandbox")
+                && message.contains("not where the command runs")
+                && message.contains("unset"),
+            "{}",
+            message
         );
     }
 
@@ -990,10 +2106,10 @@ mod tests {
         let dir = temp.path().canonicalize().unwrap();
         let parsed = table(NESTED);
         let live = parsed.nearest_runtime(301).unwrap();
-        write_binding(&dir, &live, CONVERSATION, None).unwrap();
-        write_binding(&dir, &host(777, "Mon Nov 16 08:00:00 2026"), OTHER, None).unwrap();
+        bind(&dir, &live, CONVERSATION, None).unwrap();
+        bind(&dir, &host(777, "Mon Nov 16 08:00:00 2026"), OTHER, None).unwrap();
         // A pid that is alive again as another process.
-        write_binding(&dir, &host(150, "Sun Nov 15 08:00:00 2026"), OTHER, None).unwrap();
+        bind(&dir, &host(150, "Sun Nov 15 08:00:00 2026"), OTHER, None).unwrap();
         prune_bindings_where(&dir, ANTIGRAVITY, |pid, start| {
             !parsed.is_incarnation(pid, start)
         });
@@ -1003,15 +2119,117 @@ mod tests {
     }
 
     #[test]
+    fn the_trust_record_is_read_strictly_or_not_at_all() {
+        let temp = TempDir::new().unwrap();
+        let path = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("host-runtimes.json");
+        // No record: the defaults apply.
+        assert_eq!(
+            load_runtime_trust(&path, ANTIGRAVITY),
+            Ok(RuntimeTrust::default())
+        );
+        fs::write(
+            &path,
+            r#"{"version": 1, "antigravity": {"code_requirement": "identifier \"com.apple.bash\" and anchor apple", "app_data_dir": "/tmp/state"}, "claude": null}"#,
+        )
+        .unwrap();
+        let trust = load_runtime_trust(&path, ANTIGRAVITY).unwrap();
+        assert_eq!(
+            trust.code_requirement.as_deref(),
+            Some("identifier \"com.apple.bash\" and anchor apple")
+        );
+        assert_eq!(trust.app_data_dir, Some(PathBuf::from("/tmp/state")));
+        // A runtime the record does not mention, or mentions as null.
+        assert_eq!(
+            load_runtime_trust(&path, "codex"),
+            Ok(RuntimeTrust::default())
+        );
+        assert_eq!(
+            load_runtime_trust(&path, "claude"),
+            Ok(RuntimeTrust::default())
+        );
+        // A record that cannot be read as one is an error, never a default.
+        fs::write(&path, "not json").unwrap();
+        assert!(load_runtime_trust(&path, ANTIGRAVITY)
+            .unwrap_err()
+            .contains("invalid"));
+        fs::write(&path, r#"{"antigravity": {"app_data_dir": 7}}"#).unwrap();
+        assert!(load_runtime_trust(&path, ANTIGRAVITY)
+            .unwrap_err()
+            .contains("antigravity entry"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(&path, r#"{"antigravity": {}}"#).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+            assert!(load_runtime_trust(&path, ANTIGRAVITY)
+                .unwrap_err()
+                .contains("writable by group or others"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_system_witness_reads_code_and_open_files_from_the_kernel() {
+        let temp = TempDir::new().unwrap();
+        let app = temp.path().canonicalize().unwrap();
+        fs::create_dir_all(app.join("presence")).unwrap();
+        let lock = presence_lock(&app, CONVERSATION);
+        fs::write(&lock, "").unwrap();
+        // A process that holds that conversation's presence lock open and
+        // runs Apple's sleep, not the Antigravity CLI.
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(fs::File::open(&lock).unwrap())
+            .spawn()
+            .unwrap();
+        let process = host(child.id(), "any");
+
+        let witness = SystemWitness {
+            code_requirement: "identifier \"com.apple.sleep\" and anchor apple".to_string(),
+            app_data_dir: app.clone(),
+        };
+        let genuine = witness.genuine(&process);
+        let holds = witness.holds(&process, CONVERSATION);
+        let other = witness.holds(&process, OTHER);
+        // Held against the code the Antigravity CLI must be, it is not it,
+        // whatever it is called and whatever it holds open.
+        let google = SystemWitness {
+            code_requirement: ANTIGRAVITY_CODE_REQUIREMENT.to_string(),
+            app_data_dir: app.clone(),
+        };
+        let impostor = google.genuine(&process);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        assert_eq!(genuine, Ok(()));
+        assert_eq!(holds, Ok(true));
+        assert_eq!(other, Ok(false));
+        let refusal = impostor.unwrap_err();
+        assert!(
+            refusal.contains("/bin/sleep") && refusal.contains("does not satisfy"),
+            "{}",
+            refusal
+        );
+        // A process that has ended can be shown to be nothing.
+        assert!(witness.genuine(&process).is_err());
+        assert!(witness.holds(&process, CONVERSATION).is_err());
+    }
+
+    #[test]
     fn only_antigravity_binds_through_a_hook() {
-        let payload = serde_json::json!({ "conversationId": CONVERSATION });
-        assert!(bind_from_hook("claude", &payload)
-            .unwrap_err()
-            .contains("ride the environment"));
+        let refusal = hook_host("claude").unwrap_err();
+        assert_eq!(refusal.state, "runtime");
+        assert!(refusal.message.contains("ride the environment"));
+        // A payload that names no conversation is refused before the store
+        // is touched, whoever the host is.
         let empty = serde_json::json!({ "conversationId": "  " });
-        assert!(bind_from_hook(ANTIGRAVITY, &empty)
-            .unwrap_err()
-            .contains("no conversationId"));
+        let refusal = bind_from_hook(&host(200, "Mon Nov 16 09:12:01 2026"), &empty).unwrap_err();
+        assert_eq!(refusal.state, "payload");
+        assert!(refusal.message.contains("no conversationId"));
     }
 
     #[test]

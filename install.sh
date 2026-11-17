@@ -348,6 +348,7 @@ report_settings_merge() {
             BACKUP)   info "Backed up settings to ${field_a}" ;;
             WROTE)    info "Updated ${field_a}" ;;
             NOCHANGE) info "No registration change needed (${field_a})" ;;
+            UNTRUSTED) info "Removed the Antigravity entry from ${field_a}" ;;
         esac
     done
 }
@@ -355,12 +356,14 @@ report_settings_merge() {
 # The Antigravity registration is one named entry in Antigravity's hooks.json.
 # The helper owns that entry and nothing else in the file; modes are print,
 # apply, remove and status, with the same idempotence and backup rules as the
-# Claude merge above.
+# Claude merge above. `trust` and `trust-status` concern agent-do's own record
+# of where the CLI keeps its state, and never write Antigravity's files.
 antigravity_hooks_register() {
     local mode="$1"
     python3 "$ANTIGRAVITY_HOOKS_SRC/agent-do-antigravity-register.py" "$mode" \
         --command "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME" \
-        --hooks-json "$ANTIGRAVITY_HOOKS_JSON"
+        --hooks-json "$ANTIGRAVITY_HOOKS_JSON" \
+        --agent-do-home "$AGENT_DO_HOME"
 }
 
 # Say plainly what is and is not in place for the Antigravity hook: the CLI
@@ -377,6 +380,18 @@ report_antigravity_status() {
             UNREGISTERED) warn "Hook not registered: ${detail}. Antigravity sessions hold no agent-do identity until it is" ;;
             STALE)        warn "Hook registration is out of date: ${detail}" ;;
             INVALID)      warn "Cannot read the hooks file: ${detail}" ;;
+            # What a bind rests on (docs/LAUNCH-IDENTITY.md): the code an agy
+            # process runs, and where the CLI keeps its presence locks.
+            SIGNED)       info "${detail}" ;;
+            UNSIGNED)     warn "${detail}; its sessions will hold no agent-do identity" ;;
+            NOCODESIGN)   warn "${detail}" ;;
+            TRUSTED)      info "Trust record written: ${detail}" ;;
+            TRUST)        info "Trust record: ${detail}" ;;
+            NOTRUST)      warn "${detail}; run ./install.sh --antigravity once the CLI has been started" ;;
+            NOSTATE)      warn "${detail}" ;;
+            BADTRUST)     warn "Cannot read the trust record: ${detail}" ;;
+            OVERRIDE)     warn "${detail}" ;;
+            UNTRUSTED)    info "Removed the Antigravity entry from ${detail}" ;;
         esac
     done
 }
@@ -862,6 +877,14 @@ if [ "$should_install_antigravity" = "yes" ]; then
         mkdir -p "$ANTIGRAVITY_HOOKS_DIR"
         install_py_wrapper "$ANTIGRAVITY_HOOK_REL" "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
         info "Installed Antigravity wrapper: $ANTIGRAVITY_HOOK_NAME → $ANTIGRAVITY_HOOK_REL"
+        # agent-do's own record of where the CLI keeps its state. A hook's bind
+        # is taken only from a process holding that directory's presence lock
+        # for the conversation. This writes nothing of Antigravity's.
+        if trust_output=$(antigravity_hooks_register trust); then
+            printf '%s\n' "$trust_output" | report_antigravity_status
+        else
+            warn "Could not write the Antigravity trust record under $AGENT_DO_HOME/manna"
+        fi
     else
         err "Antigravity hook source not found: $REPO_DIR/$ANTIGRAVITY_HOOK_REL"
         should_install_antigravity="no"
@@ -1071,7 +1094,9 @@ if [ "$should_install_antigravity" = "yes" ]; then
     # What is actually in place now, whichever path ran. Registering a hook
     # signs nobody in and starts no session: agy uses its own sign-in.
     antigravity_hooks_register status | report_antigravity_status
+    antigravity_hooks_register trust-status | report_antigravity_status
     info "Check inside agy with /hooks; a session started before the hook was registered stays unbound until it is restarted or resumed"
+    info "agent-do identifies an Antigravity session only when its commands run outside agy's terminal sandbox; see docs/LAUNCH-IDENTITY.md"
 fi
 
 # 10. Print CLAUDE.md snippet

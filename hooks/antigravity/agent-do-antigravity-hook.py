@@ -15,6 +15,14 @@ What it does, in order:
    ancestry, and reads no identity from the environment. Every event binds
    (an unchanged bind writes nothing): `agy` fires SessionStart for a new
    conversation only, so a resumed one is first seen at PreInvocation.
+
+   Manna accepts the bind because this hook runs where `agy` runs its hooks:
+   in the `agy` process's own session. A command the agent runs is started
+   in a session of its own and is refused, so running this script as a tool
+   binds nothing. One process binds one conversation: when an event names a
+   second one (a subagent, `/new`, a side question), Manna records the
+   conflict and gives nobody an identity beneath that process until the
+   conversation is resumed in a process of its own.
 2. Registers coord presence the first time a process is bound to a
    conversation (and on every SessionStart), in projects that already use
    coord.
@@ -131,7 +139,13 @@ def bind(root: Path, raw: str) -> dict:
     if isinstance(answer, dict) and answer.get("success"):
         return answer
     message = answer.get("error") if isinstance(answer, dict) else None
-    return {"error": message or done.stdout.strip() or done.stderr.strip() or f"manna exited {done.returncode}"}
+    refusal = {"error": message or done.stdout.strip() or done.stderr.strip() or f"manna exited {done.returncode}"}
+    resolution = answer.get("resolution") if isinstance(answer, dict) else None
+    if isinstance(resolution, dict) and isinstance(resolution.get("state"), str):
+        # Which refusal it was: `conflict` (a second conversation on this
+        # process), `not-a-hook` (run as a command), `unavailable`, `payload`.
+        refusal["state"] = resolution["state"]
+    return refusal
 
 
 def project_dir(payload: dict) -> Path | None:
@@ -277,6 +291,8 @@ def main() -> int:
                 answer = bind(root, raw)
                 if "error" in answer:
                     record["bind_error"] = answer["error"]
+                    if "state" in answer:
+                        record["bind_state"] = answer["state"]
                 else:
                     changed = bool(answer.get("changed"))
                     record["bound"] = True

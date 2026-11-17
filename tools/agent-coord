@@ -172,10 +172,14 @@ Identity:
   environment. An Antigravity CLI session is named by the conversation its own hook bound to the
   agy process (`manna identity --bind-hook antigravity`): when agy is the nearest agent runtime
   above a call, the process tree decides and no inherited variable is read, so a session
-  launched from inside another one never acts as its launcher. A shell that carries agy's
-  ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox
-  does not permit ps) is refused an identity, exit 2. docs/LAUNCH-IDENTITY.md has the contract
-  a launcher follows.
+  launched from inside another one never acts as its launcher. Beneath agy coord asks Manna and
+  acts only on an answer stated under the identity contract it knows; anything else, an older
+  Manna's answer included, identifies nobody (exit 2). The same exit 2 meets a process that has
+  come to run two conversations, a command whose ANTIGRAVITY_CONVERSATION_ID names another
+  conversation than the bound one, a Claude or Codex started beneath agy, and a shell that
+  carries the variable with no agent runtime visible above it (agy's terminal sandbox does not
+  permit ps). A hook payload beneath agy may name only the conversation bound to that process.
+  docs/LAUNCH-IDENTITY.md has the contract a launcher follows.
 
 Environment:
   AGENT_DO_COORD_ISOLATION_NUDGE=0       Silence the isolation nudge: contention interrupts stop
@@ -242,6 +246,18 @@ HOST_BOUND_IDENTITY_SOURCE = "antigravity:conversationId"
 # sandbox, where `ps` is not permitted, or is a detached job. Nobody can say
 # which session that is, so it gets none. Manna applies the same rule.
 ANTIGRAVITY_MARKER_ENV = "ANTIGRAVITY_CONVERSATION_ID"
+
+# The contract Manna states its `identity --json` answer under
+# (tools/agent-manna/src/main.rs, IDENTITY_CONTRACT). Beneath a host-bound
+# runtime coord acts only on an answer that carries exactly this value. An
+# older Manna answers without it, from whatever a launching session left in
+# the environment; taking that answer for anything would hand this session
+# its launcher's identity, so it is refused (mn-9c9959, review 2026-11-16).
+MANNA_IDENTITY_CONTRACT = "manna-identity/1"
+
+# Antigravity conversation ids are UUIDs (its hooks documentation: "The unique
+# UUID of the active agent conversation").
+CONVERSATION_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 
 class IdentityRefused(Exception):
@@ -512,19 +528,25 @@ DURABLE_ANCHOR_KINDS = {"explicit", "runtime"}
 
 def find_anchor() -> tuple[int, str]:
     """The long-lived process this agent session hangs off, and how it was found."""
-    pid, kind, _runtime = find_runtime_anchor()
+    pid, kind, _runtime, _governed_by = find_runtime_anchor()
     return pid, kind
 
 
-def find_runtime_anchor() -> tuple[int, str, str | None]:
-    """The anchor process, how it was found, and the runtime it is.
+def find_runtime_anchor() -> tuple[int, str, str | None, str | None]:
+    """The anchor process, how it was found, the runtime it is, and the host-bound runtime that governs it.
 
-    Returns `(pid, kind, runtime)`. `runtime` is the agent runtime of the
-    nearest runtime ancestor (`claude`, `codex`, `antigravity`), or None when
-    the walk ended without one or the anchor is only an extra name from
-    `AGENT_DO_COORD_ANCHOR_NAMES`. The nearest runtime decides: an `agy`
-    started inside a Claude session is Antigravity, and a Claude session
-    started inside `agy` is Claude.
+    Returns `(pid, kind, runtime, governed_by)`. `runtime` is the agent
+    runtime of the nearest runtime ancestor (`claude`, `codex`,
+    `antigravity`), or None when the walk ended without one or the anchor is
+    only an extra name from `AGENT_DO_COORD_ANCHOR_NAMES`.
+
+    `governed_by` is a host-bound runtime found at or anywhere above the
+    nearest runtime, else None. When it is the nearest runtime itself, the
+    caller is that runtime's session. When another runtime (Claude, Codex) is
+    nearer, that runtime was started beneath the host-bound one: whatever
+    names a session in its environment may have come through it, so the
+    environment is not read for it either (`process_anchor` asks Manna, which
+    refuses it unless it holds an explicit pin).
 
     Agent harnesses spawn a fresh shell per command (its own session leader,
     gone seconds later), so os.getsid(0) is unusable there: it would mint a
@@ -552,6 +574,7 @@ def find_runtime_anchor() -> tuple[int, str, str | None]:
     table = process_table()
     pid = os.getpid()
     anchor: tuple[int, str, str | None] | None = None
+    nearest: tuple[int, str, str | None] | None = None
     for _ in range(25):
         entry = table.get(pid)
         if entry is None:
@@ -561,22 +584,29 @@ def find_runtime_anchor() -> tuple[int, str, str | None]:
         if pid != os.getpid():
             runtime = RUNTIME_EXECUTABLES.get(name)
             if runtime in HOST_BOUND_RUNTIMES:
-                return pid, "runtime", runtime
-            if runtime is not None:
+                if nearest is None:
+                    return pid, "runtime", runtime, runtime
+                # A host-bound runtime above the nearest runtime: the nearer
+                # one keeps its anchor and is governed by this one.
+                return (*nearest, runtime)
+            if runtime is not None and nearest is None:
                 # The nearest real runtime. An extra name found below it keeps
-                # the anchor; the runtime is still this one.
-                return (anchor[0] if anchor else pid), "runtime", runtime
-            if anchor is None and name in ANCHOR_RUNTIME_NAMES:
+                # the anchor; the runtime is still this one. The walk goes on
+                # only to see whether a host-bound runtime is above it.
+                nearest = ((anchor[0] if anchor else pid), "runtime", runtime)
+            elif nearest is None and anchor is None and name in ANCHOR_RUNTIME_NAMES:
                 anchor = (pid, "runtime", None)
         if ppid <= 1:
             break
         pid = ppid
+    if nearest is not None:
+        return (*nearest, None)
     if anchor is not None:
-        return anchor
+        return (*anchor, None)
     try:
-        return os.getsid(0), "session-leader", None
+        return os.getsid(0), "session-leader", None, None
     except OSError:
-        return os.getppid(), "parent", None
+        return os.getppid(), "parent", None, None
 
 
 def find_anchor_pid() -> int:
@@ -591,36 +621,43 @@ def anchor_is_verified(kind: str | None, start: str | None) -> bool:
     return kind in DURABLE_ANCHOR_KINDS and bool(start)
 
 
-def process_anchor(*, native: dict[str, Any] | None = None) -> dict[str, Any]:
+def process_anchor() -> dict[str, Any]:
     """Anchor process for identity + liveness: pid, start time, how it was
     found (`anchor`), whether it can prove death (`anchor_verified`), and
     display hints.
 
-    `native` is what a host-bound runtime's binding said, when the caller
-    already asked (`host_bound_identity`); None means ask here if needed.
+    Beneath a host-bound runtime this is also where Manna is asked who the
+    caller is (`host_bound_identity`), once per call, whoever is asking: a
+    tool shell, a hook, or a telemetry write that names a session.
     """
-    walked_pid, walked_kind, runtime = find_runtime_anchor()
-    host_runtime = runtime if runtime in HOST_BOUND_RUNTIMES else None
-    if runtime is None and native is None and os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip():
+    walked_pid, walked_kind, runtime, host_runtime = find_runtime_anchor()
+    # Another runtime is nearer than the host-bound one: it was started
+    # beneath it, and only an explicit pin identifies it.
+    nested = host_runtime is not None and runtime != host_runtime
+    native: dict[str, Any] | None = None
+    if runtime is None and os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip():
         # agy's marker with no runtime visible above this call: the terminal
         # sandbox (no process table) or a detached job. Unverifiable.
         host_runtime = "antigravity"
         native = {
-            "status": "unverified",
+            "status": "refused",
             "runtime": host_runtime,
             "reason": (
                 f"this shell carries the Antigravity CLI's {ANTIGRAVITY_MARKER_ENV} but no agent runtime is visible "
                 "among its ancestors (inside agy's terminal sandbox the process table is not readable). "
-                "agent-do cannot tell which session this is and gives it none: let agent-do run outside the sandbox "
-                "(a `command(agent-do)` allow rule in Antigravity's permissions), or, if this is not an Antigravity "
-                f"shell at all, unset {ANTIGRAVITY_MARKER_ENV}"
+                "agent-do cannot tell which session this is and gives it none. It identifies an Antigravity session "
+                "only when its commands run outside that sandbox, which is a setting of the session "
+                "(enableTerminalSandbox off; agy's auto mode turns it on); an allow rule such as command(agent-do) "
+                "decides whether agy asks before running a command, not where the command runs. "
+                f"If this is not an Antigravity shell at all, unset {ANTIGRAVITY_MARKER_ENV}"
             ),
         }
-    if host_runtime and native is None:
-        native = host_bound_identity(host_runtime)
+    elif host_runtime:
+        native = host_bound_identity(host_runtime, None if nested else walked_pid, nested=nested)
     if host_runtime and (native or {}).get("status") == "pinned":
-        # A scripted lane holding its own secret Manna pin: its environment
-        # is its own, here as under any other runtime.
+        # A scripted lane holding its own secret Manna pin, which Manna
+        # itself resolved: its environment is its own, here as under any
+        # other runtime.
         host_runtime = None
     pid_env = os.environ.get("AGENT_DO_COORD_PID")
     pid: int | None = None
@@ -649,7 +686,7 @@ def process_anchor(*, native: dict[str, Any] | None = None) -> dict[str, Any]:
         "host": socket.gethostname(),
         # Internal to this call, never stored: the host-bound runtime the
         # nearest runtime ancestor is (when it is one and this is not a
-        # pinned lane), and what its binding said.
+        # pinned lane), and what Manna said about the caller beneath it.
         "host_runtime": host_runtime,
         "native": native if host_runtime else None,
     }
@@ -729,54 +766,112 @@ def detect_runtime(identity_source: str, host_runtime: str | None = None) -> str
     return "other"
 
 
-def host_bound_identity(runtime: str) -> dict[str, Any]:
-    """Ask Manna which native conversation is bound to the runtime process above this call.
+def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = False) -> dict[str, Any]:
+    """Ask Manna who the caller is beneath the host-bound runtime process `anchor_pid`.
+
+    `nested` is a caller whose nearest runtime is another one (Claude, Codex)
+    started beneath the host-bound runtime. Nothing but an explicit pin
+    identifies it, so a bound conversation is not an answer for it.
 
     Manna owns the binding (it derives the ownership proof from the same
-    conversation id), so coord never reads the store itself. `status` is
-    `bound` with the conversation, `unbound` with the reason Manna gave, or
-    `pinned` when the caller holds a complete explicit Manna pin.
+    conversation id), so coord never reads the store itself. It also never
+    takes an answer on trust: only one stated under the identity contract
+    this coord knows, and consistent with what coord can see for itself, is
+    acted on. `status` is:
+
+      bound    the runtime's hook bound a conversation to that process, and
+               Manna resolved the caller as that conversation
+      pinned   the caller holds a complete explicit Manna pin, this process
+               can see that it does, and Manna resolved that pin
+      unbound  Manna says no conversation is bound to the process (`reason`)
+      refused  nobody can be identified here (`reason`): the process has run
+               two conversations, this command's marker names another one,
+               the ancestry cannot be read, Manna could not be asked, or its
+               answer is not one this coord can act on. An older Manna that
+               answers from the environment lands here, never in `pinned`.
     """
-    payload, refusal = manna_json(["identity", "--json"], cwd=Path.cwd())
-    host = (payload or {}).get("host") if isinstance(payload, dict) else None
-    session = (payload or {}).get("session") if isinstance(payload, dict) else None
-    proof = (payload or {}).get("proof") if isinstance(payload, dict) else None
-    if (
-        isinstance(host, dict)
-        and host.get("runtime") == runtime
-        and isinstance(host.get("conversation"), str)
-        and host["conversation"]
-        and isinstance(session, str)
-        and session
-        and isinstance(proof, str)
-        and proof
-    ):
-        return {
-            "status": "bound",
-            "runtime": runtime,
-            "conversation": host["conversation"],
-            "bound_at": host.get("bound_at"),
-            "event": host.get("event"),
-            "manna": {
-                "session": session,
-                "proof": proof,
-                "operator": False,
-                "source": "manna identity --json in this process environment",
-                "bound_at": now_iso(),
-            },
-        }
-    if payload and not refusal:
-        # Manna answered with an identity that is not the runtime's bound
-        # conversation. Only a complete MANNA_SESSION_ID + MANNA_SESSION_TOKEN
-        # pin outranks the binding there: a scripted lane (a test fixture, a
-        # supervisor) deliberately holding a secret token. Its coord pins are
-        # its own too, so the environment is read for it as it always was.
-        return {"status": "pinned", "runtime": runtime}
-    return {
-        "status": "unbound",
-        "runtime": runtime,
-        "reason": refusal or "manna reported no conversation bound to this runtime process",
-    }
+
+    def refused(reason: str) -> dict[str, Any]:
+        return {"status": "refused", "runtime": runtime, "reason": reason}
+
+    code, payload, text = manna_answer(["identity", "--json"], cwd=Path.cwd())
+    if code is None:
+        return refused(f"this shell runs under the Antigravity CLI, and manna could not be asked which conversation it is: {text}")
+    resolution = payload.get("resolution") if payload else None
+    if not isinstance(resolution, dict) or resolution.get("contract") != MANNA_IDENTITY_CONTRACT:
+        said = resolution.get("contract") if isinstance(resolution, dict) else None
+        return refused(
+            "this shell runs under the Antigravity CLI, and the manna beside this coord did not answer under the identity "
+            f"contract coord requires there ({MANNA_IDENTITY_CONTRACT}; it stated {said!r}). An older manna resolves this "
+            "caller from whatever a launching session left in the environment, so its answer is not used and nobody is "
+            "identified. Rebuild manna from the same checkout as this coord (cargo build --release in tools/agent-manna)"
+        )
+    if code == 0 and payload.get("success") is True:
+        session = payload.get("session")
+        proof = payload.get("proof")
+        if not isinstance(session, str) or not session or not isinstance(proof, str) or not proof:
+            return refused("this shell runs under the Antigravity CLI, and manna answered without a session and proof")
+        source = resolution.get("source")
+        if source == "host" and nested:
+            return refused(
+                "this shell runs under another agent runtime that was itself started beneath the Antigravity CLI, and "
+                "manna answered with the Antigravity conversation, which is not this session; nobody is identified"
+            )
+        if source == "host":
+            host = payload.get("host")
+            conversation = host.get("conversation") if isinstance(host, dict) else None
+            consistent = (
+                isinstance(host, dict)
+                and host.get("runtime") == runtime
+                and resolution.get("runtime") == runtime
+                and isinstance(conversation, str)
+                and CONVERSATION_ID.fullmatch(conversation) is not None
+                and session == f"{runtime}-{compact(conversation)}"
+                and (anchor_pid is None or host.get("pid") == anchor_pid)
+            )
+            if not consistent:
+                return refused(
+                    "this shell runs under the Antigravity CLI, and manna's answer does not describe the agy process "
+                    f"coord found above this call (pid {anchor_pid}); nobody is identified"
+                )
+            return {
+                "status": "bound",
+                "runtime": runtime,
+                "conversation": conversation,
+                "bound_at": host.get("bound_at"),
+                "event": host.get("event"),
+                "manna": {
+                    "session": session,
+                    "proof": proof,
+                    "operator": False,
+                    "source": "manna identity --json in this process environment",
+                    "bound_at": now_iso(),
+                },
+            }
+        if source == "explicit":
+            # A scripted lane (a test fixture, a supervisor) deliberately
+            # holding a secret token. Manna says the pin is what it resolved;
+            # coord checks that it holds both halves itself and that the
+            # session Manna named is the one pinned. Its coord pins are its
+            # own too, so the environment is read for it as it always was.
+            pinned_id = os.environ.get("MANNA_SESSION_ID", "")
+            pinned_token = os.environ.get("MANNA_SESSION_TOKEN", "")
+            if pinned_id.strip() and pinned_token.strip() and session == pinned_id:
+                return {"status": "pinned", "runtime": runtime}
+            return refused(
+                "this shell runs under the Antigravity CLI, and manna named an explicitly pinned session that this "
+                "process does not hold both MANNA_SESSION_ID and MANNA_SESSION_TOKEN for; nobody is identified"
+            )
+        return refused(
+            f"this shell runs under the Antigravity CLI, and manna resolved the caller from {source!r}, which names "
+            "nobody beneath agy; nobody is identified"
+        )
+    message = payload.get("error")
+    if not isinstance(message, str) or not message:
+        message = text or f"manna identity exited {code}"
+    if resolution.get("state") == "unbound":
+        return {"status": "unbound", "runtime": runtime, "reason": message}
+    return refused(message)
 
 
 def derive_identity(
@@ -785,30 +880,24 @@ def derive_identity(
     *,
     payload_session: str | None = None,
 ) -> dict[str, Any]:
-    if payload_session:
-        # A hook payload named the session that generated the event. It
-        # outranks everything else, host-bound runtimes included: the hook
-        # reports for its own session whatever process tree it runs in.
-        short = compact(payload_session)[:12]
-        if short:
-            # The same record is written from the session's own shells; a
-            # hook write must not relabel where its identity comes from.
-            host_bound = detect_runtime("AGENT_DO_COORD_SESSION", anchor.get("host_runtime")) in HOST_BOUND_RUNTIMES
-            return {
-                "agent_id": f"session-{short}",
-                "source": HOST_BOUND_IDENTITY_SOURCE if host_bound else "AGENT_DO_COORD_SESSION",
-                "raw": payload_session,
-                "session": payload_session,
-            }
-
     host_runtime = anchor.get("host_runtime")
     if host_runtime in HOST_BOUND_RUNTIMES:
-        native = anchor.get("native") or host_bound_identity(str(host_runtime))
-        if native["status"] == "unverified":
+        # Beneath a host-bound runtime the process tree and Manna's binding
+        # decide, for every caller. Nothing in the environment names the
+        # session, and a hook payload may only name the conversation that is
+        # bound to this very process: a payload naming any other session is
+        # another conversation's event, or a command dressed as a hook.
+        native = anchor.get("native") or {"status": "refused", "runtime": host_runtime, "reason": "manna was not asked who this is"}
+        if native["status"] == "refused":
             raise IdentityRefused(str(native["reason"]))
         if native["status"] == "bound":
             conversation = str(native["conversation"])
             short = compact(conversation)[:12]
+            if payload_session and payload_session.strip().lower() != conversation.lower():
+                raise IdentityRefused(
+                    f"a hook payload named session {payload_session}, and the agy process above this call is bound to "
+                    f"conversation {conversation}; nothing was recorded"
+                )
             if short:
                 return {
                     "agent_id": f"session-{short}",
@@ -818,11 +907,32 @@ def derive_identity(
                     "native": native,
                 }
             native = {"status": "unbound", "runtime": host_runtime, "reason": "the bound conversation id is empty after normalization"}
+        if payload_session:
+            raise IdentityRefused(
+                f"a hook payload named session {payload_session}, and no conversation is bound to the agy process above "
+                "this call; nothing was recorded"
+            )
         # No conversation is bound to this runtime process. The caller is
         # still this process and no other: mint a session keyed to it, the
         # same way a plain shell gets one, and never fall through to a
         # variable a launching session left behind.
         return minted_identity(coord_root, anchor) | {"native": native}
+
+    if payload_session:
+        # A hook payload named the session that generated the event. It
+        # outranks an inherited pin: the hook reports for its own session
+        # whatever environment it runs in.
+        short = compact(payload_session)[:12]
+        if short:
+            # The same record is written from the session's own shells; a
+            # hook write must not relabel where its identity comes from.
+            host_bound = detect_runtime("AGENT_DO_COORD_SESSION") in HOST_BOUND_RUNTIMES
+            return {
+                "agent_id": f"session-{short}",
+                "source": HOST_BOUND_IDENTITY_SOURCE if host_bound else "AGENT_DO_COORD_SESSION",
+                "raw": payload_session,
+                "session": payload_session,
+            }
 
     explicit = os.environ.get("AGENT_DO_COORD_SESSION")
     if explicit:
@@ -1125,6 +1235,24 @@ def manna_json(args: list[str], *, cwd: Path, env: dict[str, str] | None = None)
     return None, message
 
 
+def manna_answer(args: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> tuple[int | None, dict[str, Any] | None, str]:
+    """Manna's exit code, the JSON object it printed (a success or a structured refusal), and what it said otherwise.
+
+    For a caller that must tell one refusal from another, or an answer it
+    understands from one it does not. `(None, None, why)` when manna could
+    not be run at all.
+    """
+    code, out, err = run_manna(args, cwd=cwd, env=env)
+    if code is None:
+        return None, None, err
+    parsed: Any = None
+    try:
+        parsed = json.loads(out) if out.strip() else None
+    except json.JSONDecodeError:
+        parsed = None
+    return code, parsed if isinstance(parsed, dict) else None, out.strip() or err.strip()
+
+
 def manna_identity(env: dict[str, str] | None = None) -> dict[str, Any] | None:
     """This process's Manna session label and ownership proof, from the manna binary itself.
 
@@ -1250,9 +1378,7 @@ class CoordStore:
         self._manna_identity: dict[str, Any] | None = None
 
         if identify:
-            # A hook payload already names the session, so the binding is not
-            # consulted for it; the runtime above the hook is still its anchor.
-            self.anchor = process_anchor(native={"status": "payload"} if payload_session else None)
+            self.anchor = process_anchor()
             ident = derive_identity(self.coord_root, self.anchor, payload_session=payload_session)
             self.agent_id = str(ident["agent_id"])
             self.identity_source = str(ident["source"])

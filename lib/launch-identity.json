@@ -1,6 +1,29 @@
 {
-  "contract": "launch-identity/1",
+  "contract": "launch-identity/2",
   "document": "docs/LAUNCH-IDENTITY.md",
+  "supersedes": "launch-identity/1, the first submission of mn-9c9959 (3de8041), which review did not accept and which never landed",
+  "identity_contract": {
+    "name": "manna-identity/1",
+    "where": "the `resolution` block of `agent-do manna identity --json`, on a success and on a refusal",
+    "source": [
+      "explicit",
+      "host",
+      "environment",
+      "operator"
+    ],
+    "state": [
+      "unbound",
+      "conflict",
+      "mismatch",
+      "nested",
+      "unverified",
+      "half-pinned",
+      "invalid-pin",
+      "unpinned",
+      "error"
+    ],
+    "rule": "beneath a host-bound runtime coord acts only on an answer stated under this exact contract and consistent with the runtime process it found itself; an answer without the block (an older manna) is refused, never read as a pin"
+  },
   "clear": [
     {
       "name": "MANNA_SESSION_ID",
@@ -70,7 +93,7 @@
     {
       "name": "ANTIGRAVITY_CONVERSATION_ID",
       "read_by": "manna, coord",
-      "why": "set by agy for its own hooks and commands; never read as an identity, but a shell that carries it with no agent runtime visible above it is refused one, so inherited by a non-Antigravity child it can only cost that child its identity"
+      "why": "set by agy for its own hooks and commands; never read as an identity. It can only cost a command its identity: carried with no agent runtime visible above (agy's terminal sandbox, a detached job) the command is refused one, and beneath an agy process bound to one conversation a command whose value names another is refused one"
     }
   ],
   "launcher_supplies": [],
@@ -92,13 +115,41 @@
     "antigravity": {
       "executable": "agy",
       "session": "the conversationId in the payload of the hooks agy runs",
-      "carried_by": "process: `manna identity --bind-hook antigravity` binds the conversation to the agy process (pid and start time) above the hook; every call under that process resolves it by ancestry and reads no identity from the environment",
+      "carried_by": "process: agy's own hook binds the conversation to the agy process (pid and start time) through `manna identity --bind-hook antigravity`; every call under that process resolves it by ancestry and reads no identity from the environment",
+      "binds": "only a process agy started as a hook, for the conversation that agy process is itself running. A hook nominates a conversation; what the kernel says about the agy process decides",
+      "bound_when": [
+        "the caller shares the agy process's POSIX session (it is a hook, not a command)",
+        "the code that process runs satisfies code_requirement, read from the kernel's record of the process (macOS; elsewhere nothing binds)",
+        "that process holds Antigravity's presence lock for the named conversation open: <app data dir>/presence/<conversation id>.lock",
+        "the process has taken no other conversation"
+      ],
+      "code_requirement": "identifier \"cli\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"EQHXZ8M8AV\"",
+      "trust_record": "$AGENT_DO_HOME/manna/host-runtimes.json: {\"antigravity\": {\"code_requirement\": optional, \"app_data_dir\": the Antigravity CLI's state directory}}; written by ./install.sh --antigravity, kept beside the session identity key",
+      "one_conversation_per_process": "the first conversation taken is that process's. When the process comes to run a second one (it holds a second presence lock), nothing rebinds: the process is conflicted, and every identity call beneath it is refused until a conversation is resumed in a process of its own. A conversation the process merely hosts (a subagent) is never taken and changes nothing",
       "manna_label": "antigravity-<first 16 alphanumerics of the conversation id>",
       "coord_agent": "session-<first 12 alphanumerics of the conversation id>",
       "resume": [
         "--conversation",
         "<conversation id>"
       ],
+      "requires": {
+        "terminal_sandbox": "off for the session",
+        "why": "inside agy's terminal sandbox a command cannot read the process table or agent-do's own store, so agent-do identifies nobody there and refuses with exit 2",
+        "verified_session_settings": {
+          "agentMode": "",
+          "enableTerminalSandbox": false,
+          "permissions": {
+            "allow": [
+              "command(agent-do)"
+            ]
+          }
+        },
+        "notes": [
+          "agy's auto mode turns the terminal sandbox on whatever enableTerminalSandbox says",
+          "a command(agent-do) allow rule decides whether agy asks before running the command; it does not decide where the command runs",
+          "the sandbox is a setting of the session: with it off, every command of that session runs unsandboxed, not only agent-do"
+        ]
+      },
       "hooks_file": "~/.gemini/config/hooks.json",
       "hook_events": [
         "SessionStart",
@@ -106,8 +157,15 @@
         "PreToolUse",
         "Stop"
       ],
-      "unbound": "Manna refuses with exit 2 and names the hook; coord reports native_identity.status unbound and keys the session to the agy process; neither reads an inherited variable or becomes the operator",
-      "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord both refuse with exit 2; agent-do must be allowed to run outside the sandbox"
+      "states": {
+        "bound": "the hook has run for this agy process: Manna resolves antigravity-<16> with its proof and a host block; coord resolves session-<12>, runtime antigravity, anchored to the agy process",
+        "unbound": "agy is the nearest runtime and no hook has bound it: Manna refuses with exit 2 and names the hook; coord keys a session to the agy process that holds no Manna identity",
+        "conflict": "this one process came to run two conversations: Manna and coord refuse with exit 2 for every command beneath it, whichever conversation it belongs to",
+        "mismatch": "the process is bound to one conversation and this command's ANTIGRAVITY_CONVERSATION_ID names another: Manna and coord refuse with exit 2 for that command and change nothing",
+        "nested": "another runtime (claude, codex) is the nearest one and was itself started beneath agy: Manna and coord refuse with exit 2; the environment's session and a terminal on stdin name nobody there",
+        "unverified": "a shell carrying ANTIGRAVITY_CONVERSATION_ID with no agent runtime visible above it (agy's terminal sandbox does not permit ps; a detached job has no runtime ancestor): Manna and coord refuse with exit 2",
+        "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane, as under every runtime"
+      }
     }
   }
 }

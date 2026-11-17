@@ -374,7 +374,7 @@ under the board lock and never inside `issues.jsonl` rows.
 
 ```bash
 agent-do manna identity                       # this session's label + proof (never the token)
-agent-do manna identity --bind-hook antigravity   # hook-only: bind the conversationId on stdin to the agy process above
+agent-do manna identity --bind-hook antigravity   # hook-only: nominate the conversationId on stdin for the agy process above
 agent-do manna coordinator grant --session ses_lead --proof sha256:... \
     --item mn-abc123 --reason "lead for this item"      # operator terminal only
 agent-do manna managed require mn-abc123 --check integration --check deployed
@@ -788,20 +788,38 @@ both pins explicitly. A visible owner label alone cannot complete, abandon,
 or edit its claim.
 
 The Antigravity CLI (`agy`) is the one host whose identity is bound to its
-process instead. It gives its conversation id to its hooks only, so the
-agent-do hook runs `manna identity --bind-hook antigravity` with that payload
-on stdin, and manna records `conversationId` against the `agy` process above
-the hook (pid and start time, under `$AGENT_DO_HOME/manna/host-sessions/`).
-Any later call whose nearest runtime ancestor is that process is
-`antigravity-<16>` with a proof derived from the conversation id. Beneath
-`agy`, after a complete explicit pin, nothing else is consulted: no host
-variable, no operator derivation. A process with nothing bound exits 2 and
-names the hook. `manna identity --json` adds a `host` block (runtime,
-conversation, pid, start time, binding event) when the identity came from a
-binding. Inside `agy`'s terminal sandbox the process table cannot be read; a
-shell that carries `agy`'s `ANTIGRAVITY_CONVERSATION_ID` and shows no runtime
-above it exits 2 as well, rather than fall back to a variable or a terminal.
-See docs/LAUNCH-IDENTITY.md.
+process instead. It names its conversation to its hooks, so the agent-do hook
+runs `manna identity --bind-hook antigravity` with that payload on stdin, and
+manna records `conversationId` against the `agy` process above the hook (pid
+and start time, under `$AGENT_DO_HOME/manna/host-sessions/`). Any later call
+whose nearest runtime ancestor is that process is `antigravity-<16>` with a
+proof derived from the conversation id. Beneath `agy`, after a complete
+explicit pin, nothing else is consulted: no host variable, no operator
+derivation.
+
+The payload only nominates. The bind is taken when the kernel agrees that the
+caller shares the `agy` process's session (a hook; a command an agent runs is
+started in a session of its own and is refused before its input is read),
+that the process runs the signed Antigravity CLI (a process merely named
+`agy` binds nothing), and that it holds Antigravity's presence lock for that
+conversation (a hook cannot name a conversation its process is not running).
+The state directory, and optionally a replacement code requirement, come from
+`$AGENT_DO_HOME/manna/host-runtimes.json`, which `./install.sh --antigravity`
+writes beside the identity key. One process is one conversation: a second one
+it really runs never rebinds and leaves the process conflicted.
+
+`manna identity --json` states how the caller was resolved in a `resolution`
+block under the contract `manna-identity/1`: `source` is `explicit`, `host`,
+`environment` (with the `variable`) or `operator`, and a refusal carries
+`state` instead: `unbound` (nothing bound; names the hook), `conflict` (the
+process came to run two conversations), `mismatch` (the command's
+`ANTIGRAVITY_CONVERSATION_ID` names another conversation), `nested` (a
+`claude` or `codex` started beneath `agy`), `unverified` (the marker with no
+runtime visible above it, as inside `agy`'s terminal sandbox, where the
+process table cannot be read), `half-pinned`, `invalid-pin` or `unpinned`.
+Each exits 2 rather than fall back to a variable or a terminal. A `host`
+block (runtime, conversation, pid, start time, binding event) appears when
+the identity came from a binding. See docs/LAUNCH-IDENTITY.md.
 
 ### Exit Codes
 
