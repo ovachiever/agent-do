@@ -103,7 +103,7 @@
       "session": "the SessionStart hook payload's session_id",
       "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE from the payload's session_id, every time it fires",
       "inherited": {
-        "rule": "the payload's session_id outranks every inherited value, for the session's shells and for the hooks' own coord and manna calls (mn-5eb799)",
+        "rule": "the payload's session_id outranks every inherited value, for the session's shells and for the coord and manna calls the session-start hook and the prompt-router make themselves (mn-5eb799)",
         "replaced": [
           "CLAUDE_SESSION_ID",
           "AGENT_DO_COORD_SESSION"
@@ -114,12 +114,14 @@
           "MANNA_SESSION_ID or MANNA_SESSION_TOKEN when the other half is missing"
         ],
         "kept": "a complete explicit pin, MANNA_SESSION_ID with MANNA_SESSION_TOKEN: Manna is that lane; coord is still the payload's session",
-        "not_reached": [
-          "AGENT_DO_COORD_PID and AGENT_DO_COORD_PID_START",
+        "left_in_place": [
+          "AGENT_DO_COORD_PID and AGENT_DO_COORD_PID_START: a hook could blank them as it blanks the thread variables, and this one does not",
+          "the pulse hook's own Manna read, which still answers from the hook's environment",
+          "a payload that names no session",
           "a session with no hook registered",
           "Codex, whose hooks cannot change its shells' environment"
         ],
-        "claims_under_an_inherited_label": "never carried automatically: every session that shared a label held the same proof. A finished item closes on its landed commits from any session; the operator releases one still in progress (manna abandon) and the session claims it again; the hook lists such claims to a session that continues (resume, compact, clear, fork)"
+        "claims_under_an_inherited_label": "never carried automatically: every session that shared a label held the same proof. A finished item closes on its landed commits from any session; the operator releases one still in progress (manna abandon) and the session claims it again; the hook lists such claims to a session that continues (resume, compact, clear, fork). Reconcile may release one without anyone asking, once every coord record still bound to its proof is dead or stopped"
       },
       "manna_label": "claude-<first 16 alphanumerics of the session id>",
       "coord_agent": "session-<first 12 alphanumerics of the session id>"

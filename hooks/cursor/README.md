@@ -47,7 +47,8 @@ precedence for scripted lanes.
 The conversation id outranks an `AGENT_DO_COORD_SESSION` the Cursor process
 inherited from whatever launched it, and is handed to the shared hook as its
 `session_id` when Cursor's payload carries none, so the hook's own coord call
-writes this conversation's record and never its launcher's. Only a lane with a
+writes this conversation's record, not its launcher's, whenever the payload
+names a conversation or a session. Only a lane with a
 complete explicit Manna pin keeps a coord session it named. See
 `docs/LAUNCH-IDENTITY.md`, "A session that inherits another's variables".
 
