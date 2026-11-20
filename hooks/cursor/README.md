@@ -51,6 +51,12 @@ writes this conversation's record and never its launcher's. Only a lane with a
 complete explicit Manna pin keeps a coord session it named. See
 `docs/LAUNCH-IDENTITY.md`, "A session that inherits another's variables".
 
+Not covered: the environment the adapter returns does not blank an inherited
+`CODEX_THREAD_ID` or `CLAUDE_THREAD_ID`, and Manna reads both before
+`CLAUDE_SESSION_ID`. A Cursor conversation started from a shell that carries
+one is still that thread to Manna in its own commands. Whatever launches
+Cursor must clear the `clear` list in `lib/launch-identity.json`.
+
 ## Upgrade model
 
 The adapters resolve the repo via `AGENT_DO_REPO` or `~/.agent-do/install-path`,
