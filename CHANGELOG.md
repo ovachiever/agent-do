@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A Claude or Cursor session started inside another session's environment is now itself to Manna and coord, not its launcher (mn-5eb799). The session-start hook exports the payload's `session_id` as `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` every time it fires, over any inherited value, blanks an inherited `CODEX_THREAD_ID`, `CLAUDE_THREAD_ID` or half of a Manna pin, and gives its own coord and Manna calls the same answer; the prompt-router and the Cursor adapter do the same. A complete explicit `MANNA_SESSION_ID` plus `MANNA_SESSION_TOKEN` pin still wins for Manna. Before this, thirty Claude sessions in one tmux server shared a single Manna owner and coord agent. A claim made under an inherited label is never carried automatically: finished work closes on its landed commits, the operator releases work in progress (`manna abandon`) for the session to claim again, and the hook lists such claims to a session that continues (resume, compact, clear, fork). Contract and migration: `docs/LAUNCH-IDENTITY.md`.
+
 - `design`: connect HTML-first briefs, optional image direction, frozen baseline/reference assets, linked verbatim-feedback rounds and local interactive prototypes with real browser behavior/state checks. Keep local-only review and explicit owner selection. (Manna: mn-f6b537)
 
 - Design briefs support complete narrative image prompts, frozen PNG/JPEG reference inputs, explicit model pins and verified protected-pixel regions. Reference rounds use the Image API edit endpoint; original model images and preservation receipts remain separate from composed review candidates. (mn-fd9577)

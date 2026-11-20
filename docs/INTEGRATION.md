@@ -304,7 +304,13 @@ SessionStart writes three exports to `CLAUDE_ENV_FILE`, which Claude Code source
 | `AGENT_DO_COORD_SESSION=<session_id>` | Coord identity anchors to the Claude session; every Bash call derives the same agent id, and SessionEnd retires exactly that identity |
 | `CLAUDE_SESSION_ID=<session_id>` | Manna derives a stable private ownership proof under the machine-local key, so separate shell calls and restarted processes recover the same authority without storing a bearer token in the board |
 
-Coord identity and a complete pre-existing Manna identity pair are respected.
+The payload's `session_id` outranks anything the session inherited: both
+exports are written every time the hook fires, and an inherited
+`CODEX_THREAD_ID` or `CLAUDE_THREAD_ID`, which Manna and coord read first, is
+blanked. A session started from another session's shell, or in a tmux server
+whose environment carries one session's id, is therefore itself and not its
+launcher (`docs/LAUNCH-IDENTITY.md`, "A session that inherits another's
+variables"). A complete pre-existing Manna identity pair is respected.
 An incomplete Manna pair is neutralized so derivation can take over. Cursor's
 SessionStart adapter persists its conversation id as `CLAUDE_SESSION_ID`, using
 the same proof path as Claude. An orchestrator that pins one identity per lane

@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""A session started inside another session's environment is itself, not its launcher (mn-5eb799).
+
+A Claude session's shells are named by what the SessionStart hook writes into
+CLAUDE_ENV_FILE, and its hooks by the environment the runtime was launched in.
+Both used to keep an inherited CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION, so
+a session started from another session's shell, or in a tmux server whose
+global environment carried one session's id, acted as that session: one Manna
+owner and one coord agent for all of them. Observed on 2026-11-16 as thirty
+Claude processes under a single label.
+
+Every probe here runs the real hooks against the real manna and coord, in a
+throwaway estate, the way the runtime runs them:
+
+  - a session's hook gets the environment the runtime was launched in, plus
+    CLAUDE_ENV_FILE and the payload on stdin;
+  - a session's shell gets that same launch environment with the env file
+    sourced on top, which is what Claude Code does before every Bash call.
+
+What a session should be is never predicted: Manna is asked, in an environment
+that carries that session's id and nothing else.
+
+  1. inherited CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION: the shell is the
+     payload's session to Manna and to coord; the hook's own coord call writes
+     this session's record and leaves the launcher's as it was
+  2. inherited CODEX_THREAD_ID and CLAUDE_THREAD_ID, which both readers take
+     before CLAUDE_SESSION_ID
+  3. half of an explicit Manna pin, either half
+  4. a complete explicit Manna pin keeps winning in Manna; coord is still the
+     payload's session
+  5. the session the inherited id really names is unchanged
+  6. a second SessionStart (resume, compact) restates the same answer
+  7. the prompt-router's coord call: this session's record and proof, the
+     launcher's record untouched; a record its own shell left with the
+     launcher's proof gets this session's; under Codex the thread stays the
+     Manna identity
+  8. the Cursor adapter: the conversation outranks an inherited coord session,
+     in what it returns and in what the shared hook writes
+  9. the claim transition: a claim made under the inherited label is refused to
+     the session's own identity and left exactly as it was; the hook says so,
+     naming the claim; the operator releases it; the session claims it again
+     and holds it; a finished item closes on its landed commits
+ 10. the notice stays silent for a fresh session, for a payload that does not
+     say the session continues, for a session with nothing inherited, for a
+     pinned lane, and when nothing is claimed under the inherited label
+
+AGENT_DO_HOOKS_UNDER_TEST points the suite at another tree's hooks (the tools
+stay this tree's). Run against a tree without the fix it fails, which is the
+evidence that these probes can tell the two apart.
+
+Nothing here touches the developer's repositories, $HOME, tmux or any session.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HOOKS_TREE = Path(os.environ.get("AGENT_DO_HOOKS_UNDER_TEST") or ROOT).resolve()
+SESSION_START = HOOKS_TREE / "hooks" / "claude" / "agent-do-session-start.sh"
+PROMPT_ROUTER = HOOKS_TREE / "hooks" / "claude" / "agent-do-prompt-router.py"
+CODEX_PROMPT_ROUTER = HOOKS_TREE / "hooks" / "codex" / "agent-do-prompt-router.py"
+CURSOR_SESSION_START = HOOKS_TREE / "hooks" / "cursor" / "agent-do-session-start.py"
+
+_spec = importlib.util.spec_from_file_location("git_integration_fixtures", ROOT / "tests" / "test_git_integration.py")
+assert _spec is not None and _spec.loader is not None
+fx = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(fx)
+
+# Everything that can name a session or a runtime, removed from the suite's own
+# environment before any probe adds back what its case is about. The suite is
+# itself run from inside agent sessions.
+SCRUBBED = [*fx.THREAD_ENV_KEYS, "CLAUDE_ENV_FILE", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENT_DO_HOOK_RUNTIME",
+            "AGENT_DO_REPO", "ANTIGRAVITY_CONVERSATION_ID", "TMUX", "AGENT_DO_COORD_ANCHOR_NAMES"]
+
+PROMPT = "fix the failing test in src/app.txt"
+
+# manna-core refuses an explicit token shorter than this (tools/agent-manna/src/issue.rs, SessionIdentity::from_token).
+MANNA_TOKEN_MIN_CHARS = 32
+# coord keys a named session by the first twelve letters and digits of its id
+# (tools/agent-coord, resolve_identity); checked against coord itself in main().
+COORD_SESSION_ID_CHARS = 12
+# How long a stand-in runtime process lives if a probe never stops it.
+ANCHOR_SECONDS = 600
+
+FAILURES: list[str] = []
+
+
+def check(label: str, condition: bool, detail: str = "") -> None:
+    print(f"  {'ok  ' if condition else 'FAIL'} {label}")
+    if not condition:
+        FAILURES.append(f"{label}: {detail}" if detail else label)
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+class Runtime:
+    """One runtime process: the environment it was launched in, and the env file its SessionStart hook fills for its shells."""
+
+    def __init__(self, base: dict[str, str], root: Path, session_id: str, inherited: dict[str, str] | None = None) -> None:
+        self.session_id = session_id
+        # The runtime process itself, for coord's liveness anchor. Each
+        # launched process is its own, whatever identity it inherited.
+        self.anchor = subprocess.Popen(["sleep", str(ANCHOR_SECONDS)])
+        self.launch_env = dict(base)
+        self.launch_env.update(inherited or {})
+        self.launch_env["AGENT_DO_COORD_PID"] = str(self.anchor.pid)
+        self.launch_env["AGENT_DO_COORD_PID_START"] = fx.lstart(self.anchor.pid)
+        self.env_file = root / f"env-{uuid.uuid4().hex}.sh"
+        self.env_file.write_text("", encoding="utf-8")
+
+    def hook_env(self) -> dict[str, str]:
+        return dict(self.launch_env, CLAUDE_ENV_FILE=str(self.env_file))
+
+    def session_start(self, cwd: Path, source: str | None = "startup") -> subprocess.CompletedProcess[str]:
+        payload = {"cwd": str(cwd), "session_id": self.session_id, "hook_event_name": "SessionStart"}
+        if source is not None:
+            payload["source"] = source
+        return subprocess.run(
+            ["bash", str(SESSION_START)],
+            input=json.dumps(payload),
+            capture_output=True, text=True, check=False, env=self.hook_env(), cwd=str(cwd),
+        )
+
+    def prompt(self, cwd: Path, hook: Path = PROMPT_ROUTER, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(hook)],
+            input=json.dumps({"cwd": str(cwd), "session_id": self.session_id, "prompt": PROMPT, "hook_event_name": "UserPromptSubmit"}),
+            capture_output=True, text=True, check=False, env=dict(self.launch_env, **(extra_env or {})), cwd=str(cwd),
+        )
+
+    def shell(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        """A Bash call of this session: the launch environment with the env file sourced on top."""
+        return subprocess.run(
+            ["bash", "-c", '. "$1"; shift; exec "$@"', "session-shell", str(self.env_file), *[str(a) for a in argv]],
+            capture_output=True, text=True, check=False, env=self.launch_env, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        )
+
+    def shell_json(self, argv: list[str], cwd: Path) -> dict:
+        proc = self.shell([*argv, "--json"], cwd)
+        try:
+            return json.loads(proc.stdout)
+        except ValueError:
+            return {"_exit": proc.returncode, "_stdout": proc.stdout, "_stderr": proc.stderr}
+
+    def manna(self, cwd: Path) -> dict:
+        return self.shell_json([fx.MANNA, "identity"], cwd)
+
+    def coord(self, cwd: Path) -> dict:
+        return self.shell_json([fx.COORD, "whoami"], cwd)
+
+    def stop(self) -> None:
+        self.anchor.kill()
+        self.anchor.wait()
+
+
+def itself(base: dict[str, str], session_id: str, cwd: Path) -> dict:
+    """What Manna says a Claude session with this id is, asked with that id and nothing else."""
+    return fx.manna_json(["identity"], cwd=cwd, env=dict(base, CLAUDE_SESSION_ID=session_id))
+
+
+def coord_agent(session_id: str) -> str:
+    """coord's name for a session it was told by AGENT_DO_COORD_SESSION: read from coord, in a store of its own."""
+    return "session-" + "".join(c for c in session_id if c.isalnum())[:COORD_SESSION_ID_CHARS]
+
+
+def records(estate: fx.Estate) -> dict[str, dict]:
+    store = estate.primary / ".git" / "agent-do" / "coord" / "agents.json"
+    if not store.is_file():
+        return {}
+    payload = json.loads(store.read_text(encoding="utf-8"))
+    agents = payload.get("agents", payload)
+    return {key: value for key, value in agents.items() if isinstance(value, dict)}
+
+
+def settled(record: dict | None) -> dict | None:
+    """A coord record without the fields any reader's presence renews."""
+    if record is None:
+        return None
+    return {k: v for k, v in record.items() if k not in ("last_seen", "lease_expires_at", "updated_at")}
+
+
+def context_of(proc: subprocess.CompletedProcess[str]) -> str:
+    try:
+        return json.loads(proc.stdout)["hookSpecificOutput"]["additionalContext"]
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
+def launcher_with_focus(estate: fx.Estate, base: dict[str, str], root: Path) -> Runtime:
+    """A session in a clean environment that has done some work: its own record, its own focus."""
+    launcher = Runtime(base, root, new_id())
+    started = launcher.session_start(estate.primary)
+    check("launcher: SessionStart exits 0", started.returncode == 0, started.stderr)
+    focus = launcher.shell([fx.COORD, "focus", "set", "the launcher's own goal", "--path", "src"], estate.primary)
+    check("launcher: sets its focus", focus.returncode == 0, focus.stderr or focus.stdout)
+    return launcher
+
+
+def leaked(launcher: Runtime) -> dict[str, str]:
+    """What a shell of the launcher hands to anything started from it."""
+    return {"CLAUDE_SESSION_ID": launcher.session_id, "AGENT_DO_COORD_SESSION": launcher.session_id}
+
+
+def test_inherited_session_is_itself(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "inherit", base, enable=False)
+    launcher = launcher_with_focus(estate, base, root)
+    launcher_record_before = settled(records(estate).get(coord_agent(launcher.session_id)))
+    check("launcher: has a coord record of its own", launcher_record_before is not None, repr(sorted(records(estate))))
+
+    child = Runtime(base, root, new_id(), inherited=leaked(launcher))
+    started = child.session_start(estate.primary)
+    check("child: SessionStart exits 0", started.returncode == 0, started.stderr)
+
+    want = itself(base, child.session_id, estate.primary)
+    launcher_is = itself(base, launcher.session_id, estate.primary)
+    got = child.manna(estate.primary)
+    check("child shell: Manna names the payload's session", got.get("session") == want["session"], repr(got))
+    check("child shell: Manna's proof is the payload session's", got.get("proof") == want["proof"], repr(got))
+    check("child shell: it is not the launcher", got.get("session") != launcher_is["session"] and got.get("proof") != launcher_is["proof"], repr(got))
+    who = child.coord(estate.primary)
+    check("child shell: coord names the payload's session", who.get("agent_id") == coord_agent(child.session_id), repr(who.get("agent_id")))
+    check("child shell: coord binds the payload session's proof", (who.get("manna") or {}).get("proof") == want["proof"], repr(who.get("manna")))
+
+    after = records(estate)
+    check("launcher's coord record is exactly as it was", settled(after.get(coord_agent(launcher.session_id))) == launcher_record_before,
+          repr(settled(after.get(coord_agent(launcher.session_id)))))
+    check("launcher still reads its own focus", "the launcher's own goal" in launcher.shell([fx.COORD, "focus", "show"], estate.primary).stdout)
+
+    # The hook's own coord call, before any shell of the child ran: a second
+    # child whose only coord activity is its SessionStart hook.
+    quiet = Runtime(base, root, new_id(), inherited=leaked(launcher))
+    quiet.session_start(estate.primary)
+    quiet_record = records(estate).get(coord_agent(quiet.session_id))
+    quiet_is = itself(base, quiet.session_id, estate.primary)
+    check("the hook's own coord call writes this session's record", quiet_record is not None, repr(sorted(records(estate))))
+    check("and binds this session's proof on it", ((quiet_record or {}).get("manna") or {}).get("proof") == quiet_is["proof"],
+          repr((quiet_record or {}).get("manna")))
+    check("launcher's coord record is still as it was", settled(records(estate).get(coord_agent(launcher.session_id))) == launcher_record_before)
+
+    # A second SessionStart of the same session: resume and compact fire it.
+    for source in ("resume", "compact"):
+        again = child.session_start(estate.primary, source=source)
+        check(f"child: SessionStart ({source}) exits 0", again.returncode == 0, again.stderr)
+        check(f"child shell after {source}: still the payload's session", child.manna(estate.primary).get("proof") == want["proof"])
+
+    for runtime in (launcher, child, quiet):
+        runtime.stop()
+
+
+def test_thread_variables_and_half_pins(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "threads", base, enable=False)
+    cases = [
+        ("an inherited CODEX_THREAD_ID", {"CODEX_THREAD_ID": new_id()}),
+        ("an inherited CLAUDE_THREAD_ID", {"CLAUDE_THREAD_ID": new_id()}),
+        ("every inherited thread and session variable at once",
+         {"CODEX_THREAD_ID": new_id(), "CLAUDE_THREAD_ID": new_id(), "CLAUDE_SESSION_ID": new_id(), "CLAUDE_AGENT_ID": new_id(),
+          "AGENT_DO_COORD_SESSION": new_id()}),
+        ("the id half of an explicit pin", {"MANNA_SESSION_ID": "stale-lane", "CLAUDE_SESSION_ID": new_id()}),
+        ("the token half of an explicit pin", {"MANNA_SESSION_TOKEN": "t" * MANNA_TOKEN_MIN_CHARS, "CLAUDE_SESSION_ID": new_id()}),
+    ]
+    for label, inherited in cases:
+        child = Runtime(base, root, new_id(), inherited=inherited)
+        started = child.session_start(estate.primary)
+        want = itself(base, child.session_id, estate.primary)
+        got = child.manna(estate.primary)
+        who = child.coord(estate.primary)
+        check(f"{label}: SessionStart exits 0", started.returncode == 0, started.stderr)
+        check(f"{label}: Manna names the payload's session", got.get("session") == want["session"] and got.get("proof") == want["proof"], repr(got))
+        check(f"{label}: coord names the payload's session with its proof",
+              who.get("agent_id") == coord_agent(child.session_id) and (who.get("manna") or {}).get("proof") == want["proof"],
+              repr({"agent_id": who.get("agent_id"), "manna": who.get("manna"), "raw": who if "_exit" in who else None}))
+        child.stop()
+
+
+def test_complete_pin_keeps_winning(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "pinned", base, enable=False)
+    pin = {"MANNA_SESSION_ID": "scripted-lane", "MANNA_SESSION_TOKEN": "p" * MANNA_TOKEN_MIN_CHARS}
+    lane_is = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, **pin))
+    child = Runtime(base, root, new_id(), inherited=dict(pin, CLAUDE_SESSION_ID=new_id(), AGENT_DO_COORD_SESSION=new_id()))
+    started = child.session_start(estate.primary)
+    got = child.manna(estate.primary)
+    who = child.coord(estate.primary)
+    check("complete pin: SessionStart exits 0", started.returncode == 0, started.stderr)
+    check("complete pin: Manna is the pinned lane", got.get("session") == "scripted-lane" and got.get("proof") == lane_is["proof"], repr(got))
+    check("complete pin: the env file leaves both halves alone",
+          "MANNA_SESSION_ID" not in child.env_file.read_text() and "MANNA_SESSION_TOKEN" not in child.env_file.read_text()
+          and "CLAUDE_SESSION_ID" not in child.env_file.read_text(), child.env_file.read_text())
+    check("complete pin: coord is the payload's session", who.get("agent_id") == coord_agent(child.session_id), repr(who.get("agent_id")))
+    check("complete pin: coord binds the lane's proof", (who.get("manna") or {}).get("proof") == lane_is["proof"], repr(who.get("manna")))
+    child.stop()
+
+
+def test_the_named_session_is_unchanged(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "same", base, enable=False)
+    session_id = new_id()
+    want = itself(base, session_id, estate.primary)
+    # Resumed from one of its own shells: what it inherits is its own id.
+    same = Runtime(base, root, session_id, inherited={"CLAUDE_SESSION_ID": session_id, "AGENT_DO_COORD_SESSION": session_id})
+    item = estate.create("its own work")
+    clean = Runtime(base, root, session_id)
+    clean.session_start(estate.primary)
+    claimed = clean.shell([fx.MANNA, "claim", item], estate.primary)
+    check("the named session: claims in a clean launch", claimed.returncode == 0, claimed.stderr or claimed.stdout)
+    started = same.session_start(estate.primary, source="resume")
+    got = same.manna(estate.primary)
+    check("the named session: SessionStart exits 0", started.returncode == 0, started.stderr)
+    check("the named session: same label and proof", got.get("session") == want["session"] and got.get("proof") == want["proof"], repr(got))
+    check("the named session: no identity notice", "Session identity" not in context_of(started), context_of(started))
+    released = same.shell([fx.MANNA, "abandon", item], estate.primary)
+    check("the named session: still moves its own claim", released.returncode == 0, released.stderr or released.stdout)
+    for runtime in (same, clean):
+        runtime.stop()
+
+
+def test_prompt_router_answers_as_the_session(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "router", base, enable=False)
+    launcher = launcher_with_focus(estate, base, root)
+    launcher_record_before = settled(records(estate).get(coord_agent(launcher.session_id)))
+
+    child = Runtime(base, root, new_id(), inherited=leaked(launcher))
+    routed = child.prompt(estate.primary)
+    want = itself(base, child.session_id, estate.primary)
+    record = records(estate).get(coord_agent(child.session_id))
+    check("prompt-router: exits 0", routed.returncode == 0, routed.stderr)
+    check("prompt-router: its coord call writes this session's record", record is not None, repr(sorted(records(estate))))
+    check("prompt-router: and binds this session's proof on it", ((record or {}).get("manna") or {}).get("proof") == want["proof"],
+          repr((record or {}).get("manna")))
+    check("prompt-router: the launcher's record is exactly as it was",
+          settled(records(estate).get(coord_agent(launcher.session_id))) == launcher_record_before,
+          repr(settled(records(estate).get(coord_agent(launcher.session_id)))))
+    check("prompt-router: the launcher's goal is not handed to this session as its own",
+          "the launcher's own goal" not in json.dumps(record or {}), json.dumps(record or {}))
+
+    # A record that already carries the launcher's proof: what a session's
+    # shell wrote while it still answered as its launcher. Its hooks renew the
+    # record at every prompt, and must put the session's own proof on it.
+    stale = Runtime(base, root, new_id())
+    wrote = fx.coord_json(["touch"], cwd=estate.primary,
+                          env=dict(stale.launch_env, AGENT_DO_COORD_SESSION=stale.session_id, CLAUDE_SESSION_ID=launcher.session_id))
+    launcher_is = itself(base, launcher.session_id, estate.primary)
+    stale_is = itself(base, stale.session_id, estate.primary)
+    before = records(estate).get(coord_agent(stale.session_id)) or {}
+    check("a record left with the launcher's proof: it starts that way",
+          wrote.get("agent_id") == coord_agent(stale.session_id) and (before.get("manna") or {}).get("proof") == launcher_is["proof"],
+          repr(before.get("manna")))
+    routed = stale.prompt(estate.primary)
+    after = records(estate).get(coord_agent(stale.session_id)) or {}
+    check("a record left with the launcher's proof: the router's coord call puts this session's proof on it",
+          routed.returncode == 0 and (after.get("manna") or {}).get("proof") == stale_is["proof"]
+          and (after.get("manna") or {}).get("session") == stale_is["session"], repr(after.get("manna")))
+    check("a record left with the launcher's proof: the launcher's own record is still as it was",
+          settled(records(estate).get(coord_agent(launcher.session_id))) == launcher_record_before)
+
+    # Under Codex the same file runs through the Codex adapter, and the thread
+    # id Codex exports is that session's Manna identity. The router names its
+    # coord child after the payload and leaves the thread alone.
+    thread = new_id()
+    codex = Runtime(base, root, new_id(), inherited=dict(leaked(launcher), CODEX_THREAD_ID=thread))
+    codex_is = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, CODEX_THREAD_ID=thread))
+    routed = codex.prompt(estate.primary, hook=CODEX_PROMPT_ROUTER, extra_env={"AGENT_DO_REPO": str(HOOKS_TREE)})
+    record = records(estate).get(coord_agent(codex.session_id))
+    check("prompt-router under Codex: exits 0", routed.returncode == 0, routed.stderr)
+    check("prompt-router under Codex: writes the payload session's record", record is not None, repr(sorted(records(estate))))
+    check("prompt-router under Codex: the thread is still the Manna identity",
+          ((record or {}).get("manna") or {}).get("session") == codex_is["session"]
+          and ((record or {}).get("manna") or {}).get("proof") == codex_is["proof"], repr((record or {}).get("manna")))
+    check("prompt-router under Codex: the launcher's record is exactly as it was",
+          settled(records(estate).get(coord_agent(launcher.session_id))) == launcher_record_before)
+    for runtime in (launcher, child, stale, codex):
+        runtime.stop()
+
+
+def test_cursor_conversation_outranks_inherited_coord_session(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "cursor", base, enable=False)
+    launcher = launcher_with_focus(estate, base, root)
+    launcher_record_before = settled(records(estate).get(coord_agent(launcher.session_id)))
+    conversation = new_id()
+    want = itself(base, conversation, estate.primary)
+    anchor = subprocess.Popen(["sleep", str(ANCHOR_SECONDS)])
+    env = dict(base, **leaked(launcher), AGENT_DO_REPO=str(HOOKS_TREE),
+               AGENT_DO_COORD_PID=str(anchor.pid), AGENT_DO_COORD_PID_START=fx.lstart(anchor.pid))
+    proc = subprocess.run([sys.executable, str(CURSOR_SESSION_START)],
+                          input=json.dumps({"cwd": str(estate.primary), "conversation_id": conversation}),
+                          capture_output=True, text=True, check=False, env=env, cwd=str(estate.primary))
+    check("Cursor: sessionStart exits 0", proc.returncode == 0, proc.stderr)
+    try:
+        returned = json.loads(proc.stdout).get("env", {})
+    except ValueError:
+        returned = {}
+    check("Cursor: returns the conversation as the coord session", returned.get("AGENT_DO_COORD_SESSION") == conversation, repr(returned))
+    check("Cursor: returns the conversation as the Manna derivation input", returned.get("CLAUDE_SESSION_ID") == conversation, repr(returned))
+    record = records(estate).get(coord_agent(conversation))
+    check("Cursor: the shared hook's coord call writes the conversation's record", record is not None, repr(sorted(records(estate))))
+    check("Cursor: and binds the conversation's proof on it", ((record or {}).get("manna") or {}).get("proof") == want["proof"],
+          repr((record or {}).get("manna")))
+    check("Cursor: the launcher's record is exactly as it was",
+          settled(records(estate).get(coord_agent(launcher.session_id))) == launcher_record_before)
+
+    # A lane somebody pinned on purpose keeps the coord session it named.
+    lane = dict(base, AGENT_DO_REPO=str(HOOKS_TREE), MANNA_SESSION_ID="scripted-lane", MANNA_SESSION_TOKEN="p" * MANNA_TOKEN_MIN_CHARS,
+                AGENT_DO_COORD_SESSION="scripted-lane-coord", AGENT_DO_COORD_PID=str(anchor.pid), AGENT_DO_COORD_PID_START=fx.lstart(anchor.pid))
+    proc = subprocess.run([sys.executable, str(CURSOR_SESSION_START)],
+                          input=json.dumps({"cwd": str(estate.primary), "conversation_id": new_id()}),
+                          capture_output=True, text=True, check=False, env=lane, cwd=str(estate.primary))
+    try:
+        returned = json.loads(proc.stdout).get("env", {})
+    except ValueError:
+        returned = {}
+    check("Cursor, complete pin: the lane keeps its pin and the coord session it named",
+          returned.get("MANNA_SESSION_ID") == "scripted-lane" and returned.get("AGENT_DO_COORD_SESSION") == "scripted-lane-coord"
+          and "CLAUDE_SESSION_ID" not in returned, repr(returned))
+    anchor.kill()
+    anchor.wait()
+    launcher.stop()
+
+
+def test_claim_transition(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "transition", base, enable=False)
+    launcher_id = new_id()
+    launcher_is = itself(base, launcher_id, estate.primary)
+    in_progress = estate.create("work still under way")
+    finished = estate.create("work already landed")
+    untouched = estate.create("somebody else's work")
+
+    # Before the fix: a session whose shells answered as the launcher. Its
+    # claims are made exactly as they were made then, under the inherited id.
+    before_fix_env = dict(base, CLAUDE_SESSION_ID=launcher_id, AGENT_DO_COORD_SESSION=launcher_id)
+    for item in (in_progress, finished):
+        claimed = fx.manna(["claim", item], cwd=estate.primary, env=before_fix_env)
+        check(f"before: {item} is claimed under the inherited label", claimed.returncode == 0, claimed.stderr or claimed.stdout)
+    other = fx.Session(base, "another-lane")
+    estate.claim(untouched, other)
+    fx.commit(estate.primary, finished, "src/app.txt", "app v2\n", "feat: the finished work")
+    row_before = estate.row(in_progress)
+    check("before: the claim carries the inherited label and its proof",
+          row_before.get("claimed_by") == launcher_is["session"] and row_before.get("claim_token_hash") == launcher_is["proof"], repr(row_before))
+
+    # The same session's next SessionStart, with the fix: compaction fires it.
+    session = Runtime(base, root, new_id(), inherited={"CLAUDE_SESSION_ID": launcher_id, "AGENT_DO_COORD_SESSION": launcher_id})
+    started = session.session_start(estate.primary, source="compact")
+    own = itself(base, session.session_id, estate.primary)
+    check("transition: SessionStart exits 0", started.returncode == 0, started.stderr)
+    check("transition: the shell answers as the session itself", session.manna(estate.primary).get("proof") == own["proof"])
+
+    notice = context_of(started)
+    check("transition: the hook says the identity changed", "## Session identity: this session answers as itself" in notice, notice)
+    check("transition: it names both labels", launcher_is["session"] in notice and own["session"] in notice, notice)
+    check("transition: it lists the claims under the inherited label", in_progress in notice and finished in notice, notice)
+    section = notice.split("## Session identity: this session answers as itself", 1)[-1]
+    check("transition: it lists no claim held under another label", untouched not in section, section)
+    check("transition: it names the operator's release and the evidence close",
+          "agent-do manna abandon" in section and "agent-do manna done" in section, section)
+
+    for verb in ("abandon", "done"):
+        refused = session.shell([fx.MANNA, verb, in_progress], estate.primary)
+        check(f"transition: `{verb}` on the in-progress claim is refused to the session's own identity", refused.returncode != 0,
+              refused.stdout)
+    check("transition: the refused claim is exactly as it was", estate.row(in_progress) == row_before, repr(estate.row(in_progress)))
+    stolen = session.shell([fx.MANNA, "claim", in_progress], estate.primary)
+    check("transition: claiming over the inherited label is refused too", stolen.returncode != 0 and estate.row(in_progress) == row_before,
+          stolen.stdout)
+
+    # A finished item needs nobody's proof: its landed commits close it.
+    closed = session.shell([fx.MANNA, "done", finished], estate.primary)
+    check("transition: the finished item closes on its landed commits", closed.returncode == 0 and estate.row(finished).get("status") == "done",
+          closed.stderr or closed.stdout)
+    check("transition: and says the authority was evidence", "evidence" in closed.stdout, closed.stdout)
+
+    # The operator releases what nobody can present any more.
+    released = fx.operator_manna(["abandon", in_progress], cwd=estate.primary, env=base)
+    row = estate.row(in_progress)
+    check("operator: releases the claim from a terminal", released.returncode == 0, released.stderr or released.stdout)
+    check("operator: the item is open and unclaimed", row.get("status") == "open" and not row.get("claimed_by"), repr(row))
+
+    reclaimed = session.shell([fx.MANNA, "claim", in_progress], estate.primary)
+    row = estate.row(in_progress)
+    check("session: claims it again as itself", reclaimed.returncode == 0, reclaimed.stderr or reclaimed.stdout)
+    check("session: the claim carries its own label and proof",
+          row.get("claimed_by") == own["session"] and row.get("claim_token_hash") == own["proof"], repr(row))
+    again = session.session_start(estate.primary, source="compact")
+    check("session: still holds it after another SessionStart", session.shell([fx.MANNA, "abandon", in_progress], estate.primary).returncode == 0)
+    check("session: the notice is gone once nothing is claimed under the inherited label",
+          "Session identity" not in context_of(again), context_of(again))
+    check("the other lane's claim was never touched", estate.row(untouched).get("claimed_by") == "another-lane", repr(estate.row(untouched)))
+    session.stop()
+
+
+def test_notice_is_silent_where_nothing_changed(root: Path, base: dict[str, str]) -> None:
+    estate = fx.Estate(root, "silent", base, enable=False)
+    launcher_id = new_id()
+    item = estate.create("the launcher's own work")
+    claimed = fx.manna(["claim", item], cwd=estate.primary, env=dict(base, CLAUDE_SESSION_ID=launcher_id))
+    check("silent: the launcher holds a claim", claimed.returncode == 0, claimed.stderr or claimed.stdout)
+    inherited = {"CLAUDE_SESSION_ID": launcher_id, "AGENT_DO_COORD_SESSION": launcher_id}
+
+    fresh = Runtime(base, root, new_id(), inherited=inherited)
+    check("a fresh session is told nothing: it has claimed nothing under any name",
+          "Session identity" not in context_of(fresh.session_start(estate.primary, source="startup")))
+    for source in ("resume", "compact", "clear", "fork"):
+        check(f"a continuing one ({source}) is told, while the launcher's claim stands",
+              item in context_of(fresh.session_start(estate.primary, source=source)))
+    check("a payload that does not say whether the session continues is not taken for a continuation",
+          "Session identity" not in context_of(fresh.session_start(estate.primary, source=None)))
+
+    clean = Runtime(base, root, new_id())
+    check("a session with nothing inherited is told nothing",
+          "Session identity" not in context_of(clean.session_start(estate.primary, source="resume")))
+
+    empty = fx.Estate(root, "silent-empty", base, enable=False)
+    check("nothing claimed under the inherited label: nothing is said",
+          "Session identity" not in context_of(fresh.session_start(empty.primary, source="resume")))
+
+    pinned = Runtime(base, root, new_id(), inherited=dict(inherited, MANNA_SESSION_ID="scripted-lane", MANNA_SESSION_TOKEN="p" * MANNA_TOKEN_MIN_CHARS))
+    check("a pinned lane is told nothing: its identity did not change",
+          "Session identity" not in context_of(pinned.session_start(estate.primary, source="resume")))
+    for runtime in (fresh, clean, pinned):
+        runtime.stop()
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        base = {k: v for k, v in os.environ.items() if k not in SCRUBBED}
+        home = root / "home"
+        home.mkdir()
+        base.update({
+            "HOME": str(home),
+            "AGENT_DO_HOME": str(root / "agent-do-home"),
+            # The hooks resolve the dispatcher from PATH first: the tree whose
+            # hooks are under test, never an installed checkout.
+            "PATH": f"{HOOKS_TREE}{os.pathsep}{os.environ.get('PATH', '')}",
+            "AGENT_DO_TELEMETRY_SUPPRESS": "1",
+            "AGENT_DO_HOOK_AI": "off",
+            "AGENT_DO_SUGGEST_AI": "off",
+            "AGENT_DO_ZPC_INJECT": "0",
+            "AGENT_DO_ZPC_AUTOINIT": "0",
+            "AGENT_DO_BOOTSTRAP_PROMPT_MODE": "disabled",
+            "AGENT_DO_COORD_ISOLATION_NUDGE": "0",
+            "MANNA_OPERATOR": "0",
+            "TMUX_TMPDIR": str(root / "tmux"),
+        })
+        (root / "tmux").mkdir()
+
+        # coord's own name for a named session, read from coord once, so the
+        # width above is a measurement and not a memory.
+        probe = fx.Estate(root, "probe", base, enable=False)
+        probe_id = new_id()
+        named = fx.coord_json(["whoami"], cwd=probe.primary, env=dict(base, AGENT_DO_COORD_SESSION=probe_id))
+        fx.require(named["agent_id"] == coord_agent(probe_id), f"coord names a session {named['agent_id']}, this suite expected {coord_agent(probe_id)}")
+
+        print(f"hooks under test: {HOOKS_TREE}")
+        scenarios = [
+            test_inherited_session_is_itself,
+            test_thread_variables_and_half_pins,
+            test_complete_pin_keeps_winning,
+            test_the_named_session_is_unchanged,
+            test_prompt_router_answers_as_the_session,
+            test_cursor_conversation_outranks_inherited_coord_session,
+            test_claim_transition,
+            test_notice_is_silent_where_nothing_changed,
+        ]
+        chosen = sys.argv[1:]
+        for scenario in scenarios:
+            if chosen and scenario.__name__ not in chosen:
+                continue
+            print(f"{scenario.__name__}:")
+            scenario(root, base)
+
+    if FAILURES:
+        print(f"\n{len(FAILURES)} check(s) failed:")
+        for failure in FAILURES:
+            print(f"  - {failure}")
+        sys.exit(1)
+    print("session identity inheritance tests passed")
+
+
+if __name__ == "__main__":
+    main()

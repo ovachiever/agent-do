@@ -48,7 +48,7 @@
     {
       "name": "CLAUDE_SESSION_ID",
       "read_by": "manna, coord",
-      "why": "exported by the Claude and Cursor session-start hooks; the Claude hook leaves an inherited value in place"
+      "why": "exported by the Claude and Cursor session-start hooks from their payload, over an inherited value; a session with no hook registered still reads what it inherited"
     },
     {
       "name": "CLAUDE_AGENT_ID",
@@ -58,7 +58,7 @@
     {
       "name": "AGENT_DO_COORD_SESSION",
       "read_by": "coord",
-      "why": "explicit coord session pin; the Claude session-start hook leaves an inherited value in place"
+      "why": "coord session pin; the Claude and Cursor session-start hooks replace an inherited value with their payload's session, and Codex, which has no such channel, still reads it in its commands"
     },
     {
       "name": "AGENT_DO_COORD_PID",
@@ -101,7 +101,26 @@
     "claude": {
       "executable": "claude",
       "session": "the SessionStart hook payload's session_id",
-      "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE, each only when unset",
+      "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE from the payload's session_id, every time it fires",
+      "inherited": {
+        "rule": "the payload's session_id outranks every inherited value, for the session's shells and for the hooks' own coord and manna calls (mn-5eb799)",
+        "replaced": [
+          "CLAUDE_SESSION_ID",
+          "AGENT_DO_COORD_SESSION"
+        ],
+        "blanked_when_present": [
+          "CODEX_THREAD_ID",
+          "CLAUDE_THREAD_ID",
+          "MANNA_SESSION_ID or MANNA_SESSION_TOKEN when the other half is missing"
+        ],
+        "kept": "a complete explicit pin, MANNA_SESSION_ID with MANNA_SESSION_TOKEN: Manna is that lane; coord is still the payload's session",
+        "not_reached": [
+          "AGENT_DO_COORD_PID and AGENT_DO_COORD_PID_START",
+          "a session with no hook registered",
+          "Codex, whose hooks cannot change its shells' environment"
+        ],
+        "claims_under_an_inherited_label": "never carried automatically: every session that shared a label held the same proof. A finished item closes on its landed commits from any session; the operator releases one still in progress (manna abandon) and the session claims it again; the hook lists such claims to a session that continues (resume, compact, clear, fork)"
+      },
       "manna_label": "claude-<first 16 alphanumerics of the session id>",
       "coord_agent": "session-<first 12 alphanumerics of the session id>"
     },

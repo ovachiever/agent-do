@@ -597,7 +597,7 @@ Every Claude hook is advisory: they inject context or run cleanup, and never blo
 Resolves agent-do (PATH → `~/.local/bin` symlink → breadcrumb → script-relative repo fallback for bare checkouts), then:
 
 - **PATH**: appends an export line to `CLAUDE_ENV_FILE` so every Bash call finds `agent-do`
-- **Identity pins**: exports `AGENT_DO_COORD_SESSION` and `CLAUDE_SESSION_ID` into `CLAUDE_ENV_FILE`. Manna derives the private ownership proof from the stable host session id under a mode-0600 machine-local key, so process restarts recover the same authority without storing a bearer token in the board. Cursor's adapter persists its conversation id through the same derivation input. Complete explicit `MANNA_SESSION_ID` plus `MANNA_SESSION_TOKEN` pins still win for scripted lanes
+- **Identity pins**: exports `AGENT_DO_COORD_SESSION` and `CLAUDE_SESSION_ID` into `CLAUDE_ENV_FILE` from the payload's `session_id`, every time it fires and over any inherited value (an inherited `CODEX_THREAD_ID`, `CLAUDE_THREAD_ID` or half pin is blanked), so a session started inside another session's environment is itself (mn-5eb799). Manna derives the private ownership proof from the stable host session id under a mode-0600 machine-local key, so process restarts recover the same authority without storing a bearer token in the board. Cursor's adapter persists its conversation id through the same derivation input. Complete explicit `MANNA_SESSION_ID` plus `MANNA_SESSION_TOKEN` pins still win for scripted lanes
 - **Injected context sections**, each independently gated:
   - the tooling reminder (prefer agent-do over raw CLI; discovery commands)
   - project-scoped tooling (`suggest --project`, 3s bound): top likely tools with readiness fixes
@@ -609,7 +609,7 @@ Resolves agent-do (PATH → `~/.local/bin` symlink → breadcrumb → script-rel
 
 Subprocess calls run under `bounded_run`, a perl wrapper that sets a process group and SIGKILLs the whole group on alarm expiry, so a wedged spawn degrades to a missing section instead of eating the hook's registered 10s timeout.
 
-Both Claude hooks that read coord (`agent-do-session-start.sh`, `agent-do-prompt-router.py`) pin `AGENT_DO_COORD_SESSION` to the payload's `session_id` for their coord spawns, so they read as the same identity the shell was given through `CLAUDE_ENV_FILE`; a shell acknowledgment therefore quiets the hook (mn-812cd9).
+Both Claude hooks that read coord (`agent-do-session-start.sh`, `agent-do-prompt-router.py`) pin `AGENT_DO_COORD_SESSION` to the payload's `session_id` for their coord spawns, so they read as the same identity the shell was given through `CLAUDE_ENV_FILE`; a shell acknowledgment therefore quiets the hook (mn-812cd9). The pin replaces an inherited value and carries the Manna identity with it (`CLAUDE_SESSION_ID` from the payload, unless a complete explicit Manna pin is present), because a hook process runs in the environment the runtime was launched in: left alone, it touched the launcher's coord record and bound the launcher's proof onto this session's (mn-5eb799). Under Codex, whose adapter runs the same router, only the coord session is taken from the payload.
 
 ### UserPromptSubmit (`hooks/claude/agent-do-prompt-router.py`)
 

@@ -10,7 +10,7 @@ Version 2 replaces `launch-identity/1`, the first submission of `mn-9c9959`, whi
 
 | Runtime | Executable | The session is | It reaches agent-do through |
 |---|---|---|---|
-| Claude Code | `claude` | the hook payload's `session_id` | the environment: the session-start hook exports `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` |
+| Claude Code | `claude` | the hook payload's `session_id` | the environment: the session-start hook exports `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` from the payload, over anything inherited |
 | Codex | `codex` | the thread id | the environment: Codex exports `CODEX_THREAD_ID` to every shell |
 | Antigravity CLI | `agy` | the conversation the `agy` process is running | the process tree: the conversation is bound to the `agy` process, and calls beneath it resolve it by ancestry |
 
@@ -43,6 +43,42 @@ Manna derives the ownership proof the same way for all three: an HMAC of the run
 6. **Expect a session that starts a subagent to lose its identity.** One `agy` process is one agent-do session. From the first hook event of a second conversation in that process, a subagent's included, nobody beneath the process is identified until the first conversation is resumed in a process of its own (step 5). A worker that must keep its claims does not start subagents, and a launcher that sees `conflict` resumes the conversation. Why is in [One process, one conversation](#one-process-one-conversation).
 
 A launcher that wants a scripted lane with a fixed identity sets `MANNA_SESSION_ID` and a secret `MANNA_SESSION_TOKEN` on purpose. That pair is a bearer credential under every runtime: whoever holds both is that session. It is on the `clear` list for exactly that reason. Beneath `agy`, coord names such a lane by its proof and not by `AGENT_DO_COORD_SESSION`; see [Manna and coord must agree on the contract](#manna-and-coord-must-agree-on-the-contract).
+
+## A session that inherits another's variables
+
+Clearing at launch is the launcher's half. This is the session's half, for the runtimes whose hooks can do it (`mn-5eb799`).
+
+A session started from another session's shell inherits that shell's `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION`. A tmux server started from one does worse: it hands them to every pane it ever opens. The Claude session-start hook used to export the payload's `session_id` only where a variable was unset, so each such session acted as its launcher. On 2026-11-16 thirty Claude processes on one machine were a single Manna owner and a single coord agent: any of them could move another's claim, and one's focus overwrote another's.
+
+**The payload names the session, and it outranks what was inherited.**
+
+| Where | What happens with an inherited value |
+|---|---|
+| Claude's `SessionStart` hook, for the session's shells (`CLAUDE_ENV_FILE`) | `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` are written from the payload every time. An inherited `CODEX_THREAD_ID` or `CLAUDE_THREAD_ID`, which Manna and coord read first, is blanked. So is one half of an explicit Manna pin. Blank counts as unset in both readers |
+| The same hook's own coord and Manna calls | the same answer. A hook process inherits Claude Code's own environment, and what `CLAUDE_ENV_FILE` holds is run before the session's Bash commands, not handed to hooks (observed 2026-10-30, `mn-812cd9`), so the hook renames its own process |
+| Claude's `UserPromptSubmit` router, for its coord call | the same answer. Under Codex, which runs the same file through its adapter, only the coord session is taken from the payload: the thread id Codex exports stays that session's Manna identity |
+| The Cursor adapter | the conversation id is returned as the coord session and the Manna derivation input, and handed to the shared hook as its `session_id` |
+| Coord's pulse and stop hooks | already named the session from the payload |
+
+**One thing still outranks the payload, for Manna:** a complete explicit pin, `MANNA_SESSION_ID` together with `MANNA_SESSION_TOKEN`. Under Claude the coord session is the payload's all the same, as it already was for the pulse and stop hooks. Under Cursor a pinned lane keeps the coord session it named, or takes its pinned id.
+
+**What a hook cannot reach.** Codex gives a hook no way to change its shells' environment, so a Codex session started inside a Claude session's environment still reads the inherited `AGENT_DO_COORD_SESSION` in its own commands and is that Claude session to coord (to Manna it is its own thread). An inherited `AGENT_DO_COORD_PID` still ties a child's liveness to its launcher's process. A session with no hook registered is renamed by nothing. Clearing at launch covers all three.
+
+### Claims made under an inherited label
+
+A session that ran under an inherited label may have claimed work under it. The first `SessionStart` after this change gives its shells their own identity, and resume, compaction, clear and fork all fire that hook. From then on the claim is held by a proof the session no longer presents.
+
+Nothing carries such a claim automatically, on purpose. Every session that shared the label held the same proof, so nothing on the board or in a hook can tell which of them made a claim, and handing it to whichever asks first would be the same defect in a new place. Three supported ways remain, and none of them is a session setting the inherited id itself:
+
+1. **Finished work closes on its commits.** `agent-do manna done <id>` closes from any session once a commit carrying `Manna: <id>` has landed.
+2. **The operator releases work still in progress.** From the operator's own terminal: `agent-do manna abandon <id>`. The session then runs `agent-do manna claim <id>` and holds it under its own proof.
+3. **The operator closes it**: `agent-do manna done <id>` from that terminal.
+
+The session is told at the moment it matters. When a continuing session (its payload says resume, compact, clear or fork) has an inherited `CLAUDE_SESSION_ID` naming someone else, and the board in its directory holds in-progress claims under that label, the hook lists them with both labels and the two steps above. A fresh session is told nothing: it has claimed nothing under any name. Neither is one whose payload does not say it continues (the Cursor adapter's).
+
+Coord has nothing to carry. A session's own record starts at its first call under its own name; a focus or path claim left on the shared record stays there until its lease runs out. A drop addressed to an item is matched by the board's proof, so after a release and a new claim coord's rule for a replaced claimant applies: the drop is marked stale and is not forwarded.
+
+Before this lands on a machine, count who it changes: a `claude` process is affected only when its own environment (not its shells') carries one of these variables, because that is what it was launched with. On Studio on 2026-11-20 none of 31 did.
 
 ## Antigravity in detail
 
@@ -138,7 +174,7 @@ Registering a hook signs nobody in and starts nothing. `agy` uses its own sign-i
 - **Not per-subagent, and not beside one.** A subagent's conversation is never bound, and a session cannot keep its own identity while it hosts one: beneath one `agy` process their commands cannot be told apart, so from the subagent's first hook event neither is identified. Telling them apart would take a credential handed to each command by the hook (Antigravity's `PreToolUse` can rewrite a command's arguments); that is not built (`mn-77b683`).
 - **Not proof against a hook that never arrives.** The mark that withdraws identity is a file Manna writes when the hook delivers the second conversation's event. A hooks entry trimmed to fewer events than the installer registers, a hook that cannot start, or a store that can be read and not written leaves a hosted conversation unmarked, and the hook's trace (`AGENT_DO_ANTIGRAVITY_HOOK_LOG`) is where that shows. Three events deliver it before a subagent's first command, and one more before each later command, so one lost delivery is made up by the next.
 - **Not the desktop app, and not other platforms.** Only a process named `agy` running the signed Antigravity CLI is recognized, and code identity is read on macOS only.
-- **Not a fix for sessions already running.** A Claude session that inherited another session's `CLAUDE_SESSION_ID` keeps it until a launcher clears the variable; the Claude session-start hook still leaves an inherited value in place (`mn-5eb799`).
+- **Not a second line of defense for every runtime.** A Claude or Cursor session that inherits another session's identity variables is itself anyway, from its first hook: see [A session that inherits another's variables](#a-session-that-inherits-anothers-variables). Codex has no channel for a hook to change its shells' environment, and a session whose hooks are not registered has no hook at all. For those, clearing at launch is the only thing that keeps a child from acting as its launcher.
 - **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record. Two coord writes identify nobody under any runtime, by design of their callers, and take the session they act on from their input: an explicit pulse (`pulse record --session`) and the doorbell (`bell check --from-hook`). A command beneath `agy` can use them as any other process can (`mn-748917`).
 
 ## What version 2 corrected

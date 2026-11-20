@@ -46,6 +46,11 @@ def main() -> None:
         hook = root / "hooks" / "claude" / "agent-do-prompt-router.py"
         if hook.exists():
             sys.path.insert(0, str(root / "lib"))
+            # The shared router names its coord and Manna children after the
+            # session in the payload, and what that means depends on the
+            # runtime: under Codex the thread id Codex itself exports stays
+            # the Manna identity (mn-5eb799).
+            os.environ["AGENT_DO_HOOK_RUNTIME"] = "codex"
             runpy.run_path(str(hook), run_name="__main__")
             return
 

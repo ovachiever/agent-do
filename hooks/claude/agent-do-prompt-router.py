@@ -742,6 +742,58 @@ def resolve_coord_invocation() -> list[str] | None:
     return [agent_do, "coord"] if agent_do else None
 
 
+def hook_runtime() -> str:
+    """The runtime whose adapter started this hook.
+
+    The Codex and Cursor adapters run this file and say so in
+    AGENT_DO_HOOK_RUNTIME. Claude Code runs it directly and says nothing.
+    """
+    return os.environ.get("AGENT_DO_HOOK_RUNTIME", "").strip().lower() or "claude"
+
+
+def session_environment(session_id: str | None) -> dict:
+    """This hook's environment, answering as the session its payload names.
+
+    A hook process is started by the runtime, in the environment the runtime
+    itself was launched in. Nothing the session-start hook wrote into
+    CLAUDE_ENV_FILE for the session's shells reaches it. Two things follow.
+    Without a pin, coord would mint a second identity for the same session and
+    the shell's acknowledgments would never reach it (mn-812cd9). And whatever
+    the launcher left behind (a tmux server's global environment, the shell of
+    the session that started this one) names the launcher: kept, it made this
+    hook touch the launcher's coord record and bind the launcher's Manna proof
+    onto this session's, so a session read as a second writer beside itself
+    (mn-5eb799).
+
+    So the payload's session_id outranks every inherited value, exactly as in
+    agent-do-session-start.sh, which writes the same answer for the shells.
+    One thing still outranks it, for Manna only: a complete explicit pin,
+    MANNA_SESSION_ID together with MANNA_SESSION_TOKEN.
+    """
+    env = os.environ.copy()
+    if not isinstance(session_id, str) or not session_id.strip():
+        return env
+    env["AGENT_DO_COORD_SESSION"] = session_id
+    if hook_runtime() == "codex":
+        # Codex names its own thread in CODEX_THREAD_ID, which Manna reads
+        # first and which is not this hook's to replace: writing a Claude
+        # identity here would bind a `claude-` proof onto a Codex record.
+        return env
+    pin_is_complete = bool(env.get("MANNA_SESSION_ID", "").strip()) and bool(
+        env.get("MANNA_SESSION_TOKEN", "").strip()
+    )
+    if pin_is_complete:
+        return env
+    # Half of an explicit pair is a leftover, and the two thread variables are
+    # read before CLAUDE_SESSION_ID by Manna and by coord. Blank counts as
+    # unset in both.
+    for leftover in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN", "CODEX_THREAD_ID", "CLAUDE_THREAD_ID"):
+        if env.get(leftover, "").strip():
+            env[leftover] = ""
+    env["CLAUDE_SESSION_ID"] = session_id
+    return env
+
+
 def load_coord_state(cwd: str | None, session_id: str | None = None) -> dict:
     state = {"active_peers": [], "peer_counts": {}, "focus_goal": "", "interrupts": []}
     if not cwd:
@@ -750,15 +802,8 @@ def load_coord_state(cwd: str | None, session_id: str | None = None) -> dict:
     if not coord:
         return state
 
-    hook_env = os.environ.copy()
+    hook_env = session_environment(session_id)
     hook_env["AGENT_DO_TELEMETRY_SUPPRESS"] = "1"
-    # The hook process does not inherit the exports the session-start hook
-    # wrote into CLAUDE_ENV_FILE for the shell, so without this pin coord
-    # would mint a second identity for the same session and the shell's
-    # acknowledgments would never reach it (mn-812cd9). The payload's
-    # session_id is the same anchor the shell's AGENT_DO_COORD_SESSION holds.
-    if isinstance(session_id, str) and session_id and not hook_env.get("AGENT_DO_COORD_SESSION"):
-        hook_env["AGENT_DO_COORD_SESSION"] = session_id
 
     # Hard per-call budget: the hook itself gets 5s from Claude Code, and a
     # slow or wedged agent-do spawn must degrade to "no coord context", not

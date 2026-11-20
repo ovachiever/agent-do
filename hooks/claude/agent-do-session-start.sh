@@ -50,29 +50,70 @@ if [ -n "$AGENT_DO_DIR" ] && [ -n "$CLAUDE_ENV_FILE" ]; then
     echo "export PATH=\"$AGENT_DO_DIR:\$PATH\"" >> "$CLAUDE_ENV_FILE"
 fi
 
-# --- Pin coord + stable host identity to this Claude session ---
-# Every Bash call then derives the same coord agent identity, and the
-# SessionEnd hook can retire exactly that identity via the same session_id.
-# Manna derives its private proof from the stable host id under a machine-local
-# key, so separate shell invocations and process restarts recover one owner.
+# --- Name this session: the hook payload decides, never the environment ---
+# The payload's session_id is the session that fired this hook. Anything the
+# launching environment left behind names somebody else: a tmux server whose
+# global environment carries one session's id hands it to every pane, and a
+# session started from another session's shell inherits that shell's exports.
+# Left in place, the inherited value made every such session one Manna owner
+# and one coord agent (mn-5eb799: thirty sessions under a single label). So
+# the payload outranks whatever was inherited. One thing still outranks the
+# payload, for Manna only: a complete explicit pin, MANNA_SESSION_ID together
+# with MANNA_SESSION_TOKEN (scripted lanes).
+#
+# Two environments carry the answer and must agree:
+#   - CLAUDE_ENV_FILE, sourced before every Bash call of the session;
+#   - this hook's own process, whose coord and manna children would otherwise
+#     bind the inherited identity onto this session's record. The hook
+#     process never sees CLAUDE_ENV_FILE.
+#
+# Manna derives its private proof from CLAUDE_SESSION_ID under the machine-local
+# key (~/.agent-do/manna/session-identity.key), so separate shell invocations
+# and process restarts recover one owner (mn-ba8db6). A random
+# MANNA_SESSION_TOKEN died with the process and wedged mid-work claims.
 SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // ""')
-if [ -n "$SESSION_ID" ] && [ -z "${AGENT_DO_COORD_SESSION:-}" ] && [ -n "$CLAUDE_ENV_FILE" ]; then
-    echo "export AGENT_DO_COORD_SESSION=\"$SESSION_ID\"" >> "$CLAUDE_ENV_FILE"
+SESSION_SOURCE=$(echo "$INPUT" | jq -r '.source // ""')
+# What this process was started with, before anything below replaces it: the
+# identity notice further down needs to know whose name the session's shells
+# may have been using until now.
+INHERITED_CLAUDE_SESSION_ID="${CLAUDE_SESSION_ID:-}"
+# Complete as manna-core reads it: both halves present after trimming.
+MANNA_PIN_IS_COMPLETE=0
+INHERITED_MANNA_ID="${MANNA_SESSION_ID:-}"
+INHERITED_MANNA_TOKEN="${MANNA_SESSION_TOKEN:-}"
+if [ -n "${INHERITED_MANNA_ID//[[:space:]]/}" ] && [ -n "${INHERITED_MANNA_TOKEN//[[:space:]]/}" ]; then
+    MANNA_PIN_IS_COMPLETE=1
 fi
-# Manna ownership rides a machine-key derived identity: manna-core derives
-# the proof from CLAUDE_SESSION_ID under ~/.agent-do/manna/session-identity.key,
-# so a restarted process re-derives the same proof and keeps lifecycle
-# authority over its claims (mn-ba8db6). A random MANNA_SESSION_TOKEN died
-# with the process and wedged mid-work claims. Explicit MANNA_SESSION_ID +
-# MANNA_SESSION_TOKEN pins (scripted lanes) still take priority when present.
-if [ -n "$SESSION_ID" ] && [ -n "$CLAUDE_ENV_FILE" ] && [ -z "${MANNA_SESSION_TOKEN:-}" ]; then
-    if [ -n "${MANNA_SESSION_ID:-}" ]; then
-        # Neutralize a stale half-pinned pair; manna treats empty as unset
-        # and falls through to the derived identity.
-        echo 'export MANNA_SESSION_ID=""' >> "$CLAUDE_ENV_FILE"
+unset INHERITED_MANNA_ID INHERITED_MANNA_TOKEN
+
+# session_export NAME VALUE: set NAME for this hook's children and for every
+# shell the session opens. A later line in CLAUDE_ENV_FILE wins, so a second
+# SessionStart (resume, compact, clear) restates the same answer.
+session_export() {
+    export "$1=$2"
+    if [ -n "$CLAUDE_ENV_FILE" ]; then
+        printf 'export %s="%s"\n' "$1" "$2" >> "$CLAUDE_ENV_FILE"
     fi
-    if [ -z "${CLAUDE_SESSION_ID:-}" ]; then
-        echo "export CLAUDE_SESSION_ID=\"$SESSION_ID\"" >> "$CLAUDE_ENV_FILE"
+}
+
+if [ -n "$SESSION_ID" ]; then
+    # Coord: every Bash call derives the same agent, and the SessionEnd hook
+    # retires exactly that one from the same session_id.
+    session_export AGENT_DO_COORD_SESSION "$SESSION_ID"
+
+    if [ "$MANNA_PIN_IS_COMPLETE" -eq 0 ]; then
+        # Half of an explicit pair is a leftover, not a pin: Manna would refuse
+        # every mutation on it. Blank counts as unset there.
+        [ -n "${MANNA_SESSION_ID:-}" ] && session_export MANNA_SESSION_ID ""
+        [ -n "${MANNA_SESSION_TOKEN:-}" ] && session_export MANNA_SESSION_TOKEN ""
+        # Manna and coord both read these before CLAUDE_SESSION_ID. Claude
+        # Code sets neither for its shells, so a value here came from the
+        # launcher and names the launcher's thread (a Claude session started
+        # from a Codex shell would otherwise act as that Codex thread). Blank
+        # counts as unset in both readers.
+        [ -n "${CODEX_THREAD_ID:-}" ] && session_export CODEX_THREAD_ID ""
+        [ -n "${CLAUDE_THREAD_ID:-}" ] && session_export CLAUDE_THREAD_ID ""
+        session_export CLAUDE_SESSION_ID "$SESSION_ID"
     fi
 fi
 
@@ -293,13 +334,12 @@ append_coord_context() {
     # it: a wedged coord must degrade to "no coord context", never hold the
     # hook's budget open.
     coord_scratch=$(mktemp -d "${TMPDIR:-/tmp}/agent-do-session-coord.XXXXXX" 2>/dev/null) || return 0
-    # The same anchor this hook pinned into CLAUDE_ENV_FILE for the shell:
-    # the hook process itself never sees that file, so without the pin coord
-    # would read as a second identity and the shell's acknowledgments would
-    # not quiet what this hook shows (mn-812cd9).
-    if [ -n "$SESSION_ID" ] && [ -z "${AGENT_DO_COORD_SESSION:-}" ]; then
-        export AGENT_DO_COORD_SESSION="$SESSION_ID"
-    fi
+    # coord runs here as the session the payload named: session_export, at
+    # the top of this hook, already set AGENT_DO_COORD_SESSION (and the Manna
+    # identity coord binds to the record) for this process, whatever it
+    # inherited. Without that pin coord would read as a second identity, or as
+    # the launcher's, and the shell's acknowledgments would not quiet what
+    # this hook shows (mn-812cd9, mn-5eb799).
     bounded_run 2 bash -c '
         cd "$1" || exit 0
         scratch="$2"
@@ -450,6 +490,73 @@ $drift_block
 \`\`\`
 
 Reconcile the board against reality before claiming new work, then remove \`.manna/drift.yaml\` once resolved."
+}
+
+# The id part of a Manna label, as manna-core derives it from an opaque
+# session id (workflow.rs, compact_runtime_id): the ASCII letters and digits,
+# lowercased, and the first sixteen of them, which is the label's fixed width.
+MANNA_LABEL_ID_CHARS=16
+manna_label_id() {
+    printf '%s' "$1" | LC_ALL=C tr -cd 'A-Za-z0-9' | LC_ALL=C tr 'A-Z' 'a-z' | cut -c1-"$MANNA_LABEL_ID_CHARS"
+}
+
+# A session that was started inside another session's environment used to run
+# its commands under that session's Manna label, and may have claimed work
+# under it. From the export at the top of this hook its shells answer as the
+# session itself, so a claim made under the inherited label is no longer this
+# session's to move. Say so where the agent reads it before it meets the
+# refusal, with the claims in question, at every SessionStart that continues
+# a session (a compaction drops an earlier notice with everything else).
+#
+# Nothing is released, carried or rewritten here. Ownership is decided on the
+# board by proof; a hook cannot know which of the sessions that shared a label
+# made a claim, and the operator's terminal is the authority that releases one
+# nobody can present any more (mn-5eb799).
+append_identity_notice() {
+    local inherited_label own_label claims
+
+    [ -n "$SESSION_ID" ] || return 0
+    [ "$MANNA_PIN_IS_COMPLETE" -eq 0 ] || return 0
+    [ -n "$INHERITED_CLAUDE_SESSION_ID" ] || return 0
+    # Only a session the payload says is continuing can have claimed under
+    # the inherited name. Claude Code's `source` is startup, resume, clear,
+    # compact or fork; every one but startup carries an earlier conversation
+    # forward. A fresh session has claimed nothing, and a payload that does
+    # not say (the Cursor adapter's: its sessionStart is a new chat) is not
+    # taken for a continuation.
+    case "$SESSION_SOURCE" in
+        resume|compact|clear|fork) ;;
+        *) return 0 ;;
+    esac
+    [ -n "$CWD" ] || return 0
+    [ -f "$CWD/.manna/issues.jsonl" ] || return 0
+
+    inherited_label="claude-$(manna_label_id "$INHERITED_CLAUDE_SESSION_ID")"
+    own_label="claude-$(manna_label_id "$SESSION_ID")"
+    [ "$inherited_label" != "claude-" ] || return 0
+    [ "$inherited_label" != "$own_label" ] || return 0
+
+    claims=$(jq -r --arg owner "$inherited_label" \
+        'select(.status == "in_progress" and .claimed_by == $owner) | "- \(.id): \(.title)"' \
+        "$CWD/.manna/issues.jsonl" 2>/dev/null || true)
+    [ -n "$claims" ] || return 0
+
+    CONTEXT="$CONTEXT
+
+---
+
+## Session identity: this session answers as itself
+
+This session was started inside another session's environment and inherited that session's id. Its commands may have run under the inherited Manna label \`$inherited_label\` before. They run under its own label now: \`$own_label\`.
+
+In-progress claims on this board under the inherited label:
+$claims
+
+Each belongs to the session that label names or to a session that shared it. If one is yours, your own identity can no longer move it:
+- Finished, with its \`Manna:\` trailer commits landed: \`agent-do manna done <id>\` closes on that evidence from any session.
+- Still in progress: ask the operator to release it from their own terminal (\`agent-do manna abandon <id>\`), then \`agent-do manna claim <id>\` again.
+
+Never set the inherited id yourself to act on a claim."
 }
 
 # Every project gets a store, without the hook ever writing a tracked file.
@@ -938,6 +1045,7 @@ append_zpc_memory
 append_bootstrap_prompt
 append_coord_context
 append_manna_board
+append_identity_notice
 
 ESCAPED=$(echo "$CONTEXT" | jq -Rs .)
 echo "{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":$ESCAPED}}"
