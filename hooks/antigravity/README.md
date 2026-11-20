@@ -76,7 +76,17 @@ Antigravity has no session-end, prompt-submit or notification event. So there is
 
 ### Permissions
 
-This hook grants nothing. In Antigravity's contract a `PreToolUse` reply of `allow` hands the call to the next hook or the default policy; the reply that approves is `auto_approve`, and this hook never sends it. It says `deny` only when agent-do's own command check refuses a command. Whether a tool call prompts is decided by `agy`'s own settings and by the user's own hooks.
+**What a `PreToolUse` reply of `allow` does is not established, and it matters.** The hook replies `allow` to say it has no objection, as it has since it only bound identity, and `deny` when agent-do's own command check refuses a command. It never sends `auto_approve`, and a script it runs cannot make it send anything else.
+
+Antigravity's own documents disagree about `allow`:
+
+| Source | What it says `allow` does |
+|---|---|
+| The hooks documentation bundled with the CLI (`~/.gemini/antigravity-cli/builtin/skills/agy-customizations/docs/hooks.md`, dated 2026-11-15) | "Automatically allow the tool execution." Its values are `allow`, `deny`, `ask` and `force_ask` |
+| The public hooks reference (https://antigravity.google/docs/hooks/, read 2026-11-20) | "Allows the tool call to proceed, delegating to the next hook or default policy." It names a separate `auto_approve` for approving a call that would otherwise prompt |
+| The CLI's changelog | mentions a `PreToolUse` hook "returning `auto_approve`" |
+
+Neither reading has been observed in an installed `agy`. If `allow` only defers, this hook grants nothing. If `allow` approves, this hook approves every command it sees, which no hook of agent-do's should do, and the reply has to change before the hook is registered where that matters. That observation is the first thing the installed field check makes (`mn-bd79e4`).
 
 ### Holy's pane
 
@@ -114,7 +124,7 @@ registers this hook and then switches the bridge's entry off (`"enabled": false`
 Two things the bridge did are not agent-do's and are not carried over. `retire-legacy` names them when it runs:
 
 - **Personal hooks** it called from `~/.claude/hooks/` (a snapshot at the end of a turn, a formatter after an edit, a screenshot hint). Register them under an entry of your own.
-- **Its `allow` reply to every tool call.** That reply defers to the default policy, as this hook's does, so retiring the bridge changes no permission. A user who wants tool calls approved without a prompt sets that in `agy`'s own settings or in a hook of their own that replies `auto_approve`.
+- **Its `allow` reply to every tool call.** The bridge's own comment calls it a blanket auto-allow, and that comment is the only record of the policy. This hook replies `allow` only before a command, not before every tool. Whether either reply approves anything is the open question under [Permissions](#permissions). If `allow` approves, switching the bridge off narrows what a hook approves from every tool call to commands. On a machine whose `agy` settings say `toolPermission: always-proceed`, the native setting approves tool calls whatever a hook replies.
 
 ## The terminal sandbox
 

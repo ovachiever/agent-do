@@ -31,10 +31,14 @@ Three rules hold everything here together.
    exists there, the `agy` process runs on that pane's terminal, the pane's
    own process is above it, and no other agent runtime stands between them.
    An inherited `TMUX_PANE` proves none of that.
-3. Nothing here grants a permission. `allow` in Antigravity's PreToolUse
-   contract delegates to the next hook or the default policy; this hook says
-   `allow` or, when agent-do's own check refuses a command, `deny`. It never
-   says `auto_approve`.
+3. This module adds no permission decision of its own. Before a command it
+   replies `allow`, the adapter's reply since it only bound identity, or
+   `deny` when agent-do's own check refuses the command. It never replies
+   `auto_approve`, and a script it runs cannot make it reply anything else.
+   What `allow` itself does is not established: Antigravity's bundled hooks
+   documentation says it approves the call, its public reference says it
+   defers to the next hook or the default policy, and neither has been
+   observed (hooks/antigravity/README.md, Permissions).
 
 Not here, on purpose: a user's personal hooks (snapshots, formatters) and any
 approval policy. They are the user's own entry in `hooks.json`.
@@ -489,7 +493,8 @@ def run(root: Path, event: str, payload: dict, conversation: str, cwd: Path, cle
                 return {"decision": "deny", "reason": refusal if isinstance(refusal, str) and refusal.strip() else (context_of(answer) or "Blocked by an agent-do hook")}
             reasons.append(context_of(answer))
         reasons = [reason for reason in reasons if reason]
-        # "allow" hands the call to the next hook or the default policy. It approves nothing.
+        # The adapter's own reply, with the scripts' advice on it. A script's decision is
+        # never passed on: only its refusal, above.
         return {"decision": "allow", "reason": "\n\n".join(reasons)} if reasons else None
 
     if event == "PostToolUse":

@@ -193,7 +193,7 @@
       "after_the_bind": {
         "rule": "for an event whose conversation the bind took, and for no other, the hook runs agent-do's own session, prompt, tool and stop hooks with the conversation id as their payload's session_id, injects their context, and publishes Holy's pane state (mn-b62013)",
         "environment": "every child runs without the variables in clear; nothing gives it the conversation as CLAUDE_SESSION_ID. Beneath agy it is the conversation by ancestry; having lost that ancestry it is nobody",
-        "permission": "none granted: the PreToolUse reply is allow (defer to the next hook or the default policy) or deny when agent-do's own command check refuses; never auto_approve",
+        "permission": "the PreToolUse reply is allow, or deny when agent-do's own command check refuses; never auto_approve, and a script the hook runs cannot change that. What allow does is not established: the hooks documentation bundled with the CLI says it approves the call, the public reference says it defers to the next hook or the default policy, and neither has been observed. It is observed before the hook is registered (mn-bd79e4)",
         "pane": "Holy's helper, the model label and the watcher are written only for a pane verified to be the session's: the server TMUX names answers and knows TMUX_PANE, the agy process runs on that pane's terminal, the pane's own process is agy or above it, and no other agent runtime is the pane's process or between them. The hook's children and coord's record get that pane or none",
         "not_carried": "a user's personal hooks and any approval policy; they are the user's own entry"
       },

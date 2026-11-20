@@ -47,10 +47,11 @@ Steps 2 to 4 happen only after a successful bind. `~/.gemini/config/hooks.json`
 is shared with the Antigravity app and IDE, where no `agy` process is above
 the hook: there the bind is refused and this hook does nothing at all.
 
-It grants no permission (its PreToolUse reply is `allow`, which defers to the
-next hook or the default policy, or `deny` when agent-do's own command check
-refuses) and never fails the session: any error ends in the neutral reply for
-the event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
+Its PreToolUse reply is `allow`, or `deny` when agent-do's own command check
+refuses, and never `auto_approve`. What `allow` does is not established:
+Antigravity's bundled hooks documentation says it approves the call and its
+public reference says it defers (README.md, Permissions). It never fails the
+session: any error ends in the neutral reply for the event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
 unaffected, and `AGENT_DO_ANTIGRAVITY_LIFECYCLE=off` asks for exactly that:
 identity only. Antigravity has no
 session-end event, so a session is retired by its `agy` process ending, which
@@ -109,8 +110,11 @@ def repo_root() -> Path:
 def reply_for(event: str) -> dict:
     """The reply that changes nothing: tools proceed, the turn ends when it would have."""
     if event in {"PreToolUse", "Stop"}:
-        # PreToolUse: "allow" delegates to the next hook or the default
-        # policy. Stop: any value but "continue" lets the agent stop.
+        # PreToolUse: `allow` says this hook has no objection. Whether that
+        # defers to the next hook and the default policy (the public hooks
+        # reference) or approves the call (the documentation bundled with
+        # the CLI) has not been observed; see README.md, Permissions.
+        # Stop: any value but "continue" lets the agent stop.
         return {"decision": "allow"}
     return {}
 

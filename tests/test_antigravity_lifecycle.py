@@ -21,7 +21,7 @@ Three groups:
     handed can be read exactly: which run for which event and in what order,
     the payload, and an environment that names no session and no pane. What
     comes back is what Antigravity's contract takes: injected context, `allow`
-    or `deny` and never an approval, `continue` at a stop.
+    or `deny` and no other decision, `continue` at a stop.
     Nothing runs for a conversation the process is not bound to.
 
   the real hooks
@@ -231,13 +231,13 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     reply, rows = fire("PreInvocation", lastUserInput="second prompt", invocationNum=0, initialNumSteps=9)
     require(len(rows) == len(life.PROMPT_HOOKS), f"a new prompt runs them again: {[row['script'] for row in rows]}")
 
-    # PreToolUse: advice rides on `allow`; a refusal is `deny`; nothing approves.
+    # PreToolUse: advice rides on the adapter's `allow`; a refusal is `deny`; a script's decision is never passed on.
     command = {"name": "run_command", "args": {"CommandLine": "npx playwright test", "WaitMsBeforeAsync": 10000}}
     answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"additionalContext": "USE-AGENT-DO-BROWSE"}}}), encoding="utf-8")
     reply, rows = fire("PreToolUse", toolCall=command, stepIdx=4)
     require([row["script"] for row in rows] == [name for name, _s in life.COMMAND_HOOKS], f"a command runs the command hooks: {[row['script'] for row in rows]}")
     require(rows[0]["payload"]["tool_name"] == "Bash" and rows[0]["payload"]["tool_input"] == {"command": "npx playwright test"}, f"as a Bash call: {rows[0]['payload']}")
-    require(reply == {"decision": "allow", "reason": "USE-AGENT-DO-BROWSE"}, f"advice rides on allow, which defers to the next hook or the default policy: {reply}")
+    require(reply == {"decision": "allow", "reason": "USE-AGENT-DO-BROWSE"}, f"advice rides on the adapter's own allow: {reply}")
     clean(rows, "PreToolUse")
     answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "REFUSED-BY-AGENT-DO"}}}), encoding="utf-8")
     reply, rows = fire("PreToolUse", toolCall=command, stepIdx=6)
@@ -245,7 +245,7 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     require([row["script"] for row in rows] == ["agent-do-pretooluse-check.py"], f"and nothing runs after it: {[row['script'] for row in rows]}")
     answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"permissionDecision": "allow"}, "decision": "auto_approve"}}), encoding="utf-8")
     reply, _rows = fire("PreToolUse", toolCall=command, stepIdx=8)
-    require(reply == {"decision": "allow"}, f"whatever a script says, this hook never approves: {reply}")
+    require(reply == {"decision": "allow"}, f"a script cannot make this hook send any decision but allow or deny: {reply}")
     reply, rows = fire("PreToolUse", toolCall={"name": "view_file", "args": {"Path": "/etc/hosts"}}, stepIdx=9)
     require(rows == [] and reply == {"decision": "allow"}, f"a tool that is not a command runs no script: {rows} {reply}")
 
@@ -290,7 +290,7 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     if not ident.under_real_agy():
         require(outside.returncode == 0 and json.loads(outside.stdout) == {} and len(recorded(log)) == before, f"with no agy above it the hook runs nothing: {outside.stdout}{outside.stderr}")
     print("  ok: each event runs agent-do's scripts in order with a Claude-shaped payload and an environment that names no session and no pane; "
-          "context is injected, advice rides on allow, a refusal is deny, nothing approves; a stop continues only a turn the model ended; "
+          "context is injected, advice rides on allow, a refusal is deny, a script's decision is never passed on; a stop continues only a turn the model ended; "
           "an unbound or conflicted process gets nothing")
 
 
