@@ -17,6 +17,7 @@ use clap::Subcommand;
 use serde::Serialize;
 
 use manna_core::error::MannaError;
+use manna_core::host::{self, HostSession};
 use manna_core::issue::{Issue, IssueStatus, IssueType, SessionIdentity};
 use manna_core::liveness::{is_live, peers_bound_to_claim, BoundPeer};
 use manna_core::managed::{
@@ -28,11 +29,13 @@ use manna_core::managed::{
 use manna_core::reconcile::manna_trailer_ids;
 use manna_core::state::direct_coord_program;
 use manna_core::store::MannaStore;
+use manna_core::workflow::runtime_session_identity;
 
 use crate::{
-    commit_touches_source, coord_peers_all, find_issue, handle_manna_error,
-    load_board_workflow, output_error, output_error_json, output_success, output_success_json,
-    require_session_identity, IssueData, EXIT_NEEDS_AUTHORIZATION, EXIT_USER_ERROR,
+    commit_touches_source, coord_peers_all, find_issue, handle_manna_error, host_session,
+    load_board_workflow, output_error, output_error_json, output_failure, output_success,
+    output_success_json, require_session_identity, resolve_session_identity, IdentityRefusal,
+    IdentitySource, IssueData, EXIT_NEEDS_AUTHORIZATION, EXIT_USER_ERROR, IDENTITY_CONTRACT,
 };
 
 /// Test seam: `MANNA_MANAGED_FAULT=after_release_pending` ends the process
@@ -149,7 +152,134 @@ struct IdentityData {
     session: String,
     proof: String,
     operator: bool,
+    /// How this identity was resolved, under a named contract.
+    resolution: ResolutionData,
+    /// Present only when the session is bound to its runtime process by that
+    /// runtime's hook (the Antigravity CLI), never for an environment-borne
+    /// or pinned identity.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<HostData>,
     note: &'static str,
+}
+
+/// How an identity was resolved (`source`), or why none was given (`state`).
+///
+/// `source` is one of `explicit` (a complete pin), `host` (the conversation
+/// a host-bound runtime's hook bound to its process), `environment` (a
+/// runtime's exported session id, named in `variable`) or `operator`.
+/// `state` is one of `unbound`, `conflict`, `mismatch`, `nested`,
+/// `unverified` (beneath a host-bound runtime, named in `runtime`),
+/// `half-pinned`, `invalid-pin`, `unpinned` or `error`; a refused bind adds
+/// `not-a-hook`, `not-genuine`, `not-this-process`, `elsewhere`,
+/// `unavailable`, `payload` and `runtime`.
+#[derive(Serialize)]
+struct ResolutionData {
+    contract: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runtime: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variable: Option<&'static str>,
+}
+
+impl ResolutionData {
+    fn resolved(source: IdentitySource) -> Self {
+        let (source, runtime, variable) = match source {
+            IdentitySource::Explicit => ("explicit", None, None),
+            IdentitySource::Host { runtime } => ("host", Some(runtime), None),
+            IdentitySource::Environment { runtime, variable } => {
+                ("environment", Some(runtime), Some(variable))
+            }
+            IdentitySource::Operator => ("operator", None, None),
+        };
+        Self {
+            contract: IDENTITY_CONTRACT,
+            source: Some(source),
+            state: None,
+            runtime,
+            variable,
+        }
+    }
+
+    fn refused(state: &'static str, runtime: Option<&'static str>) -> Self {
+        Self {
+            contract: IDENTITY_CONTRACT,
+            source: None,
+            state: Some(state),
+            runtime,
+            variable: None,
+        }
+    }
+}
+
+/// A refusal that says, in data, which refusal it is.
+#[derive(Serialize)]
+struct RefusalData {
+    success: bool,
+    error: String,
+    resolution: ResolutionData,
+}
+
+fn refuse(
+    state: &'static str,
+    runtime: Option<&'static str>,
+    message: &str,
+    code: i32,
+    json: bool,
+) -> ! {
+    let data = RefusalData {
+        success: false,
+        error: message.to_string(),
+        resolution: ResolutionData::refused(state, runtime),
+    };
+    if json {
+        match serde_json::to_string(&data) {
+            Ok(text) => {
+                println!("{}", text);
+                std::process::exit(code)
+            }
+            Err(_) => output_error_json(message, code),
+        }
+    }
+    output_failure(data, code)
+}
+
+/// The runtime process a session is bound to and the native conversation its
+/// hook named. Nothing here is a credential: the proof is derived from the
+/// conversation under the machine-local key.
+#[derive(Serialize)]
+struct HostData {
+    runtime: String,
+    conversation: String,
+    pid: u32,
+    pid_start: String,
+    bound_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    event: Option<String>,
+}
+
+#[derive(Serialize)]
+struct BindData {
+    session: String,
+    proof: String,
+    bound: HostData,
+    /// False when this process was already bound to this conversation.
+    changed: bool,
+    note: &'static str,
+}
+
+fn host_data(binding: &host::HostBinding) -> HostData {
+    HostData {
+        runtime: binding.runtime.clone(),
+        conversation: binding.conversation.clone(),
+        pid: binding.pid,
+        pid_start: binding.pid_start.clone(),
+        bound_at: binding.bound_at.clone(),
+        event: binding.event.clone(),
+    }
 }
 
 #[derive(Serialize)]
@@ -327,14 +457,117 @@ fn pause_before_lock() {
 // identity
 // ----------------------------------------------------------------------------
 
-pub fn cmd_identity(json: bool) -> ! {
-    let session = require_session_identity();
+pub fn cmd_identity(json: bool, bind_hook: Option<String>) -> ! {
+    if let Some(runtime) = bind_hook {
+        bind_host_session(&runtime, json);
+    }
+    let resolved = resolve_session_identity().unwrap_or_else(
+        |IdentityRefusal {
+             state,
+             runtime,
+             message,
+         }| { refuse(state, runtime, &message, EXIT_NEEDS_AUTHORIZATION, json) },
+    );
+    // The host block describes the identity that was derived, so it appears
+    // only when the binding is what derived it. A complete pin outranks a
+    // binding and says so by its source and by carrying no host block.
+    let host = match (resolved.source, host_session()) {
+        (IdentitySource::Host { .. }, HostSession::Bound { binding, .. }) => {
+            Some(host_data(binding))
+        }
+        _ => None,
+    };
+    let session = resolved.identity;
     emit(
         IdentityData {
             session: session.id().to_string(),
             proof: session.proof().to_string(),
             operator: session.is_operator(),
+            resolution: ResolutionData::resolved(resolved.source),
+            host,
             note: "the proof is a digest and safe to hand to the operator for `coordinator grant`; the token itself never prints",
+        },
+        json,
+    )
+}
+
+/// `identity --bind-hook <runtime>`: the runtime's own hook hands over its
+/// payload, and the conversation it names is bound to the runtime process
+/// above this one. The caller chooses nothing: no argument, variable, or
+/// working directory selects which process or which session is bound.
+///
+/// Who is asking is settled first. A caller that is not one of the runtime's
+/// own hook processes is refused before its input is read, so a command an
+/// agent runs cannot use this to name a conversation, its own or another's.
+fn bind_host_session(runtime: &str, json: bool) -> ! {
+    use std::io::{IsTerminal, Read};
+    let known = host::is_host_bound_runtime(runtime).then_some(host::ANTIGRAVITY);
+    let host = host::hook_host(runtime).unwrap_or_else(|refusal| {
+        refuse(
+            refusal.state,
+            known,
+            &refusal.message,
+            EXIT_NEEDS_AUTHORIZATION,
+            json,
+        )
+    });
+    if std::io::stdin().is_terminal() {
+        refuse(
+            "payload",
+            known,
+            "identity --bind-hook reads the runtime's hook payload on stdin; it is run by the hook, not typed",
+            EXIT_USER_ERROR,
+            json,
+        );
+    }
+    let mut raw = String::new();
+    if let Err(error) = std::io::stdin().read_to_string(&mut raw) {
+        refuse(
+            "payload",
+            known,
+            &format!("could not read the hook payload: {}", error),
+            EXIT_USER_ERROR,
+            json,
+        );
+    }
+    let payload: serde_json::Value = match serde_json::from_str(raw.trim()) {
+        Ok(value @ serde_json::Value::Object(_)) => value,
+        Ok(_) => refuse(
+            "payload",
+            known,
+            "the hook payload is not a JSON object; nothing was bound",
+            EXIT_USER_ERROR,
+            json,
+        ),
+        Err(error) => refuse(
+            "payload",
+            known,
+            &format!(
+                "the hook payload is not JSON ({}); nothing was bound",
+                error
+            ),
+            EXIT_USER_ERROR,
+            json,
+        ),
+    };
+    let outcome = host::bind_from_hook(&host, &payload).unwrap_or_else(|refusal| {
+        refuse(
+            refusal.state,
+            known,
+            &refusal.message,
+            EXIT_NEEDS_AUTHORIZATION,
+            json,
+        )
+    });
+    let session = runtime_session_identity(runtime, &outcome.binding.conversation)
+        .unwrap_or_else(|error| refuse("error", known, &error, EXIT_NEEDS_AUTHORIZATION, json));
+    emit(
+        BindData {
+            session: session.id().to_string(),
+            proof: session.proof().to_string(),
+            bound: host_data(&outcome.binding),
+            changed: outcome.changed,
+            note: "bound to the agy process above this hook; the proof is a digest and the token never prints",
         },
         json,
     )

@@ -374,6 +374,7 @@ under the board lock and never inside `issues.jsonl` rows.
 
 ```bash
 agent-do manna identity                       # this session's label + proof (never the token)
+agent-do manna identity --bind-hook antigravity   # hook-only: nominate the conversationId on stdin for the agy process above
 agent-do manna coordinator grant --session ses_lead --proof sha256:... \
     --item mn-abc123 --reason "lead for this item"      # operator terminal only
 agent-do manna managed require mn-abc123 --check integration --check deployed
@@ -782,9 +783,53 @@ machine-local key outside the repository. A plain interactive shell (stdin is
 a terminal, nothing pinned) derives the operator identity `operator-<login>`
 under the same key; the operator is the estate's root and `require_owner`
 never refuses it. Agent hosts run on pipes and never reach that branch;
-`MANNA_OPERATOR=0` opts a terminal out. Scripted lanes on pipes must export
+`MANNA_OPERATOR=0` opts a terminal out. The branch also needs Manna to see
+that no agent runtime is above the shell: where the system's `ps` cannot be
+run, or its rows do not reach the root, a terminal names nobody. Scripted lanes on pipes must export
 both pins explicitly. A visible owner label alone cannot complete, abandon,
 or edit its claim.
+
+The Antigravity CLI (`agy`) is the one host whose identity is bound to its
+process instead. It names its conversation to its hooks, so the agent-do hook
+runs `manna identity --bind-hook antigravity` with that payload on stdin, and
+manna records `conversationId` against the `agy` process above the hook (pid
+and start time, under `$AGENT_DO_HOME/manna/host-sessions/`). Any later call
+whose nearest runtime ancestor is that process is `antigravity-<16>` with a
+proof derived from the conversation id. Beneath `agy`, after a complete
+explicit pin, nothing else is consulted: no host variable, no operator
+derivation.
+
+The payload only nominates. The bind is taken when the kernel agrees that the
+caller shares the `agy` process's session (a hook; a command an agent runs is
+started in a session of its own and is refused before its input is read),
+that the process runs the signed Antigravity CLI (a process merely named
+`agy` binds nothing), and that it holds Antigravity's presence lock for that
+conversation (a hook cannot name a conversation its process is not running).
+The state directory, and optionally a replacement code requirement, come from
+`$AGENT_DO_HOME/manna/host-runtimes.json`, which `./install.sh --antigravity`
+writes beside the identity key. One process is one conversation, the first
+its hooks name. A second one never rebinds and leaves the process conflicted
+for as long as it runs, whatever the second one is: a subagent's conversation
+runs inside its parent's `agy` process, and nothing tells its commands from
+the parent's there, so a session that starts a subagent has no identity
+until it is resumed in a process of its own. One
+conversation is one process at a time: while the process it is bound to still
+runs, a second process is refused, and a resume takes it once the first has
+ended.
+
+`manna identity --json` states how the caller was resolved in a `resolution`
+block under the contract `manna-identity/1`: `source` is `explicit`, `host`,
+`environment` (with the `variable`) or `operator`, and a refusal carries
+`state` instead: `unbound` (nothing bound, or the conversation named has not
+been taken; names the hook and the reason), `conflict` (the process's hooks
+have named two conversations, a subagent's included), `mismatch` (the command's
+`ANTIGRAVITY_CONVERSATION_ID` names another conversation), `nested` (a
+`claude`, `codex` or second `agy` started beneath `agy`), `unverified` (the marker with no
+runtime visible above it, as inside `agy`'s terminal sandbox, where the
+process table cannot be read), `half-pinned`, `invalid-pin` or `unpinned`.
+Each exits 2 rather than fall back to a variable or a terminal. A `host`
+block (runtime, conversation, pid, start time, binding event) appears when
+the identity came from a binding. See docs/LAUNCH-IDENTITY.md.
 
 ### Exit Codes
 
