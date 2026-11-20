@@ -51,7 +51,8 @@ It grants no permission (its PreToolUse reply is `allow`, which defers to the
 next hook or the default policy, or `deny` when agent-do's own command check
 refuses) and never fails the session: any error ends in the neutral reply for
 the event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
-unaffected. Antigravity has no
+unaffected, and `AGENT_DO_ANTIGRAVITY_LIFECYCLE=off` asks for exactly that:
+identity only. Antigravity has no
 session-end event, so a session is retired by its `agy` process ending, which
 coord verifies from the anchor it recorded.
 
@@ -230,6 +231,16 @@ def child_env(root: Path, pane: object = None) -> dict[str, str]:
     return env
 
 
+# AGENT_DO_ANTIGRAVITY_LIFECYCLE=off keeps this hook to the identity it gives a
+# session: the bind, coord presence and the pulse. No script is run, no context
+# injected and no pane written.
+LIFECYCLE_SWITCH = "AGENT_DO_ANTIGRAVITY_LIFECYCLE"
+
+
+def lifecycle_is_off() -> bool:
+    return os.environ.get(LIFECYCLE_SWITCH, "").strip().lower() in {"off", "0", "no", "false"}
+
+
 def lifecycle():
     """The module beside this file that runs a bound session's other hooks, or None when it cannot load."""
     path = Path(__file__).resolve().parent / "agent_do_antigravity_lifecycle.py"
@@ -356,10 +367,10 @@ def main() -> int:
             # and a row, a pane option or a context block written anyway
             # would speak for a session nobody can verify.
             if record.get("bound"):
-                life = lifecycle()
+                life = None if lifecycle_is_off() else lifecycle()
                 pane = None
                 if life is None:
-                    record["lifecycle"] = "unavailable"
+                    record["lifecycle"] = "off" if lifecycle_is_off() else "unavailable"
                 else:
                     pane, why = life.verify_pane(dict(os.environ), os.getpid())
                     record["pane"] = pane.pane_id if pane is not None else None

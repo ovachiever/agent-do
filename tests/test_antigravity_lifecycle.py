@@ -294,6 +294,32 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
           "an unbound or conflicted process gets nothing")
 
 
+def test_identity_only_when_switched_off(root: Path, base: dict[str, str], estate: fx.Estate) -> None:
+    """AGENT_DO_ANTIGRAVITY_LIFECYCLE=off: the session keeps its identity and gets nothing else."""
+    shadow = root / "shadow"
+    log = root / "recorder-off.jsonl"
+    conversation = str(uuid.uuid4())
+    runtime = Runtime(root, base, ["agy"], "switched-off", runs=[conversation])
+    cwd = estate.primary
+    trace = root / "switched-off-hook.log"
+    env = dict(LEAKED, AGENT_DO_REPO=str(shadow), RECORDER_LOG=str(log), AGENT_DO_ANTIGRAVITY_LIFECYCLE="off", AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace))
+    replies = {
+        "SessionStart": runtime.hook("SessionStart", payload(conversation, cwd, "SessionStart"), cwd=cwd, env=env),
+        "PreInvocation": runtime.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="a prompt", invocationNum=0), cwd=cwd, env=env),
+        "PreToolUse": runtime.hook("PreToolUse", payload(conversation, cwd, "PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}, stepIdx=1), cwd=cwd, env=env),
+        "Stop": runtime.hook("Stop", payload(conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd, env=env),
+    }
+    require(replies == {"SessionStart": {}, "PreInvocation": {}, "PreToolUse": {"decision": "allow"}, "Stop": {"decision": "allow"}}, f"every reply is the neutral one: {replies}")
+    require(recorded(log) == [], f"and no script ran: {[row['script'] for row in recorded(log)]}")
+    lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    require(all(line.get("bound") and line.get("lifecycle") == "off" for line in lines), f"the trace says the session was bound and the rest switched off: {lines}")
+    who = runtime.json([ident.MANNA, "identity", "--json"], cwd=cwd, what="the conversation's own command, lifecycle off")
+    require(who["session"] == ident.label_for(conversation), f"the session still has its identity: {who['session']}")
+    runtime.end()
+    ident.drain_background_writers(root)
+    print("  ok: with AGENT_DO_ANTIGRAVITY_LIFECYCLE=off the session is bound and identified, every reply is neutral, and no script runs")
+
+
 def test_the_real_hooks_make_one_identity(root: Path, base: dict[str, str], estate: fx.Estate) -> None:
     conversation = str(uuid.uuid4())
     runtime = Runtime(root, base, ["agy"], "real", runs=[conversation])
@@ -744,6 +770,7 @@ def main() -> None:
                 test_tables_agree_with_the_installer()
                 print("the scripts it runs:")
                 test_what_the_scripts_are_handed(root, base, estate)
+                test_identity_only_when_switched_off(root, base, estate)
                 print("the real hooks:")
                 test_the_real_hooks_make_one_identity(root, base, estate)
                 print("whose pane:")

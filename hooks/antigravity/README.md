@@ -72,6 +72,8 @@ The scripts are the files Claude Code runs (`hooks/claude/`), fed the same paylo
 
 Antigravity has no session-end, prompt-submit or notification event. So there is no `coord stop` when a session exits (coord verifies the `agy` process gone instead), and this hook never sets coord's `needs-user` pulse state.
 
+`AGENT_DO_ANTIGRAVITY_LIFECYCLE=off` in a session's environment keeps the hook to identity alone: the bind, coord presence and the pulse. No script runs, no context is injected and no pane is written.
+
 ### Permissions
 
 This hook grants nothing. In Antigravity's contract a `PreToolUse` reply of `allow` hands the call to the next hook or the default policy; the reply that approves is `auto_approve`, and this hook never sends it. It says `deny` only when agent-do's own command check refuses a command. Whether a tool call prompts is decided by `agy`'s own settings and by the user's own hooks.
