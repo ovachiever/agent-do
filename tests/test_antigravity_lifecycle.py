@@ -1,0 +1,775 @@
+#!/usr/bin/env python3
+"""One Antigravity conversation, one identity, and only its own pane (mn-b62013).
+
+The agent-do Antigravity hook binds a conversation to its `agy` process. This
+suite is about everything it does after that, which used to be done by a
+separately installed bridge: running agent-do's session, prompt, tool and stop
+hooks, and publishing Holy's pane state. The bridge gave those hooks the
+conversation as `CLAUDE_SESSION_ID` and wrote to whatever pane `TMUX_PANE`
+named. Measured on 2026-11-18: its detached pulse writers recorded Claude
+labels for Antigravity conversations, and an `agy` started from an agent's pane
+rewrote that agent's pane options.
+
+Every probe runs the real adapter beneath a stand-in `agy` (a shell reached
+through a symlink of that name, as tests/test_antigravity_identity.py does),
+with the real manna and coord.
+
+Three groups:
+
+  the scripts it runs
+    Recorders stand where agent-do's own hook scripts are, so what each is
+    handed can be read exactly: which run for which event and in what order,
+    the payload, and an environment that names no session and no pane. What
+    comes back is what Antigravity's contract takes: injected context, `allow`
+    or `deny` and never an approval, `continue` at a stop.
+    Nothing runs for a conversation the process is not bound to.
+
+  the real hooks
+    The same events through agent-do's real scripts, with a launcher's
+    identity and pane left in the environment: one coord record, the
+    conversation's, with the Antigravity proof; no Claude label anywhere; no
+    record for the launcher; nothing for a child that has lost its ancestry.
+
+  whose pane
+    A private tmux server, created by this run on a socket of its own. The
+    adapter writes Holy's state only to the pane the `agy` process runs in:
+    not to an inherited pane, a missing one, one on an earlier or another
+    server, or the pane of a session `agy` was started beneath.
+
+No test reaches a tmux server it did not start: every tmux command goes
+through one helper that refuses a socket outside the fixture, and the adapter
+only ever uses the socket named by the `TMUX` it is given. HOME is a directory
+of this run's own, because a stand-in for Holy's helper is installed in it.
+No native runtime is started.
+"""
+
+from __future__ import annotations
+
+import errno
+import importlib.util
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ADAPTER_DIR = ROOT / "hooks" / "antigravity"
+LIFECYCLE = ADAPTER_DIR / "agent_do_antigravity_lifecycle.py"
+REGISTER = ADAPTER_DIR / "agent-do-antigravity-register.py"
+INSTALL = ROOT / "install.sh"
+
+
+def load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ident = load("antigravity_identity_fixtures", ROOT / "tests" / "test_antigravity_identity.py")
+life = load("agent_do_antigravity_lifecycle", LIFECYCLE)
+fx = ident.fx
+require = ident.require
+Runtime = ident.Runtime
+payload = ident.payload
+
+# How long a stand-in or a pane is given to answer before a probe gives up.
+ANSWER_SECONDS = 30
+# How long a stand-in process lives if a probe never ends it.
+STAND_IN_SECONDS = 600
+
+LEAKED = {
+    # What a launching Claude session's shell hands to anything started from it.
+    "CLAUDE_SESSION_ID": "11111111-aaaa-4bbb-8ccc-000000000001",
+    "AGENT_DO_COORD_SESSION": "11111111-aaaa-4bbb-8ccc-000000000001",
+    "CODEX_THREAD_ID": "22222222-aaaa-4bbb-8ccc-000000000002",
+    "CLAUDECODE": "1",
+}
+
+RECORDER = r'''#!/usr/bin/env python3
+import json, os, sys
+name = os.environ.pop("RECORDER_NAME", None) or os.path.basename(sys.argv[0])
+stdin = sys.stdin.read()
+try:
+    body = json.loads(stdin)
+except ValueError:
+    body = {"unparsed": stdin}
+with open(os.environ["RECORDER_LOG"], "a", encoding="utf-8") as log:
+    log.write(json.dumps({"script": name, "payload": body, "env": dict(os.environ)}) + "\n")
+answers = {}
+if os.environ.get("RECORDER_ANSWERS") and os.path.exists(os.environ["RECORDER_ANSWERS"]):
+    answers = json.load(open(os.environ["RECORDER_ANSWERS"], encoding="utf-8"))
+event = body.get("hook_event_name", "")
+answer = answers.get(f"{name}@{event}", answers.get(name))
+if answer is not None:
+    print(json.dumps(answer))
+'''
+
+SCRIPTS = sorted({name for name, _seconds in (life.SESSION_START_HOOK, *life.PROMPT_HOOKS, *life.COMMAND_HOOKS, *life.EDIT_HOOKS, *life.STOP_HOOKS)})
+
+
+def recorder_root(root: Path) -> Path:
+    """A tree the adapter takes for the repository: the real tools, and recorders where agent-do's hook scripts are."""
+    shadow = root / "shadow"
+    (shadow / "hooks" / "claude").mkdir(parents=True)
+    for name in ("tools", "lib"):
+        (shadow / name).symlink_to(ROOT / name)
+    program = shadow / "recorder.py"
+    program.write_text(RECORDER, encoding="utf-8")
+    for name in SCRIPTS:
+        target = shadow / "hooks" / "claude" / name
+        if name.endswith(".py"):
+            target.write_text(RECORDER, encoding="utf-8")
+        else:
+            # A shell script that hands everything to the recorder under its own name.
+            target.write_text(f'#!/bin/bash\nRECORDER_NAME="{name}" exec "{sys.executable}" "{program}" "$@"\n', encoding="utf-8")
+        target.chmod(0o755)
+    # The pulse hook is the adapter's own, unchanged.
+    (shadow / "hooks" / "claude" / "agent-do-pulse-record.sh").symlink_to(ROOT / "hooks" / "claude" / "agent-do-pulse-record.sh")
+    return shadow
+
+
+def recorded(log: Path) -> list[dict]:
+    if not log.exists():
+        return []
+    return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_tables_agree_with_the_installer() -> None:
+    """The timeouts the adapter gives agent-do's scripts are the ones Claude Code's registration gives them."""
+    install = INSTALL.read_text(encoding="utf-8")
+    block = install[install.index("CLAUDE_SETTINGS_SPECS=("):]
+    block = block[:block.index("\n)")]
+    specs: dict[tuple[str, str], int] = {}
+    for line in re.findall(r'"([^"]+)"', block):
+        event, rest = line.split("|", 1)
+        rest, seconds = rest.rsplit("|", 1)
+        _matcher, name = rest.rsplit("|", 1)
+        specs[(event, name)] = int(seconds)
+    table = {
+        "SessionStart": (life.SESSION_START_HOOK,),
+        "UserPromptSubmit": life.PROMPT_HOOKS,
+        "PreToolUse": life.COMMAND_HOOKS,
+        "PostToolUse": life.EDIT_HOOKS,
+        "Stop": life.STOP_HOOKS,
+    }
+    for event, hooks in table.items():
+        for name, seconds in hooks:
+            require((event, name) in specs, f"install.sh registers {name} for {event}: {sorted(specs)}")
+            require(specs[(event, name)] == seconds, f"{name} for {event}: the adapter gives it {seconds}s, install.sh registers {specs[(event, name)]}s")
+    printed = json.loads(subprocess.run([sys.executable, str(REGISTER), "print", "--command", "/x/hook.py"], text=True, capture_output=True, check=True).stdout)["agent-do"]
+    default = load("antigravity_register", REGISTER).ANTIGRAVITY_DEFAULT_TIMEOUT_SECONDS
+    for event, value in printed.items():
+        handlers = [one for item in value for one in (item.get("hooks") or [item])]
+        needed = load("antigravity_register", REGISTER).handler_timeout(event)
+        for one in handlers:
+            if needed > default:
+                require(one.get("timeout") == needed, f"{event} may need {needed}s and is registered with it: {one}")
+            else:
+                require("timeout" not in one, f"{event} fits Antigravity's default and sets no timeout of its own: {one}")
+    require(printed["PreInvocation"][0].get("timeout", 0) > default, f"a prompt runs three scripts and needs more than the default: {printed['PreInvocation']}")
+    print("  ok: every script's timeout is the one install.sh registers for Claude; a handler's timeout is written only above Antigravity's default")
+
+
+def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: fx.Estate) -> None:
+    shadow = recorder_root(root)
+    log = root / "recorder.jsonl"
+    answers = root / "recorder-answers.json"
+    conversation = str(uuid.uuid4())
+    runtime = Runtime(root, base, ["agy"], "recorded", runs=[conversation])
+    cwd = estate.primary
+    hook_env = dict(LEAKED, AGENT_DO_REPO=str(shadow), RECORDER_LOG=str(log), RECORDER_ANSWERS=str(answers),
+                    TMUX="/nonexistent/socket,1,0", TMUX_PANE="%7")
+    clear = set(ident.CONTRACT_CLEAR)
+
+    def fire(event: str, **extra) -> tuple[dict, list[dict]]:
+        before = len(recorded(log))
+        reply = runtime.hook(event, payload(conversation, cwd, event, **extra), cwd=cwd, env=hook_env)
+        return reply, recorded(log)[before:]
+
+    def clean(rows: list[dict], what: str) -> None:
+        for row in rows:
+            env = row["env"]
+            # The runtime label is the one thing the adapter tells its children, and it tells them itself.
+            named = sorted(name for name in clear if env.get(name) and name != "AGENT_DO_COORD_RUNTIME")
+            require(not named, f"{what}: {row['script']} was handed no variable a launcher must clear, got {named}")
+            require(env.get("AGENT_DO_COORD_RUNTIME") == "antigravity", f"{what}: the runtime label is the adapter's own, not an inherited one: {env.get('AGENT_DO_COORD_RUNTIME')}")
+            require("TMUX" not in env and "TMUX_PANE" not in env, f"{what}: {row['script']} was handed no pane, the inherited one was unverified: {env.get('TMUX_PANE')}")
+            require(env.get("AGENT_DO_HOOK_RUNTIME") == "antigravity", f"{what}: {row['script']} is told its runtime: {env.get('AGENT_DO_HOOK_RUNTIME')}")
+            require(env.get("AGENT_DO_HOOK_AI") == "off", f"{what}: no model call from another vendor's session unless asked: {env.get('AGENT_DO_HOOK_AI')}")
+            require(row["payload"].get("session_id") == conversation and row["payload"].get("cwd") == str(cwd),
+                    f"{what}: {row['script']} gets the conversation as its payload's session: {row['payload']}")
+
+    # SessionStart: the session-start hook, and its context injected.
+    answers.write_text(json.dumps({"agent-do-session-start.sh": {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "CONTEXT-AT-START"}}}), encoding="utf-8")
+    reply, rows = fire("SessionStart")
+    require([row["script"] for row in rows] == ["agent-do-session-start.sh"], f"SessionStart runs the session-start hook once: {[row['script'] for row in rows]}")
+    require(rows[0]["payload"]["hook_event_name"] == "SessionStart", f"with a Claude-shaped payload: {rows[0]['payload']}")
+    require(reply == {"injectSteps": [{"systemMessage": {"systemMessage": "CONTEXT-AT-START"}}]}, f"its context is injected in Antigravity's shape: {reply}")
+    clean(rows, "SessionStart")
+
+    # PreInvocation: the prompt hooks, once per prompt.
+    answers.write_text(json.dumps({
+        "agent-do-prompt-router.py": {"hookSpecificOutput": {"additionalContext": "FROM-ROUTER"}},
+        "agent-do-zpc-trigger.py": {"hookSpecificOutput": {"additionalContext": "FROM-ZPC"}},
+    }), encoding="utf-8")
+    reply, rows = fire("PreInvocation", lastUserInput="first prompt", invocationNum=0, initialNumSteps=0)
+    require([row["script"] for row in rows] == [name for name, _s in life.PROMPT_HOOKS], f"a new prompt runs the prompt hooks in order: {[row['script'] for row in rows]}")
+    require(all(row["payload"]["hook_event_name"] == "UserPromptSubmit" and row["payload"]["prompt"] == "first prompt" for row in rows), f"as a prompt submission: {rows[0]['payload']}")
+    require(reply == {"injectSteps": [{"systemMessage": {"systemMessage": "FROM-ROUTER\n\n---\n\nFROM-ZPC"}}]}, f"their contexts are joined and injected: {reply}")
+    clean(rows, "PreInvocation")
+    reply, rows = fire("PreInvocation", lastUserInput="first prompt", invocationNum=1, initialNumSteps=3)
+    require(rows == [] and reply == {}, f"the same turn's next model call runs nothing again: {[row['script'] for row in rows]} {reply}")
+    reply, rows = fire("PreInvocation", lastUserInput="second prompt", invocationNum=0, initialNumSteps=9)
+    require(len(rows) == len(life.PROMPT_HOOKS), f"a new prompt runs them again: {[row['script'] for row in rows]}")
+
+    # PreToolUse: advice rides on `allow`; a refusal is `deny`; nothing approves.
+    command = {"name": "run_command", "args": {"CommandLine": "npx playwright test", "WaitMsBeforeAsync": 10000}}
+    answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"additionalContext": "USE-AGENT-DO-BROWSE"}}}), encoding="utf-8")
+    reply, rows = fire("PreToolUse", toolCall=command, stepIdx=4)
+    require([row["script"] for row in rows] == [name for name, _s in life.COMMAND_HOOKS], f"a command runs the command hooks: {[row['script'] for row in rows]}")
+    require(rows[0]["payload"]["tool_name"] == "Bash" and rows[0]["payload"]["tool_input"] == {"command": "npx playwright test"}, f"as a Bash call: {rows[0]['payload']}")
+    require(reply == {"decision": "allow", "reason": "USE-AGENT-DO-BROWSE"}, f"advice rides on allow, which defers to the next hook or the default policy: {reply}")
+    clean(rows, "PreToolUse")
+    answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "REFUSED-BY-AGENT-DO"}}}), encoding="utf-8")
+    reply, rows = fire("PreToolUse", toolCall=command, stepIdx=6)
+    require(reply == {"decision": "deny", "reason": "REFUSED-BY-AGENT-DO"}, f"agent-do's own refusal is a deny: {reply}")
+    require([row["script"] for row in rows] == ["agent-do-pretooluse-check.py"], f"and nothing runs after it: {[row['script'] for row in rows]}")
+    answers.write_text(json.dumps({"agent-do-pretooluse-check.py": {"hookSpecificOutput": {"permissionDecision": "allow"}, "decision": "auto_approve"}}), encoding="utf-8")
+    reply, _rows = fire("PreToolUse", toolCall=command, stepIdx=8)
+    require(reply == {"decision": "allow"}, f"whatever a script says, this hook never approves: {reply}")
+    reply, rows = fire("PreToolUse", toolCall={"name": "view_file", "args": {"Path": "/etc/hosts"}}, stepIdx=9)
+    require(rows == [] and reply == {"decision": "allow"}, f"a tool that is not a command runs no script: {rows} {reply}")
+
+    # PostToolUse: an edit reaches the ledger and the zpc trigger; a command does not.
+    answers.write_text("{}", encoding="utf-8")
+    reply, rows = fire("PostToolUse", toolCall={"name": "write_file", "args": {"Path": str(cwd / "src" / "app.txt")}}, stepIdx=10, error="")
+    require([row["script"] for row in rows] == [name for name, _s in life.EDIT_HOOKS] and reply == {}, f"an edit runs the edit hooks and answers {{}}: {[row['script'] for row in rows]} {reply}")
+    require(rows[0]["payload"]["tool_name"] == "Write" and rows[0]["payload"]["tool_input"] == {"file_path": str(cwd / "src" / "app.txt")}, f"as a Write: {rows[0]['payload']}")
+    clean(rows, "PostToolUse")
+    reply, rows = fire("PostToolUse", toolCall=command, stepIdx=11, error="")
+    require(rows == [] and reply == {}, f"a finished command runs no script: {rows}")
+
+    # Stop: a turn the model ended may be asked to go on; no other kind is.
+    normal = {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}
+    reply, rows = fire("Stop", **normal)
+    require([row["script"] for row in rows] == [name for name, _s in life.STOP_HOOKS] and reply == {"decision": "allow"}, f"a quiet stop runs the stop hooks and lets the agent stop: {[row['script'] for row in rows]} {reply}")
+    require(all(row["payload"]["hook_event_name"] == "Stop" and row["payload"]["stop_hook_active"] is False for row in rows), f"as a Stop: {rows[0]['payload']}")
+    clean(rows, "Stop")
+    answers.write_text(json.dumps({"agent-do-coord-doorbell.py@Stop": {"decision": "block", "reason": "A-DROP-IS-WAITING"}}), encoding="utf-8")
+    reply, rows = fire("Stop", **normal)
+    require(reply == {"decision": "continue", "reason": "A-DROP-IS-WAITING"}, f"a waiting drop continues the turn: {reply}")
+    require([row["script"] for row in rows] == ["agent-do-coord-doorbell.py"], f"and the second stop hook is not asked: {[row['script'] for row in rows]}")
+    for label, stop in (("already continuing", dict(normal, continuationActive=True)),
+                        ("failed", dict(normal, terminationReason="error", error="quota exceeded")),
+                        ("out of steps", dict(normal, terminationReason="max_steps_exceeded"))):
+        reply, rows = fire("Stop", **stop)
+        require(rows == [] and reply == {"decision": "allow"}, f"a turn that is {label} is never pushed further: {[row['script'] for row in rows]} {reply}")
+
+    # A second conversation in the same process: the process is conflicted, and nothing runs for anyone.
+    answers.write_text("{}", encoding="utf-8")
+    before = len(recorded(log))
+    stranger = str(uuid.uuid4())
+    reply = runtime.hook("SessionStart", payload(stranger, cwd, "SessionStart"), cwd=cwd, env=hook_env)
+    require(reply == {} and len(recorded(log)) == before, f"a conversation the process is not bound to gets no script and no context: {reply}")
+    reply = runtime.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="after the conflict", invocationNum=0), cwd=cwd, env=hook_env)
+    require(reply == {} and len(recorded(log)) == before, f"and from then on neither does the first: {reply}")
+    runtime.end()
+
+    # Outside agy (the Antigravity app and IDE share the hooks file): nothing at all.
+    outside = subprocess.run([sys.executable, str(ident.HOOK), "SessionStart"], input=json.dumps(payload(str(uuid.uuid4()), cwd, "SessionStart")),
+                             text=True, capture_output=True, check=False, cwd=str(cwd), env=dict(base, **hook_env))
+    if not ident.under_real_agy():
+        require(outside.returncode == 0 and json.loads(outside.stdout) == {} and len(recorded(log)) == before, f"with no agy above it the hook runs nothing: {outside.stdout}{outside.stderr}")
+    print("  ok: each event runs agent-do's scripts in order with a Claude-shaped payload and an environment that names no session and no pane; "
+          "context is injected, advice rides on allow, a refusal is deny, nothing approves; a stop continues only a turn the model ended; "
+          "an unbound or conflicted process gets nothing")
+
+
+def test_the_real_hooks_make_one_identity(root: Path, base: dict[str, str], estate: fx.Estate) -> None:
+    conversation = str(uuid.uuid4())
+    runtime = Runtime(root, base, ["agy"], "real", runs=[conversation])
+    cwd = estate.primary
+    hook_env = dict(LEAKED, TMUX="/nonexistent/socket,1,0", TMUX_PANE="%7")
+    trace = root / "real-hook.log"
+    hook_env["AGENT_DO_ANTIGRAVITY_HOOK_LOG"] = str(trace)
+
+    reply = runtime.hook("SessionStart", payload(conversation, cwd, "SessionStart"), cwd=cwd, env=hook_env)
+    steps = reply.get("injectSteps") or []
+    context = steps[0]["systemMessage"]["systemMessage"] if steps else ""
+    require("TOOLING REMINDER - agent-do" in context, f"the real session-start hook's context reaches the conversation: {reply}")
+    require("Session identity" not in context, f"and the Claude identity notice is not for a host-bound session: {context}")
+    runtime.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="look at src/app.txt", invocationNum=0, initialNumSteps=0), cwd=cwd, env=hook_env)
+    runtime.hook("PreToolUse", payload(conversation, cwd, "PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}, stepIdx=1), cwd=cwd, env=hook_env)
+    runtime.hook("PostToolUse", payload(conversation, cwd, "PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}, stepIdx=1, error=""), cwd=cwd, env=hook_env)
+    stop = runtime.hook("Stop", payload(conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd, env=hook_env)
+    require(stop.get("decision") in ("allow", "continue"), f"a stop is answered in the contract's words: {stop}")
+    ident.drain_background_writers(root)
+
+    who = runtime.json([ident.MANNA, "identity", "--json"], cwd=cwd, what="the conversation's own command")
+    require(who["session"] == ident.label_for(conversation), f"a command beneath agy is the conversation: {who['session']}")
+    agents = json.loads((ident.coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))
+    agents = agents.get("agents", agents)
+    mine = agents.get(ident.agent_for(conversation)) or {}
+    require(mine.get("runtime") == "antigravity" and (mine.get("manna") or {}).get("session") == ident.label_for(conversation)
+            and (mine.get("manna") or {}).get("proof") == who["proof"], f"its coord record carries the Antigravity label and proof: {mine.get('runtime')} {mine.get('manna')}")
+    require(not mine.get("pane"), f"and no pane, since the inherited one was not shown to be its own: {mine.get('pane')}")
+    labels = {name: (record.get("manna") or {}).get("session") for name, record in agents.items() if isinstance(record, dict)}
+    claude_labels = {name: label for name, label in labels.items() if isinstance(label, str) and label.startswith("claude-")}
+    require(not claude_labels, f"no record anywhere carries a Claude label for this run: {claude_labels}")
+    for leaked_id in (LEAKED["CLAUDE_SESSION_ID"], LEAKED["CODEX_THREAD_ID"]):
+        require(ident.agent_for(leaked_id) not in agents and f"codex-{ident.compact(leaked_id, 16)}" not in agents, f"nothing was written for the launcher {leaked_id}: {sorted(agents)}")
+    pulses = json.loads((ident.coord_dir(estate) / "pulse.json").read_text(encoding="utf-8")) if (ident.coord_dir(estate) / "pulse.json").exists() else {}
+    pulse_rows = pulses.get("sessions", pulses)
+    require(all(not str(name).startswith("claude-") for name in pulse_rows), f"no pulse row is keyed to a Claude label: {sorted(pulse_rows)}")
+
+    lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+    require(all(line.get("pane") is None and "does not" in (line.get("pane_check") or "") or "exist" in (line.get("pane_check") or "") for line in lines if line.get("bound")),
+            f"the trace says why the inherited pane was not taken: {[line.get('pane_check') for line in lines]}")
+
+    # A child that outlives the hook and has lost agy above it, with exactly
+    # the environment the hook gives its scripts: nobody.
+    adapter = load("agent_do_antigravity_hook_for_env", ident.HOOK)
+    inherited = dict(base, **hook_env)
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(inherited)
+        given = life.session_env(ROOT, adapter.child_env(ROOT), None)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+    code, out = ident.run_detached(root, [ident.MANNA, "identity", "--json"], cwd=cwd, env=given, label="lifecycle-manna")
+    require(code == ident.NEEDS_AUTHORIZATION, f"a detached child with the scripts' environment has no Manna identity: {code} {out}")
+    code, out = ident.run_detached(root, [ident.COORD, "whoami", "--json"], cwd=cwd, env=given, label="lifecycle-coord")
+    answered = json.loads(out) if out.strip().startswith("{") else {}
+    require(answered.get("agent_id") != ident.agent_for(conversation) and not (answered.get("manna") or {}).get("session"),
+            f"and is neither the conversation nor anyone with a proof to coord: {code} {out}")
+    runtime.end()
+    print("  ok: through agent-do's real hooks, with a launcher's identity and pane in the environment: one coord record, the conversation's, "
+          "with its Antigravity proof and no pane; no Claude label; nothing for the launcher; a detached child is nobody")
+
+
+# --- a private tmux server ---------------------------------------------------
+
+
+class PrivateTmux:
+    """A tmux server this run started, on a socket of its own. Every command names that socket and no other."""
+
+    made: list["PrivateTmux"] = []
+
+    def __init__(self, directory: Path, name: str, env: dict[str, str]) -> None:
+        self.directory = directory
+        self.socket = directory / f"{name}.sock"
+        self.env = {key: value for key, value in env.items() if key not in ("TMUX", "TMUX_PANE")}
+        self.started = False
+        PrivateTmux.made.append(self)
+
+    def __call__(self, *args: str, check: bool = True) -> str:
+        require(self.socket.parent == self.directory and str(self.socket).startswith(str(self.directory)), f"tmux is only ever given this run's socket: {self.socket}")
+        done = subprocess.run(["tmux", "-S", str(self.socket), "-f", "/dev/null", *args], text=True, capture_output=True, env=self.env,
+                              timeout=ANSWER_SECONDS, check=False, stdin=subprocess.DEVNULL)
+        if check:
+            require(done.returncode == 0, f"tmux {' '.join(args)} on {self.socket}: {done.stderr or done.stdout}")
+        return done.stdout.strip()
+
+    def start(self, command: str) -> str:
+        """Start the server with one session whose pane runs `command`; the pane's id."""
+        pane = self("new-session", "-d", "-s", "fixture", "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}", command)
+        self.started = True
+        return pane
+
+    def pane(self, command: str) -> str:
+        return self("new-window", "-d", "-P", "-F", "#{pane_id}", command)
+
+    def option(self, pane: str, name: str) -> str:
+        return self("show-options", "-pqv", "-t", pane, name, check=False)
+
+    def fact(self, pane: str, field: str) -> str:
+        return self("display-message", "-p", "-t", pane, "#{" + field + "}")
+
+    def value(self) -> str:
+        """What tmux puts in TMUX for a pane of this server."""
+        return f"{self.socket},{self('display-message', '-p', '#{pid}')},0"
+
+    def kill(self) -> None:
+        if self.started:
+            self("kill-server", check=False)
+            self.started = False
+
+
+PANE_LOOP = r'''
+import json, os, subprocess, sys
+requests = open(os.environ["PANE_REQUESTS"], encoding="utf-8")
+answers = open(os.environ["PANE_ANSWERS"], "w", encoding="utf-8")
+answers.write(json.dumps({"hello": True, "pid": os.getpid()}) + "\n")
+answers.flush()
+for line in requests:
+    line = line.strip()
+    if not line:
+        continue
+    request = json.loads(line)
+    if request.get("exit"):
+        break
+    env = dict(os.environ)
+    env.update(request.get("env") or {})
+    for name in request.get("unset") or []:
+        env.pop(name, None)
+    done = subprocess.run(request["argv"], env=env, cwd=request.get("cwd"), input=request.get("stdin", ""), capture_output=True, text=True)
+    answers.write(json.dumps({"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}) + "\n")
+    answers.flush()
+'''
+
+
+class PaneRuntime:
+    """A stand-in runtime tree that is a tmux pane's own command, outermost name first, reached over two FIFOs."""
+
+    started: list["PaneRuntime"] = []
+
+    def __init__(self, root: Path, tmux: PrivateTmux, chain: list[str], label: str, conversation: str, *, first: bool) -> None:
+        PaneRuntime.started.append(self)
+        bindir = root / "runtime-bin"
+        bindir.mkdir(exist_ok=True)
+        for name in chain:
+            link = bindir / name
+            if not link.exists():
+                link.symlink_to(ident.STAND_IN_IMAGE)
+        work = root / f"pane-runtime-{label}"
+        work.mkdir()
+        script = work / "loop.py"
+        script.write_text(PANE_LOOP, encoding="utf-8")
+        self.requests_path = work / "requests"
+        self.answers_path = work / "answers"
+        os.mkfifo(self.requests_path)
+        os.mkfifo(self.answers_path)
+        lock = Runtime.presence_dir / f"{conversation}.lock"
+        lock.touch()
+        inner = f'PANE_REQUESTS="{self.requests_path}" PANE_ANSWERS="{self.answers_path}" "{sys.executable}" "{script}"'
+        for depth in range(len(chain) - 1, -1, -1):
+            level = work / f"level-{depth}.sh"
+            if chain[depth] == "agy":
+                level.write_text(f'exec 3<"{lock}"\n{inner} 3<&-; exit $?\n', encoding="utf-8")
+            else:
+                level.write_text(f"{inner}; exit $?\n", encoding="utf-8")
+            inner = f'"{bindir / chain[depth]}" "{level}"'
+        self.conversation = conversation
+        self.tmux = tmux
+        self.pane = tmux.start(inner) if first else tmux.pane(inner)
+        self.requests = self._open_writer()
+        self.answers = os.open(self.answers_path, os.O_RDONLY | os.O_NONBLOCK)
+        self._buffer = b""
+        hello = self._read()
+        self.loop_pid: int = hello["pid"]
+
+    def _open_writer(self) -> int:
+        deadline = time.monotonic() + ANSWER_SECONDS
+        while True:
+            try:
+                return os.open(self.requests_path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError as error:
+                if error.errno != errno.ENXIO:
+                    raise
+                require(time.monotonic() < deadline, f"the pane's command never opened its requests: pane {self.pane}")
+                time.sleep(0.05)
+
+    def _read(self) -> dict:
+        deadline = time.monotonic() + ANSWER_SECONDS
+        while b"\n" not in self._buffer:
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, f"the pane's command did not answer within {ANSWER_SECONDS}s")
+            readable, _w, _x = select.select([self.answers], [], [], remaining)
+            if readable:
+                chunk = os.read(self.answers, 65536)
+                if chunk:
+                    self._buffer += chunk
+                else:
+                    time.sleep(0.05)
+        line, self._buffer = self._buffer.split(b"\n", 1)
+        return json.loads(line)
+
+    def hook(self, event: str, body: dict, *, cwd: Path, env: dict[str, str] | None = None, unset: list[str] | None = None) -> dict:
+        merged = dict(env or {})
+        merged.setdefault(ident.MARKER, body.get("conversationId", ""))
+        request = {"argv": [sys.executable, str(ident.HOOK), event], "env": merged, "unset": unset or [], "cwd": str(cwd), "stdin": json.dumps(body)}
+        os.write(self.requests, (json.dumps(request) + "\n").encode("utf-8"))
+        result = self._read()
+        require(result["code"] == 0, f"the hook never fails the session ({event}): {result}")
+        return json.loads(result["stdout"])
+
+    def end(self) -> None:
+        try:
+            os.write(self.requests, (json.dumps({"exit": True}) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        for fd in (self.requests, self.answers):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+HOLY_STAND_IN = r'''#!/bin/bash
+# Stand-in for Holy's agent-state helper: says what it was asked and with what, and writes the pane it was pointed at.
+printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${TMUX:-}" "${TMUX_PANE:-}" >> "$HOME/holy-helper.log"
+[ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || exit 0
+tmux -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE" @holy_agent_state_v1 "v1|$1|$2|0|0|$4|$3"
+'''
+
+
+def install_holy_stand_in(home: Path) -> Path:
+    helper = home / "Library" / "Application Support" / "Holy Ghostty" / "agent-state-hook.sh"
+    helper.parent.mkdir(parents=True, exist_ok=True)
+    helper.write_text(HOLY_STAND_IN, encoding="utf-8")
+    helper.chmod(0o755)
+    return home / "holy-helper.log"
+
+
+def test_only_its_own_pane(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
+    home = Path(base["HOME"])
+    helper_log = install_holy_stand_in(home)
+    cwd = estate.primary
+    trace = root / "pane-hook.log"
+    server_env = dict(base, AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace))
+    tmux = PrivateTmux(sockets, "one", server_env)
+    other_server = PrivateTmux(sockets, "two", server_env)
+
+    conversation = str(uuid.uuid4())
+    own = PaneRuntime(root, tmux, ["agy"], "own", conversation, first=True)
+    decoy = tmux.pane(f"sleep {STAND_IN_SECONDS}")
+    other_pane = other_server.start(f"sleep {STAND_IN_SECONDS}")
+    require(own.pane != decoy, f"two panes on the first server: {own.pane} {decoy}")
+
+    def helper_calls() -> list[list[str]]:
+        return [line.split("\t") for line in helper_log.read_text(encoding="utf-8").splitlines()] if helper_log.exists() else []
+
+    def last_check() -> str:
+        lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
+        return str(lines[-1].get("pane_check"))
+
+    # Its own pane: tmux itself put TMUX and TMUX_PANE in the pane's environment.
+    reply = own.hook("SessionStart", payload(conversation, cwd, "SessionStart"), cwd=cwd)
+    require("injectSteps" in reply, f"the session in its own pane gets its context: {reply}")
+    state = tmux.option(own.pane, "@holy_agent_state_v1")
+    require(state == f"v1|gemini|idle|0|0|{conversation}|session-start", f"Holy's helper wrote the session's own pane: {state!r} ({last_check()})")
+    require(tmux.option(own.pane, "@holy_model_label") == ident.MODEL and tmux.option(own.pane, "@holy_model_source") == "gemini",
+            f"with the model it reports: {tmux.option(own.pane, '@holy_model_label')!r}")
+    require(tmux.option(decoy, "@holy_agent_state_v1") == "" and tmux.option(decoy, "@holy_model_label") == "", "and no other pane")
+    call = helper_calls()[-1]
+    require(call[:4] == ["gemini", "idle", "session-start", conversation] and call[4].startswith(str(tmux.socket)) and call[5] == own.pane,
+            f"the helper was handed the verified server and pane and nothing else: {call}")
+    own.hook("PostToolUse", payload(conversation, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 90}}, stepIdx=2, error=""), cwd=cwd)
+    require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", tmux.option(own.pane, "@holy_watcher_v1")) is not None,
+            f"a scheduled wake-up is written to its own pane: {tmux.option(own.pane, '@holy_watcher_v1')!r}")
+    require(tmux.option(own.pane, "@holy_agent_state_v1").endswith("|tool-complete"), "and a finished tool is the pane's state")
+    record = json.loads((ident.coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))
+    record = record.get("agents", record).get(ident.agent_for(conversation)) or {}
+    require(record.get("pane") == own.pane, f"coord records the pane too, now that it is shown to be the session's: {record.get('pane')}")
+
+    # The user switched model labels off for the pane: the field is left alone.
+    tmux("set-option", "-p", "-t", own.pane, "@holy_claude_model_enabled", "off")
+    tmux("set-option", "-p", "-t", own.pane, "@holy_model_label", "left-as-it-was")
+    own.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="a prompt", invocationNum=0, initialNumSteps=0), cwd=cwd)
+    require(tmux.option(own.pane, "@holy_model_label") == "left-as-it-was", f"a switched-off model label is not rewritten: {tmux.option(own.pane, '@holy_model_label')!r}")
+
+    def refused(label: str, env: dict[str, str], unset: list[str], expect: str, watched: list[tuple[PrivateTmux, str]]) -> None:
+        before_calls = len(helper_calls())
+        before = [(server, pane, server.option(pane, "@holy_agent_state_v1"), server.option(pane, "@holy_watcher_v1"), server.option(pane, "@holy_model_label")) for server, pane in watched]
+        own.hook("PostToolUse", payload(conversation, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 30}}, stepIdx=3, error=""), cwd=cwd, env=env, unset=unset)
+        own.hook("Stop", payload(conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd, env=env, unset=unset)
+        require(expect in last_check(), f"{label}: the trace says why no pane was taken, expected {expect!r}: {last_check()}")
+        require(len(helper_calls()) == before_calls, f"{label}: Holy's helper was not run: {helper_calls()[before_calls:]}")
+        after = [(server, pane, server.option(pane, "@holy_agent_state_v1"), server.option(pane, "@holy_watcher_v1"), server.option(pane, "@holy_model_label")) for server, pane in watched]
+        require(after == before, f"{label}: no pane option changed anywhere: {before} -> {after}")
+
+    everywhere = [(tmux, own.pane), (tmux, decoy), (other_server, other_pane)]
+    refused("an inherited pane on the same server", {"TMUX_PANE": decoy}, [], "runs on terminal", everywhere)
+    refused("a pane that does not exist", {"TMUX_PANE": "%999"}, [], "does not know pane", everywhere)
+    refused("a pane id that is not one", {"TMUX_PANE": "0; kill-server"}, [], "is not a pane id", everywhere)
+    refused("an earlier server on the same socket", {"TMUX": f"{tmux.socket},1,0"}, [], "an earlier server", everywhere)
+    refused("another server, where the same pane id is somebody else's", {"TMUX": other_server.value(), "TMUX_PANE": other_pane}, [], "runs on terminal", everywhere)
+    refused("a socket that is not there", {"TMUX": f"{sockets / 'gone.sock'},1,0"}, [], "does not exist", everywhere)
+    refused("TMUX without TMUX_PANE", {}, ["TMUX_PANE"], "do not come as a pair", everywhere)
+    refused("no tmux at all", {}, ["TMUX", "TMUX_PANE"], "not in tmux", everywhere)
+    require(tmux.fact(own.pane, "pane_id") == own.pane and other_server.fact(other_pane, "pane_id") == other_pane, "both servers and every pane are still there")
+
+    # A headless agy started from somewhere else, carrying this pane in its environment.
+    headless_conversation = str(uuid.uuid4())
+    headless = Runtime(root, dict(base, AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace)), ["agy"], "headless", runs=[headless_conversation])
+    before = (tmux.option(own.pane, "@holy_agent_state_v1"), len(helper_calls()))
+    headless.hook("SessionStart", payload(headless_conversation, cwd, "SessionStart"), cwd=cwd, env={"TMUX": tmux.value(), "TMUX_PANE": own.pane})
+    headless.hook("Stop", payload(headless_conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
+                  cwd=cwd, env={"TMUX": tmux.value(), "TMUX_PANE": own.pane})
+    require((tmux.option(own.pane, "@holy_agent_state_v1"), len(helper_calls())) == before, f"a headless agy that inherited a pane writes nothing to it: {last_check()}")
+    require("runs on terminal" in last_check() or "is not above agy" in last_check(), f"and the trace says the pane is not its own: {last_check()}")
+    headless.end()
+
+    # agy started beneath another agent in that agent's pane: the pane is that agent's.
+    nested_conversation = str(uuid.uuid4())
+    nested = PaneRuntime(root, tmux, ["claude", "agy"], "nested", nested_conversation, first=False)
+    before_calls = len(helper_calls())
+    nested.hook("SessionStart", payload(nested_conversation, cwd, "SessionStart"), cwd=cwd)
+    nested.hook("Stop", payload(nested_conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
+    require("started beneath claude" in last_check(), f"an agy beneath Claude in Claude's pane does not own the pane: {last_check()}")
+    require(tmux.option(nested.pane, "@holy_agent_state_v1") == "" and len(helper_calls()) == before_calls, "and nothing was written to it")
+    nested.end()
+    own.end()
+    print("  ok: on a private tmux server the session's state, model and watcher go to the pane its agy runs in and to no other; "
+          "an inherited pane, a missing one, an earlier or another server, a pane-less or headless agy and an agy beneath another agent write nothing, and the trace says why")
+
+
+BRIDGE_LIKE = r'''#!/usr/bin/env python3
+"""A stand-in for a bridge that speaks for the session a second time."""
+import os, subprocess, sys
+from pathlib import Path
+HOME = Path.home()
+HOLY_STATE_HOOK = HOME / "Library" / "Application Support" / "Holy Ghostty" / "agent-state-hook.sh"
+CLAUDE_HOOKS_DIR = HOME / ".claude" / "hooks"
+env = dict(os.environ)
+env["CLAUDE_SESSION_ID"] = "the conversation"
+pulse = "agent-do-pulse-record.sh"
+snapshot = CLAUDE_HOOKS_DIR / "auto-snapshot.sh"
+lint = CLAUDE_HOOKS_DIR / "post-edit.sh"
+print("{}")
+'''
+
+
+def test_readiness_names_a_second_voice(root: Path) -> None:
+    config = root / "gemini" / "config"
+    (config / "hooks").mkdir(parents=True)
+    target = config / "hooks.json"
+    bridge = config / "hooks" / "gemini-hook-bridge.py"
+    bridge.write_text(BRIDGE_LIKE, encoding="utf-8")
+    installed = root / "installed" / "agent-do-antigravity-hook.py"
+    installed.parent.mkdir()
+    installed.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    legacy = {"SessionStart": [{"type": "command", "command": f"/usr/bin/python3 {bridge} SessionStart", "timeout": 15}],
+              "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"/usr/bin/python3 {bridge} PreToolUse"}]}]}
+    unrelated = {"my-linter-hook": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]}}
+    target.write_text(json.dumps({"holy-and-agent-do": legacy, **unrelated}, indent=2) + "\n", encoding="utf-8")
+    env = {**os.environ, "HOME": str(root / "readiness-home"), "PATH": "/usr/bin:/bin"}
+
+    def register(mode: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(REGISTER), mode, *args], text=True, capture_output=True, check=False, env=env)
+
+    def kinds(proc: subprocess.CompletedProcess) -> list[str]:
+        return [line.split("|", 1)[0] for line in proc.stdout.splitlines() if line.strip()]
+
+    def status(*extra: str) -> dict:
+        proc = register("status", "--command", str(installed), "--hooks-json", str(target), "--json", *extra)
+        require(proc.returncode == 0, f"status answers: {proc.stderr}")
+        return json.loads(proc.stdout)
+
+    register("apply", "--command", str(installed), "--hooks-json", str(target))
+    report = status()
+    require(report["contract"] == "antigravity-hooks-status/1" and report["registered"] is True and report["ready"] is False, f"registered, and not ready beside a second voice: {report}")
+    others = report["others"]
+    require([item["entry"] for item in others] == ["holy-and-agent-do"], f"the bridge is named and the unrelated hook is not: {[item['entry'] for item in others]}")
+    found = others[0]
+    require(found["kind"] == "conflict" and found["legacy_bridge"] is True and found["enabled"] is True, f"as an enabled legacy conflict: {found}")
+    require(any("CLAUDE_SESSION_ID" in reason for reason in found["reasons"]) and any("agent-do's own hooks" in reason for reason in found["reasons"])
+            and any("Holy's pane state" in reason for reason in found["reasons"]), f"with what it does: {found['reasons']}")
+    require("auto-snapshot.sh" in found["also_ran"] and "post-edit.sh" in found["also_ran"], f"and the personal hooks it also ran: {found['also_ran']}")
+    lines = register("status", "--command", str(installed), "--hooks-json", str(target))
+    require(kinds(lines)[-3:] == ["REGISTERED", "CONFLICT", "NOTREADY"] or {"REGISTERED", "CONFLICT", "NOTREADY"} <= set(kinds(lines)), f"the line form says the same: {lines.stdout}")
+
+    # A project that registers this same hook again.
+    project = root / "project-with-hooks"
+    (project / ".agents").mkdir(parents=True)
+    (project / ".agents" / "hooks.json").write_text(json.dumps({"agent-do": {"SessionStart": [{"type": "command", "command": f"{installed} SessionStart"}]}}), encoding="utf-8")
+    report = status("--project", str(project))
+    require(any(item["kind"] == "duplicate" and item["file"].endswith(".agents/hooks.json") for item in report["others"]), f"a second registration of this hook in the project is a duplicate: {report['others']}")
+
+    # The migration: switch the bridge off, and nothing else.
+    before = json.loads(target.read_text(encoding="utf-8"))
+    proc = register("retire-legacy", "--hooks-json", str(target))
+    require(proc.returncode == 0 and "RETIRED" in kinds(proc) and "WROTE" in kinds(proc) and "BACKUP" in kinds(proc), f"retire-legacy switches it off and backs the file up first: {proc.stdout}{proc.stderr}")
+    require(any(line.startswith("NOTCARRIED|holy-and-agent-do|auto-snapshot.sh") for line in proc.stdout.splitlines()), f"and says which personal hooks it does not take over: {proc.stdout}")
+    after = json.loads(target.read_text(encoding="utf-8"))
+    require(after["holy-and-agent-do"] == {"enabled": False, **legacy}, f"the bridge's entry is kept whole and switched off: {after['holy-and-agent-do']}")
+    require(after["my-linter-hook"] == before["my-linter-hook"] and after["agent-do"] == before["agent-do"], "every other entry is exactly as it was")
+    require(bridge.read_text(encoding="utf-8") == BRIDGE_LIKE, "and its script is untouched")
+    report = status()
+    require(report["ready"] is True and [(item["entry"], item["enabled"]) for item in report["others"]] == [("holy-and-agent-do", False)], f"ready, with the bridge reported as retired: {report}")
+    again = register("retire-legacy", "--hooks-json", str(target))
+    require("NOCHANGE" in kinds(again) and "WROTE" not in kinds(again), f"a second run changes nothing: {again.stdout}")
+
+    # Nothing to retire: nothing written.
+    clean = config / "clean.json"
+    clean.write_text(json.dumps(unrelated), encoding="utf-8")
+    proc = register("retire-legacy", "--hooks-json", str(clean))
+    require(kinds(proc) == ["NOCHANGE"] and json.loads(clean.read_text(encoding="utf-8")) == unrelated, f"a file with no bridge is left alone: {proc.stdout}")
+    print("  ok: status names a bridge that speaks for the session a second time, with what it does and the personal hooks it also ran, and calls the session not ready; "
+          "a second registration in the project is a duplicate; retire-legacy switches the bridge off, keeps everything else byte for byte, and is idempotent")
+
+
+def main() -> None:
+    sockets = Path(tempfile.mkdtemp(prefix="agl-"))
+    if len(str(sockets)) > 60:
+        # A Unix socket path is short; the system temp directory is the usual
+        # place for one when the default is nested deep.
+        sockets.rmdir()
+        sockets = Path(tempfile.mkdtemp(prefix="agl-", dir="/tmp"))
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            base = {k: v for k, v in os.environ.items() if k not in fx.THREAD_ENV_KEYS and k not in ident.CONTRACT_CLEAR and k not in ("TMUX", "TMUX_PANE", "AGENT_DO_REPO", "AGENT_DO_HOOK_RUNTIME")}
+            home = root / "home-dir"
+            home.mkdir()
+            base["HOME"] = str(home)
+            base["AGENT_DO_HOME"] = str(root / "home")
+            base["TMUX_TMPDIR"] = str(sockets)
+            base["AGENT_DO_TELEMETRY_SUPPRESS"] = "1"
+            base["AGENT_DO_HOOK_AI"] = "off"
+            base["AGENT_DO_ZPC_INJECT"] = "0"
+            base["AGENT_DO_ZPC_AUTOINIT"] = "0"
+            base["AGENT_DO_BOOTSTRAP_PROMPT_MODE"] = "disabled"
+            base["MANNA_OPERATOR"] = "0"
+            base["AGENT_DO_COORD_ISOLATION_NUDGE"] = "0"
+            base["PATH"] = f"{ROOT}:{base.get('PATH', '')}"
+            base.pop("AGENT_DO_ANTIGRAVITY_HOOK_LOG", None)
+            estate = fx.Estate(root, "antigravity", base, enable=False)
+            ident.trust_stand_ins(base, root)
+            other = fx.Session(base, "other-session")
+            fx.coord_json(["touch"], cwd=estate.primary, env=other.env)
+            try:
+                print("tables:")
+                test_tables_agree_with_the_installer()
+                print("the scripts it runs:")
+                test_what_the_scripts_are_handed(root, base, estate)
+                print("the real hooks:")
+                test_the_real_hooks_make_one_identity(root, base, estate)
+                print("whose pane:")
+                test_only_its_own_pane(root, base, estate, sockets)
+                print("readiness and migration:")
+                test_readiness_names_a_second_voice(root)
+            finally:
+                for stand_in in PaneRuntime.started:
+                    stand_in.end()
+                for server in PrivateTmux.made:
+                    server.kill()
+                for stand_in in Runtime.started:
+                    stand_in.end()
+                ident.drain_background_writers(root)
+    finally:
+        for leftover in sockets.glob("*"):
+            try:
+                leftover.unlink()
+            except OSError:
+                pass
+        try:
+            sockets.rmdir()
+        except OSError:
+            pass
+    print("antigravity lifecycle tests passed")
+
+
+if __name__ == "__main__":
+    main()

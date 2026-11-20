@@ -1,6 +1,8 @@
 # Antigravity CLI hook bundle for agent-do
 
-One hook, registered for four events, gives an Antigravity CLI (`agy`) session its agent-do identity. Without it the session has none: `agent-do manna` refuses with exit 2 and `agent-do coord whoami` reports `native_identity.status: "unbound"`.
+One hook, registered for five events, gives an Antigravity CLI (`agy`) session its agent-do identity and, once it has one, everything else agent-do does for a session: its context, its prompt and tool hooks, and Holy's pane state. Without it the session has none: `agent-do manna` refuses with exit 2 and `agent-do coord whoami` reports `native_identity.status: "unbound"`.
+
+It is the only entry that may speak for an Antigravity session. An older bridge (`holy-and-agent-do`) did the second half by handing agent-do's Claude hooks the conversation as a Claude session id and writing to whatever pane its environment named; see [One voice per session](#one-voice-per-session).
 
 ## Why Antigravity needs a hook for this
 
@@ -47,24 +49,70 @@ Inside `agy`, `/hooks` lists what is loaded. A session that was already running 
 
 | File | Role |
 |---|---|
-| `agent-do-antigravity-hook.py` | The adapter. Binds the conversation, registers coord presence the first time a process is bound, forwards pulse telemetry. Replies with the neutral answer for every event and exits 0 whatever happens. |
-| `agent-do-antigravity-register.py` | `print`, `apply`, `remove`, `status` for the `agent-do` entry in `hooks.json`; `trust` and `trust-status` for the trust record in agent-do's home. `install.sh` calls it. |
+| `agent-do-antigravity-hook.py` | The adapter. Binds the conversation, registers coord presence the first time a process is bound, forwards pulse telemetry, then hands a bound event to the lifecycle module. Exits 0 whatever happens. |
+| `agent_do_antigravity_lifecycle.py` | What a bound session gets besides its identity: agent-do's own hook scripts, and Holy's pane state for a pane verified to be the session's. Loaded by the adapter; if it cannot load, identity is unaffected. |
+| `agent-do-antigravity-register.py` | `print`, `apply`, `remove`, `status` for the `agent-do` entry in `hooks.json`; `retire-legacy` to switch off the older bridge entry; `trust` and `trust-status` for the trust record in agent-do's home. `install.sh` calls it. |
 | `hooks.json.example` | The entry as `print` emits it, with a placeholder path. |
 
 ## Events
 
-| Event | What the hook does |
+Every event binds first (the same conversation again changes nothing and checks nothing). Everything after the bind happens only when it succeeded: presence, pulse, scripts and pane state are all for a conversation bound to the `agy` process above the hook. `hooks.json` is shared with the Antigravity app and IDE; there no `agy` process is above the hook, the bind is refused, and the hook does nothing.
+
+| Event | After the bind |
 |---|---|
-| `SessionStart` | bind; `coord touch`; presence carries the model `agy` reports. Fires for a new conversation only |
-| `PreInvocation` | bind (this is the first event of a resumed conversation); pulse `working`, and a new turn when the prompt changed |
-| `PreToolUse` (`run_command`) | bind, just before the shell that may run `agent-do`; pulse activity |
-| `Stop` | bind; pulse `finished` (`failed` when the payload's `error` is set) |
+| `SessionStart` | `coord touch`; agent-do's session-start context, injected; Holy state `idle`, and the model `agy` reports. Fires for a new conversation only |
+| `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the coord doorbell, the prompt router and the zpc trigger, their context injected; Holy state `working` |
+| `PreToolUse` (`run_command`) | pulse activity; agent-do's command check and zpc trigger. Advice rides on `allow`; a refusal is `deny` |
+| `PostToolUse` (every tool) | pulse activity; Holy state `working`; for an edit, the touch ledger and the zpc trigger; for a scheduled wake-up, Holy's watcher |
+| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop or by the zpc write nudge; Holy state `finished`, `failed` or `idle` |
 
-Every event binds (the same conversation again changes nothing and checks nothing), and presence and pulse are written only after a bind succeeded. `hooks.json` is shared with the Antigravity app and IDE; there no `agy` process is above the hook, the bind is refused, and the hook does nothing.
+The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 
-`PreToolUse` is scoped to `run_command` so no other tool call pays for the hook. The handlers set no timeout and take Antigravity's default. Keep all four events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
+`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. Only the prompt handler sets a timeout of its own, because it runs three scripts; the others take Antigravity's default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
 
 Antigravity has no session-end, prompt-submit or notification event. So there is no `coord stop` when a session exits (coord verifies the `agy` process gone instead), and this hook never sets coord's `needs-user` pulse state.
+
+### Permissions
+
+This hook grants nothing. In Antigravity's contract a `PreToolUse` reply of `allow` hands the call to the next hook or the default policy; the reply that approves is `auto_approve`, and this hook never sends it. It says `deny` only when agent-do's own command check refuses a command. Whether a tool call prompts is decided by `agy`'s own settings and by the user's own hooks.
+
+### Holy's pane
+
+Holy shows a session's state from options on its tmux pane, written by Holy's own helper (`~/Library/Application Support/Holy Ghostty/agent-state-hook.sh`). The helper writes to the pane `TMUX_PANE` names, on the server `TMUX` names, and does not ask whose pane that is. An `agy` started from an agent's pane inherits that agent's `TMUX_PANE`.
+
+So the hook runs the helper, and writes the model label and watcher, only for a pane shown to be the session's own:
+
+1. `TMUX` and `TMUX_PANE` both name something, and the socket exists and is the user's.
+2. The server on that socket is the one `TMUX` names (the same server pid) and knows the pane.
+3. The `agy` process above the hook runs on that pane's terminal.
+4. The pane's own process is `agy` or is above it, and no other agent runtime (`claude`, `codex`, another `agy`) is the pane's process or stands between them.
+
+Anything else writes nothing, and the trace says which check failed. The same verified pane, or none, is what the hook's children and coord's record are given. Every tmux command names the socket; the default server is never asked.
+
+## One voice per session
+
+An Antigravity session is ready when exactly one entry speaks for it. `status` reads every other entry in `~/.gemini/config/hooks.json`, and in a project's `.agents/hooks.json` with `--project`, and reports:
+
+- `DUPLICATE`: this same hook registered a second time;
+- `CONFLICT`: an entry whose script names the session in its environment, runs agent-do's own hooks, or writes Holy's pane state;
+- `READY` or `NOTREADY`, and with `--json` one object under the contract `antigravity-hooks-status/1`, which is what a readiness reader takes.
+
+It reads files and runs nothing.
+
+### Migrating from the `holy-and-agent-do` bridge
+
+That bridge is a script under `~/.gemini/config/hooks/` registered for the same events. Beside this hook it is a second voice: it gives agent-do's Claude hooks the conversation as `CLAUDE_SESSION_ID`, so a writer that outlives it records a Claude label for an Antigravity conversation, and it writes Holy's state to an inherited pane.
+
+```bash
+./install.sh --antigravity --register-hooks --antigravity-retire-legacy
+```
+
+registers this hook and then switches the bridge's entry off (`"enabled": false`). It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
+
+Two things the bridge did are not agent-do's and are not carried over. `retire-legacy` names them when it runs:
+
+- **Personal hooks** it called from `~/.claude/hooks/` (a snapshot at the end of a turn, a formatter after an edit, a screenshot hint). Register them under an entry of your own.
+- **Its `allow` reply to every tool call.** That reply defers to the default policy, as this hook's does, so retiring the bridge changes no permission. A user who wants tool calls approved without a prompt sets that in `agy`'s own settings or in a hook of their own that replies `auto_approve`.
 
 ## The terminal sandbox
 
@@ -88,4 +136,4 @@ agent-do manna identity --json  # label, proof, how it was resolved, and a host 
 AGENT_DO_ANTIGRAVITY_HOOK_LOG=/tmp/agy-hook.log agy   # one line per hook run: event, conversation, bound or why not
 ```
 
-The trace records event names, the conversation id and outcomes. When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `conflict`, `unavailable`, `payload`). A subagent's events show as `conflict`, and so does every event of its parent after the subagent's first. It never records the prompt or a tool's arguments.
+The trace records event names, the conversation id and outcomes, and for a bound event the pane check: the pane taken as the session's, or the check that failed (`pane_check`). When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `conflict`, `unavailable`, `payload`). A subagent's events show as `conflict`, and so does every event of its parent after the subagent's first. It never records the prompt or a tool's arguments.

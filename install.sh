@@ -30,6 +30,10 @@
 #   ./install.sh --no-cursor      # Skip Cursor install even when ~/.cursor/ exists
 #   ./install.sh --antigravity    # Force the Antigravity CLI hook install even without agy
 #   ./install.sh --no-antigravity # Skip it even when agy is installed
+#   ./install.sh --antigravity-retire-legacy
+#                                 # With --register-hooks: also switch off ("enabled": false) the
+#                                 # older holy-and-agent-do bridge entry, which speaks for the same
+#                                 # session a second time. Deletes nothing; never the default
 #   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, Cursor, and Antigravity)
 
 set -euo pipefail
@@ -68,6 +72,9 @@ REGISTER_HOOKS="ask"
 INSTALL_CURSOR="auto"
 # Default: auto (yes if the Antigravity CLI or its state directory is present).
 INSTALL_ANTIGRAVITY="auto"
+# Switching off another entry in the user's hooks file is never a default: it
+# is asked for by name (--antigravity-retire-legacy).
+RETIRE_ANTIGRAVITY_LEGACY="no"
 for arg in "$@"; do
     case "$arg" in
         --codex)          INSTALL_CODEX="yes" ;;
@@ -76,6 +83,7 @@ for arg in "$@"; do
         --no-cursor)      INSTALL_CURSOR="no"  ;;
         --antigravity)    INSTALL_ANTIGRAVITY="yes" ;;
         --no-antigravity) INSTALL_ANTIGRAVITY="no"  ;;
+        --antigravity-retire-legacy) RETIRE_ANTIGRAVITY_LEGACY="yes" ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     REGISTER_HOOKS="no"  ;;
     esac
@@ -392,6 +400,19 @@ report_antigravity_status() {
             BADTRUST)     warn "Cannot read the trust record: ${detail}" ;;
             OVERRIDE)     warn "${detail}" ;;
             UNTRUSTED)    info "Removed the Antigravity entry from ${detail}" ;;
+            # One voice per session (mn-b62013): another enabled entry that
+            # names the session, runs agent-do's hooks or writes Holy's pane
+            # state is a second one, and the session is not ready beside it.
+            READY)        info "Ready: ${detail}" ;;
+            NOTREADY)     warn "Not ready: ${detail}" ;;
+            CONFLICT)     warn "Another hook entry speaks for the same session: ${detail}. Switch it off with ./install.sh --antigravity --register-hooks --antigravity-retire-legacy" ;;
+            DUPLICATE)    warn "This hook is registered a second time: ${detail}. Remove the extra entry" ;;
+            RETIRED)      info "Switched off: ${detail}" ;;
+            WAS)          info "  it ${detail#*|}" ;;
+            NOTCARRIED)   warn "  ${detail#*|}" ;;
+            BACKUP)       info "Backed up to ${detail}" ;;
+            WROTE)        info "Wrote ${detail}" ;;
+            NOCHANGE)     info "${detail}" ;;
         esac
     done
 }
@@ -1089,6 +1110,22 @@ if [ "$should_install_antigravity" = "yes" ]; then
         fi
     else
         print_antigravity_snippet
+    fi
+
+    # The one migration step, and only when asked for by name: the older
+    # bridge entry is switched off, never deleted, and only beside a
+    # registration that just succeeded. What it also did that agent-do does
+    # not take over (a user's personal hooks) is printed, not dropped silently.
+    if [ "$RETIRE_ANTIGRAVITY_LEGACY" = "yes" ]; then
+        if [ "${antigravity_registered:-no}" = "yes" ]; then
+            if retire_output=$(antigravity_hooks_register retire-legacy); then
+                printf '%s\n' "$retire_output" | report_antigravity_status
+            else
+                err "Could not switch off the legacy bridge entry in $ANTIGRAVITY_DISPLAY; nothing was changed"
+            fi
+        else
+            warn "--antigravity-retire-legacy does nothing without a registration: add --register-hooks"
+        fi
     fi
 
     # What is actually in place now, whichever path ran. Registering a hook

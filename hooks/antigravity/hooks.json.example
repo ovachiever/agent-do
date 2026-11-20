@@ -9,7 +9,8 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreInvocation"
+        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreInvocation",
+        "timeout": 41
       }
     ],
     "Stop": [
@@ -25,6 +26,17 @@
           {
             "type": "command",
             "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreToolUse"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PostToolUse"
           }
         ]
       }

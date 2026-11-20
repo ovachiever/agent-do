@@ -186,9 +186,29 @@
         "SessionStart",
         "PreInvocation",
         "PreToolUse",
+        "PostToolUse",
         "Stop"
       ],
       "hook_events_are_all_required": "each registered event delivers the conversation it names to Manna, and that delivery is what marks a process that has met a second conversation; an entry trimmed to fewer events is not this contract",
+      "after_the_bind": {
+        "rule": "for an event whose conversation the bind took, and for no other, the hook runs agent-do's own session, prompt, tool and stop hooks with the conversation id as their payload's session_id, injects their context, and publishes Holy's pane state (mn-b62013)",
+        "environment": "every child runs without the variables in clear; nothing gives it the conversation as CLAUDE_SESSION_ID. Beneath agy it is the conversation by ancestry; having lost that ancestry it is nobody",
+        "permission": "none granted: the PreToolUse reply is allow (defer to the next hook or the default policy) or deny when agent-do's own command check refuses; never auto_approve",
+        "pane": "Holy's helper, the model label and the watcher are written only for a pane verified to be the session's: the server TMUX names answers and knows TMUX_PANE, the agy process runs on that pane's terminal, the pane's own process is agy or above it, and no other agent runtime is the pane's process or between them. The hook's children and coord's record get that pane or none",
+        "not_carried": "a user's personal hooks and any approval policy; they are the user's own entry"
+      },
+      "readiness": {
+        "contract": "antigravity-hooks-status/1",
+        "ask": "hooks/antigravity/agent-do-antigravity-register.py status --command <installed hook> [--hooks-json <path>] [--project <dir>] --json",
+        "ready_when": "the agent-do entry is registered and on, its hook file is in place, and no other enabled entry in the global file or the project's .agents/hooks.json is a duplicate registration or names the session, runs agent-do's hooks, or writes Holy's pane state",
+        "reads_only": true
+      },
+      "legacy_bridge": {
+        "entry": "holy-and-agent-do",
+        "script": "~/.gemini/config/hooks/gemini-hook-bridge.py",
+        "why_it_conflicts": "it runs agent-do's Claude hooks with CLAUDE_SESSION_ID set to the conversation, so a writer that outlives it records a claude-<16> label for an Antigravity conversation, and it writes Holy's pane state to an inherited TMUX_PANE (measured 2026-11-18)",
+        "migration": "./install.sh --antigravity --register-hooks --antigravity-retire-legacy: registers the agent-do entry, then sets \"enabled\": false on the bridge's entry; deletes nothing, backs the file up first, undone by setting enabled to true"
+      },
       "states": {
         "bound": "the hook has run for this agy process: Manna resolves antigravity-<16> with its proof and a host block; coord resolves session-<12>, runtime antigravity, anchored to the agy process. What Manna answers depends on the agent-do home the caller's environment names (AGENT_DO_HOME, or HOME), so coord takes the conversation's label two ways only. A caller that could not have chosen its home is the conversation and is not held to the session's record: the conversation's own hook (a caller in the agy process's POSIX session), or a caller whose agent-do home is the user's own (~/.agent-do from the password database; coord resolves the home once, hands Manna that path and judges that path); its registration puts its proof on a record that has none or carries someone else's. Any other caller is the conversation only when the session's record already carries its Manna proof: no record, a record with no proof, another proof and an unreadable store are refused with exit 2, at identification and again under the store lock in every section that writes",
         "unbound": "agy is the nearest runtime and nothing is bound to it (no hook has run, or the conversation its hook named has not been taken): Manna refuses with exit 2 and names the hook and the reason; coord keys a session to the agy process that holds no Manna identity",

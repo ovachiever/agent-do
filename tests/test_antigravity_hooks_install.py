@@ -57,10 +57,16 @@ def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
     data = json.loads(target.read_text(encoding="utf-8"))
     require(list(data) == ["agent-do"], f"a new file holds only the agent-do entry: {list(data)}")
     entry = data["agent-do"]
-    require(sorted(entry) == ["PreInvocation", "PreToolUse", "SessionStart", "Stop"], f"the registered events: {sorted(entry)}")
-    require(entry["PreToolUse"][0]["matcher"] == "run_command", f"tool events are scoped to the shell tool: {entry['PreToolUse']}")
-    handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0]]
-    require(all(h["type"] == "command" and "timeout" not in h for h in handlers), f"handlers take the runtime's default timeout: {handlers}")
+    require(sorted(entry) == ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"], f"the registered events: {sorted(entry)}")
+    require(entry["PreToolUse"][0]["matcher"] == "run_command", f"the gate before a tool is scoped to the shell tool: {entry['PreToolUse']}")
+    require(entry["PostToolUse"][0]["matcher"] == "*", f"every finished tool is activity: {entry['PostToolUse']}")
+    handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0], entry["PostToolUse"][0]["hooks"][0]]
+    require(all(h["type"] == "command" for h in handlers), f"every handler is a command: {handlers}")
+    # Antigravity gives a handler 30 seconds unless told otherwise. Only the
+    # prompt event, which runs three of agent-do's scripts, asks for more
+    # (tests/test_antigravity_lifecycle.py holds the number to its sources).
+    timed = [h for h in handlers if "timeout" in h]
+    require(timed == [entry["PreInvocation"][0]], f"only the prompt handler sets a timeout of its own: {handlers}")
     require(
         entry["SessionStart"][0]["command"] == f"'{command}' SessionStart",
         f"the command is quoted and names its event: {entry['SessionStart'][0]['command']}",
@@ -143,7 +149,7 @@ def test_status_says_what_is_missing(root: Path) -> None:
     present = {**nowhere, "PATH": f"{bindir}:/usr/bin:/bin"}
     register("apply", "--command", str(command), "--hooks-json", str(target), env=present)
     proc = register("status", "--command", str(command), "--hooks-json", str(target), env=present)
-    require(kinds(proc) == ["AGY", "REGISTERED"] and str(fake) in proc.stdout, f"found without being run, and registered: {proc.stdout}")
+    require(kinds(proc) == ["AGY", "REGISTERED", "READY"] and str(fake) in proc.stdout, f"found without being run, registered, and the only voice for the session: {proc.stdout}")
     proc = register("status", "--command", str(root / "other" / "hook.py"), "--hooks-json", str(target), env=present)
     require("STALE" in kinds(proc), f"an entry for another install is called out of date: {proc.stdout}")
     print("  ok: status names a missing CLI, a missing wrapper, a missing, stale or switched-off registration; it never runs agy")
@@ -235,7 +241,7 @@ def test_registered_events_are_handled_and_published() -> None:
     require(contract["hooks_file"] == "~/.gemini/config/hooks.json", f"the contract names the hooks file: {contract['hooks_file']}")
 
     install = INSTALL.read_text(encoding="utf-8")
-    for needle in ("--antigravity)", "--no-antigravity)", "antigravity_hooks_register apply", "antigravity_hooks_register remove", "antigravity_hooks_register print", "antigravity_hooks_register status"):
+    for needle in ("--antigravity)", "--no-antigravity)", "antigravity_hooks_register apply", "antigravity_hooks_register remove", "antigravity_hooks_register print", "antigravity_hooks_register status", "antigravity_hooks_register retire-legacy", "--antigravity-retire-legacy)"):
         require(needle in install, f"install.sh wires {needle}")
     uninstall = install[install.index("uninstall() {"):install.index("# 1. Symlink")]
     require('rm "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"' in uninstall and "antigravity_hooks_register remove" in uninstall, "uninstall removes the wrapper and the registration")
