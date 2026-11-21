@@ -365,7 +365,10 @@ def test_prompt_router_answers_as_the_session(root: Path, base: dict[str, str]) 
     # id Codex exports is that session's Manna identity. The router names its
     # coord child after the payload and leaves the thread alone.
     thread = new_id()
-    codex = Runtime(base, root, new_id(), inherited=dict(leaked(launcher), CODEX_THREAD_ID=thread))
+    # This successful hook event belongs to the same thread as its command.
+    # A different payload id is the crossed-identity case, now refused beneath
+    # Codex and covered by test_launch_identity.py (mn-ff9415).
+    codex = Runtime(base, root, thread, inherited=dict(leaked(launcher), CODEX_THREAD_ID=thread))
     codex_is = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, CODEX_THREAD_ID=thread))
     routed = codex.prompt(estate.primary, hook=CODEX_PROMPT_ROUTER, extra_env={"AGENT_DO_REPO": str(HOOKS_TREE)})
     record = records(estate).get(coord_agent(codex.session_id))

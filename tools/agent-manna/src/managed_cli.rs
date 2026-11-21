@@ -154,6 +154,9 @@ struct IdentityData {
     operator: bool,
     /// How this identity was resolved, under a named contract.
     resolution: ResolutionData,
+    /// Consistency is separate from successful identity resolution. A reader
+    /// must not call a mismatched environment healthy just because it resolved.
+    identity_health: serde_json::Value,
     /// Present only when the session is bound to its runtime process by that
     /// runtime's hook (the Antigravity CLI), never for an environment-borne
     /// or pinned identity.
@@ -221,6 +224,7 @@ struct RefusalData {
     success: bool,
     error: String,
     resolution: ResolutionData,
+    identity_health: serde_json::Value,
 }
 
 fn refuse(
@@ -234,6 +238,7 @@ fn refuse(
         success: false,
         error: message.to_string(),
         resolution: ResolutionData::refused(state, runtime),
+        identity_health: crate::launch_identity::unavailable(state),
     };
     if json {
         match serde_json::to_string(&data) {
@@ -457,7 +462,20 @@ fn pause_before_lock() {
 // identity
 // ----------------------------------------------------------------------------
 
-pub fn cmd_identity(json: bool, bind_hook: Option<String>) -> ! {
+pub fn cmd_identity(json: bool, bind_hook: Option<String>, preflight: bool) -> ! {
+    if preflight {
+        let report = crate::launch_identity::preflight();
+        let code = if report["ready"] == true {
+            0
+        } else {
+            EXIT_NEEDS_AUTHORIZATION
+        };
+        if json {
+            println!("{}", report);
+            std::process::exit(code);
+        }
+        output_failure(report, code);
+    }
     if let Some(runtime) = bind_hook {
         bind_host_session(&runtime, json);
     }
@@ -484,6 +502,7 @@ pub fn cmd_identity(json: bool, bind_hook: Option<String>) -> ! {
             proof: session.proof().to_string(),
             operator: session.is_operator(),
             resolution: ResolutionData::resolved(resolved.source),
+            identity_health: crate::launch_identity::health(resolved.source),
             host,
             note: "the proof is a digest and safe to hand to the operator for `coordinator grant`; the token itself never prints",
         },

@@ -1,6 +1,19 @@
 {
   "contract": "launch-identity/2",
   "document": "docs/LAUNCH-IDENTITY.md",
+  "preflight": {
+    "command": "agent-do manna identity --preflight --json",
+    "contract": "launch-preflight/1",
+    "rule": "run in the final environment before starting the runtime; every clear-list variable present, even empty, is a leak except a complete valid explicit Manna pin deliberately assigned to this launch; exit 0 when clean or pinned, 2 on leaks; prints names, readers and consequences, never values; does not resolve identity or access state",
+    "pin_intent": "a complete valid pin is reported as a pin; the launcher decides whether it was deliberately assigned, because inherited and deliberate pairs cannot be distinguished from their values",
+    "consumer": "Holy mn-9378c4 clears launch commands and tmux global environment and gates launch on this result; mn-f0b1cc presents it in readiness"
+  },
+  "identity_health": {
+    "contract": "session-identity-health/1",
+    "where": "identity_health in manna identity --json and coord whoami --json, including a Codex Coord refusal",
+    "rule": "identity consistency only, not installed readiness; ready=false on mismatch or unavailable evidence; compare full ids, never compact labels; explicit pins and host-bound identities are reported separately",
+    "codex_coord_policy": "beneath an observed codex process carrying CODEX_THREAD_ID and a coord session override, Coord requires Manna's current consistency report before registration or work writes; coord-runtime-mismatch or unavailable evidence refuses with exit 2; a lower-priority unused Claude session disagreement is reported without refusing the correctly selected actor; a complete valid explicit Manna pin remains a deliberate lane; no identity or claim is silently migrated"
+  },
   "supersedes": "launch-identity/1, the first submission of mn-9c9959 (3de8041), which review did not accept and which never landed. A second review (2026-11-17, of 87d8767) found a hosted conversation passing for its host; that is corrected within this version, which has not landed either",
   "identity_contract": {
     "name": "manna-identity/1",
@@ -58,7 +71,7 @@
     {
       "name": "AGENT_DO_COORD_SESSION",
       "read_by": "coord",
-      "why": "coord session pin; the Claude and Cursor session-start hooks replace an inherited value with their payload's session, and Codex, which has no such channel, still reads it in its commands"
+      "why": "coord session pin; the Claude and Cursor session-start hooks replace an inherited value with their payload's session. Beneath an observed Codex process with its own thread id, an inconsistent pin is refused before registration; outside that guard it still names the session"
     },
     {
       "name": "AGENT_DO_COORD_PID",

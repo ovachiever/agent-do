@@ -10,6 +10,7 @@ use chrono::{SecondsFormat, Utc};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+mod launch_identity;
 mod managed_cli;
 
 use manna_core::age::{age_of, dated};
@@ -133,6 +134,10 @@ enum Commands {
     Identity {
         #[arg(long)]
         json: bool,
+        /// Inspect this launch environment against the canonical clear list;
+        /// exit 2 on leaks. Does not resolve identity or access any state
+        #[arg(long, conflicts_with = "bind_hook")]
+        preflight: bool,
         /// Hook-only: bind the conversation in a runtime's hook payload (stdin
         /// JSON) to the runtime process above this one. Only `antigravity`
         /// binds this way, and only from a process agy itself started as a
@@ -4156,7 +4161,11 @@ fn main() {
         } => cmd_create(title, description, issue_type, track, source, prompt),
         Commands::Claim { id } => cmd_claim(id),
         Commands::Done { id, assessment } => cmd_done(id, assessment),
-        Commands::Identity { json, bind_hook } => managed_cli::cmd_identity(json, bind_hook),
+        Commands::Identity {
+            json,
+            bind_hook,
+            preflight,
+        } => managed_cli::cmd_identity(json, bind_hook, preflight),
         Commands::Coordinator { command } => managed_cli::cmd_coordinator(command),
         Commands::Managed { command } => managed_cli::cmd_managed(command),
         Commands::Submit {
