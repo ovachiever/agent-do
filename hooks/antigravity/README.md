@@ -68,7 +68,7 @@ Every event binds first (the same conversation again changes nothing and checks 
 
 The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 
-`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. Only the prompt handler sets a timeout of its own, because it runs three scripts; the others take Antigravity's default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
+`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. A handler sets a timeout of its own only where the hook may need longer than Antigravity's default: the prompt, which runs three scripts, and the session start and a finished tool, which each write a state and a field to the pane behind a fresh look at who owns it. The gate before a command and the stop take the default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
 
 Antigravity has no session-end, prompt-submit or notification event. So there is no `coord stop` when a session exits (coord verifies the `agy` process gone instead), and this hook never sets coord's `needs-user` pulse state.
 
@@ -101,15 +101,24 @@ So the hook runs the helper, and writes the model label and watcher, only for a 
 
 Anything else writes nothing, and the trace says which check failed. The same verified pane, or none, is what the hook's children and coord's record are given. Every tmux command names the socket; the default server is never asked.
 
+**A pane number is not the binding.** tmux gives the same number to whatever runs in the pane next. So what was verified is kept with it (the server's pid, the pane's own process and terminal, the `agy` process by pid and start time) and looked at again at each write, however long the hook's scripts took in between:
+
+- before Holy's helper runs, the `agy` process must still be that process on that terminal, and tmux must still report that server, pane process and terminal;
+- the model label and the watcher are set by one tmux command that compares the server, pane process and terminal with the ones verified and writes only if all three hold, so the comparison and the write are a single step on the server.
+
+A pane whose process was replaced, or whose `agy` has exited, is left exactly as it is; the trace line carries `withheld:` and the reason, and nothing more is written through that binding. One gap is Holy's to close: the helper writes by pane number, so between this hook's look and the helper's own write there is the time the helper takes to start.
+
 ## One voice per session
 
 An Antigravity session is ready when exactly one entry speaks for it. `status` reads every other entry in `~/.gemini/config/hooks.json`, and in a project's `.agents/hooks.json` with `--project`, and reports:
 
 - `DUPLICATE`: this same hook registered a second time;
-- `CONFLICT`: an entry whose script names the session in its environment, runs agent-do's own hooks, or writes Holy's pane state;
-- `READY` or `NOTREADY`, and with `--json` one object under the contract `antigravity-hooks-status/1`, which is what a readiness reader takes.
+- `CONFLICT`: an entry whose command, or a script that command names, names the session in its environment, runs agent-do's own hooks, or writes Holy's pane state. The `holy-and-agent-do` registration is one by its name or its script's even when the script is not there to read;
+- `INVALID`: a hooks file that applies to the session and could not be inspected (unreadable, not JSON, not an object, not a regular file). The session is not ready beside one: a file that was not read establishes nothing;
+- `UNVERIFIED`: an enabled entry that showed none of the above and whose behaviour could not be established: a script it names is missing or unreadable, or it runs a program that is not a script. It is named, and is neither called a second voice nor called clear;
+- `READY` or `NOTREADY`, and with `--json` one object under the contract `antigravity-hooks-status/1`, which is what a readiness reader takes. `READY` names the files it read and any `UNVERIFIED` entry it does not cover; the object carries them as `inspected`, `uninspected` and `unverified`, beside `others` (the conflicts and duplicates).
 
-It reads files and runs nothing.
+It reads files and runs nothing. It reads every script a command names (each word ending `.py` or `.sh`, and a program named by path that opens with `#!`) and the command's own text; it does not interpret shell. It reads the global file and `<project>/.agents/hooks.json` and no other place a hook could be loaded from.
 
 ### Migrating from the `holy-and-agent-do` bridge
 

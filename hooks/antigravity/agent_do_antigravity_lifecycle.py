@@ -30,7 +30,12 @@ Three rules hold everything here together.
    server named by `TMUX` is the one answering, the pane named by `TMUX_PANE`
    exists there, the `agy` process runs on that pane's terminal, the pane's
    own process is above it, and no other agent runtime stands between them.
-   An inherited `TMUX_PANE` proves none of that.
+   An inherited `TMUX_PANE` proves none of that. What was verified is kept
+   with the pane (the server's pid, the pane's process and terminal, the
+   `agy` process and its start time) and looked at again at every write: a
+   pane number outlives the session that ran in it, so a pane whose process
+   was replaced, or whose `agy` is gone, is left as it is and the trace says
+   why (review R2, 2026-11-21).
 3. This module adds no permission decision of its own. Before a command it
    replies `allow`, the adapter's reply since it only bound identity, or
    `deny` when agent-do's own check refuses the command. It never replies
@@ -92,6 +97,9 @@ AGENT_RUNTIMES = {"claude", "codex", "agy"}
 OWN_STOP_REASONS = {"no_tool_call", "model_stop"}
 CANCELED_REASON = "user_canceled"
 PANE_ID = re.compile(r"%[0-9]+\Z")
+# A pane's terminal as tmux names it. It is written into a tmux comparison, so
+# nothing that could end or split one is taken for a terminal.
+PANE_TTY = re.compile(r"/dev/[A-Za-z0-9/]+\Z")
 
 
 def hook_budget_seconds(event: str) -> int:
@@ -106,9 +114,34 @@ def hook_budget_seconds(event: str) -> int:
     return sum(seconds for _name, seconds in table.get(event, ()))
 
 
-def pane_budget_seconds() -> int:
-    """The longest the pane check and Holy's writes may take for one event: one tmux read, a state and a field."""
-    return FACT_BUDGET_SECONDS + HOLY_BUDGET_SECONDS + FACT_BUDGET_SECONDS
+# What each event may publish to the pane, as `run` does it: Holy's state
+# through its helper, and a field (the model label or the watcher) this module
+# sets itself.
+PANE_WRITES = {
+    "SessionStart": ("state", "field"),
+    "PreInvocation": ("field", "state"),
+    "PreToolUse": (),
+    "PostToolUse": ("state", "field"),
+    "Stop": ("state",),
+}
+
+
+def pane_budget_seconds(event: str | None = None) -> int:
+    """The longest the pane check and Holy's writes may take for one event; for the busiest event when none is named.
+
+    One tmux read to verify the pane. Then each write behind a fresh look at
+    who owns the pane: for the state, the process table and tmux, then Holy's
+    helper; for a field, the process table and the tmux command that compares
+    and writes, and one more tmux read to say why when nothing was written.
+    """
+    verify = FACT_BUDGET_SECONDS
+    costs = {
+        "state": FACT_BUDGET_SECONDS + FACT_BUDGET_SECONDS + HOLY_BUDGET_SECONDS,
+        "field": FACT_BUDGET_SECONDS + FACT_BUDGET_SECONDS + FACT_BUDGET_SECONDS,
+    }
+    if event not in PANE_WRITES:
+        return max(pane_budget_seconds(known) for known in PANE_WRITES)
+    return verify + sum(costs[write] for write in PANE_WRITES[event])
 
 
 # --- the session's children -------------------------------------------------
@@ -221,12 +254,28 @@ def forget_prompt(home: Path, conversation: str) -> None:
 
 
 class Pane:
-    """A tmux pane shown to be this session's, with the server it lives on."""
+    """A tmux pane shown to be this session's: the server and pane, and the processes that made it so.
 
-    def __init__(self, tmux: str, socket: str, pane_id: str) -> None:
+    The pane id alone is not the binding. tmux gives the same id to whatever
+    runs in the pane next, so what was verified is kept with it: the server's
+    pid, the pane's own process, its terminal, and the `agy` process by pid
+    and start time. Every write looks at those again (`still_owned`, and the
+    condition `set_pane_options` hands tmux). `lost` is why the binding
+    stopped holding, once a write found that it had; nothing is written
+    through it after that. A Pane that names no processes is never written.
+    """
+
+    def __init__(self, tmux: str, socket: str, pane_id: str, server_pid: str = "", pane_pid: str = "", pane_tty: str = "",
+                 agy_pid: int = 0, agy_started: str = "", lost: str = "") -> None:
         self.tmux = tmux
         self.socket = socket
         self.pane_id = pane_id
+        self.server_pid = server_pid
+        self.pane_pid = pane_pid
+        self.pane_tty = pane_tty
+        self.agy_pid = agy_pid
+        self.agy_started = agy_started
+        self.lost = lost
 
 
 def process_row(pid: int) -> dict | None:
@@ -343,10 +392,15 @@ def verify_pane(env: dict[str, str], hook_pid: int) -> tuple[Pane | None, str]:
         return None, f"the server on {socket} is pid {facts['pid']}; TMUX names pid {server_pid}, an earlier server"
     if not agy["tty"] or agy["tty"] in ("??", "-") or f"/dev/{agy['tty']}" != facts["pane_tty"]:
         return None, f"agy (pid {agy['pid']}) runs on terminal {agy['tty'] or 'none'}, and pane {pane_id} is {facts['pane_tty']}"
+    if not PANE_TTY.match(facts["pane_tty"]) or not facts["pane_pid"].isdigit():
+        return None, f"tmux did not name a terminal and a process for pane {pane_id} ({facts['pane_tty']!r}, {facts['pane_pid']!r})"
+    # The binding: this server, this pane's process and terminal, this agy.
+    bound = Pane(tmux, socket, pane_id, server_pid=server_pid, pane_pid=facts["pane_pid"], pane_tty=facts["pane_tty"],
+                 agy_pid=agy["pid"], agy_started=agy["lstart"])
     above_agy = chain[position + 1:]
     pane_position = next((index for index, row in enumerate(above_agy) if str(row["pid"]) == facts["pane_pid"]), None)
     if str(agy["pid"]) == facts["pane_pid"]:
-        return Pane(tmux, socket, pane_id), f"pane {pane_id} on {socket}: agy (pid {agy['pid']}) is the pane's own process"
+        return bound, f"pane {pane_id} on {socket}: agy (pid {agy['pid']}) is the pane's own process"
     if pane_position is None:
         return None, f"the process of pane {pane_id} (pid {facts['pane_pid']}) is not above agy (pid {agy['pid']})"
     # Everything from agy's parent up to and including the pane's own process:
@@ -354,7 +408,53 @@ def verify_pane(env: dict[str, str], hook_pid: int) -> tuple[Pane | None, str]:
     outer = [row["name"] for row in above_agy[:pane_position + 1] if row["name"] in AGENT_RUNTIMES]
     if outer:
         return None, f"agy (pid {agy['pid']}) was started beneath {outer[0]} in pane {pane_id}; the pane is that session's"
-    return Pane(tmux, socket, pane_id), f"pane {pane_id} on {socket}: agy (pid {agy['pid']}) runs on its terminal beneath its process"
+    return bound, f"pane {pane_id} on {socket}: agy (pid {agy['pid']}) runs on its terminal beneath its process"
+
+
+# --- is it still this session's ---------------------------------------------
+
+
+def owner_gone(pane: Pane) -> str:
+    """Why the `agy` process this pane was verified with is not the one there now; empty when it is.
+
+    A pid is reused, so the start time is part of who the process is.
+    """
+    if not (pane.server_pid and pane.pane_pid and pane.pane_tty and pane.agy_pid and pane.agy_started):
+        return "the binding does not say which processes were verified"
+    row = process_row(pane.agy_pid)
+    if row is None:
+        return f"agy (pid {pane.agy_pid}) is no longer running"
+    if row["name"] != "agy" or row["lstart"] != pane.agy_started:
+        return f"pid {pane.agy_pid} is no longer the agy process that was verified"
+    if f"/dev/{row['tty']}" != pane.pane_tty:
+        return f"agy (pid {pane.agy_pid}) is no longer on the terminal of pane {pane.pane_id}"
+    return ""
+
+
+def pane_changed(pane: Pane) -> str:
+    """Why the pane is not the one that was verified, by what its server says now; empty when it is."""
+    facts = tmux_facts(pane.socket, pane.pane_id)
+    if facts is None or not facts["pane_id"]:
+        return f"the tmux server on {pane.socket} no longer knows pane {pane.pane_id}"
+    if facts["pid"] != pane.server_pid:
+        return f"the server on {pane.socket} is pid {facts['pid']}, not the server (pid {pane.server_pid}) the pane was verified on"
+    if facts["pane_pid"] != pane.pane_pid:
+        return f"pane {pane.pane_id} now runs pid {facts['pane_pid']}; it was verified running pid {pane.pane_pid}"
+    if facts["pane_tty"] != pane.pane_tty:
+        return f"pane {pane.pane_id} is now {facts['pane_tty']}; it was verified as {pane.pane_tty}"
+    return ""
+
+
+def still_owned(pane: Pane) -> bool:
+    """Whether the binding holds now: the same agy process, in the same pane process, on the same server.
+
+    Read at the moment of asking and never remembered as true. Once it has
+    failed, the reason stays on the pane and it is not written again: a
+    replacement in the pane is somebody else, whatever the pane is called.
+    """
+    if not pane.lost:
+        pane.lost = owner_gone(pane) or pane_changed(pane)
+    return not pane.lost
 
 
 # --- Holy -------------------------------------------------------------------
@@ -376,8 +476,15 @@ def holy_env(env: dict[str, str], pane: Pane) -> dict[str, str]:
 
 
 def holy_state(env: dict[str, str], pane: Pane, lifecycle: str, reason: str, conversation: str) -> bool:
+    """Run Holy's helper for the pane, when the pane is still this session's at this moment.
+
+    The helper writes by pane id and is Holy's to change, so the look at the
+    binding is the last thing done before it starts. That leaves the time the
+    helper takes to start, and no more; the fields this module writes itself
+    are compared inside tmux (`set_pane_options`).
+    """
     helper = holy_helper(env)
-    if helper is None:
+    if helper is None or not still_owned(pane):
         return False
     try:
         subprocess.run(
@@ -390,25 +497,47 @@ def holy_state(env: dict[str, str], pane: Pane, lifecycle: str, reason: str, con
     return True
 
 
+# What tmux prints, in the same command as the write, when the options were set.
+WRITTEN = "AGENT_DO_PANE_WRITTEN"
+
+
 def set_pane_options(pane: Pane, options: list[tuple[str, str]], *, unless_off: str | None = None) -> bool:
-    """Set user options on the verified pane, on its own server, and nowhere else.
+    """Set user options on the verified pane, on its own server, and nowhere else. True when they were set.
+
+    The write is tied to what was verified, not to the pane's number. The
+    `agy` process is looked at first; then tmux itself compares its server
+    pid and the pane's process and terminal with the ones verified, and sets
+    the options only if all three still hold. The server runs that comparison
+    and the write as one command, so a pane respawned for somebody else is
+    left exactly as it is. When nothing was written because the pane changed,
+    the reason goes on the pane and it is not written again.
 
     With `unless_off`, nothing is set when the pane carries that option with
     the value `off`: the switch Holy gives the user for a field.
     """
     if any("'" in value or "\n" in value for _name, value in options):
         return False
+    if pane.lost:
+        return False
+    pane.lost = owner_gone(pane)
+    if pane.lost or not PANE_TTY.match(pane.pane_tty) or not pane.server_pid.isdigit() or not pane.pane_pid.isdigit():
+        return False
+    same = ("#{&&:#{==:#{pid}," + pane.server_pid + "},#{&&:#{==:#{pane_pid}," + pane.pane_pid + "},#{==:#{pane_tty}," + pane.pane_tty + "}}}")
+    condition = "#{&&:" + same + ",#{!=:#{" + unless_off + "},off}}" if unless_off else same
     script = " ; ".join(f"set-option -p -t {pane.pane_id} {name} '{value}'" for name, value in options)
-    condition = "#{!=:#{" + unless_off + "},off}" if unless_off else "1"
     try:
         done = subprocess.run(
-            ["tmux", "-S", pane.socket, "if-shell", "-F", "-t", pane.pane_id, condition, script],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ["tmux", "-S", pane.socket, "if-shell", "-F", "-t", pane.pane_id, condition, script + f" ; display-message -p {WRITTEN}"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             env={"PATH": os.environ.get("PATH") or "/usr/bin:/bin"}, timeout=FACT_BUDGET_SECONDS, check=False,
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
-    return done.returncode == 0
+    if done.returncode == 0 and done.stdout.strip() == WRITTEN:
+        return True
+    # Nothing was set: the user's switch, or the pane is no longer the one verified. Say which.
+    pane.lost = pane_changed(pane)
+    return False
 
 
 # Holy's pane fields, as its readers take them (the widths are Holy's).
@@ -456,21 +585,36 @@ def run(root: Path, event: str, payload: dict, conversation: str, cwd: Path, cle
     tool_name = tool.get("name") if isinstance(tool.get("name"), str) else ""
     arguments = tool.get("args") if isinstance(tool.get("args"), dict) else {}
 
+    def withheld(what: str) -> None:
+        """The trace line for a write that was not made because the pane is no longer this session's."""
+        if pane is not None and pane.lost:
+            line = f"{what} withheld: {pane.lost}"
+            if line not in record.setdefault("holy", []):
+                record["holy"].append(line)
+
     def state(lifecycle: str, reason: str) -> None:
-        if pane is not None:
-            record.setdefault("holy", []).append(f"{lifecycle}/{reason}" if holy_state(env, pane, lifecycle, reason, conversation) else "no helper")
+        if pane is None:
+            return
+        if holy_state(env, pane, lifecycle, reason, conversation):
+            record.setdefault("holy", []).append(f"{lifecycle}/{reason}")
+        elif pane.lost:
+            withheld(f"{lifecycle}/{reason}")
+        else:
+            record.setdefault("holy", []).append("no helper" if holy_helper(env) is None else f"{lifecycle}/{reason}: the helper did not run")
+
+    def model() -> None:
+        if pane is not None and not holy_model(pane, payload.get("modelName")):
+            withheld("model")
 
     if event == "SessionStart":
         state("idle", "session-start")
-        if pane is not None:
-            holy_model(pane, payload.get("modelName"))
+        model()
         name, seconds = SESSION_START_HOOK
         answer = run_script(root, name, seconds, dict(base, hook_event_name="SessionStart"), cwd, env)
         return inject([context_of(answer)]) or None
 
     if event == "PreInvocation":
-        if pane is not None:
-            holy_model(pane, payload.get("modelName"))
+        model()
         prompt = payload.get("lastUserInput") if isinstance(payload.get("lastUserInput"), str) else ""
         if not is_new_prompt(home, conversation, prompt, payload.get("invocationNum")):
             return None
@@ -499,8 +643,8 @@ def run(root: Path, event: str, payload: dict, conversation: str, cwd: Path, cle
 
     if event == "PostToolUse":
         state("working", "tool-complete")
-        if tool_name == SCHEDULE_TOOL and pane is not None:
-            holy_watcher(pane, arguments)
+        if tool_name == SCHEDULE_TOOL and pane is not None and not holy_watcher(pane, arguments):
+            withheld("watcher")
         if tool_name in EDIT_TOOLS:
             path = arguments.get("Path") if isinstance(arguments.get("Path"), str) else ""
             if path.strip():

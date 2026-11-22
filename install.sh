@@ -407,6 +407,9 @@ report_antigravity_status() {
             NOTREADY)     warn "Not ready: ${detail}" ;;
             CONFLICT)     warn "Another hook entry speaks for the same session: ${detail}. Switch it off with ./install.sh --antigravity --register-hooks --antigravity-retire-legacy" ;;
             DUPLICATE)    warn "This hook is registered a second time: ${detail}. Remove the extra entry" ;;
+            # Said, never guessed: an entry status read and could not tell
+            # what it runs is neither a second voice nor shown to be clear.
+            UNVERIFIED)   warn "Not established what this hook entry runs: ${detail}" ;;
             RETIRED)      info "Switched off: ${detail}" ;;
             WAS)          info "  it ${detail#*|}" ;;
             NOTCARRIED)   warn "  ${detail#*|}" ;;

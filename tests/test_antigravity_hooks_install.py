@@ -62,11 +62,15 @@ def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
     require(entry["PostToolUse"][0]["matcher"] == "*", f"every finished tool is activity: {entry['PostToolUse']}")
     handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0], entry["PostToolUse"][0]["hooks"][0]]
     require(all(h["type"] == "command" for h in handlers), f"every handler is a command: {handlers}")
-    # Antigravity gives a handler 30 seconds unless told otherwise. Only the
-    # prompt event, which runs three of agent-do's scripts, asks for more
-    # (tests/test_antigravity_lifecycle.py holds the number to its sources).
+    # Antigravity gives a handler 30 seconds unless told otherwise. The events
+    # that may need longer ask for it: the prompt, which runs three of
+    # agent-do's scripts, and the two that write both a state and a field to
+    # the pane, each behind a fresh look at who owns it. The gate before a
+    # command and the stop fit the default
+    # (tests/test_antigravity_lifecycle.py holds each number to its sources).
     timed = [h for h in handlers if "timeout" in h]
-    require(timed == [entry["PreInvocation"][0]], f"only the prompt handler sets a timeout of its own: {handlers}")
+    require(timed == [entry["SessionStart"][0], entry["PreInvocation"][0], entry["PostToolUse"][0]["hooks"][0]],
+            f"the session start, the prompt and a finished tool set a timeout of their own, and the other two take the default: {handlers}")
     require(
         entry["SessionStart"][0]["command"] == f"'{command}' SessionStart",
         f"the command is quoted and names its event: {entry['SessionStart'][0]['command']}",

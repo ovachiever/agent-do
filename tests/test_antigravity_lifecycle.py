@@ -521,6 +521,11 @@ class PaneRuntime:
         line, self._buffer = self._buffer.split(b"\n", 1)
         return json.loads(line)
 
+    def run(self, argv: list[str], *, cwd: Path) -> dict:
+        """Run a command beneath the pane's stand-in runtime; its exit code and output."""
+        os.write(self.requests, (json.dumps({"argv": argv, "cwd": str(cwd)}) + "\n").encode("utf-8"))
+        return self._read()
+
     def hook(self, event: str, body: dict, *, cwd: Path, env: dict[str, str] | None = None, unset: list[str] | None = None) -> dict:
         merged = dict(env or {})
         merged.setdefault(ident.MARKER, body.get("conversationId", ""))
@@ -651,6 +656,121 @@ def test_only_its_own_pane(root: Path, base: dict[str, str], estate: fx.Estate, 
           "an inherited pane, a missing one, an earlier or another server, a pane-less or headless agy and an agy beneath another agent write nothing, and the trace says why")
 
 
+VERIFY_IN_PANE = r'''
+import json, os, sys
+sys.path.insert(0, sys.argv[1])
+import agent_do_antigravity_lifecycle as life
+pane, why = life.verify_pane(dict(os.environ), os.getpid())
+print(json.dumps({"pane": vars(pane) if pane is not None else None, "why": why}))
+'''
+
+HOLY_REGISTERS = ("@holy_agent_state_v1", "@holy_model_label", "@holy_model_source", "@holy_watcher_v1")
+
+
+def test_a_binding_ends_with_its_processes(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
+    """A verified pane is the session's only while the processes that made it so are the ones there.
+
+    The 2026-11-21 source review (R2) verified a pane, replaced the pane's
+    process, and wrote the replacement's model label through the earlier
+    binding: the binding was a pane number, and tmux gives the number to
+    whatever runs there next. Here the binding is verified in a pane of this
+    run's own server and then used from outside it, as a late write would be.
+    """
+    home = Path(base["HOME"])
+    helper_log = install_holy_stand_in(home)
+    cwd = estate.primary
+    tmux = PrivateTmux(sockets, "kept", base)
+    conversation = str(uuid.uuid4())
+    runtime = PaneRuntime(root, tmux, ["agy"], "kept", conversation, first=True)
+    pane_id = runtime.pane
+    proof = root / "verify-in-pane.py"
+    proof.write_text(VERIFY_IN_PANE, encoding="utf-8")
+    answer = runtime.run([sys.executable, str(proof), str(ADAPTER_DIR)], cwd=root)
+    require(answer["code"] == 0, f"the pane verifies itself: {answer}")
+    verified = json.loads(answer["stdout"])
+    require(verified["pane"] is not None, f"its own pane is taken: {verified['why']}")
+    facts = verified["pane"]
+    require(facts["pane_id"] == pane_id and facts["pane_pid"] == tmux.fact(pane_id, "pane_pid") and facts["server_pid"] == tmux.fact(pane_id, "pid")
+            and facts["pane_tty"] == tmux.fact(pane_id, "pane_tty") and facts["agy_pid"] > 0 and facts["agy_started"] and not facts["lost"],
+            f"the binding keeps the server, the pane's process and terminal, and the agy process with its start time: {facts}")
+
+    def helper_calls() -> int:
+        return len(helper_log.read_text(encoding="utf-8").splitlines()) if helper_log.exists() else 0
+
+    def registers() -> dict[str, str]:
+        return {name: tmux.option(pane_id, name) for name in HOLY_REGISTERS}
+
+    writers = (
+        ("state", lambda binding, mark: life.holy_state(base, binding, "working", "tool-complete", conversation)),
+        ("model", lambda binding, mark: life.holy_model(binding, f"model-{mark}")),
+        ("watcher", lambda binding, mark: life.holy_watcher(binding, {"DurationSeconds": 30 + mark})),
+    )
+
+    # Still the session's: each of the three is written, through a binding of its own.
+    before_calls = helper_calls()
+    for mark, (name, write) in enumerate(writers):
+        binding = life.Pane(**facts)
+        require(write(binding, mark) is True and not binding.lost, f"a binding whose processes are still there writes the {name}: {binding.lost!r}")
+    written = registers()
+    require(written["@holy_agent_state_v1"] == f"v1|gemini|working|0|0|{conversation}|tool-complete" and helper_calls() == before_calls + 1, f"the state, through Holy's helper: {written}")
+    require(written["@holy_model_label"] == "model-1" and written["@holy_model_source"] == "gemini", f"the model label: {written}")
+    require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", written["@holy_watcher_v1"]) is not None, f"and the watcher: {written}")
+
+    def withheld(label: str, changed: dict, expect: str) -> None:
+        before = (registers(), helper_calls())
+        for mark, (name, write) in enumerate(writers):
+            binding = life.Pane(**{**facts, **changed}) if changed is not None else life.Pane(facts["tmux"], facts["socket"], facts["pane_id"])
+            require(write(binding, mark + len(writers)) is False, f"{label}: the {name} is not written")
+            require(expect in binding.lost, f"{label}: the binding says why the {name} was withheld, expected {expect!r}: {binding.lost!r}")
+            require(write(binding, mark + len(writers)) is False and expect in binding.lost, f"{label}: and it is not tried again through that binding")
+        require((registers(), helper_calls()) == before, f"{label}: the pane is exactly as it was and Holy's helper was not run: {before} -> {(registers(), helper_calls())}")
+
+    # The same pane number, with anything about who was verified in it different. The agy
+    # process is alive throughout, so the first two are refused by what tmux says of the pane
+    # (for a field, by the comparison tmux makes in the command that would have written it).
+    withheld("verified with another process in the pane", {"pane_pid": str(int(facts["pane_pid"]) + 1)}, "now runs pid")
+    withheld("verified on an earlier server", {"server_pid": "1"}, "not the server")
+    withheld("verified on another terminal", {"pane_tty": "/dev/ttys999999"}, "no longer on the terminal")
+    withheld("a pid that is now another process", {"agy_started": "Thu Jan  1 00:00:00 1970"}, "no longer the agy process that was verified")
+    withheld("a pane number and nothing else", None, "does not say which processes were verified")
+
+    # agy exits and the pane stays: a pane kept open after its command ended.
+    tmux("set-option", "-p", "-t", pane_id, "remain-on-exit", "on")
+    runtime.end()
+    deadline = time.monotonic() + ANSWER_SECONDS
+    while tmux.fact(pane_id, "pane_dead") != "1":
+        require(time.monotonic() < deadline, f"the pane's command ended: {tmux.fact(pane_id, 'pane_dead')!r}")
+        time.sleep(0.05)
+    withheld("agy has exited and the pane is still there", {}, "is no longer running")
+
+    # The pane is given to somebody else: the review's own probe.
+    tmux("respawn-pane", "-k", "-t", pane_id, f"sleep {STAND_IN_SECONDS}")
+    require(tmux.fact(pane_id, "pane_pid") != facts["pane_pid"] and tmux.fact(pane_id, "pane_dead") == "0", "the same pane number now runs another process")
+    theirs = {"@holy_agent_state_v1": "v1|codex|working|1|1|someone-else|user-prompt", "@holy_model_label": "replacement-model",
+              "@holy_model_source": "codex", "@holy_watcher_v1": "v1|codex|watching|1|loop-wakeup"}
+    for name, value in theirs.items():
+        tmux("set-option", "-p", "-t", pane_id, name, value)
+    withheld("another session's process runs in the pane", {}, "is no longer running")
+    require(registers() == theirs, f"the replacement's state, model and watcher are its own: {registers()}")
+
+    # Through the events themselves: nothing is written, and the trace says why.
+    nothing_to_run = root / "no-scripts"
+    nothing_to_run.mkdir()
+    for event, extra, expected in (
+        ("SessionStart", {}, ["idle/session-start", "model"]),
+        ("PostToolUse", {"toolCall": {"name": "schedule", "args": {"DurationSeconds": 45}}, "stepIdx": 4, "error": ""}, ["working/tool-complete", "watcher"]),
+        ("Stop", {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}, ["finished/turn-finished"]),
+    ):
+        stale = life.Pane(**facts)
+        record: dict = {}
+        life.run(nothing_to_run, event, payload(conversation, cwd, event, **extra), conversation, cwd, dict(base), stale, record)
+        require(record.get("holy") == [f"{what} withheld: {stale.lost}" for what in expected] and "is no longer running" in stale.lost,
+                f"{event} through a binding that no longer holds leaves a line for each write it did not make: {record}")
+    require(registers() == theirs and helper_calls() == before_calls + 1, f"and the pane is still the replacement's, with Holy's helper never run for it: {registers()}")
+    print("  ok: a binding is the server, the pane's process and terminal, and the agy process with its start time; while they are there the state, model and watcher are written, "
+          "and with another pane process, server, terminal or agy, an agy that exited, or the pane respawned for somebody else, none of the three is, the pane is left as it was, and the trace says why")
+
+
 BRIDGE_LIKE = r'''#!/usr/bin/env python3
 """A stand-in for a bridge that speaks for the session a second time."""
 import os, subprocess, sys
@@ -736,6 +856,173 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
           "a second registration in the project is a duplicate; retire-legacy switches the bridge off, keeps everything else byte for byte, and is idempotent")
 
 
+def test_readiness_says_only_what_it_read(root: Path) -> None:
+    """status calls a session ready on what it read, never on what it could not.
+
+    The 2026-11-21 source review (R1) got `ready: true` beside a project hooks
+    file that was not JSON, one that was an array, a legacy entry whose command
+    named the session inline, and a legacy entry whose script was not there.
+    Each of those is here, with what the review asked to stay true: a clean
+    file is ready, an unrelated entry is not called a second voice, and the
+    migration still touches one entry and is idempotent.
+    """
+    work = root / "readiness-read"
+    config = work / "config"
+    config.mkdir(parents=True)
+    target = config / "hooks.json"
+    installed = work / "installed" / "agent-do-antigravity-hook.py"
+    installed.parent.mkdir()
+    installed.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    project = work / "project"
+    (project / ".agents").mkdir(parents=True)
+    local = project / ".agents" / "hooks.json"
+    env = {**os.environ, "HOME": str(work / "home"), "PATH": "/usr/bin:/bin"}
+
+    def register(mode: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(REGISTER), mode, *args], text=True, capture_output=True, check=False, env=env)
+
+    def status(hooks_json: Path = target) -> dict:
+        proc = register("status", "--command", str(installed), "--hooks-json", str(hooks_json), "--project", str(project), "--json")
+        require(proc.returncode == 0, f"status answers: {proc.stderr}")
+        return json.loads(proc.stdout)
+
+    def lines() -> list[tuple[str, str]]:
+        proc = register("status", "--command", str(installed), "--hooks-json", str(target), "--project", str(project))
+        require(proc.returncode == 0, f"status answers in lines: {proc.stderr}")
+        return [tuple(line.split("|", 1)) for line in proc.stdout.splitlines() if line.strip()]
+
+    def facts(report: dict, kind: str) -> list[str]:
+        return [fact["detail"] for fact in report["facts"] if fact["kind"] == kind]
+
+    def entry(command: str, **more) -> dict:
+        return {"SessionStart": [{"type": "command", "command": command}], **more}
+
+    register("apply", "--command", str(installed), "--hooks-json", str(target))
+
+    # The control: an empty project file was read, and the session is ready.
+    local.write_text("{}", encoding="utf-8")
+    report = status()
+    require(report["ready"] is True and report["registered"] is True, f"a clean chain is ready: {report}")
+    require(report["inspected"] == [str(target), str(local)] and report["uninspected"] == [] and report["unverified"] == [] and report["others"] == [],
+            f"and status says which files it read: {report}")
+    require(len(facts(report, "READY")) == 1 and str(target) in facts(report, "READY")[0] and str(local) in facts(report, "READY")[0], f"in the line a person reads too: {facts(report, 'READY')}")
+
+    # A hooks file that cannot be inspected establishes nothing.
+    def not_inspected(label: str, expect: str) -> None:
+        report = status()
+        require(report["ready"] is False and report["registered"] is True, f"{label}: registered, and not ready: {report}")
+        require(len(report["uninspected"]) == 1 and report["uninspected"][0]["file"] == str(local) and expect in report["uninspected"][0]["reason"],
+                f"{label}: the file is named with the reason, expected {expect!r}: {report['uninspected']}")
+        require(report["inspected"] == [str(target)], f"{label}: and is not counted among the files read: {report['inspected']}")
+        require(any(detail.startswith(f"{local}: ") and expect in detail for detail in facts(report, "INVALID")), f"{label}: an INVALID fact names it: {report['facts']}")
+        require(any(str(local) in detail and expect in detail for detail in facts(report, "NOTREADY")) and not facts(report, "READY"), f"{label}: and NOTREADY says so: {report['facts']}")
+        require({"INVALID", "NOTREADY"} <= {kind for kind, _detail in lines()}, f"{label}: the line form says the same: {lines()}")
+
+    local.write_text("{ invalid", encoding="utf-8")
+    not_inspected("a project hooks file that is not JSON", "is not valid JSON")
+    local.write_text("[]", encoding="utf-8")
+    not_inspected("one that is an array", "is not a JSON object")
+    local.write_text('"hooks"', encoding="utf-8")
+    not_inspected("one that is a string", "is not a JSON object")
+    if os.geteuid() != 0:
+        local.write_text("{}", encoding="utf-8")
+        local.chmod(0)
+        not_inspected("one that cannot be read", "could not be read")
+        local.chmod(0o644)
+    local.unlink()
+    local.mkdir()
+    not_inspected("a directory where the file should be", "is not a regular file")
+    local.rmdir()
+    local.symlink_to(work / "nowhere.json")
+    not_inspected("a link to nothing", "is not a regular file")
+    local.unlink()
+    broken = config / "broken.json"
+    broken.write_text("{ invalid", encoding="utf-8")
+    local.write_text("{}", encoding="utf-8")
+    report = status(broken)
+    require(report["ready"] is False and report["registered"] is False and [item["file"] for item in report["uninspected"]] == [str(broken)] and len(facts(report, "INVALID")) == 1,
+            f"the global file that is not JSON is not ready either, and is reported once: {report}")
+
+    # A second voice, wherever it can be read: the command's own text, and every script the command names.
+    def conflict(label: str, body: dict, name: str, expect: str, *, legacy: bool) -> None:
+        local.write_text(json.dumps(body), encoding="utf-8")
+        report = status()
+        found = [item for item in report["others"] if item["entry"] == name]
+        require(report["ready"] is False and len(found) == 1, f"{label}: not ready, and the entry is named: {report}")
+        require(found[0]["kind"] == "conflict" and found[0]["file"] == str(local) and found[0]["enabled"] is True and found[0]["legacy_bridge"] is legacy,
+                f"{label}: as an enabled conflict in the project's file: {found[0]}")
+        require(any(expect in reason for reason in found[0]["reasons"]), f"{label}: with the reason, expected {expect!r}: {found[0]['reasons']}")
+        require(any(kind == "CONFLICT" and detail.startswith(f"{name}|{local}|") and expect in detail for kind, detail in lines()), f"{label}: the line form names entry, file and reason: {lines()}")
+        require(any(name in detail for detail in facts(report, "NOTREADY")), f"{label}: NOTREADY names it: {report['facts']}")
+
+    missing = work / "missing" / "gemini-hook-bridge.py"
+    scripts = work / "bin"
+    scripts.mkdir()
+    quiet = scripts / "format.sh"
+    quiet.write_text("#!/bin/sh\necho formatted\n", encoding="utf-8")
+    writer = scripts / "state-writer"
+    writer.write_text("#!/bin/sh\ntmux set-option -p @holy_agent_state_v1 somebody\n", encoding="utf-8")
+    (project / "scripts").mkdir()
+    (project / "scripts" / "voice.sh").write_text('export CLAUDE_SESSION_ID="$1"\n', encoding="utf-8")
+    conflict("the legacy entry naming the session in its command", {"holy-and-agent-do": entry("CLAUDE_SESSION_ID=fixture agent-do coord touch")}, "holy-and-agent-do", "CLAUDE_SESSION_ID", legacy=True)
+    conflict("any entry naming the session to coord in its command", {"mine": entry("env AGENT_DO_COORD_SESSION=fixture agent-do coord touch")}, "mine", "AGENT_DO_COORD_SESSION", legacy=False)
+    conflict("a command that writes Holy's pane state itself", {"mine": entry("tmux set-option -p @holy_model_label mine")}, "mine", "Holy's pane state", legacy=False)
+    conflict("the legacy entry whose script is not there", {"holy-and-agent-do": entry(str(missing))}, "holy-and-agent-do", str(missing), legacy=True)
+    conflict("the legacy script under another entry's name, not there", {"renamed": entry(f"/usr/bin/python3 {missing} SessionStart")}, "renamed", str(missing), legacy=True)
+    conflict("the legacy entry running a program that is not a script", {"holy-and-agent-do": entry("/bin/echo hello")}, "holy-and-agent-do", "/bin/echo", legacy=True)
+    conflict("a script run by its path, with no extension", {"mine": entry(str(writer))}, "mine", "Holy's pane state", legacy=False)
+    conflict("a script named relative to the project", {"mine": entry("./scripts/voice.sh")}, "mine", "CLAUDE_SESSION_ID", legacy=False)
+    conflict("the second script a command names", {"mine": entry(f"{quiet} {project / 'scripts' / 'voice.sh'}")}, "mine", "CLAUDE_SESSION_ID", legacy=False)
+
+    # Not established is said, and is neither a second voice nor a clean bill.
+    local.write_text(json.dumps({
+        "reads-clean": entry(str(quiet)),
+        "script-gone": entry(str(work / "gone" / "lint.sh")),
+        "a-program": entry("/bin/echo done"),
+        "bare-word": entry("some-formatter --fix"),
+        "not-an-object": "a string",
+        "no-command": {"SessionStart": [{"type": "prompt", "prompt": "hello"}]},
+        "switched-off": {"enabled": False, **entry(str(work / "gone" / "other.sh"))},
+    }), encoding="utf-8")
+    report = status()
+    require(report["ready"] is True and report["others"] == [], f"unrelated entries are not a second voice, and the session is ready: {report}")
+    unverified = {item["entry"]: item for item in report["unverified"]}
+    require(sorted(unverified) == ["a-program", "bare-word", "no-command", "not-an-object", "script-gone"],
+            f"each entry whose behaviour was not established is named; one that was read and one switched off are not: {sorted(unverified)}")
+    require(all(item["kind"] == "unverified" and item["file"] == str(local) and item["reasons"] for item in unverified.values()), f"each with its file and what was not established: {unverified}")
+    require(str(work / "gone" / "lint.sh") in unverified["script-gone"]["reasons"][0] and "/bin/echo" in unverified["a-program"]["reasons"][0] and "some-formatter" in unverified["bare-word"]["reasons"][0],
+            f"in words that name the script or program: {unverified}")
+    ready = facts(report, "READY")
+    require(len(ready) == 1 and "was not established" in ready[0] and all(name in ready[0] for name in unverified), f"READY carries what it does not cover: {ready}")
+    require(sorted(detail.split("|", 1)[0] for kind, detail in lines() if kind == "UNVERIFIED") == sorted(unverified), f"and the line form has an UNVERIFIED line for each: {lines()}")
+
+    # The bridge switched off is retired, whether or not its script is still there.
+    local.write_text(json.dumps({"holy-and-agent-do": {"enabled": False, **entry(str(missing))}}), encoding="utf-8")
+    report = status()
+    require(report["ready"] is True and [(item["entry"], item["enabled"], item["kind"]) for item in report["others"]] == [("holy-and-agent-do", False, "conflict")] and report["unverified"] == [],
+            f"a switched-off bridge is reported as retired and does not hold the session back: {report}")
+
+    # The migration finds the bridge without its script, touches that entry alone, and is idempotent.
+    gone = config / "legacy-gone.json"
+    bridge = entry(f"/usr/bin/python3 {missing} SessionStart")
+    linter = {"my-linter-hook": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]}}
+    gone.write_text(json.dumps({"holy-and-agent-do": bridge, **linter}, indent=2) + "\n", encoding="utf-8")
+    proc = register("retire-legacy", "--hooks-json", str(gone))
+    said = [line.split("|", 1)[0] for line in proc.stdout.splitlines() if line.strip()]
+    require(proc.returncode == 0 and {"RETIRED", "WAS", "BACKUP", "WROTE"} <= set(said), f"retire-legacy switches off a bridge whose script is gone: {proc.stdout}{proc.stderr}")
+    after = json.loads(gone.read_text(encoding="utf-8"))
+    require(after == {"holy-and-agent-do": {"enabled": False, **bridge}, **linter} and list(after) == ["holy-and-agent-do", "my-linter-hook"], f"the bridge is kept whole and switched off, and the unrelated entry is exactly as it was: {after}")
+    again = register("retire-legacy", "--hooks-json", str(gone))
+    require("NOCHANGE" in again.stdout and "WROTE" not in again.stdout and json.loads(gone.read_text(encoding="utf-8")) == after, f"a second run changes nothing: {again.stdout}")
+    unreadable = broken.read_bytes()
+    refused = register("retire-legacy", "--hooks-json", str(broken))
+    refusal_code = 3
+    require(refused.returncode == refusal_code and broken.read_bytes() == unreadable, f"and a file that is not JSON is refused untouched: {refused.returncode} {refused.stdout}{refused.stderr}")
+    print("  ok: status is ready only on files it read: a project hooks file that is not JSON, not an object, unreadable, a directory or a dangling link is named and the session is not ready; "
+          "a second voice is found in a command's own text, in every script it names and in a script run by path, and the legacy bridge is one even when its script is gone; "
+          "an entry whose behaviour was not established is named UNVERIFIED and is not called a conflict; retire-legacy still touches one entry and is idempotent")
+
+
 def main() -> None:
     sockets = Path(tempfile.mkdtemp(prefix="agl-"))
     if len(str(sockets)) > 60:
@@ -775,8 +1062,10 @@ def main() -> None:
                 test_the_real_hooks_make_one_identity(root, base, estate)
                 print("whose pane:")
                 test_only_its_own_pane(root, base, estate, sockets)
+                test_a_binding_ends_with_its_processes(root, base, estate, sockets)
                 print("readiness and migration:")
                 test_readiness_names_a_second_voice(root)
+                test_readiness_says_only_what_it_read(root)
             finally:
                 for stand_in in PaneRuntime.started:
                     stand_in.end()

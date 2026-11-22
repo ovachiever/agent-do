@@ -23,10 +23,16 @@ vocabulary the installer already uses for Claude's settings.json.
 `status` also reads every other entry in the global file and, with
 `--project`, in that project's `.agents/hooks.json`, and says which of them
 would be a second voice for the same session: another registration of this
-hook, or a hook that runs agent-do's own hooks, names a session in its
-environment, or writes Holy's pane state. A session is not called ready while
-one is enabled. `--json` prints the same facts as one object, the form a
-readiness reader takes. It never runs `agy` or any hook.
+hook, or a hook whose command or script runs agent-do's own hooks, names a
+session in its environment, or writes Holy's pane state. A session is not
+called ready while one is enabled. Ready says only what was read: a hooks
+file that cannot be inspected (unreadable, not JSON, not an object) makes the
+session not ready and is named with the reason; the legacy bridge's
+registration is a conflict even when its script is not there to read; and any
+other entry whose behaviour could not be established (a missing script, a
+program that is not a script) is named `UNVERIFIED`, neither called a second
+voice nor called clear. `--json` prints the same facts as one object, the form
+a readiness reader takes. It never runs `agy` or any hook.
 
 `retire-legacy` is the one migration step: it switches off (`"enabled": false`)
 an entry `status` reports as a conflict, by default the bridge named
@@ -105,7 +111,7 @@ def handler_timeout(event: str) -> int | None:
             spec.loader.exec_module(module)
             loaded.append(module)
         life, adapter = loaded
-        return int(adapter.identity_budget_seconds() + life.hook_budget_seconds(event) + life.pane_budget_seconds())
+        return int(adapter.identity_budget_seconds() + life.hook_budget_seconds(event) + life.pane_budget_seconds(event))
     except Exception:
         return None
 
@@ -299,24 +305,68 @@ def handler_commands(entry: object) -> list[tuple[str, str]]:
     return found
 
 
-def script_of(command: str, base: Path) -> Path | None:
-    """The script a hook command runs, when it names one that can be read: the first .py or .sh word."""
+SCRIPT_SUFFIXES = (".py", ".sh")
+# How a file that is run by name says it is a script and not a compiled program.
+SCRIPT_OPENS = b"#!"
+
+
+def command_sources(command: str, bases: list[Path]) -> tuple[list[str], list[str]]:
+    """What can be read of a hook command without running it.
+
+    The first list is the text of every script the command names: each word
+    ending `.py` or `.sh`, and a program named by path that opens with `#!`. A
+    relative name is looked for under each of `bases`. The second list is what
+    that leaves unestablished, in words: a named script that is missing or
+    cannot be read, or a command that names no script at all, where only the
+    program it runs knows what it does. Nothing here interprets shell: the
+    command's own text is searched by the caller, as written.
+    """
     try:
         words = shlex.split(command)
     except ValueError:
         words = command.split()
-    for word in words:
-        if word.endswith((".py", ".sh")):
-            path = Path(os.path.expanduser(word))
-            if not path.is_absolute():
-                path = base / path
-            return path if path.is_file() else None
-    return None
+    bodies: list[str] = []
+    unestablished: list[str] = []
+
+    def places(word: str) -> list[Path]:
+        path = Path(os.path.expanduser(word))
+        return [path] if path.is_absolute() else [base / path for base in bases]
+
+    named = [word for word in words if word.endswith(SCRIPT_SUFFIXES)]
+    for word in named:
+        found = [path for path in places(word) if path.is_file()]
+        if not found:
+            looked = [str(path) for path in places(word)]
+            unestablished.append(f"its script {looked[0]} is not there" if looked == [word] else f"its script {word} is not at {' or '.join(looked)}")
+        for path in found:
+            try:
+                bodies.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError as exc:
+                unestablished.append(f"its script {path} could not be read ({exc})")
+    if named:
+        return bodies, unestablished
+
+    # No script is named. An environment assignment is not the program.
+    program = next((word for word in words if "=" not in word.split("/")[0]), "")
+    if not program:
+        return bodies, ["it runs no program this can name"]
+    if "/" in program or program.startswith("~"):
+        for path in places(program):
+            try:
+                with path.open("rb") as handle:
+                    if handle.read(len(SCRIPT_OPENS)) != SCRIPT_OPENS:
+                        continue
+                bodies.append(path.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+    if not bodies:
+        unestablished.append(f"it runs {program}, which is not a script this can read; only the command's own text was inspected")
+    return bodies, unestablished
 
 
-# What makes another entry a second voice for the same session, read from the
-# script it runs. Each is a thing only this bundle may do for an Antigravity
-# conversation (docs/LAUNCH-IDENTITY.md).
+# What makes another entry a second voice for the same session, read from its
+# command and from the scripts that command names. Each is a thing only this
+# bundle may do for an Antigravity conversation (docs/LAUNCH-IDENTITY.md).
 CONFLICT_SIGNS = (
     ("names the session in its environment (CLAUDE_SESSION_ID)", ("CLAUDE_SESSION_ID",)),
     ("names the session to coord (AGENT_DO_COORD_SESSION)", ("AGENT_DO_COORD_SESSION",)),
@@ -327,67 +377,123 @@ CONFLICT_SIGNS = (
 PERSONAL_HOOK = "/.claude/hooks/"
 
 
-def inspect_entries(target: Path, command: str | None, *, managed: bool = True) -> list[dict]:
-    """Every entry of one hooks file but agent-do's own, with what its scripts would do to a session.
-
-    `managed` says this is the file agent-do registers itself in: its entry
-    named `agent-do` there is the registration, not a second one. In any other
-    file that applies to the session, an entry running this hook is a duplicate.
-    """
+def read_hooks_file(target: Path) -> tuple[dict | None, str | None]:
+    """One hooks file's object, or why it could not be inspected. Never both, never neither."""
+    if not target.is_file():
+        return None, "is not a regular file"
     try:
+        # utf-8-sig: Antigravity accepts a hooks.json saved with a byte order mark.
         data = json.loads(target.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return []
+    except OSError as exc:
+        return None, f"could not be read ({exc})"
+    except ValueError as exc:
+        return None, f"is not valid JSON ({exc})"
     if not isinstance(data, dict):
-        return []
+        return None, "is not a JSON object"
+    return data, None
+
+
+def inspect_entries(target: Path, command: str | None, *, managed: bool = True) -> tuple[list[dict], str | None]:
+    """Every entry of one hooks file but agent-do's own that is, or may be, a second voice for a session.
+
+    The second value is why the file could not be inspected at all, and is
+    None when it was: a file that could not be read establishes nothing, and
+    an empty list beside a reason is not a clean file.
+
+    Each entry reported has a `kind`:
+
+      duplicate   it registers this same hook a second time;
+      conflict    its command, or a script that command names, does what only
+                  this bundle may do for a session; or it is the legacy bridge
+                  registration (by its name or its script's) and what it runs
+                  could not be read;
+      unverified  nothing above was found, and what it runs could not be
+                  established: a script it names is missing or unreadable, or
+                  it runs a program that is not a script. Said, never guessed
+                  either way.
+
+    An entry whose every script was read and showed none of this is not
+    reported. `managed` says this is the file agent-do registers itself in:
+    its entry named `agent-do` there is the registration, not a second one.
+    In any other file that applies to the session, an entry running this hook
+    is a duplicate.
+    """
+    data, problem = read_hooks_file(target)
+    if data is None:
+        return [], problem
     own = Path(command).name if command else ADAPTER.name
+    # A relative script is looked for beside the hooks file and, for a
+    # project's file, in the project itself. Reading both can only find more.
+    bases = [target.parent] if managed else [target.parent, target.parent.parent]
     report: list[dict] = []
     for name, entry in data.items():
-        if (managed and name == HOOK_NAME) or not isinstance(entry, dict):
+        if managed and name == HOOK_NAME:
+            continue
+        if not isinstance(entry, dict):
+            report.append({
+                "entry": name, "file": str(target), "enabled": True, "events": [], "kind": "unverified", "legacy_bridge": name == LEGACY_ENTRY,
+                "reasons": ["it is not an object, and what Antigravity makes of that is not established"], "also_ran": [],
+            })
             continue
         commands = handler_commands(entry)
+        registers = sorted(event for event in entry if event != "enabled")
         reasons: list[str] = []
         personal: list[str] = []
+        unestablished: list[str] = []
         duplicate = False
+        if registers and not commands:
+            unestablished.append(f"it registers {', '.join(registers)} with no command this can read")
         for _event, text in commands:
             if own in text or ADAPTER.name in text:
                 duplicate = True
-            script = script_of(text, target.parent)
-            body = ""
-            if script is not None:
-                try:
-                    body = script.read_text(encoding="utf-8", errors="replace")
-                except OSError:
-                    body = ""
+            bodies, unknown = command_sources(text, bases)
+            unestablished += [item for item in unknown if item not in unestablished]
             for reason, needles in CONFLICT_SIGNS:
-                if reason not in reasons and any(needle in body for needle in needles):
+                if reason not in reasons and any(needle in source for needle in needles for source in (text, *bodies)):
                     reasons.append(reason)
-            for line in body.splitlines():
-                if PERSONAL_HOOK in line or '"hooks" / "' in line or "CLAUDE_HOOKS_DIR /" in line:
-                    for word in line.replace('"', " ").replace("'", " ").split():
-                        if word.endswith(".sh") and word not in personal and not word.startswith("agent-do-"):
-                            personal.append(word)
-        if not reasons and not duplicate:
+            for body in bodies:
+                for line in body.splitlines():
+                    if PERSONAL_HOOK in line or '"hooks" / "' in line or "CLAUDE_HOOKS_DIR /" in line:
+                        for word in line.replace('"', " ").replace("'", " ").split():
+                            if word.endswith(".sh") and word not in personal and not word.startswith("agent-do-"):
+                                personal.append(word)
+        enabled = entry.get("enabled") is not False
+        legacy = name == LEGACY_ENTRY or any(LEGACY_SCRIPT in text for _event, text in commands)
+        if duplicate:
+            kind, said = "duplicate", ["registers this same hook a second time"]
+        elif reasons:
+            kind, said = "conflict", reasons
+        elif legacy and unestablished:
+            # The bridge this bundle replaces, known by its name or its script's.
+            # Its script not being there to read does not make it something else.
+            kind, said = "conflict", [f"is registered as the legacy bridge ({LEGACY_ENTRY}, {LEGACY_SCRIPT}), and what it runs could not be read: " + "; ".join(unestablished)]
+        elif unestablished and enabled:
+            kind, said = "unverified", unestablished
+        else:
             continue
         report.append({
             "entry": name,
             "file": str(target),
-            "enabled": entry.get("enabled") is not False,
+            "enabled": enabled,
             "events": sorted({event for event, _text in commands}),
-            "kind": "duplicate" if duplicate else "conflict",
-            "legacy_bridge": name == LEGACY_ENTRY or any(LEGACY_SCRIPT in text for _event, text in commands),
-            "reasons": ["registers this same hook a second time"] if duplicate else reasons,
+            "kind": kind,
+            "legacy_bridge": legacy,
+            "reasons": said,
             "also_ran": personal,
         })
-    return report
+    return report, None
 
 
 def chain_files(target: Path, project: str | None) -> list[tuple[Path, bool]]:
-    """The hooks files that apply to a session, each with whether it is the one agent-do registers in."""
+    """The hooks files that apply to a session, each with whether it is the one agent-do registers in.
+
+    A path that is there in any form is in the chain: one that is not a
+    regular file is reported as not inspected, never passed over as absent.
+    """
     files = [(target, True)]
     if project:
         files.append((Path(project).expanduser() / ".agents" / "hooks.json", False))
-    return [(path, managed) for path, managed in files if path.is_file()]
+    return [(path, managed) for path, managed in files if path.exists() or path.is_symlink()]
 
 
 def retire_legacy(target: Path, entry_name: str | None) -> int:
@@ -395,7 +501,9 @@ def retire_legacy(target: Path, entry_name: str | None) -> int:
     if data is None:
         print(f"NOCHANGE|{target} does not exist")
         return 0
-    found = [item for item in inspect_entries(target, None) if item["kind"] == "conflict"]
+    # `load` above has already refused a file that cannot be inspected.
+    entries, _problem = inspect_entries(target, None)
+    found = [item for item in entries if item["kind"] == "conflict"]
     wanted = [item for item in found if (item["entry"] == entry_name if entry_name else item["legacy_bridge"])]
     if not wanted:
         print(f"NOCHANGE|no {'entry named ' + entry_name if entry_name else 'legacy bridge entry'} conflicts with agent-do in {target}")
@@ -477,18 +585,49 @@ def main() -> int:
                     facts.append(("STALE", f"{target} carries an {HOOK_NAME} entry that differs from this install"))
                 else:
                     facts.append(("UNREGISTERED", f"{target} has no {HOOK_NAME} entry"))
-        others = [item for path, managed in chain_files(target, args.project) for item in inspect_entries(path, args.command, managed=managed)]
+        # What was read, what could not be, and what each other entry was found to be.
+        inspected: list[str] = []
+        uninspected: list[dict] = []
+        others: list[dict] = []
+        unverified: list[dict] = []
+        for path, managed in chain_files(target, args.project):
+            entries, problem = inspect_entries(path, args.command, managed=managed)
+            if problem is not None:
+                uninspected.append({"file": str(path), "reason": problem})
+                if not managed:
+                    # The managed file's own INVALID line was written above.
+                    facts.append(("INVALID", f"{path}: {problem}"))
+                continue
+            inspected.append(str(path))
+            for item in entries:
+                (unverified if item["kind"] == "unverified" else others).append(item)
         blocking = [item for item in others if item["enabled"]]
         for item in others:
             word = ("DUPLICATE" if item["kind"] == "duplicate" else "CONFLICT") if item["enabled"] else "RETIRED"
             facts.append((word, f"{item['entry']}|{item['file']}|{'; '.join(item['reasons'])}"))
-        # Ready means one voice: this hook registered and on, its file in
-        # place, and nothing else enabled that would speak for the session.
-        ready = registered and Path(args.command).is_file() and not blocking
+        for item in unverified:
+            facts.append(("UNVERIFIED", f"{item['entry']}|{item['file']}|{'; '.join(item['reasons'])}"))
+        # Ready means one voice, and says only what was established: this hook
+        # registered and on, its file in place, every hooks file that applies
+        # read, and nothing enabled in them found to speak for the session.
+        # An entry whose behaviour could not be established is named beside
+        # that and is neither called a second voice nor called clear.
+        ready = registered and Path(args.command).is_file() and not blocking and not uninspected
         if registered:
-            facts.append(("READY", "one registration, nothing else speaks for the session") if ready else
-                         ("NOTREADY", "another enabled entry speaks for the same session: " + ", ".join(item["entry"] for item in blocking) if blocking
-                          else "the installed hook file is missing"))
+            if ready:
+                detail = f"one registration, and nothing else enabled in {', '.join(inspected)} was found to speak for the session"
+                if unverified:
+                    detail += "; what these entries run was not established: " + ", ".join(item["entry"] for item in unverified)
+                facts.append(("READY", detail))
+            else:
+                why = []
+                if blocking:
+                    why.append("another enabled entry speaks for the same session: " + ", ".join(item["entry"] for item in blocking))
+                if uninspected:
+                    why.append("a hooks file that applies to the session could not be inspected: " + ", ".join(f"{item['file']} {item['reason']}" for item in uninspected))
+                if not Path(args.command).is_file():
+                    why.append("the installed hook file is missing")
+                facts.append(("NOTREADY", "; ".join(why)))
         if args.json:
             print(json.dumps({
                 "contract": "antigravity-hooks-status/1",
@@ -498,6 +637,9 @@ def main() -> int:
                 "project_hooks_file": str(Path(args.project).expanduser() / ".agents" / "hooks.json") if args.project else None,
                 "facts": [{"kind": kind, "detail": detail} for kind, detail in facts],
                 "others": others,
+                "unverified": unverified,
+                "inspected": inspected,
+                "uninspected": uninspected,
             }, indent=2))
         else:
             for kind, detail in facts:
