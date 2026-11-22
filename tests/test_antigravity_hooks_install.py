@@ -153,7 +153,11 @@ def test_status_says_what_is_missing(root: Path) -> None:
     present = {**nowhere, "PATH": f"{bindir}:/usr/bin:/bin"}
     register("apply", "--command", str(command), "--hooks-json", str(target), env=present)
     proc = register("status", "--command", str(command), "--hooks-json", str(target), env=present)
-    require(kinds(proc) == ["AGY", "REGISTERED", "READY"] and str(fake) in proc.stdout, f"found without being run, registered, and the only voice for the session: {proc.stdout}")
+    require(kinds(proc) == ["AGY", "REGISTERED", "REGISTRATION_OK", "NOPROJECT"] and str(fake) in proc.stdout, f"found without being run, registered, and the only voice read; no session was asked about: {proc.stdout}")
+    workspace = root / "a-workspace"
+    workspace.mkdir()
+    proc = register("status", "--command", str(command), "--hooks-json", str(target), "--project", str(workspace), env=present)
+    require(kinds(proc) == ["AGY", "REGISTERED", "REGISTRATION_OK", "READY"], f"and a session in a project with no other hook source is ready: {proc.stdout}")
     proc = register("status", "--command", str(root / "other" / "hook.py"), "--hooks-json", str(target), env=present)
     require("STALE" in kinds(proc), f"an entry for another install is called out of date: {proc.stdout}")
     print("  ok: status names a missing CLI, a missing wrapper, a missing, stale or switched-off registration; it never runs agy")

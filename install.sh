@@ -402,9 +402,15 @@ report_antigravity_status() {
             UNTRUSTED)    info "Removed the Antigravity entry from ${detail}" ;;
             # One voice per session (mn-b62013): another enabled entry that
             # names the session, runs agent-do's hooks or writes Holy's pane
-            # state is a second one, and the session is not ready beside it.
+            # state is a second one. The registration is one answer; ready is
+            # a session's, and also needs every documented source of hooks for
+            # that session's project read or absent, with nothing left open.
+            REGISTRATION_OK)     info "Registration in order: ${detail}" ;;
+            REGISTRATION_NOT_OK) warn "Registration not in order: ${detail}" ;;
             READY)        info "Ready: ${detail}" ;;
             NOTREADY)     warn "Not ready: ${detail}" ;;
+            NOPROJECT)    info "Readiness was not asked for a session: ${detail}" ;;
+            UNCOVERED)    warn "A source of hooks was not read: ${detail}" ;;
             CONFLICT)     warn "Another hook entry speaks for the same session: ${detail}. Switch it off with ./install.sh --antigravity --register-hooks --antigravity-retire-legacy" ;;
             DUPLICATE)    warn "This hook is registered a second time: ${detail}. Remove the extra entry" ;;
             # Said, never guessed: an entry status read and could not tell

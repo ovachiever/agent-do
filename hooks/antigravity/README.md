@@ -110,15 +110,31 @@ A pane whose process was replaced, or whose `agy` has exited, is left exactly as
 
 ## One voice per session
 
-An Antigravity session is ready when exactly one entry speaks for it. `status` reads every other entry in `~/.gemini/config/hooks.json`, and in a project's `.agents/hooks.json` with `--project`, and reports:
+`status` gives two answers and keeps them apart.
 
-- `DUPLICATE`: this same hook registered a second time;
+**The registration** is the narrower one: this hook is registered once and is on, its file is in place, and no other enabled entry that was read speaks for the session. `REGISTRATION_OK` or `REGISTRATION_NOT_OK`; `registration.ok` under `--json`.
+
+**Ready** is the gate a launcher reads, and it is a session's: the registration is in order, and every place a hook can be loaded from for a session in `--project <dir>` was read or is not there, with nothing in them left open. `READY` or `NOTREADY`; `ready` under `--json`, in one object under the contract `antigravity-hooks-status/1`. With no `--project` the answer is `NOPROJECT` and `ready` is false: nothing was asked about a session.
+
+The places read are the ones the CLI's bundled documentation names (`builtin/skills/agy-customizations/`, read on `agy` 1.5.14):
+
+| Source | Where |
+|---|---|
+| The global file | `~/.gemini/config/hooks.json` |
+| A workspace's own | `hooks.json` in `.agents`, `.agent`, `_agents` or `_agent`, in the project and in every directory above it. The walk does not stop at the repository root: the documentation says the CLI's does, that is not measured, and reading further can only find more |
+| A plugin's | `hooks.json` at the root of each plugin in a `plugins` folder of any of those, and of the built-in plugins under `~/.gemini/antigravity-cli/builtin/plugins/` |
+
+In what it reads, `status` reports:
+
+- `DUPLICATE`: this same hook registered in a second place. That is a fact about the configuration. Which of the two the CLI runs is not claimed: on 1.5.14 a workspace entry carrying a global entry's name was listed as not loaded;
 - `CONFLICT`: an entry whose command, or a script that command names, names the session in its environment, runs agent-do's own hooks, or writes Holy's pane state. The `holy-and-agent-do` registration is one by its name or its script's even when the script is not there to read;
-- `INVALID`: a hooks file that applies to the session and could not be inspected (unreadable, not JSON, not an object, not a regular file). The session is not ready beside one: a file that was not read establishes nothing;
+- `INVALID`: a hooks file that applies to the session and could not be inspected (unreadable, not JSON, not an object, not a regular file);
 - `UNVERIFIED`: an enabled entry that showed none of the above and whose behaviour could not be established: a script it names is missing or unreadable, or it runs a program that is not a script. It is named, and is neither called a second voice nor called clear;
-- `READY` or `NOTREADY`, and with `--json` one object under the contract `antigravity-hooks-status/1`, which is what a readiness reader takes. `READY` names the files it read and any `UNVERIFIED` entry it does not cover; the object carries them as `inspected`, `uninspected` and `unverified`, beside `others` (the conflicts and duplicates).
+- `UNCOVERED`: a source that exists and is not read here. A `plugins.json`, which names plugins kept elsewhere and is not followed; a `hooks.json` deeper inside a plugin than its root; a plugin that `~/.gemini/config/config.json` names and that is in no folder read here; a place that could not be examined.
 
-It reads files and runs nothing. It reads every script a command names (each word ending `.py` or `.sh`, and a program named by path that opens with `#!`) and the command's own text; it does not interpret shell. It reads the global file and `<project>/.agents/hooks.json` and no other place a hook could be loaded from.
+`INVALID`, `UNVERIFIED` and `UNCOVERED` are gaps. One gap and the session is not ready, with the gap named, while the registration can still be in order. Ready never follows from a source that was left out. The object carries the reading as `effective_chain`: `covered`, the `sources` found with what became of each, the `gaps`, the `basis`, and `outside_this_reading`. It keeps `inspected`, `uninspected`, `unverified` and `others` (the conflicts and duplicates) beside it.
+
+It reads files and runs nothing. It reads every script a command names (each word ending `.py` or `.sh`, and a program named by path that opens with `#!`) and the command's own text; it does not interpret shell. Two things are outside any reading of the disk, and the object says so: what the installed CLI itself lists under `/hooks`, which is the only thing that shows which sources it loads and in what order, and customization paths named in an agent's own discovery configuration.
 
 ### Migrating from the `holy-and-agent-do` bridge
 

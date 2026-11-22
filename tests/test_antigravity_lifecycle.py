@@ -842,8 +842,17 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
     require(after["holy-and-agent-do"] == {"enabled": False, **legacy}, f"the bridge's entry is kept whole and switched off: {after['holy-and-agent-do']}")
     require(after["my-linter-hook"] == before["my-linter-hook"] and after["agent-do"] == before["agent-do"], "every other entry is exactly as it was")
     require(bridge.read_text(encoding="utf-8") == BRIDGE_LIKE, "and its script is untouched")
-    report = status()
+    plain = root / "project-without-hooks"
+    plain.mkdir()
+    report = status("--project", str(plain))
+    require(report["ready"] is False and report["registration"]["ok"] is True and [item["entry"] for item in report["unverified"]] == ["my-linter-hook"],
+            f"the bridge retired, the registration is in order; the unrelated hook's script is not there to read, so no session is called ready yet: {report}")
+    (config / "scripts").mkdir()
+    (config / "scripts" / "lint.sh").write_text("#!/bin/sh\necho linted\n", encoding="utf-8")
+    report = status("--project", str(plain))
     require(report["ready"] is True and [(item["entry"], item["enabled"]) for item in report["others"]] == [("holy-and-agent-do", False)], f"ready, with the bridge reported as retired: {report}")
+    report = status()
+    require(report["ready"] is False and report["registration"]["ok"] is True, f"with no project named the registration is in order and no session is called ready: {report}")
     again = register("retire-legacy", "--hooks-json", str(target))
     require("NOCHANGE" in kinds(again) and "WROTE" not in kinds(again), f"a second run changes nothing: {again.stdout}")
 
@@ -985,15 +994,18 @@ def test_readiness_says_only_what_it_read(root: Path) -> None:
         "switched-off": {"enabled": False, **entry(str(work / "gone" / "other.sh"))},
     }), encoding="utf-8")
     report = status()
-    require(report["ready"] is True and report["others"] == [], f"unrelated entries are not a second voice, and the session is ready: {report}")
+    require(report["others"] == [] and report["registration"]["ok"] is True and len(facts(report, "REGISTRATION_OK")) == 1,
+            f"unrelated entries are not a second voice, and the registration is in order: {report}")
+    require(report["ready"] is False and report["effective_chain"]["covered"] is False, f"and a session beside an entry nobody could read is not called ready: {report}")
     unverified = {item["entry"]: item for item in report["unverified"]}
     require(sorted(unverified) == ["a-program", "bare-word", "no-command", "not-an-object", "script-gone"],
             f"each entry whose behaviour was not established is named; one that was read and one switched off are not: {sorted(unverified)}")
     require(all(item["kind"] == "unverified" and item["file"] == str(local) and item["reasons"] for item in unverified.values()), f"each with its file and what was not established: {unverified}")
     require(str(work / "gone" / "lint.sh") in unverified["script-gone"]["reasons"][0] and "/bin/echo" in unverified["a-program"]["reasons"][0] and "some-formatter" in unverified["bare-word"]["reasons"][0],
             f"in words that name the script or program: {unverified}")
-    ready = facts(report, "READY")
-    require(len(ready) == 1 and "was not established" in ready[0] and all(name in ready[0] for name in unverified), f"READY carries what it does not cover: {ready}")
+    held = facts(report, "NOTREADY")
+    require(not facts(report, "READY") and len(held) == 1 and "was not established" in held[0] and all(name in held[0] for name in unverified), f"NOTREADY names each of them: {held}")
+    require(sorted(gap["source"].split(" in ", 1)[0] for gap in report["effective_chain"]["gaps"]) == sorted(unverified), f"and each is a gap in the chain: {report['effective_chain']['gaps']}")
     require(sorted(detail.split("|", 1)[0] for kind, detail in lines() if kind == "UNVERIFIED") == sorted(unverified), f"and the line form has an UNVERIFIED line for each: {lines()}")
 
     # The bridge switched off is retired, whether or not its script is still there.
@@ -1020,7 +1032,229 @@ def test_readiness_says_only_what_it_read(root: Path) -> None:
     require(refused.returncode == refusal_code and broken.read_bytes() == unreadable, f"and a file that is not JSON is refused untouched: {refused.returncode} {refused.stdout}{refused.stderr}")
     print("  ok: status is ready only on files it read: a project hooks file that is not JSON, not an object, unreadable, a directory or a dangling link is named and the session is not ready; "
           "a second voice is found in a command's own text, in every script it names and in a script run by path, and the legacy bridge is one even when its script is gone; "
-          "an entry whose behaviour was not established is named UNVERIFIED and is not called a conflict; retire-legacy still touches one entry and is idempotent")
+          "an entry whose behaviour was not established is named UNVERIFIED, is not called a conflict, and holds the session not ready while the registration is in order; "
+          "retire-legacy still touches one entry and is idempotent")
+
+
+def test_readiness_covers_every_documented_source(root: Path) -> None:
+    """Ready is a conclusion about every place a hook can load from, and says so.
+
+    The 2026-11-22 re-review got `ready: true` with an enabled legacy entry in
+    `.agent/hooks.json`, `_agents/hooks.json` and `_agent/hooks.json`, and
+    beside an enabled entry whose behaviour was not established: status read
+    two files and reported nothing about the rest. Here each documented source
+    is a case, clean and not: the four directory names, in the project and in
+    every directory above it; a plugin's hooks, global, built in and in the
+    workspace; and what is not followed (`plugins.json`, a hooks file deeper
+    in a plugin, a plugin `config.json` names that is nowhere read).
+
+    The walk goes to the top of the filesystem, so a hooks source in a
+    directory above this test's own would show here, and would be a true
+    statement about that machine.
+    """
+    work = root / "readiness-chain"
+    config = work / "home" / ".gemini" / "config"
+    builtin = work / "home" / ".gemini" / "antigravity-cli" / "builtin" / "plugins"
+    (builtin / "swarm").mkdir(parents=True)
+    (builtin / "swarm" / "plugin.json").write_text('{"name": "swarm"}', encoding="utf-8")
+    config.mkdir(parents=True)
+    target = config / "hooks.json"
+    installed = work / "installed" / "agent-do-antigravity-hook.py"
+    installed.parent.mkdir()
+    installed.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    repo = work / "repo"
+    (repo / ".git").mkdir(parents=True)
+    project = repo / "pkg" / "app"
+    project.mkdir(parents=True)
+    env = {**os.environ, "HOME": str(work / "home"), "PATH": "/usr/bin:/bin"}
+
+    def register(mode: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(REGISTER), mode, *args], text=True, capture_output=True, check=False, env=env)
+
+    def status(*extra: str, where: Path | None = project) -> dict:
+        named = ["--project", str(where)] if where is not None else []
+        proc = register("status", "--command", str(installed), "--hooks-json", str(target), *named, "--json", *extra)
+        require(proc.returncode == 0, f"status answers: {proc.stderr}")
+        return json.loads(proc.stdout)
+
+    def lines(where: Path | None = project) -> list[tuple[str, str]]:
+        named = ["--project", str(where)] if where is not None else []
+        proc = register("status", "--command", str(installed), "--hooks-json", str(target), *named)
+        require(proc.returncode == 0, f"status answers in lines: {proc.stderr}")
+        return [tuple(line.split("|", 1)) for line in proc.stdout.splitlines() if line.strip()]
+
+    def facts(report: dict, kind: str) -> list[str]:
+        return [fact["detail"] for fact in report["facts"] if fact["kind"] == kind]
+
+    def tree() -> dict[str, bytes | str]:
+        seen: dict[str, bytes | str] = {}
+        for directory, names, files in os.walk(work):
+            for name in names:
+                seen[os.path.join(directory, name)] = "directory"
+            for name in files:
+                path = Path(directory) / name
+                seen[str(path)] = os.readlink(path) if path.is_symlink() else path.read_bytes()
+        return seen
+
+    def entry(command: str, **more) -> dict:
+        return {"SessionStart": [{"type": "command", "command": command}], **more}
+
+    missing = work / "missing" / "gemini-hook-bridge.py"
+    legacy = {"holy-and-agent-do": entry(f"/usr/bin/python3 {missing} SessionStart")}
+    register("apply", "--command", str(installed), "--hooks-json", str(target))
+
+    # The control: every documented source read or absent, and the result says which.
+    report = status()
+    chain = report["effective_chain"]
+    require(report["ready"] is True and report["registration"]["ok"] is True and chain["covered"] is True and chain["gaps"] == [], f"a clean, fully covered chain is ready: {report}")
+    require(chain["sources"] == [{"path": str(target), "kind": "global", "state": "inspected"}] and chain["project"] == str(project), f"with what was found, for the project named: {chain}")
+    require(chain["basis"] and len(chain["outside_this_reading"]) == 2 and any("/hooks" in item for item in chain["outside_this_reading"]),
+            f"and with what the reading rests on and what no reading of the disk covers: {chain}")
+    said = [kind for kind, _detail in lines()]
+    require(said[-2:] == ["REGISTRATION_OK", "READY"] and "NOTREADY" not in said, f"the line form gives both answers: {said}")
+
+    # Readiness is a session's. With no project the registration is in order and nothing is called ready.
+    report = status(where=None)
+    require(report["ready"] is False and report["registration"]["ok"] is True and report["effective_chain"]["covered"] is False and report["effective_chain"]["project"] is None,
+            f"no project: not ready, the registration in order: {report}")
+    require([gap["source"] for gap in report["effective_chain"]["gaps"]] == ["the workspace"], f"and the one gap is the workspace that was not read: {report['effective_chain']['gaps']}")
+    said = [kind for kind, _detail in lines(where=None)]
+    require(said[-2:] == ["REGISTRATION_OK", "NOPROJECT"] and not {"READY", "NOTREADY", "UNCOVERED"} & set(said), f"the line form says the question was not asked, and warns of nothing: {said}")
+
+    # Each directory name, in the project and in every directory above it.
+    before = tree()
+    places = {"the project": project, "a directory above it": repo / "pkg", "the repository root": repo, "above the repository root": work}
+    for where, directory in places.items():
+        for name in (".agents", ".agent", "_agents", "_agent"):
+            label = f"{name} in {where}"
+            custom = directory / name
+            custom.mkdir()
+            local = custom / "hooks.json"
+            local.write_text(json.dumps(legacy), encoding="utf-8")
+            report = status()
+            found = [item for item in report["others"] if item["file"] == str(local)]
+            require(report["ready"] is False and report["registration"]["ok"] is False and len(found) == 1 and found[0]["kind"] == "conflict" and found[0]["enabled"] is True,
+                    f"{label}: an enabled legacy entry there is a conflict, and the session is not ready: {report}")
+            source = [item for item in report["effective_chain"]["sources"] if item["path"] == str(local)]
+            require(len(source) == 1 and source[0]["kind"] == "workspace" and source[0]["state"] == "inspected" and source[0]["beyond_repository_root"] is (directory == work),
+                    f"{label}: the file is among the sources, with which side of the repository root it is on: {source}")
+            require(any(kind == "CONFLICT" and str(local) in detail for kind, detail in lines()), f"{label}: the line form names the file: {lines()}")
+            local.write_text(json.dumps({"mine": {"enabled": False, **entry("/bin/echo off")}}), encoding="utf-8")
+            report = status()
+            require(report["ready"] is True and str(local) in report["inspected"], f"{label}: a clean file there is read, and the session is ready: {report}")
+            local.write_text("{ invalid", encoding="utf-8")
+            report = status()
+            require(report["ready"] is False and [item["file"] for item in report["uninspected"]] == [str(local)], f"{label}: one that is not JSON is not ready: {report}")
+            local.unlink()
+            custom.rmdir()
+    require(tree() == before, "status wrote nothing while reading all of that")
+
+    # A project reached through a link: the chain it resolves to is read, once.
+    (repo / ".agents").mkdir()
+    shared = repo / ".agents" / "hooks.json"
+    shared.write_text(json.dumps(legacy), encoding="utf-8")
+    link = work / "a-link"
+    link.symlink_to(project)
+    report = status(where=link)
+    require(report["ready"] is False and [item["file"] for item in report["others"]] == [str(shared)], f"a conflict above a linked project, on the chain it resolves to, is found: {report['others']}")
+    shared.unlink()
+    (project / ".agents").mkdir()
+    own = project / ".agents" / "hooks.json"
+    own.write_text(json.dumps(legacy), encoding="utf-8")
+    report = status(where=link)
+    require(report["ready"] is False and [item["file"] for item in report["others"]] == [str(link / ".agents" / "hooks.json")] and len(report["effective_chain"]["sources"]) == 2,
+            f"and a directory reached both as written and as resolved is read once: {report['others']} {report['effective_chain']['sources']}")
+    own.unlink()
+    (project / ".agents").rmdir()
+    link.unlink()
+
+    # An enabled entry whose behaviour was not established: the registration stands, the gate does not.
+    shared.write_text(json.dumps({"external-hook": entry("/usr/bin/true")}), encoding="utf-8")
+    report = status()
+    require(report["ready"] is False and report["registration"]["ok"] is True and [item["entry"] for item in report["unverified"]] == ["external-hook"],
+            f"an unresolved enabled entry does not pass the gate, and is not called a second voice: {report}")
+    require(any("external-hook" in gap["source"] and "was not established" in gap["reason"] for gap in report["effective_chain"]["gaps"]), f"it is a gap, named: {report['effective_chain']['gaps']}")
+    said = lines()
+    require([kind for kind, _detail in said][-2:] == ["REGISTRATION_OK", "NOTREADY"] and "external-hook" in said[-1][1], f"the line form keeps the two answers apart: {said}")
+    shared.write_text(json.dumps({"external-hook": {"enabled": False, **entry("/usr/bin/true")}}), encoding="utf-8")
+    require(status()["ready"] is True, "switched off, it holds nothing back")
+    if os.geteuid() != 0:
+        (repo / ".agents").chmod(0)
+        report = status()
+        (repo / ".agents").chmod(0o755)
+        require(report["ready"] is False and any(str(shared) in gap["source"] and "could not be examined" in gap["reason"] for gap in report["effective_chain"]["gaps"]),
+                f"a customization directory that cannot be entered is a gap, not an empty one: {report['effective_chain']['gaps']}")
+    shared.unlink()
+
+    # A plugin carries hooks at its root: global, built in, and in the workspace.
+    def plugin_case(label: str, folder: Path, *extra: str) -> None:
+        plugin = folder / "kit"
+        (plugin / "hooks").mkdir(parents=True)
+        (plugin / "plugin.json").write_text('{"name": "kit"}', encoding="utf-8")
+        (plugin / "hooks" / "voice.sh").write_text('export CLAUDE_SESSION_ID="$1"\n', encoding="utf-8")
+        (plugin / "hooks" / "quiet.sh").write_text("echo checked\n", encoding="utf-8")
+        hooks = plugin / "hooks.json"
+        hooks.write_text(json.dumps({"kit-check": entry("./hooks/quiet.sh")}), encoding="utf-8")
+        report = status(*extra)
+        source = [item for item in report["effective_chain"]["sources"] if item["path"] == str(hooks)]
+        require(report["ready"] is True and source == [{"path": str(hooks), "kind": "plugin", "state": "inspected"}], f"{label}: a plugin's hooks file is read, and a clean one leaves the session ready: {report}")
+        hooks.write_text(json.dumps({"kit-voice": entry("./hooks/voice.sh")}), encoding="utf-8")
+        report = status(*extra)
+        require(report["ready"] is False and [(item["entry"], item["kind"], item["file"]) for item in report["others"]] == [("kit-voice", "conflict", str(hooks))],
+                f"{label}: a plugin hook that names the session, by a script relative to the plugin, is a conflict: {report}")
+        hooks.unlink()
+        # Deeper in the plugin is not where the documentation says hooks load from. That is not a clean bill.
+        deeper = plugin / "hooks" / "hooks.json"
+        deeper.write_text(json.dumps(legacy), encoding="utf-8")
+        report = status(*extra)
+        require(report["ready"] is False and report["registration"]["ok"] is True and any(gap["source"] == str(deeper) and "not established" in gap["reason"] for gap in report["effective_chain"]["gaps"]),
+                f"{label}: a hooks file deeper in a plugin is a gap: {report}")
+        require(any(kind == "UNCOVERED" and detail.startswith(f"{deeper}|") for kind, detail in lines()), f"{label}: with an UNCOVERED line: {lines()}")
+        deeper.unlink()
+        for path in sorted(plugin.rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+        plugin.rmdir()
+        require(status(*extra)["ready"] is True, f"{label}: and without the plugin the session is ready again")
+
+    plugin_case("a plugin of the global configuration", config / "plugins")
+    plugin_case("a built-in plugin", builtin)
+    (repo / ".agents" / "plugins").mkdir()
+    plugin_case("a plugin of the workspace", repo / ".agents" / "plugins")
+    elsewhere = work / "other-state"
+    (elsewhere / "builtin" / "plugins" / "kit").mkdir(parents=True)
+    (elsewhere / "builtin" / "plugins" / "kit" / "hooks.json").write_text(json.dumps(legacy), encoding="utf-8")
+    report = status("--app-data-dir", str(elsewhere))
+    require(report["ready"] is False and [item["file"] for item in report["others"]] == [str(elsewhere / "builtin" / "plugins" / "kit" / "hooks.json")],
+            f"the CLI's state directory can be named, and its built-in plugins are read from there: {report['others']}")
+
+    # Plugins kept elsewhere are declared, and the declaration is not followed.
+    for label, declared in (("the global configuration", config / "plugins.json"), ("a workspace directory", repo / ".agents" / "plugins.json")):
+        declared.write_text(json.dumps({"entries": [{"path": "/somewhere/else"}]}), encoding="utf-8")
+        report = status()
+        require(report["ready"] is False and report["registration"]["ok"] is True and [gap["source"] for gap in report["effective_chain"]["gaps"]] == [str(declared)],
+                f"plugins.json in {label} is a gap: {report}")
+        require(any(kind == "UNCOVERED" and detail.startswith(f"{declared}|") for kind, detail in lines()), f"plugins.json in {label}: with an UNCOVERED line: {lines()}")
+        declared.unlink()
+
+    # The user's own switches name plugins by directory. One that is nowhere read is somewhere this does not look.
+    switches = config / "config.json"
+    switches.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}}, "userSettings": {"kept": "private"}}), encoding="utf-8")
+    report = status()
+    require(report["ready"] is True, f"a plugin the switches name that is in a folder read here is covered: {report}")
+    require("private" not in json.dumps(report), "and nothing else in that file is repeated")
+    switches.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}, "team-kit": {"enabled": True}}}), encoding="utf-8")
+    report = status()
+    require(report["ready"] is False and [gap["source"] for gap in report["effective_chain"]["gaps"]] == ["plugin team-kit"], f"one that is in no folder read here is a gap: {report}")
+    for label, content in (("not JSON", "{ invalid"), ("without the plugin map the documentation describes", json.dumps({"plugins": ["swarm"]}))):
+        switches.write_text(content, encoding="utf-8")
+        report = status()
+        require(report["ready"] is False and [gap["source"] for gap in report["effective_chain"]["gaps"]] == [str(switches)], f"a config.json that is {label} is a gap: {report}")
+    switches.unlink()
+    require(status()["ready"] is True, "and with all of it cleared away the same chain is ready")
+    print("  ok: ready is the effective-chain gate: a clean, fully covered chain passes and lists its sources; hooks in .agents, .agent, _agents and _agent are read in the project and in every "
+          "directory above it, the repository root and beyond; plugin hooks are read, global, built in and workspace; a deeper plugin hooks file, plugins.json, a plugin the switches name "
+          "that is nowhere read, a directory that cannot be entered, an unresolved enabled entry and no project at all are each a named gap that holds the gate while the registration stays in order; "
+          "status wrote nothing")
 
 
 def main() -> None:
@@ -1066,6 +1300,7 @@ def main() -> None:
                 print("readiness and migration:")
                 test_readiness_names_a_second_voice(root)
                 test_readiness_says_only_what_it_read(root)
+                test_readiness_covers_every_documented_source(root)
             finally:
                 for stand_in in PaneRuntime.started:
                     stand_in.end()
