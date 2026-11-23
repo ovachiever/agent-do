@@ -13,6 +13,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -67,14 +68,14 @@ class LaunchIdentityTests(unittest.TestCase):
         (self.root / "tmux").mkdir()
         subprocess.run(["git", "init", "-q", str(self.project)], env=self.env, check=True)
 
-    def run_json(self, args, additions=None, expected=0, runtime=None):
+    def run_json(self, args, additions=None, expected=0, runtime=None, stdin=""):
         if runtime:
-            result = runtime.run(args, cwd=self.project, env=additions or {})
+            result = runtime.run(args, cwd=self.project, env=additions or {}, stdin=stdin)
             code, out, err = result["code"], result["stdout"], result["stderr"]
         else:
             result = subprocess.run([str(a) for a in args], cwd=self.project,
                                     env=self.env | (additions or {}), text=True,
-                                    capture_output=True, stdin=subprocess.DEVNULL)
+                                    capture_output=True, input=stdin)
             code, out, err = result.returncode, result.stdout, result.stderr
         self.assertEqual(code, expected, (out, err))
         return json.loads(out)
@@ -139,7 +140,7 @@ class LaunchIdentityTests(unittest.TestCase):
 
     def test_codex_residual_is_visible_and_coord_refuses_without_changing_parent(self):
         runtime = self.runtime("codex")
-        parent_env = PIN | {"AGENT_DO_COORD_SESSION": PARENT}
+        parent_env = {"CODEX_THREAD_ID": PARENT, "AGENT_DO_COORD_SESSION": PARENT}
         self.run_json([COORD, "touch", "--json"], parent_env, runtime=runtime)
         agents = self.project / ".git/agent-do/coord/agents.json"
         before = agents.read_bytes()
@@ -156,7 +157,7 @@ class LaunchIdentityTests(unittest.TestCase):
             self.assertEqual(agents.read_bytes(), before)
 
     def test_missing_or_malformed_health_cannot_pass_codex_guard(self):
-        env = self.env | {"CODEX_THREAD_ID": CHILD, "AGENT_DO_COORD_SESSION": CHILD}
+        env = self.env | {"CODEX_THREAD_ID": CHILD, "AGENT_DO_COORD_SESSION": PARENT}
         answers = [
             None,
             {"success": True, "session": "old", "proof": "old"},
@@ -208,14 +209,121 @@ class LaunchIdentityTests(unittest.TestCase):
         self.assertFalse(report["identity_health"]["ready"])
         self.assertEqual([issue["kind"] for issue in report["identity_health"]["issues"]], ["thread-session-mismatch"])
 
-    def test_pin_under_codex_preserves_deliberate_lane(self):
+    def test_pin_under_codex_cannot_take_a_different_proof(self):
         runtime = self.runtime("codex")
+        self.run_json([COORD, "touch", "--json"],
+                      {"CODEX_THREAD_ID": PARENT, "AGENT_DO_COORD_SESSION": PARENT}, runtime=runtime)
+        agents = self.project / ".git/agent-do/coord/agents.json"
+        before = agents.read_bytes()
         env = PIN | {"CODEX_THREAD_ID": CHILD, "AGENT_DO_COORD_SESSION": PARENT}
         manna = self.run_json([MANNA, "identity", "--json"], env, runtime=runtime)
-        coord = self.run_json([COORD, "whoami", "--json"], env, runtime=runtime)
         self.assertEqual(manna["session"], PIN["MANNA_SESSION_ID"])
-        self.assertEqual(coord["agent_id"], "session-751da5284604")
-        self.assertEqual(coord["identity_health"]["status"], "pinned")
+        self.assertFalse(manna["identity_health"]["ready"])
+        for command in (["whoami"], ["touch"], ["focus", "set", "must not write"]):
+            coord = self.run_json([COORD, *command, "--json"], env, expected=2, runtime=runtime)
+            self.assertFalse(coord["identity_health"]["ready"])
+            self.assertIn("coord-proof-mismatch", [x["kind"] for x in coord["identity_health"]["issues"]])
+            self.assertEqual(agents.read_bytes(), before)
+
+    def test_pin_can_mint_its_own_lane_and_reuse_only_its_proof(self):
+        runtime = self.runtime("codex")
+        env = PIN | {"CODEX_THREAD_ID": CHILD}
+        own = self.run_json([COORD, "whoami", "--json"], env, runtime=runtime)
+        named = env | {"AGENT_DO_COORD_SESSION": own["session"]}
+        again = self.run_json([COORD, "whoami", "--json"], named, runtime=runtime)
+        self.assertEqual(again["agent_id"], own["agent_id"])
+        self.assertEqual(again["manna"]["proof"], own["manna"]["proof"])
+        self.assertFalse(again["identity_health"]["ready"])
+        agents = self.project / ".git/agent-do/coord/agents.json"
+        before = agents.read_bytes()
+        another = named | {"MANNA_SESSION_ID": "another-lane", "MANNA_SESSION_TOKEN": "different-fixture-" + "y" * 40}
+        self.run_json([COORD, "touch", "--json"], another, expected=2, runtime=runtime)
+        self.assertEqual(agents.read_bytes(), before)
+        self.run_json([COORD, "touch", "--json"], env | {"AGENT_DO_COORD_SESSION": PARENT}, expected=2, runtime=runtime)
+        self.assertEqual(agents.read_bytes(), before)
+
+    def test_forked_hook_session_can_differ_from_thread(self):
+        runtime = self.runtime("codex")
+        env = {"CODEX_THREAD_ID": CHILD, "AGENT_DO_COORD_SESSION": "inherited-launcher"}
+        payload = json.dumps({"session_id": PARENT, "cwd": str(self.project), "hook_event_name": "UserPromptSubmit"})
+        touched = self.run_json([COORD, "touch", "--from-hook", "--json"], env, runtime=runtime, stdin=payload)
+        self.assertEqual(touched["agent_id"], "session-751da5284604")
+        self.run_json([COORD, "interrupts", "--from-hook", "--json"], env, runtime=runtime, stdin=payload)
+        pulse = runtime.run([COORD, "pulse", "record", "--from-hook"], cwd=self.project, env=env, stdin=payload)
+        self.assertEqual((pulse["code"], pulse["stdout"]), (0, ""))
+        saved = json.loads((self.project / ".git/agent-do/coord/pulse.json").read_text())["pulse"]
+        self.assertIn(touched["agent_id"], saved)
+        self.run_json([COORD, "touch", "--json"], env, expected=2, runtime=runtime)
+
+    def test_hook_touch_requires_a_payload_session(self):
+        for payload in ("", "null", "{}", '{"session_id": "  "}', '{"session_id": 42}'):
+            self.run_json([COORD, "touch", "--from-hook", "--json"], expected=2, stdin=payload)
+        self.assertFalse((self.project / ".git/agent-do/coord/agents.json").exists())
+
+    def test_pin_proof_is_rechecked_under_the_write_lock(self):
+        runtime = self.runtime("codex")
+        script = '''
+import importlib.machinery, importlib.util, json, sys
+from pathlib import Path
+loader = importlib.machinery.SourceFileLoader("coord_lock_probe", sys.argv[1])
+spec = importlib.util.spec_from_loader(loader.name, loader)
+module = importlib.util.module_from_spec(spec)
+sys.modules[loader.name] = module
+loader.exec_module(module)
+store = module.CoordStore(Path.cwd())
+store.register_self(bind=True)
+rows = json.loads(store.agents_path.read_text())
+# Another writer changes ownership after this caller resolved, before it writes.
+rows["agents"][store.agent_id]["manna"]["proof"] = "sha256:other-fixture-owner"
+store.agents_path.write_text(json.dumps(rows))
+before = store.agents_path.read_bytes()
+try:
+    store.register_self(bind=True)
+except module.IdentityRefused as refusal:
+    print(json.dumps({"refused": True, "health": refusal.health, "unchanged": before == store.agents_path.read_bytes()}))
+else:
+    print(json.dumps({"refused": False}))
+'''
+        result = self.run_json([sys.executable, "-c", script, COORD],
+                               PIN | {"CODEX_THREAD_ID": CHILD}, runtime=runtime)
+        self.assertTrue(result["refused"])
+        self.assertTrue(result["unchanged"])
+        self.assertFalse(result["health"]["ready"])
+
+    def test_full_normalized_ids_allow_equivalent_spellings(self):
+        runtime = self.runtime("codex")
+        for variant in (CHILD.upper(), CHILD.replace("-", ""), CHILD + " \t"):
+            env = {"CODEX_THREAD_ID": CHILD, "AGENT_DO_COORD_SESSION": variant}
+            manna = self.run_json([MANNA, "identity", "--json"], env, runtime=runtime)
+            coord = self.run_json([COORD, "whoami", "--json"], env, runtime=runtime)
+            self.assertTrue(manna["identity_health"]["ready"])
+            self.assertEqual(coord["identity_health"], manna["identity_health"])
+
+    def test_matching_ids_and_hook_payloads_work_without_current_manna(self):
+        runtime = self.runtime("codex")
+        # A real isolated Coord executable with no installed Manna, then an
+        # older protocol fixture. Neither can fall back to the user's install.
+        for version in ("absent", "older"):
+            tree = self.root / version
+            (tree / "tools").mkdir(parents=True)
+            (tree / "lib").symlink_to(ROOT / "lib")
+            coord = tree / "tools/agent-coord"
+            shutil.copy2(COORD, coord)
+            if version == "older":
+                manna = tree / "tools/agent-manna/agent-manna"
+                manna.parent.mkdir()
+                answer = {"success": True, "session": "old-fixture", "proof": "sha256:old-fixture", "operator": False,
+                          "resolution": {"contract": "manna-identity/1", "source": "environment", "runtime": "codex"}}
+                manna.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(answer) + "'\n")
+                manna.chmod(0o755)
+            env = {"PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin", "CODEX_THREAD_ID": CHILD,
+                   "AGENT_DO_COORD_SESSION": CHILD}
+            result = self.run_json([coord, "whoami", "--json"], env, runtime=runtime)
+            self.assertEqual(result["agent_id"], "session-36cfe86c290c")
+            self.assertFalse(result["identity_health"]["ready"])
+            payload = json.dumps({"session_id": PARENT})
+            self.run_json([coord, "touch", "--from-hook", "--json"], env, runtime=runtime, stdin=payload)
+            self.run_json([coord, "touch", "--json"], env | {"AGENT_DO_COORD_SESSION": PARENT}, expected=2, runtime=runtime)
 
     def test_cursor_returned_environment_exposes_inherited_threads(self):
         runtime = self.runtime("claude")

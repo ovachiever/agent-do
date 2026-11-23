@@ -14,6 +14,14 @@ fn nonempty(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 
+fn normalized_id(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// A complete pin follows the same validation as identity resolution. Presence
 /// alone cannot prove intent: launchers must preserve a pair only on purpose.
 fn pin_status() -> &'static str {
@@ -82,7 +90,7 @@ pub fn unavailable(reason: &str) -> Value {
 /// environment-borne identity, compare the full opaque ids, never the compact
 /// public labels: distinct threads can have the same displayed prefix.
 pub fn health(source: IdentitySource) -> Value {
-    let (status, runtime, variable) = match source {
+    let (status, mut runtime, mut variable) = match source {
         IdentitySource::Explicit => ("pinned", None, None),
         IdentitySource::Host { runtime } => ("host-bound", Some(runtime), None),
         IdentitySource::Operator => ("operator", None, None),
@@ -90,8 +98,24 @@ pub fn health(source: IdentitySource) -> Value {
             ("consistent", Some(runtime), Some(variable))
         }
     };
+    // A pin selects Manna's proof, not the runtime or Coord's name. Retain
+    // that basis but still disclose disagreements in the carried identities.
+    if matches!(source, IdentitySource::Explicit) {
+        for (name, key) in [
+            ("codex", "CODEX_THREAD_ID"),
+            ("claude", "CLAUDE_THREAD_ID"),
+            ("claude", "CLAUDE_SESSION_ID"),
+            ("claude", "CLAUDE_AGENT_ID"),
+        ] {
+            if nonempty(key).is_some() {
+                runtime = Some(name);
+                variable = Some(key);
+                break;
+            }
+        }
+    }
     let mut report = json!({"contract": HEALTH_CONTRACT, "scope": "identity-consistency",
-                            "status": status, "ready": true, "issues": []});
+                            "status": status, "basis": status, "ready": true, "issues": []});
     if let Some(runtime) = runtime {
         report["runtime"] = json!(runtime);
     }
@@ -103,19 +127,23 @@ pub fn health(source: IdentitySource) -> Value {
     report["runtime_identity"] = json!({"variable": variable, "id": thread});
     report["coord_session"] = json!(coord);
     let mut issues = Vec::new();
-    if coord.as_ref().is_some_and(|id| id != &thread) {
+    if coord
+        .as_ref()
+        .is_some_and(|id| normalized_id(id) != normalized_id(&thread))
+    {
         issues.push(json!({
             "kind": "coord-runtime-mismatch",
             "variables": [variable, "AGENT_DO_COORD_SESSION"],
             "read_by": "manna, coord",
-            "why": "Manna reads the runtime thread while Coord is named by a different session. The launch environment was not cleared, or an override conflicts with the runtime."
+            "why": "The carried runtime thread and Coord session disagree. An inherited command override is a conflict; a hook payload may legitimately name a root session different from its thread. An explicit Manna pin does not establish ownership of that Coord row."
         }));
     }
     // Cursor returns CLAUDE_SESSION_ID, but cannot remove an inherited thread
     // variable from ordinary commands. Report that disagreement even if the
     // caller did not carry a coord override.
     if matches!(variable, "CODEX_THREAD_ID" | "CLAUDE_THREAD_ID")
-        && nonempty("CLAUDE_SESSION_ID").is_some_and(|id| id != thread)
+        && nonempty("CLAUDE_SESSION_ID")
+            .is_some_and(|id| normalized_id(&id) != normalized_id(&thread))
     {
         issues.push(json!({
             "kind": "thread-session-mismatch",
@@ -126,7 +154,7 @@ pub fn health(source: IdentitySource) -> Value {
     }
     report["ready"] = json!(issues.is_empty());
     report["status"] = json!(if issues.is_empty() {
-        "consistent"
+        status
     } else {
         "mismatch"
     });

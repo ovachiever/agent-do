@@ -74,6 +74,11 @@ assert _spec is not None and _spec.loader is not None
 fx = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fx)
 
+_runtime_spec = importlib.util.spec_from_file_location("identity_runtime_fixture", ROOT / "tests/test_antigravity_identity.py")
+assert _runtime_spec is not None and _runtime_spec.loader is not None
+runtime_fx = importlib.util.module_from_spec(_runtime_spec)
+_runtime_spec.loader.exec_module(runtime_fx)
+
 # Everything that can name a session or a runtime, removed from the suite's own
 # environment before any probe adds back what its case is about. The suite is
 # itself run from inside agent sessions.
@@ -87,9 +92,8 @@ MANNA_TOKEN_MIN_CHARS = 32
 # coord keys a named session by the first twelve letters and digits of its id
 # (tools/agent-coord, resolve_identity); checked against coord itself in main().
 COORD_SESSION_ID_CHARS = 12
-# How long a stand-in runtime process lives if a probe never stops it.
+# Lifetime of the separate Cursor liveness-only fixture.
 ANCHOR_SECONDS = 600
-
 FAILURES: list[str] = []
 
 
@@ -106,11 +110,14 @@ def new_id() -> str:
 class Runtime:
     """One runtime process: the environment it was launched in, and the env file its SessionStart hook fills for its shells."""
 
-    def __init__(self, base: dict[str, str], root: Path, session_id: str, inherited: dict[str, str] | None = None) -> None:
+    def __init__(self, base: dict[str, str], root: Path, session_id: str, inherited: dict[str, str] | None = None, runtime: str = "claude") -> None:
         self.session_id = session_id
-        # The runtime process itself, for coord's liveness anchor. Each
-        # launched process is its own, whatever identity it inherited.
-        self.anchor = subprocess.Popen(["sleep", str(ANCHOR_SECONDS)])
+        # Commands must actually descend from the named runtime. A sleep PID
+        # supplied only as a liveness hint left the test runner's own Codex
+        # ancestor visible to production identity resolution.
+        self.runtime = runtime_fx.Runtime(root, base, [runtime], uuid.uuid4().hex)
+        self.runtime.named(runtime)
+        self.anchor = self.runtime.proc
         self.launch_env = dict(base)
         self.launch_env.update(inherited or {})
         self.launch_env["AGENT_DO_COORD_PID"] = str(self.anchor.pid)
@@ -121,28 +128,31 @@ class Runtime:
     def hook_env(self) -> dict[str, str]:
         return dict(self.launch_env, CLAUDE_ENV_FILE=str(self.env_file))
 
+    def run(self, argv: list, cwd: Path, env: dict[str, str], stdin: str = "", hook: bool = False) -> subprocess.CompletedProcess[str]:
+        result = self.runtime.run(argv, cwd=cwd, env=env, stdin=stdin, hook=hook)
+        return subprocess.CompletedProcess(argv, result["code"], result["stdout"], result["stderr"])
+
     def session_start(self, cwd: Path, source: str | None = "startup") -> subprocess.CompletedProcess[str]:
         payload = {"cwd": str(cwd), "session_id": self.session_id, "hook_event_name": "SessionStart"}
         if source is not None:
             payload["source"] = source
-        return subprocess.run(
+        return self.run(
             ["bash", str(SESSION_START)],
-            input=json.dumps(payload),
-            capture_output=True, text=True, check=False, env=self.hook_env(), cwd=str(cwd),
+            stdin=json.dumps(payload), env=self.hook_env(), cwd=cwd, hook=True,
         )
 
     def prompt(self, cwd: Path, hook: Path = PROMPT_ROUTER, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
+        return self.run(
             [sys.executable, str(hook)],
-            input=json.dumps({"cwd": str(cwd), "session_id": self.session_id, "prompt": PROMPT, "hook_event_name": "UserPromptSubmit"}),
-            capture_output=True, text=True, check=False, env=dict(self.launch_env, **(extra_env or {})), cwd=str(cwd),
+            stdin=json.dumps({"cwd": str(cwd), "session_id": self.session_id, "prompt": PROMPT, "hook_event_name": "UserPromptSubmit"}),
+            env=dict(self.launch_env, **(extra_env or {})), cwd=cwd, hook=True,
         )
 
     def shell(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
         """A Bash call of this session: the launch environment with the env file sourced on top."""
-        return subprocess.run(
+        return self.run(
             ["bash", "-c", '. "$1"; shift; exec "$@"', "session-shell", str(self.env_file), *[str(a) for a in argv]],
-            capture_output=True, text=True, check=False, env=self.launch_env, cwd=str(cwd), stdin=subprocess.DEVNULL,
+            env=self.launch_env, cwd=cwd,
         )
 
     def shell_json(self, argv: list[str], cwd: Path) -> dict:
@@ -159,8 +169,7 @@ class Runtime:
         return self.shell_json([fx.COORD, "whoami"], cwd)
 
     def stop(self) -> None:
-        self.anchor.kill()
-        self.anchor.wait()
+        self.runtime.end()
 
 
 def itself(base: dict[str, str], session_id: str, cwd: Path) -> dict:
@@ -365,10 +374,8 @@ def test_prompt_router_answers_as_the_session(root: Path, base: dict[str, str]) 
     # id Codex exports is that session's Manna identity. The router names its
     # coord child after the payload and leaves the thread alone.
     thread = new_id()
-    # This successful hook event belongs to the same thread as its command.
-    # A different payload id is the crossed-identity case, now refused beneath
-    # Codex and covered by test_launch_identity.py (mn-ff9415).
-    codex = Runtime(base, root, thread, inherited=dict(leaked(launcher), CODEX_THREAD_ID=thread))
+    # A fork can name its root session while its commands carry its own thread.
+    codex = Runtime(base, root, new_id(), inherited=dict(leaked(launcher), CODEX_THREAD_ID=thread), runtime="codex")
     codex_is = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, CODEX_THREAD_ID=thread))
     routed = codex.prompt(estate.primary, hook=CODEX_PROMPT_ROUTER, extra_env={"AGENT_DO_REPO": str(HOOKS_TREE)})
     record = records(estate).get(coord_agent(codex.session_id))

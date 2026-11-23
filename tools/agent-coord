@@ -25,8 +25,10 @@ from typing import Any
 HELP = """agent-coord - Project-local state and interrupt broker
 
 Commands:
-  touch                                  Renew local presence lease; bind this session's Manna proof
-                                         (from `manna identity`) and receive drops addressed to its item
+  touch [--from-hook]                     Renew local presence lease; bind this session's Manna proof
+                                         (from `manna identity`) and receive drops addressed to its item.
+                                         --from-hook reads the payload session_id from JSON stdin;
+                                         interrupts supports the same hook input (not authentication)
   whoami                                 Show current coordination identity (session, pid, runtime,
                                          bound Manna session and proof) and identity_health.
                                          A conflicting session beneath Codex is refused before
@@ -335,6 +337,14 @@ def identity_health(payload: dict[str, Any] | None) -> dict[str, Any]:
     return unavailable_identity_health("Manna did not provide the current identity consistency contract")
 
 
+def identity_health_issue(health: dict[str, Any], kind: str, why: str) -> dict[str, Any]:
+    issues = list(health.get("issues", []))
+    if not any(issue.get("kind") == kind for issue in issues):
+        issues.append({"kind": kind, "read_by": "coord", "why": why})
+    return dict(health, ready=False, issues=issues,
+                status="unavailable" if health.get("status") == "unavailable" else "mismatch")
+
+
 FOCUS_PHASES = ("building", "gating", "watching", "quiet", "blocked", "stopped")
 
 # The bell is a bit, never a letter. All substance lives in needs/drops and
@@ -461,6 +471,14 @@ def age_seconds(value: str | None) -> int | None:
 
 def compact(value: str) -> str:
     return re.sub(r"[^a-zA-Z0-9]+", "", value).lower()[:16]
+
+
+def same_runtime_id(left: str, right: str) -> bool:
+    # Same normalization as the public labels, without their truncation.
+    # A shared display prefix does not prove two complete ids are equal.
+    a = re.sub(r"[^a-zA-Z0-9]+", "", left).lower()
+    b = re.sub(r"[^a-zA-Z0-9]+", "", right).lower()
+    return bool(a) and a == b
 
 
 def sanitize(value: str) -> str:
@@ -1033,31 +1051,35 @@ def derive_identity(
     if isinstance(pinned, dict):
         return pinned_identity(coord_root, pinned, payload_session=payload_session)
 
-    if (anchor.get("nearest_runtime") == "codex"
-            and os.environ.get("CODEX_THREAD_ID", "").strip()
-            and (payload_session or os.environ.get("AGENT_DO_COORD_SESSION"))):
-        # A conflicting coord override must not refresh the launcher's row or
-        # replace its proof. Do not silently select a different actor either:
-        # preserve claims and refuse until the launcher supplies a clean env.
-        # Manna owns the comparison and validates deliberate explicit pins.
-        asked_under = None
-        if payload_session:
-            asked_under = dict(os.environ, AGENT_DO_COORD_SESSION=payload_session)
-        code, answer, _ = manna_answer(["identity", "--json"], cwd=Path.cwd(), env=asked_under)
-        health = identity_health(answer)
-        binding = manna_binding(answer)
-        if code != 0 or not answer or answer.get("success") is not True or binding is None:
-            health = unavailable_identity_health("Manna did not resolve this invocation with a session and proof")
-        crossed_coord = any(issue.get("kind") == "coord-runtime-mismatch" for issue in health.get("issues", []))
-        if health["status"] == "unavailable" or crossed_coord:
+    if anchor.get("nearest_runtime") == "codex":
+        thread = os.environ.get("CODEX_THREAD_ID", "").strip()
+        named = os.environ.get("AGENT_DO_COORD_SESSION", "").strip()
+        pin_requested = any(os.environ.get(key, "").strip() for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN"))
+        # A payload names its hook's session, which can differ from its thread
+        # (a fork). Only a command's inherited override is compared here.
+        crossed = not payload_session and thread and named and not same_runtime_id(thread, named)
+        if pin_requested or crossed:
+            code, answer, _ = manna_answer(["identity", "--json"], cwd=Path.cwd())
+            binding = manna_binding(answer)
+            resolved = code == 0 and answer and answer.get("success") is True and binding is not None
+            if pin_requested:
+                resolution = (answer or {}).get("resolution") or {}
+                if resolved and resolution.get("contract") == MANNA_IDENTITY_CONTRACT and resolution.get("source") == "explicit":
+                    # Reuse the existing proof-keyed lane and its check both
+                    # now and under every write lock. A pin is no takeover key.
+                    return pinned_identity(coord_root, binding, payload_session=payload_session)
+                raise IdentityRefused(
+                    "Manna could not authenticate this Codex caller's explicit pin; nothing was registered",
+                    health=unavailable_identity_health("The explicit pin did not resolve with a session and proof"),
+                )
+            health = identity_health(answer) if resolved else unavailable_identity_health("Manna did not resolve this invocation with a session and proof")
+            health = identity_health_issue(health, "coord-runtime-mismatch", "The command's inherited Coord session differs from its full normalized Codex thread id")
             raise IdentityRefused(
-                "Codex coordination identity is inconsistent or could not be checked. "
-                "Nothing was registered. Inspect identity_health; the launcher must clear "
-                "lib/launch-identity.json variables and pass manna identity --preflight before launch. "
-                "Existing claims remain with their current owner.",
+                "Codex command carries a conflicting coordination session. Nothing was registered. "
+                "Inspect identity_health; the launcher must clear lib/launch-identity.json variables "
+                "and pass manna identity --preflight before launch. Existing claims remain with their current owner.",
                 health=health,
             )
-        anchor["manna"] = binding
 
     if payload_session:
         # A hook payload named the session that generated the event. It
@@ -1098,7 +1120,7 @@ def derive_identity(
 
 
 def pinned_identity(coord_root: Path, pinned: dict[str, Any], *, payload_session: str | None) -> dict[str, Any]:
-    """Who a caller holding an explicit Manna pin is to coord beneath a host-bound runtime.
+    """Who a caller holding an explicit Manna pin is beneath agy or Codex.
 
     Beneath agy nothing a caller says names a coord session. A pin is an id
     and a token of the caller's own choosing, and the id is only a word: what
@@ -1113,13 +1135,13 @@ def pinned_identity(coord_root: Path, pinned: dict[str, Any], *, payload_session
     """
     proof = str(pinned.get("proof") or "")
     if not proof:
-        raise IdentityRefused("this shell holds an explicit Manna pin beneath the Antigravity CLI and Manna returned no proof for it; nobody is identified")
+        raise IdentityRefused("this shell holds an explicit Manna pin and Manna returned no proof for it; nobody is identified")
     named = payload_session or os.environ.get("AGENT_DO_COORD_SESSION")
     if named:
         short = compact(named)[:12]
         if not short:
             raise IdentityRefused(
-                "this shell holds an explicit Manna pin beneath the Antigravity CLI and names a coord session whose id is "
+                "this shell holds an explicit Manna pin and names a coord session whose id is "
                 "empty after normalization; nobody is identified"
             )
         return {
@@ -1684,14 +1706,14 @@ class CoordStore:
             payload = json.loads(self.agents_path.read_text())
         except (OSError, ValueError) as exc:
             raise IdentityRefused(
-                f"the coord store {self.agents_path} cannot be read ({exc}), so a caller beneath the Antigravity CLI "
+                f"the coord store {self.agents_path} cannot be read ({exc}), so this caller "
                 "cannot be held to the proof on its own record; nobody is identified"
             )
         agents = payload.get("agents") if isinstance(payload, dict) else None
         if not isinstance(agents, dict):
             raise IdentityRefused(
-                f"the coord store {self.agents_path} holds no agent records in a shape coord knows, so a caller beneath "
-                "the Antigravity CLI cannot be held to the proof on its own record; nobody is identified"
+                f"the coord store {self.agents_path} holds no agent records in a shape coord knows, so this caller "
+                "cannot be held to the proof on its own record; nobody is identified"
             )
         return agents
 
@@ -1760,10 +1782,18 @@ class CoordStore:
         """
         if self._pin is None:
             return
-        held = self._agents_strictly().get(self.agent_id)
+        try:
+            held = self._agents_strictly().get(self.agent_id)
+        except IdentityRefused as refusal:
+            raise IdentityRefused(str(refusal), health=unavailable_identity_health("The Coord row could not be checked against the pin's proof")) from refusal
         bound = held.get("manna") if isinstance(held, dict) else None
         proof = bound.get("proof") if isinstance(bound, dict) else None
+        health = dict(identity_health(self._pin), coord_record={
+            "agent_id": self.agent_id, "proof_matches": bool(proof and proof == self._pin.get("proof")),
+            "present": held is not None,
+        })
         if proof and proof == self._pin.get("proof"):
+            self._pin["identity_health"] = health
             return
         if held is None and self._pin_names is None:
             return
@@ -1775,10 +1805,11 @@ class CoordStore:
             what = "carries no Manna proof to hold the pin to"
         named = f", named by {self._pin_names}," if self._pin_names else ""
         raise IdentityRefused(
-            f"this shell holds an explicit Manna pin beneath the Antigravity CLI, and coord session {self.agent_id}{named} "
-            f"{what}. Beneath agy a pin is named by its proof and by nothing it says: it acts as a session whose record "
+            f"this shell holds an explicit Manna pin, and coord session {self.agent_id}{named} "
+            f"{what}. A protected pin is named by its proof and by nothing it says: it acts as a session whose record "
             "already carries that proof, or, naming none, as the session coord minted for it"
-            + (". Unset AGENT_DO_COORD_SESSION to be that one" if self._pin_names == "AGENT_DO_COORD_SESSION" else "")
+            + (". Unset AGENT_DO_COORD_SESSION to be that one" if self._pin_names == "AGENT_DO_COORD_SESSION" else ""),
+            health=identity_health_issue(health, "coord-proof-mismatch" if proof else "coord-proof-unavailable", what),
         )
 
     def _could_not_have_chosen_its_home(self) -> bool:
@@ -5187,7 +5218,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     sub = p.add_subparsers(dest="command")
 
-    sub.add_parser("touch")
+    touch_p = sub.add_parser("touch")
+    touch_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
     sub.add_parser("whoami")
     sub.add_parser("status")
 
@@ -5225,6 +5257,7 @@ def parser() -> argparse.ArgumentParser:
     guard_sub.add_parser("install")
 
     interrupts_p = sub.add_parser("interrupts")
+    interrupts_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
     interrupts_p.add_argument("--mark-seen", action="store_true")
     interrupts_p.add_argument("--limit", type=int, default=20)
 
@@ -5512,8 +5545,18 @@ def main(argv: list[str]) -> int:
             args.json,
         )
 
+    payload_session = None
+    if getattr(args, "from_hook", False):
+        try:
+            payload = json.load(sys.stdin)
+            payload_session = payload.get("session_id") if isinstance(payload, dict) else None
+            if not isinstance(payload_session, str) or not payload_session.strip():
+                raise ValueError("session_id must be a nonempty string")
+            os.environ["AGENT_DO_COORD_SESSION"] = payload_session
+        except (ValueError, OSError) as exc:
+            return error(f"invalid hook identity payload: {exc}", args.json, code=2)
     try:
-        store = CoordStore(Path.cwd())
+        store = CoordStore(Path.cwd(), payload_session=payload_session)
     except IdentityRefused as refusal:
         return error(str(refusal), args.json, code=2, **({"identity_health": refusal.health} if refusal.health else {}))
 

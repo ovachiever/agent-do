@@ -11,8 +11,9 @@
   "identity_health": {
     "contract": "session-identity-health/1",
     "where": "identity_health in manna identity --json and coord whoami --json, including a Codex Coord refusal",
-    "rule": "identity consistency only, not installed readiness; ready=false on mismatch or unavailable evidence; compare full ids, never compact labels; explicit pins and host-bound identities are reported separately",
-    "codex_coord_policy": "beneath an observed codex process carrying CODEX_THREAD_ID and a coord session override, Coord requires Manna's current consistency report before registration or work writes; coord-runtime-mismatch or unavailable evidence refuses with exit 2; a lower-priority unused Claude session disagreement is reported without refusing the correctly selected actor; a complete valid explicit Manna pin remains a deliberate lane; no identity or claim is silently migrated"
+    "rule": "identity consistency only, not installed readiness; ready=false on mismatch or unavailable evidence; compare full ASCII-alphanumeric lowercase ids, never truncated labels; a pin retains basis=pinned but does not conceal carried identity disagreements; Coord also checks a protected pin against its existing row's proof",
+    "codex_coord_policy": "beneath observed Codex, refuse a command's inherited coord override when it differs from CODEX_THREAD_ID after full normalization; matching unpinned ids and explicit hook payloads do not require a current Manna report; hooks may name a root session different from the thread and pass session_id via JSON stdin with --from-hook; a pin requires authenticated Manna resolution and reuses the proof-keyed lane/locked ownership check, so it cannot take another row; absent or older evidence never authorizes a conflict or pin; no actor or claim is silently migrated",
+    "landing_order": "prepare the matching Manna binary first, then expose the corrected Coord reader before the shared prompt router that sends --from-hook; validate the paired versions through the separately authorized landing procedure"
   },
   "supersedes": "launch-identity/1, the first submission of mn-9c9959 (3de8041), which review did not accept and which never landed. A second review (2026-11-17, of 87d8767) found a hosted conversation passing for its host; that is corrected within this version, which has not landed either",
   "identity_contract": {
@@ -71,7 +72,7 @@
     {
       "name": "AGENT_DO_COORD_SESSION",
       "read_by": "coord",
-      "why": "coord session pin; the Claude and Cursor session-start hooks replace an inherited value with their payload's session. Beneath an observed Codex process with its own thread id, an inconsistent pin is refused before registration; outside that guard it still names the session"
+      "why": "coord session override; Claude and Cursor session-start hooks replace inherited values with their payload. Beneath observed Codex, a command override conflicting with its thread is refused; a Manna pin may name only a row already carrying its proof. Hook payloads have explicit precedence; outside that guard the environment still names the session"
     },
     {
       "name": "AGENT_DO_COORD_PID",
