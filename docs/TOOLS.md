@@ -2090,7 +2090,7 @@ Concurrency: `mixed`
 - `push`: Push the current branch and establish upstream when absent
 - `sync`: Pull with rebase, then push
 - `snapshot`: Emit full repository state as JSON
-- `worktree add`: Add a worktree, seed named gitignored files, and bind its zpc memory to this checkout's store
+- `worktree add`: Add a worktree under the canonical project's .dev/worktrees by default, seed named gitignored files, and bind its zpc memory to the canonical store
 - `worktree list`: List registered worktrees
 - `worktree remove`: Remove a clean registered worktree
 - `snap list`: List refs/auto shadow snapshots
@@ -2123,7 +2123,7 @@ agent-do git integration run
 # show recent commits
 agent-do git log
 # create an isolated worktree and carry local env files into it
-agent-do git worktree add feature/name --path ../repo-feature-name
+agent-do git worktree add feature/name
 # recover one file from the automatic shadow snapshot
 agent-do git snap restore path/to/file
 # preview merged branch cleanup

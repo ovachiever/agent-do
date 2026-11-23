@@ -188,6 +188,70 @@ def test_worktrees(root: Path, env: dict[str, str]) -> None:
     require(agent(repo, "worktree", "remove", str(no_seed_destination), env=env).returncode == 0, "cleanup remove failed")
 
 
+def test_default_worktree_placement(root: Path, env: dict[str, str]) -> None:
+    repo = init_repo(root, "placement repo é")
+    siblings = set(root.iterdir())
+    storage = repo / ".dev" / "worktrees"
+    (repo / "subdirectory").mkdir()
+    first = storage / "feature-first"
+    for cwd, branch in ((repo, "feature/first"), (repo / "subdirectory", "fix/é+second"), (first, "fix/worker-child")):
+        added = agent(cwd, "worktree", "add", branch, "--json", env=env)
+        require(added.returncode == 0, f"default add failed from {cwd}: {added.stderr or added.stdout}")
+        payload = json_payload(added)
+        expected = storage / branch.replace("/", "-")
+        require(Path(payload["path"]) == expected, f"wrong canonical destination: {payload}")
+        require(git(expected, "branch", "--show-current").stdout.strip() == branch, "branch identity changed")
+    require(set(root.iterdir()) == siblings, "default creation added a project-catalog sibling")
+    require(git(repo, "status", "--porcelain").stdout == "", "nested worktrees appeared as product source")
+    require(not (repo / ".gitignore").exists(), "creation changed tracked ignore policy")
+    require((repo / ".git/info/exclude").read_text().count("/.dev/worktrees/\n") == 1, "local exclusion was duplicated")
+
+    collision = agent(repo, "worktree", "add", "feature-first", env=env)
+    require(collision.returncode != 0 and "already exists" in collision.stderr, "normalization collision was not refused")
+    require(git(repo, "show-ref", "--verify", "refs/heads/feature-first", check=False).returncode != 0, "collision created a branch")
+    occupied = storage / "dangling"
+    occupied.symlink_to(root / "absent-target")
+    refused = agent(repo, "worktree", "add", "dangling", env=env)
+    require(refused.returncode != 0 and occupied.is_symlink(), "occupied dangling symlink was overwritten")
+
+    external = root / "explicit external"
+    added = agent(repo / "subdirectory", "worktree", "add", "external", "--path", "../../explicit external", "--json", env=env)
+    require(added.returncode == 0 and Path(json_payload(added)["path"]) == external, f"explicit relative path changed: {added.stderr or added.stdout}")
+
+    # Git reports the metadata directory as primary for this layout. Neither
+    # its parent nor the invoking linked tree is a safe substitute.
+    separate = init_repo(root, "separate-primary")
+    git(separate, "init", "-q", "--separate-git-dir", str(root / "separate-metadata"))
+    linked = root / "separate-linked"
+    git(separate, "worktree", "add", "-q", "-b", "linked", str(linked))
+    refused = agent(linked, "worktree", "add", "nested/from-linked", "--json", env=env)
+    require(refused.returncode != 0 and "primary/worktree registration" in refused.stderr, f"unresolvable primary must refuse: {refused.stderr or refused.stdout}")
+    require(not (linked / ".dev").exists() and not (separate / ".dev").exists(), "unresolvable placement created a checkout")
+
+    unignored = init_repo(root, "unignored-storage")
+    (unignored / ".gitignore").write_text("!.dev/\n!.dev/worktrees/\n!.dev/worktrees/**\n")
+    git(unignored, "add", ".gitignore")
+    git(unignored, "commit", "-qm", "chore: explicit unignore fixture")
+    refused = agent(unignored, "worktree", "add", "must-stay-ignored", env=env)
+    require(refused.returncode != 0 and "conflicting tracked ignore rules" in refused.stderr, "a conflicting ignore policy leaked worktree source")
+    require(not (unignored / ".dev/worktrees/must-stay-ignored").exists(), "unignored worktree was created")
+
+    escaped = init_repo(root, "escaped-storage")
+    external_storage = root / "external-storage"
+    external_storage.mkdir()
+    (escaped / ".dev").symlink_to(external_storage, target_is_directory=True)
+    refused = agent(escaped, "worktree", "add", "no-escape", env=env)
+    require(refused.returncode != 0 and "inside the canonical project" in refused.stderr, "automatic storage escaped through a symlink")
+    require(not list(external_storage.iterdir()), "refused placement wrote outside the project")
+
+    bare = root / "bare.git"
+    git(root, "clone", "-q", "--bare", str(repo), str(bare))
+    bare_worker = root / "bare-worker"
+    git(bare, "worktree", "add", "-q", "-b", "bare-worker", str(bare_worker))
+    refused = agent(bare_worker, "worktree", "add", "no-primary", env=env)
+    require(refused.returncode != 0 and "canonical working checkout" in refused.stderr, "a bare layout silently guessed a primary")
+
+
 def test_snapshots_and_conflicts(root: Path, env: dict[str, str]) -> None:
     repo = init_repo(root, "snapshot-repo")
     (repo / "recover.txt").write_text("working copy\n", encoding="utf-8")
@@ -329,12 +393,13 @@ def test_sweep(root: Path, env: dict[str, str]) -> None:
 
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp_str:
-        root = Path(tmp_str)
+        root = Path(tmp_str).resolve()
         env = os.environ.copy()
         env["AGENT_DO_HOME"] = str(root / "agent-do-home")
         test_commit_guards(root, env)
         test_provider_key_boundaries(root, env)
         test_worktrees(root, env)
+        test_default_worktree_placement(root, env)
         test_snapshots_and_conflicts(root, env)
         test_recover_read_only(root, env)
         test_recover_outside_repo(root, env)

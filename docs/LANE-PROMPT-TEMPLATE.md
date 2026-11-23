@@ -39,7 +39,11 @@ agent-do coord claim <primary owned path> --reason "lane NN: <why>"
 Add `--branch <name>` to `focus set` when this lane needs a branch the parent
 checkout is not on: one working tree holds one branch, so that case is mandatory
 isolation and coord will say so. Isolate with `agent-do git worktree add <branch>`
-when your branch differs. Split overlapping ownership before isolating. For
+when your branch differs. Its default path is
+`<canonical-project>/.dev/worktrees/<branch-with-slashes-as-dashes>`, even when
+called from a subdirectory or linked checkout. Use the returned path; explicit
+`--path` remains available for a deliberately chosen location. Split overlapping
+ownership before isolating. For
 build work, a second active writer defaults to its own worktree even when source
 paths are disjoint: dirty compile state and build artifacts belong to the whole
 checkout. A lone builder can stay in the primary checkout. A worktree binds its

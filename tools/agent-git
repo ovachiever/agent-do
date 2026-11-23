@@ -25,8 +25,11 @@ Commands:
   sync             Pull and push (sync with remote)
   snapshot          Full repo state as JSON (branch, status, log, remotes, stashes)
   worktree add <branch> [--path <dir>] [--no-seed] [--no-bind]
+    Defaults to <canonical-project>/.dev/worktrees/<branch-with-slashes-as-dashes>,
+    including when invoked in a subdirectory or linked worktree. Explicit paths
+    are honored; project-local storage uses Git's local info/exclude.
     Seeds named gitignored files, and binds the new worktree's zpc memory to
-    this checkout's store — .zpc/ is gitignored, so an unbound worktree records
+    the canonical checkout's store — .zpc/ is gitignored, so an unbound worktree records
     its lessons into a store that dies with it. The binding is a line in
     $AGENT_DO_HOME/zpc/worktree-bindings.tsv keyed by the worktree's absolute
     path: nothing is written into either tree, so no repository can decide
@@ -634,18 +637,10 @@ cmd_worktree_add() {
         esac
     done
 
-    local repo_root repo_name
-    repo_root=$(git rev-parse --show-toplevel)
-    repo_name=$(basename "$repo_root")
-    if [[ -z "$destination" ]]; then
-        local safe_branch="${branch//\//-}"
-        destination="$(dirname "$repo_root")/${repo_name}-${safe_branch}"
-    fi
-    destination=$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$destination")
-    if [[ -e "$destination" ]]; then
-        echo "Error: destination already exists; refusing to overwrite: $destination" >&2
-        return 1
-    fi
+    local repo_root placement
+    placement=$(python3 "$ROOT_DIR/lib/git_worktrees.py" "$branch" "$destination") || return 1
+    repo_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical_root"])' <<< "$placement")
+    destination=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])' <<< "$placement")
 
     local add_output
     if git show-ref --verify --quiet "refs/heads/$branch"; then

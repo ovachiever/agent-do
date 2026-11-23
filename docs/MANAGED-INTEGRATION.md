@@ -23,8 +23,24 @@ lives with the common git dir, not in a checkout and not in a branch.
 | Workspaces, queue, landing intent, audit | `<common git dir>/agent-do/integration/` (`workspaces.json`, `queue.json`, `intent.json`, `candidate.json`, `events.jsonl`, `receipts/<entry>/`) | Durable across every worktree and every session; the same place coord keeps its state (`<git dir>/agent-do/coord`). The receipts hold the report, every check log by validation pass (`check-<n>.log`, `check-<n>.pass2.log`), `candidate-drift.patch` when the checks changed the tree, and `summary.md`. |
 | Pinned refs | `refs/integration/submissions/<entry>` (the exact submitted commit), `refs/integration/candidates/<entry>` (the tested candidate) | A worker may move its branch; recovery and audit need the commits that were actually submitted and tested to stay reachable. |
 | Worker branches | `integration/<mn-id>-a<N>` | One per assignment attempt; never deleted by this tool. |
-| Workspaces | `<workspace-root>/<repo>-<mn-id>-a<N>` (default: beside the repository) | The same sibling convention `agent-do git worktree add` uses. |
-| Candidate tree | `<candidate-path>` (default: `<parent>/<repo>-integration`), a detached worktree carrying the integrator's ownership marker (`agent-do-integration-candidate` in that worktree's private git dir, recorded in `candidate.json`) | The integrator never builds in the primary checkout or in a worker's tree, and it resets or cleans only a tree it created: a detached worktree at that path without the marker is refused and left exactly as found. |
+| Workspaces | `<canonical-project>/.dev/worktrees/integration-<mn-id>-a<N>` by default; configured roots retain `<workspace-root>/<repo>-<mn-id>-a<N>` | Uses the same canonical-root and placement policy as `agent-do git worktree add`, including invocation from a linked checkout or subdirectory. Existing workspace records keep their paths. |
+| Candidate tree | `<canonical-project>/.dev/worktrees/integration-candidate` for a new default candidate; explicit `candidate-path` or the existing `candidate.json` path otherwise. A detached worktree carries the integrator's ownership marker (`agent-do-integration-candidate` in that worktree's private git dir). | The integrator never builds in the primary checkout or in a worker's tree, and it resets or cleans only a tree it created: a detached worktree at that path without the marker is refused and left exactly as found. |
+
+`lib/git_worktrees.py` resolves the primary checkout from Git's common directory
+and worktree facts. An unresolvable or bare-primary layout refuses with repair
+guidance. Default worktrees stay inside the canonical project's `.dev/worktrees/`;
+their storage is excluded through `<common git dir>/info/exclude`, without editing
+tracked ignore policy. Ordinary branch names keep their spelling, with `/`
+replaced by `-` only in the directory name. Occupied destinations refuse.
+
+Explicit `worktree add --path`, `integration workspace add --path`,
+`workspace-root` and `candidate-path` remain supported, including external paths.
+Existing workspace records and, absent an explicit candidate policy, the saved
+`candidate.json` path remain authoritative. No existing directory is moved. If
+the old implicit `<parent>/<repo>-integration` directory or registration exists
+without `candidate.json`, integration refuses: verify its ownership marker, then
+explicitly configure `agent-do.integration.candidate-path` to that path before
+continuing. It never silently allocates a replacement candidate.
 
 Policy keys (all under `agent-do.integration.`): `enabled` (true/false),
 `target` (a local branch), `check` (multi-valued; the repository's own

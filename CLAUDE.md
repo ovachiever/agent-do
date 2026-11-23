@@ -202,7 +202,14 @@ two writers from editing the same source, but it cannot isolate a compiler from
 another lane's dirty files or shared build artifacts. A lone builder can use the
 primary checkout; when another active writer is already building there, `coord`
 warns the joining writer to create a worktree. Manna remains checkout-local, so
-claim, done, and block operations stay on the primary board.
+claim, done, and block operations stay on the primary board. New checkouts from
+`agent-do git worktree add <branch>` default to the canonical project's
+`.dev/worktrees/<branch-with-slashes-as-dashes>`, including calls from linked
+checkouts and subdirectories. Managed Integration shares that policy: workers
+use `integration-<mn-id>-a<N>` and new candidates use `integration-candidate`.
+Existing records and explicit external paths remain authoritative; no directory
+is moved. Storage uses local Git excludes, and seeds and ZPC bindings come from
+the canonical checkout.
 
 ### Framework Libraries
 
