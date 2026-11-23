@@ -1238,10 +1238,10 @@ def test_readiness_covers_every_documented_source(root: Path) -> None:
 
     # The user's own switches name plugins by directory. One that is nowhere read is somewhere this does not look.
     switches = config / "config.json"
-    switches.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}}, "userSettings": {"kept": "private"}}), encoding="utf-8")
+    switches.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}}, "userSettings": {"kept": "b62013-confidential-config-value-7c8e3a"}}), encoding="utf-8")
     report = status()
     require(report["ready"] is True, f"a plugin the switches name that is in a folder read here is covered: {report}")
-    require("private" not in json.dumps(report), "and nothing else in that file is repeated")
+    require("b62013-confidential-config-value-7c8e3a" not in json.dumps(report), "and nothing else in that file is repeated")
     switches.write_text(json.dumps({"plugins": {"swarm": {"enabled": True}, "team-kit": {"enabled": True}}}), encoding="utf-8")
     report = status()
     require(report["ready"] is False and [gap["source"] for gap in report["effective_chain"]["gaps"]] == ["plugin team-kit"], f"one that is in no folder read here is a gap: {report}")
