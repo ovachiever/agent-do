@@ -61,7 +61,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [gcp](#gcp) | Google Cloud Platform management — REST API for projects, APIs, secrets, service accounts + Console automation for OAuth credentials | mixed | 19 |
 | [gh](#gh) | GitHub issues, pull requests, reviews, and merges | mixed | 32 |
 | [ghidra](#ghidra) | Ghidra reverse engineering automation | read | 4 |
-| [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 28 |
+| [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 29 |
 | [handbrake](#handbrake) | Convert ripped video (MKV) to Plex-ready MP4 via HandBrakeCLI — probe a file's titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs | mixed | 7 |
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
@@ -2093,6 +2093,7 @@ Concurrency: `mixed`
 - `worktree add`: Add a worktree under the canonical project's .dev/worktrees by default, seed named gitignored files, and bind its zpc memory to the canonical store
 - `worktree list`: List registered worktrees
 - `worktree remove`: Remove a clean registered worktree
+- `worktree relocate`: Preview or apply an approved Git worktree relocation with content checks, ZPC binding reconciliation, and a resumable receipt
 - `snap list`: List refs/auto shadow snapshots
 - `snap diff`: Diff the current branch against its refs/auto snapshot
 - `snap restore`: Recover a file to .recovered, or overwrite only with --in-place
@@ -2133,12 +2134,12 @@ agent-do git sweep
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `conflicts`, `diff`, `integration config`, `integration status`, `integration workspace list`, `log`, `recover`, `snap diff`, `snap list`, `snapshot`, `status`, `worktree list`
-- Write (connect/interact/save): `branch`, `commit`, `integration disable`, `integration enable`, `integration recover`, `integration run`, `integration submit`, `integration workspace add`, `pull`, `push`, `snap restore`, `stash`, `sweep`, `sync`, `worktree add`, `worktree remove`
+- Write (connect/interact/save): `branch`, `commit`, `integration disable`, `integration enable`, `integration recover`, `integration run`, `integration submit`, `integration workspace add`, `pull`, `push`, `snap restore`, `stash`, `sweep`, `sync`, `worktree add`, `worktree relocate`, `worktree remove`
 - destructive (irreversible data loss; confirm before auto-running): `snap restore`, `sweep`, `worktree remove`
 - sensitive (emits or persists secret material; guard output): `integration disable`, `integration enable`
-- long_running (daemon/stream/session; may never return): `integration run`
-- polymorphic (beat decided by payload or flag at call time): `branch`, `sweep`
-- composite (one call performs several beats internally): `integration recover`, `integration run`
+- long_running (daemon/stream/session; may never return): `integration run`, `worktree relocate`
+- polymorphic (beat decided by payload or flag at call time): `branch`, `sweep`, `worktree relocate`
+- composite (one call performs several beats internally): `integration recover`, `integration run`, `worktree relocate`
 
 ### handbrake
 
