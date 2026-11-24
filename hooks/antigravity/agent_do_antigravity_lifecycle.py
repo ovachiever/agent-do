@@ -40,10 +40,12 @@ Three rules hold everything here together.
    replies `allow`, the adapter's reply since it only bound identity, or
    `deny` when agent-do's own check refuses the command. It never replies
    `auto_approve`, and a script it runs cannot make it reply anything else.
-   What `allow` itself does is not established: Antigravity's bundled hooks
-   documentation says it approves the call, its public reference says it
-   defers to the next hook or the default policy, and neither has been
-   observed (hooks/antigravity/README.md, Permissions).
+   In the 2026-11-23 headless comparison on CLI 1.5.15, the installed
+   bridge's `allow` left `request-review` in force: the command was refused,
+   while adding a fixture hook's `auto_approve` ran it. That measured
+   `run_command` case does not establish interactive handling (mn-bd79e4)
+   or other tools, policies or builds (hooks/antigravity/README.md,
+   Permissions).
 
 Not here, on purpose: a user's personal hooks (snapshots, formatters) and any
 approval policy. They are the user's own entry in `hooks.json`.

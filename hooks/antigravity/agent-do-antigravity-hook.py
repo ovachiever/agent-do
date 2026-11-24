@@ -48,10 +48,13 @@ is shared with the Antigravity app and IDE, where no `agy` process is above
 the hook: there the bind is refused and this hook does nothing at all.
 
 Its PreToolUse reply is `allow`, or `deny` when agent-do's own command check
-refuses, and never `auto_approve`. What `allow` does is not established:
-Antigravity's bundled hooks documentation says it approves the call and its
-public reference says it defers (README.md, Permissions). It never fails the
-session: any error ends in the neutral reply for the event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
+refuses, and never `auto_approve`. In the 2026-11-23 headless comparison on
+CLI 1.5.15, the installed bridge's `allow` left `request-review` in force:
+the command was refused, while adding a fixture hook's `auto_approve` ran it.
+That measured `run_command` case does not establish interactive handling
+(mn-bd79e4) or other tools, policies or builds (README.md, Permissions).
+It never fails the session: any error ends in the neutral reply for the
+event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
 unaffected, and `AGENT_DO_ANTIGRAVITY_LIFECYCLE=off` asks for exactly that:
 identity only. Antigravity has no
 session-end event, so a session is retired by its `agy` process ending, which

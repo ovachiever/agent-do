@@ -78,9 +78,9 @@ Antigravity has no session-end, prompt-submit or notification event. So there is
 
 ### Permissions
 
-**What a `PreToolUse` reply of `allow` does is not established, and it matters.** The hook replies `allow` to say it has no objection, as it has since it only bound identity, and `deny` when agent-do's own command check refuses a command. It never sends `auto_approve`, and a script it runs cannot make it send anything else.
+**In the 2026-11-23 headless comparison, `allow` left the native permission policy in force.** The hook replies `allow` to say it has no objection, as it has since it only bound identity, and `deny` when agent-do's own command check refuses a command. It never sends `auto_approve`, and a script it runs cannot make it send anything else.
 
-Antigravity's own documents disagree about `allow`:
+The Antigravity sources read before that comparison disagreed about `allow`:
 
 | Source | What it says `allow` does |
 |---|---|
@@ -88,7 +88,9 @@ Antigravity's own documents disagree about `allow`:
 | The public hooks reference (https://antigravity.google/docs/hooks/, read 2026-11-20) | "Allows the tool call to proceed, delegating to the next hook or default policy." It names a separate `auto_approve` for approving a call that would otherwise prompt |
 | The CLI's changelog | mentions a `PreToolUse` hook "returning `auto_approve`" |
 
-Neither reading has been observed in an installed `agy`. If `allow` only defers, this hook grants nothing. If `allow` approves, this hook approves every command it sees, which no hook of agent-do's should do, and the reply has to change before the hook is registered where that matters. That observation is the first thing the installed field check makes (`mn-bd79e4`).
+The [permission comparison, revision 4](../../.handoff/ANTIGRAVITY-ALLOW-COMPARISON-2026-11-20.md) recorded the installed `holy-and-agent-do` bridge answering exactly `allow` on CLI 1.5.15. Under the session's `request-review` policy, the headless `run_command` attempt was refused for lack of permission. With the same bridge reply and a separate fixture hook answering `auto_approve`, the command ran. Thus `allow` did not approve that command; the native policy remained in force, and the positive control showed that `auto_approve` could approve it.
+
+That result is limited to the measured command, tool, policy and CLI build in headless mode. It does not show how an interactive session treats the reply, or establish other tools, policies or builds. Interactive policy preservation remains the installed field check's to show (`mn-bd79e4`).
 
 ### Holy's pane
 
@@ -143,16 +145,15 @@ It reads files and runs nothing. It reads every script a command names (each wor
 That bridge is a script under `~/.gemini/config/hooks/` registered for the same events. Beside this hook it is a second voice: it gives agent-do's Claude hooks the conversation as `CLAUDE_SESSION_ID`, so a writer that outlives it records a Claude label for an Antigravity conversation, and it writes Holy's state to an inherited pane.
 
 ```bash
-./install.sh --antigravity --register-hooks --antigravity-retire-legacy        # with the rest of an install
-./install.sh --antigravity-only --register-hooks --antigravity-retire-legacy   # the Antigravity part alone
+./install.sh --antigravity-only --register-hooks --antigravity-retire-legacy
 ```
 
-Either registers this hook and then switches the bridge's entry off (`"enabled": false`). It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
+For an existing agent-do installation, this registers the Antigravity hook and then switches the bridge's entry off (`"enabled": false`), without running the full installer. It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
 
 Two things the bridge did are not agent-do's and are not carried over. `retire-legacy` names them when it runs:
 
 - **Personal hooks** it called from `~/.claude/hooks/` (a snapshot at the end of a turn, a formatter after an edit, a screenshot hint). Register them under an entry of your own.
-- **Its `allow` reply to every tool call.** The bridge's own comment calls it a blanket auto-allow, and that comment is the only record of the policy. This hook replies `allow` only before a command, not before every tool. Whether either reply approves anything is the open question under [Permissions](#permissions). If `allow` approves, switching the bridge off narrows what a hook approves from every tool call to commands. On a machine whose `agy` settings say `toolPermission: always-proceed`, the native setting approves tool calls whatever a hook replies.
+- **Its `allow` reply to every tool call.** The bridge's own comment calls it a blanket auto-allow, but the measured headless command was refused despite that reply, as described under [Permissions](#permissions). This hook replies `allow` only before a command, not before every tool. The comparison establishes neither other tools nor interactive handling; this migration does not change the user's native permission policy.
 
 ## The terminal sandbox
 
