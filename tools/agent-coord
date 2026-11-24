@@ -906,6 +906,8 @@ def migrate_project(cwd: Path, action: str, operation: str) -> dict[str, Any]:
         raise CoordinationRefused("invalid_request", "A stable operation ID is required")
     with file_lock(control / "coord-project.lock"), ExitStack() as stack:
         record = project_manifest(layout)
+        if record is None and action == "recover":
+            raise CoordinationRefused("migration_missing", "No cutover is recorded; opt in explicitly with project migrate")
         if action == "rollback":
             if not record:
                 raise CoordinationRefused("migration_missing", "No migration exists to suspend")

@@ -2588,19 +2588,28 @@ def test_canonical_project_and_reservations(tmp: Path, base: dict[str, str]) -> 
     # and their origins while ordering the combined event cursor.
     coord_json(["focus", "set", "left", "--path", "src"], cwd=left, env=a)
     coord_json(["focus", "set", "right", "--path", "test"], cwd=right, env=b)
+    legacy_drop = coord_json(["drop", "add", ".handoff/legacy.md", "--for", a_id, "--action"], cwd=left, env=a)["drop"]
+    host = {**a, "CODEX_THREAD_ID": hashlib.sha256(b"canonical-wake-host").hexdigest()[:32]}
+    host_id = coord_json(["touch"], cwd=left, env=host)["agent_id"]
+    coord_json(["drop", "wake", legacy_drop["id"]], cwd=left, env=host)
+    legacy_root = Path(coord_json(["whoami"], cwd=left, env=a)["coord_root"])
+    preserved_drop = json.loads((legacy_root / "drops.json").read_text())["drops"][0]
+    preserved_bells = json.loads((legacy_root / "bells.json").read_text())
     # Migrate from a linked checkout, including the primary's empty store.
     initial = coord_json(["project", "inspect"], cwd=left, env=a)
     require(initial["preflight"]["ready"], f"migration preflight {initial}")
     migrated = coord_json(["project", "migrate", "--operation", "fixture-cutover"], cwd=right, env=b)
     require(migrated["migration"]["phase"] == "active", "canonical cutover")
     canonical = project / ".git/agent-do/coord-canonical"
+    require(json.loads((canonical / "drops.json").read_text())["drops"] == [preserved_drop], "migration preserves complete existing drop/wake history")
+    require(json.loads((canonical / "bells.json").read_text()) == preserved_bells, "migration preserves pending legacy bells")
     for source in migrated["migration"]["sources"]:
         require(Path(source["path"]).is_file(), "legacy path is a non-directory fence")
         if source["files"]:
             for name, digest in source["files"].items():
                 require(hashlib.sha256((Path(source["backup"]) / name).read_bytes()).hexdigest() == digest, "byte-identical originals")
     peers = coord_json(["peers", "--all"], cwd=left, env=a)["peers"]
-    require({peer["agent_id"] for peer in peers} == {a_id, b_id}, "linked worktrees share peers")
+    require({peer["agent_id"] for peer in peers} == {a_id, b_id, host_id}, "linked worktrees share peers")
     for checkout, owner in ((left, a), (right, b)):
         who = coord_json(["whoami"], cwd=checkout, env=owner)
         require(who["coord_root"] == str(canonical) and who["project_root"] == str(checkout.resolve()), "common storage, own checkout identity")
@@ -2721,6 +2730,9 @@ def test_canonical_project_and_reservations(tmp: Path, base: dict[str, str]) -> 
 
 def test_canonical_migration_recovery(tmp: Path, base: dict[str, str]) -> None:
     project, left, right, a, b, _, _ = canonical_fixture(tmp, base, "canonical-migration")
+    missing = coord(["project", "recover", "--operation", "not-opt-in", "--json"], cwd=left, env=a)
+    require(missing.returncode == 2 and json.loads(missing.stdout)["reason"] == "migration_missing", "recovery cannot implicitly opt a project in")
+    require(not (project / ".git/agent-do/coord-project.json").exists(), "refused recovery creates no cutover intent")
     left_touch = coord_json(["touch"], cwd=left, env=a)
     coord_json(["touch"], cwd=right, env=b)
     left_store = Path(left_touch["coord_root"])
@@ -2765,9 +2777,24 @@ function(Path.cwd(), "migrate", "interrupted")
     require(recovered["migration"]["migration_id"] == pending["migration"]["migration_id"], "recovery resumes same intent")
     sessions = json.loads((project / ".git/agent-do/coord-canonical/sessions.json").read_text())
     require(sessions["anchors"]["fixture"]["session"] == "stable-id" and len(sessions["anchors"]) == 1, "identical stable identities reconcile")
-    # Run the actual pre-change executable against every fenced location.
+    # Freeze the v2 storage write path, independent of mutable Git HEAD.
+    # A review can also supply an archived, complete pre-change executable.
     legacy = tmp / "legacy-coord"
-    old_source = subprocess.run(["git", "show", "HEAD:tools/agent-coord"], cwd=ROOT, text=True, capture_output=True, check=True).stdout
+    old_source = '''#!/usr/bin/env python3
+import fcntl, json, subprocess
+from pathlib import Path
+cwd = Path.cwd()
+git_dir = Path(subprocess.check_output(["git", "rev-parse", "--git-dir"], text=True).strip())
+if not git_dir.is_absolute():
+    git_dir = (cwd / git_dir).resolve()
+coord_root = git_dir / "agent-do" / "coord"
+coord_root.mkdir(parents=True, exist_ok=True)
+with (coord_root / ".lock").open("a+") as stream:
+    fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+    (coord_root / "legacy-write.json").write_text(json.dumps({"legacy_writer": True}))
+'''
+    if os.environ.get("COORD_LEGACY_FIXTURE"):
+        old_source = Path(os.environ["COORD_LEGACY_FIXTURE"]).read_text()
     legacy.write_text(old_source); legacy.chmod(0o755)
     for checkout in (project, left, right):
         refused = run([str(legacy), "touch", "--json"], cwd=checkout, env=a)
