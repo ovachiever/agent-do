@@ -44,7 +44,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [coderabbit](#coderabbit) | Local AI diff review via CodeRabbit CLI — review uncommitted changes, staged diffs, or branch diffs before opening a PR | mixed | 6 |
 | [colab](#colab) | Google Colab notebook management | mixed | 4 |
 | [context](#context) | Knowledge library — fetch, index, and serve external reference docs. Complementary to zpc (experience journal). | mixed | 27 |
-| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 25 |
+| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 26 |
 | [creds](#creds) | Secure credential storage and resolution for agent-do tools | mixed | 8 |
 | [cronitor](#cronitor) | Cronitor scheduled job and uptime monitoring | mixed | 11 |
 | [db](#db) | Control database clients | mixed | 5 |
@@ -1203,6 +1203,8 @@ Concurrency: `mixed`
 
 **Capabilities**
 
+- opt one project into common-Git Coord storage with canonical Manna identity, retained checkout identity, recoverable migration, preserved originals and old-writer fences
+- atomically reserve and expand managed editing boundaries under the project lock, bound to the authenticated Manna claim, attempt, sealed work order and checkout; expose versioned project and reservation contracts
 - mint session-UUID identities anchored to process pid + start time (pane reuse never inherits a dead session)
 - verify peer liveness (kill -0 + start-time match) and classify peers as active, idle, dead, stopped, or stale
 - declare structured focus (goal, phase, note, blocking_on, last_ship, branch) with project-relative paths
@@ -1218,6 +1220,7 @@ Concurrency: `mixed`
 
 **Commands**
 
+- `project`: Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation \<id>; migrate is explicit and project-local, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses Holy authenticated host execution at the recorded authority
 - `touch`: Renew current agent presence lease and report active peers
 - `whoami`: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
 - `alias`: Assign a friendly alias: alias \<name>
@@ -1227,7 +1230,7 @@ Concurrency: `mixed`
 - `bye`: Delete this agent's own board records
 - `role`: Declare role and territory: role set \<builder|auditor|researcher|overseer> [--mode read-only|writer] --territory \<path>
 - `territory`: Render the ownership map: territory show
-- `guard`: Advisory commit guard: guard check [\<path> ...] [--staged] | guard install
+- `guard`: Editing guard: check [\<path> ...] [--staged] and install remain advisory; guard assignment \<mn-id> | reservations are presence-neutral reads; guard reserve|expand|release|verify --request \<file|-> consumes coord-reservation/1 JSON (operation_id, authority_id, exact assignment, expected_generation, paths; release requires reason instead of paths), enforces managed ownership and checks changed paths before each managed phase
 - `status`: Show current focus, needs, publishes, and interrupt counts
 - `interrupts`: Show current interrupts: interrupts [--mark-seen] [--limit \<n>]
 - `focus`: Manage structured focus and report a warn-only concurrent-builder isolation nudge: focus set \<goal> [--path \<p>] [--phase \<phase>] [--note \<t>] [--blocking-on \<ref>] [--last-ship \<t>] [--branch \<name>] | show | clear
@@ -1296,9 +1299,9 @@ agent-do coord stop --note "lane 14 shipped"
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `aliases`, `claims`, `drops`, `history`, `need list`, `peers`, `publishes`, `status`, `territory`, `whoami`, `worker`
-- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `need add`, `need clear`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`
+- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `need add`, `need clear`, `project`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`
 - destructive (irreversible data loss; confirm before auto-running): `bye`, `need clear`, `publish clear`
-- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `pulse`
+- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `project`, `pulse`
 - composite (one call performs several beats internally): `touch`
 
 ### creds
