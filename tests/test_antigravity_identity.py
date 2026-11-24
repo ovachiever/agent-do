@@ -371,6 +371,25 @@ class Runtime:
                 self.proc.wait()
 
 
+def seed_named_pin(estate: fx.Estate, root: Path, pinned: fx.Session, *, coord_session: str | None = None) -> None:
+    """Register an intentional named row where that first contact is allowed.
+
+    These scenarios need a preexisting named row, then test whether agy can
+    use it. Claude permits that setup; Codex holds names to an existing proof.
+    The fixture owns this caller so whoever launches the suite cannot choose
+    which of those rules its setup encounters.
+    """
+    env = dict(pinned.env)
+    if coord_session is not None:
+        env["AGENT_DO_COORD_SESSION"] = coord_session
+    caller = Runtime(root, env, ["claude"], f"seed-{pinned.name}")
+    try:
+        caller.named("claude")
+        caller.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"seed {pinned.name}")
+    finally:
+        caller.end()
+
+
 def payload(conversation: str, cwd: Path, event: str, **extra) -> dict:
     """The documented hook input (https://antigravity.google/docs/hooks/, common fields plus hookEventName and cwd)."""
     brain = f"~/.gemini/antigravity-cli/brain/{conversation}"
@@ -898,7 +917,7 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
     # To coord a session the lane names is only a claim until its record
     # carries the lane's proof. Registered where the lane lives, it does.
     coord_refused(inner, estate, [COORD, "whoami", "--json"], f"{label}: a pinned lane naming a session it never registered", saying=NO_RECORD, env=inner_pin)
-    fx.coord_json(["touch"], cwd=estate.primary, env=pinned_inner.env)
+    seed_named_pin(estate, root, pinned_inner)
     who = inner.json([COORD, "whoami", "--json"], cwd=estate.primary, env=inner_pin, what=f"{label}: the pinned lane's coord session")
     require(who["agent_id"] == "session-pinnedinner" and who["manna"]["session"] == "pinned-inner", f"{label}: and coord follows the pin to the session that carries its proof: {who}")
     inner.end()
@@ -952,7 +971,7 @@ def inner_runtime_and_pins(estate: fx.Estate, other: fx.Session, root: Path, bas
         f"{label}: the pin outranks the binding, and says so by its source and by omitting the host block: {got}",
     )
     coord_refused(outer, estate, [COORD, "whoami", "--json"], f"{label}: a pinned lane naming a session it never registered", saying=NO_RECORD, env=pin_env)
-    fx.coord_json(["touch"], cwd=estate.primary, env=pinned.env)
+    seed_named_pin(estate, root, pinned)
     who = outer.json([COORD, "whoami", "--json"], cwd=estate.primary, env=pin_env, what=f"{label}: pinned whoami under agy")
     require(
         who["agent_id"] == "session-pinnedlane" and who["anchor"] == "explicit" and who["manna"]["session"] == "pinned-lane" and "native_identity" not in who,
@@ -1983,12 +2002,12 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     require(ours["manna"]["proof"] == u["proof"], f"{label}: from then on its commands are that session: {ours}")
     coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the record is proven", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
 
-    # A record that carries someone else's proof. Outside agy coord still
+    # A record that carries someone else's proof. Beneath Claude coord still
     # names a session by a label, so a session that names this conversation
     # can put its own proof on the record. That must not shut the
     # conversation out: its hook is not held to the record and takes it back.
     squatter = fx.Session(base, "label-squatter")
-    fx.coord_json(["touch"], cwd=estate.primary, env={**squatter.env, "AGENT_DO_COORD_SESSION": pulsed_conversation})
+    seed_named_pin(estate, root, squatter, coord_session=pulsed_conversation)
     squatted = (record(estate, agent_for(pulsed_conversation)).get("manna") or {}).get("proof")
     require(squatted and squatted != u["proof"], f"{label}: a labelled session outside agy put its own proof on the record: {squatted}")
     coord_refused(pulsed, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's command against a record carrying another proof, under a home that is not the user's own", saying=OTHER_PROOF)
@@ -2569,11 +2588,22 @@ def main() -> None:
         base.pop("AGENT_DO_ANTIGRAVITY_HOOK_LOG", None)
         estate = fx.Estate(root, "antigravity", base, enable=False)
         trust_stand_ins(base, root)
-        other = fx.Session(base, "other-session")
-        # A project that already runs coord: the hook never creates a board.
-        fx.coord_json(["touch"], cwd=estate.primary, env=other.env)
-
+        # Seed coord with a complete pin, without choosing a row that this
+        # caller has not yet proved it owns. Give it a fixture-owned anchor:
+        # when a Runtime starts this suite, the suite is its session leader,
+        # and anchoring here would share the seed with later anchorless children.
+        seed_anchor = subprocess.Popen(
+            [sys.executable, "-c", "import signal; signal.pause()"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
         try:
+            other = fx.Session(base, "other-session", anchor=seed_anchor)
+            other.env.pop("AGENT_DO_COORD_SESSION")
+            # A project that already runs coord: the hook never creates a board.
+            seeded = fx.coord_json(["touch"], cwd=estate.primary, env=other.env)
+            # Later scenarios address this peer by the name coord actually gave
+            # it, after registration bound the row to the peer's own proof.
+            other.env["AGENT_DO_COORD_SESSION"] = seeded["agent"]["session"]
             print("fixtures and contract:")
             fixture_truth(root, base)
             print("one Antigravity conversation:")
@@ -2607,6 +2637,9 @@ def main() -> None:
             print("a pin is held to its proof:")
             a_pin_under_the_lock(root)
         finally:
+            if seed_anchor.poll() is None:
+                seed_anchor.terminate()
+            seed_anchor.wait()
             # A stand-in left running by a failed scenario, and the hook's
             # backgrounded writes, must both be gone before the estate is.
             for stand_in in Runtime.started:

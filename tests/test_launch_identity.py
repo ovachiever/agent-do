@@ -58,6 +58,9 @@ class LaunchIdentityTests(unittest.TestCase):
             "AGENT_DO_REPO": str(ROOT),
             "AGENT_DO_HOOK_AI": "off",
             "AGENT_DO_SUGGEST_AI": "off",
+            # The real Cursor adapter reaches the bootstrap offer in a fresh
+            # project. Keep it noninteractive inside this rebuilt environment.
+            "AGENT_DO_BOOTSTRAP_PROMPT_MODE": "disabled",
             "AGENT_DO_COORD_ISOLATION_NUDGE": "0",
             "MANNA_OPERATOR": "0",
             "TMUX_TMPDIR": str(self.root / "tmux"),
