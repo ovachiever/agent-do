@@ -1284,9 +1284,18 @@ def main() -> None:
             base.pop("AGENT_DO_ANTIGRAVITY_HOOK_LOG", None)
             estate = fx.Estate(root, "antigravity", base, enable=False)
             ident.trust_stand_ins(base, root)
-            other = fx.Session(base, "other-session")
-            fx.coord_json(["touch"], cwd=estate.primary, env=other.env)
+            # A project that already runs coord: one touch by a pinned fixture caller, as a child of whoever starts
+            # this suite. Who that is must not decide whether the setup runs, so the caller keeps its complete pin
+            # and names no coord session (a name of the fixture's own choosing is refused beneath some runtimes
+            # until a record carries the pin's proof), and coord derives its identity. An unnamed caller is keyed
+            # to its anchor, so the anchor is a process of the fixture's own: anchored to this suite, it would
+            # share a record with every later child that falls back to the session leader whenever the suite is one.
+            # It waits for a signal and has no lifetime of its own: the suite ends it on the way out.
+            seed_anchor = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            other = fx.Session(base, "other-session", anchor=seed_anchor)
+            seed = {name: value for name, value in other.env.items() if name != "AGENT_DO_COORD_SESSION"}
             try:
+                fx.coord_json(["touch"], cwd=estate.primary, env=seed)
                 print("tables:")
                 test_tables_agree_with_the_installer()
                 print("the scripts it runs:")
@@ -1302,6 +1311,7 @@ def main() -> None:
                 test_readiness_says_only_what_it_read(root)
                 test_readiness_covers_every_documented_source(root)
             finally:
+                other.kill()
                 for stand_in in PaneRuntime.started:
                     stand_in.end()
                 for server in PrivateTmux.made:
