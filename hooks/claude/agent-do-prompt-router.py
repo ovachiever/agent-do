@@ -744,6 +744,11 @@ def resolve_coord_invocation() -> list[str] | None:
     return [agent_do, "coord"] if agent_do else None
 
 
+# Runtimes whose session is bound to the runtime process by its own hook
+# (tools/agent-coord, HOST_BOUND_RUNTIMES).
+HOST_BOUND_HOOK_RUNTIMES = frozenset({"antigravity"})
+
+
 def hook_runtime() -> str:
     """The runtime whose adapter started this hook.
 
@@ -774,6 +779,13 @@ def session_environment(session_id: str | None) -> dict:
     """
     env = os.environ.copy()
     if not isinstance(session_id, str) or not session_id.strip():
+        return env
+    if hook_runtime() in HOST_BOUND_HOOK_RUNTIMES:
+        # The process tree names the session there, and nothing in the
+        # environment may: the Antigravity adapter runs this hook beneath the
+        # agy process Manna bound the conversation to, with every identity
+        # variable removed. Naming the session here would hand a child a
+        # Claude-style identity for an Antigravity conversation (mn-b62013).
         return env
     env["AGENT_DO_COORD_SESSION"] = session_id
     if hook_runtime() == "codex":

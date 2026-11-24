@@ -25,8 +25,11 @@ Commands:
   sync             Pull and push (sync with remote)
   snapshot          Full repo state as JSON (branch, status, log, remotes, stashes)
   worktree add <branch> [--path <dir>] [--no-seed] [--no-bind]
+    Defaults to <canonical-project>/.dev/worktrees/<branch-with-slashes-as-dashes>,
+    including when invoked in a subdirectory or linked worktree. Explicit paths
+    are honored; project-local storage uses Git's local info/exclude.
     Seeds named gitignored files, and binds the new worktree's zpc memory to
-    this checkout's store — .zpc/ is gitignored, so an unbound worktree records
+    the canonical checkout's store — .zpc/ is gitignored, so an unbound worktree records
     its lessons into a store that dies with it. The binding is a line in
     $AGENT_DO_HOME/zpc/worktree-bindings.tsv keyed by the worktree's absolute
     path: nothing is written into either tree, so no repository can decide
@@ -38,6 +41,12 @@ Commands:
     worktree add warns and tells you to run board commands from here.
   worktree list
   worktree remove <path>
+  worktree relocate <source> [--path <destination>] --receipt <file> [--apply]
+    Preview a same-filesystem Git move with full content checks. --apply
+    moves only an approved, idle checkout and reconciles its ZPC binding.
+    Reuse the receipt to recover an interrupted move without repeating it.
+    Coordinate external session/restore and dependency references first;
+    this command never rewrites Holy, Coord or integration records.
   snap list|diff
   snap restore <file> [--in-place]
   conflicts        List unmerged files and conflict-marker counts
@@ -565,57 +574,14 @@ _git_primary_zpc_store() {
 # repository — cloned, forked, or hostile — can move where memory lives. A
 # destination that already has its own .zpc is left alone and unbound.
 _git_bind_worktree_zpc() {
-    local repo_root="$1" destination="$2" store bindings tmp
-    [[ -e "$destination/.zpc" ]] && return 1
-    store="$(_git_primary_zpc_store "$repo_root")" || return 1
-
-    # Tabs and newlines are the format's only reserved characters, and a path
-    # holding one is refused rather than escaped: every reader is a plain line
-    # split, and quietly writing a line they would misparse is worse than
-    # declining a binding here.
-    case "$destination$store" in
-        *$'\t'*|*$'\n'*) return 1 ;;
-    esac
-
-    bindings="$(_git_bindings_file)"
-    mkdir -p "$(dirname "$bindings")" 2>/dev/null || return 1
-    chmod 700 "$(dirname "$bindings")" 2>/dev/null || true
-    [[ -f "$bindings" ]] || {
-        {
-            printf '# agent-do: which checkout each worktree keeps its memory in.\n'
-            printf '# <absolute worktree>TAB<absolute .zpc store>. Written by\n'
-            printf '# `agent-git worktree add`, pruned by `worktree remove`, read by zpc\n'
-            printf '# and the session-start hooks. Kept here, outside every repository,\n'
-            printf '# so that no repo can decide where your memory is read or written.\n'
-        } > "$bindings" || return 1
-    }
-    chmod 600 "$bindings" 2>/dev/null || true
-
-    _git_unbind_worktree_zpc "$destination"
-    printf '%s\t%s\n' "$destination" "$store" >> "$bindings" || return 1
-    printf '%s' "$store"
+    python3 "$ROOT_DIR/lib/worktree_bindings.py" bind "$1" "$2"
 }
 
 # Drop a worktree's binding. Keyed by exact path, so removing a worktree and
 # later creating an unrelated one at the same path cannot inherit the old
 # binding. Silent and successful when there is nothing to drop.
 _git_unbind_worktree_zpc() {
-    local target="${1%/}" bindings tmp line worktree
-    bindings="$(_git_bindings_file)"
-    [[ -f "$bindings" ]] || return 0
-    _git_store_is_ours "$bindings" || return 0
-    grep -q . "$bindings" 2>/dev/null || return 0
-
-    tmp="$bindings.$$"
-    : > "$tmp" || return 0
-    chmod 600 "$tmp" 2>/dev/null || true
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        worktree="${line%%$'\t'*}"
-        [[ "${worktree%/}" == "$target" && "$line" != \#* ]] && continue
-        printf '%s\n' "$line" >> "$tmp"
-    done < "$bindings"
-    mv "$tmp" "$bindings" 2>/dev/null || rm -f "$tmp"
-    return 0
+    python3 "$ROOT_DIR/lib/worktree_bindings.py" unbind "$1"
 }
 
 cmd_worktree_add() {
@@ -634,18 +600,10 @@ cmd_worktree_add() {
         esac
     done
 
-    local repo_root repo_name
-    repo_root=$(git rev-parse --show-toplevel)
-    repo_name=$(basename "$repo_root")
-    if [[ -z "$destination" ]]; then
-        local safe_branch="${branch//\//-}"
-        destination="$(dirname "$repo_root")/${repo_name}-${safe_branch}"
-    fi
-    destination=$(python3 -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$destination")
-    if [[ -e "$destination" ]]; then
-        echo "Error: destination already exists; refusing to overwrite: $destination" >&2
-        return 1
-    fi
+    local repo_root placement
+    placement=$(python3 "$ROOT_DIR/lib/git_worktrees.py" "$branch" "$destination") || return 1
+    repo_root=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["canonical_root"])' <<< "$placement")
+    destination=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["path"])' <<< "$placement")
 
     local add_output
     if git show-ref --verify --quiet "refs/heads/$branch"; then
@@ -769,7 +727,8 @@ cmd_worktree() {
         add) cmd_worktree_add "$@" ;;
         list) cmd_worktree_list ;;
         remove) cmd_worktree_remove "$@" ;;
-        *) echo "Usage: agent-git worktree add|list|remove" >&2; return 1 ;;
+        relocate) python3 "$ROOT_DIR/lib/git_worktree_relocate.py" "$@" ;;
+        *) echo "Usage: agent-git worktree add|list|remove|relocate" >&2; return 1 ;;
     esac
 }
 

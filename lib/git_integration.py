@@ -59,6 +59,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from git_worktrees import GitLayout, WorktreeError
+
 ROOT = Path(__file__).resolve().parents[1]
 
 CONFIG_SECTION = "agent-do.integration"
@@ -182,17 +184,12 @@ class Repo:
     """The repository seen from cwd, with the canonical checkout resolved."""
 
     def __init__(self, cwd: Path) -> None:
-        probe = run(["git", "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel"], cwd=cwd)
-        if probe.returncode != 0:
-            raise Refusal("not a git repository")
-        lines = probe.stdout.strip().splitlines()
-        if len(lines) < 3:
-            raise Refusal("not inside a git working tree")
-        self.git_dir = Path(lines[0]).resolve()
-        self.common_dir = Path(lines[1]).resolve()
-        self.toplevel = Path(lines[2]).resolve()
-        self.via_worktree = self.git_dir != self.common_dir
-        self.canonical_root = self.common_dir.parent if self.common_dir.name == ".git" else self.toplevel
+        self.layout = GitLayout(cwd)
+        self.git_dir = self.layout.git_dir
+        self.common_dir = self.layout.common_dir
+        self.toplevel = self.layout.toplevel
+        self.via_worktree = self.layout.via_worktree
+        self.canonical_root = self.layout.canonical_root
         self.repo_name = self.canonical_root.name
         self.integration_dir = self.common_dir / "agent-do" / "integration"
         self.config_path = self.common_dir / "config"
@@ -362,7 +359,7 @@ class Config:
             "authorized_at": self.authorized_at,
             "enabled_by": self.enabled_by,
             "board_id": self.board_id,
-            "workspace_root": self.workspace_root or str(self.repo.canonical_root.parent),
+            "workspace_root": self.workspace_root or str(self.repo.layout.storage_root),
             "candidate_path": self.candidate_path or str(default_candidate_path(self.repo)),
             "disabled_reason": self.disabled_reason,
             "disabled_at": self.disabled_at,
@@ -392,7 +389,23 @@ class Config:
 
 
 def default_candidate_path(repo: Repo) -> Path:
-    return repo.canonical_root.parent / f"{repo.repo_name}-integration"
+    # Existing records predate the placement policy and remain authoritative.
+    # Never allocate a second candidate just because a default has changed.
+    store = Store(repo)
+    record = store.load("candidate.json", None)
+    if os.path.lexists(store.path("candidate.json")):
+        path = record.get("path") if isinstance(record, dict) else None
+        if not isinstance(path, str) or not Path(path).is_absolute() or record.get("common_dir") != str(repo.common_dir):
+            raise Refusal(f"Cannot reconcile {repo.integration_dir / 'candidate.json'}; verify its absolute candidate path and common_dir before allocating a candidate.")
+        return Path(path)
+    legacy = repo.canonical_root.parent / f"{repo.repo_name}-integration"
+    if os.path.lexists(legacy) or any(Path(tree["path"]).resolve() == legacy.resolve() for tree in repo.worktrees()):
+        raise Refusal(
+            f"Legacy implicit candidate path {legacy} exists without candidate.json. Verify its ownership marker and explicitly configure "
+            f"`git config agent-do.integration.candidate-path {shlex.quote(str(legacy))}` before integration; no replacement candidate was allocated.",
+            candidate_path=str(legacy),
+        )
+    return repo.layout.default_path("integration-candidate")
 
 
 def config_set(repo: Repo, key: str, value: str | None, *, add: bool = False) -> None:
@@ -846,6 +859,7 @@ def cmd_workspace_add(repo: Repo, args: argparse.Namespace, out: Out) -> int:
             if not path.exists():
                 if repo.resolve(f"refs/heads/{record['branch']}") is None:
                     raise Refusal(f"workspace {record['branch']} for {item} attempt {attempt} is recorded at {path} but neither the directory nor the branch exists; nothing to restore")
+                repo.layout.ignore_destination(path)
                 run(["git", "worktree", "prune"], cwd=repo.canonical_root)
                 add = run(["git", "worktree", "add", str(path), record["branch"]], cwd=repo.canonical_root)
                 if add.returncode != 0:
@@ -881,9 +895,13 @@ def cmd_workspace_add(repo: Repo, args: argparse.Namespace, out: Out) -> int:
                 if prior_tip:
                     start = prior_tip
                     inherited_from = {"attempt": previous.get("attempt"), "branch": previous.get("branch"), "sha": prior_tip}
-            root = Path(cfg.workspace_root) if cfg.workspace_root else repo.canonical_root.parent
-            path = Path(args.path).expanduser().resolve() if args.path else root / f"{repo.repo_name}-{item}-a{attempt}"
-            if path.exists():
+            if args.path:
+                path = Path(os.path.abspath(os.path.expanduser(args.path)))
+            elif cfg.workspace_root:
+                path = Path(cfg.workspace_root) / f"{repo.repo_name}-{item}-a{attempt}"
+            else:
+                path = repo.layout.default_path(branch)
+            if os.path.lexists(path):
                 raise Refusal(f"workspace destination already exists; refusing to overwrite: {path}")
             if path == repo.canonical_root or path.resolve() == (Path(cfg.candidate_path) if cfg.candidate_path else default_candidate_path(repo)).resolve():
                 raise Refusal(f"workspace destination collides with the primary checkout or the integrator's candidate tree: {path}")
@@ -1166,7 +1184,7 @@ class Integrator:
         base = self.repo.tip(self.cfg.target or "")
         if base is None:
             raise Refusal(f"target branch {self.cfg.target!r} has no commit")
-        if path.exists():
+        if os.path.lexists(path):
             item = registered.get(path.resolve())
             if item is None:
                 raise Refusal(f"candidate path exists but is not a worktree of this repository; refusing to touch it: {path}")
@@ -1180,6 +1198,7 @@ class Integrator:
                     candidate_path=str(path),
                 )
         else:
+            self.repo.layout.ignore_destination(path)
             if path.resolve() in registered:
                 run(["git", "worktree", "prune"], cwd=self.repo.canonical_root)
             add = run(["git", "worktree", "add", "--detach", str(path), base], cwd=self.repo.canonical_root)
@@ -2098,6 +2117,8 @@ def main(argv: list[str] | None = None) -> int:
         raise Refusal(f"unknown verb {args.verb}")
     except Refusal as refusal:
         return out.refuse(refusal)
+    except (WorktreeError, OSError) as exc:
+        return out.refuse(Refusal(str(exc)))
 
 
 if __name__ == "__main__":

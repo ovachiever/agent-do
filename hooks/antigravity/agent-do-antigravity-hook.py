@@ -2,8 +2,8 @@
 """agent-do hook adapter for the Antigravity CLI (`agy`).
 
 One command serves every event agent-do registers (SessionStart,
-PreInvocation, PreToolUse for `run_command`, Stop; PostToolUse is handled too
-if someone registers it). The event name is the first argument; the payload
+PreInvocation, PreToolUse for `run_command`, PostToolUse, Stop). The event
+name is the first argument; the payload
 is the JSON `agy` writes on stdin (https://antigravity.google/docs/hooks/).
 
 What it does, in order:
@@ -38,12 +38,22 @@ What it does, in order:
 3. Forwards the event to coord's pulse telemetry in the shape the Claude and
    Codex hooks already send.
 
-Steps 2 and 3 happen only after a successful bind. `~/.gemini/config/hooks.json`
+4. Hands the event to the lifecycle module beside this file
+   (`agent_do_antigravity_lifecycle.py`), which runs agent-do's own session,
+   prompt, tool and stop hooks for the conversation and publishes Holy's pane
+   state to a pane verified to be the session's (mn-b62013).
+
+Steps 2 to 4 happen only after a successful bind. `~/.gemini/config/hooks.json`
 is shared with the Antigravity app and IDE, where no `agy` process is above
 the hook: there the bind is refused and this hook does nothing at all.
 
-It never gates a tool, never injects context, and never fails the session: any
-error ends in the neutral reply for the event and exit 0. Antigravity has no
+Its PreToolUse reply is `allow`, or `deny` when agent-do's own command check
+refuses, and never `auto_approve`. What `allow` does is not established:
+Antigravity's bundled hooks documentation says it approves the call and its
+public reference says it defers (README.md, Permissions). It never fails the
+session: any error ends in the neutral reply for the event and exit 0. If the lifecycle module cannot load, steps 1 to 3 are
+unaffected, and `AGENT_DO_ANTIGRAVITY_LIFECYCLE=off` asks for exactly that:
+identity only. Antigravity has no
 session-end event, so a session is retired by its `agy` process ending, which
 coord verifies from the anchor it recorded.
 
@@ -84,6 +94,12 @@ PULSE_EVENTS = {
 CALL_BUDGET_SECONDS = float(os.environ.get("AGENT_DO_COORD_MANNA_BUDGET_SECONDS", "2"))
 
 
+def identity_budget_seconds() -> float:
+    """The longest this adapter's own calls may take for one event: the bind, a touch, a pulse (see each)."""
+    bind_calls, touch_calls, pulse_calls = 1, 2, 1
+    return CALL_BUDGET_SECONDS * (bind_calls + touch_calls + pulse_calls)
+
+
 def repo_root() -> Path:
     env_root = os.environ.get("AGENT_DO_REPO")
     if env_root and Path(env_root).expanduser().is_dir():
@@ -94,8 +110,11 @@ def repo_root() -> Path:
 def reply_for(event: str) -> dict:
     """The reply that changes nothing: tools proceed, the turn ends when it would have."""
     if event in {"PreToolUse", "Stop"}:
-        # PreToolUse: "allow" delegates to the next hook or the default
-        # policy. Stop: any value but "continue" lets the agent stop.
+        # PreToolUse: `allow` says this hook has no objection. Whether that
+        # defers to the next hook and the default policy (the public hooks
+        # reference) or approves the call (the documentation bundled with
+        # the CLI) has not been observed; see README.md, Permissions.
+        # Stop: any value but "continue" lets the agent stop.
         return {"decision": "allow"}
     return {}
 
@@ -192,7 +211,7 @@ def uses_coord(cwd: Path) -> bool:
     return (path / "agent-do" / "coord").is_dir()
 
 
-def child_env(root: Path) -> dict[str, str]:
+def child_env(root: Path, pane: object = None) -> dict[str, str]:
     """This hook's environment without any session's identity in it.
 
     The foreground call resolves the conversation by ancestry and needs none
@@ -200,12 +219,48 @@ def child_env(root: Path) -> dict[str, str]:
     ancestry, and must then find nothing to mistake for the session; the
     runtime label is the one thing it is told, because it can no longer see
     the agy process to work it out.
+
+    A tmux pane is a claim like any other. `TMUX` and `TMUX_PANE` are passed
+    on only for a pane the lifecycle module verified to be this session's
+    (mn-b62013): an `agy` started from an agent's pane inherits that agent's
+    pane id, and coord would record it as this session's.
     """
-    cleared = set(clear_list(root))
+    cleared = set(clear_list(root)) | {"TMUX", "TMUX_PANE"}
     env = {key: value for key, value in os.environ.items() if key not in cleared}
     env["AGENT_DO_COORD_RUNTIME"] = RUNTIME
     env["MANNA_OPERATOR"] = "0"
+    if pane is not None:
+        env["TMUX"] = pane.tmux
+        env["TMUX_PANE"] = pane.pane_id
     return env
+
+
+# AGENT_DO_ANTIGRAVITY_LIFECYCLE=off keeps this hook to the identity it gives a
+# session: the bind, coord presence and the pulse. No script is run, no context
+# injected and no pane written.
+LIFECYCLE_SWITCH = "AGENT_DO_ANTIGRAVITY_LIFECYCLE"
+
+
+def lifecycle_is_off() -> bool:
+    return os.environ.get(LIFECYCLE_SWITCH, "").strip().lower() in {"off", "0", "no", "false"}
+
+
+def lifecycle():
+    """The module beside this file that runs a bound session's other hooks, or None when it cannot load."""
+    path = Path(__file__).resolve().parent / "agent_do_antigravity_lifecycle.py"
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("agent_do_antigravity_lifecycle", path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        # Dataclass-free and import-light on purpose: this runs in every hook.
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        return module
+    except Exception:  # identity never depends on the rest of the hook
+        return None
 
 
 def touch(root: Path, cwd: Path, env: dict[str, str]) -> str | None:
@@ -280,6 +335,7 @@ def pulse(root: Path, event: str, conversation: str, cwd: Path, payload: dict, e
 def main() -> int:
     event = sys.argv[1] if len(sys.argv) > 1 else ""
     raw = ""
+    reply: dict | None = None
     record: dict[str, object] = {"event": event}
     try:
         raw = sys.stdin.read()
@@ -309,22 +365,36 @@ def main() -> int:
                     record["changed"] = changed
                     record["session"] = answer.get("session")
             cwd = project_dir(payload)
-            # Presence and pulse only for a conversation bound to an agy
-            # process: without that this is not the CLI (or Manna is absent),
-            # and a row written anyway would name a session nobody can verify.
-            if record.get("bound") and cwd is not None and uses_coord(cwd):
-                env = child_env(root)
-                if changed or event == "SessionStart":
-                    problem = touch(root, cwd, env)
-                    record["touched"] = problem is None
-                    if problem:
-                        record["touch_error"] = problem
-                pulse(root, event, conversation, cwd, payload, env)
-                record["coord"] = True
+            # Presence, pulse and everything else only for a conversation
+            # bound to an agy process: without that this is not the CLI (or
+            # Manna is absent, or the process hosts a second conversation),
+            # and a row, a pane option or a context block written anyway
+            # would speak for a session nobody can verify.
+            if record.get("bound"):
+                life = None if lifecycle_is_off() else lifecycle()
+                pane = None
+                if life is None:
+                    record["lifecycle"] = "off" if lifecycle_is_off() else "unavailable"
+                else:
+                    pane, why = life.verify_pane(dict(os.environ), os.getpid())
+                    record["pane"] = pane.pane_id if pane is not None else None
+                    record["pane_check"] = why
+                env = child_env(root, pane)
+                if cwd is not None and uses_coord(cwd):
+                    if changed or event == "SessionStart":
+                        problem = touch(root, cwd, env)
+                        record["touched"] = problem is None
+                        if problem:
+                            record["touch_error"] = problem
+                    pulse(root, event, conversation, cwd, payload, env)
+                    record["coord"] = True
+                if life is not None:
+                    reply = life.run(root, event, payload, conversation, cwd if cwd is not None else Path.cwd(), env, pane, record)
     except Exception as exc:  # the session must never pay for this hook
         record["error"] = f"{type(exc).__name__}: {exc}"
+        reply = None
     trace(record)
-    print(json.dumps(reply_for(event)))
+    print(json.dumps(reply if isinstance(reply, dict) and reply else reply_for(event)))
     return 0
 
 

@@ -1646,9 +1646,10 @@ tools:
       push: Push the current branch and establish upstream when absent
       sync: Pull with rebase, then push
       snapshot: Emit full repository state as JSON
-      worktree add: Add a worktree, seed named gitignored files, and bind its zpc memory to this checkout's store
+      worktree add: Add a worktree under the canonical project's .dev/worktrees by default, seed named gitignored files, and bind its zpc memory to the canonical store
       worktree list: List registered worktrees
       worktree remove: Remove a clean registered worktree
+      worktree relocate: Preview or apply an approved Git worktree relocation with content checks, ZPC binding reconciliation, and a resumable receipt
       snap list: List refs/auto shadow snapshots
       snap diff: Diff the current branch against its refs/auto snapshot
       snap restore: Recover a file to .recovered, or overwrite only with --in-place
@@ -1676,7 +1677,7 @@ tools:
     - intent: show recent commits
       command: agent-git log
     - intent: create an isolated worktree and carry local env files into it
-      command: agent-git worktree add feature/name --path ../repo-feature-name
+      command: agent-git worktree add feature/name
     - intent: recover one file from the automatic shadow snapshot
       command: agent-git snap restore path/to/file
     - intent: preview merged branch cleanup
@@ -1689,6 +1690,7 @@ tools:
       - log
       - snapshot
       - worktree list
+      - worktree relocate
       - snap list
       - snap diff
       - conflicts
@@ -1706,6 +1708,7 @@ tools:
       - sync
       - worktree add
       - worktree remove
+      - worktree relocate
       - snap restore
       - sweep
       - integration enable
@@ -1726,6 +1729,10 @@ tools:
         - destructive
         worktree remove:
         - destructive
+        worktree relocate:
+        - polymorphic
+        - composite
+        - long_running
         integration enable:
         - sensitive
         integration disable:

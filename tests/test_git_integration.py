@@ -204,7 +204,7 @@ class Estate:
         require(init.returncode == 0, f"manna init failed: {init.stderr or init.stdout}")
         git(self.primary, "add", ".manna", ".handoff")
         git(self.primary, "commit", "-qm", "board: init")
-        self.candidate = root / f"{name}-integration"
+        self.candidate = self.primary / ".dev/worktrees/integration-candidate"
         if enable:
             self.enable()
 
@@ -369,7 +369,7 @@ def test_canonical_board_and_workspace(root: Path, base: dict[str, str]) -> None
     path = Path(ws["path"])
     require(created["created"] and path.is_dir(), f"workspace not created: {created}")
     require(ws["branch"] == f"integration/{item}-a1" and ws["attempt"] == 1, f"branch and attempt: {ws}")
-    require(path.resolve() == (root / f"canonical-{item}-a1").resolve(), f"default path beside the repository: {path}")
+    require(path.resolve() == primary / f".dev/worktrees/integration-{item}-a1", f"default path inside the canonical repository: {path}")
     require(ws["base_sha"] == estate.tip() and git(path, "rev-parse", "HEAD") == estate.tip(), "workspace starts at the target tip")
     require(ws["worker"]["proof"] == claimed["claim_token_hash"] and ws["worker"]["label"] == claimed["claimed_by"], f"exact worker binding: {ws['worker']}")
     require(ws["board"]["path"] == str(primary / ".manna") and ws["board"]["id"].startswith("mb-"), f"canonical board pinned: {ws['board']}")
@@ -411,6 +411,95 @@ def test_canonical_board_and_workspace(root: Path, base: dict[str, str]) -> None
     empty = integ(["submit", item, "--json"], cwd=path, env=worker.env)
     require(empty.returncode == 1 and "nothing to integrate" in json.loads(empty.stdout)["error"], f"no commits, no submission: {empty.stdout}")
     print("  ok: canonical board across worktrees, exact binding, board paths refused")
+
+
+def test_project_local_allocation(root: Path, base: dict[str, str]) -> None:
+    estate = Estate(root, "local-placement", base)
+    worker = Session(base, "worker-placement")
+    primary = estate.primary
+    siblings = set(root.iterdir())
+    storage = primary / ".dev/worktrees"
+    config = integ_json(["config"], cwd=primary, env=worker.env)["config"]
+    require(config["workspace_root"] == str(storage) and config["candidate_path"] == str(estate.candidate), f"config reports the new defaults: {config}")
+    invocation = primary
+    for index in range(3):
+        item = estate.create(f"placement from checkout {index}")
+        estate.claim(item, worker)
+        if index == 1:
+            invocation = primary / "src"
+        ws = estate.workspace(item, worker, cwd=invocation)["workspace"]
+        path = storage / f"integration-{item}-a1"
+        require(ws["path"] == str(path), f"canonical worker placement from {invocation}: {ws}")
+        invocation = path / "src"
+    require(set(root.iterdir()) == siblings, "managed workers added a task directory beside the primary project")
+    require(".dev/" not in git(primary, "status", "--porcelain", "--untracked-files=all"), "nested workers leaked into source status")
+    item = estate.create("occupied managed workspace")
+    estate.claim(item, worker)
+    occupied = storage / f"integration-{item}-a1"
+    occupied.mkdir()
+    sentinel = occupied / "keep.txt"
+    sentinel.write_text("existing work\n")
+    refused = integ_json(["workspace", "add", item], cwd=primary / "src", env=worker.env, expect=1)
+    require("already exists" in refused["error"] and sentinel.read_text() == "existing work\n", f"occupied destination preserved: {refused}")
+    require(not git(primary, "show-ref", "--verify", f"refs/heads/integration/{item}-a1", check=False), "collision created a branch")
+    print("  ok: primary, subdirectory and linked callers share local defaults; occupied workspaces refuse")
+
+
+def test_recorded_and_configured_paths(root: Path, base: dict[str, str]) -> None:
+    estate = Estate(root, "legacy-placement", base)
+    primary = estate.primary
+    worker = Session(base, "worker-legacy-placement")
+    workspace_root = root / "configured-workers"
+    legacy_candidate = root / "legacy-placement-integration"
+    configured = integ_json([
+        "enable", "--target", "main", "--check", "sh ./ci.sh", "--authorized-by", "fixture operator",
+        "--workspace-root", str(workspace_root), "--candidate-path", str(legacy_candidate),
+    ], cwd=primary, env=estate.integrator.env)["config"]
+    require(configured["workspace_root"] == str(workspace_root) and configured["candidate_path"] == str(legacy_candidate), "explicit policy paths changed")
+    item = estate.create("retain an old workspace and candidate")
+    estate.claim(item, worker)
+    record = estate.workspace(item, worker)["workspace"]
+    ws = Path(record["path"])
+    require(ws == workspace_root / f"legacy-placement-{item}-a1", "configured workspace root lost its established naming")
+    commit(ws, item, "src/first.txt", "first\n", "feat: first")
+    estate.submit(item, worker, ws)
+    first = estate.run_integrator()
+    require(first["candidate_path"] == str(legacy_candidate) and first["processed"][0]["outcome"] == "landed", f"configured candidate used: {first}")
+    candidate_record = estate.state_dir() / "candidate.json"
+    candidate_before = candidate_record.read_bytes()
+    record_before = estate.workspace(item, worker)["workspace"]
+    # An older implicit candidate has the same saved record, with no path in
+    # policy. Changing defaults must not relocate it or allocate a duplicate.
+    estate.enable()
+    repeated = estate.workspace(item, worker, cwd=ws / "src")
+    require(repeated["created"] is False and repeated["workspace"] == record_before, "the default change retargeted an existing attempt")
+    config = integ_json(["config"], cwd=ws, env=worker.env)["config"]
+    require(config["candidate_path"] == str(legacy_candidate), "config ignored the saved candidate record")
+    commit(ws, item, "src/second.txt", "second\n", "feat: second")
+    estate.submit(item, worker, ws)
+    second = estate.run_integrator()
+    require(second["candidate_path"] == str(legacy_candidate) and second["processed"][0]["outcome"] == "landed", f"the same candidate was reused: {second}")
+    require(candidate_record.read_bytes() == candidate_before and not estate.candidate.exists(), "a new candidate replaced the existing record")
+
+    explicit_item = estate.create("explicit workspace path")
+    estate.claim(explicit_item, worker)
+    explicit_path = root / "deliberate-external-workspace"
+    explicit = integ_json(["workspace", "add", explicit_item, "--path", str(explicit_path)], cwd=ws, env=worker.env)
+    require(explicit["workspace"]["path"] == str(explicit_path), "workspace --path was ignored")
+
+    # A legacy implicit directory without its record cannot be silently
+    # replaced. Its marker and working files are kept for explicit admission.
+    candidate_record.rename(candidate_record.with_suffix(".archived"))
+    marker = Path(json.loads(candidate_before)["marker"])
+    marker_before = marker.read_bytes()
+    refused = integ_json(["config"], cwd=primary, env=worker.env, expect=1)
+    require("Legacy implicit candidate" in refused["error"] and "candidate-path" in refused["error"], f"precise migration prerequisite: {refused}")
+    require(marker.read_bytes() == marker_before and not estate.candidate.exists(), "legacy refusal touched the candidate or allocated another")
+    candidate_record.write_text("null\n")
+    refused = integ_json(["config"], cwd=primary, env=worker.env, expect=1)
+    require("Cannot reconcile" in refused["error"] and "candidate.json" in refused["error"], "an invalid saved record was treated as absent")
+    require(candidate_record.read_text() == "null\n" and not estate.candidate.exists(), "invalid record refusal changed state")
+    print("  ok: configured external paths and old worker/candidate records survive; unrecorded legacy candidates fail closed")
 
 
 def test_submit_land_replay(root: Path, base: dict[str, str]) -> None:
@@ -1407,6 +1496,8 @@ def main() -> None:
         scenarios = [
             test_config_states,
             test_canonical_board_and_workspace,
+            test_project_local_allocation,
+            test_recorded_and_configured_paths,
             test_submit_land_replay,
             test_stale_base_and_competing_submissions,
             test_conflict_routes_action_drop,

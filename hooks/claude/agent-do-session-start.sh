@@ -96,7 +96,18 @@ session_export() {
     fi
 }
 
-if [ -n "$SESSION_ID" ]; then
+# Under a host-bound runtime the process tree names the session, and nothing
+# in the environment may. The Antigravity adapter runs this hook for a
+# conversation Manna has bound to the `agy` process above it, with every
+# identity variable already removed; exporting the payload's id here would put
+# a Claude-style name back into this hook's children, and a child that outlived
+# the hook would answer as `claude-<id>` (mn-b62013, docs/LAUNCH-IDENTITY.md).
+HOST_BOUND_HOOK_RUNTIME=0
+if [ "${AGENT_DO_HOOK_RUNTIME:-}" = "antigravity" ]; then
+    HOST_BOUND_HOOK_RUNTIME=1
+fi
+
+if [ -n "$SESSION_ID" ] && [ "$HOST_BOUND_HOOK_RUNTIME" -eq 0 ]; then
     # Coord: every Bash call derives the same agent, and the SessionEnd hook
     # retires exactly that one from the same session_id.
     session_export AGENT_DO_COORD_SESSION "$SESSION_ID"
@@ -516,6 +527,7 @@ append_identity_notice() {
     local inherited_label own_label claims
 
     [ -n "$SESSION_ID" ] || return 0
+    [ "$HOST_BOUND_HOOK_RUNTIME" -eq 0 ] || return 0
     [ "$MANNA_PIN_IS_COMPLETE" -eq 0 ] || return 0
     [ -n "$INHERITED_CLAUDE_SESSION_ID" ] || return 0
     # Only a session the payload says is continuing can have claimed under

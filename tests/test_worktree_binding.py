@@ -323,6 +323,35 @@ def test_binding_is_bounded(root: Path, env: dict[str, str]) -> None:
     run(tracked, str(AGENT_GIT), "worktree", "remove", str(checked_out), env=env)
 
 
+def test_nested_creation_keeps_canonical_seed_and_memory(root: Path, env: dict[str, str]) -> None:
+    repo = init_repo(root, "canonical-seed-memory")
+    store = store_with_lesson(repo, "canonical memory")
+    (repo / ".env.local").write_text("FIXTURE_SOURCE=canonical\n")
+    (repo / ".manna").mkdir()
+    board = repo / ".manna/issues.jsonl"
+    board.write_text("committed board\n")
+    git(repo, "add", ".manna/issues.jsonl")
+    git(repo, "commit", "-qm", "chore: board fixture")
+    board.write_text("canonical live board\n")
+    first = run(repo, str(AGENT_GIT), "worktree", "add", "first/worker", "--json", env=env)
+    require(first.returncode == 0, f"first creation failed: {first.stderr or first.stdout}")
+    worker = Path(json.loads(first.stdout)["path"])
+    (worker / ".env.local").write_text("FIXTURE_SOURCE=worker\n")
+    (worker / ".manna/issues.jsonl").write_text("worker private board\n")
+    (worker / "subdir").mkdir()
+    second = run(worker / "subdir", str(AGENT_GIT), "worktree", "add", "second/worker", "--json", env=env)
+    require(second.returncode == 0, f"linked creation failed: {second.stderr or second.stdout}")
+    payload = json.loads(second.stdout)
+    child = repo / ".dev/worktrees/second-worker"
+    require(Path(payload["path"]) == child, "a worker became the parent of another allocation")
+    require(payload["zpc_store"] == str(store) and resolve_store(child, env) == str(store), "canonical memory binding changed")
+    require((child / ".env.local").read_text() == "FIXTURE_SOURCE=canonical\n", "seeding copied the worker's local state")
+    require((child / ".manna/issues.jsonl").read_text() == "committed board\n", "creation copied a live board")
+    require(board.read_text() == "canonical live board\n" and (worker / ".manna/issues.jsonl").read_text() == "worker private board\n", "creation mutated a board")
+    require(str(repo) in payload["warnings"][0], "board guidance did not name the primary checkout")
+    require(not (child / ".zpc").exists(), "the child grew its own memory store")
+
+
 def test_registry_trust(root: Path, env: dict[str, str]) -> None:
     """The registry is the authority, so bound the authority.
 
@@ -384,6 +413,7 @@ def main() -> None:
         test_repo_content_cannot_move_memory(root, env)
         test_board_divergence_is_named(root, env)
         test_binding_is_bounded(root, env)
+        test_nested_creation_keeps_canonical_seed_and_memory(root, env)
         test_registry_trust(root, env)
 
     print("worktree binding tests passed")
