@@ -302,6 +302,84 @@ def test_the_generated_wrapper_runs_the_adapter(root: Path) -> None:
     print(f"  ok: install.sh's generated wrapper ran the adapter for five events with neutral replies; trace recorded {'a bind' if under_agy else 'the refusal to bind outside agy'} and no prompt text")
 
 
+def test_the_antigravity_only_install(root: Path) -> None:
+    """install.sh --antigravity-only, run for real against a throwaway home: the Antigravity pieces and nothing else."""
+    import hashlib
+
+    home = root / "only-home"
+    config = home / ".gemini" / "config"
+    (config / "hooks").mkdir(parents=True)
+    (home / ".gemini" / "antigravity-cli").mkdir()
+    (config / "hooks" / "gemini-hook-bridge.py").write_text("#!/usr/bin/env python3\nimport os\nos.environ['CLAUDE_SESSION_ID'] = 'the conversation'\n", encoding="utf-8")
+    legacy = {"Stop": [{"type": "command", "command": "/usr/bin/python3 ~/.gemini/config/hooks/gemini-hook-bridge.py Stop", "timeout": 25}]}
+    before = {"holy-and-agent-do": legacy, **USER_HOOKS}
+    hooks = config / "hooks.json"
+    hooks.write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
+    (home / ".agent-do").mkdir()
+    env = {"HOME": str(home), "PATH": os.environ.get("PATH") or "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "en_US.UTF-8"}
+
+    def install(*flags: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["/bin/bash", str(INSTALL), "--antigravity-only", *flags], text=True, capture_output=True, env=env, stdin=subprocess.DEVNULL, check=False)
+
+    # Every agent-do entry point, this one included, keeps a link to the Bash it runs under in agent-do's own
+    # home (lib/bash-runtime.sh). It is not part of an install and is there already on a machine that has one.
+    runtime = home / ".agent-do" / "runtime"
+
+    def tree() -> dict[str, str]:
+        found = {}
+        for directory, names, files in os.walk(home):
+            if runtime in (Path(directory), *Path(directory).parents):
+                continue
+            for name in [*names, *files]:
+                path = Path(directory) / name
+                if path == runtime:
+                    continue
+                found[str(path.relative_to(home))] = "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        return found
+
+    wrapper = home / ".agent-do" / "hooks" / "antigravity" / "agent-do-antigravity-hook.py"
+    trust = home / ".agent-do" / "manna" / "host-runtimes.json"
+
+    # The wrapper runs the checkout the breadcrumb names, and only a full install writes the breadcrumb.
+    untouched = tree()
+    refused = install("--register-hooks", "--antigravity-retire-legacy")
+    require(refused.returncode == 1 and "install-path does not name this checkout" in refused.stdout + refused.stderr, f"without the breadcrumb it refuses: {refused.returncode} {refused.stdout[-300:]}")
+    require(tree() == untouched, "and writes nothing")
+    require(not runtime.exists() or sorted(str(path.relative_to(runtime)) for path in runtime.rglob("*")) == ["bin", "bin/bash"], "beyond the Bash link every agent-do entry point keeps")
+    (home / ".agent-do" / "install-path").write_text(f"{ROOT}\n", encoding="utf-8")
+
+    # Without consent to register: the wrapper and the trust record, and the entry printed, hooks.json untouched.
+    printed = install()
+    require(printed.returncode == 0 and wrapper.is_file() and os.access(wrapper, os.X_OK) and trust.is_file(), f"it writes the wrapper and the trust record: {printed.returncode} {printed.stdout[-300:]}{printed.stderr[-300:]}")
+    require(json.loads(hooks.read_text(encoding="utf-8")) == before and '"agent-do"' in printed.stdout, "and without --register-hooks it prints the entry and leaves hooks.json alone")
+    require(json.loads(trust.read_text(encoding="utf-8")) == {"antigravity": {"app_data_dir": str((home / ".gemini" / "antigravity-cli").resolve())}}, "the trust record says where the CLI keeps its state")
+
+    done = install("--register-hooks", "--antigravity-retire-legacy")
+    require(done.returncode == 0, f"registering and retiring exits 0: {done.stdout[-400:]}{done.stderr[-300:]}")
+    after = json.loads(hooks.read_text(encoding="utf-8"))
+    want = json.loads(register("print", "--command", str(wrapper)).stdout)["agent-do"]
+    require(after["agent-do"] == want, "the agent-do entry is what the register script prints for the wrapper")
+    require(after["holy-and-agent-do"] == {"enabled": False, **legacy}, "the bridge's entry is switched off and otherwise as it was")
+    require({name: after[name] for name in USER_HOOKS} == USER_HOOKS and list(after) == [*before, "agent-do"], "every other entry is as it was, in its place")
+    made = tree()
+    backups = sorted(name for name in made if name.startswith(".gemini/config/hooks.json.bak."))
+    expected = {".agent-do", ".agent-do/install-path", ".agent-do/hooks", ".agent-do/hooks/antigravity", ".agent-do/hooks/antigravity/agent-do-antigravity-hook.py",
+                ".agent-do/manna", ".agent-do/manna/host-runtimes.json", ".gemini", ".gemini/antigravity-cli", ".gemini/config", ".gemini/config/hooks",
+                ".gemini/config/hooks/gemini-hook-bridge.py", ".gemini/config/hooks.json", *backups}
+    require(set(made) == expected and len(backups) == 2, f"nothing else is in the home: no symlink, index, Claude, Codex or Cursor file ({sorted(set(made) - expected)})")
+    require(made[".gemini/config/hooks/gemini-hook-bridge.py"] == untouched[".gemini/config/hooks/gemini-hook-bridge.py"], "the bridge script is not touched")
+    for needle in ("Installing Claude Code hooks", "Installing Python dependencies", "Symlinking agent-do", "Running health check"):
+        require(needle not in done.stdout, f"it does not run the full install's step: {needle}")
+
+    again = install("--register-hooks", "--antigravity-retire-legacy")
+    require(again.returncode == 0 and tree() == made, "a second run changes nothing and writes no further backup")
+
+    hooks.write_text("{ not json", encoding="utf-8")
+    broken = install("--register-hooks")
+    require(broken.returncode == 1 and hooks.read_text(encoding="utf-8") == "{ not json", f"a hooks.json it cannot parse is left as it is, and the installer exits 1: {broken.returncode}")
+    print("  ok: install.sh --antigravity-only wrote the wrapper, the trust record and the one entry, switched the bridge off when asked, touched nothing else, and exits 1 when a step fails")
+
+
 def test_a_failed_turn_is_told_from_a_finished_one() -> None:
     import importlib.util
     spec = importlib.util.spec_from_file_location("antigravity_hook", HOOK)
@@ -328,6 +406,7 @@ def main() -> None:
         test_the_trust_record_is_agent_dos_own(root)
         test_registered_events_are_handled_and_published()
         test_the_generated_wrapper_runs_the_adapter(root)
+        test_the_antigravity_only_install(root)
         test_a_failed_turn_is_told_from_a_finished_one()
     print("antigravity hook install tests passed")
 

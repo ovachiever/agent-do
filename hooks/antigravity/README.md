@@ -37,6 +37,8 @@ The contract, including what a launcher must clear and how `agy` must be started
 ./install.sh --antigravity --print-only       # wrapper only; prints the entry to merge by hand
 ```
 
+On a machine whose other agent-do hooks are installed and in use, `./install.sh --antigravity-only` does the Antigravity part alone, by the same code: the wrapper, the trust record and, with `--register-hooks`, the entry. It writes nothing of Claude's, Codex's or Cursor's, installs no package and builds nothing. It needs `~/.agent-do/install-path` to name this checkout already, and exits 1 when a step did not do what was asked.
+
 `install.sh` picks the Antigravity bundle up on its own when `agy` or `~/.gemini/antigravity-cli/` is present. It writes a wrapper to `~/.agent-do/hooks/antigravity/` that delegates to this directory, so a `git pull` updates the hook without reinstalling.
 
 It also writes agent-do's own trust record, `~/.agent-do/manna/host-runtimes.json`, saying where the Antigravity CLI keeps its state (that is where the presence locks are). The record sits beside the session identity key and nothing of Antigravity's is written for it. The installer then says whether the installed `agy` is the signed code a bind requires. It checks the file's signature and never runs `agy`.
@@ -141,10 +143,11 @@ It reads files and runs nothing. It reads every script a command names (each wor
 That bridge is a script under `~/.gemini/config/hooks/` registered for the same events. Beside this hook it is a second voice: it gives agent-do's Claude hooks the conversation as `CLAUDE_SESSION_ID`, so a writer that outlives it records a Claude label for an Antigravity conversation, and it writes Holy's state to an inherited pane.
 
 ```bash
-./install.sh --antigravity --register-hooks --antigravity-retire-legacy
+./install.sh --antigravity --register-hooks --antigravity-retire-legacy        # with the rest of an install
+./install.sh --antigravity-only --register-hooks --antigravity-retire-legacy   # the Antigravity part alone
 ```
 
-registers this hook and then switches the bridge's entry off (`"enabled": false`). It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
+Either registers this hook and then switches the bridge's entry off (`"enabled": false`). It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
 
 Two things the bridge did are not agent-do's and are not carried over. `retire-legacy` names them when it runs:
 
