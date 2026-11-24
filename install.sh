@@ -30,6 +30,14 @@
 #   ./install.sh --no-cursor      # Skip Cursor install even when ~/.cursor/ exists
 #   ./install.sh --antigravity    # Force the Antigravity CLI hook install even without agy
 #   ./install.sh --no-antigravity # Skip it even when agy is installed
+#   ./install.sh --antigravity-retire-legacy
+#                                 # With --register-hooks: also switch off ("enabled": false) the
+#                                 # older holy-and-agent-do bridge entry, which speaks for the same
+#                                 # session a second time. Deletes nothing; never the default
+#   ./install.sh --antigravity-only [--register-hooks] [--antigravity-retire-legacy]
+#                                 # Only the Antigravity CLI hook: its wrapper, agent-do's trust record
+#                                 # and the one entry in ~/.gemini/config/hooks.json. Nothing of Claude,
+#                                 # Codex or Cursor is written, no package is installed, nothing is built
 #   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, Cursor, and Antigravity)
 
 set -euo pipefail
@@ -68,6 +76,18 @@ REGISTER_HOOKS="ask"
 INSTALL_CURSOR="auto"
 # Default: auto (yes if the Antigravity CLI or its state directory is present).
 INSTALL_ANTIGRAVITY="auto"
+# Switching off another entry in the user's hooks file is never a default: it
+# is asked for by name (--antigravity-retire-legacy).
+RETIRE_ANTIGRAVITY_LEGACY="no"
+# Only the Antigravity hook, and none of the rest of an install: for a machine
+# whose other hooks are installed and in use, where rewriting them is not
+# wanted (--antigravity-only).
+ANTIGRAVITY_ONLY="no"
+antigravity_registered="no"
+# Set when an Antigravity step did not do what was asked. The full install
+# warns and goes on, as it does for every optional part; --antigravity-only
+# exits 1.
+antigravity_trouble="no"
 for arg in "$@"; do
     case "$arg" in
         --codex)          INSTALL_CODEX="yes" ;;
@@ -76,6 +96,8 @@ for arg in "$@"; do
         --no-cursor)      INSTALL_CURSOR="no"  ;;
         --antigravity)    INSTALL_ANTIGRAVITY="yes" ;;
         --no-antigravity) INSTALL_ANTIGRAVITY="no"  ;;
+        --antigravity-retire-legacy) RETIRE_ANTIGRAVITY_LEGACY="yes" ;;
+        --antigravity-only) ANTIGRAVITY_ONLY="yes"; INSTALL_ANTIGRAVITY="yes" ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     REGISTER_HOOKS="no"  ;;
     esac
@@ -392,8 +414,208 @@ report_antigravity_status() {
             BADTRUST)     warn "Cannot read the trust record: ${detail}" ;;
             OVERRIDE)     warn "${detail}" ;;
             UNTRUSTED)    info "Removed the Antigravity entry from ${detail}" ;;
+            # One voice per session (mn-b62013): another enabled entry that
+            # names the session, runs agent-do's hooks or writes Holy's pane
+            # state is a second one. The registration is one answer; ready is
+            # a session's, and also needs every documented source of hooks for
+            # that session's project read or absent, with nothing left open.
+            REGISTRATION_OK)     info "Registration in order: ${detail}" ;;
+            REGISTRATION_NOT_OK) warn "Registration not in order: ${detail}" ;;
+            READY)        info "Ready: ${detail}" ;;
+            NOTREADY)     warn "Not ready: ${detail}" ;;
+            NOPROJECT)    info "Readiness was not asked for a session: ${detail}" ;;
+            UNCOVERED)    warn "A source of hooks was not read: ${detail}" ;;
+            CONFLICT)     warn "Another hook entry speaks for the same session: ${detail}. Switch it off with ./install.sh --antigravity --register-hooks --antigravity-retire-legacy" ;;
+            DUPLICATE)    warn "This hook is registered a second time: ${detail}. Remove the extra entry" ;;
+            # Said, never guessed: an entry status read and could not tell
+            # what it runs is neither a second voice nor shown to be clear.
+            UNVERIFIED)   warn "Not established what this hook entry runs: ${detail}" ;;
+            RETIRED)      info "Switched off: ${detail}" ;;
+            WAS)          info "  it ${detail#*|}" ;;
+            NOTCARRIED)   warn "  ${detail#*|}" ;;
+            BACKUP)       info "Backed up to ${detail}" ;;
+            WROTE)        info "Wrote ${detail}" ;;
+            NOCHANGE)     info "${detail}" ;;
         esac
     done
+}
+
+# The wrapper generators (step 4 says why installed hooks are wrappers). They
+# are defined here, before any step runs, so that --antigravity-only has them.
+WRAPPER_VERSION="2"
+# v2: hooks restructured into hooks/claude/ + hooks/codex/ symmetric dirs.
+#     Auto-commit removed from the bundle (it's git automation, not agent-do).
+
+install_py_wrapper() {
+    local repo_hook_rel="$1"  # e.g. "hooks/agent-do-prompt-router.py"
+    local installed="$2"      # e.g. "$CLAUDE_HOOKS_DIR/agent-do-prompt-router.py"
+    local hook_name
+    hook_name=$(basename "$installed")
+    cat > "$installed" <<WRAPPER
+#!/usr/bin/env python3
+# agent-do hook wrapper v$WRAPPER_VERSION (managed by install.sh; do not edit).
+# Delegates to the canonical hook under the agent-do repo so that future
+# \`git pull\` updates flow through without re-running install.sh.
+import os
+import runpy
+import sys
+from pathlib import Path
+
+
+def _resolve_repo():
+    env_root = os.environ.get("AGENT_DO_REPO")
+    if env_root:
+        candidate = Path(env_root).expanduser()
+        if candidate.is_dir():
+            return candidate
+    breadcrumb = Path.home() / ".agent-do" / "install-path"
+    if breadcrumb.is_file():
+        try:
+            candidate = Path(breadcrumb.read_text().strip()).expanduser()
+            if candidate.is_dir():
+                return candidate
+        except OSError:
+            pass
+    return None
+
+
+def main():
+    repo = _resolve_repo()
+    if repo is None:
+        sys.stderr.write(
+            "[$hook_name wrapper] could not resolve agent-do repo; "
+            "set AGENT_DO_REPO or run install.sh\\n"
+        )
+        return
+    hook = repo / "$repo_hook_rel"
+    if not hook.is_file():
+        sys.stderr.write(f"[$hook_name wrapper] canonical hook missing: {hook}\\n")
+        return
+    sys.path.insert(0, str(repo / "lib"))
+    runpy.run_path(str(hook), run_name="__main__")
+
+
+if __name__ == "__main__":
+    main()
+WRAPPER
+    chmod +x "$installed"
+}
+
+install_sh_wrapper() {
+    local repo_hook_rel="$1"
+    local installed="$2"
+    local hook_name
+    hook_name=$(basename "$installed")
+    cat > "$installed" <<WRAPPER
+#!/usr/bin/env bash
+# agent-do hook wrapper v$WRAPPER_VERSION (managed by install.sh; do not edit).
+# Delegates to the canonical hook under the agent-do repo so that future
+# \`git pull\` updates flow through without re-running install.sh.
+set -uo pipefail
+repo="\${AGENT_DO_REPO:-\$(cat "\$HOME/.agent-do/install-path" 2>/dev/null)}"
+if [ -z "\$repo" ] || [ ! -d "\$repo" ]; then
+    echo "[$hook_name wrapper] could not resolve agent-do repo; set AGENT_DO_REPO or run install.sh" >&2
+    exit 0
+fi
+canonical="\$repo/$repo_hook_rel"
+if [ ! -x "\$canonical" ]; then
+    echo "[$hook_name wrapper] canonical hook missing or not executable: \$canonical" >&2
+    exit 0
+fi
+exec "\$canonical" "\$@"
+WRAPPER
+    chmod +x "$installed"
+}
+
+# The Antigravity CLI hook: its wrapper under agent-do's own home, and
+# agent-do's record of where the CLI keeps its state. Returns 1 when the hook
+# is not in this checkout. Called by the full install (step 3d) and by
+# --antigravity-only.
+install_antigravity_wrapper() {
+    step "Installing the Antigravity CLI hook (wrapper-based)"
+    ANTIGRAVITY_HOOK_REL="hooks/antigravity/$ANTIGRAVITY_HOOK_NAME"
+    if [ -f "$REPO_DIR/$ANTIGRAVITY_HOOK_REL" ]; then
+        mkdir -p "$ANTIGRAVITY_HOOKS_DIR"
+        install_py_wrapper "$ANTIGRAVITY_HOOK_REL" "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
+        info "Installed Antigravity wrapper: $ANTIGRAVITY_HOOK_NAME → $ANTIGRAVITY_HOOK_REL"
+        # agent-do's own record of where the CLI keeps its state. A hook's bind
+        # is taken only from a process holding that directory's presence lock
+        # for the conversation. This writes nothing of Antigravity's.
+        if trust_output=$(antigravity_hooks_register trust); then
+            printf '%s\n' "$trust_output" | report_antigravity_status
+        else
+            warn "Could not write the Antigravity trust record under $AGENT_DO_HOME/manna"
+            antigravity_trouble="yes"
+        fi
+    else
+        err "Antigravity hook source not found: $REPO_DIR/$ANTIGRAVITY_HOOK_REL"
+        return 1
+    fi
+}
+
+# The registration of the Antigravity hook in hooks.json (or the entry,
+# printed), the bridge migration when asked for, and what is in place
+# afterwards. Called by the full install (step 9d) and by --antigravity-only.
+configure_antigravity_hooks() {
+    step "Antigravity hooks.json configuration"
+    ANTIGRAVITY_DISPLAY="$(display_path "$ANTIGRAVITY_HOOKS_JSON")"
+
+    print_antigravity_snippet() {
+        echo ""
+        echo "Add this entry to $ANTIGRAVITY_DISPLAY (a JSON object of named hooks;"
+        echo "keep every entry already there):"
+        echo ""
+        antigravity_hooks_register print
+        echo ""
+    }
+
+    do_register_antigravity="$REGISTER_HOOKS"
+    if [ "$do_register_antigravity" = "ask" ]; then
+        if [ -t 0 ]; then
+            read -rp "Register the agent-do hook in $ANTIGRAVITY_DISPLAY? [y/N] " answer || answer=""
+            if [[ "$answer" =~ ^[Yy] ]]; then do_register_antigravity="yes"; else do_register_antigravity="no"; fi
+        else
+            do_register_antigravity="no"
+            info "Non-interactive shell — not touching $ANTIGRAVITY_DISPLAY (use --register-hooks)"
+        fi
+    fi
+
+    if [ "$do_register_antigravity" = "yes" ]; then
+        if merge_output=$(antigravity_hooks_register apply); then
+            printf '%s\n' "$merge_output" | report_settings_merge
+            antigravity_registered="yes"
+        else
+            err "Could not register the hook automatically — falling back to the entry"
+            antigravity_trouble="yes"
+            print_antigravity_snippet
+        fi
+    else
+        print_antigravity_snippet
+    fi
+
+    # The one migration step, and only when asked for by name: the older
+    # bridge entry is switched off, never deleted, and only beside a
+    # registration that just succeeded. What it also did that agent-do does
+    # not take over (a user's personal hooks) is printed, not dropped silently.
+    if [ "$RETIRE_ANTIGRAVITY_LEGACY" = "yes" ]; then
+        if [ "${antigravity_registered:-no}" = "yes" ]; then
+            if retire_output=$(antigravity_hooks_register retire-legacy); then
+                printf '%s\n' "$retire_output" | report_antigravity_status
+            else
+                err "Could not switch off the legacy bridge entry in $ANTIGRAVITY_DISPLAY; nothing was changed"
+                antigravity_trouble="yes"
+            fi
+        else
+            warn "--antigravity-retire-legacy does nothing without a registration: add --register-hooks"
+        fi
+    fi
+
+    # What is actually in place now, whichever path ran. Registering a hook
+    # signs nobody in and starts no session: agy uses its own sign-in.
+    antigravity_hooks_register status | report_antigravity_status
+    antigravity_hooks_register trust-status | report_antigravity_status
+    info "Check inside agy with /hooks; a session started before the hook was registered stays unbound until it is restarted or resumed"
+    info "agent-do identifies an Antigravity session only when its commands run outside agy's terminal sandbox; see docs/LAUNCH-IDENTITY.md"
 }
 
 # ─── Uninstall ───────────────────────────────────────────────────────────────
@@ -529,6 +751,29 @@ if [ "${1:-}" = "--uninstall" ]; then
     uninstall
 fi
 
+# ─── Antigravity only ────────────────────────────────────────────────────────
+#
+# The Antigravity part of the install below, by the same two functions, and
+# nothing else: no symlink, breadcrumb or index, no Claude, Codex or Cursor
+# file, no package and no build. The wrapper it writes runs the checkout that
+# ~/.agent-do/install-path names, which only a full install writes, so that
+# must already name this one. Exits 1 when a step did not do what was asked.
+if [ "$ANTIGRAVITY_ONLY" = "yes" ]; then
+    echo -e "${BOLD}agent-do installer: the Antigravity CLI hook only${NC}"
+    echo "Repo: $REPO_DIR"
+    if [ "$(cat "$AGENT_DO_HOME/install-path" 2>/dev/null)" != "$REPO_DIR" ]; then
+        err "$AGENT_DO_HOME/install-path does not name this checkout ($REPO_DIR); the wrapper runs the checkout it names. Run the full ./install.sh from here first"
+        exit 1
+    fi
+    install_antigravity_wrapper || exit 1
+    configure_antigravity_hooks
+    if [ "$antigravity_trouble" = "yes" ]; then
+        err "The Antigravity hook is not fully in place; see above"
+        exit 1
+    fi
+    exit 0
+fi
+
 # ─── Install ─────────────────────────────────────────────────────────────────
 
 echo -e "${BOLD}agent-do installer${NC}"
@@ -585,91 +830,6 @@ info "Generated $FACTORY_INDEX_PATH from registry.yaml"
 # The canonical hook files stay in `hooks/` (Claude defaults) and
 # `hooks/codex/` (Codex-specific variants). install.sh writes the
 # corresponding wrapper at the installed path.
-
-WRAPPER_VERSION="2"
-# v2: hooks restructured into hooks/claude/ + hooks/codex/ symmetric dirs.
-#     Auto-commit removed from the bundle (it's git automation, not agent-do).
-
-install_py_wrapper() {
-    local repo_hook_rel="$1"  # e.g. "hooks/agent-do-prompt-router.py"
-    local installed="$2"      # e.g. "$CLAUDE_HOOKS_DIR/agent-do-prompt-router.py"
-    local hook_name
-    hook_name=$(basename "$installed")
-    cat > "$installed" <<WRAPPER
-#!/usr/bin/env python3
-# agent-do hook wrapper v$WRAPPER_VERSION (managed by install.sh; do not edit).
-# Delegates to the canonical hook under the agent-do repo so that future
-# \`git pull\` updates flow through without re-running install.sh.
-import os
-import runpy
-import sys
-from pathlib import Path
-
-
-def _resolve_repo():
-    env_root = os.environ.get("AGENT_DO_REPO")
-    if env_root:
-        candidate = Path(env_root).expanduser()
-        if candidate.is_dir():
-            return candidate
-    breadcrumb = Path.home() / ".agent-do" / "install-path"
-    if breadcrumb.is_file():
-        try:
-            candidate = Path(breadcrumb.read_text().strip()).expanduser()
-            if candidate.is_dir():
-                return candidate
-        except OSError:
-            pass
-    return None
-
-
-def main():
-    repo = _resolve_repo()
-    if repo is None:
-        sys.stderr.write(
-            "[$hook_name wrapper] could not resolve agent-do repo; "
-            "set AGENT_DO_REPO or run install.sh\\n"
-        )
-        return
-    hook = repo / "$repo_hook_rel"
-    if not hook.is_file():
-        sys.stderr.write(f"[$hook_name wrapper] canonical hook missing: {hook}\\n")
-        return
-    sys.path.insert(0, str(repo / "lib"))
-    runpy.run_path(str(hook), run_name="__main__")
-
-
-if __name__ == "__main__":
-    main()
-WRAPPER
-    chmod +x "$installed"
-}
-
-install_sh_wrapper() {
-    local repo_hook_rel="$1"
-    local installed="$2"
-    local hook_name
-    hook_name=$(basename "$installed")
-    cat > "$installed" <<WRAPPER
-#!/usr/bin/env bash
-# agent-do hook wrapper v$WRAPPER_VERSION (managed by install.sh; do not edit).
-# Delegates to the canonical hook under the agent-do repo so that future
-# \`git pull\` updates flow through without re-running install.sh.
-set -uo pipefail
-repo="\${AGENT_DO_REPO:-\$(cat "\$HOME/.agent-do/install-path" 2>/dev/null)}"
-if [ -z "\$repo" ] || [ ! -d "\$repo" ]; then
-    echo "[$hook_name wrapper] could not resolve agent-do repo; set AGENT_DO_REPO or run install.sh" >&2
-    exit 0
-fi
-canonical="\$repo/$repo_hook_rel"
-if [ ! -x "\$canonical" ]; then
-    echo "[$hook_name wrapper] canonical hook missing or not executable: \$canonical" >&2
-    exit 0
-fi
-exec "\$canonical" "\$@"
-WRAPPER
-    chmod +x "$installed"
-}
 
 step "Installing Claude Code hooks (wrapper-based)"
 mkdir -p "$CLAUDE_HOOKS_DIR"
@@ -871,24 +1031,7 @@ case "$INSTALL_ANTIGRAVITY" in
 esac
 
 if [ "$should_install_antigravity" = "yes" ]; then
-    step "Installing the Antigravity CLI hook (wrapper-based)"
-    ANTIGRAVITY_HOOK_REL="hooks/antigravity/$ANTIGRAVITY_HOOK_NAME"
-    if [ -f "$REPO_DIR/$ANTIGRAVITY_HOOK_REL" ]; then
-        mkdir -p "$ANTIGRAVITY_HOOKS_DIR"
-        install_py_wrapper "$ANTIGRAVITY_HOOK_REL" "$ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
-        info "Installed Antigravity wrapper: $ANTIGRAVITY_HOOK_NAME → $ANTIGRAVITY_HOOK_REL"
-        # agent-do's own record of where the CLI keeps its state. A hook's bind
-        # is taken only from a process holding that directory's presence lock
-        # for the conversation. This writes nothing of Antigravity's.
-        if trust_output=$(antigravity_hooks_register trust); then
-            printf '%s\n' "$trust_output" | report_antigravity_status
-        else
-            warn "Could not write the Antigravity trust record under $AGENT_DO_HOME/manna"
-        fi
-    else
-        err "Antigravity hook source not found: $REPO_DIR/$ANTIGRAVITY_HOOK_REL"
-        should_install_antigravity="no"
-    fi
+    install_antigravity_wrapper || should_install_antigravity="no"
 else
     info "Skipped Antigravity install (use --antigravity to force, or install agy first)"
 fi
@@ -1056,47 +1199,7 @@ fi
 # app and IDE, so the installer adds one named entry and leaves the rest.
 antigravity_registered="no"
 if [ "$should_install_antigravity" = "yes" ]; then
-    step "Antigravity hooks.json configuration"
-    ANTIGRAVITY_DISPLAY="$(display_path "$ANTIGRAVITY_HOOKS_JSON")"
-
-    print_antigravity_snippet() {
-        echo ""
-        echo "Add this entry to $ANTIGRAVITY_DISPLAY (a JSON object of named hooks;"
-        echo "keep every entry already there):"
-        echo ""
-        antigravity_hooks_register print
-        echo ""
-    }
-
-    do_register_antigravity="$REGISTER_HOOKS"
-    if [ "$do_register_antigravity" = "ask" ]; then
-        if [ -t 0 ]; then
-            read -rp "Register the agent-do hook in $ANTIGRAVITY_DISPLAY? [y/N] " answer || answer=""
-            if [[ "$answer" =~ ^[Yy] ]]; then do_register_antigravity="yes"; else do_register_antigravity="no"; fi
-        else
-            do_register_antigravity="no"
-            info "Non-interactive shell — not touching $ANTIGRAVITY_DISPLAY (use --register-hooks)"
-        fi
-    fi
-
-    if [ "$do_register_antigravity" = "yes" ]; then
-        if merge_output=$(antigravity_hooks_register apply); then
-            printf '%s\n' "$merge_output" | report_settings_merge
-            antigravity_registered="yes"
-        else
-            err "Could not register the hook automatically — falling back to the entry"
-            print_antigravity_snippet
-        fi
-    else
-        print_antigravity_snippet
-    fi
-
-    # What is actually in place now, whichever path ran. Registering a hook
-    # signs nobody in and starts no session: agy uses its own sign-in.
-    antigravity_hooks_register status | report_antigravity_status
-    antigravity_hooks_register trust-status | report_antigravity_status
-    info "Check inside agy with /hooks; a session started before the hook was registered stays unbound until it is restarted or resumed"
-    info "agent-do identifies an Antigravity session only when its commands run outside agy's terminal sandbox; see docs/LAUNCH-IDENTITY.md"
+    configure_antigravity_hooks
 fi
 
 # 10. Print CLAUDE.md snippet

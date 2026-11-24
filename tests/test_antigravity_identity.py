@@ -2559,6 +2559,14 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         base = {k: v for k, v in os.environ.items() if k not in fx.THREAD_ENV_KEYS and k not in CONTRACT_CLEAR}
+        # This suite is about the identity the hook gives a session. What a
+        # bound session gets after that (agent-do's own hooks, Holy's pane
+        # state) is tests/test_antigravity_lifecycle.py's, and is switched off
+        # here: the replies below stay the neutral ones, and a stand-in bound
+        # by this suite can never write a pane of whoever is running it.
+        base["AGENT_DO_ANTIGRAVITY_LIFECYCLE"] = "off"
+        for name in ("TMUX", "TMUX_PANE"):
+            base.pop(name, None)
         base["AGENT_DO_HOME"] = str(root / "home")
         base["AGENT_DO_TELEMETRY_SUPPRESS"] = "1"
         base["AGENT_DO_HOOK_AI"] = "off"
