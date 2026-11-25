@@ -2986,7 +2986,7 @@ def test_canonical_migration_reconciliation(tmp: Path, base: dict[str, str]) -> 
     agent_file.write_text(json.dumps(rows))
     coord_json(['project', 'migrate', '--operation', 'reconcile'], cwd=project, env=b)
     canonical = project / '.git/agent-do/coord-canonical'
-    require(json.loads((canonical/'agents.json').read_text())['agents'][agent]['checkout']['root'] == str(right), 'newest presence keeps its checkout')
+    require(json.loads((canonical/'agents.json').read_text())['agents'][agent]['checkout']['root'] == str(right.resolve()), 'newest presence keeps its checkout')
     require(json.loads((canonical/'focus.json').read_text())['focus'][agent]['goal'] == 'new focus', 'newest focus wins')
     require(json.loads((canonical/'pulse.json').read_text())['pulse'][agent]['detail'] == 'new', 'newest pulse wins')
     sessions = json.loads((canonical/'sessions.json').read_text())
@@ -3062,7 +3062,7 @@ def test_canonical_board_guards(tmp: Path, base: dict[str,str]) -> None:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
+        tmp_path = Path(tmp).resolve()
         fake_home = tmp_path / "home"
         fake_home.mkdir()
         env_base = dict(os.environ)

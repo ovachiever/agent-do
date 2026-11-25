@@ -381,7 +381,9 @@ def observer_cannot_renew_departed(estate: fx.Estate, other: fx.Session, base: d
     try:
         departed = fx.Session(base, "departed-lead", anchor=proc)
         departed.env.pop("AGENT_DO_COORD_SESSION", None)
-        agent_id = fx.coord_json(["touch"], cwd=estate.primary, env=departed.env)["agent_id"]
+        seeded = fx.coord_json(["touch"], cwd=estate.primary, env=departed.env)
+        departed.env["AGENT_DO_COORD_SESSION"] = seeded["agent"]["session"]
+        agent_id = seeded["agent_id"]
         before = record(estate, agent_id)
         proc.terminate(); proc.wait()
         for command in (["whoami"], ["peers", "--all"], ["touch"], ["interrupts", "--mark-seen"]):
