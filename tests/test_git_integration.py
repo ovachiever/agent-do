@@ -47,6 +47,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import weakref
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,7 @@ THREAD_ENV_KEYS = [
     "CLAUDE_THREAD_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_AGENT_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "AGENT_DO_COORD_SESSION",
     "AGENT_DO_COORD_PID",
     "AGENT_DO_COORD_PID_START",
@@ -153,17 +155,33 @@ def lstart(pid: int) -> str:
 class Session:
     """A pinned identity on a pipe, anchored (for coord liveness) to a process the fixture owns."""
 
-    def __init__(self, base: dict[str, str], name: str, *, anchor: subprocess.Popen | None = None) -> None:
+    def __init__(self, base: dict[str, str], name: str, *, anchor: subprocess.Popen | None = None, named: bool = True) -> None:
         self.name = name
+        if not named and anchor is None:
+            # First contact must not name an unregistered protected-pin row.
+            # Outside a protected runtime, Coord mints by process anchor instead
+            # of proof, so each unnamed fixture needs its own live anchor too.
+            anchor = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            weakref.finalize(self, self._end_anchor, anchor)
         self.anchor = anchor
         env = dict(base)
         env["MANNA_SESSION_ID"] = name
         env["MANNA_SESSION_TOKEN"] = f"{name}-token-" + "x" * 40
-        env["AGENT_DO_COORD_SESSION"] = name
+        if named:
+            env["AGENT_DO_COORD_SESSION"] = name
+        else:
+            env.pop("AGENT_DO_COORD_SESSION", None)
         pid = anchor.pid if anchor else os.getpid()
         env["AGENT_DO_COORD_PID"] = str(pid)
         env["AGENT_DO_COORD_PID_START"] = lstart(pid)
         self.env = env
+
+    @staticmethod
+    def _end_anchor(anchor: subprocess.Popen) -> None:
+        if anchor.poll() is None:
+            anchor.terminate()
+        anchor.wait()
 
     def proof(self, cwd: Path) -> str:
         return manna_json(["identity"], cwd=cwd, env=self.env)["proof"]
@@ -198,8 +216,8 @@ class Estate:
         os.chmod(self.primary / "ci.sh", 0o755)
         git(self.primary, "add", ".")
         git(self.primary, "commit", "-qm", "chore: initial")
-        self.lead = Session(base, "lead-session")
-        self.integrator = Session(base, "integrator-session")
+        self.lead = Session(base, "lead-session", named=False)
+        self.integrator = Session(base, "integrator-session", named=False)
         init = manna(["init"], cwd=self.primary, env=self.lead.env)
         require(init.returncode == 0, f"manna init failed: {init.stderr or init.stdout}")
         git(self.primary, "add", ".manna", ".handoff")
@@ -293,7 +311,7 @@ def drops_for(estate: Estate, session: Session, item: str) -> list[dict]:
 def test_config_states(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "config", base, enable=False)
     item = estate.create("config gate")
-    worker = Session(base, "worker-config")
+    worker = Session(base, "worker-config", named=False)
     estate.claim(item, worker)
     primary = estate.primary
 
@@ -355,7 +373,7 @@ def test_canonical_board_and_workspace(root: Path, base: dict[str, str]) -> None
     estate = Estate(root, "canonical", base)
     item = estate.create("canonical board across worktrees")
     unclaimed_item = estate.create("unclaimed")
-    worker = Session(base, "worker-canon")
+    worker = Session(base, "worker-canon", named=False)
     claimed = estate.claim(item, worker)
     primary = estate.primary
 
@@ -415,7 +433,7 @@ def test_canonical_board_and_workspace(root: Path, base: dict[str, str]) -> None
 
 def test_project_local_allocation(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "local-placement", base)
-    worker = Session(base, "worker-placement")
+    worker = Session(base, "worker-placement", named=False)
     primary = estate.primary
     siblings = set(root.iterdir())
     storage = primary / ".dev/worktrees"
@@ -448,7 +466,7 @@ def test_project_local_allocation(root: Path, base: dict[str, str]) -> None:
 def test_recorded_and_configured_paths(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "legacy-placement", base)
     primary = estate.primary
-    worker = Session(base, "worker-legacy-placement")
+    worker = Session(base, "worker-legacy-placement", named=False)
     workspace_root = root / "configured-workers"
     legacy_candidate = root / "legacy-placement-integration"
     configured = integ_json([
@@ -505,7 +523,7 @@ def test_recorded_and_configured_paths(root: Path, base: dict[str, str]) -> None
 def test_submit_land_replay(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "land", base)
     item = estate.create("land a fast-forward")
-    worker = Session(base, "worker-land")
+    worker = Session(base, "worker-land", named=False)
     estate.claim(item, worker)
     primary = estate.primary
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
@@ -553,8 +571,8 @@ def test_stale_base_and_competing_submissions(root: Path, base: dict[str, str]) 
     estate = Estate(root, "stale", base)
     item_a = estate.create("stale base A")
     item_b = estate.create("stale base B")
-    worker_a = Session(base, "worker-stale-a")
-    worker_b = Session(base, "worker-stale-b")
+    worker_a = Session(base, "worker-stale-a", named=False)
+    worker_b = Session(base, "worker-stale-b", named=False)
     estate.claim(item_a, worker_a)
     estate.claim(item_b, worker_b)
     primary = estate.primary
@@ -594,7 +612,7 @@ def test_stale_base_and_competing_submissions(root: Path, base: dict[str, str]) 
 def test_conflict_routes_action_drop(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "conflict", base)
     item = estate.create("conflicting change")
-    worker = Session(base, "worker-conflict")
+    worker = Session(base, "worker-conflict", named=False)
     estate.claim(item, worker)
     primary = estate.primary
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
@@ -640,7 +658,7 @@ def test_conflict_routes_action_drop(root: Path, base: dict[str, str]) -> None:
 def test_failed_checks(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "checks", base)
     item = estate.create("failing checks")
-    worker = Session(base, "worker-checks")
+    worker = Session(base, "worker-checks", named=False)
     estate.claim(item, worker)
     primary = estate.primary
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
@@ -667,7 +685,7 @@ def test_failed_checks(root: Path, base: dict[str, str]) -> None:
 def test_dirty_target_checkout(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "dirty", base)
     item = estate.create("dirty primary")
-    worker = Session(base, "worker-dirty")
+    worker = Session(base, "worker-dirty", named=False)
     estate.claim(item, worker)
     primary = estate.primary
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
@@ -703,7 +721,7 @@ def test_interruptions(root: Path, base: dict[str, str]) -> None:
     items = {}
     for key in ("before", "after", "moved"):
         items[key] = estate.create(f"interrupted {key}")
-        workers[key] = Session(base, f"worker-int-{key}")
+        workers[key] = Session(base, f"worker-int-{key}", named=False)
         estate.claim(items[key], workers[key])
     spaces = {key: Path(estate.workspace(items[key], workers[key])["workspace"]["path"]) for key in items}
 
@@ -768,7 +786,7 @@ def test_interruptions(root: Path, base: dict[str, str]) -> None:
 def test_authority_and_config_change(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "authority", base)
     item = estate.create("authority change")
-    worker = Session(base, "worker-auth")
+    worker = Session(base, "worker-auth", named=False)
     estate.claim(item, worker)
     primary = estate.primary
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
@@ -798,8 +816,8 @@ def test_authority_and_config_change(root: Path, base: dict[str, str]) -> None:
 
     # Reassignment: a submission from a superseded claim is never forwarded.
     item2 = estate.create("reassigned")
-    worker_a = Session(base, "worker-reassign-a")
-    worker_b = Session(base, "worker-reassign-b")
+    worker_a = Session(base, "worker-reassign-a", named=False)
+    worker_b = Session(base, "worker-reassign-b", named=False)
     estate.claim(item2, worker_a)
     ws2 = Path(estate.workspace(item2, worker_a)["workspace"]["path"])
     first = commit(ws2, item2, "src/reassign.txt", "a\n", "feat: by a")
@@ -820,7 +838,7 @@ def test_authority_and_config_change(root: Path, base: dict[str, str]) -> None:
 
     # Closure before landing: a done item is not landed automatically.
     item3 = estate.create("closed before landing")
-    worker_c = Session(base, "worker-closed")
+    worker_c = Session(base, "worker-closed", named=False)
     estate.claim(item3, worker_c)
     ws3 = Path(estate.workspace(item3, worker_c)["workspace"]["path"])
     commit(ws3, item3, "src/closed.txt", "c\n", "feat: closed")
@@ -857,7 +875,7 @@ def test_managed_replacement(root: Path, base: dict[str, str]) -> None:
 def _managed_replacement(estate: Estate, item: str, base: dict[str, str], anchor_a: subprocess.Popen) -> None:
     primary = estate.primary
     lead = estate.lead
-    worker_a = Session(base, "worker-managed-a", anchor=anchor_a)
+    worker_a = Session(base, "worker-managed-a", anchor=anchor_a, named=False)
     estate.claim(item, worker_a)
     registered_a = estate.workspace(item, worker_a)
     ws_a = Path(registered_a["workspace"]["path"])
@@ -883,7 +901,7 @@ def _managed_replacement(estate: Estate, item: str, base: dict[str, str], anchor
     stale_late = integ(["submit", item, "--json"], cwd=ws_a, env=worker_a.env)
     require(stale_late.returncode == 1 and "only the live claimant" in json.loads(stale_late.stdout)["error"], "the dead worker's identity can no longer submit")
 
-    worker_b = Session(base, "worker-managed-b")
+    worker_b = Session(base, "worker-managed-b", named=False)
     estate.claim(item, worker_b)
     inherited = estate.workspace(item, worker_b)
     ws_b = Path(inherited["workspace"]["path"])
@@ -954,7 +972,7 @@ def test_policy_changes_during_checks(root: Path, base: dict[str, str]) -> None:
     # reviewed engine landed and reported success; the candidate must instead be
     # revalidated under the policy now in force, which fails it.
     item = estate.create("policy rewritten to false during checks")
-    worker = Session(base, "worker-policy-a")
+    worker = Session(base, "worker-policy-a", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/feature.txt", "feature\n", "feat: probe")
@@ -981,7 +999,7 @@ def test_policy_changes_during_checks(root: Path, base: dict[str, str]) -> None:
     # the candidate is revalidated under it and lands only when the live policy
     # equals the tested one.
     item_b = estate.create("policy edited once during checks")
-    worker_b = Session(base, "worker-policy-b")
+    worker_b = Session(base, "worker-policy-b", named=False)
     estate.claim(item_b, worker_b)
     ws_b = Path(estate.workspace(item_b, worker_b)["workspace"]["path"])
     source_b = commit(ws_b, item_b, "src/b.txt", "b\n", "feat: b")
@@ -1001,7 +1019,7 @@ def test_policy_changes_during_checks(root: Path, base: dict[str, str]) -> None:
     # the second change blocks (retryable). The operator settles the policy and
     # the retained entry lands.
     item_c = estate.create("policy moving during validation")
-    worker_c = Session(base, "worker-policy-c")
+    worker_c = Session(base, "worker-policy-c", named=False)
     estate.claim(item_c, worker_c)
     ws_c = Path(estate.workspace(item_c, worker_c)["workspace"]["path"])
     source_c = commit(ws_c, item_c, "src/c.txt", "c\n", "feat: c")
@@ -1030,7 +1048,7 @@ def test_recovery_revalidates_policy_and_assignment(root: Path, base: dict[str, 
     # update: the reviewed engine re-landed the old candidate. Now the intent is
     # voided, the entry requeued, and the next run validates under the new policy.
     item = estate.create("policy changed during recovery")
-    worker = Session(base, "worker-rec-a")
+    worker = Session(base, "worker-rec-a", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/feature.txt", "feature\n", "feat: a")
@@ -1056,8 +1074,8 @@ def test_recovery_revalidates_policy_and_assignment(root: Path, base: dict[str, 
 
     # (b) The assignment moved while a landing sat interrupted: voided and blocked, never landed.
     item_b = estate.create("reassigned during recovery")
-    worker_a = Session(base, "worker-rec-b1")
-    worker_b = Session(base, "worker-rec-b2")
+    worker_a = Session(base, "worker-rec-b1", named=False)
+    worker_b = Session(base, "worker-rec-b2", named=False)
     estate.claim(item_b, worker_a)
     ws_b = Path(estate.workspace(item_b, worker_a)["workspace"]["path"])
     source_b = commit(ws_b, item_b, "src/b.txt", "b\n", "feat: b")
@@ -1075,7 +1093,7 @@ def test_recovery_revalidates_policy_and_assignment(root: Path, base: dict[str, 
     # (c) The policy changed after the ref had already advanced: the record is
     # finished (never a second landing) and the change is stated in it.
     item_c = estate.create("policy changed after the ref update")
-    worker_c = Session(base, "worker-rec-c")
+    worker_c = Session(base, "worker-rec-c", named=False)
     estate.claim(item_c, worker_c)
     ws_c = Path(estate.workspace(item_c, worker_c)["workspace"]["path"])
     commit(ws_c, item_c, "src/c.txt", "c\n", "feat: c")
@@ -1098,7 +1116,7 @@ def test_recovery_revalidates_policy_and_assignment(root: Path, base: dict[str, 
 
     # (d) An intent from the reviewed version (no tested policy recorded) fails closed.
     item_d = estate.create("legacy intent")
-    worker_d = Session(base, "worker-rec-d")
+    worker_d = Session(base, "worker-rec-d", named=False)
     estate.claim(item_d, worker_d)
     ws_d = Path(estate.workspace(item_d, worker_d)["workspace"]["path"])
     source_d = commit(ws_d, item_d, "src/d.txt", "d\n", "feat: d")
@@ -1127,7 +1145,7 @@ def test_candidate_tree_integrity(root: Path, base: dict[str, str]) -> None:
     ]
     for name, check, content, broken_field in cases:
         item = estate.create(f"candidate {name} by a check")
-        worker = Session(base, f"worker-tree-{name}")
+        worker = Session(base, f"worker-tree-{name}", named=False)
         estate.claim(item, worker)
         ws = Path(estate.workspace(item, worker)["workspace"]["path"])
         source = commit(ws, item, "src/feature.txt", content, f"feat: {name}")
@@ -1158,7 +1176,7 @@ def test_candidate_tree_integrity(root: Path, base: dict[str, str]) -> None:
 
     # Untracked build output is outside the landed tree: reported, allowed.
     item = estate.create("untracked build output")
-    worker = Session(base, "worker-tree-untracked")
+    worker = Session(base, "worker-tree-untracked", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/built.txt", "built\n", "feat: built")
@@ -1177,7 +1195,7 @@ def test_landing_tail_recovery(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "tail", base)
     primary = estate.primary
     item = estate.create("crash after the landed row")
-    worker = Session(base, "worker-tail")
+    worker = Session(base, "worker-tail", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/tail.txt", "tail\n", "feat: tail")
@@ -1216,7 +1234,7 @@ def test_candidate_ownership(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "owner", base)
     primary = estate.primary
     item = estate.create("foreign candidate tree")
-    worker = Session(base, "worker-owner")
+    worker = Session(base, "worker-owner", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/owner.txt", "owner\n", "feat: owner")
@@ -1249,8 +1267,8 @@ def test_assignment_rechecked_before_landing(root: Path, base: dict[str, str]) -
     estate = Estate(root, "fresh", base)
     primary = estate.primary
     item = estate.create("reassigned while the checks ran")
-    worker_a = Session(base, "worker-fresh-a")
-    worker_b = Session(base, "worker-fresh-b")
+    worker_a = Session(base, "worker-fresh-a", named=False)
+    worker_b = Session(base, "worker-fresh-b", named=False)
     estate.claim(item, worker_a)
     ws = Path(estate.workspace(item, worker_a)["workspace"]["path"])
     source = commit(ws, item, "src/fresh.txt", "fresh\n", "feat: fresh")
@@ -1276,20 +1294,28 @@ def test_check_environment(root: Path, base: dict[str, str]) -> None:
     """The check runs the candidate's own scripts: the integrator's identity and credentials are withheld from it."""
     estate = Estate(root, "env", base)
     item = estate.create("check environment")
-    worker = Session(base, "worker-env")
+    worker = Session(base, "worker-env", named=False)
     estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/env.txt", "env\n", "feat: env")
     probe = (
         'test -z "$MANNA_SESSION_TOKEN" && test -z "$MANNA_SESSION_ID" && test "$MANNA_OPERATOR" = 0 && test -z "$FIXTURE_API_KEY" '
+        '&& test -z "$CLAUDE_SESSION_ID" && test -z "$CLAUDE_CODE_SESSION_ID" '
         '&& test -n "$AGENT_GIT_INTEGRATION_CANDIDATE" && test -n "$AGENT_GIT_INTEGRATION_POLICY" && test -n "$AGENT_DO_HOME" && sh ./ci.sh'
     )
     estate.enable(checks=[probe])
     estate.submit(item, worker, ws)
-    landed = estate.run_integrator(env=dict(estate.integrator.env, FIXTURE_API_KEY="leak-me"))["processed"][0]
+    withheld = {
+        "FIXTURE_API_KEY": "leak-me",
+        "CLAUDE_SESSION_ID": "integrator-hook-session",
+        "CLAUDE_CODE_SESSION_ID": "integrator-native-session",
+    }
+    landed = estate.run_integrator(env=estate.integrator.env | withheld)["processed"][0]
     require(landed["outcome"] == "landed" and landed["integrated_sha"] == source, f"the check saw no identity or secret and still had its own variables: {landed}")
     log = Path(estate.item_state(item)["entry"]["result"]["checks"][0]["log"]).read_text(encoding="utf-8")
-    require("withheld from the environment:" in log and "MANNA_SESSION_TOKEN" in log and "FIXTURE_API_KEY" in log and "leak-me" not in log, f"names withheld are logged, values never: {log}")
+    require("withheld from the environment:" in log and "MANNA_SESSION_TOKEN" in log
+            and all(name in log and value not in log for name, value in withheld.items()),
+            f"names withheld are logged, values never: {log}")
     print("  ok: checks run without the integrator's identity or credential-shaped variables")
 
 
@@ -1298,7 +1324,7 @@ def test_reclaim_voids_queued_submission(root: Path, base: dict[str, str]) -> No
     estate = Estate(root, "reclaim", base)
     primary = estate.primary
     item = estate.create("same worker reclaims")
-    worker = Session(base, "worker-reclaim")
+    worker = Session(base, "worker-reclaim", named=False)
     first = estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/feature.txt", "version A\n", "feat: A")
@@ -1332,7 +1358,7 @@ def test_reclaim_voids_queued_submission(root: Path, base: dict[str, str]) -> No
 
     # A submission recorded before claim binding existed (no claimed_at) fails closed.
     item_l = estate.create("legacy submission")
-    worker_l = Session(base, "worker-reclaim-legacy")
+    worker_l = Session(base, "worker-reclaim-legacy", named=False)
     estate.claim(item_l, worker_l)
     ws_l = Path(estate.workspace(item_l, worker_l)["workspace"]["path"])
     source_l = commit(ws_l, item_l, "src/legacy.txt", "legacy\n", "feat: legacy")
@@ -1364,7 +1390,7 @@ def test_reclaim_voids_interrupted_landing(root: Path, base: dict[str, str]) -> 
 
     # (a) Interrupted before the ref update, then released and reclaimed by the same worker.
     item = estate.create("reclaimed during recovery")
-    worker = Session(base, "worker-rr-a")
+    worker = Session(base, "worker-rr-a", named=False)
     first = estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/feature.txt", "version A\n", "feat: A")
@@ -1391,7 +1417,7 @@ def test_reclaim_voids_interrupted_landing(root: Path, base: dict[str, str]) -> 
     # (b) Interrupted after the ref update, then released and reclaimed: the
     # record is finished, never a second landing, and it says the assignment changed.
     item_b = estate.create("reclaimed after the ref update")
-    worker_b = Session(base, "worker-rr-b")
+    worker_b = Session(base, "worker-rr-b", named=False)
     estate.claim(item_b, worker_b)
     ws_b = Path(estate.workspace(item_b, worker_b)["workspace"]["path"])
     commit(ws_b, item_b, "src/b.txt", "b\n", "feat: b")
@@ -1412,7 +1438,7 @@ def test_reclaim_voids_interrupted_landing(root: Path, base: dict[str, str]) -> 
     # (c) An intent without a claim binding (written before binding existed) is
     # voided, never re-landed; the next run judges the submission afresh.
     item_c = estate.create("legacy intent without claim binding")
-    worker_c = Session(base, "worker-rr-c")
+    worker_c = Session(base, "worker-rr-c", named=False)
     estate.claim(item_c, worker_c)
     ws_c = Path(estate.workspace(item_c, worker_c)["workspace"]["path"])
     source_c = commit(ws_c, item_c, "src/c.txt", "c\n", "feat: c")
@@ -1436,7 +1462,7 @@ def test_work_order_binding(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "workorder", base)
     primary = estate.primary
     item = estate.create("work order resealed")
-    worker = Session(base, "worker-wo")
+    worker = Session(base, "worker-wo", named=False)
     row = estate.claim(item, worker)
     ws = Path(estate.workspace(item, worker)["workspace"]["path"])
     source = commit(ws, item, "src/feature.txt", "feature\n", "feat: wo")
@@ -1464,7 +1490,7 @@ def test_work_order_binding(root: Path, base: dict[str, str]) -> None:
 
     # Resealed while the checks ran: caught immediately before the ref update.
     item_b = estate.create("work order resealed during the checks")
-    worker_b = Session(base, "worker-wo-b")
+    worker_b = Session(base, "worker-wo-b", named=False)
     row_b = estate.claim(item_b, worker_b)
     ws_b = Path(estate.workspace(item_b, worker_b)["workspace"]["path"])
     commit(ws_b, item_b, "src/b.txt", "b\n", "feat: b")

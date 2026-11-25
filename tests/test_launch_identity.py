@@ -141,6 +141,92 @@ class LaunchIdentityTests(unittest.TestCase):
         self.assertEqual(report["pin"]["status"], "complete")
         self.assertEqual([v["name"] for v in report["leaks"]], ["CODEX_THREAD_ID"])
 
+    def test_claude_code_session_matches_hook_identity(self):
+        hook = self.run_json([MANNA, "identity", "--json"], {"CLAUDE_SESSION_ID": CHILD})
+        native = self.run_json([MANNA, "identity", "--json"], {"CLAUDE_CODE_SESSION_ID": CHILD})
+        self.assertEqual(native["session"], "claude-36cfe86c290c4a17")
+        self.assertEqual((native["session"], native["proof"]), (hook["session"], hook["proof"]))
+        self.assertEqual(native["identity_health"]["runtime_identity"],
+                         {"variable": "CLAUDE_CODE_SESSION_ID", "id": CHILD})
+        self.assertTrue(native["identity_health"]["ready"])
+        for variable in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDE_AGENT_ID"):
+            with self.subTest(higher_priority=variable):
+                earlier = self.run_json([MANNA, "identity", "--json"], {variable: PARENT})
+                both = self.run_json([MANNA, "identity", "--json"],
+                                     {variable: PARENT, "CLAUDE_CODE_SESSION_ID": CHILD})
+                self.assertEqual((both["session"], both["proof"]), (earlier["session"], earlier["proof"]))
+        for value in ("", "  "):
+            with self.subTest(empty=value):
+                refused = self.run_json([MANNA, "identity", "--json"],
+                                        {"CLAUDE_CODE_SESSION_ID": value}, expected=2)
+                self.assertFalse(refused["success"])
+
+    def test_thread_health_checks_native_session_when_hook_session_is_empty(self):
+        for thread_variable in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID"):
+            for hook_session in (None, "", "  ", CHILD, PARENT):
+                for native_session in (CHILD.upper(), PARENT):
+                    with self.subTest(thread=thread_variable, hook=hook_session, native=native_session):
+                        env = {thread_variable: CHILD, "CLAUDE_CODE_SESSION_ID": native_session}
+                        if hook_session is not None:
+                            env["CLAUDE_SESSION_ID"] = hook_session
+                        report = self.run_json([MANNA, "identity", "--json"], env)
+                        health = report["identity_health"]
+                        hook_present = bool(hook_session and hook_session.strip())
+                        session_variable = "CLAUDE_SESSION_ID" if hook_present else "CLAUDE_CODE_SESSION_ID"
+                        session_id = hook_session if hook_present else native_session
+                        mismatch = session_id.lower() != CHILD.lower()
+                        self.assertEqual(health["ready"], not mismatch)
+                        self.assertEqual(health["runtime_identity"], {"variable": thread_variable, "id": CHILD})
+                        self.assertEqual([issue["kind"] for issue in health["issues"]],
+                                         ["thread-session-mismatch"] if mismatch else [])
+                        if mismatch:
+                            self.assertEqual(health["issues"][0]["variables"], [thread_variable, session_variable])
+
+    def test_claude_code_session_claim_seal_status_and_close_across_aliases(self):
+        def manna(args, variable="CLAUDE_CODE_SESSION_ID"):
+            result = subprocess.run([str(MANNA), *args], cwd=self.project,
+                                    env=self.env | {variable: CHILD}, text=True,
+                                    capture_output=True, input="")
+            self.assertEqual(result.returncode, 0, (args, result.stdout, result.stderr))
+            return result.stdout
+
+        manna(["init"])
+        manna(["create", "Claude Code identity regression"])
+        row = self.run_json([MANNA, "state", "--json"])["all"][0]
+        item = row["id"]
+        manna(["claim", item])
+        status = manna(["status"])
+        self.assertIn("session_id: claude-36cfe86c290c4a17", status)
+        self.assertIn(item, status)
+        handoff = self.project / row["prompt"]
+        handoff.write_text(handoff.read_text() + "\nVerified through the native Claude session alias.\n")
+        manna(["handoff", "seal", item])
+        # A fresh process carrying the hook alias must hold the same proof.
+        manna(["done", item], "CLAUDE_SESSION_ID")
+        self.assertEqual(self.run_json([MANNA, "show", item, "--json"])["issue"]["status"], "done")
+
+    def test_claude_code_session_preflight_and_pinned_health(self):
+        report = self.preflight({"CLAUDE_CODE_SESSION_ID": CHILD}, expected=2)
+        self.assertEqual([v["name"] for v in report["leaks"]], ["CLAUDE_CODE_SESSION_ID"])
+        self.assertNotIn(CHILD, json.dumps(report))
+        native = {"CLAUDE_CODE_SESSION_ID": CHILD, "AGENT_DO_COORD_SESSION": PARENT}
+        report = self.run_json([MANNA, "identity", "--json"], PIN | native)
+        self.assertEqual(report["session"], PIN["MANNA_SESSION_ID"])
+        health = report["identity_health"]
+        self.assertEqual(health["basis"], "pinned")
+        self.assertFalse(health["ready"])
+        self.assertEqual([v["kind"] for v in health["issues"]], ["coord-runtime-mismatch"])
+        self.run_json([MANNA, "identity", "--json"],
+                      native | {"MANNA_SESSION_ID": "half-pin"}, expected=2)
+
+    def test_claude_code_session_coord_matches_manna(self):
+        env = {"CLAUDE_CODE_SESSION_ID": CHILD}
+        manna = self.run_json([MANNA, "identity", "--json"], env)
+        coord = self.run_json([COORD, "whoami", "--json"], env)
+        self.assertEqual(coord["agent_id"], manna["session"])
+        self.assertEqual(coord["identity_source"], "CLAUDE_CODE_SESSION_ID")
+        self.assertEqual(coord["manna"]["proof"], manna["proof"])
+
     def test_codex_residual_is_visible_and_coord_refuses_without_changing_parent(self):
         runtime = self.runtime("codex")
         parent_env = {"CODEX_THREAD_ID": PARENT, "AGENT_DO_COORD_SESSION": PARENT}

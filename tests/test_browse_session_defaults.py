@@ -55,6 +55,7 @@ def main() -> int:
     explicit_default.pop("CLAUDE_THREAD_ID", None)
     explicit_default.pop("CLAUDE_SESSION_ID", None)
     explicit_default.pop("CLAUDE_AGENT_ID", None)
+    explicit_default.pop("CLAUDE_CODE_SESSION_ID", None)
     explicit_default.pop("TMUX_PANE", None)
 
     default_res = run(str(AGENT_DO), "browse", "session", env=explicit_default)
