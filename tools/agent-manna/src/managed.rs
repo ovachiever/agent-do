@@ -50,7 +50,10 @@ pub const CAPABILITY: &str = "managed_lifecycle";
 
 /// What a grant covers: explicit item ids and/or whole tracks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantScope {
+    #[serde(default)]
+    pub project: bool,
     #[serde(default)]
     pub items: Vec<String>,
     #[serde(default)]
@@ -59,6 +62,9 @@ pub struct GrantScope {
 
 impl GrantScope {
     pub fn covers(&self, issue: &Issue) -> bool {
+        if self.project || (issue.issue_type == crate::issue::IssueType::Track && self.tracks.contains(&issue.id)) {
+            return true;
+        }
         if self.items.iter().any(|id| id == &issue.id) {
             return true;
         }
@@ -69,7 +75,7 @@ impl GrantScope {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty() && self.tracks.is_empty()
+        !self.project && self.items.is_empty() && self.tracks.is_empty()
     }
 }
 
@@ -86,6 +92,7 @@ pub struct Revocation {
 /// same SHA-256 token digest claims use). A label alone is never authority;
 /// neither is a coord role, a pulse row, or a worker's secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Grant {
     pub id: String,
     pub coordinator_id: String,
@@ -96,6 +103,9 @@ pub struct Grant {
     pub granted_by: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<Revocation>,
+    /// Absent on legacy grants: managed lifecycle only, never appointment or delegation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority: Option<crate::responsibility::GrantAuthority>,
 }
 
 impl Grant {
@@ -122,11 +132,18 @@ fn constant_time_eq(left: &str, right: &str) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantFile {
     #[serde(default = "one")]
     pub version: u32,
     #[serde(default)]
     pub grants: Vec<Grant>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authority_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub appointments: BTreeMap<String, Vec<crate::responsibility::Appointment>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub operations: BTreeMap<String, crate::responsibility::Operation>,
 }
 
 /// The sidecar schema version every file on disk carries. A derived `Default`
@@ -141,7 +158,7 @@ fn one() -> u32 {
 
 impl Default for GrantFile {
     fn default() -> Self {
-        GrantFile { version: SIDECAR_VERSION, grants: Vec::new() }
+        GrantFile { version: SIDECAR_VERSION, grants: Vec::new(), authority_id: None, appointments: BTreeMap::new(), operations: BTreeMap::new() }
     }
 }
 
@@ -208,6 +225,8 @@ pub struct Acceptance {
     pub authority: String,
     pub at: DateTime<Utc>,
     pub evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<crate::responsibility::DecisionFence>,
 }
 
 /// A coordinator releasing an attempt so a replacement may claim.
@@ -457,7 +476,7 @@ impl ManagedStore {
     fn read_json<T: Default + for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {
         Self::reject_symlink(path)?;
         match fs::read_to_string(path) {
-            Ok(text) if text.trim().is_empty() => Ok(T::default()),
+            Ok(text) if text.trim().is_empty() => Err(format!("{} is empty, not a valid managed source", path.display())),
             Ok(text) => serde_json::from_str(&text)
                 .map_err(|error| format!("{} is not readable: {}", path.display(), error)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
@@ -495,10 +514,15 @@ impl ManagedStore {
             // save publishes the version the contract always meant.
             grants.version = SIDECAR_VERSION;
         }
+        if grants.version != 1 && grants.version != 2 {
+            return Err(format!("unsupported coordinator schema {}", grants.version));
+        }
+        crate::responsibility::validate_file(&grants)?;
         Ok(grants)
     }
 
     pub fn save_grants(&self, grants: &GrantFile) -> Result<(), String> {
+        crate::responsibility::validate_file(grants)?;
         Self::write_json(&self.grants_path(), grants)
     }
 
@@ -506,6 +530,9 @@ impl ManagedStore {
         let mut managed: ManagedFile = Self::read_json(&self.managed_path())?;
         if managed.version == 0 {
             managed.version = SIDECAR_VERSION;
+        }
+        if managed.version != SIDECAR_VERSION {
+            return Err(format!("unsupported managed schema {}", managed.version));
         }
         Ok(managed)
     }
@@ -572,6 +599,9 @@ impl ManagedStore {
         let mut intents: IntentFile = Self::read_json(&self.intents_path())?;
         if intents.version == 0 {
             intents.version = SIDECAR_VERSION;
+        }
+        if intents.version != SIDECAR_VERSION {
+            return Err(format!("unsupported managed intent schema {}", intents.version));
         }
         Ok(intents)
     }
@@ -756,18 +786,24 @@ pub struct Authority {
     pub grant: Option<String>,
     /// `operator`, `coordinator`, `owner`, or `none`: the strongest held.
     pub level: String,
+    pub decision: crate::responsibility::DecisionFence,
 }
 
 impl Authority {
     pub fn resolve(session: &SessionIdentity, issue: &Issue, grants: &GrantFile) -> Authority {
+        Self::for_capability(session, issue, grants, crate::responsibility::Capability::Accept)
+    }
+
+    pub fn for_capability(session: &SessionIdentity, issue: &Issue, grants: &GrantFile, capability: crate::responsibility::Capability) -> Authority {
         let operator = session.is_operator();
         let owner = issue.claimed_by.is_some() && !operator && issue.require_owner(session).is_ok();
         let grant = grants
             .grants
             .iter()
-            .filter(|grant| grant.is_live())
+            .filter(|grant| crate::responsibility::grant_live(grants, grant))
             .filter(|grant| grant.held_by(session))
-            .find(|grant| grant.scope.covers(issue))
+            .find(|grant| grant.scope.covers(issue)
+                && crate::responsibility::grant_permits(grants, grant, issue, capability))
             .map(|grant| grant.id.clone());
         let level = if operator {
             "operator"
@@ -784,6 +820,7 @@ impl Authority {
             owner,
             grant,
             level: level.to_string(),
+            decision: crate::responsibility::decision_fence(grants, issue, session),
         }
     }
 
@@ -1009,7 +1046,8 @@ pub fn revalidate_authority(
     grants: &GrantFile,
     verb: &str,
 ) -> Result<Authority, String> {
-    let authority = Authority::resolve(session, issue, grants);
+    let capability = crate::responsibility::capability_for_verb(verb)?;
+    let authority = Authority::for_capability(session, issue, grants, capability);
     if authority.coordinates() {
         Ok(authority)
     } else {
@@ -1018,6 +1056,29 @@ pub fn revalidate_authority(
             verb, issue.id, authority.level
         ))
     }
+}
+
+/// Final-effect boundary for managed consumers, including later pause and MI
+/// operations. Do expensive work first. Inside this short callback, recheck
+/// pause/assignment/reservation/policy and perform the effect before releasing
+/// this board lock. A read-only `lead check` snapshot alone is not permission.
+pub fn with_authority_effect<T>(
+    board: &crate::store::MannaStore,
+    store: &ManagedStore,
+    id: &str,
+    session: &SessionIdentity,
+    capability: crate::responsibility::Capability,
+    expected: &crate::responsibility::DecisionFence,
+    effect: impl FnOnce(&Issue, &[Issue], &Authority) -> Result<T, String>,
+) -> crate::error::Result<T> {
+    board.with_locked_issue(id, |issue, issues| {
+        if let Some(refusal) = store.incomplete_transaction(id)? { return Err(refusal); }
+        let grants = store.load_grants()?;
+        let authority = Authority::for_capability(session, issue, &grants, capability);
+        crate::responsibility::check_fence(expected, &authority.decision)?;
+        if !authority.coordinates() { return Err("missing_authority: current principal has no authority for this effect".into()); }
+        effect(issue, issues, &authority)
+    })
 }
 
 /// A stable, short grant id from its material.
@@ -1048,7 +1109,7 @@ mod tests {
     }
 
     fn grant_for(session: &SessionIdentity, scope: GrantScope) -> Grant {
-        Grant {
+        Grant { authority: None,
             id: "grant-x".to_string(),
             coordinator_id: session.id().to_string(),
             coordinator_proof: session.proof().to_string(),
@@ -1064,11 +1125,11 @@ mod tests {
     fn a_label_without_the_proof_holds_no_grant() {
         let coordinator = identity("lead", "lead-token-00000000000000000000000000000000");
         let impostor = identity("lead", "other-token-0000000000000000000000000000000");
-        let grants = GrantFile {
+        let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
             version: 1,
             grants: vec![grant_for(
                 &coordinator,
-                GrantScope {
+                GrantScope { project: false,
                     items: vec!["mn-aaa111".to_string()],
                     tracks: vec![],
                 },
@@ -1085,11 +1146,11 @@ mod tests {
     #[test]
     fn scope_is_items_or_tracks_and_nothing_else() {
         let coordinator = identity("lead", "lead-token-00000000000000000000000000000000");
-        let grants = GrantFile {
+        let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
             version: 1,
             grants: vec![grant_for(
                 &coordinator,
-                GrantScope {
+                GrantScope { project: false,
                     items: vec![],
                     tracks: vec!["mn-track1".to_string()],
                 },
@@ -1110,7 +1171,7 @@ mod tests {
         let coordinator = identity("lead", "lead-token-00000000000000000000000000000000");
         let mut grant = grant_for(
             &coordinator,
-            GrantScope {
+            GrantScope { project: false,
                 items: vec!["mn-aaa111".to_string()],
                 tracks: vec![],
             },
@@ -1120,7 +1181,7 @@ mod tests {
             by: "operator-erik".to_string(),
             reason: "done".to_string(),
         });
-        let grants = GrantFile {
+        let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
             version: 1,
             grants: vec![grant],
         };
@@ -1170,7 +1231,7 @@ mod tests {
             pinned_at: Utc::now(),
             pinned_by: "lead".to_string(),
         });
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: "sub-aaaaaaaaaaaa".to_string(),
@@ -1184,7 +1245,7 @@ mod tests {
         assert_eq!(blockers.len(), 1, "{blockers:?}");
         assert!(blockers[0].contains("deployed"));
 
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "deployed".to_string(),
             attempt: 1,
             submission: "sub-aaaaaaaaaaaa".to_string(),
@@ -1219,7 +1280,7 @@ mod tests {
             pinned_by: "lead".to_string(),
         });
         rec.required = vec!["integration".to_string()];
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: "sub-bbbbbbbbbbbb".to_string(),
@@ -1229,7 +1290,7 @@ mod tests {
             at: Utc::now(),
             evidence: "old attempt".to_string(),
         });
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "integration".to_string(),
             attempt: 2,
             submission: "sub-bbbbbbbbbbbb".to_string(),
@@ -1266,7 +1327,7 @@ mod tests {
             correction: None,
         };
         rec.submission = Some(first.clone());
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: first.key(),
@@ -1321,7 +1382,7 @@ mod tests {
             status: "submitted".to_string(),
             correction: None,
         });
-        rec.acceptances.push(Acceptance {
+        rec.acceptances.push(Acceptance { reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: String::new(),
@@ -1471,9 +1532,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_in(dir.path());
         let lead = identity("lead", "lead-token-0123456789abcdefghijklmnop");
-        let grants = GrantFile {
+        let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
             version: 1,
-            grants: vec![grant_for(&lead, GrantScope { items: vec!["mn-x".to_string()], tracks: vec![] })],
+            grants: vec![grant_for(&lead, GrantScope { project: false, items: vec!["mn-x".to_string()], tracks: vec![] })],
         };
         assert_eq!(store.incomplete_transaction("mn-x").unwrap(), None);
         store.begin_transaction(&board_intent("grant", grants)).unwrap();
@@ -1494,9 +1555,9 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_in(dir.path());
         let lead = identity("lead", "lead-token-0123456789abcdefghijklmnop");
-        let grants = GrantFile {
+        let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
             version: 1,
-            grants: vec![grant_for(&lead, GrantScope { items: vec!["mn-x".to_string()], tracks: vec![] })],
+            grants: vec![grant_for(&lead, GrantScope { project: false, items: vec!["mn-x".to_string()], tracks: vec![] })],
         };
         let intent = board_intent("grant", grants);
         store.begin_transaction(&intent).unwrap();
@@ -1522,15 +1583,15 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_in(dir.path());
         let lead = identity("lead", "lead-token-0123456789abcdefghijklmnop");
-        let live = grant_for(&lead, GrantScope { items: vec!["mn-x".to_string()], tracks: vec![] });
-        store.save_grants(&GrantFile { version: 1, grants: vec![live.clone()] }).unwrap();
+        let live = grant_for(&lead, GrantScope { project: false, items: vec!["mn-x".to_string()], tracks: vec![] });
+        store.save_grants(&GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(), version: 1, grants: vec![live.clone()] }).unwrap();
         let mut revoked = live.clone();
         revoked.revoked = Some(Revocation {
             at: Utc.with_ymd_and_hms(2026, 10, 30, 22, 30, 0).unwrap(),
             by: "operator-erik".to_string(),
             reason: "rotate".to_string(),
         });
-        let intent = board_intent("revoke", GrantFile { version: 1, grants: vec![revoked] });
+        let intent = board_intent("revoke", GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(), version: 1, grants: vec![revoked] });
         store.begin_transaction(&intent).unwrap();
         assert!(store.load_grants().unwrap().grants[0].is_live(), "the file still says live");
         assert!(store.incomplete_transaction("mn-x").unwrap().is_some(), "but nothing moves");

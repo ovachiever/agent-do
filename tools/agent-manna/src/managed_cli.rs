@@ -38,6 +38,10 @@ use crate::{
     IdentitySource, IssueData, EXIT_NEEDS_AUTHORIZATION, EXIT_USER_ERROR, IDENTITY_CONTRACT,
 };
 
+#[path = "lead_cli.rs"]
+pub mod lead_cli;
+use manna_core::responsibility::{self, Capability, GrantAuthority};
+
 /// Test seam: `MANNA_MANAGED_FAULT=after_release_pending` ends the process
 /// right after a release's pending phase is durable and before the row's
 /// claim is released, so the recovery path can be exercised for real.
@@ -61,6 +65,15 @@ pub enum CoordinatorCommands {
         /// Track ids the grant covers (repeatable)
         #[arg(long = "track")]
         tracks: Vec<String>,
+        /// Explicit project-wide authority (does not appoint a lead)
+        #[arg(long)]
+        project: bool,
+        /// Explicit powers; omitted preserves legacy lifecycle-only authority
+        #[arg(long = "capability", value_enum)]
+        capabilities: Vec<Capability>,
+        /// Powers this grantee may delegate, bounded by --capability
+        #[arg(long = "delegable", value_enum)]
+        delegable: Vec<Capability>,
         /// Why this session coordinates this scope
         #[arg(long)]
         reason: String,
@@ -454,6 +467,7 @@ fn pause_before_lock() {
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|seconds| *seconds > 0.0)
     {
+        eprintln!("manna-core: paused before board lock");
         std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     }
 }
@@ -606,6 +620,9 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
             proof,
             items,
             tracks,
+            project,
+            capabilities,
+            delegable,
             reason,
             json,
         } => {
@@ -617,14 +634,14 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                     json,
                 );
             }
-            if !proof.starts_with("sha256:") || proof.len() != 71 {
+            if (responsibility::Principal { session: grantee.clone(), proof: proof.clone() }).validate().is_err() {
                 fail(
                     "--proof must be the sha256:<64 hex> ownership proof that `manna identity` prints in the coordinator's session",
                     EXIT_USER_ERROR,
                     json,
                 );
             }
-            let scope = GrantScope { items, tracks };
+            let scope = GrantScope { items, tracks, project };
             if scope.is_empty() {
                 fail("a grant needs at least one --item or --track", EXIT_USER_ERROR, json);
             }
@@ -644,6 +661,11 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                 fail("--reason must not be empty", EXIT_USER_ERROR, json);
             }
             let granted_at = now_label();
+            let authority = if capabilities.is_empty() && delegable.is_empty() { None }
+                else { Some(GrantAuthority { capabilities, delegable, parent: None, appointment: None }) };
+            if let Some(a) = &authority {
+                a.validate().unwrap_or_else(|e| fail(&e, EXIT_USER_ERROR, json));
+            }
             let grant = Grant {
                 id: grant_id(&grantee, &proof, &granted_at),
                 coordinator_id: grantee,
@@ -653,6 +675,7 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                 granted_at,
                 granted_by: session.id().to_string(),
                 revoked: None,
+                authority,
             };
             let written = grant.clone();
             let event = lifecycle_event(
@@ -666,6 +689,7 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                 Some(serde_json::json!({"grant": grant.id, "coordinator": grant.coordinator_id, "scope": grant.scope})),
             );
             let result = board.with_board_lock(|| {
+                let _project_guard = lead_cli::lock_recorded_authority(&store).map_err(MannaError::MutationRejected)?;
                 if let Some(refusal) = store
                     .incomplete_transaction(BOARD_SCOPE)
                     .map_err(MannaError::MutationRejected)?
@@ -673,6 +697,9 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                     return Err(MannaError::MutationRejected(refusal));
                 }
                 let mut grants = store.load_grants().map_err(MannaError::MutationRejected)?;
+                let current_issues = board.load_issues()?;
+                responsibility::validate_scope(&written.scope, &current_issues).map_err(MannaError::MutationRejected)?;
+                if written.authority.is_some() || written.scope.project { grants.version = 2; }
                 if grants.grants.iter().any(|existing| existing.id == written.id) {
                     return Err(MannaError::MutationRejected(format!(
                         "grant {} already exists",
@@ -710,6 +737,7 @@ pub fn cmd_coordinator(command: CoordinatorCommands) -> ! {
                 Some(serde_json::json!({"grant": grant_id})),
             );
             let result = board.with_board_lock(|| {
+                let _project_guard = lead_cli::lock_recorded_authority(&store).map_err(MannaError::MutationRejected)?;
                 if let Some(refusal) = store
                     .incomplete_transaction(BOARD_SCOPE)
                     .map_err(MannaError::MutationRejected)?
@@ -797,21 +825,22 @@ fn coordinator_mutation<F>(
     id: &str,
     session: &SessionIdentity,
     verb: &str,
+    expected: &responsibility::DecisionFence,
     edit: F,
 ) -> Result<(ManagedRecord, Authority, Vec<String>), MannaError>
 where
     F: FnOnce(&Issue, &mut ManagedRecord, &Authority) -> Result<LifecycleEvent, String>,
 {
     pause_before_lock();
-    board.with_locked_issue(id, |current, _| {
+    manna_core::managed::with_authority_effect(board, store, id, session,
+        responsibility::capability_for_verb(verb).map_err(MannaError::MutationRejected)?, expected, |current, _, authority| {
+        let _project_guard = lead_cli::lock_recorded_authority(store)?;
         if current.status == IssueStatus::Done {
             return Err(format!("{} is already done", id));
         }
         if let Some(refusal) = store.incomplete_transaction(id)? {
             return Err(refusal);
         }
-        let grants = store.load_grants()?;
-        let authority = revalidate_authority(session, current, &grants, verb)?;
         let mut managed = store.load_managed()?;
         let record = managed
             .items
@@ -831,7 +860,7 @@ where
         store
             .run_transaction(intent.clone())
             .map_err(|error| transaction_failed(&intent, error))?;
-        Ok((snapshot, authority, Vec::new()))
+        Ok((snapshot, authority.clone(), Vec::new()))
     })
 }
 
@@ -878,17 +907,19 @@ fn cmd_require(id: String, checks: Vec<String>, reason: Option<String>, json: bo
     let store = managed_store();
     let session = require_session_identity();
     let grants = load_grants_or_fail(&store, json);
-    preview_coordination(&session, &issue, &grants, "managed require", json);
+    let preview = preview_coordination(&session, &issue, &grants, "managed require", json);
     let actor = session.id().to_string();
     let reason_text = reason.clone();
     // `require` may create the record, so it cannot use coordinator_mutation
     // (which demands an existing one); the same locked shape is inlined.
     let result = board.with_locked_issue(&id, |current, _| {
+        let _project_guard = lead_cli::lock_recorded_authority(&store)?;
         if current.status == IssueStatus::Done {
             return Err(format!("{} is already done", id));
         }
         let grants = store.load_grants()?;
         let authority = revalidate_authority(&session, current, &grants, "managed require")?;
+        responsibility::check_fence(&preview.decision, &authority.decision)?;
         let grant_label = authority
             .grant
             .clone()
@@ -995,6 +1026,7 @@ pub fn cmd_submit(id: String, report: PathBuf, revision: Option<String>, json: b
     };
     let actor = session.id().to_string();
     let result = board.with_locked_issue(&id, |current, _| {
+        let _project_guard = lead_cli::lock_recorded_authority(&store)?;
         if current.status == IssueStatus::Done {
             return Err(format!("{} is already done", id));
         }
@@ -1085,13 +1117,13 @@ fn cmd_correct(id: String, reason: String, json: bool) -> ! {
     let store = managed_store();
     let session = require_session_identity();
     let grants = load_grants_or_fail(&store, json);
-    preview_coordination(&session, &issue, &grants, "managed correct", json);
+    let preview = preview_coordination(&session, &issue, &grants, "managed correct", json);
     if reason.trim().is_empty() {
         fail("--reason must not be empty", EXIT_USER_ERROR, json);
     }
     let actor = session.id().to_string();
     let reason_text = reason.trim().to_string();
-    let result = coordinator_mutation(&board, &store, &id, &session, "managed correct", |_, record, authority| {
+    let result = coordinator_mutation(&board, &store, &id, &session, "managed correct", &preview.decision, |_, record, authority| {
         let submission = record
             .current_submission()
             .cloned()
@@ -1153,7 +1185,7 @@ pub fn cmd_accept(
     let store = managed_store();
     let session = require_session_identity();
     let grants = load_grants_or_fail(&store, json);
-    preview_coordination(&session, &issue, &grants, "accept", json);
+    let preview = preview_coordination(&session, &issue, &grants, "accept", json);
     if evidence.trim().is_empty() {
         fail("--evidence must name what was verified (a merge, a deploy id, a test run)", EXIT_USER_ERROR, json);
     }
@@ -1172,7 +1204,10 @@ pub fn cmd_accept(
     let actor = session.id().to_string();
     let check_name = check.trim().to_string();
     let evidence_text = evidence.trim().to_string();
-    let result = coordinator_mutation(&board, &store, &id, &session, "accept", |_, record, authority| {
+    let result = coordinator_mutation(&board, &store, &id, &session, "accept", &preview.decision, |current, record, authority| {
+        if !session.is_operator() && current.require_owner(&session).is_ok() {
+            return Err("independent_review_required: the author cannot accept its own submission".into());
+        }
         // The verdict is for what the coordinator looked at. Under the lock
         // the record is reloaded: a submission or attempt that moved since
         // that look is a different artifact, and the verdict does not apply.
@@ -1240,6 +1275,7 @@ pub fn cmd_accept(
             authority: authority.level.clone(),
             at: now_label(),
             evidence: evidence_text.clone(),
+            reviewer: Some(authority.decision.clone()),
         });
         Ok(lifecycle_event(
             "accept",
@@ -1416,7 +1452,7 @@ fn cmd_release(id: String, reason: String, isolated_checkout: Option<String>, js
     let store = managed_store();
     let session = require_session_identity();
     let grants = load_grants_or_fail(&store, json);
-    preview_coordination(&session, &issue, &grants, "managed release", json);
+    let preview = preview_coordination(&session, &issue, &grants, "managed release", json);
     if reason.trim().is_empty() {
         fail("--reason must not be empty", EXIT_USER_ERROR, json);
     }
@@ -1472,6 +1508,7 @@ fn cmd_release(id: String, reason: String, isolated_checkout: Option<String>, js
     let result = board.release_claim_with(
         &id,
         move |current, _| {
+            let _project_guard = lead_cli::lock_recorded_authority(&before_store)?;
             if current.status == IssueStatus::Done {
                 return Err(format!("{} is already done", before_id));
             }
@@ -1483,6 +1520,7 @@ fn cmd_release(id: String, reason: String, isolated_checkout: Option<String>, js
             }
             let grants = before_store.load_grants()?;
             let authority = revalidate_authority(&before_session, current, &grants, "managed release")?;
+            responsibility::check_fence(&preview.decision, &authority.decision)?;
             let mut managed = before_store.load_managed()?;
             let record = managed
                 .items
@@ -2165,6 +2203,7 @@ pub fn close_managed(
     let expected_attempt = record.attempt;
     let precondition_store = managed_store();
     let precondition_session = session.clone();
+    let expected_decision = authority.decision.clone();
     let level_cell = std::cell::Cell::new("owner");
     let level_ref = &level_cell;
     let intent_cell: std::cell::RefCell<Option<Intent>> = std::cell::RefCell::new(None);
@@ -2176,6 +2215,7 @@ pub fn close_managed(
     let result = board.complete_issue_on_acceptance_with(
         &id,
         move |current, _| {
+            let _project_guard = lead_cli::lock_recorded_authority(&precondition_store)?;
             if let Some(refusal) = precondition_store.incomplete_transaction(&inner_id)? {
                 return Err(refusal);
             }
@@ -2189,6 +2229,7 @@ pub fn close_managed(
                     authority.level
                 ));
             }
+            if !owner_now { responsibility::check_fence(&expected_decision, &authority.decision)?; }
             level_ref.set(match authority.level.as_str() {
                 "operator" => "operator",
                 "coordinator" => "coordinator",
@@ -2343,6 +2384,7 @@ fn cmd_recover(id: String, json: bool) -> ! {
     // revoked while recovery waited for the lock never carries forward, and
     // only the transactions this look authorized are replayed.
     let outcome = board.with_locked_issue(&id, |current, _| {
+        let _project_guard = lead_cli::lock_recorded_authority(&store)?;
         let pending = store.pending_intents_for(&id)?;
         let board_pending = store.incomplete_transaction(BOARD_SCOPE)?;
         if pending.is_empty() {
@@ -2412,13 +2454,15 @@ fn recover_board(board: &MannaStore, store: &ManagedStore, session: &SessionIden
                 "recovering a board transaction (a coordinator grant or revocation) needs the operator or the session that started it; a coordinator cannot finish the transaction that decides its own authority".to_string(),
             ));
         }
+        let responsibility_changed = pending.iter().any(|i| i.action.starts_with("lead_"));
+        let _project_guard = lead_cli::lock_recovery_authority(store, &pending).map_err(MannaError::MutationRejected)?;
         let recovered = store
             .recover_intents(&pending)
             .map_err(MannaError::MutationRejected)?;
         let grants = store.load_grants().map_err(MannaError::MutationRejected)?;
-        Ok(Recovery::Finished((recovered, grants)))
+        Ok(Recovery::Finished((recovered, grants, responsibility_changed)))
     });
-    let (recovered, grants) = match outcome {
+    let (recovered, grants, responsibility_changed) = match outcome {
         Ok(Recovery::Finished(finished)) => finished,
         Ok(Recovery::Nothing { .. }) => emit(
             serde_json::json!({"id": BOARD_SCOPE, "recovered": [], "note": "no incomplete board transaction"}),
@@ -2432,6 +2476,7 @@ fn recover_board(board: &MannaStore, store: &ManagedStore, session: &SessionIden
             "id": BOARD_SCOPE,
             "recovered": recovered,
             "grants": grants.grants,
+            "catch_up": responsibility_changed.then(lead_cli::catch_up),
         }),
         json,
     )
@@ -2581,19 +2626,16 @@ struct DoctorData {
 }
 
 fn repo_root_from_exe() -> Option<PathBuf> {
-    // tools/agent-manna/target/release/manna-core -> repo root
+    // Source binaries and Cargo test runners live at different depths.
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.ancestors().nth(4).map(Path::to_path_buf))
-        .filter(|root| root.join("agent-do").is_file())
+        .and_then(|exe| exe.ancestors().find(|root| root.join("agent-do").is_file()
+            && root.join("tools/agent-coord").is_file()).map(Path::to_path_buf))
 }
 
 fn coord_program() -> Option<PathBuf> {
-    direct_coord_program(Path::new("agent-do")).or_else(|| {
-        repo_root_from_exe()
-            .map(|root| root.join("tools").join("agent-coord"))
-            .filter(|candidate| candidate.is_file())
-    })
+    repo_root_from_exe().map(|root| root.join("tools/agent-coord"))
+        .or_else(|| direct_coord_program(Path::new("agent-do")))
 }
 
 fn cmd_doctor(probe: bool, json: bool) -> ! {
@@ -2626,7 +2668,7 @@ fn cmd_doctor(probe: bool, json: bool) -> ! {
         "manna": {
             "path": exe,
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": [CAPABILITY],
+            "capabilities": [CAPABILITY, responsibility::CONTRACT],
             "note": "the wrapper picks target/release first, then target/debug, then PATH; this is the binary that answered",
         },
         "coord": coord_detail,
@@ -2847,11 +2889,11 @@ fn run_probe(coord: Option<&Path>) -> serde_json::Value {
             Ok(identity) => {
                 let probe_store = ManagedStore::new(&root);
                 let granted_at = now_label();
-                let grant = Grant {
+                let grant = Grant { authority: None,
                     id: grant_id("probe-lead", identity.proof(), &granted_at),
                     coordinator_id: "probe-lead".to_string(),
                     coordinator_proof: identity.proof().to_string(),
-                    scope: GrantScope { items: vec![item.clone()], tracks: vec![] },
+                    scope: GrantScope { project: false, items: vec![item.clone()], tracks: vec![] },
                     reason: "doctor probe".to_string(),
                     granted_at,
                     granted_by: "doctor-probe".to_string(),

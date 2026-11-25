@@ -232,6 +232,10 @@ HELP = """agent-coord - Project-local state and interrupt broker
 
 Commands:
   project inspect                        Read coord-project/1 identity, migration and capabilities
+  lead directory                         Current responsibility, presence and pending obligations
+  lead sync                              Reconcile durable Manna catch-up events into existing drops
+  lead route <item> <path> --operation <id> [--note <text>] [--action]
+                                         Address current lead; preserve the original recipient thereafter
   project migrate --operation <id>       Opt this project into the common-Git Coord store;
                                          preserve originals and refuse incompatible writers/conflicts
   project recover --operation <id>       Finish the recorded interrupted cutover (same originals)
@@ -942,7 +946,7 @@ def project_view(cwd: Path) -> dict[str, Any]:
             "migration": record or {"phase": "legacy"},
             "mutation_route": {"transport": "local-cli", "entrypoint": "agent-do coord",
                                "remote": "Holy authenticated host execution at the recorded authority; no replica fallback"},
-            "capabilities": [PROJECT_CONTRACT, RESERVATION_CONTRACT]}
+            "capabilities": [PROJECT_CONTRACT, RESERVATION_CONTRACT, "manna-responsibility/1"]}
     if record is None:
         try:
             migration_snapshot(legacy_stores(layout))
@@ -3260,30 +3264,39 @@ class CoordStore:
                     result["assignment"] = self._assignment_locked(layout, item)
                 return result
 
-    def _release_actor(self, layout: GitLayout, held: dict[str, Any], principal: dict[str, Any]) -> dict[str, Any]:
+    def _release_actor(self, layout: GitLayout, held: dict[str, Any], principal: dict[str, Any], authority_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         actor = {"session": principal["session"], "proof": principal["proof"], "checkout": str(layout.git_dir), "authority": "owner"}
         if (principal["session"] == held["principal"]["session"]
                 and hmac.compare_digest(principal["proof"], held["principal"]["proof"])):
             return actor  # Explicit owner abandonment works from any checkout.
         row, attempt = self._manna_work_locked(layout, held["assignment"]["item_id"])
         grants = strict_json(canonical_manna_board(layout) / "coordinators.json", {"version": 1, "grants": []})
-        if not isinstance(grants, dict) or grants.get("version", 1) != 1 or not isinstance(grants.get("grants", []), list):
+        if not isinstance(grants, dict) or grants.get("version", 1) not in {1, 2} or not isinstance(grants.get("grants", []), list):
             raise CoordinationRefused("unsupported_schema", "Unknown Manna coordinator grants")
         grant_id = None
-        for grant in grants.get("grants", []):
-            if not isinstance(grant, dict) or not isinstance(grant.get("scope"), dict):
-                raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator grant")
-            scope = grant["scope"]
-            if any(not isinstance(scope.get(key, []), list) or not all(isinstance(value, str) for value in scope.get(key, [])) for key in ("items", "tracks")):
-                raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator scope")
-            # Match managed::Authority::resolve: live means not revoked;
-            # both session and proof must match, with item or direct track scope.
-            if (grant.get("revoked") is None and grant.get("coordinator_id") == principal["session"]
-                    and isinstance(grant.get("coordinator_proof"), str)
-                    and hmac.compare_digest(grant["coordinator_proof"], principal["proof"])
-                    and (row["id"] in scope.get("items", []) or row.get("track") in scope.get("tracks", []))):
-                grant_id = grant["id"]
-                break
+        if grants.get("version") == 2:
+            snapshot = authority_snapshot or {}
+            if (snapshot.get("contract") != "manna-responsibility/1" or snapshot.get("authorized") is not True
+                    or snapshot.get("item") != row["id"] or snapshot.get("capability") != "release"
+                    or snapshot.get("principal") != {"session": principal["session"], "proof": principal["proof"]}):
+                raise CoordinationRefused("missing_authority", "Current Manna release authority is unavailable or refused")
+            self._verify_lead_revision(layout.canonical_root, snapshot)
+            grant_id = snapshot["authority"].get("grant")
+        else:
+            for grant in grants.get("grants", []):
+                if not isinstance(grant, dict) or not isinstance(grant.get("scope"), dict):
+                    raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator grant")
+                scope = grant["scope"]
+                if any(not isinstance(scope.get(key, []), list) or not all(isinstance(value, str) for value in scope.get(key, [])) for key in ("items", "tracks")):
+                    raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator scope")
+                # Match managed::Authority::resolve: live means not revoked;
+                # both session and proof must match, with item or direct track scope.
+                if (grant.get("revoked") is None and grant.get("coordinator_id") == principal["session"]
+                        and isinstance(grant.get("coordinator_proof"), str)
+                        and hmac.compare_digest(grant["coordinator_proof"], principal["proof"])
+                        and (row["id"] in scope.get("items", []) or row.get("track") in scope.get("tracks", []))):
+                    grant_id = grant["id"]
+                    break
         if principal.get("operator") is not True and grant_id is None:
             raise CoordinationRefused("missing_authority", "Release requires the original owner, operator or a scoped Manna coordinator grant")
         bound = held["assignment"]
@@ -3359,6 +3372,9 @@ class CoordStore:
         layout = project_layout(self.cwd)
         if self.storage != "git-canonical":
             raise CoordinationRefused("migration_required", "Opt this project into canonical Coord storage before managed editing")
+        authority_snapshot = None
+        if action == "release":
+            authority_snapshot, _ = manna_json(["lead", "check", asked["item_id"], "--capability", "release", "--json"], cwd=layout.canonical_root)
         body_hash = hashlib.sha256(json.dumps({"action": action, "request": request}, sort_keys=True).encode()).hexdigest()
         with file_lock(canonical_manna_board(layout) / "board.lock"):
             with self.locked():
@@ -3382,7 +3398,7 @@ class CoordStore:
                 if held and (held["assignment"] != asked or action != "release" and
                              (held["principal"]["proof"] != principal["proof"] or held["checkout"]["id"] != str(layout.git_dir))):
                     raise CoordinationRefused("missing_authority", "This reservation belongs to another principal, assignment or checkout")
-                actor = self._release_actor(layout, held, principal) if held and action == "release" else {
+                actor = self._release_actor(layout, held, principal, authority_snapshot) if held and action == "release" else {
                     "session": principal["session"], "proof": principal["proof"], "checkout": str(layout.git_dir), "authority": "owner"}
                 if operation:
                     # Original receipt plus current state. A historical grant
@@ -3812,7 +3828,179 @@ class CoordStore:
                 proofs.add(manna["proof"])
         return proofs
 
+    def _lead_snapshot(self) -> tuple[Path, dict[str, Any]]:
+        root, _ = canonical_board_root(self.project_root)
+        view, reason = manna_json(["lead", "directory", "--json"], cwd=root)
+        if not view or view.get("contract") != "manna-responsibility/1" or view.get("source") != "available":
+            raise CoordinationRefused("source_unavailable", reason or str((view or {}).get("reason") or "compatible Manna responsibility source unavailable"))
+        return root, view
+
+    @contextmanager
+    def _lead_locked(self, root: Path, view: dict[str, Any]):
+        # Manna -> Coord, the reservation lock order. Manna's resolver ran
+        # before these locks. Compare its exact source revision here instead
+        # of calling back into a locking CLI or reimplementing precedence.
+        if self.storage != "git-canonical":
+            raise CoordinationRefused("migration_required", "Lead routing requires active canonical Coord storage")
+        with file_lock(root / ".manna/board.lock"), self.locked():
+            self._verify_lead_revision(root, view)
+            yield
+
+    @staticmethod
+    def _verify_lead_revision(root: Path, view: dict[str, Any]) -> None:
+        revision = view.get("source_revision")
+        names = {"coordinators.json", "managed.json", "managed-intent.json", "issues.jsonl", "federation.yaml"}
+        if not isinstance(revision, dict) or set(revision) != names:
+            raise CoordinationRefused("unsupported_schema", "Responsibility snapshot lacks exact source revisions")
+        for name in names:
+            path = root / ".manna" / name
+            if path.is_symlink():
+                raise CoordinationRefused("invalid_state", "Symlinked responsibility source")
+            actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+            if actual != revision[name]:
+                raise CoordinationRefused("stale_responsibility", "Responsibility changed before routing; reread and retry the same operation")
+        if board_identity(root) != view["board_id"]:
+            raise CoordinationRefused("authority_unavailable", "Canonical board identity changed")
+        if view.get("authority_id") and (project_manifest(project_layout(root)) or {}).get("authority_id") != view["authority_id"]:
+            raise CoordinationRefused("authority_unavailable", "Responsibility belongs to a different recorded project authority")
+
+    def _lead_recipient(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        pin = drop.get("for_lead") or {}
+        principal = pin.get("principal")
+        if not isinstance(principal, dict):
+            return {"state": "missing_lead", "agent_id": None, "candidates": [],
+                    "reason": "No appointed lead at recording; a later appointment creates a separate catch-up obligation"}
+        # Bind both label and proof. A role, alias or tmux label never identifies a lead.
+        exact = {key: row for key, row in agents.items()
+                 if isinstance(row.get("manna"), dict) and row["manna"].get("session") == principal.get("session")
+                 and row["manna"].get("proof") == principal.get("proof")}
+        target = drop.get("for_agent_id")
+        if target:
+            record = exact.get(target)
+            if not record:
+                return {"state": "pending", "agent_id": None, "candidates": [], "reason": "Pinned recipient record unavailable; no recipient substitution"}
+            return {"state": "resolved", "agent_id": target, "candidates": [target],
+                    "presence": classify_presence(record), "reason": None, "how": "immutable lead recipient binding"}
+        return self._resolve_item_recipient({"id": pin.get("item") or pin.get("scope"),
+                    "claimant": principal.get("session"), "claim_proof": principal.get("proof")}, exact)
+
+    def _lead_drop_locked(self, drops: list[dict[str, Any]], *, event: str, pin: dict[str, Any],
+                          owner: str, path: str, note: str, kind: str, request_digest: str) -> dict[str, Any]:
+        drop_id = "drp-" + hashlib.sha256((pin["board_id"] + "|" + event).encode()).hexdigest()[:24]
+        existing = self._find_drop(drops, drop_id)
+        if existing:
+            if existing.get("request_digest") != request_digest or existing.get("owner") != owner:
+                raise CoordinationRefused("operation_conflict", "Lead event id already names different content or author")
+            return existing
+        stamp = now_iso()
+        drop = {"id": drop_id, "revision": 1, "status": "open", "kind": kind,
+                "path": path, "owner": owner, "owner_label": owner, "for": "lead:" + str(pin.get("item") or pin.get("scope")),
+                "for_agent_id": None, "for_lead": pin, "note": note, "key": event,
+                "created_at": stamp, "updated_at": stamp, "acks": {}, "resolved": None,
+                "request_digest": request_digest, "history": [{"event": "created", "at": stamp, "by": owner, "revision": 1}]}
+        recipient = self._lead_recipient(drop, self._load_agents())
+        if recipient.get("agent_id"):
+            drop["for_agent_id"] = recipient["agent_id"]
+            if self._ring_locked(recipient["agent_id"]):
+                drop["bell_queued_at"] = stamp
+        drops.append(drop)
+        return drop
+
+    def lead_directory(self) -> dict[str, Any]:
+        _, view = self._lead_snapshot()
+        agents = self._load_agents()
+        drops = self._load_drops()
+        for item, row in view["work"].items():
+            appointment = row.get("appointment") or {}
+            if appointment.get("principal"):
+                recipient = self._lead_recipient({"for_lead": {"principal": appointment["principal"], "item": item}}, agents)
+                row["recipient"] = recipient
+                row["presence"] = recipient.get("presence") or recipient.get("not_live") or "unseen"
+                if recipient["state"] != "resolved":
+                    gone = set((recipient.get("not_live") or {}).values())
+                    row["status"] = ("needs_replacement" if gone and gone <= {"dead", "stopped"}
+                                     else "presence_unknown" if gone else "missing_lead")
+            row["pending_drops"] = [d["id"] for d in drops if d.get("status") != "resolved" and
+                ((d.get("for_lead") or {}).get("item") == item or item in (d.get("for_lead") or {}).get("work", [])
+                 or (d.get("for_item") or {}).get("id") == item)]
+            row["coord_source"] = "observed"
+        view["coord_source"] = "observed"
+        return {**view, "success": True, "tool": "coord"}
+
+    def lead_route(self, item: str, path: str, operation: str, note: str | None, action: bool) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation):
+            raise CoordinationRefused("invalid_request", "A stable operation id is required")
+        self.register_self()
+        principal = self._manna_identity or manna_identity()
+        if not principal:
+            raise CoordinationRefused("missing_authority", "Cannot establish the author identity")
+        root, view = self._lead_snapshot()
+        row = view["work"].get(item)
+        if not row:
+            raise CoordinationRefused("invalid_work", f"No item {item} on this board")
+        normalized = normalize_path(self.project_root, self.cwd, path)
+        request_digest = hashlib.sha256(json.dumps([item, normalized, note, action, principal["proof"]]).encode()).hexdigest()
+        appointment = row.get("appointment") or {}
+        pin = {"board_id": view["board_id"], "item": item, "scope": appointment.get("scope"),
+               "generation": appointment.get("generation"), "principal": appointment.get("principal"),
+               "author": {"session": principal["session"], "proof": principal["proof"]}}
+        with self._lead_locked(root, view):
+            drops = self._load_drops()
+            drop = self._lead_drop_locked(drops, event="route:" + operation, pin=pin, owner=self.agent_id,
+                      path=normalized, note=note or "Read the work reference", kind="action" if action else "info", request_digest=request_digest)
+            self._save_drops(drops)
+            return {"success": True, "tool": "coord", "contract": "manna-responsibility/1", "drop": self._drop_view(drop, self._load_agents())}
+
+    def lead_sync(self) -> dict[str, Any]:
+        root, view = self._lead_snapshot()
+        with self._lead_locked(root, view):
+            drops = self._load_drops()
+            events = []
+            for operation_id, operation in view["operations"].items():
+                for changed in operation["appointments"]:
+                    scope = changed["scope"]
+                    # Superseded changes remain in Manna's audit. Catch up to
+                    # current work, never wake a succession of obsolete leads.
+                    if view["appointments"][scope][-1] != changed:
+                        continue
+                    groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
+                    for item, row in view["work"].items():
+                        affected = scope == "project" or scope == "item:" + item or scope == "track:" + str(row.get("track")) or scope == "track:" + item
+                        if not affected:
+                            continue
+                        target = row.get("appointment") or {}
+                        group = json.dumps([target.get("scope"), target.get("generation"), target.get("principal")], sort_keys=True)
+                        groups.setdefault(group, (target, []))[1].append(item)
+                    if scope == "coordinator":
+                        groups["coordinator"] = (changed, list(view["work"]))
+                    for group, (target, work) in sorted(groups.items()):
+                        pin = {"board_id": view["board_id"], "scope": target.get("scope") or scope,
+                               "generation": target.get("generation"), "principal": target.get("principal"),
+                               "work": sorted(work), "source_operation": operation_id, "source_scope": scope}
+                        event = "catch-up:" + operation_id + ":" + scope + ":" + hashlib.sha256(group.encode()).hexdigest()[:16]
+                        # Request identity excludes a derived work list: items
+                        # may be added later; the drop points to the current directory.
+                        drop = self._lead_drop_locked(drops, event=event, pin=pin,
+                            owner="manna:" + operation["actor"]["session"], path=".manna/coordinators.json",
+                            note="Responsibility changed. Read coord lead directory for current scope, briefs, reports and pending obligations.",
+                            kind="action" if target.get("principal") else "info", request_digest=operation["request_digest"])
+                        events.append(drop["id"])
+            # Pin only unresolved identities, never replace a recorded recipient
+            # or touch an existing transport attempt after transfer.
+            for drop in drops:
+                if isinstance(drop.get("for_lead"), dict) and not drop.get("for_agent_id"):
+                    recipient = self._lead_recipient(drop, self._load_agents())
+                    if recipient.get("agent_id"):
+                        drop["for_agent_id"] = recipient["agent_id"]
+                        if self._ring_locked(recipient["agent_id"]):
+                            drop["bell_queued_at"] = now_iso()
+            self._save_drops(drops)
+            return {"success": True, "tool": "coord", "contract": "manna-responsibility/1", "events": events}
+
     def _drop_targets_me(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]] | None = None) -> bool:
+        if isinstance(drop.get("for_lead"), dict):
+            current = self._lead_recipient(drop, agents or self._load_agents())
+            return current["state"] == "resolved" and bool(set(current["candidates"]) & self._identity_group(agents).keys())
         for_item = drop.get("for_item")
         if isinstance(for_item, dict):
             current = self._resolve_item_recipient(for_item, agents or self._load_agents())
@@ -4097,6 +4285,9 @@ class CoordStore:
 
     def _exact_recipient_ids(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]]) -> set[str]:
         """The sessions whose acknowledgment counts as the recipient's: the resolved id, its siblings, and proof-bound records."""
+        if isinstance(drop.get("for_lead"), dict):
+            current = self._lead_recipient(drop, agents)
+            return set(current.get("candidates", [])) if current["state"] == "resolved" else set()
         if isinstance(drop.get("for_item"), dict):
             current = self._resolve_item_recipient(drop["for_item"], agents)
             if current["state"] != "resolved" or self._staleness(drop):
@@ -4120,7 +4311,9 @@ class CoordStore:
         for_item = drop.get("for_item") if isinstance(drop.get("for_item"), dict) else None
         target_id = drop.get("for_agent_id")
         recipient: dict[str, Any]
-        if for_item:
+        if isinstance(drop.get("for_lead"), dict):
+            recipient = self._lead_recipient(drop, agents)
+        elif for_item:
             current = self._resolve_item_recipient(for_item, agents)
             recipient = {
                 "state": current["state"],
@@ -4224,6 +4417,8 @@ class CoordStore:
 
     def _assignment_key(self, drop: dict[str, Any]) -> str | None:
         """The assignment instance a demand binds to: the pinned claim for an item drop, the named session for a direct one."""
+        if isinstance(drop.get("for_lead"), dict):
+            return hashlib.sha256(json.dumps(drop["for_lead"], sort_keys=True).encode()).hexdigest()[:DIGEST_PREFIX_HEX]
         for_item = drop.get("for_item")
         if isinstance(for_item, dict):
             material = "|".join(
@@ -4461,6 +4656,7 @@ class CoordStore:
             },
             "addressing": addressing,
             "assignment": dict(for_item) if for_item else None,
+            **({"responsibility": drop["for_lead"]} if isinstance(drop.get("for_lead"), dict) else {}),
             "recipient": {**recipient, "session": self._session_facts(recipient.get("agent_id"), agents, pulse_map)},
             "stage": delivery["stage"],
             "acknowledged": delivery.get("acknowledged"),
@@ -6152,6 +6348,17 @@ def parser() -> argparse.ArgumentParser:
         operation = project_sub.add_parser(action)
         operation.add_argument("--operation", required=True)
 
+    lead_p = sub.add_parser("lead")
+    lead_sub = lead_p.add_subparsers(dest="lead_command", required=True)
+    lead_sub.add_parser("directory")
+    lead_sub.add_parser("sync")
+    route_p = lead_sub.add_parser("route")
+    route_p.add_argument("item")
+    route_p.add_argument("path")
+    route_p.add_argument("--operation", required=True)
+    route_p.add_argument("--note")
+    route_p.add_argument("--action", action="store_true")
+
     touch_p = sub.add_parser("touch")
     touch_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
     sub.add_parser("whoami")
@@ -6426,6 +6633,17 @@ def main(argv: list[str]) -> int:
 
     if args.command == "project":
         result = project_view(Path.cwd()) if args.project_command == "inspect" else migrate_project(Path.cwd(), args.project_command, args.operation)
+        return print_payload(result, args.json)
+
+    if args.command == "lead":
+        reading = args.lead_command == "directory"
+        store = CoordStore(Path.cwd(), identify=args.lead_command == "route", observe=reading)
+        if reading:
+            result = store.lead_directory()
+        elif args.lead_command == "sync":
+            result = store.lead_sync()
+        else:
+            result = store.lead_route(args.item, args.path, args.operation, args.note, args.action)
         return print_payload(result, args.json)
 
     if args.command == "guard" and args.guard_command in {"assignment", "reservations", "reserve", "expand", "release", "verify"}:

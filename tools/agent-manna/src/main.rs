@@ -153,6 +153,12 @@ enum Commands {
         command: managed_cli::CoordinatorCommands,
     },
 
+    /// Durable scoped lead appointment, transfer, delegation and directory
+    Lead {
+        #[command(subcommand)]
+        command: managed_cli::lead_cli::LeadCommands,
+    },
+
     /// Coordinator-owned closure: require checks, correct, release, history, doctor
     Managed {
         #[command(subcommand)]
@@ -4169,6 +4175,7 @@ fn main() {
             preflight,
         } => managed_cli::cmd_identity(json, bind_hook, preflight),
         Commands::Coordinator { command } => managed_cli::cmd_coordinator(command),
+        Commands::Lead { command } => managed_cli::lead_cli::cmd_lead(command),
         Commands::Managed { command } => managed_cli::cmd_managed(command),
         Commands::Submit {
             id,

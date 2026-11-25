@@ -151,7 +151,7 @@ fn run(root: &Path, program: &Path, args: &[&str], timeout: Duration) -> Result<
     capture(command, timeout)
 }
 
-fn json_command(
+pub fn json_command(
     root: &Path,
     program: &Path,
     args: &[&str],
@@ -1136,6 +1136,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         .collect();
 
     let managed_rows = managed_summaries(root, issues);
+    let responsibility = crate::responsibility::directory(root, issues, if peers.is_empty() { None } else { Some(&peers) }, coord.get("drops").and_then(Value::as_array).map(Vec::as_slice));
     let mut rows = Vec::new();
     for issue in issues {
         let blockers: Vec<Value> = issue
@@ -1188,6 +1189,8 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             })
         });
         let mut row = public_issue(issue)?;
+        row.insert("responsibility".into(), responsibility["work"][&issue.id].as_object()
+            .map(|v| Value::Object(v.clone())).unwrap_or_else(|| json!({"status": "unavailable", "reason": responsibility["reason"]})));
         row.insert(
             "managed".to_string(),
             managed_rows
@@ -1460,6 +1463,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "peers": peers,
         "attention": attention,
         "coord": coord,
+        "responsibility": responsibility,
         "counts": counts,
         "status_counts": status_counts,
         "total": issues.len(),
