@@ -414,7 +414,7 @@ else:
             self.run_json([coord, "touch", "--from-hook", "--json"], env, runtime=runtime, stdin=payload)
             self.run_json([coord, "touch", "--json"], env | {"AGENT_DO_COORD_SESSION": PARENT}, expected=2, runtime=runtime)
 
-    def test_cursor_returned_environment_exposes_inherited_threads(self):
+    def test_cursor_returned_environment_neutralizes_inherited_threads(self):
         runtime = self.runtime("claude")
         for variable in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID"):
             inherited = {variable: PARENT}
@@ -426,11 +426,12 @@ else:
             self.assertEqual(result["code"], 0, result)
             returned = json.loads(result["stdout"])["env"]
             env = inherited | returned
-            self.assertEqual(env[variable], PARENT)
+            self.assertEqual(env[variable], "")
             manna = self.run_json([MANNA, "identity", "--json"], env, runtime=runtime)
             coord = self.run_json([COORD, "whoami", "--json"], env, runtime=runtime)
-            self.assertEqual(manna["identity_health"]["status"], "mismatch")
-            self.assertFalse(coord["identity_health"]["ready"])
+            self.assertEqual(manna["session"], "claude-36cfe86c290c4a17")
+            self.assertEqual(manna["identity_health"]["status"], "consistent")
+            self.assertTrue(coord["identity_health"]["ready"])
             self.assertEqual(coord["identity_health"], manna["identity_health"])
             report = self.preflight(env, expected=2)
             self.assertIn(variable, [v["name"] for v in report["leaks"]])

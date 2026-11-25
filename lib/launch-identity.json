@@ -13,7 +13,7 @@
     "where": "identity_health in manna identity --json and coord whoami --json, including a Codex Coord refusal",
     "rule": "identity consistency only, not installed readiness; ready=false on mismatch or unavailable evidence; compare full ASCII-alphanumeric lowercase ids, never truncated labels; a pin retains basis=pinned but does not conceal carried identity disagreements; Coord also checks a protected pin against its existing row's proof",
     "codex_coord_policy": "beneath observed Codex, refuse a command's inherited coord override when it differs from CODEX_THREAD_ID after full normalization; matching unpinned ids and explicit hook payloads do not require a current Manna report; hooks may name a root session different from the thread and pass session_id via JSON stdin with --from-hook; a pin requires authenticated Manna resolution and reuses the proof-keyed lane/locked ownership check, so it cannot take another row; absent or older evidence never authorizes a conflict or pin; no actor or claim is silently migrated",
-    "pinned_codex_hook_limit": "an unnamed pinned command can mint its own lane, but the prompt hook names the payload session; touch and interrupts --from-hook refuse unless that row already carries the same pin proof, so the router omits hook-side Coord context; this submission documents the limit and does not redirect the hook; native pinned Codex hooks were not exercised",
+    "pinned_codex_hook_limit": "The prompt router uses the same environment and Coord command path as the Codex shell, including a proof-keyed unnamed pinned lane and refusal of a conflicting inherited override. The hook payload does not rename the router actor; direct --from-hook callers still have explicit payload precedence. Native pinned Codex hooks were not exercised.",
     "consequences": [
       "a named pin cannot create a missing named row beneath Codex; the same first contact remains accepted beneath Claude or with no observed runtime; Codex requires unnamed first contact",
       "a half-pin now loses Coord identity as well as Manna identity beneath Codex; earlier Coord accepted it, and preflight classifies it as contamination",
@@ -120,6 +120,11 @@
       "name": "ANTIGRAVITY_CONVERSATION_ID",
       "read_by": "manna, coord",
       "why": "set by agy for its own hooks and commands; never read as an identity. It can only cost a command its identity: carried with no agent runtime visible above (agy's terminal sandbox, a detached job) the command is refused one, and beneath an agy process bound to one conversation a command whose value names another is refused one"
+    },
+    {
+      "name": "AGENT_DO_HOOK_RUNTIME",
+      "read_by": "session hooks",
+      "why": "adapter-only runtime marker; never inherit it into a new runtime or its commands"
     }
   ],
   "launcher_supplies": [],
@@ -129,7 +134,7 @@
       "session": "the SessionStart hook payload's session_id",
       "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE from the payload's session_id, every time it fires; Claude Code's Bash tool also exports CLAUDE_CODE_SESSION_ID, which Manna and coord read as a fallback when the earlier identity candidates are absent",
       "inherited": {
-        "rule": "the payload's session_id outranks every inherited value, for the session's shells and for the coord and manna calls the session-start hook and the prompt-router make themselves (mn-5eb799)",
+        "rule": "The payload session_id outranks inherited names for Claude and Cursor hooks and command environments; a missing or invalid id clears inherited names. Codex prompt-router Coord calls use the unchanged shell environment (mn-5859e7).",
         "replaced": [
           "CLAUDE_SESSION_ID",
           "AGENT_DO_COORD_SESSION"
@@ -137,17 +142,20 @@
         "blanked_when_present": [
           "CODEX_THREAD_ID",
           "CLAUDE_THREAD_ID",
-          "MANNA_SESSION_ID or MANNA_SESSION_TOKEN when the other half is missing"
+          "CLAUDE_AGENT_ID",
+          "CLAUDE_CODE_SESSION_ID",
+          "AGENT_DO_COORD_PID",
+          "AGENT_DO_COORD_PID_START",
+          "AGENT_DO_HOOK_RUNTIME",
+          "MANNA_SESSION_ID and MANNA_SESSION_TOKEN unless the trimmed pair satisfies Manna token length"
         ],
-        "kept": "a complete explicit pin, MANNA_SESSION_ID with MANNA_SESSION_TOKEN: Manna is that lane; coord is still the payload's session",
+        "kept": "A valid explicit Manna pin (trimmed id and token, token at least 32 UTF-8 bytes) keeps its proof and deliberate liveness anchor. Claude Coord takes the payload id; Cursor retains the explicit Coord session or pin id.",
         "left_in_place": [
-          "AGENT_DO_COORD_PID and AGENT_DO_COORD_PID_START: a hook could blank them as it blanks the thread variables, and this one does not",
-          "the pulse hook's own Manna read, which still answers from the hook's environment",
-          "a payload that names no session",
           "a session with no hook registered",
-          "Codex, whose hooks cannot change its shells' environment"
+          "Codex command environments, which hooks cannot change"
         ],
-        "claims_under_an_inherited_label": "never carried automatically: every session that shared a label held the same proof. A finished item closes on its landed commits from any session; the operator releases one still in progress (manna abandon) and the session claims it again; the hook lists such claims to a session that continues (resume, compact, clear, fork). Reconcile may release one without anyone asking, once every coord record still bound to its proof is dead or stopped"
+        "claims_under_an_inherited_label": "Never transferred automatically. Before its touch, SessionStart reads the session own exact native-id Coord record for the inherited Manna label, then lists in_progress and blocked claims from the git common-directory board. A malformed board gives an explicit unavailable notice without a partial list. Reconcile can release the old claim after every remaining proof-bound record is dead or stopped; the notice names this risk and the operator release/reclaim path. This retained policy requires designated reviewer acceptance.",
+        "pulse": "Before detaching, the pulse hook uses the shared environment helper and Coord actual runtime ancestry reader: a Claude or Cursor payload supplies its Manna identity, an actual Codex runtime keeps its thread, and host-bound runtimes keep their process identity. Inherited PID overrides are cleared for telemetry; missing session ids or a failed identity prerequisite emit no pulse."
       },
       "manna_label": "claude-<first 16 alphanumerics of the session id>",
       "coord_agent": "session-<first 12 alphanumerics of the session id>"

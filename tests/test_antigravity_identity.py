@@ -166,6 +166,7 @@ CONTRACT_CLEAR = [
     "AGENT_DO_COORD_ANCHOR_NAMES",
     "CLAUDECODE",
     "ANTIGRAVITY_CONVERSATION_ID",
+    "AGENT_DO_HOOK_RUNTIME",
 ]
 MARKER = "ANTIGRAVITY_CONVERSATION_ID"
 EXPLICIT_PIN = {"MANNA_SESSION_ID", "MANNA_SESSION_TOKEN"}
@@ -577,11 +578,13 @@ def fixture_truth(root: Path, base: dict[str, str]) -> None:
     require(contract["launcher_supplies"] == [], "a launcher supplies no identity")
     antigravity = contract["runtimes"]["antigravity"]
     require(antigravity["executable"] == "agy" and antigravity["resume"] == ["--conversation", "<conversation id>"], f"the Antigravity entry names its executable and resume: {antigravity}")
-    # Every variable the two resolvers read is on the clear list.
+    # Clear-list entries name a resolver or session-hook reader.
     coord_source = COORD.read_text(encoding="utf-8")
     manna_source = (ROOT / "tools" / "agent-manna" / "src" / "main.rs").read_text(encoding="utf-8")
+    hook_source = (ROOT / "lib/hook_identity.py").read_text(encoding="utf-8")
     for name in CONTRACT_CLEAR:
-        require(name in coord_source or name in manna_source, f"{name} is read by coord or manna")
+        require(name in coord_source or name in manna_source or name in hook_source,
+                f"{name} is read by coord, manna or the session hooks")
     print(f"  ok: stand-in process names {names}; contract {contract['contract']} clears {len(clear)} variables, supplies none")
 
 
@@ -766,6 +769,7 @@ def leaked_environment(parent_env: dict[str, str], parent: Runtime, parent_name:
         "AGENT_DO_COORD_PID_START": anchor["lstart"],
         "AGENT_DO_COORD_RUNTIME": parent_name,
         "AGENT_DO_COORD_MODEL": "the-launcher-model",
+        "AGENT_DO_HOOK_RUNTIME": parent_name,
         # The request loop sits between a tool and agy: naming it must not hide agy.
         "AGENT_DO_COORD_ANCHOR_NAMES": os.path.basename(sys.executable).lower(),
         "CLAUDECODE": "1",

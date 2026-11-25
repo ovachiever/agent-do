@@ -36,11 +36,10 @@ if [ -z "$AGENT_DO" ]; then
 fi
 [ -n "$AGENT_DO" ] || exit 0
 
-# Background with a hard bound: a pulse write must never add latency to the
-# session's hook chain, and a wedged spawn must never linger. The tool itself
-# also guarantees exit 0 with empty output in --from-hook mode.
-(
-    printf '%s' "$INPUT" | perl -e '
+# Match the other hook's process-group timeout: an identity prerequisite is
+# bounded too, and failure emits no telemetry under an inherited identity.
+bounded_run() {
+    perl -e '
         setpgrp(0, 0);
         $SIG{ALRM} = sub { kill KILL => -$$ };
         alarm shift(@ARGV);
@@ -48,7 +47,24 @@ fi
         if (!$pid) { exec @ARGV or exit 127 }
         waitpid($pid, 0);
         exit($? >> 8);
-    ' 5 "$AGENT_DO" coord pulse record --from-hook >/dev/null 2>&1
+    ' "$@"
+}
+
+# Give the telemetry child the payload's Manna identity as well as its Coord
+# name. Resolve runtime ancestry before backgrounding, so a real Codex thread
+# stays Codex even when a Claude session has inherited a Codex variable.
+AGENT_DO_PATH=$(command -v "$AGENT_DO")
+RESOLVED=$(readlink "$AGENT_DO_PATH" 2>/dev/null || printf '%s' "$AGENT_DO_PATH")
+AGENT_DO_DIR=$(cd "$(dirname "$RESOLVED")" 2>/dev/null && pwd)
+IDENTITY_SETUP=$(printf '%s' "$INPUT" | bounded_run 2 python3 "$AGENT_DO_DIR/lib/hook_identity.py" --pulse 2>/dev/null) || exit 0
+eval "$IDENTITY_SETUP"
+unset IDENTITY_SETUP
+
+# Background with a hard bound: a pulse write must never add latency to the
+# session's hook chain, and a wedged spawn must never linger. The tool itself
+# also guarantees exit 0 with empty output in --from-hook mode.
+(
+    printf '%s' "$INPUT" | bounded_run 5 "$AGENT_DO" coord pulse record --from-hook >/dev/null 2>&1
 ) &
 disown 2>/dev/null || true
 exit 0

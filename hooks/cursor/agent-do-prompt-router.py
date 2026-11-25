@@ -32,7 +32,11 @@ def main() -> None:
     if repo is None:
         sys.exit(0)
 
+    sys.path.insert(0, str(repo / "lib"))
+    from hook_identity import cursor_session
+
     payload = {
+        "session_id": cursor_session(raw),
         "prompt": prompt,
         "cwd": normalize_cwd(raw),
     }
