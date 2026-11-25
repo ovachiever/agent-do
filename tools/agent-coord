@@ -1898,8 +1898,18 @@ def reduce_pulse(existing: dict[str, Any] | None, payload: dict[str, Any]) -> di
                 }
         state.pop("attention", None)
     elif event == "Notification":
-        state["status"] = "needs-user"
-        state["attention"] = {"message": clip(payload.get("message"), PULSE_PROMPT_CHARS)}
+        notification_type = payload.get("notification_type")
+        if notification_type == "permission_prompt":
+            state["status"] = "needs-user"
+            state["attention"] = {"message": clip(payload.get("message"), PULSE_PROMPT_CHARS)}
+        elif notification_type == "idle_prompt":
+            state["status"] = "finished"
+            state.pop("activity", None)
+            state.pop("attention", None)
+        else:
+            # Authentication success and unknown types carry no lifecycle
+            # verdict. Preserve any existing activity or genuine demand.
+            return None
     elif event == "Stop":
         state["status"] = "finished"
         state.pop("activity", None)

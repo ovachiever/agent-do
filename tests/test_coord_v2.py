@@ -1081,6 +1081,47 @@ def pulse_event(payload: dict, *, cwd: Path, env: dict[str, str]) -> subprocess.
     )
 
 
+def test_pulse_notifications() -> None:
+    reduce_pulse = runpy.run_path(str(ROOT / "tools/agent-coord"))["reduce_pulse"]
+    working = reduce_pulse(None, {"hook_event_name": "UserPromptSubmit", "prompt": "fix the parser"})
+    working = reduce_pulse(working, {"hook_event_name": "PreToolUse", "tool_name": "Bash"})
+    finished = reduce_pulse(working, {"hook_event_name": "Stop"})
+
+    permission = reduce_pulse(finished, {
+        "hook_event_name": "Notification",
+        "notification_type": "permission_prompt",
+        "message": "needs permission for Bash",
+    })
+    require(permission["status"] == "needs-user", f"permission must demand attention after Stop: {permission}")
+    require(permission["attention"] == {"message": "needs permission for Bash"}, f"permission message missing: {permission}")
+
+    for previous in (working, permission, finished):
+        idle = reduce_pulse(previous, {
+            "hook_event_name": "Notification",
+            "notification_type": "idle_prompt",
+            "message": "waiting for input",
+        })
+        require(idle["status"] == "finished", f"idle notification must finish, not demand attention: {idle}")
+        require("attention" not in idle and "activity" not in idle, f"idle notification left stale activity or demand: {idle}")
+        require(idle["latest_prompt"] == previous["latest_prompt"] and idle["turns"] == previous["turns"], f"idle lost turn context: {idle}")
+        require(idle["event_count"] == previous["event_count"] + 1, f"idle notification was not counted: {idle}")
+
+    # An informational or unrecognized notification carries no lifecycle
+    # verdict, including when there is no pulse yet or a real demand is open.
+    for previous in (None, working, permission, finished):
+        before = json.dumps(previous, sort_keys=True)
+        for fields in ({}, *({"notification_type": value} for value in (
+            "auth_success", "future_notification", "", None, 7, [], {},
+        ))):
+            ignored = reduce_pulse(previous, {
+                "hook_event_name": "Notification",
+                "message": "needs permission for Bash",
+                **fields,
+            })
+            require(ignored is None, f"non-demand notification changed pulse: {fields} -> {ignored}")
+            require(json.dumps(previous, sort_keys=True) == before, f"ignored notification mutated prior pulse: {fields}")
+
+
 def test_pulse(tmp_path: Path, env_base: dict[str, str]) -> None:
     project = tmp_path / "pulse_project"
     project.mkdir()
@@ -1120,7 +1161,7 @@ def test_pulse(tmp_path: Path, env_base: dict[str, str]) -> None:
         env=env_a,
     )
     pulse_event(
-        {"hook_event_name": "Notification", "session_id": "pulse-aaa", "cwd": str(project), "message": "needs permission for Bash"},
+        {"hook_event_name": "Notification", "notification_type": "permission_prompt", "session_id": "pulse-aaa", "cwd": str(project), "message": "needs permission for Bash"},
         cwd=project,
         env=env_a,
     )
@@ -1147,6 +1188,16 @@ def test_pulse(tmp_path: Path, env_base: dict[str, str]) -> None:
     )
     pulse_event({"hook_event_name": "Stop", "session_id": "pulse-ddd", "cwd": str(project)}, cwd=project, env=env_d)
 
+    for notification_type in ("idle_prompt", "auth_success", "future_notification"):
+        result = pulse_event(
+            {"hook_event_name": "Notification", "notification_type": notification_type, "session_id": "pulse-ddd", "cwd": str(project), "message": "notification after Stop"},
+            cwd=project,
+            env=env_d,
+        )
+        require(result.returncode == 0 and result.stdout == "", f"notification hook must be silent success: {result}")
+        settled = coord_json(["pulse", "show"], cwd=project, env=env_d)["pulse"]
+        require(settled["status"] == "finished" and "attention" not in settled, f"{notification_type} created a false demand: {settled}")
+
     # Unknown events are ignored, malformed stdin is silent success.
     pulse_event({"hook_event_name": "SomeFutureEvent", "session_id": "pulse-ddd", "cwd": str(project)}, cwd=project, env=env_d)
     garbage = subprocess.run(
@@ -1160,7 +1211,7 @@ def test_pulse(tmp_path: Path, env_base: dict[str, str]) -> None:
     )
     require(garbage.returncode == 0 and garbage.stdout == "", "malformed stdin must be silent success")
     shown_d = json.loads(coord(["pulse", "show", "--json"], cwd=project, env=env_d).stdout)["pulse"]
-    require(shown_d["status"] == "finished" and shown_d["event_count"] == 2, f"unknown event must not count: {shown_d}")
+    require(shown_d["status"] == "finished" and shown_d["event_count"] == 3, f"only idle notification must count: {shown_d}")
 
     # Attention-first ordering among live peers: needs-user, working, no-pulse, finished.
     peers = json.loads(coord(["peers", "--json"], cwd=project, env=env_c).stdout)["peers"]
@@ -3062,6 +3113,7 @@ def test_canonical_board_guards(tmp: Path, base: dict[str,str]) -> None:
 
 
 def main() -> int:
+    test_pulse_notifications()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp).resolve()
         fake_home = tmp_path / "home"
