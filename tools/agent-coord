@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import pwd
@@ -16,15 +17,225 @@ import socket
 import subprocess
 import sys
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+PROJECT_CONTRACT = "coord-project/1"
+RESERVATION_CONTRACT = "coord-reservation/1"
+PROJECT_VERSION = 1
+
+
+class CoordinationRefused(Exception):
+    def __init__(self, reason: str, message: str, **details: Any) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.details = details
+
+
+class GitLayout:
+    """Coord's standalone read of Git's canonical checkout registration.
+
+    Keep the tool copyable alongside a different Manna for compatibility
+    probes. Like agent-git's placement resolver, use NUL worktree records
+    and verify the primary against the common directory, never its name.
+    """
+    def __init__(self, cwd: Path) -> None:
+        facts = (git_output(cwd, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel") or "").splitlines()
+        if len(facts) != 3:
+            raise CoordinationRefused("project_unavailable", "Cannot resolve this Git working checkout")
+        self.git_dir, self.common_dir, self.toplevel = (Path(value).resolve() for value in facts)
+        self.via_worktree = self.git_dir != self.common_dir
+        records = (git_output(cwd, "worktree", "list", "--porcelain", "-z") or "").split("\0\0")
+        primary = records[0].split("\0")
+        if not primary[0].startswith("worktree ") or "bare" in primary:
+            raise CoordinationRefused("project_unavailable", "Coord requires a registered primary working checkout")
+        self.canonical_root = Path(primary[0][len("worktree "):]).resolve()
+        owner = (git_output(self.canonical_root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel") or "").splitlines()
+        if len(owner) != 3 or [Path(value).resolve() for value in owner] != [self.common_dir, self.common_dir, self.canonical_root]:
+            raise CoordinationRefused("project_unavailable", "The registered primary does not own this common Git directory; repair its registration")
+        self.linked_roots = [Path(record.split("\0", 1)[0][len("worktree "):]).resolve()
+                             for record in records[1:] if record.startswith("worktree ")]
+
+
+def strict_json(path: Path, default: Any = None) -> Any:
+    try:
+        if path.is_symlink():
+            raise ValueError("symlinked state")
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError) as exc:
+        raise CoordinationRefused("invalid_state", f"Cannot read {path}: {exc}") from exc
+
+
+def durable_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(path.name + ".pending")
+    with pending.open("w") as stream:
+        stream.write(json.dumps(value, sort_keys=True, indent=2) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    pending.replace(path)
+    sync_directory(path.parent)
+
+
+def sync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def file_lock(path: Path, *, wait: bool = True):
+    if path.is_symlink():
+        raise CoordinationRefused("invalid_state", f"Refusing symlinked lock {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        try:
+            yield
+        finally:
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def project_layout(cwd: Path) -> GitLayout:
+    try:
+        return GitLayout(cwd)
+    except OSError as exc:
+        raise CoordinationRefused("project_unavailable", str(exc)) from exc
+
+
+def canonical_manna_board(layout: GitLayout) -> Path:
+    board = layout.canonical_root / ".manna"
+    if board.is_symlink():
+        raise CoordinationRefused("invalid_work", "Canonical Manna board must not be a symlink")
+    return board
+
+
+def board_identity(root: Path) -> str | None:
+    """Read Manna's canonical public identity, never derive one from origin/name."""
+    path = root / ".manna/federation.yaml"
+    if not path.exists():
+        return None
+    if path.is_symlink():
+        raise CoordinationRefused("invalid_state", f"Refusing symlinked board identity {path}")
+    text = path.read_text()
+    ids = re.findall(r"^board_id:\s*['\"]?(mb-[0-9a-f]{32})['\"]?\s*$", text, re.MULTILINE)
+    versions = re.findall(r"^version:\s*(\d+)\s*$", text, re.MULTILINE)
+    if len(ids) != 1 or versions != ["1"]:
+        raise CoordinationRefused("unsupported_schema", f"Unrecognized canonical Manna identity at {path}")
+    return ids[0]
+
+
+def local_authority(layout: GitLayout) -> dict[str, Any]:
+    # The path and inode bind this authority to one local Git store. A clone,
+    # copied manifest, origin URL or hostname alone never selects it. Remote
+    # callers must arrive through Holy's authenticated host execution route.
+    stat = layout.common_dir.stat()
+    return {"host": socket.gethostname(), "uid": os.getuid(),
+            "common_dir": str(layout.common_dir), "device": stat.st_dev, "inode": stat.st_ino}
+
+
+def project_manifest(layout: GitLayout) -> dict[str, Any] | None:
+    path = layout.common_dir / "agent-do/coord-project.json"
+    record = strict_json(path)
+    if record is None:
+        return None
+    if not isinstance(record, dict) or record.get("version") != PROJECT_VERSION or record.get("contract") != PROJECT_CONTRACT:
+        raise CoordinationRefused("unsupported_schema", f"Unsupported Coord project state at {path}")
+    if record.get("local_authority") != local_authority(layout):
+        raise CoordinationRefused("authority_unavailable", "This is a replica or moved authority. Route mutations to the recorded authority; no local fallback.", authority=record.get("local_authority"))
+    if record.get("board_id") != board_identity(layout.canonical_root):
+        raise CoordinationRefused("project_changed", "Canonical Manna identity changed; refusing to combine project state.")
+    if record.get("phase") not in {"migrating", "active", "suspended"}:
+        raise CoordinationRefused("unsupported_schema", "Unknown Coord migration phase")
+    if record["phase"] == "suspended" and record.get("resume_phase") not in {"migrating", "active"}:
+        raise CoordinationRefused("unsupported_schema", "Unknown suspended migration phase")
+    migration_id = record.get("migration_id")
+    if not isinstance(migration_id, str) or not re.fullmatch(r"[0-9a-f]{32}", migration_id) or not isinstance(record.get("sources"), list):
+        raise CoordinationRefused("unsupported_schema", "Malformed migration identity or source inventory")
+    archive = layout.common_dir / "agent-do/coord-migrations" / migration_id
+    if record.get("snapshot") != str(archive / "snapshot.json"):
+        raise CoordinationRefused("invalid_state", "Migration snapshot escaped its project archive")
+    for index, source in enumerate(record["sources"]):
+        if not isinstance(source, dict):
+            raise CoordinationRefused("invalid_state", "Malformed migration source")
+        path = Path(source.get("path", ""))
+        root = path.parent.parent
+        valid_root = root == layout.common_dir or (root.parent == layout.common_dir / "worktrees")
+        if not valid_root or path != root / "agent-do/coord" or source.get("backup") != str(archive / f"original-{index}") or not isinstance(source.get("files"), dict):
+            raise CoordinationRefused("invalid_state", "Migration source escaped the canonical project")
+    return record
+
+
+def legacy_stores(layout: GitLayout) -> list[Path]:
+    # Include registrations whose checkout has disappeared. Their records
+    # must not be silently left behind by a project cutover.
+    dirs = [layout.common_dir]
+    if (layout.common_dir / "worktrees").exists():
+        dirs.extend(sorted(path for path in (layout.common_dir / "worktrees").iterdir() if path.is_dir()))
+    return [path / "agent-do/coord" for path in dirs]
+
+
+def fence_legacy(path: Path, record: dict[str, Any]) -> None:
+    marker = {"contract": PROJECT_CONTRACT, "authority_id": record["authority_id"],
+              "refusal": "legacy_writer", "message": "Coord moved to the canonical project store; upgrade this CLI/hook. Do not restore this directory."}
+    if path.is_symlink():
+        raise CoordinationRefused("legacy_writer", f"Symlinked legacy store {path} prevents cutover")
+    if path.exists():
+        if path.is_file() and strict_json(path) == marker:
+            return
+        raise CoordinationRefused("legacy_writer", f"Legacy state appeared at {path}; cutover remains blocked. Preserve and reconcile it before recovery.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Exclusive creation detects an old writer that recreated the directory
+    # in the rename/fence interval. Never overwrite such a writer's records.
+    try:
+        with path.open("x") as stream:
+            stream.write(json.dumps(marker, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync_directory(path.parent)
+    except FileExistsError as exc:
+        raise CoordinationRefused("legacy_writer", f"A legacy writer raced cutover at {path}") from exc
+
+
+@contextmanager
+def project_write_gate(cwd: Path, expected_root: Path, *, wait: bool = True, layout: GitLayout | None = None):
+    if layout is None and not git_output(cwd, "rev-parse", "--git-dir"):
+        yield
+        return
+    layout = layout or project_layout(cwd)
+    with file_lock(layout.common_dir / "agent-do/coord-project.lock", wait=wait):
+        record = project_manifest(layout)
+        selected = layout.git_dir / "agent-do/coord"
+        if record:
+            if record["phase"] != "active":
+                raise CoordinationRefused("migration_pending", "Coord mutation is frozen; inspect the project and run project recover when ready.", migration=record)
+            selected = layout.common_dir / "agent-do/coord-canonical"
+            for legacy in legacy_stores(layout):
+                fence_legacy(legacy, record)
+            claims = strict_json(selected / "claims.json", {"claims": []})
+            if (not isinstance(claims, dict) or claims.get("version", 1) != PROJECT_VERSION
+                    or not isinstance(claims.get("claims"), list) or not isinstance(claims.get("reservations", {}), dict)
+                    or any(not isinstance(row, dict) or row.get("contract") != RESERVATION_CONTRACT for row in claims.get("reservations", {}).values())):
+                raise CoordinationRefused("unsupported_schema", "Unknown canonical ownership schema; all mutations are refused")
+        if expected_root != selected:
+            raise CoordinationRefused("route_changed", "Project storage changed during this invocation; retry through the current CLI.")
+        yield
 
 
 HELP = """agent-coord - Project-local state and interrupt broker
 
 Commands:
+  project inspect                        Read coord-project/1 identity, migration and capabilities
+  project migrate --operation <id>       Opt this project into the common-Git Coord store;
+                                         preserve originals and refuse incompatible writers/conflicts
+  project recover --operation <id>       Finish the recorded interrupted cutover (same originals)
+  project rollback --operation <id>      Freeze mutations; retain canonical state and old-writer fences
   touch [--from-hook]                     Renew local presence lease; bind this session's Manna proof
                                          (from `manna identity`) and receive drops addressed to its item.
                                          --from-hook reads the payload session_id from JSON stdin;
@@ -50,6 +261,17 @@ Commands:
   territory show                         Render the full territory ownership map
   guard check [<path> ...] [--staged]    Warn (never block) when paths hit live claims/territories
   guard install                          Install the warn-only pre-commit guard hook
+  guard assignment <mn-id>               Read the exact current claim/attempt/work-order binding
+  guard reservations                     Read managed reservations without renewing any presence
+  guard reserve|expand|release|verify --request <file|->
+                                         coord-reservation/1 JSON: operation_id, authority_id,
+                                         assignment (from guard assignment), expected_generation,
+                                         paths (array); release instead requires reason, no paths.
+                                         Enforced under Manna -> project -> Coord locks; no override
+                                         of principal/host. verify checks changed paths before each
+                                         managed phase. Manual guard check stays advisory.
+                                         release permits the owner from any checkout; a scoped Manna
+                                         coordinator/operator only after the claim/attempt ended.
   status                                 Show current state summary and interrupt counts
   interrupts [--mark-seen] [--limit N]   Show contention/notice/dependency/novelty interrupts
   focus set <goal> [--path <path> ...] [--phase <p>] [--note <text>]
@@ -534,19 +756,21 @@ def checkout_branch(cwd: Path) -> str | None:
     return normalize_branch(git_output(cwd, "symbolic-ref", "--quiet", "--short", "HEAD"))
 
 
-def resolve_project_paths(cwd: Path) -> dict[str, str]:
+def resolve_project_paths(cwd: Path) -> dict[str, Any]:
     git_dir_text = git_output(cwd, "rev-parse", "--git-dir")
     if git_dir_text:
-        git_dir = Path(git_dir_text)
-        if not git_dir.is_absolute():
-            git_dir = (cwd / git_dir).resolve()
-        project_root_text = git_output(cwd, "rev-parse", "--show-toplevel")
-        project_root = Path(project_root_text).resolve() if project_root_text else cwd.resolve()
-        coord_root = git_dir / "agent-do" / "coord"
+        layout = project_layout(cwd)
+        record = project_manifest(layout)
+        coord_root = ((layout.common_dir / "agent-do/coord-canonical") if record
+                      else (layout.git_dir / "agent-do/coord"))
         return {
-            "project_root": str(project_root),
+            "layout": layout,
+            "project_root": str(layout.toplevel),
+            "canonical_root": str(layout.canonical_root),
+            "checkout_id": str(layout.git_dir),
+            "common_dir": str(layout.common_dir),
             "coord_root": str(coord_root),
-            "storage": "git-local",
+            "storage": "git-canonical" if record else "git-local",
         }
 
     project_root = cwd.resolve()
@@ -558,6 +782,272 @@ def resolve_project_paths(cwd: Path) -> dict[str, str]:
         "coord_root": str(coord_root),
         "storage": "global-fallback",
     }
+
+
+# Migration stores the original directories intact. These are the existing
+# Coord files, not another workflow ledger. Unknown files/envelopes refuse a
+# cutover so a newer writer's state can never be silently discarded.
+COORD_FILES = {
+    "agents.json": ("agents", dict), "focus.json": ("focus", dict),
+    "sessions.json": ("anchors", dict), "pulse.json": ("pulse", dict),
+    "claims.json": ("claims", list), "needs.json": ("needs", list),
+    "publishes.json": ("publishes", list), "drops.json": ("drops", list),
+    "bells.json": (None, dict), "events.jsonl": (None, list),
+}
+
+
+def store_fingerprint(path: Path) -> dict[str, str]:
+    return {entry.name: hashlib.sha256(entry.read_bytes()).hexdigest()
+            for entry in sorted(path.iterdir()) if entry.name != ".lock" and entry.is_file() and not entry.is_symlink()}
+
+
+def migration_record_order(record: dict[str, Any]) -> tuple[datetime, str]:
+    stamps = [parse_iso(record.get(key)) for key in ("updated_at", "last_seen", "stopped_at", "created_at")]
+    return (max((stamp for stamp in stamps if stamp is not None), default=datetime.min.replace(tzinfo=timezone.utc)),
+            json.dumps(record, sort_keys=True))
+
+
+def migration_identity(record: dict[str, Any]) -> dict[str, str]:
+    binding = record.get("manna") or {}
+    if not isinstance(binding, dict):
+        raise CoordinationRefused("invalid_state", "Invalid legacy Manna identity binding")
+    return {key: value for key, value in {
+        "session": record.get("session"), "manna_session": binding.get("session"), "proof": binding.get("proof")
+    }.items() if value}
+
+
+def incompatible_migration_writer(row: dict[str, Any]) -> bool:
+    if row.get("writer_contract") == PROJECT_CONTRACT or classify_presence(row) in {"dead", "stopped", "stale"}:
+        return False
+    # A historical tool-call shell is not a live incompatible writer. This
+    # migration-only check does not change session-leader presence semantics.
+    recorded_process = process_liveness({**row, "anchor_verified": True})
+    return recorded_process is not False
+
+
+def migration_snapshot(sources: list[Path]) -> dict[str, Any]:
+    merged: dict[str, Any] = {name: (kind() if key is None else {key: kind()})
+                              for name, (key, kind) in COORD_FILES.items()}
+    event_material: dict[str, dict[str, Any]] = {}
+    cursors: dict[str, list[tuple[str, int]]] = {}
+    identities: dict[str, dict[str, str]] = {}
+    anchor_origins: dict[str, list[dict[str, Any]]] = {}
+    for source in sources:
+        if not source.exists():
+            continue
+        if not source.is_dir() or source.is_symlink():
+            raise CoordinationRefused("invalid_state", f"Not a legacy Coord directory: {source}")
+        unknown = [p.name for p in source.iterdir() if p.name != ".lock" and (p.name not in COORD_FILES or p.is_symlink() or not p.is_file())]
+        if unknown:
+            raise CoordinationRefused("unsupported_schema", f"Unknown legacy files in {source}", files=unknown)
+        for name, (key, kind) in COORD_FILES.items():
+            path = source / name
+            if not path.exists():
+                continue
+            if name == "events.jsonl":
+                try:
+                    incoming = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+                except ValueError as exc:
+                    raise CoordinationRefused("invalid_state", f"Invalid event journal {path}") from exc
+                for event in incoming:
+                    if not isinstance(event, dict) or type(event.get("seq")) is not int or not event.get("id"):
+                        raise CoordinationRefused("unsupported_schema", f"Unrecognized legacy event in {path}")
+                    encoded = json.dumps(event, sort_keys=True)
+                    if encoded not in event_material:
+                        event_material[encoded] = {**event, "legacy_seq": event["seq"], "migration_sources": []}
+                    event_material[encoded]["migration_sources"].append(str(source))
+                continue
+            envelope = strict_json(path)
+            if not isinstance(envelope, dict) or (key and set(envelope) != {key}):
+                raise CoordinationRefused("unsupported_schema", f"Unknown legacy envelope at {path}")
+            incoming = envelope[key] if key else envelope
+            if not isinstance(incoming, kind):
+                raise CoordinationRefused("invalid_state", f"Invalid record collection at {path}")
+            target = merged[name][key] if key else merged[name]
+            if isinstance(incoming, dict):
+                for identity, value in incoming.items():
+                    if name == "bells.json" and value is not True:
+                        raise CoordinationRefused("invalid_state", f"Invalid bell at {path}")
+                    if name != "bells.json" and not isinstance(value, dict):
+                        raise CoordinationRefused("invalid_state", f"Invalid record {identity} at {path}")
+                    if name in {"agents.json", "focus.json", "pulse.json"}:
+                        known = identities.setdefault(identity, {})
+                        for field, bound in migration_identity(value).items():
+                            if field in known and known[field] != bound:
+                                raise CoordinationRefused("ownership_conflict", f"Conflicting principal for {identity}; originals are unchanged.", source=str(source), field=field)
+                            known[field] = bound
+                        target[identity] = max((target[identity], value), key=migration_record_order) if identity in target else value
+                    elif name == "sessions.json":
+                        if not isinstance(value.get("session"), str) or not value["session"]:
+                            raise CoordinationRefused("invalid_state", f"Invalid session mint at {path}")
+                        anchor_origins.setdefault(identity, []).append({"source": str(source), "record": value})
+                        target[identity] = max((target[identity], value), key=migration_record_order) if identity in target else value
+                    else:
+                        if identity in target and target[identity] != value:
+                            raise CoordinationRefused("ownership_conflict", f"Conflicting {name} identity {identity}; originals are unchanged.", source=str(source))
+                        target[identity] = value
+                    if name == "agents.json":
+                        cursors.setdefault(identity, []).append((str(source), value.get("last_interrupt_seq", 0)))
+            else:
+                for value in incoming:
+                    if not isinstance(value, dict):
+                        raise CoordinationRefused("invalid_state", f"Invalid record at {path}")
+                    identity = value.get("id") or (value.get("owner"), value.get("path") if name == "claims.json" else value.get("key"))
+                    duplicates = [row for row in target if (row.get("id") or (row.get("owner"), row.get("path") if name == "claims.json" else row.get("key"))) == identity]
+                    if duplicates and duplicates[0] != value:
+                        raise CoordinationRefused("ownership_conflict", f"Conflicting {name} record {identity}", source=str(source))
+                    if not duplicates:
+                        target.append(value)
+    agents = merged["agents.json"]["agents"]
+    incompatible = [key for key, row in agents.items() if incompatible_migration_writer(row)]
+    if incompatible:
+        raise CoordinationRefused("incompatible_writer", "Upgrade known CLI/hook writers and let their owning sessions touch, or retire verified execution before cutover. Unknown liveness is not retirement.", agents=incompatible)
+    claims = merged["claims.json"]["claims"]
+    for i, claim in enumerate(claims):
+        path = claim.get("path")
+        if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise CoordinationRefused("ambiguous_path", "Legacy claim is not project-relative", claim=claim)
+        for other in claims[i + 1:]:
+            if other.get("owner") != claim.get("owner") and path_overlaps(path, str(other.get("path", ""))):
+                raise CoordinationRefused("ownership_conflict", "Overlapping legacy claims prevent cutover", claims=[claim, other])
+    events = list(event_material.values())
+    events.sort(key=lambda row: (row.get("created_at", ""), row["legacy_seq"], row["migration_sources"][0]))
+    for seq, row in enumerate(events, 1):
+        row["seq"] = seq  # IDs remain byte-for-byte; origin disambiguates legacy evt_ counters.
+    for identity, origins in cursors.items():
+        unacknowledged = [event["seq"] for event in events
+                          if not any(source in event["migration_sources"] and event["legacy_seq"] <= cursor
+                                     for source, cursor in origins)]
+        # Conservative replay after interleaving journals. Existing drop acks
+        # remain authoritative; an old cursor cannot hide new peer events.
+        agents[identity]["last_interrupt_seq"] = min(unacknowledged, default=len(events) + 1) - 1
+    archived = {key: sorted(rows, key=lambda row: row["source"]) for key, rows in anchor_origins.items()
+                if len({json.dumps(row["record"], sort_keys=True) for row in rows}) > 1}
+    if archived:
+        # The newest mint becomes the single canonical anchor. Every former
+        # UUID remains addressable with its original store, never rewritten.
+        merged["sessions.json"]["legacy_anchors"] = archived
+    merged["events.jsonl"] = events
+    return merged
+
+
+def project_view(cwd: Path) -> dict[str, Any]:
+    layout = project_layout(cwd)
+    record = project_manifest(layout)
+    view = {"success": True, "tool": "coord", "contract": PROJECT_CONTRACT,
+            "project": {"board_id": board_identity(layout.canonical_root), "root": str(layout.canonical_root),
+                        "common_dir": str(layout.common_dir), "authority_id": record.get("authority_id") if record else None},
+            "checkout": {"id": str(layout.git_dir), "root": str(layout.toplevel)},
+            "migration": record or {"phase": "legacy"},
+            "mutation_route": {"transport": "local-cli", "entrypoint": "agent-do coord",
+                               "remote": "Holy authenticated host execution at the recorded authority; no replica fallback"},
+            "capabilities": [PROJECT_CONTRACT, RESERVATION_CONTRACT]}
+    if record is None:
+        try:
+            migration_snapshot(legacy_stores(layout))
+            view["preflight"] = {"ready": bool(view["project"]["board_id"])}
+        except CoordinationRefused as exc:
+            view["preflight"] = {"ready": False, "reason": exc.reason, "message": str(exc), **exc.details}
+    return view
+
+
+def migrate_project(cwd: Path, action: str, operation: str) -> dict[str, Any]:
+    layout = project_layout(cwd)
+    control = layout.common_dir / "agent-do"
+    manifest_path = control / "coord-project.json"
+    if not operation.strip():
+        raise CoordinationRefused("invalid_request", "A stable operation ID is required")
+    with file_lock(control / "coord-project.lock"), ExitStack() as stack:
+        record = project_manifest(layout)
+        if record is None and action == "recover":
+            raise CoordinationRefused("migration_missing", "No cutover is recorded; opt in explicitly with project migrate")
+        if action == "rollback":
+            if not record:
+                raise CoordinationRefused("migration_missing", "No migration exists to suspend")
+            if record["phase"] != "suspended":
+                record["resume_phase"] = record["phase"]
+                record["phase"] = "suspended"
+                record["rollback"] = {"operation_id": operation, "at": now_iso(), "behavior": "freeze; preserve canonical state and legacy fences"}
+                durable_json(manifest_path, record)
+            return project_view(cwd)
+        if record and record["phase"] == "active":
+            return project_view(cwd)
+        if record and action != "recover":
+            raise CoordinationRefused("migration_pending", "Use project recover for the recorded cutover")
+        if record and record["phase"] == "suspended":
+            record["phase"] = record["resume_phase"]
+            if record["phase"] == "active":
+                for source in legacy_stores(layout):
+                    fence_legacy(source, record)
+                durable_json(manifest_path, record)
+                return project_view(cwd)
+            durable_json(manifest_path, record)
+        if not record:
+            board_id = board_identity(layout.canonical_root)
+            if not board_id:
+                raise CoordinationRefused("board_missing", "Initialize the canonical Manna board identity before opting in")
+            sources = legacy_stores(layout)
+            for source in sources:
+                if source.is_dir():
+                    stack.enter_context(file_lock(source / ".lock"))
+            merged = migration_snapshot(sources)
+            migration_id = uuid.uuid4().hex
+            archive = control / "coord-migrations" / migration_id
+            record = {"contract": PROJECT_CONTRACT, "version": PROJECT_VERSION, "phase": "migrating",
+                      "board_id": board_id, "authority_id": "authority-" + uuid.uuid4().hex,
+                      "local_authority": local_authority(layout), "operation_id": operation,
+                      "migration_id": migration_id, "started_at": now_iso(), "sources": [],
+                      "snapshot": str(archive / "snapshot.json")}
+            for index, source in enumerate(sources):
+                record["sources"].append({"path": str(source), "backup": str(archive / f"original-{index}"),
+                                           "files": store_fingerprint(source) if source.is_dir() else {}})
+            durable_json(archive / "snapshot.json", merged)
+            record["snapshot_sha256"] = hashlib.sha256((archive / "snapshot.json").read_bytes()).hexdigest()
+            durable_json(manifest_path, record)  # Durable intent precedes any source rename.
+        else:
+            for source in record["sources"]:
+                path = Path(source["path"])
+                backup = Path(source["backup"])
+                if path.is_dir():
+                    stack.enter_context(file_lock(path / ".lock"))
+                elif backup.is_dir():
+                    stack.enter_context(file_lock(backup / ".lock"))
+        for source in record["sources"]:
+            path, backup = Path(source["path"]), Path(source["backup"])
+            if path.is_dir():
+                if backup.exists() or store_fingerprint(path) != source["files"]:
+                    raise CoordinationRefused("legacy_writer", f"Legacy records changed during cutover at {path}; preserve and reconcile them.")
+                path.rename(backup)
+                sync_directory(path.parent)
+                sync_directory(backup.parent)
+            if source["files"] and (not backup.is_dir() or store_fingerprint(backup) != source["files"]):
+                raise CoordinationRefused("invalid_state", f"Original backup is missing or changed: {backup}")
+            fence_legacy(path, record)
+        for source in legacy_stores(layout):
+            fence_legacy(source, record)
+        snapshot = Path(record["snapshot"])
+        merged = strict_json(snapshot)
+        if not isinstance(merged, dict) or set(merged) != set(COORD_FILES):
+            raise CoordinationRefused("invalid_state", "Migration snapshot is missing or has an unknown schema")
+        if hashlib.sha256(snapshot.read_bytes()).hexdigest() != record.get("snapshot_sha256"):
+            raise CoordinationRefused("invalid_state", "Migration snapshot changed after the cutover intent")
+        destination = control / "coord-canonical"
+        destination.mkdir(parents=True, exist_ok=True)
+        for name, value in merged.items():
+            if name == "events.jsonl":
+                path = destination / name
+                with path.open("w") as stream:
+                    for row in value:
+                        stream.write(json.dumps(row, sort_keys=True) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            else:
+                durable_json(destination / name, value)
+        sync_directory(destination)
+        record["phase"] = "active"
+        record["cutover_at"] = now_iso()
+        durable_json(manifest_path, record)
+        return project_view(cwd)
 
 
 def ps_lstart(pid: int) -> str | None:
@@ -1189,10 +1679,13 @@ def mint_session(coord_root: Path, anchor_key: str) -> str:
             if sessions_path.exists():
                 try:
                     loaded = json.loads(sessions_path.read_text())
+                    if coord_root.name == "coord-canonical" and (not isinstance(loaded, dict) or not isinstance(loaded.get("anchors"), dict) or loaded.get("version", 1) != PROJECT_VERSION):
+                        raise CoordinationRefused("unsupported_schema", "Unknown canonical session-identity schema")
                     if isinstance(loaded, dict) and isinstance(loaded.get("anchors"), dict):
                         payload = loaded
-                except json.JSONDecodeError:
-                    pass
+                except json.JSONDecodeError as exc:
+                    if coord_root.name == "coord-canonical":
+                        raise CoordinationRefused("invalid_state", "Cannot read canonical session identities") from exc
             anchors = payload["anchors"]
             entry = anchors.get(anchor_key)
             if isinstance(entry, dict) and isinstance(entry.get("session"), str) and entry["session"]:
@@ -1231,6 +1724,89 @@ def path_overlaps(a: str, b: str) -> bool:
     if a == "." or b == ".":
         return True
     return a.startswith(f"{b}/") or b.startswith(f"{a}/")
+
+
+def case_insensitive_paths(layout: GitLayout) -> bool:
+    try:
+        return (layout.common_dir / "head").samefile(layout.common_dir / "HEAD")
+    except OSError:
+        return False
+
+
+def checkout_relative(layout: GitLayout, path: Path) -> tuple[Path, str] | None:
+    """Resolve checkout ancestors, leaving in-checkout symlinks visible."""
+    roots = sorted([layout.canonical_root, *layout.linked_roots], key=lambda p: len(p.parts), reverse=True)
+    for root in roots:
+        if path.is_relative_to(root):
+            return root, path.relative_to(root).as_posix()
+    for ancestor in (path, *path.parents):
+        resolved = ancestor.resolve()
+        if resolved in roots:
+            return resolved, path.relative_to(ancestor).as_posix()
+    return None
+
+
+def editing_path(layout: GitLayout, cwd: Path, value: str) -> str:
+    """One namespace across checkouts; escaping or divergent aliases refuse."""
+    if not isinstance(value, str) or not value.strip() or any(ord(c) < 32 for c in value):
+        raise CoordinationRefused("ambiguous_path", "Editing paths must be nonempty strings without control characters")
+    raw = Path(value)
+    if ".." in raw.parts or any(part.casefold() == ".git" for part in raw.parts):
+        raise CoordinationRefused("ambiguous_path", "Parent traversal and Git metadata are not editing boundaries", path=value)
+    roots = sorted([layout.canonical_root, *layout.linked_roots], key=lambda p: len(p.parts), reverse=True)
+
+    try:
+        lexical = raw if raw.is_absolute() else cwd.resolve() / raw
+        located = checkout_relative(layout, lexical)
+        if located is None:
+            raise CoordinationRefused("ambiguous_path", "Editing boundary escapes every checkout of this project", path=value)
+        source_root, lexical_name = located
+        resolved_path = (source_root / lexical_name).resolve()
+        if not resolved_path.is_relative_to(source_root):
+            raise CoordinationRefused("ambiguous_path", "Editing boundary escapes its checkout", path=value)
+        resolved = resolved_path.relative_to(source_root).as_posix()
+        # A symlink's meaning may differ between branches. Granting either
+        # interpretation would hide an overlapping boundary in the other.
+        for root in roots:
+            candidate = (root / lexical_name).resolve()
+            if not candidate.is_relative_to(root) or candidate.relative_to(root).as_posix() != resolved:
+                raise CoordinationRefused("ambiguous_path", "Editing path resolves differently across linked checkouts", path=value)
+    except (OSError, RuntimeError) as exc:
+        raise CoordinationRefused("ambiguous_path", f"Cannot resolve editing boundary {value}: {exc}") from exc
+    if any(part.casefold() == ".git" for part in Path(resolved).parts):
+        raise CoordinationRefused("ambiguous_path", "Editing boundary resolves into Git metadata", path=value)
+    return resolved.casefold() if case_insensitive_paths(layout) else resolved
+
+
+def advisory_boundaries(layout: GitLayout, value: str) -> set[str]:
+    """Possible in-project overlap of an advisory path, even if branches disagree.
+
+    Out-of-project declarations cannot poison unrelated managed boundaries.
+    Both the lexical prefix and every branch's resolved meaning remain
+    candidates, so dangling or divergent aliases only block relevant work.
+    """
+    if not isinstance(value, str) or not value:
+        return {"."}  # No boundary can be established; do not infer disjointness.
+    path = Path(value)
+    path = Path(os.path.normpath(path if path.is_absolute() else layout.canonical_root / path))
+    names: set[str] = set()
+    try:
+        located = checkout_relative(layout, path)
+        if located:
+            names.add(located[1])
+            candidates = [root / located[1] for root in [layout.canonical_root, *layout.linked_roots]]
+        else:
+            candidates = [path]
+        for candidate in candidates:
+            try:
+                resolved = checkout_relative(layout, candidate.resolve())
+                if resolved:
+                    names.add(resolved[1])
+            except (OSError, RuntimeError):
+                continue  # Its lexical prefix is still a possible overlap.
+    except (OSError, RuntimeError):
+        return {"."}
+    return {name.casefold() if case_insensitive_paths(layout) else name for name in names}
 
 
 def classify_presence(record: dict[str, Any], liveness: bool | None | object = ...) -> str:
@@ -1491,16 +2067,9 @@ def manna_binding(payload: dict[str, Any] | None) -> dict[str, Any] | None:
 def canonical_board_root(project_root: Path) -> tuple[Path, bool]:
     """The checkout whose `.manna/` is the board. A worktree carries a copy; the board lives with the common git dir."""
 
-    def absolute(text: str | None) -> Path | None:
-        if not text:
-            return None
-        path = Path(text)
-        return (path if path.is_absolute() else project_root / path).resolve()
-
-    git_dir = absolute(git_output(project_root, "rev-parse", "--git-dir"))
-    common = absolute(git_output(project_root, "rev-parse", "--git-common-dir"))
-    if git_dir and common and git_dir != common:
-        return common.parent, True
+    if git_output(project_root, "rev-parse", "--git-dir"):
+        layout = project_layout(project_root)
+        return layout.canonical_root, layout.via_worktree
     return project_root, False
 
 
@@ -1573,14 +2142,20 @@ def readdress_command(project_root: Path, drop: dict[str, Any], for_item: dict[s
 
 
 class CoordStore:
-    def __init__(self, cwd: Path, *, identify: bool = True, payload_session: str | None = None) -> None:
+    def __init__(self, cwd: Path, *, identify: bool = True, payload_session: str | None = None, observe: bool = False) -> None:
         paths = resolve_project_paths(cwd)
         self.cwd = cwd.resolve()
         self.project_root = Path(paths["project_root"])
         self.coord_root = Path(paths["coord_root"])
         self.storage = paths["storage"]
+        self.paths = paths
+        self.layout = paths.get("layout")
+        self.fold_paths = bool(self.layout and case_insensitive_paths(self.layout))
+        self.observe = observe
 
-        self.coord_root.mkdir(parents=True, exist_ok=True)
+        if not observe:
+            with project_write_gate(self.cwd, self.coord_root, layout=self.layout):
+                self.coord_root.mkdir(parents=True, exist_ok=True)
         self.agents_path = self.coord_root / "agents.json"
 
         # What a host-bound runtime's binding said (bound with the
@@ -1604,7 +2179,8 @@ class CoordStore:
 
         if identify:
             self.anchor = process_anchor()
-            ident = derive_identity(self.coord_root, self.anchor, payload_session=payload_session)
+            with project_write_gate(self.cwd, self.coord_root, layout=self.layout):
+                ident = derive_identity(self.coord_root, self.anchor, payload_session=payload_session)
             self._manna_identity = self.anchor.get("manna")
             self.agent_id = str(ident["agent_id"])
             self.identity_source = str(ident["source"])
@@ -1660,6 +2236,14 @@ class CoordStore:
 
     @contextmanager
     def locked(self, *, wait: bool = True):
+        # Lock order: Manna board (only reservation operations), project gate,
+        # Coord ledger. No subprocess asking Manna runs under these locks.
+        with project_write_gate(self.cwd, self.coord_root, wait=wait, layout=self.layout):
+            with self._ledger_lock(wait=wait):
+                yield
+
+    @contextmanager
+    def _ledger_lock(self, *, wait: bool = True):
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         with self.lock_path.open("a+") as fh:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -1675,6 +2259,15 @@ class CoordStore:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _read_json(self, path: Path, default: Any) -> Any:
+        if self.storage == "git-canonical":
+            value = strict_json(path, default)
+            if not isinstance(value, dict) or ("version" in value and value["version"] != PROJECT_VERSION):
+                raise CoordinationRefused("unsupported_schema", f"Unknown canonical Coord schema at {path}")
+            if path.name in COORD_FILES:
+                key, kind = COORD_FILES[path.name]
+                if key and (key not in value or not isinstance(value[key], kind)):
+                    raise CoordinationRefused("invalid_state", f"Invalid canonical record collection at {path}")
+            return value
         if not path.exists():
             return default
         try:
@@ -1683,10 +2276,37 @@ class CoordStore:
             return default
 
     def _write_json(self, path: Path, payload: Any) -> None:
+        if self.storage == "git-canonical":
+            # Legacy mutations must retain managed reservations and operation
+            # receipts sharing claims.json, and any additive envelope fields.
+            wrapper = COORD_FILES.get(path.name, (None, dict))[0]
+            if wrapper:
+                payload = {**self._read_json(path, payload), **payload}
+            durable_json(path, payload)
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
         tmp.replace(path)
+
+    def _paths_overlap(self, left: str, right: str) -> bool:
+        return path_overlaps(left.casefold(), right.casefold()) if self.fold_paths else path_overlaps(left, right)
+
+    def _managed_warnings(self, paths: list[str]) -> list[dict[str, Any]]:
+        if self.storage != "git-canonical":
+            return []
+        warnings = []
+        for reservation in self._reservation_state()["reservations"].values():
+            if reservation["state"] != "active" or reservation["owner"] == self.agent_id:
+                continue
+            for path in paths:
+                candidates = advisory_boundaries(self.layout, path)
+                for boundary in reservation["paths"]:
+                    if any(self._paths_overlap(candidate, boundary) for candidate in candidates):
+                        warnings.append({"path": path, "kind": "managed_reservation", "owner": reservation["owner"],
+                                         "owner_label": reservation["owner"], "owned_path": boundary,
+                                         "reservation_id": reservation["id"], "mode": "advisory"})
+        return warnings
 
     def _load_agents(self) -> dict[str, dict[str, Any]]:
         payload = self._read_json(self.agents_path, {"agents": {}})
@@ -1890,6 +2510,8 @@ class CoordStore:
         payload = self._read_json(self.bells_path, {})
         # Reject content-bearing/corrupt state instead of forwarding any of it.
         if not isinstance(payload, dict) or any(value is not True for value in payload.values()):
+            if self.storage == "git-canonical":
+                raise CoordinationRefused("invalid_state", "Invalid canonical bell state")
             return {}
         return payload
 
@@ -2075,6 +2697,8 @@ class CoordStore:
         # lock and the hooks bound every coord call). First contact binds;
         # `touch` and `whoami` refresh.
         existing = self._load_agents().get(self.agent_id)
+        if self.observe:
+            return existing or {"agent_id": self.agent_id}
         binding: dict[str, Any] | None = None
         has_proof = isinstance(existing, dict) and isinstance(existing.get("manna"), dict) and bool(existing["manna"].get("proof"))
         # Until a proof is bound every call retries: a hook process without the
@@ -2113,6 +2737,12 @@ class CoordStore:
                 # next call with intact ancestry writes the verified anchor
                 # (mn-dd9be1).
                 anchor_fields = {key: current.get(key) for key in anchor_fields}
+            departed = current.get("stopped") or current.get("dead") or process_liveness(current) is False
+            same_anchor = all(current.get(key) == anchor_fields.get(key) for key in ("pid", "pid_start"))
+            if departed and (same_anchor or not self.anchor.get("anchor_verified")):
+                # Polling with a departed lead's environment is observation,
+                # not a resume. Only a verified new execution can revive it.
+                return current
             current.update(
                 {
                     "agent_id": self.agent_id,
@@ -2125,6 +2755,8 @@ class CoordStore:
                     **anchor_fields,
                     "host": self.anchor.get("host"),
                     "runtime": self.runtime,
+                    "writer_contract": PROJECT_CONTRACT,
+                    "checkout": {"id": self.paths.get("checkout_id"), "root": str(self.project_root)},
                 }
             )
             if self.anchor.get("pane"):
@@ -2347,6 +2979,7 @@ class CoordStore:
             and peer["status"] == "active"
             and peer.get("mode") == "writer"
             and (peer.get("focus") or {}).get("phase") == "building"
+            and (peer.get("checkout") or {}).get("root", str(self.project_root)) == str(self.project_root)
         ]
         if not builders:
             return None
@@ -2415,6 +3048,7 @@ class CoordStore:
                 "lease_expires_at": record.get("lease_expires_at"),
                 "current": agent_id == self.agent_id,
                 "runtime": record.get("runtime"),
+                "checkout": record.get("checkout") or {"id": None, "root": record.get("project_root")},
                 # The runtime's own session id as this record carries it (a
                 # Claude session id, a Codex thread id, an Antigravity
                 # conversation id), spelled exactly as the worker and wake
@@ -2524,6 +3158,266 @@ class CoordStore:
         claims.sort(key=lambda item: item.get("path", ""))
         return claims
 
+    def _reservation_state(self) -> dict[str, Any]:
+        payload = self._read_json(self.claims_path, {"claims": []})
+        if not isinstance(payload.get("claims"), list) or not isinstance(payload.get("reservations", {}), dict) or not isinstance(payload.get("operations", {}), dict):
+            raise CoordinationRefused("unsupported_schema", "Unknown claims/reservation state")
+        for row in payload.get("reservations", {}).values():
+            if not isinstance(row, dict) or row.get("contract") != RESERVATION_CONTRACT or row.get("state") not in {"active", "released"}:
+                raise CoordinationRefused("unsupported_schema", "Unrecognized managed reservation; no mutation is allowed")
+        payload.setdefault("reservations", {})
+        payload.setdefault("operations", {})
+        return payload
+
+    def _manna_work_locked(self, layout: GitLayout, item: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read canonical Manna under its lock, never call a locking CLI here."""
+        board = canonical_manna_board(layout)
+        if not re.fullmatch(r"mn-[0-9a-f]{6,}", item):
+            raise CoordinationRefused("invalid_work", "Invalid canonical board or item")
+        try:
+            path = board / "issues.jsonl"
+            if path.is_symlink():
+                raise ValueError("symlinked board rows")
+            rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+            matches = [row for row in rows if row["id"] == item]
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise CoordinationRefused("invalid_work", f"Cannot read canonical Manna rows: {exc}") from exc
+        if len(matches) != 1:
+            raise CoordinationRefused("invalid_work", "Item is absent or ambiguous on the canonical board", item_id=item)
+        row = matches[0]
+        if row.get("type") not in (None, "item") or row.get("kind") not in (None, "item"):
+            raise CoordinationRefused("invalid_work", "Only Manna items may reserve editing", item_id=item)
+        intent = strict_json(board / "managed-intent.json", {"version": 1, "intents": []})
+        if not isinstance(intent, dict) or intent.get("version") != 1 or not isinstance(intent.get("intents"), list):
+            raise CoordinationRefused("unsupported_schema", "Unknown Manna transaction shape")
+        if any(entry.get("issue_id") in (item, "board") for entry in intent["intents"]):
+            raise CoordinationRefused("work_pending", "Manna has an unfinished transaction; recover it before editing")
+        attempt = self._item_attempt(item, layout.canonical_root)
+        if attempt.get("error"):
+            raise CoordinationRefused("invalid_work", attempt["error"])
+        if attempt["managed"]:
+            metadata = strict_json(board / "managed.json")["items"][item]
+            if any(release.get("claim_release") == "pending" for release in metadata.get("releases", [])):
+                raise CoordinationRefused("work_pending", "A managed claim release is unfinished")
+        return row, attempt
+
+    def _assignment_locked(self, layout: GitLayout, item: str) -> dict[str, Any]:
+        row, attempt = self._manna_work_locked(layout, item)
+        if row.get("status") != "in_progress" or not all(row.get(key) for key in ("claimed_by", "claimed_at", "claim_token_hash")):
+            raise CoordinationRefused("stale_assignment", "The item has no current working claim", item_id=item)
+        order = row.get("prompt")
+        try:
+            if not isinstance(order, str) or not order.startswith(".handoff/"):
+                raise ValueError("missing work order")
+            path = layout.canonical_root / order
+            if path.is_symlink() or not path.resolve().is_relative_to(layout.canonical_root / ".handoff"):
+                raise ValueError("work order escapes canonical handoff root")
+            text = path.read_text()
+            if not text.startswith("---\n"):
+                raise ValueError("no frontmatter")
+            front, body = text[4:].split("\n---\n", 1)
+            lines = front.splitlines()
+            if sum(line.startswith("binding:") for line in lines) != 1:
+                raise ValueError("no unique binding")
+            material = "---\n" + "\n".join("binding: ''" if line.startswith("binding:") else line for line in lines) + "\n---\n" + body
+            digest = "sha256:" + hashlib.sha256(material.encode()).hexdigest()
+            if digest != row.get("handoff_digest"):
+                raise ValueError("work order changed or is unsealed")
+        except (OSError, ValueError) as exc:
+            raise CoordinationRefused("work_order_revised", str(exc)) from exc
+        binding = {"board_id": board_identity(layout.canonical_root), "item_id": item,
+                   "attempt": attempt["attempt"] if attempt["managed"] else 1,
+                   "attempt_source": "managed" if attempt["managed"] else "claim",
+                   "claimant": row["claimed_by"], "claim_proof": row["claim_token_hash"],
+                   "claimed_at": row["claimed_at"], "work_order": {"path": order, "digest": digest}}
+        binding["id"] = "assignment-" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        return binding
+
+    def reservation_view(self, item: str | None = None) -> dict[str, Any]:
+        layout = project_layout(self.cwd)
+        view = project_view(self.cwd)
+        if view["migration"]["phase"] != "active":
+            raise CoordinationRefused("migration_required", "Managed editing requires an active canonical project store")
+        with file_lock(canonical_manna_board(layout) / "board.lock"):
+            with self.locked():
+                state = self._reservation_state()
+                result = {"success": True, "tool": "coord", "contract": RESERVATION_CONTRACT,
+                          "project": view["project"], "checkout": view["checkout"],
+                          "reservations": list(state["reservations"].values()),
+                          "manual_claims": state["claims"], "manual_mode": "advisory"}
+                if item:
+                    result["assignment"] = self._assignment_locked(layout, item)
+                return result
+
+    def _release_actor(self, layout: GitLayout, held: dict[str, Any], principal: dict[str, Any]) -> dict[str, Any]:
+        actor = {"session": principal["session"], "proof": principal["proof"], "checkout": str(layout.git_dir), "authority": "owner"}
+        if (principal["session"] == held["principal"]["session"]
+                and hmac.compare_digest(principal["proof"], held["principal"]["proof"])):
+            return actor  # Explicit owner abandonment works from any checkout.
+        row, attempt = self._manna_work_locked(layout, held["assignment"]["item_id"])
+        grants = strict_json(canonical_manna_board(layout) / "coordinators.json", {"version": 1, "grants": []})
+        if not isinstance(grants, dict) or grants.get("version", 1) != 1 or not isinstance(grants.get("grants", []), list):
+            raise CoordinationRefused("unsupported_schema", "Unknown Manna coordinator grants")
+        grant_id = None
+        for grant in grants.get("grants", []):
+            if not isinstance(grant, dict) or not isinstance(grant.get("scope"), dict):
+                raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator grant")
+            scope = grant["scope"]
+            if any(not isinstance(scope.get(key, []), list) or not all(isinstance(value, str) for value in scope.get(key, [])) for key in ("items", "tracks")):
+                raise CoordinationRefused("unsupported_schema", "Invalid Manna coordinator scope")
+            # Match managed::Authority::resolve: live means not revoked;
+            # both session and proof must match, with item or direct track scope.
+            if (grant.get("revoked") is None and grant.get("coordinator_id") == principal["session"]
+                    and isinstance(grant.get("coordinator_proof"), str)
+                    and hmac.compare_digest(grant["coordinator_proof"], principal["proof"])
+                    and (row["id"] in scope.get("items", []) or row.get("track") in scope.get("tracks", []))):
+                grant_id = grant["id"]
+                break
+        if principal.get("operator") is not True and grant_id is None:
+            raise CoordinationRefused("missing_authority", "Release requires the original owner, operator or a scoped Manna coordinator grant")
+        bound = held["assignment"]
+        same_claim = (row.get("claimed_by") == bound["claimant"] and row.get("claim_token_hash") == bound["claim_proof"]
+                      and row.get("claimed_at") == bound["claimed_at"])
+        newer_attempt = attempt["managed"] and attempt["attempt"] > bound["attempt"]
+        if row.get("status") not in {"open", "in_progress", "blocked", "done"}:
+            raise CoordinationRefused("invalid_work", "Unknown Manna claim status")
+        if same_claim and not newer_attempt and row.get("status") not in {"open", "done"}:
+            raise CoordinationRefused("active_assignment", "Manna must end or replace this current claim/attempt before a coordinator or operator releases its reservation")
+        actor.update(authority="operator" if principal.get("operator") is True else "coordinator", grant=grant_id)
+        return actor
+
+    def _reservation_conflicts(self, state: dict[str, Any], paths: list[str], reservation_id: str, layout: GitLayout, principal_proof: str,
+                               *, advisory: bool = True, granted: list[str] | tuple[str, ...] = ()) -> None:
+        agents = self._load_agents()
+
+        def own_declaration(owner: str) -> bool:
+            binding = (agents.get(owner) or {}).get("manna") or {}
+            return owner == self.agent_id and binding.get("proof") == principal_proof
+
+        for row in state["reservations"].values():
+            if row["id"] == reservation_id or row["state"] != "active":
+                continue
+            if any(self._paths_overlap(a, b) for a in paths for b in row["paths"]):
+                raise CoordinationRefused("ownership_conflict", "Another assignment reserves this editing boundary", reservation=row)
+        if not advisory:
+            return  # A later advisory declaration cannot revoke a granted boundary.
+
+        def relevant_boundary(value: str) -> str | None:
+            candidates = advisory_boundaries(layout, value)
+            candidates = {candidate for candidate in candidates if not any(
+                boundary == "." or candidate == boundary or candidate.startswith(boundary + "/") for boundary in granted)}
+            if not any(self._paths_overlap(path, candidate) for path in paths for candidate in candidates):
+                return None
+            # Only potentially overlapping declarations need strict resolution.
+            return editing_path(layout, layout.canonical_root, value)
+        for claim in state["claims"]:
+            if own_declaration(str(claim.get("owner"))):
+                continue
+            path = claim.get("path")
+            normalized = relevant_boundary(path)
+            if normalized is not None:
+                # No timeout or missing peer record converts manual ownership
+                # into permission for a managed worker.
+                raise CoordinationRefused("manual_ownership", "A manual advisory claim must be explicitly resolved before managed editing", claim=claim)
+        for owner, record in agents.items():
+            if own_declaration(owner) or self._record_mode(record) != "writer" or record.get("stopped") or process_liveness(record) is False:
+                continue
+            for territory in self._record_territory(record):
+                normalized = relevant_boundary(territory)
+                if normalized is not None:
+                    raise CoordinationRefused("unknown_ownership", "Another live or unverifiable writer declares this territory", owner=owner, path=normalized)
+
+    def reserve_editing(self, action: str, request: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"contract", "operation_id", "authority_id", "assignment", "expected_generation", "paths", "reason"}
+        if not isinstance(request, dict) or set(request) - allowed or request.get("contract") != RESERVATION_CONTRACT:
+            raise CoordinationRefused("unsupported_schema", "Expected coord-reservation/1 request; caller/host/principal overrides are not accepted")
+        if not isinstance(request.get("operation_id"), str) or not request["operation_id"].strip() or type(request.get("expected_generation")) is not int or request["expected_generation"] < 0:
+            raise CoordinationRefused("invalid_request", "operation_id and expected_generation are required")
+        asked = request.get("assignment")
+        if not isinstance(asked, dict) or not isinstance(asked.get("item_id"), str):
+            raise CoordinationRefused("invalid_request", "Copy the exact current assignment from guard assignment <item>")
+        values = request.get("paths", [])
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values) or (action != "release" and not values):
+            raise CoordinationRefused("invalid_request", "Provide a nonempty paths array")
+        if action == "release" and (values or not isinstance(request.get("reason"), str) or not request["reason"].strip()):
+            raise CoordinationRefused("invalid_request", "Release is explicit abandonment of the whole reservation and requires a reason, with no paths")
+        # Resolve the process's actual Manna principal outside all store locks.
+        principal = self._manna_identity or manna_identity()
+        if not principal or not principal.get("proof"):
+            raise CoordinationRefused("missing_authority", "Manna cannot bind this process to an authenticated principal")
+        layout = project_layout(self.cwd)
+        if self.storage != "git-canonical":
+            raise CoordinationRefused("migration_required", "Opt this project into canonical Coord storage before managed editing")
+        body_hash = hashlib.sha256(json.dumps({"action": action, "request": request}, sort_keys=True).encode()).hexdigest()
+        with file_lock(canonical_manna_board(layout) / "board.lock"):
+            with self.locked():
+                project = project_manifest(layout)
+                if request.get("authority_id") != project["authority_id"]:
+                    raise CoordinationRefused("authority_unavailable", "The request addresses a different project authority")
+                state = self._reservation_state()
+                operation = state["operations"].get(request["operation_id"])
+                if operation and (operation["digest"] != body_hash or operation["principal"] != principal["proof"] or operation["checkout"] != str(layout.git_dir)):
+                    raise CoordinationRefused("operation_conflict", "This operation ID already names a different request, principal or checkout")
+                reservation_id = "reservation-" + asked.get("id", "")
+                held = state["reservations"].get(reservation_id)
+                # Editing stays bound to the exact claimant and checkout.
+                # Release has its own proof/grant and ended-attempt check.
+                if action != "release":
+                    current = self._assignment_locked(layout, asked["item_id"])
+                    if current != asked:
+                        raise CoordinationRefused("stale_assignment", "The claim, attempt or sealed work order changed; re-read the assignment")
+                    if principal["proof"] != current["claim_proof"] or principal["session"] != current["claimant"]:
+                        raise CoordinationRefused("missing_authority", "Only the authenticated current Manna claimant may reserve editing")
+                if held and (held["assignment"] != asked or action != "release" and
+                             (held["principal"]["proof"] != principal["proof"] or held["checkout"]["id"] != str(layout.git_dir))):
+                    raise CoordinationRefused("missing_authority", "This reservation belongs to another principal, assignment or checkout")
+                actor = self._release_actor(layout, held, principal) if held and action == "release" else {
+                    "session": principal["session"], "proof": principal["proof"], "checkout": str(layout.git_dir), "authority": "owner"}
+                if operation:
+                    # Original receipt plus current state. A historical grant
+                    # is never represented as present permission to edit.
+                    if held != operation["result"]["reservation"]:
+                        raise CoordinationRefused("stale_generation", "The original operation completed, but the reservation has since changed", original=operation["result"], current=held)
+                    if held["state"] == "active":
+                        normalized = [editing_path(layout, self.cwd, value) for value in values]
+                        if any(path not in held["paths"] for path in normalized):
+                            raise CoordinationRefused("ambiguous_path", "The original boundary resolves differently now")
+                        self._reservation_conflicts(state, held["paths"], reservation_id, layout, principal["proof"], advisory=False)
+                    return {**operation["result"], "duplicate": True}
+                generation = held["generation"] if held else 0
+                if request["expected_generation"] != generation:
+                    raise CoordinationRefused("stale_generation", "Reservation generation changed", expected=generation)
+                if held and held["state"] == "released":
+                    raise CoordinationRefused("reservation_released", "This assignment's editing reservation was explicitly released; a new assignment is required")
+                paths = sorted({editing_path(layout, self.cwd, value) for value in values})
+                if action == "reserve" and held:
+                    raise CoordinationRefused("reservation_exists", "Use expand or verify for an existing reservation")
+                if action != "reserve" and not held:
+                    raise CoordinationRefused("reservation_missing", "No reservation exists for this assignment")
+                if action in {"reserve", "expand"}:
+                    paths = sorted(set(paths) | set(held["paths"] if held else []))
+                    self._reservation_conflicts(state, paths, reservation_id, layout, principal["proof"], granted=held["paths"] if held else [])
+                if action == "verify":
+                    if any(not any(self._paths_overlap(path, boundary) and (boundary == "." or path == boundary or path.startswith(boundary + "/")) for boundary in held["paths"]) for path in paths):
+                        raise CoordinationRefused("outside_reservation", "A changed path lies outside the current editing boundary", paths=paths)
+                    self._reservation_conflicts(state, held["paths"], reservation_id, layout, principal["proof"], advisory=False)
+                    return {"success": True, "tool": "coord", "contract": RESERVATION_CONTRACT, "mode": "enforced", "verified": True, "reservation": held, "paths": paths}
+                record = dict(held) if held else {"id": reservation_id, "contract": RESERVATION_CONTRACT,
+                    "assignment": asked, "owner": self.agent_id,
+                    "principal": {"session": principal["session"], "proof": principal["proof"], "host": socket.gethostname(), "uid": os.getuid(), "source": "manna identity in the authority process environment"},
+                    "checkout": {"id": str(layout.git_dir), "root": str(layout.toplevel)}, "created_at": now_iso(), "history": []}
+                record.update({"state": "released" if action == "release" else "active", "generation": generation + 1,
+                               "paths": held["paths"] if action == "release" else paths, "updated_at": now_iso()})
+                record["history"] = [*record["history"], {"operation_id": request["operation_id"], "action": action,
+                                                       "generation": generation + 1, "at": now_iso(), "reason": request.get("reason"), "actor": actor}]
+                result = {"success": True, "tool": "coord", "contract": RESERVATION_CONTRACT, "mode": "enforced", "duplicate": False, "reservation": record}
+                state["reservations"][reservation_id] = record
+                state["operations"][request["operation_id"]] = {"digest": body_hash, "principal": principal["proof"], "checkout": str(layout.git_dir), "result": result}
+                state["version"] = PROJECT_VERSION
+                # Record and idempotence receipt share one fsync/atomic replace.
+                self._write_json(self.claims_path, state)
+                return result
+
     def claim(self, path: str, reason: str | None, strength: str) -> tuple[bool, dict[str, Any] | None, str | None]:
         self.register_self()
         normalized = normalize_path(self.project_root, self.cwd, path)
@@ -2537,6 +3431,7 @@ class CoordStore:
                     existing["reason"] = reason
                     existing["strength"] = strength
                     existing["updated_at"] = now_iso()
+                    existing["checkout"] = {"id": self.paths.get("checkout_id"), "root": str(self.project_root)}
                     self._save_claims(claims)
                     self._append_event(
                         kind="claim",
@@ -2555,6 +3450,7 @@ class CoordStore:
                 "strength": strength,
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
+                "checkout": {"id": self.paths.get("checkout_id"), "root": str(self.project_root)},
             }
             claims.append(claim)
             self._save_claims(claims)
@@ -2773,7 +3669,7 @@ class CoordStore:
                     path
                     for own in mine
                     for other in theirs
-                    if path_overlaps(own, other)
+                    if self._paths_overlap(own, other)
                     for path in (own, other)
                 }
             )
@@ -2865,7 +3761,7 @@ class CoordStore:
                         path
                         for own in paths_a
                         for other in paths_b
-                        if path_overlaps(own, other)
+                        if self._paths_overlap(own, other)
                         for path in (own, other)
                     }
                 )
@@ -4574,7 +5470,7 @@ class CoordStore:
         )
         agents = self._load_agents()
         live = self._live_records(agents)
-        warnings: list[dict[str, Any]] = []
+        warnings: list[dict[str, Any]] = self._managed_warnings(normalized)
         claims = self._load_claims()
         for path in normalized:
             for claim in claims:
@@ -4582,7 +5478,7 @@ class CoordStore:
                 if owner == self.agent_id or owner not in live:
                     continue
                 owned = str(claim.get("path", ""))
-                if not path_overlaps(path, owned):
+                if not self._paths_overlap(path, owned):
                     continue
                 warnings.append(
                     {
@@ -4596,7 +5492,7 @@ class CoordStore:
                 )
             for agent_id, record in sorted(live.items()):
                 for owned in self._record_territory(record):
-                    if not path_overlaps(path, owned):
+                    if not self._paths_overlap(path, owned):
                         continue
                     warnings.append(
                         {
@@ -4677,6 +5573,8 @@ class CoordStore:
         with self.locked():
             agents = self._load_agents()
             current = agents.get(self.agent_id, current)
+            if current.get("stopped") or current.get("dead") or process_liveness(current) is False:
+                return
             current["last_interrupt_seq"] = seq
             agents[self.agent_id] = current
             self._save_agents(agents)
@@ -4716,6 +5614,24 @@ class CoordStore:
         # Current contentions.
         claims = self.claims()
         my_claim_paths = {item["path"] for item in claims if item.get("owner") == self.agent_id}
+        if self.storage == "git-canonical":
+            for reservation in self._reservation_state()["reservations"].values():
+                if reservation["state"] != "active":
+                    continue
+                owner = reservation["owner"]
+                declarations = ([{"owner": self.agent_id, "path": path} for path in
+                                 [*my_paths, *self._record_territory(agents.get(self.agent_id, {}))]] if owner != self.agent_id
+                                else [claim for claim in claims if claim.get("owner") != self.agent_id])
+                for declaration in declarations:
+                    overlap = [boundary for boundary in reservation["paths"] if any(
+                        self._paths_overlap(candidate, boundary) for candidate in advisory_boundaries(self.layout, declaration.get("path")))]
+                    if overlap:
+                        peer = owner if owner != self.agent_id else declaration["owner"]
+                        interrupts.append({"kind": "contention", "reason": "managed_reservation", "severity": "warning",
+                                           "peer": peer, "peer_label": peer, "paths": overlap, "keys": [],
+                                           "reservation_id": reservation["id"], "mode": "advisory",
+                                           "summary": f"Advisory declaration overlaps managed reservation {reservation['id']} held by {owner}: {', '.join(overlap)}",
+                                           "new": False, "event_id": None})
         for peer in active_peers:
             peer_focus = peer.get("focus") or {}
             peer_focus_paths = [str(item) for item in peer_focus.get("paths", [])]
@@ -4729,7 +5645,7 @@ class CoordStore:
                     mine
                     for mine in [*my_paths, *my_claim_paths]
                     for theirs in [*peer_focus_paths, *peer_claim_paths]
-                    if path_overlaps(mine, theirs)
+                    if self._paths_overlap(mine, theirs)
                 }
             )
             if not overlaps:
@@ -4838,7 +5754,7 @@ class CoordStore:
                         mine
                         for mine in my_write_paths
                         for theirs in reader_paths
-                        if path_overlaps(mine, theirs)
+                        if self._paths_overlap(mine, theirs)
                     }
                 )
                 if not shared:
@@ -5116,7 +6032,7 @@ class CoordStore:
             event_paths = [str(item) for item in event.get("paths", [])]
             event_keys = {str(item) for item in event.get("keys", [])}
             relevant = False
-            if event_paths and any(path_overlaps(mine, theirs) for mine in my_paths for theirs in event_paths):
+            if event_paths and any(self._paths_overlap(mine, theirs) for mine in my_paths for theirs in event_paths):
                 relevant = True
             if event_keys and event_keys & my_need_keys:
                 relevant = True
@@ -5218,6 +6134,13 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     sub = p.add_subparsers(dest="command")
 
+    project_p = sub.add_parser("project")
+    project_sub = project_p.add_subparsers(dest="project_command", required=True)
+    project_sub.add_parser("inspect")
+    for action in ("migrate", "recover", "rollback"):
+        operation = project_sub.add_parser(action)
+        operation.add_argument("--operation", required=True)
+
     touch_p = sub.add_parser("touch")
     touch_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
     sub.add_parser("whoami")
@@ -5255,6 +6178,12 @@ def parser() -> argparse.ArgumentParser:
     guard_check.add_argument("paths", nargs="*")
     guard_check.add_argument("--staged", action="store_true")
     guard_sub.add_parser("install")
+    guard_sub.add_parser("reservations")
+    guard_assignment = guard_sub.add_parser("assignment")
+    guard_assignment.add_argument("item")
+    for action in ("reserve", "expand", "release", "verify"):
+        managed = guard_sub.add_parser(action)
+        managed.add_argument("--request", required=True)
 
     interrupts_p = sub.add_parser("interrupts")
     interrupts_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
@@ -5483,6 +6412,23 @@ def main(argv: list[str]) -> int:
     if not args.command:
         print(HELP)
         return 0
+
+    if args.command == "project":
+        result = project_view(Path.cwd()) if args.project_command == "inspect" else migrate_project(Path.cwd(), args.project_command, args.operation)
+        return print_payload(result, args.json)
+
+    if args.command == "guard" and args.guard_command in {"assignment", "reservations", "reserve", "expand", "release", "verify"}:
+        reading = args.guard_command in {"assignment", "reservations"}
+        store = CoordStore(Path.cwd(), identify=not reading, observe=reading)
+        if reading:
+            result = store.reservation_view(getattr(args, "item", None))
+        else:
+            try:
+                request = json.load(sys.stdin) if args.request == "-" else json.loads(Path(args.request).read_text())
+            except (OSError, ValueError) as exc:
+                raise CoordinationRefused("invalid_request", f"Cannot read reservation request: {exc}") from exc
+            result = store.reserve_editing(args.guard_command, request)
+        return print_payload(result, args.json)
 
     if (
         args.command == "pulse"
@@ -5784,7 +6730,8 @@ def main(argv: list[str]) -> int:
         ok, claim, message = store.claim(args.path, args.reason, args.strength)
         if not ok:
             return error(message or "Unable to claim path", args.json)
-        return print_payload({"success": True, "tool": "coord", "claim": claim}, args.json)
+        return print_payload({"success": True, "tool": "coord", "claim": claim,
+                              "warnings": store._managed_warnings([claim["path"]])}, args.json)
 
     if args.command == "release":
         ok, payload, message = store.release(args.path)
@@ -6054,6 +7001,9 @@ def run(argv: list[str]) -> int:
         # Refused where a record is written, after the store was built.
         return error(str(refusal), "--json" in argv, code=2,
                      **({"identity_health": refusal.health} if refusal.health else {}))
+    except CoordinationRefused as refusal:
+        return error(str(refusal), "--json" in argv, code=2, contract=PROJECT_CONTRACT,
+                     reason=refusal.reason, **refusal.details)
 
 
 if __name__ == "__main__":

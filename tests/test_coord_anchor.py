@@ -359,17 +359,51 @@ def first_contact_from_an_orphan(estate: fx.Estate, other: fx.Session, base: dic
 def reuse_and_stop(estate: fx.Estate, other: fx.Session, base: dict[str, str]) -> None:
     label = "process-reuse protection and stop"
     reused = fx.Session(base, "reused-pin")
+    # A protected pin takes the proof-keyed session minted by Coord. A
+    # caller-selected label is not an identity binding under Codex/agy.
+    reused.env.pop("AGENT_DO_COORD_SESSION", None)
     reused.env["AGENT_DO_COORD_PID"] = str(os.getpid())
     reused.env["AGENT_DO_COORD_PID_START"] = "Thu Jan  1 00:00:00 1970"
-    fx.coord_json(["touch"], cwd=estate.primary, env=reused.env)
-    row_view = peer(estate, other, "session-reusedpin")
+    reused_id = fx.coord_json(["touch"], cwd=estate.primary, env=reused.env)["agent_id"]
+    row_view = peer(estate, other, reused_id)
     require(row_view["status"] == "dead" and row_view["anchor"]["kind"] == "explicit" and row_view["anchor"]["liveness"] == "gone", f"{label}: a pinned pid whose start time does not match reads dead: {row_view['status']} {row_view['anchor']}")
     stopper = fx.Session(base, "stopper")
-    fx.coord_json(["touch"], cwd=estate.primary, env=stopper.env)
+    stopper.env.pop("AGENT_DO_COORD_SESSION", None)
+    stopper_id = fx.coord_json(["touch"], cwd=estate.primary, env=stopper.env)["agent_id"]
     fx.coord_json(["stop", "--note", "done for the day"], cwd=estate.primary, env=stopper.env)
-    row_view = peer(estate, other, "session-stopper")
+    row_view = peer(estate, other, stopper_id)
     require(row_view["status"] == "stopped", f"{label}: an explicit stop reads stopped: {row_view['status']}")
     print(f"  ok: {label}: reused pid read dead (gone); stop read stopped")
+
+
+def observer_cannot_renew_departed(estate: fx.Estate, other: fx.Session, base: dict[str, str]) -> None:
+    proc = subprocess.Popen(["sleep", "60"])
+    try:
+        departed = fx.Session(base, "departed-lead", anchor=proc)
+        departed.env.pop("AGENT_DO_COORD_SESSION", None)
+        seeded = fx.coord_json(["touch"], cwd=estate.primary, env=departed.env)
+        departed.env["AGENT_DO_COORD_SESSION"] = seeded["agent"]["session"]
+        agent_id = seeded["agent_id"]
+        before = record(estate, agent_id)
+        proc.terminate(); proc.wait()
+        for command in (["whoami"], ["peers", "--all"], ["touch"], ["interrupts", "--mark-seen"]):
+            fx.coord_json(command, cwd=estate.primary, env=departed.env)
+        require(record(estate, agent_id) == before, "polls with a dead lead's environment cannot renew its lease or replace its anchor")
+        require(peer(estate, other, agent_id)["status"] == "dead", "observer leaves the lead verifiably dead")
+        # A genuine replacement execution under that same proof can resume;
+        # this uses the fixture's own still-running process and start identity.
+        resumed = dict(departed.env, AGENT_DO_COORD_PID=str(os.getpid()), AGENT_DO_COORD_PID_START=fx.lstart(os.getpid()))
+        fx.coord_json(["touch"], cwd=estate.primary, env=resumed)
+        require(peer(estate, other, agent_id)["status"] == "active", "verified new execution can resume")
+        fx.coord_json(["stop"], cwd=estate.primary, env=resumed)
+        stopped = record(estate, agent_id)
+        fx.coord_json(["peers", "--all"], cwd=estate.primary, env=resumed)
+        fx.coord_json(["interrupts", "--mark-seen"], cwd=estate.primary, env=resumed)
+        require(record(estate, agent_id) == stopped, "polling cannot undo explicit retirement")
+    finally:
+        if proc.poll() is None:
+            proc.terminate(); proc.wait()
+    print("  ok: observer cannot renew a departed or retired lead; verified replacement execution can resume")
 
 
 def legacy_shapes(estate: fx.Estate, other: fx.Session, base: dict[str, str]) -> None:
@@ -421,11 +455,13 @@ def main() -> None:
         # The session whose SessionEnd reconcile runs: pinned to the fixture
         # process with its start time, an explicit verified anchor.
         other = fx.Session(base, "other-session")
+        other.env.pop("AGENT_DO_COORD_SESSION", None)
         print("the Claude case (orphaned pulse registrations never prove death):")
         claude_case(estate, other, base, root)
         first_contact_from_an_orphan(estate, other, base, root)
         print("genuine detection preserved:")
         reuse_and_stop(estate, other, base)
+        observer_cannot_renew_departed(estate, other, base)
         legacy_shapes(estate, other, base)
     print("coord anchor tests passed")
 
