@@ -1,10 +1,12 @@
 //! Executed policy/CLI tests. Every board, Git tree, identity and Coord store
 //! is disposable and outside live repository ancestors. No operator spoofing,
 //! installed applications, harness launches or model calls.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 use chrono::Utc;
 use manna_core::issue::SessionIdentity;
@@ -39,13 +41,36 @@ struct Fixture {
     track: String,
     item: String,
     other: String,
+    anchors: RefCell<BTreeMap<String, Child>>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        for anchor in self.anchors.get_mut().values_mut() {
+            // EOF ends the fixture's cat process; reap it even after an assertion fails.
+            drop(anchor.stdin.take());
+            let _ = anchor.wait();
+        }
+    }
 }
 
 impl Fixture {
     fn command(&self, program: &Path, actor: &str) -> Command {
         let mut command = Command::new(program);
+        // An unnamed caller outside an agent runtime is keyed to its process
+        // anchor. Each fixture actor needs its own live anchor, so detached
+        // execution cannot merge all of their different pins into one row.
+        let mut anchors = self.anchors.borrow_mut();
+        let anchor = anchors.entry(actor.to_string()).or_insert_with(|| {
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap()
+        });
         let start = Command::new("ps")
-            .args(["-p", &std::process::id().to_string(), "-o", "lstart="])
+            .args(["-p", &anchor.id().to_string(), "-o", "lstart="])
             .output()
             .unwrap();
         command
@@ -62,7 +87,7 @@ impl Fixture {
             .env("AGENT_DO_HOME", self.temp.path().join("home/.agent-do"))
             .env("MANNA_SESSION_ID", actor)
             .env("MANNA_SESSION_TOKEN", format!("{TOKEN}-{actor}"))
-            .env("AGENT_DO_COORD_PID", std::process::id().to_string())
+            .env("AGENT_DO_COORD_PID", anchor.id().to_string())
             .env(
                 "AGENT_DO_COORD_PID_START",
                 String::from_utf8(start.stdout).unwrap().trim(),
@@ -107,6 +132,7 @@ impl Fixture {
             track: String::new(),
             item: String::new(),
             other: String::new(),
+            anchors: RefCell::new(BTreeMap::new()),
         };
         assert!(f
             .command(Path::new("git"), "builder")
@@ -191,8 +217,14 @@ impl Fixture {
                 ..Default::default()
             })
             .unwrap();
+        let mut coord_actors = BTreeSet::new();
         for actor in ["allocator", "lead-a", "lead-b", "reviewer", "builder"] {
-            f.coord(actor, &["touch", "--json"]);
+            let touched = f.coord(actor, &["touch", "--json"]);
+            let id = touched["agent_id"].as_str().unwrap();
+            assert!(
+                coord_actors.insert(id.to_string()),
+                "fixture actor {actor} reused Coord row {id}"
+            );
         }
         fs::write(f.root.join("source.txt"), "fixture\n").unwrap();
         assert!(f

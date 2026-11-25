@@ -187,7 +187,7 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     conversation = str(uuid.uuid4())
     runtime = Runtime(root, base, ["agy"], "recorded", runs=[conversation])
     cwd = estate.primary
-    hook_env = dict(LEAKED, AGENT_DO_REPO=str(shadow), RECORDER_LOG=str(log), RECORDER_ANSWERS=str(answers),
+    hook_env = dict(LEAKED, AGENT_DO_HOOK_RUNTIME="codex", AGENT_DO_REPO=str(shadow), RECORDER_LOG=str(log), RECORDER_ANSWERS=str(answers),
                     TMUX="/nonexistent/socket,1,0", TMUX_PANE="%7")
     clear = set(ident.CONTRACT_CLEAR)
 
@@ -199,8 +199,8 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     def clean(rows: list[dict], what: str) -> None:
         for row in rows:
             env = row["env"]
-            # The runtime label is the one thing the adapter tells its children, and it tells them itself.
-            named = sorted(name for name in clear if env.get(name) and name != "AGENT_DO_COORD_RUNTIME")
+            # The adapter supplies both runtime labels itself after clearing inherited values.
+            named = sorted(name for name in clear if env.get(name) and name not in ("AGENT_DO_COORD_RUNTIME", "AGENT_DO_HOOK_RUNTIME"))
             require(not named, f"{what}: {row['script']} was handed no variable a launcher must clear, got {named}")
             require(env.get("AGENT_DO_COORD_RUNTIME") == "antigravity", f"{what}: the runtime label is the adapter's own, not an inherited one: {env.get('AGENT_DO_COORD_RUNTIME')}")
             require("TMUX" not in env and "TMUX_PANE" not in env, f"{what}: {row['script']} was handed no pane, the inherited one was unverified: {env.get('TMUX_PANE')}")
