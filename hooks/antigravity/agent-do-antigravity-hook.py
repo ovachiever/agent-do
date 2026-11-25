@@ -393,6 +393,23 @@ def main() -> int:
                     record["coord"] = True
                 if life is not None:
                     reply = life.run(root, event, payload, conversation, cwd if cwd is not None else Path.cwd(), env, pane, record)
+            elif record.get("bind_state") in {"conflict", "not-genuine"}:
+                # Holy's pane indicator is not an agent-do identity: keep Manna,
+                # coord and agent-do's own hooks strictly bound-only while
+                # letting a verified pane show its root conversation's state
+                # across subagent conflicts and in-place CLI upgrades (mn-b718c3).
+                if lifecycle_is_off():
+                    record["lifecycle"] = "off"
+                else:
+                    life = lifecycle()
+                    if life is None:
+                        record["lifecycle"] = "unavailable"
+                    elif life.PANE_WRITES.get(event):
+                        pane, why = life.verify_pane(dict(os.environ), os.getpid())
+                        record["pane"] = pane.pane_id if pane is not None else None
+                        record["pane_check"] = why
+                        if pane is not None:
+                            life.run_holy_fallback(event, payload, conversation, dict(os.environ), pane, str(record["bind_state"]), record)
     except Exception as exc:  # the session must never pay for this hook
         record["error"] = f"{type(exc).__name__}: {exc}"
         reply = None
