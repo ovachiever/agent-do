@@ -7,6 +7,7 @@ import json
 import fcntl
 import hashlib
 import os
+import pty
 import re
 import runpy
 import shlex
@@ -26,6 +27,7 @@ THREAD_ENV_KEYS = [
     "CODEX_THREAD_ID",
     "CLAUDE_THREAD_ID",
     "CLAUDE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_AGENT_ID",
     "AGENT_DO_COORD_SESSION",
     "AGENT_DO_COORD_PID",
@@ -2809,6 +2811,255 @@ with (coord_root / ".lock").open("a+") as stream:
     print("  ok: migration conflicts/incompatible writers refuse; interrupted cutover recovers with original IDs and legacy CLI fencing", flush=True)
 
 
+def fixture_row(project: Path, item: str, **changes) -> dict:
+    """Model a completed Manna transaction in this disposable board only."""
+    path = project / '.manna/issues.jsonl'
+    rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    row = next(row for row in rows if row['id'] == item)
+    row.update(changes)
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+    return row
+
+
+def test_canonical_bell_consumption(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, _, _ = canonical_fixture(tmp, base, 'review-bells')
+    recipient = coord_json(['touch'], cwd=left, env=a)['agent_id']
+    coord_json(['project', 'migrate', '--operation', 'bells'], cwd=right, env=b)
+    bells = project / '.git/agent-do/coord-canonical/bells.json'
+    bells.write_text(json.dumps({'stale-fixture-key': True}))
+    coord_json(['bell', 'ring', '--for', recipient], cwd=right, env=b)
+    require(json.loads(bells.read_text()) == {recipient: True}, 'canonical ring prunes stale top-level bell keys')
+    for event in ('UserPromptSubmit', 'Stop'):
+        coord_json(['bell', 'ring', '--for', recipient], cwd=right, env=b)
+        args = [str(AGENT_DO), 'coord', 'bell', 'check', '--from-hook']
+        payload = json.dumps({'cwd': str(left), 'session_id': a['CODEX_THREAD_ID'], 'hook_event_name': event, 'stop_hook_active': False})
+        first = subprocess.run(args, cwd=left, env=a, input=payload, text=True, capture_output=True)
+        require(first.returncode == 0 and bool(first.stdout.strip()), f'canonical bell delivered: {first.stdout} {first.stderr}')
+        require(json.loads(bells.read_text()) == {}, 'canonical consumption removes the bell')
+        second = subprocess.run(args, cwd=left, env=a, input=payload, text=True, capture_output=True)
+        require(second.returncode == 0 and not second.stdout.strip(), 'second canonical hook is silent')
+    print('  ok: migrated bell pruning, delivery and consumption at both hook boundaries', flush=True)
+
+
+def test_canonical_release_authority(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, item_a, item_b = canonical_fixture(tmp, base, 'review-release')
+    coord_json(['project', 'migrate', '--operation', 'release'], cwd=project, env=a)
+    req = reservation_request(left, item_a, a, 'owner-reserve', ['src'])
+    held = reservation_call(left, a, 'reserve', req)['reservation']
+    # No force: the fixture worktree is clean and contains no untracked data.
+    removed = run(['git', 'worktree', 'remove', str(left)], cwd=project, env=a)
+    require(removed.returncode == 0, f'fixture worktree removal: {removed.stderr}')
+    release = {**req, 'operation_id': 'owner-release', 'expected_generation': 1, 'paths': [], 'reason': 'original checkout removed'}
+    result = reservation_call(project, a, 'release', release)
+    require(result['reservation']['state'] == 'released', 'owner releases from canonical root after worktree removal')
+    require(result['reservation']['history'][-1]['actor']['session'] == req['assignment']['claimant'], 'release records original actor')
+
+    # A fresh claim incarnation can reserve the same boundary.
+    fixture_row(project, item_a, claimed_at='2020-01-01T00:00:00Z')
+    req = reservation_request(project, item_a, a, 'next-reserve', ['src'])
+    reservation_call(project, a, 'reserve', req)
+    release = {**req, 'operation_id': 'coordinator-release', 'expected_generation': 1, 'paths': [], 'reason': 'finished or replaced assignment'}
+    principal = manna_json(['identity'], cwd=project, env=b)
+    grants_path = project / '.manna/coordinators.json'
+    grant = {'id': 'grant-fixture', 'coordinator_id': principal['session'], 'coordinator_proof': principal['proof'],
+             'scope': {'items': [item_a], 'tracks': []}, 'reason': 'fixture', 'granted_at': iso_ago(0), 'granted_by': 'operator-fixture'}
+    grants_path.write_text(json.dumps({'version': 1, 'grants': [grant]}))
+    reservation_call(project, b, 'release', release, 'active_assignment')
+    # A changed seal alone does not permit taking a live worker's reservation.
+    fixture_row(project, item_a, handoff_digest='sha256:' + '0' * 64)
+    reservation_call(project, b, 'release', release, 'active_assignment')
+    fixture_row(project, item_a, handoff_digest=req['assignment']['work_order']['digest'], status='done')
+    grants_path.write_text(json.dumps({'version': 1, 'grants': [{**grant, 'revoked': {'at': iso_ago(0), 'by': 'operator-fixture', 'reason': 'fixture'}}]}))
+    reservation_call(project, b, 'release', release, 'missing_authority')
+    grants_path.write_text(json.dumps({'version': 1, 'grants': [{**grant, 'scope': {'items': [item_b], 'tracks': []}}]}))
+    reservation_call(project, b, 'release', release, 'missing_authority')
+    grants_path.write_text(json.dumps({'version': 1, 'grants': [grant]}))
+    done = reservation_call(project, b, 'release', release)['reservation']
+    require(done['history'][-1]['actor']['authority'] == 'coordinator' and done['history'][-1]['actor']['grant'] == 'grant-fixture', 'scoped grant releases completed claim with actor receipt')
+    replacement = reservation_request(right, item_b, b, 'replacement', ['src'])
+    reservation_call(right, b, 'reserve', replacement)
+
+    # Track-scoped authority can retire a superseded managed attempt, but
+    # an unfinished Manna release/intent must finish before Coord acts.
+    track = 'mn-abcdef'
+    fixture_row(project, item_a, status='in_progress', claimed_at='2021-01-01T00:00:00Z', track=track)
+    managed_path = project / '.manna/managed.json'
+    managed_path.write_text(json.dumps({'version': 1, 'items': {item_a: {'id': item_a, 'attempt': 1}}}))
+    req = reservation_request(project, item_a, a, 'managed-reserve', ['lib'])
+    reservation_call(project, a, 'reserve', req)
+    release = {**req, 'operation_id': 'managed-release', 'expected_generation': 1, 'paths': [], 'reason': 'Manna advanced attempt'}
+    grants_path.write_text(json.dumps({'version': 1, 'grants': [{**grant, 'scope': {'items': [], 'tracks': [track]}}]}))
+    reservation_call(right, b, 'release', release, 'active_assignment')
+    managed_path.write_text(json.dumps({'version': 1, 'items': {item_a: {'id': item_a, 'attempt': 2}}}))
+    intent = project / '.manna/managed-intent.json'
+    intent.write_text(json.dumps({'version': 1, 'intents': [{'issue_id': item_a}]}))
+    reservation_call(right, b, 'release', release, 'work_pending')
+    intent.write_text(json.dumps({'version': 1, 'intents': []}))
+    reservation_call(right, b, 'release', release)
+    protected = reservation_request(project, item_a, a, 'attempt-two', ['still-active'])
+    reservation_call(project, a, 'reserve', protected)
+    old_attempt_release = {**protected, 'operation_id': 'attempt-two-release', 'expected_generation': 1, 'paths': [], 'reason': 'verify monotonic attempt'}
+    for metadata in ({}, {item_a: {'id': item_a, 'attempt': 1}}):
+        managed_path.write_text(json.dumps({'version': 1, 'items': metadata}))
+        reservation_call(right, b, 'release', old_attempt_release, 'active_assignment')
+    managed_path.write_text(json.dumps({'version': 1, 'items': {item_a: {'id': item_a, 'attempt': 3}}}))
+    reservation_call(right, b, 'release', old_attempt_release)
+    # Open/unclaimed and re-claimed incarnations are also safe transitions.
+    for index, changes in enumerate(({'status': 'open', 'claimed_by': None, 'claim_token_hash': None, 'claimed_at': None},
+                                     {'claimed_by': principal['session'], 'claim_token_hash': principal['proof']})):
+        fixture_row(project, item_a, status='in_progress', claimed_by=req['assignment']['claimant'], claim_token_hash=req['assignment']['claim_proof'], claimed_at=f'2022-01-0{index+1}T00:00:00Z')
+        fresh = reservation_request(project, item_a, a, f'transition-{index}', [f'transition-{index}'])
+        reservation_call(project, a, 'reserve', fresh)
+        fixture_row(project, item_a, **changes)
+        reservation_call(right, b, 'release', {**fresh, 'operation_id': f'transition-release-{index}', 'expected_generation': 1, 'paths': [], 'reason': 'canonical claim ended'})
+    print('  ok: owner cross-checkout release; live-claim refusal, scoped/revoked grants, completed and superseded claim/attempt recovery', flush=True)
+
+
+def test_canonical_operator_release(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, item_a, item_b = canonical_fixture(tmp, base, 'review-operator')
+    coord_json(['project', 'migrate', '--operation', 'operator'], cwd=project, env=a)
+    req = reservation_request(left, item_a, a, 'operator-reserve', ['src'])
+    reservation_call(left, a, 'reserve', req)
+    release = {**req, 'operation_id': 'operator-release', 'expected_generation': 1, 'paths': [], 'reason': 'completed fixture claim'}
+    request_file = tmp/'operator-request.json'; request_file.write_text(json.dumps(release))
+    operator = {**clean_env(a), 'MANNA_OPERATOR': '1'}
+    def terminal(args: list[str]) -> subprocess.CompletedProcess[str]:
+        master, slave = pty.openpty()
+        try:
+            return subprocess.run([str(AGENT_DO), *args], cwd=project, env=operator, stdin=slave, text=True, capture_output=True)
+        finally:
+            os.close(slave); os.close(master)
+    identity = terminal(['manna', 'identity', '--json'])
+    require(identity.returncode == 0 and json.loads(identity.stdout)['operator'], f'actual isolated Manna operator: {identity.stdout} {identity.stderr}')
+    args = ['coord','guard','release','--request',str(request_file),'--json']
+    live = terminal(args)
+    require(live.returncode == 2 and json.loads(live.stdout)['reason'] == 'active_assignment', 'operator cannot take a live current reservation')
+    coord_json(['stop'],cwd=left,env=a)
+    stopped = terminal(args)
+    require(stopped.returncode == 2 and json.loads(stopped.stdout)['reason'] == 'active_assignment', 'worker retirement alone cannot replace a Manna transition')
+    fixture_row(project, item_a, status='done')
+    reservation_call(right,b,'release',release,'missing_authority')
+    result = terminal(args)
+    require(result.returncode == 0, f'operator release: {result.stdout} {result.stderr}')
+    actor=json.loads(result.stdout)['reservation']['history'][-1]['actor']
+    require(actor['authority'] == 'operator' and actor['session'] == json.loads(identity.stdout)['session'], 'actual operator recorded in release history')
+    replacement=reservation_request(right,item_b,b,'after-operator',['src'])
+    reservation_call(right,b,'reserve',replacement)
+    print('  ok: real Manna operator refuses current claims and releases a completed reservation for replacement',flush=True)
+
+
+def test_canonical_migration_reconciliation(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, _, _ = canonical_fixture(tmp, base, 'review-reconcile')
+    old = coord_json(['touch'], cwd=left, env=a)
+    left_store = Path(old['coord_root']); agent = old['agent_id']
+    coord_json(['focus', 'set', 'old focus', '--path', 'src'], cwd=left, env=a)
+    coord_json(['touch'], cwd=right, env=a)
+    right_store = Path(coord_json(['whoami'], cwd=right, env=a)['coord_root'])
+    coord_json(['focus', 'set', 'new focus', '--path', 'src'], cwd=right, env=a)
+    for store, stamp, label in ((left_store, '2020-01-02T00:00:00Z', 'old'), (right_store, '2020-01-03T00:00:00Z', 'new')):
+        agents = json.loads((store/'agents.json').read_text()); agents['agents'][agent]['last_seen'] = stamp
+        agents['agents'][agent]['last_interrupt_seq'] = 1 if store == left_store else 0
+        agents['agents']['stale-shell'] = {'agent_id': 'stale-shell', 'anchor': 'session-leader', 'anchor_verified': False, 'last_seen': '2020-01-01T00:00:00Z', 'lease_expires_at': '2020-01-01T00:00:00Z'}
+        (store/'agents.json').write_text(json.dumps(agents))
+        focus = json.loads((store/'focus.json').read_text()); focus['focus'][agent]['updated_at'] = stamp
+        (store/'focus.json').write_text(json.dumps(focus))
+        (store/'pulse.json').write_text(json.dumps({'pulse': {agent: {'status': 'working', 'updated_at': stamp, 'detail': label}}}))
+        (store/'sessions.json').write_text(json.dumps({'anchors': {'same-anchor': {'session': label+'-uuid', 'created_at': stamp}}}))
+        event = {'id': label+'-event', 'seq': 1, 'agent_id': 'peer', 'kind': 'release', 'paths': ['src'], 'created_at': '2020-01-02T00:00:00Z' if store == left_store else '2020-01-01T00:00:00Z', 'summary': label}
+        (store/'events.jsonl').write_text(json.dumps(event)+'\n')
+    # Identity contradictions still refuse even when one record is newer.
+    agent_file = right_store/'agents.json'
+    original = agent_file.read_bytes()
+    conflicting = json.loads(original)
+    conflicting['agents'][agent]['manna']['proof'] = 'sha256:'+'0'*64
+    agent_file.write_text(json.dumps(conflicting))
+    refused = coord(['project','migrate','--operation','proof-conflict','--json'],cwd=project,env=b)
+    require(refused.returncode == 2 and json.loads(refused.stdout)['reason'] == 'ownership_conflict', 'different proofs never reconcile by timestamp')
+    agent_file.write_bytes(original)
+    # A fresh legacy session-leader lease is not an active writer when its
+    # recorded process has actually exited. Do not change general presence.
+    proc = subprocess.Popen(['sleep','60']); start = lstart(proc.pid)
+    proc.terminate(); proc.wait()
+    rows=json.loads(original)
+    rows['agents']['gone-shell']={'agent_id':'gone-shell','anchor':'session-leader','anchor_verified':False,
+                                 'pid':proc.pid,'pid_start':start,'last_seen':iso_ago(0),'lease_expires_at':iso_ago(-600)}
+    agent_file.write_text(json.dumps(rows))
+    coord_json(['project', 'migrate', '--operation', 'reconcile'], cwd=project, env=b)
+    canonical = project / '.git/agent-do/coord-canonical'
+    require(json.loads((canonical/'agents.json').read_text())['agents'][agent]['checkout']['root'] == str(right), 'newest presence keeps its checkout')
+    require(json.loads((canonical/'focus.json').read_text())['focus'][agent]['goal'] == 'new focus', 'newest focus wins')
+    require(json.loads((canonical/'pulse.json').read_text())['pulse'][agent]['detail'] == 'new', 'newest pulse wins')
+    sessions = json.loads((canonical/'sessions.json').read_text())
+    require(sessions['anchors']['same-anchor']['session'] == 'new-uuid', 'newest anchor mint is deterministic')
+    require({row['record']['session'] for row in sessions['legacy_anchors']['same-anchor']} == {'old-uuid','new-uuid'}, 'all historical mints remain namespaced with origins')
+    require(json.loads((canonical/'agents.json').read_text())['agents'][agent]['last_interrupt_seq'] == 0, 'earlier unseen peer event remains unread')
+    seen = coord_json(['interrupts'], cwd=right, env=a)['interrupts']
+    require(any(row.get('event_id') == 'new-event' for row in seen), 'unseen interleaved event is delivered')
+    print('  ok: multi-worktree telemetry and session-mint reconciliation; stale shells and interleaved unread cursor', flush=True)
+
+
+def test_canonical_path_and_advisory_edges(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, item_a, item_b = canonical_fixture(tmp, base, '12345')
+    coord_json(['project', 'migrate', '--operation', 'paths'], cwd=project, env=a)
+    coord_json(['claim', str(tmp/'unrelated-outside')], cwd=right, env=b)
+    (right/'unrelated-link').symlink_to('different-target')
+    coord_json(['claim', 'unrelated-link'], cwd=project, env=b)
+    req = reservation_request(left, item_a, a, 'path-reserve', ['Docs/Guide.md'])
+    for spelling in ('.GIT/config', '.git/config', 'src/.GiT/objects'):
+        reservation_call(left, a, 'reserve', {**req,'operation_id':'metadata-'+spelling,'paths':[spelling]}, 'ambiguous_path')
+    # Lexical checkout ancestry may include symlinks, including macOS /tmp.
+    alias = tmp/'checkout-alias'; alias.symlink_to(left, target_is_directory=True)
+    req['paths'] = [str(alias/'Docs/Guide.md')]
+    held = reservation_call(left, a, 'reserve', req)['reservation']
+    insensitive = (project/'.git/head').exists() and (project/'.git/head').samefile(project/'.git/HEAD')
+    if insensitive:
+        require(held['paths'] == ['docs/guide.md'], 'numeric repository names still fold future APFS paths')
+    proposed = 'docs/GUIDE.md' if insensitive else 'Docs/Guide.md'
+    guard = coord_json(['guard','check',proposed], cwd=right, env=b)
+    require(any(row['kind']=='managed_reservation' for row in guard['warnings']), 'advisory guard detects managed boundary with filesystem case rules')
+    late = coord_json(['claim', proposed], cwd=right, env=b)
+    require(any(row['kind']=='managed_reservation' for row in late.get('warnings',[])), 'post-grant manual claim reports managed contention')
+    verify = {**req,'operation_id':'verify','expected_generation':1,'paths':['Docs/Guide.md']}
+    require(reservation_call(left,a,'verify',verify)['verified'], 'later advisory claim cannot revoke granted editing')
+    require(reservation_call(left,a,'reserve',req)['duplicate'], 'idempotent grant survives later advisory claim')
+    for owner, checkout in ((a,left),(b,right)):
+        notices=coord_json(['interrupts','--limit','100'],cwd=checkout,env=owner)['interrupts']
+        require(any(row.get('reason')=='managed_reservation' for row in notices), 'both sides see advisory/reservation contention')
+    # Identical-looking symlinks may never escape into a sibling checkout.
+    for root in (project,left,right):
+        (root/'cross').symlink_to(right if root != right else left, target_is_directory=True)
+    reservation_call(left,a,'expand',{**verify,'operation_id':'cross','paths':['cross/src']},'ambiguous_path')
+    # A branch-local unresolved alias only blocks admission that could overlap.
+    (left/'ambiguous').symlink_to('src')
+    coord_json(['claim','ambiguous'],cwd=project,env=b)
+    blocked = reservation_request(right,item_b,b,'blocked-alias',['src'])
+    # Use the other claimant so the declaration is foreign.
+    coord_json(['release','ambiguous'],cwd=project,env=b)
+    coord_json(['claim','ambiguous'],cwd=project,env=a)
+    reservation_call(right,b,'reserve',blocked,'ambiguous_path')
+    print('  ok: metadata/case/root aliases/sibling escapes; unrelated advisory claims and grant precedence', flush=True)
+
+
+def test_canonical_board_guards(tmp: Path, base: dict[str,str]) -> None:
+    project,left,right,a,b,item_a,_=canonical_fixture(tmp,base,'review-board')
+    coord_json(['project','migrate','--operation','board'],cwd=project,env=a)
+    req=reservation_request(left,item_a,a,'typed',['src'])
+    for field,value in (('type','track'),('type','dream'),('kind','track'),('kind','dream')):
+        fixture_row(project, item_a, **{'type': 'item', 'kind': 'item', field: value})
+        reservation_call(left,a,'reserve',req,'invalid_work')
+    fixture_row(project,item_a,type='item',kind='item')
+    board=project/'.manna'; external=tmp/'external-board'; board.rename(external); board.symlink_to(external,target_is_directory=True)
+    lock=external/'board.lock'
+    if lock.exists(): lock.rename(external/'existing-board.lock')
+    for args in (['guard','reservations'],['guard','assignment',item_a]):
+        rejected=coord([*args,'--json'],cwd=left,env=a)
+        require(rejected.returncode==2 and json.loads(rejected.stdout)['reason']=='invalid_work','symlinked board read refuses')
+        require(not lock.exists(),'refused read never creates an external board lock')
+    reservation_call(left,a,'reserve',req,'invalid_work')
+    require(not lock.exists(),'refused mutation never creates an external board lock')
+    print('  ok: non-item work refused; symlinked Manna board refused before lock creation',flush=True)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -2816,6 +3067,13 @@ def main() -> int:
         fake_home.mkdir()
         env_base = dict(os.environ)
         env_base["AGENT_DO_HOME"] = str(fake_home)
+
+        test_canonical_bell_consumption(tmp_path, env_base)
+        test_canonical_release_authority(tmp_path, env_base)
+        test_canonical_operator_release(tmp_path, env_base)
+        test_canonical_migration_reconciliation(tmp_path, env_base)
+        test_canonical_path_and_advisory_edges(tmp_path, env_base)
+        test_canonical_board_guards(tmp_path, env_base)
 
         test_canonical_project_and_reservations(tmp_path, env_base)
         test_canonical_migration_recovery(tmp_path, env_base)

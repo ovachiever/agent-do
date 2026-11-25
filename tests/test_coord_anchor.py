@@ -384,7 +384,7 @@ def observer_cannot_renew_departed(estate: fx.Estate, other: fx.Session, base: d
         agent_id = fx.coord_json(["touch"], cwd=estate.primary, env=departed.env)["agent_id"]
         before = record(estate, agent_id)
         proc.terminate(); proc.wait()
-        for command in (["whoami"], ["peers", "--all"], ["touch"]):
+        for command in (["whoami"], ["peers", "--all"], ["touch"], ["interrupts", "--mark-seen"]):
             fx.coord_json(command, cwd=estate.primary, env=departed.env)
         require(record(estate, agent_id) == before, "polls with a dead lead's environment cannot renew its lease or replace its anchor")
         require(peer(estate, other, agent_id)["status"] == "dead", "observer leaves the lead verifiably dead")
@@ -396,6 +396,7 @@ def observer_cannot_renew_departed(estate: fx.Estate, other: fx.Session, base: d
         fx.coord_json(["stop"], cwd=estate.primary, env=resumed)
         stopped = record(estate, agent_id)
         fx.coord_json(["peers", "--all"], cwd=estate.primary, env=resumed)
+        fx.coord_json(["interrupts", "--mark-seen"], cwd=estate.primary, env=resumed)
         require(record(estate, agent_id) == stopped, "polling cannot undo explicit retirement")
     finally:
         if proc.poll() is None:

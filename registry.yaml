@@ -4204,7 +4204,7 @@ tools:
       bye: Delete this agent's own board records
       role: 'Declare role and territory: role set <builder|auditor|researcher|overseer> [--mode read-only|writer] --territory <path>'
       territory: 'Render the ownership map: territory show'
-      guard: 'Editing guard: check [<path> ...] [--staged] and install remain advisory; guard assignment <mn-id> | reservations are presence-neutral reads; guard reserve|expand|release|verify --request <file|-> consumes coord-reservation/1 JSON (operation_id, authority_id, exact assignment, expected_generation, paths; release requires reason instead of paths), enforces managed ownership and checks changed paths before each managed phase'
+      guard: 'Editing guard: check [<path> ...] [--staged] and install remain advisory; guard assignment <mn-id> | reservations are presence-neutral reads; guard reserve|expand|release|verify --request <file|-> consumes coord-reservation/1 JSON (operation_id, authority_id, exact assignment, expected_generation, paths; release requires reason instead of paths), enforces managed ownership and checks changed paths before each managed phase; release permits the original owner from any checkout or a scoped Manna coordinator/operator after the claim or attempt ended'
       status: Show current focus, needs, publishes, and interrupt counts
       interrupts: 'Show current interrupts: interrupts [--mark-seen] [--limit <n>]'
       focus: 'Manage structured focus and report a warn-only concurrent-builder isolation nudge: focus set <goal> [--path <p>] [--phase <phase>] [--note <t>] [--blocking-on <ref>] [--last-ship <t>] [--branch <name>] | show | clear'
