@@ -59,6 +59,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -567,6 +568,314 @@ def holy_watcher(pane: Pane, arguments: object) -> bool:
     fire_at = int(time.time() * milliseconds_per_second) + int(delay * milliseconds_per_second)
     return set_pane_options(pane, [("@holy_watcher_v1", f"v1|{HOLY_HARNESS}|watching|{fire_at}|loop-wakeup")])
 
+
+
+# Defaults matching tools/agent-manna/src/host.rs when host-runtimes.json is absent.
+ANTIGRAVITY_CODE_REQUIREMENT = (
+    'identifier "cli" and anchor apple generic and '
+    "certificate 1[field.1.2.840.113635.100.6.2.6] exists and "
+    "certificate leaf[field.1.2.840.113635.100.6.1.13] exists and "
+    'certificate leaf[subject.OU] = "EQHXZ8M8AV"'
+)
+ANTIGRAVITY_APP_DATA = (".gemini", "antigravity-cli")
+READABLE_BINDING_VERSIONS = {1, 2, 3}
+CONVERSATION_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
+UPGRADED_AGY_VNODE = re.compile(r"agy(?:\.[0-9]+\.old)?\Z")
+
+
+def agent_do_home(env: dict[str, str]) -> Path | None:
+    """Where Manna keeps host-sessions and host-runtimes.json, matching host.rs."""
+    explicit = env.get("AGENT_DO_HOME")
+    if isinstance(explicit, str) and explicit:
+        return Path(explicit)
+    home = env.get("HOME")
+    if isinstance(home, str) and home:
+        return Path(home) / ".agent-do"
+    return None
+
+
+def resolve_under_home(home: Path, parts: tuple[str, ...]) -> tuple[Path | None, str]:
+    """Resolve `home` and walk `parts`, refusing symlink components inside the store."""
+    try:
+        cursor = home.resolve()
+    except OSError as exc:
+        return None, f"cannot resolve {home}: {exc}"
+    for part in parts:
+        cursor = cursor / part
+        try:
+            if cursor.is_symlink():
+                return None, f"refusing symlink in host store: {cursor}"
+        except OSError as exc:
+            return None, f"cannot inspect {cursor}: {exc}"
+    return cursor, ""
+
+
+def utc_process_start(pid: int) -> str | None:
+    """`ps lstart` in UTC with five single-spaced tokens, matching host.rs ProcessTable::parse."""
+    try:
+        done = subprocess.run(
+            ["/bin/ps", "-o", "lstart=", "-p", str(pid)],
+            text=True, capture_output=True, timeout=FACT_BUDGET_SECONDS, check=False,
+            env={"LC_ALL": "C", "LANG": "C", "TZ": "UTC"}, stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    tokens = done.stdout.split()
+    return " ".join(tokens) if done.returncode == 0 and len(tokens) == 5 else None
+
+
+def read_host_binding(home: Path, pid: int) -> tuple[dict | None, str]:
+    """Read Manna's host-sessions/antigravity/<pid>.json for this live process incarnation."""
+    path, why = resolve_under_home(home, ("manna", "host-sessions", RUNTIME, f"{pid}.json"))
+    if path is None:
+        return None, why
+    try:
+        meta = path.lstat()
+    except OSError as exc:
+        return None, f"cannot inspect {path}: {exc}"
+    if not stat.S_ISREG(meta.st_mode):
+        return None, f"host session binding is not a regular file: {path}"
+    if meta.st_mode & 0o077 != 0:
+        return None, f"host session binding must be owner-only: {path}"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return None, f"invalid host session binding {path}: {exc}"
+    if not isinstance(data, dict) or data.get("version") not in READABLE_BINDING_VERSIONS:
+        return None, f"unsupported host session binding in {path}"
+    if data.get("runtime") != RUNTIME or type(data.get("pid")) is not int or data["pid"] != pid:
+        return None, f"host session binding {path} does not name {RUNTIME} pid {pid}"
+    bound_at = data.get("bound_at")
+    root_conv = data.get("conversation")
+    if not (isinstance(bound_at, str) and bound_at.strip() and isinstance(root_conv, str) and CONVERSATION_UUID.fullmatch(root_conv)):
+        return None, f"host session binding {path} is missing bound_at or a valid conversation UUID"
+    conflict = data.get("conflict")
+    if conflict is not None and not (isinstance(conflict, dict) and isinstance(conflict.get("conversation"), str) and CONVERSATION_UUID.fullmatch(conflict["conversation"])):
+        return None, f"host session binding {path} carries a malformed conflict block"
+    utc_start = utc_process_start(pid)
+    if not utc_start or data.get("pid_start") != utc_start:
+        return None, f"host session binding {path} belongs to an earlier pid {pid} incarnation"
+    return data, ""
+
+
+def load_runtime_trust(env: dict[str, str], home: Path) -> tuple[Path | None, str, str]:
+    """Load app_data_dir and code_requirement from host-runtimes.json, matching SystemWitness::for_runtime."""
+    trust_path, why = resolve_under_home(home, ("manna", "host-runtimes.json"))
+    if trust_path is None:
+        return None, "", why
+    entry: dict = {}
+    try:
+        meta = trust_path.lstat()
+    except FileNotFoundError:
+        meta = None
+    except OSError as exc:
+        return None, "", f"cannot inspect {trust_path}: {exc}"
+    if meta is not None:
+        if not stat.S_ISREG(meta.st_mode):
+            return None, "", f"host runtime trust record is not a regular file: {trust_path}"
+        if meta.st_mode & 0o022 != 0:
+            return None, "", f"host runtime trust record is writable by group or others: {trust_path}"
+        try:
+            parsed = json.loads(trust_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return None, "", f"invalid host runtime trust record {trust_path}: {exc}"
+        if not isinstance(parsed, dict):
+            return None, "", f"invalid host runtime trust record {trust_path}"
+        raw_entry = parsed.get(RUNTIME)
+        if raw_entry is not None:
+            if not isinstance(raw_entry, dict):
+                return None, "", f"invalid {RUNTIME} entry in {trust_path}"
+            entry = raw_entry
+    req = entry.get("code_requirement")
+    code_requirement = req.strip() if isinstance(req, str) and req.strip() else ANTIGRAVITY_CODE_REQUIREMENT
+    configured_dir = entry.get("app_data_dir")
+    if isinstance(configured_dir, str) and configured_dir.strip():
+        raw_app_data = Path(configured_dir)
+    elif env.get("AGENT_DO_HOME"):
+        return None, "", f"AGENT_DO_HOME is set and {trust_path} names no app_data_dir"
+    elif env.get("HOME"):
+        raw_app_data = Path(env["HOME"]).joinpath(*ANTIGRAVITY_APP_DATA)
+    else:
+        return None, "", "cannot locate Antigravity app_data_dir without HOME"
+    try:
+        return raw_app_data.resolve(strict=True), code_requirement, ""
+    except OSError as exc:
+        return None, "", f"cannot resolve Antigravity app_data_dir {raw_app_data}: {exc}"
+
+
+def verify_upgraded_agy_session(env: dict[str, str], home: Path, agy_pid: int, conversation: str) -> tuple[bool, str]:
+    """Verify a pre-upgrade `agy` process holds this conversation's presence lock and ran from an upgraded `agy` path."""
+    if not CONVERSATION_UUID.fullmatch(conversation):
+        return False, "conversationId is not a UUID"
+    app_data, code_requirement, why = load_runtime_trust(env, home)
+    if app_data is None:
+        return False, why
+    listing = ""
+    failure = "no lsof executable found"
+    for program in ("/usr/sbin/lsof", "/usr/bin/lsof", "lsof"):
+        try:
+            done = subprocess.run(
+                [program, "-a", "-p", str(agy_pid), "-Fn"],
+                text=True, capture_output=True, timeout=FACT_BUDGET_SECONDS, check=False, stdin=subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            continue
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            failure = f"{program}: {exc}"
+            continue
+        if done.stdout.strip():
+            listing = done.stdout
+            break
+        failure = done.stderr.strip() or f"{program} exited {done.returncode} with no output"
+    if not listing:
+        return False, f"cannot inspect open files of agy pid {agy_pid}: {failure}"
+    current_fd = ""
+    primary_txt: Path | None = None
+    open_paths: list[Path] = []
+    for line in listing.splitlines():
+        if line.startswith("f"):
+            current_fd = line[1:]
+        elif line.startswith("n"):
+            target = Path(line[1:])
+            open_paths.append(target)
+            if current_fd == "txt" and primary_txt is None:
+                primary_txt = target
+    presence_dir = app_data / "presence"
+    expected_lock = f"{conversation.lower()}.lock"
+    if not any(path.parent == presence_dir and path.name.lower() == expected_lock for path in open_paths):
+        return False, f"agy pid {agy_pid} does not hold presence/{conversation}.lock"
+    if primary_txt is None or not UPGRADED_AGY_VNODE.fullmatch(primary_txt.name):
+        return False, f"agy pid {agy_pid} primary txt {str(primary_txt) if primary_txt else 'none'} is not an agy executable"
+    if primary_txt.name != "agy":
+        if os.path.lexists(primary_txt):
+            return False, f"agy pid {agy_pid} txt {primary_txt} still exists on disk"
+    live_agy = primary_txt.parent / "agy"
+    if not live_agy.is_file():
+        return False, f"no live agy binary beside upgraded vnode at {live_agy}"
+    if primary_txt.name != "agy":
+        if os.path.lexists(primary_txt):
+            return False, f"agy pid {agy_pid} txt {primary_txt} still exists on disk"
+    else:
+        # Atomic replacement over `agy`: either the unlinked vnode no longer
+        # resolves under `codesign -d +pid`, or it still resolves to an earlier
+        # CDHash with the same code-signing Identifier as `live_agy`.
+        try:
+            running_cs = subprocess.run(
+                ["/usr/bin/codesign", "-d", "--verbose=4", f"+{agy_pid}"],
+                text=True, capture_output=True, timeout=FACT_BUDGET_SECONDS, check=False, stdin=subprocess.DEVNULL,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            return False, f"codesign check on +{agy_pid} failed: {exc}"
+        if running_cs.returncode == 0:
+            try:
+                live_cs = subprocess.run(
+                    ["/usr/bin/codesign", "-d", "--verbose=4", str(live_agy)],
+                    text=True, capture_output=True, timeout=FACT_BUDGET_SECONDS, check=False, stdin=subprocess.DEVNULL,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                return False, f"codesign display on {live_agy} failed: {exc}"
+            run_meta = dict(line.split("=", 1) for line in running_cs.stderr.splitlines() if "=" in line)
+            live_meta = dict(line.split("=", 1) for line in live_cs.stderr.splitlines() if "=" in line)
+            if not run_meta.get("Identifier") or run_meta.get("Identifier") != live_meta.get("Identifier"):
+                return False, f"agy pid {agy_pid} code identifier does not match {live_agy}"
+            if not run_meta.get("CDHash") or run_meta.get("CDHash") == live_meta.get("CDHash"):
+                return False, f"agy pid {agy_pid} runs the current on-disk binary and still failed Manna's requirement"
+    try:
+        verified = subprocess.run(
+            ["/usr/bin/codesign", "--verify", f"-R={code_requirement}", str(live_agy)],
+            text=True, capture_output=True, timeout=FACT_BUDGET_SECONDS, check=False, stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"codesign could not verify {live_agy}: {exc}"
+    if verified.returncode != 0:
+        return False, f"{live_agy} does not satisfy the Antigravity code requirement"
+    return True, f"pre-upgrade agy pid {agy_pid} holds presence lock beside verified {live_agy}"
+
+
+def authorize_holy_fallback(env: dict[str, str], home: Path, pane: Pane, bind_state: str, conversation: str) -> tuple[bool, str]:
+    """Decide whether an unbound hook event may still update Holy's verified pane (mn-b718c3)."""
+    if not CONVERSATION_UUID.fullmatch(conversation):
+        return False, "conversationId is not a UUID"
+    if bind_state == "conflict":
+        binding, why = read_host_binding(home, pane.agy_pid)
+        if binding is None:
+            return False, why
+        if binding["conversation"].lower() != conversation.lower():
+            return False, f"conversation {conversation} is not the root conversation of conflicted agy pid {pane.agy_pid}"
+        pending = binding.get("pending")
+        if pending is None:
+            return True, f"root conversation of bound conflicted agy pid {pane.agy_pid}"
+        if isinstance(pending, dict) and pending.get("state") == "not-genuine":
+            return verify_upgraded_agy_session(env, home, pane.agy_pid, conversation)
+        pending_state = pending.get("state") if isinstance(pending, dict) else pending
+        return False, f"conflicted agy pid {pane.agy_pid} was never bound (pending={pending_state!r})"
+    if bind_state == "not-genuine":
+        return verify_upgraded_agy_session(env, home, pane.agy_pid, conversation)
+    return False, f"bind state {bind_state!r} does not admit Holy fallback"
+
+
+def run_holy_fallback(event: str, payload: dict, conversation: str, raw_env: dict[str, str],
+                      pane: Pane, bind_state: str, record: dict) -> None:
+    """Publish Holy's pane state, model and watcher only, without agent-do identity or scripts (mn-b718c3)."""
+    if not PANE_WRITES.get(event):
+        return
+    home = agent_do_home(raw_env)
+    if home is None:
+        record["holy_fallback"] = "refused: neither AGENT_DO_HOME nor HOME is set"
+        return
+    allowed, why = authorize_holy_fallback(raw_env, home, pane, bind_state, conversation)
+    record["holy_fallback"] = why if allowed else f"refused: {why}"
+    if not allowed:
+        return
+    tool = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = tool.get("name") if isinstance(tool.get("name"), str) else ""
+    arguments = tool.get("args") if isinstance(tool.get("args"), dict) else {}
+
+    def withheld(what: str) -> None:
+        if pane.lost:
+            line = f"{what} withheld: {pane.lost}"
+            if line not in record.setdefault("holy", []):
+                record["holy"].append(line)
+
+    def state(lifecycle: str, reason: str) -> None:
+        if holy_state(raw_env, pane, lifecycle, reason, conversation):
+            record.setdefault("holy", []).append(f"{lifecycle}/{reason}")
+        elif pane.lost:
+            withheld(f"{lifecycle}/{reason}")
+        else:
+            record.setdefault("holy", []).append("no helper" if holy_helper(raw_env) is None else f"{lifecycle}/{reason}: the helper did not run")
+
+    def model() -> None:
+        if not holy_model(pane, payload.get("modelName")):
+            withheld("model")
+
+    if event == "SessionStart":
+        state("idle", "session-start")
+        model()
+        return
+    if event == "PreInvocation":
+        model()
+        prompt = payload.get("lastUserInput") if isinstance(payload.get("lastUserInput"), str) else ""
+        if not is_new_prompt(home, conversation, prompt, payload.get("invocationNum")):
+            return
+        state("working", "user-prompt")
+        return
+    if event == "PostToolUse":
+        state("working", "tool-complete")
+        if tool_name == SCHEDULE_TOOL and not holy_watcher(pane, arguments):
+            withheld("watcher")
+        return
+    if event == "Stop":
+        forget_prompt(home, conversation)
+        reason = (payload.get("terminationReason") if isinstance(payload.get("terminationReason"), str) else "").strip().lower()
+        failed = reason == "error" or (isinstance(payload.get("error"), str) and bool(payload["error"].strip()))
+        canceled = reason == CANCELED_REASON
+        if failed:
+            state("failed", "turn-failed")
+        elif canceled:
+            state("idle", "user-canceled")
+        else:
+            state("finished", "turn-finished")
 
 # --- the events -------------------------------------------------------------
 
