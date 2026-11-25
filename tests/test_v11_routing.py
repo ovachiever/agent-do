@@ -476,7 +476,7 @@ def main() -> int:
         base = os.environ.copy()
         base["AGENT_DO_HOME"] = str(project / ".agent-do-home")
         base["AGENT_DO_HOOK_AI"] = "off"
-        for key in ("AGENT_DO_COORD_SESSION", "CODEX_THREAD_ID", "CLAUDE_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDE_AGENT_ID", "TMUX_PANE"):
+        for key in ("AGENT_DO_COORD_SESSION", "CODEX_THREAD_ID", "CLAUDE_THREAD_ID", "CLAUDE_SESSION_ID", "CLAUDE_AGENT_ID", "CLAUDE_CODE_SESSION_ID", "TMUX_PANE"):
             base.pop(key, None)
         lead_shell = dict(base, AGENT_DO_COORD_SESSION="lead-session-0001")
         other_shell = dict(base, AGENT_DO_COORD_SESSION="other-session-0002")

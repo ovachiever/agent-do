@@ -161,6 +161,27 @@ class LaunchIdentityTests(unittest.TestCase):
                                         {"CLAUDE_CODE_SESSION_ID": value}, expected=2)
                 self.assertFalse(refused["success"])
 
+    def test_thread_health_checks_native_session_when_hook_session_is_empty(self):
+        for thread_variable in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID"):
+            for hook_session in (None, "", "  ", CHILD, PARENT):
+                for native_session in (CHILD.upper(), PARENT):
+                    with self.subTest(thread=thread_variable, hook=hook_session, native=native_session):
+                        env = {thread_variable: CHILD, "CLAUDE_CODE_SESSION_ID": native_session}
+                        if hook_session is not None:
+                            env["CLAUDE_SESSION_ID"] = hook_session
+                        report = self.run_json([MANNA, "identity", "--json"], env)
+                        health = report["identity_health"]
+                        hook_present = bool(hook_session and hook_session.strip())
+                        session_variable = "CLAUDE_SESSION_ID" if hook_present else "CLAUDE_CODE_SESSION_ID"
+                        session_id = hook_session if hook_present else native_session
+                        mismatch = session_id.lower() != CHILD.lower()
+                        self.assertEqual(health["ready"], not mismatch)
+                        self.assertEqual(health["runtime_identity"], {"variable": thread_variable, "id": CHILD})
+                        self.assertEqual([issue["kind"] for issue in health["issues"]],
+                                         ["thread-session-mismatch"] if mismatch else [])
+                        if mismatch:
+                            self.assertEqual(health["issues"][0]["variables"], [thread_variable, session_variable])
+
     def test_claude_code_session_claim_seal_status_and_close_across_aliases(self):
         def manna(args, variable="CLAUDE_CODE_SESSION_ID"):
             result = subprocess.run([str(MANNA), *args], cwd=self.project,

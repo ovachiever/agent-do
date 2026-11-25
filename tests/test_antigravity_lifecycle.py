@@ -89,6 +89,7 @@ STAND_IN_SECONDS = 600
 LEAKED = {
     # What a launching Claude session's shell hands to anything started from it.
     "CLAUDE_SESSION_ID": "11111111-aaaa-4bbb-8ccc-000000000001",
+    "CLAUDE_CODE_SESSION_ID": "11111111-aaaa-4bbb-8ccc-000000000001",
     "AGENT_DO_COORD_SESSION": "11111111-aaaa-4bbb-8ccc-000000000001",
     "CODEX_THREAD_ID": "22222222-aaaa-4bbb-8ccc-000000000002",
     "CLAUDECODE": "1",

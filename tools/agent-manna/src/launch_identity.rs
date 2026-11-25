@@ -139,19 +139,23 @@ pub fn health(source: IdentitySource) -> Value {
             "why": "The carried runtime thread and Coord session disagree. An inherited command override is a conflict; a hook payload may legitimately name a root session different from its thread. An explicit Manna pin does not establish ownership of that Coord row."
         }));
     }
-    // Cursor returns CLAUDE_SESSION_ID, but cannot remove an inherited thread
-    // variable from ordinary commands. Report that disagreement even if the
-    // caller did not carry a coord override.
-    if matches!(variable, "CODEX_THREAD_ID" | "CLAUDE_THREAD_ID")
-        && nonempty("CLAUDE_SESSION_ID")
-            .is_some_and(|id| normalized_id(&id) != normalized_id(&thread))
-    {
-        issues.push(json!({
-            "kind": "thread-session-mismatch",
-            "variables": [variable, "CLAUDE_SESSION_ID"],
-            "read_by": "manna, coord",
-            "why": "The higher-priority thread variable disagrees with the session id returned by the Claude or Cursor hook. The runtime owning these variables cannot be established from this environment alone."
-        }));
+    // The hook session takes precedence over Claude Code's native export.
+    // Neither can remove an inherited thread variable from ordinary commands:
+    // report a disagreement even without a coord override.
+    let claude_session = ["CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID"]
+        .into_iter()
+        .find_map(|name| nonempty(name).map(|id| (name, id)));
+    if let Some((claude_var, session)) = claude_session {
+        if matches!(variable, "CODEX_THREAD_ID" | "CLAUDE_THREAD_ID")
+            && normalized_id(&session) != normalized_id(&thread)
+        {
+            issues.push(json!({
+                "kind": "thread-session-mismatch",
+                "variables": [variable, claude_var],
+                "read_by": "manna, coord",
+                "why": "The higher-priority thread variable disagrees with the Claude or Cursor hook session or Claude Code's native session export. The runtime owning these variables cannot be established from this environment alone."
+            }));
+        }
     }
     report["ready"] = json!(issues.is_empty());
     report["status"] = json!(if issues.is_empty() {
