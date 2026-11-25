@@ -77,6 +77,11 @@
       "why": "environment candidate for a Claude session"
     },
     {
+      "name": "CLAUDE_CODE_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "native Claude Code Bash session id when the env-file hook is unavailable; a launcher must clear it so its child cannot inherit the parent's identity"
+    },
+    {
       "name": "AGENT_DO_COORD_SESSION",
       "read_by": "coord",
       "why": "coord session override; Claude and Cursor session-start hooks replace inherited values with their payload. Beneath observed Codex, a command override conflicting with its thread is refused; a Manna pin may name only a row already carrying its proof. Hook payloads have explicit precedence; outside that guard the environment still names the session"
@@ -122,7 +127,7 @@
     "claude": {
       "executable": "claude",
       "session": "the SessionStart hook payload's session_id",
-      "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE from the payload's session_id, every time it fires",
+      "carried_by": "environment: the session-start hook exports CLAUDE_SESSION_ID and AGENT_DO_COORD_SESSION through CLAUDE_ENV_FILE from the payload's session_id, every time it fires; Claude Code's Bash tool also exports CLAUDE_CODE_SESSION_ID, which Manna and coord read as a fallback when the earlier identity candidates are absent",
       "inherited": {
         "rule": "the payload's session_id outranks every inherited value, for the session's shells and for the coord and manna calls the session-start hook and the prompt-router make themselves (mn-5eb799)",
         "replaced": [

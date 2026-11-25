@@ -61,7 +61,7 @@ Manna derives the ownership proof the same way for all three: an HMAC of the run
 
 1. **Clear the inherited identity.** Remove every variable in `clear` from the environment of the process you start. They are how one session's identity reaches another:
 
-   `MANNA_SESSION_ID` `MANNA_SESSION_TOKEN` `CODEX_THREAD_ID` `CLAUDE_THREAD_ID` `CLAUDE_SESSION_ID` `CLAUDE_AGENT_ID` `AGENT_DO_COORD_SESSION` `AGENT_DO_COORD_PID` `AGENT_DO_COORD_PID_START` `AGENT_DO_COORD_RUNTIME` `AGENT_DO_COORD_MODEL` `AGENT_DO_COORD_ANCHOR_NAMES` `CLAUDECODE` `ANTIGRAVITY_CONVERSATION_ID`
+   `MANNA_SESSION_ID` `MANNA_SESSION_TOKEN` `CODEX_THREAD_ID` `CLAUDE_THREAD_ID` `CLAUDE_SESSION_ID` `CLAUDE_AGENT_ID` `CLAUDE_CODE_SESSION_ID` `AGENT_DO_COORD_SESSION` `AGENT_DO_COORD_PID` `AGENT_DO_COORD_PID_START` `AGENT_DO_COORD_RUNTIME` `AGENT_DO_COORD_MODEL` `AGENT_DO_COORD_ANCHOR_NAMES` `CLAUDECODE` `ANTIGRAVITY_CONVERSATION_ID`
 
    A tmux server keeps the environment it was started with and hands it to every pane. Clearing must happen in the command that starts the runtime (or in the server's global environment), not only in the process that asks for the pane.
 

@@ -229,6 +229,7 @@ THREAD_CANDIDATES: list[tuple[str, str]] = [
     ("claude", "CLAUDE_THREAD_ID"),
     ("claude", "CLAUDE_SESSION_ID"),
     ("claude", "CLAUDE_AGENT_ID"),
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
 ]
 
 ACTIVE_WINDOW_SECONDS = int(os.environ.get("AGENT_DO_COORD_ACTIVE_SECONDS", "900"))
