@@ -107,10 +107,58 @@ Each line is a complete JSON object representing one issue.
 | `prompt` | String or null | No | Strict boards require repository-relative Markdown below `.handoff/` | Work-order file paired with this item |
 | `handoff_digest` | String or null | No | `sha256:<64 lowercase hex>` | Board-side binding for the canonical handoff with its binding field normalized |
 | `legacy_migration` | Object or null | No | Version 1 annotation written only by `migrate` | Historical admission disposition (`paired`, `history`, or `exempt`), migration time, prior pointer, and released legacy owner when applicable |
+| `dispatch` | Object or null | No | Non-empty `DispatchSpec` (`actor`, `runtime`, `tier`, `model`, `level`, `isolation`, `wave_hint`, `rationale`); omitted when unset | Optional per-ticket staffing intent and topological wave hint |
 
 v1 rows carry none of the new optional fields (`type`, `track`, `source`,
-`prompt`, `handoff_digest`, `claim_token_hash`); they deserialize as `type: item` and re-serialize unchanged (lazy
+`prompt`, `handoff_digest`, `claim_token_hash`, `dispatch`); they deserialize as `type: item` and re-serialize unchanged (lazy
 upgrade — the file is never rewritten just to add defaults).
+
+### Dispatch staffing and `~/.agent-do/manna/staffing.yaml`
+
+Items (and dispatchable tracks) may carry an optional `dispatch` object set at
+`manna create` or `manna update` time (individual flags `--actor`, `--runtime`,
+`--tier`, `--model`, `--level`, `--isolation`, `--wave-hint`, `--rationale`, or
+structured `--dispatch '<json>'` / `--clear-dispatch`):
+
+- `actor`: `builder` | `reviewer` | `operator`
+- `runtime`: `codex` | `claude` | `antigravity`
+- `tier`: `flagship` | `fast`
+- `model`: explicit model override string (1–200 chars, no control characters; takes precedence over `tier`)
+- `level`: `low` | `med` | `high` | `xhigh` | `max`
+- `isolation`: `worktree` | `checkout`
+- `wave_hint`: integer `>= 1` (minimum topological wave for Watchtower planning)
+- `rationale`: concise staffing/wave rationale (1–2000 bytes)
+
+Board rows store only authored intent (`tier` or an explicit `model` override),
+never machine-resolved tier models. At read time (`manna state --json`,
+`manna show --json`, `manna list --json`), Manna loads machine-local
+`$AGENT_DO_HOME/manna/staffing.yaml` (default `~/.agent-do/manna/staffing.yaml`):
+
+```yaml
+version: 1
+defaults:
+  runtime: codex
+  tier: flagship
+  level: max
+  isolation: worktree
+runtimes:
+  codex:
+    flagship: gpt-6-astra
+    fast: gpt-5.6-luna
+  claude:
+    flagship: claude-fable-5-1
+    fast: claude-sonnet-5
+  antigravity:
+    flagship: gemini-4-carbon-high
+    fast: gemini-3-flash
+    level: high
+```
+
+`manna state --json` emits top-level `staffing` (`path`, `present`, `valid`,
+`error`, `defaults`, `runtimes`) and attaches `dispatch_resolved` (`actor`,
+`runtime`, `tier`, `model`, `model_source: explicit|staffing_yaml|unconfigured`,
+`level`, `isolation`, `wave_hint`, `rationale`) to every row carrying `dispatch`.
+Dreams are parked sparks and refuse `dispatch` metadata until converted.
 
 ### Workflow and handoff pairing
 

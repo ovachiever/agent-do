@@ -23,6 +23,7 @@ use sha2::{Digest, Sha256};
 use crate::federation;
 use crate::issue::{Issue, IssueStatus, IssueType};
 use crate::reconcile::manna_trailer_ids;
+use crate::staffing::{load_staffing_policy, StaffingPolicy};
 use crate::store::MannaStore;
 use crate::track::{is_paired, track_children};
 
@@ -1095,6 +1096,7 @@ struct DeriveInputs<'a> {
     federation: Value,
     relations: &'a HashMap<String, Vec<Value>>,
     presentation: &'a HashMap<String, Value>,
+    staffing: &'a StaffingPolicy,
 }
 
 fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
@@ -1111,6 +1113,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         federation,
         relations,
         presentation,
+        staffing,
     } = inputs;
     let board_dir = root.join(".manna");
     let workflow = yaml_object(&board_dir.join("workflow.yaml"));
@@ -1189,6 +1192,13 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             })
         });
         let mut row = public_issue(issue)?;
+        if let Some(dispatch) = issue.dispatch.as_ref() {
+            row.insert(
+                "dispatch_resolved".to_string(),
+                serde_json::to_value(staffing.resolve(dispatch))
+                    .map_err(|error| format!("failed to serialize resolved dispatch: {error}"))?,
+            );
+        }
         row.insert("responsibility".into(), responsibility["work"][&issue.id].as_object()
             .map(|v| Value::Object(v.clone())).unwrap_or_else(|| json!({"status": "unavailable", "reason": responsibility["reason"]})));
         row.insert(
@@ -1476,6 +1486,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "tracks": tracks,
         "drift": drift,
         "federation": federation,
+        "staffing": staffing.snapshot_value(),
         "all": all,
     }))
 }
@@ -1511,7 +1522,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
         .get("is_repo")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (trailers, peers, coord, drift, federation, relations, presentation) = thread::scope(
+    let (trailers, peers, coord, drift, federation, relations, presentation, staffing) = thread::scope(
         |scope| {
             let trailer_job = scope.spawn(|| git_trailers(&root, is_repo));
             let presence_job = scope.spawn(|| {
@@ -1525,6 +1536,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
             let drift_job = scope.spawn(|| drift_state(&root, &board_dir, options));
             let federation_job = scope.spawn(|| federation_state(&root, &issues));
             let presentation_job = scope.spawn(|| presentation_cache(&root));
+            let staffing_job = scope.spawn(load_staffing_policy);
             let trailers = trailer_job.join().unwrap_or_default();
             let (peers, coord) = presence_job
                 .join()
@@ -1539,6 +1551,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
             )
         });
             let presentation = presentation_job.join().unwrap_or_default();
+            let staffing = staffing_job.join().unwrap_or_default();
             (
                 trailers,
                 peers,
@@ -1547,6 +1560,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
                 federation,
                 relations,
                 presentation,
+                staffing,
             )
         },
     );
@@ -1563,6 +1577,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
         federation,
         relations: &relations,
         presentation: &presentation,
+        staffing: &staffing,
     })
 }
 

@@ -586,6 +586,12 @@ def derive(
 # ---------------------------------------------------------------- signature
 
 
+def staffing_yaml_path() -> Path:
+    home = os.environ.get("AGENT_DO_HOME")
+    base = Path(home) if home else (Path.home() / ".agent-do")
+    return base / "manna" / "staffing.yaml"
+
+
 def signature_paths(root: Path, gitdir: Path | None, include_coord: bool = True) -> list[Path]:
     board_dir = root / ".manna"
     paths = [
@@ -595,6 +601,7 @@ def signature_paths(root: Path, gitdir: Path | None, include_coord: bool = True)
         board_dir / "board.yaml",
         board_dir / "workflow.yaml",
         board_dir / "federation.yaml",
+        staffing_yaml_path(),
     ]
     if gitdir:
         paths.extend([gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"])

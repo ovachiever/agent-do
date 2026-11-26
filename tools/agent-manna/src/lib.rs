@@ -11,6 +11,7 @@ pub mod locate;
 pub mod managed;
 pub mod reconcile;
 pub mod responsibility;
+pub mod staffing;
 pub mod state;
 pub mod store;
 pub mod track;

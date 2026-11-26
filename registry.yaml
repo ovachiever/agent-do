@@ -5075,9 +5075,9 @@ tools:
       init: Initialize .manna plus the tracked .handoff workflow scaffold
       migrate: Atomically admit a legacy board into strict paired workflow state
       status: Show current session and claimed issues
-      state: Emit the full derived board model as JSON or YAML, including graph buckets, receipts, federation, drift, coord attention, and hash-current cached presentation fields
+      state: Emit the full derived board model as JSON or YAML, including graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields
       estate: Emit every registered board as the /api/boards model without starting or contacting the serve daemon
-      create: Create an issue; items and tracks generate a linked .handoff work order, a track's being the dispatch protocol one agent follows through the track's items in dependency order (--type track|item|dream, --track, --source)
+      create: Create an issue; items and tracks generate a linked .handoff work order, with optional structured dispatch staffing metadata (--type track|item|dream, --track, --source, --dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json)
       claim: Claim an issue for the current session (fails closed on broken handoff pairs; refuses dreams until converted and tracks until `handoff attach` gives them a work order)
       done: 'Mark a claimed issue as done; a managed item closes only on recorded acceptance by an authorized coordinator, and a track only when every item in it is done: done <id> [--assessment <digest>]'
       identity: 'Print this session''s public label and ownership proof (the token never prints) with resolution (manna-identity/1) and identity_health (session-identity-health/1, mismatches are not healthy); identity --preflight [--json] checks the launch environment against the canonical clear-list without resolving identity or accessing state, reports names/readers/consequences but no values, permits a complete valid deliberate Manna pin and exits 2 on any leak (launch-preflight/1); under the Antigravity CLI the session is the conversation its hook bound to the agy process, reported in a host block: identity [--json] | identity --bind-hook antigravity (hook-only: nominates the conversationId on stdin for the agy process above the hook; taken only from a hook of the signed Antigravity CLI process that holds that conversation''s presence lock, one conversation per process; a command is refused before its input is read)'
@@ -5098,8 +5098,8 @@ tools:
       unblock: Remove a blocker dependency
       list: List issues (--status, --type, --track filters)
       locate: Locate an id across registered boards from issue rows; returns matches, unreadable boards, absent roots and examined count (--json), without deriving state or writing files
-      show: Show issue details; a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
-      update: Update issue metadata; lifecycle state changes require claim, done, abandon, block, or unblock
+      show: Show issue details; exposes dispatch plus staffing.yaml-resolved dispatch_resolved when present, and for a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
+      update: Update issue metadata including structured dispatch staffing (--dispatch, --clear-dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json); lifecycle state changes require claim, done, abandon, block, or unblock
       delete: Delete issue
       context: Get session context
       dream: File an idea spark on the nearest board or the global inbox

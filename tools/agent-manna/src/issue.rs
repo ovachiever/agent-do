@@ -235,6 +235,10 @@ pub struct Issue {
     /// board is admitted into strict mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_migration: Option<LegacyMigrationAnnotation>,
+
+    /// Optional per-ticket dispatch staffing and wave metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<crate::staffing::DispatchSpec>,
 }
 
 impl Issue {
@@ -272,6 +276,7 @@ impl Issue {
             prompt: None,
             handoff_digest: None,
             legacy_migration: None,
+            dispatch: None,
         })
     }
 
@@ -606,6 +611,10 @@ impl Issue {
                     migration.version
                 ));
             }
+        }
+
+        if let Some(dispatch) = self.dispatch.as_ref() {
+            dispatch.validate()?;
         }
 
         Ok(())
