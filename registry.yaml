@@ -4200,7 +4200,7 @@ tools:
       whoami: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
       alias: 'Assign a friendly alias: alias <name>'
       aliases: List known aliases in this project
-      peers: 'List known peers with liveness-verified status, age, and stored Manna binding: peers [--all] [--active-only] [--writers]'
+      peers: 'List known peers with liveness-verified status, age, and stored Manna binding: peers [--all] [--active-only] [--writers] [--observe]; --observe reads the records as they are for a reader that is nobody''s presence (Manna''s lifecycle reads): no caller is identified, nothing is registered, renewed, revived or pruned, and no store is created'
       stop: 'Retire this session cleanly (Stop-hook safe): stop [--note <text>]'
       bye: Delete this agent's own board records
       role: 'Declare role and territory: role set <builder|auditor|researcher|overseer> [--mode read-only|writer] --territory <path>'

@@ -52,7 +52,8 @@ CLOSED = "closed on landed evidence"
 ADVISORY = "landed_open is advisory"
 
 # The stand-in agent-do. manna resolves `agent-do` on PATH, finds no sibling
-# tools/agent-coord beside it, and routes `coord peers --all --json` through it.
+# tools/agent-coord beside it, and routes `coord peers --all --json --observe`
+# through it.
 # The first peers read runs the boundary action (one real manna-core command on
 # the same board) and then answers with the records in GATE_SHIM_PEERS (the
 # track owner, dead, bound by its claim proof); every later call answers the
@@ -146,7 +147,7 @@ class Boundary:
         self.env["GATE_SHIM_CORE"] = str(MANNA_CORE)
         self.env["GATE_SHIM_CWD"] = str(estate.primary)
         self.env["GATE_SHIM_RESULT"] = str(self.result)
-        # coord's verdict on the claimant, as `peers --all --json` would render
+        # coord's verdict on the claimant, as `peers --all --json --observe` would render
         # it: the pinned track owner's record, dead, bound by its claim proof.
         # Positive evidence is the only thing that lets the cure reach its
         # write (mn-880173); an empty estate would refuse as "unseen".

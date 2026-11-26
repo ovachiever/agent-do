@@ -3212,8 +3212,18 @@ fn pid_alive(pid: u32) -> bool {
 /// of ec30858 (mn-880173) aged a living claimant's record three days and the
 /// landed_open cure closed its item. A payload with a row this binary cannot
 /// read is an error, not a shorter list (`parse_peers_strict`).
+///
+/// The read is an observation (`--observe`): coord identifies no caller and
+/// writes nothing. Without it every `coord peers` first registers whoever's
+/// environment it runs in, which renews that session's lease and can clear
+/// its retirement, and Manna runs in whichever session started it. The
+/// SessionEnd hook runs `coord stop` and then reconcile as the ending
+/// session, so this read put back the presence the hook had just retired, and
+/// in a project with no coord store it created one (mn-1d4f4b). An agent-coord
+/// that does not know the flag refuses the command, and the reader reports
+/// the read as failed: it never falls back to the registering form.
 fn coord_peers_all() -> Result<Vec<CoordPeer>, String> {
-    coord_peers_with(&["peers", "--all", "--json"])
+    coord_peers_with(&["peers", "--all", "--json", "--observe"])
 }
 
 fn coord_peers_with(verb: &[&str]) -> Result<Vec<CoordPeer>, String> {
@@ -3248,7 +3258,9 @@ fn coord_peers_with(verb: &[&str]) -> Result<Vec<CoordPeer>, String> {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return Err("coord peers exited nonzero".to_string());
+                    // Names the exact read, so whoever meets this in a drift
+                    // report can run it and see coord's own refusal.
+                    return Err(format!("coord {} exited nonzero", verb.join(" ")));
                 }
                 break;
             }
@@ -3359,7 +3371,7 @@ fn dead_claim_findings(rows: &[&Issue], peers: &[CoordPeer]) -> Vec<Finding> {
                     claimed_by,
                     reasons.join("; ")
                 ),
-                evidence: Some("coord peers --all --json".to_string()),
+                evidence: Some("coord peers --all --json --observe".to_string()),
                 proposed_fix: Some(format!(
                     "no lifecycle repair acts on an ambiguous identity; the claimant releases or closes {} in its own shell, or the operator does after review",
                     issue.id

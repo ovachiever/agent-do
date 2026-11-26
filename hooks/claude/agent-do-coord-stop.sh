@@ -67,6 +67,15 @@ if [ -d .manna ]; then
     # finding in drift.yaml with its next step; `manna done` (claim-holder,
     # operator, or landed evidence) or managed acceptance closes it. --only
     # keeps this hook's contract explicit and refuses a misspelled kind by name.
+    #
+    # The order is the contract: retire first, so reconcile reads this session
+    # as coord recorded it (stopped) and releases what it still held. That
+    # holds only because reconcile's coord read is an observation (`coord
+    # peers --observe`): it runs with this session's name in its environment,
+    # and an ordinary `coord peers` registers its caller, which put back the
+    # presence the stop above had just retired and created a coord store in
+    # projects that had none (mn-1d4f4b). Nothing after `coord stop` in this
+    # hook may make a coord call that registers.
     bounded_run 4 "$AGENT_DO" manna reconcile --fix --only dead_claim,blocker_desync --write-drift --json >/dev/null 2>&1
 fi
 

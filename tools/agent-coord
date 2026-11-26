@@ -252,12 +252,16 @@ Commands:
                                          the agy process, or unbound with the reason
   alias <name>                           Assign a friendly alias to this agent
   aliases                                List known aliases
-  peers [--all] [--active-only] [--writers]
+  peers [--all] [--active-only] [--writers] [--observe]
                                          List known peers: liveness-verified status + last_seen age,
                                          attention-first (pulse needs-user/failed above working);
                                          each row carries its stored Manna binding (session, proof)
                                          and its anchor verdict; a record whose anchor coord could
-                                         not verify reads by lease, never dead
+                                         not verify reads by lease, never dead.
+                                         --observe reads the records as they are, for a reader that
+                                         is nobody's presence (Manna's lifecycle reads): no caller
+                                         is identified, nothing is registered, renewed, revived or
+                                         pruned, no store is created, and no row is marked current
   stop [--note <text>]                   Retire this session cleanly (Stop-hook safe, idempotent)
   bye                                    Delete this agent's own board records
   role set <builder|auditor|researcher|overseer> [--mode read-only|writer] --territory <path> [...]
@@ -6373,6 +6377,7 @@ def parser() -> argparse.ArgumentParser:
     peers_p.add_argument("--all", action="store_true")
     peers_p.add_argument("--active-only", action="store_true", dest="active_only")
     peers_p.add_argument("--writers", action="store_true", dest="writers_only")
+    peers_p.add_argument("--observe", action="store_true")
 
     stop_p = sub.add_parser("stop")
     stop_p.add_argument("--note")
@@ -6730,8 +6735,22 @@ def main(argv: list[str]) -> int:
             os.environ["AGENT_DO_COORD_SESSION"] = payload_session
         except (ValueError, OSError) as exc:
             return error(f"invalid hook identity payload: {exc}", args.json, code=2)
+    # `peers --observe` is a read by nobody. Every other form of `peers`
+    # registers its caller first, which renews that session's lease and, from
+    # a verified process the record does not carry, clears its retirement.
+    # That is right for a session asking who else is here and wrong for a
+    # program reading on no session's behalf: Manna's lifecycle reads run in
+    # whichever session's environment started them, the SessionEnd hook's
+    # included, and `coord stop` followed by the hook's reconcile left the
+    # session it had just retired reading present (mn-1d4f4b). The observing
+    # store derives no identity and takes no lock, so it writes nothing and a
+    # project with no coord store keeps none.
+    observing = args.command == "peers" and args.observe
     try:
-        store = CoordStore(Path.cwd(), payload_session=payload_session)
+        if observing:
+            store = CoordStore(Path.cwd(), identify=False, observe=True)
+        else:
+            store = CoordStore(Path.cwd(), payload_session=payload_session)
     except IdentityRefused as refusal:
         return error(str(refusal), args.json, code=2, **({"identity_health": refusal.health} if refusal.health else {}))
 
@@ -6816,7 +6835,12 @@ def main(argv: list[str]) -> int:
             writers_only=args.writers_only,
         )
         if args.json:
-            return print_payload({"success": True, "tool": "coord", "peers": peers}, True)
+            payload = {"success": True, "tool": "coord", "peers": peers}
+            if observing:
+                # Stated in the answer, so a reader that asked for an
+                # observation can tell it got one.
+                payload["observed"] = True
+            return print_payload(payload, True)
         if not peers:
             print("No peers.")
             return 0

@@ -44,7 +44,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [coderabbit](#coderabbit) | Local AI diff review via CodeRabbit CLI — review uncommitted changes, staged diffs, or branch diffs before opening a PR | mixed | 6 |
 | [colab](#colab) | Google Colab notebook management | mixed | 4 |
 | [context](#context) | Knowledge library — fetch, index, and serve external reference docs. Complementary to zpc (experience journal). | mixed | 27 |
-| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 26 |
+| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 27 |
 | [creds](#creds) | Secure credential storage and resolution for agent-do tools | mixed | 8 |
 | [cronitor](#cronitor) | Cronitor scheduled job and uptime monitoring | mixed | 11 |
 | [db](#db) | Control database clients | mixed | 5 |
@@ -77,7 +77,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [linear](#linear) | Control Linear | mixed | 3 |
 | [logs](#logs) | Control log aggregation | read | 3 |
 | [macos](#macos) | Control native macOS desktop applications via accessibility APIs | mixed | 6 |
-| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 34 |
+| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 35 |
 | [meet](#meet) | Google Meet control | mixed | 4 |
 | [meetings](#meetings) | Unified enterprise meeting orchestration across Zoom, Google Meet, and Microsoft Teams | mixed | 14 |
 | [memory](#memory) | Persistent memory and context | mixed | 4 |
@@ -1220,12 +1220,13 @@ Concurrency: `mixed`
 
 **Commands**
 
+- `lead`: Responsibility routing: lead directory | sync | route \<item> \<path> --operation \<id> [--note \<text>] [--action]; resolves canonical Manna responsibility, records deduplicated catch-up drops, preserves dispatched recipients, and leaves unavailable leads pending
 - `project`: Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation \<id>; migrate is explicit and project-local, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses Holy authenticated host execution at the recorded authority
 - `touch`: Renew current agent presence lease and report active peers
 - `whoami`: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
 - `alias`: Assign a friendly alias: alias \<name>
 - `aliases`: List known aliases in this project
-- `peers`: List known peers with liveness-verified status, age, and stored Manna binding: peers [--all] [--active-only] [--writers]
+- `peers`: List known peers with liveness-verified status, age, and stored Manna binding: peers [--all] [--active-only] [--writers] [--observe]; --observe reads the records as they are for a reader that is nobody's presence (Manna's lifecycle reads): no caller is identified, nothing is registered, renewed, revived or pruned, and no store is created
 - `stop`: Retire this session cleanly (Stop-hook safe): stop [--note \<text>]
 - `bye`: Delete this agent's own board records
 - `role`: Declare role and territory: role set \<builder|auditor|researcher|overseer> [--mode read-only|writer] --territory \<path>
@@ -1299,10 +1300,10 @@ agent-do coord stop --note "lane 14 shipped"
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `aliases`, `claims`, `drops`, `history`, `need list`, `peers`, `publishes`, `status`, `territory`, `whoami`, `worker`
-- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `need add`, `need clear`, `project`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`
+- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `lead`, `need add`, `need clear`, `project`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`
 - destructive (irreversible data loss; confirm before auto-running): `bye`, `need clear`, `publish clear`
-- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `project`, `pulse`
-- composite (one call performs several beats internally): `touch`
+- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `lead`, `project`, `pulse`
+- composite (one call performs several beats internally): `lead`, `touch`
 
 ### creds
 
@@ -2734,6 +2735,7 @@ Concurrency: `write`
 **Capabilities**
 
 - track issues and dependencies
+- durable ticket, track and project lead appointments, explicit independence, generation-fenced transfers, capability-bounded delegation and shared responsibility views (manna-responsibility/1)
 - coordinator-owned closure for managed items (submission distinct from acceptance, pinned integration targets, scoped proof-bound grants, attempt-guarded release, append-only lifecycle audit)
 - declare portable typed relations between autonomous repository boards
 - manage session state
@@ -2742,16 +2744,17 @@ Concurrency: `write`
 
 **Commands**
 
+- `lead`: Responsibility operations (manna-responsibility/1): lead apply|delegate --request \<file|-> | directory | show \<id> | check \<id> --capability \<power>; apply consumes explicit scopes, principal, expected generations, board/authority and operation IDs; no hiring or implicit authority
 - `init`: Initialize .manna plus the tracked .handoff workflow scaffold
 - `migrate`: Atomically admit a legacy board into strict paired workflow state
 - `status`: Show current session and claimed issues
-- `state`: Emit the full derived board model as JSON or YAML, including graph buckets, receipts, federation, drift, coord attention, and hash-current cached presentation fields
+- `state`: Emit the full derived board model as JSON or YAML, including graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields
 - `estate`: Emit every registered board as the /api/boards model without starting or contacting the serve daemon
-- `create`: Create an issue; items and tracks generate a linked .handoff work order, a track's being the dispatch protocol one agent follows through the track's items in dependency order (--type track|item|dream, --track, --source)
+- `create`: Create an issue; items and tracks generate a linked .handoff work order, with optional structured dispatch staffing metadata (--type track|item|dream, --track, --source, --dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json)
 - `claim`: Claim an issue for the current session (fails closed on broken handoff pairs; refuses dreams until converted and tracks until `handoff attach` gives them a work order)
 - `done`: Mark a claimed issue as done; a managed item closes only on recorded acceptance by an authorized coordinator, and a track only when every item in it is done: done \<id> [--assessment \<digest>]
 - `identity`: Print this session's public label and ownership proof (the token never prints) with resolution (manna-identity/1) and identity_health (session-identity-health/1, mismatches are not healthy); identity --preflight [--json] checks the launch environment against the canonical clear-list without resolving identity or accessing state, reports names/readers/consequences but no values, permits a complete valid deliberate Manna pin and exits 2 on any leak (launch-preflight/1); under the Antigravity CLI the session is the conversation its hook bound to the agy process, reported in a host block: identity [--json] | identity --bind-hook antigravity (hook-only: nominates the conversationId on stdin for the agy process above the hook; taken only from a hook of the signed Antigravity CLI process that holds that conversation's presence lock, one conversation per process; a command is refused before its input is read)
-- `coordinator`: Scoped coordinator authority, operator-granted and proof-bound: coordinator grant --session \<id> --proof \<sha256> [--item \<id>] [--track \<id>] --reason \<text> | revoke \<grant-id> --reason \<text> | list
+- `coordinator`: Scoped coordinator authority, operator-granted and proof-bound: coordinator grant --session \<id> --proof \<sha256> [--item \<id>] [--track \<id>] [--project] [--capability \<power>] [--delegable \<power>] --reason \<text> | revoke \<grant-id> --reason \<text> | list
 - `managed`: Coordinator-owned closure: managed require \<id> --check \<name>... | correct \<id> --reason \<text> | release \<id> --reason \<text> [--isolated-checkout \<path>] (needs coord to have verified the worker dead or stopped, or a validated separate working tree; also completes an interrupted release) | history \<id> | recover \<id|board> (finish an incomplete state-plus-audit transaction: an item id for the operator, a granted coordinator, or the session that started it; board for a grant or revocation, operator only) | doctor [--probe] (commands, hook registration, and with --probe an end-to-end run through the real binaries and hooks)
 - `submit`: Claim-holder records its result for the current attempt (not acceptance): submit \<id> --report \<file|-> [--revision \<ref>]
 - `accept`: Coordinator records one required check for the submission it reviewed at an explicitly pinned integration target; a submission or attempt that moved since the look is refused under the lock: accept \<id> --check \<name> --target \<ref> --evidence \<text> --submission \<sub-id> --attempt \<n> [--repin]
@@ -2768,8 +2771,8 @@ Concurrency: `write`
 - `unblock`: Remove a blocker dependency
 - `list`: List issues (--status, --type, --track filters)
 - `locate`: Locate an id across registered boards from issue rows; returns matches, unreadable boards, absent roots and examined count (--json), without deriving state or writing files
-- `show`: Show issue details; a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
-- `update`: Update issue metadata; lifecycle state changes require claim, done, abandon, block, or unblock
+- `show`: Show issue details; exposes dispatch plus staffing.yaml-resolved dispatch_resolved when present, and for a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
+- `update`: Update issue metadata including structured dispatch staffing (--dispatch, --clear-dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json); lifecycle state changes require claim, done, abandon, block, or unblock
 - `delete`: Delete issue
 - `context`: Get session context
 - `dream`: File an idea spark on the nearest board or the global inbox
@@ -2835,12 +2838,12 @@ agent-do manna relations --resolve --check
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `assess`, `context`, `estate`, `identity`, `lint`, `list`, `locate`, `relations`, `show`, `state`, `status`
-- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `done`, `dream`, `federation`, `handoff`, `init`, `managed`, `migrate`, `order`, `reconcile`, `relate`, `submit`, `sync`, `unblock`, `unrelate`, `update`
+- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `done`, `dream`, `federation`, `handoff`, `init`, `lead`, `managed`, `migrate`, `order`, `reconcile`, `relate`, `submit`, `sync`, `unblock`, `unrelate`, `update`
 - destructive (irreversible data loss; confirm before auto-running): `delete`, `federation`, `migrate`, `unrelate`
-- sensitive (emits or persists secret material; guard output): `coordinator`
+- sensitive (emits or persists secret material; guard output): `coordinator`, `lead`
 - long_running (daemon/stream/session; may never return): `serve`
-- polymorphic (beat decided by payload or flag at call time): `coordinator`, `federation`, `managed`, `reconcile`, `relations`
-- composite (one call performs several beats internally): `assess`, `federation`, `managed`, `migrate`, `order`, `sync`
+- polymorphic (beat decided by payload or flag at call time): `coordinator`, `federation`, `lead`, `managed`, `reconcile`, `relations`
+- composite (one call performs several beats internally): `assess`, `federation`, `lead`, `managed`, `migrate`, `order`, `sync`
 
 ### meet
 
