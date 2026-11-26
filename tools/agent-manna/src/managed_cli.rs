@@ -987,11 +987,17 @@ fn cmd_require(id: String, checks: Vec<String>, reason: Option<String>, json: bo
     )
 }
 
-/// `manna submit <id> --report <file|-> [--revision <ref>]`: the claim-holder
+/// `manna submit <id> --report <file|-> [--revision <ref>] [--evidence <text>]`: the claim-holder
 /// records its result for the current attempt. The item stays in_progress;
 /// submission is not acceptance, and every submission is a new one: an
 /// acceptance given on an earlier report does not carry to this one.
-pub fn cmd_submit(id: String, report: PathBuf, revision: Option<String>, json: bool) -> ! {
+pub fn cmd_submit(
+    id: String,
+    report: PathBuf,
+    revision: Option<String>,
+    evidence: Vec<String>,
+    json: bool,
+) -> ! {
     let board = open_board();
     let (issues, _) = load_board_workflow(&board);
     let issue = find_issue(&issues, &id);
@@ -1017,6 +1023,9 @@ pub fn cmd_submit(id: String, report: PathBuf, revision: Option<String>, json: b
     if text.trim().is_empty() {
         fail("the report is empty; a submission carries what was done, the receipts, and what was left", EXIT_USER_ERROR, json);
     }
+    if evidence.iter().any(|value| value.trim().is_empty()) {
+        fail("--evidence must not be empty", EXIT_USER_ERROR, json);
+    }
     let resolved_revision = match revision.as_deref() {
         Some(reference) => match git_resolve(reference) {
             Ok(resolved) => Some(resolved.sha),
@@ -1039,11 +1048,50 @@ pub fn cmd_submit(id: String, report: PathBuf, revision: Option<String>, json: b
             ));
         }
         current.require_owner(&session)?;
+        if current.status != IssueStatus::InProgress {
+            return Err(format!("{} needs an in-progress claim before submitting", id));
+        }
+        if let Some(refusal) = store.incomplete_transaction(&id)? {
+            return Err(refusal);
+        }
         let mut managed = store.load_managed()?;
-        let record = managed
-            .items
-            .get_mut(&id)
-            .ok_or_else(|| format!("{} is not a managed item (coordinator runs `manna managed require {} --check <name>`)", id, id))?;
+        let Some(record) = managed.items.get_mut(&id) else {
+            // Ordinary work uses the same Submission model and recoverable
+            // lifecycle journal. It never creates a ManagedRecord or a grant,
+            // so existing completion and claim rules remain unchanged.
+            let events = store.events_for(&id)?;
+            let previous = events.iter().rev().find(|event| event.action == "report");
+            let claim = serde_json::json!({"by": current.claimed_by, "at": current.claimed_at});
+            let attempt = previous
+                .map(|event| {
+                    let same_claim = event.detail.as_ref().and_then(|d| d.get("claim")) == Some(&claim);
+                    event.attempt.unwrap_or(1) + u32::from(!same_claim)
+                })
+                .unwrap_or(1);
+            let at = now_label();
+            let submission = Submission {
+                id: submission_id(attempt, &actor, &at, &text),
+                attempt,
+                by: actor.clone(),
+                at,
+                revision: resolved_revision.clone(),
+                report: text.clone(),
+                status: "reported".into(),
+                correction: None,
+            };
+            let event = lifecycle_event("report", &id, &session, "owner", Some(attempt), None,
+                resolved_revision.as_deref(), Some(serde_json::json!({
+                    "submission": submission.id,
+                    "supersedes": previous.and_then(|event| event.detail.as_ref()?.get("submission")).cloned(),
+                    "claim": claim,
+                    "contract": manna_core::reports::CONTRACT,
+                    "report": submission,
+                    "evidence": evidence,
+                })));
+            let intent = intent_for(&session, &id, event, None, None);
+            store.run_transaction(intent.clone()).map_err(|error| transaction_failed(&intent, error))?;
+            return Ok((None, Some(submission), Vec::<String>::new()));
+        };
         if record.release_interrupted(current) {
             return Err(format!(
                 "{} has an interrupted release; a coordinator completes it before a submission can land",
@@ -1082,17 +1130,25 @@ pub fn cmd_submit(id: String, report: PathBuf, revision: Option<String>, json: b
                 "submission": submission.id,
                 "supersedes": superseded.map(|s| s.key()),
                 "report_chars": text.chars().count(),
+                "evidence": evidence,
             })),
         );
         let intent = intent_for(&session, &id, event, Some(snapshot.clone()), None);
         store
             .run_transaction(intent.clone())
             .map_err(|error| transaction_failed(&intent, error))?;
-        Ok((snapshot, Vec::<String>::new()))
+        Ok((Some(snapshot), None, Vec::<String>::new()))
     });
-    let (record, warnings) = match result {
+    let (record, ordinary_report, warnings) = match result {
         Ok(value) => value,
         Err(error) => rejected(error, json),
+    };
+    let Some(record) = record else {
+        emit(serde_json::json!({
+            "issue": issue, "age": crate::IssueAge::from(&issue),
+            "managed": null, "report": ordinary_report,
+            "authority": {"level": "owner"}, "warnings": warnings,
+        }), json)
     };
     let grants = load_grants_or_fail(&store, json);
     let authority = Authority::resolve(&session, &issue, &grants);
@@ -2668,7 +2724,7 @@ fn cmd_doctor(probe: bool, json: bool) -> ! {
         "manna": {
             "path": exe,
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": [CAPABILITY, responsibility::CONTRACT],
+            "capabilities": [CAPABILITY, responsibility::CONTRACT, manna_core::reports::CONTRACT],
             "note": "the wrapper picks target/release first, then target/debug, then PATH; this is the binary that answered",
         },
         "coord": coord_detail,

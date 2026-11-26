@@ -152,6 +152,47 @@ class DerivationTests(unittest.TestCase):
     def test_private_fields_never_leave_the_board(self) -> None:
         self.assertFalse({"claim_token_hash", "legacy_migration"} & nested_keys(self.state))
 
+    def test_report_contract_is_shared_by_show_state_and_estate_without_report_bodies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_board(Path(tmp) / "reports")
+            home = Path(tmp) / "home"
+            registry = home / "manna" / "serve"
+            registry.mkdir(parents=True)
+            (registry / "boards.json").write_text(json.dumps({
+                "version": 1, "boards": {"reports": {"path": str(root)}},
+            }), encoding="utf-8")
+            text = "Complete report, loaded on demand.\n" * 30_000
+            submission = {"id": "sub-fixture", "attempt": 1, "by": "fixture-worker",
+                          "at": "2026-08-12T00:00:00Z", "report": text, "status": "submitted"}
+            record = {"id": "mn-cccccc", "attempt": 1, "required": ["source"], "grant": "fixture-grant",
+                      "managed_at": "2026-08-12T00:00:00Z", "managed_by": "fixture-reviewer",
+                      "submission": submission, "acceptances": [], "releases": [], "history": []}
+            before = board_lib.base_signature(root, board_lib.git_dir(root))
+            (root / ".manna" / "managed.json").write_text(json.dumps({
+                "version": 1, "items": {"mn-cccccc": record},
+            }), encoding="utf-8")
+            self.assertNotEqual(before, board_lib.base_signature(root, board_lib.git_dir(root)))
+            state = board_lib.derive(root, agent_do=None)
+            row = next(row for row in state["all"] if row["id"] == "mn-cccccc")
+            self.assertEqual(row["reports"]["latest"]["decision_status"], "awaiting_review")
+            self.assertNotIn("Complete report", json.dumps(state))
+            env = {"PATH": os.environ["PATH"], "HOME": str(home), "AGENT_DO_HOME": str(home),
+                   "MANNA_STATE_BINARY": str(board_lib._state_binary()), "MANNA_STATE_AGENT_DO": "none"}
+            detail = subprocess.run([str(board_lib._state_binary()), "show", "mn-cccccc", "--report", "--json"],
+                                    cwd=root, env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(detail.stdout)["report_detail"]["selected"]["text"], text)
+            estate = subprocess.run([sys.executable, str(SERVE_DIR / "estate.py"), "--json"],
+                                    cwd=root, env=env, capture_output=True, text=True, check=True, timeout=30)
+            overview = json.loads(estate.stdout)["boards"][0]["reports"]
+            self.assertEqual(overview, state["reports"])
+            self.assertEqual(overview["decisions"], {"awaiting_review": 1})
+            self.assertLess(len(json.dumps(overview)), 1000)
+            self.assertNotIn("Complete report", estate.stdout)
+            for filename in ("lifecycle.jsonl", "managed-intent.json"):
+                before = board_lib.base_signature(root, board_lib.git_dir(root))
+                (root / ".manna" / filename).write_text("{}\n", encoding="utf-8")
+                self.assertNotEqual(before, board_lib.base_signature(root, board_lib.git_dir(root)))
+
     def test_state_cli_is_the_full_public_contract(self) -> None:
         env = {**os.environ, "MANNA_STATE_AGENT_DO": "none"}
         completed = subprocess.run(

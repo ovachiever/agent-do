@@ -562,6 +562,16 @@ impl ManagedStore {
     }
 
     pub fn events_for(&self, id: &str) -> Result<Vec<LifecycleEvent>, String> {
+        Ok(self
+            .events()?
+            .into_iter()
+            .filter(|event| event.issue_id == id)
+            .collect())
+    }
+
+    /// Read the authoritative journal once. A damaged line is unavailable
+    /// evidence, never a successful but incomplete history.
+    pub fn events(&self) -> Result<Vec<LifecycleEvent>, String> {
         let path = self.lifecycle_path();
         Self::reject_symlink(&path)?;
         let text = match fs::read_to_string(&path) {
@@ -570,15 +580,13 @@ impl ManagedStore {
             Err(error) => return Err(format!("failed to read {}: {}", path.display(), error)),
         };
         let mut events = Vec::new();
-        for line in text.lines() {
+        for (index, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<LifecycleEvent>(line) {
-                Ok(event) if event.issue_id == id => events.push(event),
-                Ok(_) => {}
-                Err(error) => eprintln!("Warning: skipping malformed lifecycle line: {}", error),
-            }
+            events.push(serde_json::from_str::<LifecycleEvent>(line).map_err(
+                |error| format!("{} line {} is not readable: {}", path.display(), index + 1, error),
+            )?);
         }
         Ok(events)
     }

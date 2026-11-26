@@ -82,6 +82,10 @@ enum Commands {
         #[arg(long)]
         json: bool,
 
+        /// Only the bounded report overview, without Git, Coord or drift scans
+        #[arg(long)]
+        reports_only: bool,
+
         /// Add a leading title marker that classifies a decision row
         #[arg(long = "decision-marker", value_name = "TAG")]
         decision_markers: Vec<String>,
@@ -175,7 +179,7 @@ enum Commands {
         command: managed_cli::ManagedCommands,
     },
 
-    /// Submit the claim-holder's result for the current attempt (not acceptance)
+    /// Record a claim-holder's managed submission or optional ordinary report (not acceptance)
     Submit {
         id: String,
         /// Report file, or `-` for stdin
@@ -184,6 +188,9 @@ enum Commands {
         /// The source revision the report describes
         #[arg(long)]
         revision: Option<String>,
+        /// Evidence references or receipts (repeatable; absence stays explicit)
+        #[arg(long = "evidence")]
+        evidence: Vec<String>,
         #[arg(long)]
         json: bool,
     },
@@ -356,6 +363,12 @@ enum Commands {
     Show {
         /// Issue ID (e.g., mn-abc123)
         id: String,
+        /// Load complete report text, revisions, decisions and event references on demand
+        #[arg(long)]
+        report: bool,
+        /// Read an exact historical submission key instead of the latest report
+        #[arg(long, requires = "report")]
+        submission: Option<String>,
         /// Emit JSON instead of YAML
         #[arg(long)]
         json: bool,
@@ -588,7 +601,7 @@ impl CreateData {
 }
 
 /// `show`: the row, its age, and for a track the board's answer to what it
-/// still owes. Items serialize exactly as before; `children` is absent.
+/// still owes. Report summaries are additive; full text is requested explicitly.
 #[derive(Serialize)]
 struct ShowData {
     issue: Issue,
@@ -597,6 +610,9 @@ struct ShowData {
     dispatch_resolved: Option<ResolvedDispatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
     children: Option<TrackChildren>,
+    reports: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report_detail: Option<serde_json::Value>,
 }
 
 /// `handoff attach`: whether the pair changed and whether a document already
@@ -2294,7 +2310,12 @@ fn cmd_list(
     output_success(IssueListData { issues: summaries });
 }
 
-fn cmd_state(json: bool, decision_markers: Vec<String>, cached_drift: bool) -> ! {
+fn cmd_state(
+    json: bool,
+    decision_markers: Vec<String>,
+    cached_drift: bool,
+    reports_only: bool,
+) -> ! {
     let root = match std::env::current_dir() {
         Ok(root) => root,
         Err(error) if json => output_error_json(
@@ -2306,6 +2327,17 @@ fn cmd_state(json: bool, decision_markers: Vec<String>, cached_drift: bool) -> !
             EXIT_SYSTEM_ERROR,
         ),
     };
+    if reports_only {
+        let issues = MannaStore::new(&root)
+            .load_issues()
+            .unwrap_or_else(|error| handle_manna_error(error));
+        let snapshot = manna_core::reports::ReportSnapshot::load(&root);
+        let data = serde_json::json!({"reports": manna_core::reports::overview(&snapshot, &issues)});
+        if json {
+            output_success_json(data);
+        }
+        output_success(data);
+    }
     let mut options = StateOptions::default();
     for marker in decision_markers {
         let marker = marker.trim().to_string();
@@ -2345,7 +2377,7 @@ fn cmd_state(json: bool, decision_markers: Vec<String>, cached_drift: bool) -> !
     output_success(state);
 }
 
-fn cmd_show(id: String, json: bool) -> ! {
+fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) -> ! {
     let store = MannaStore::new(Path::new("."));
 
     if !store.is_initialized() {
@@ -2382,11 +2414,29 @@ fn cmd_show(id: String, json: bool) -> ! {
         .dispatch
         .as_ref()
         .map(|spec| load_staffing_policy().resolve(spec));
+    let snapshot = manna_core::reports::ReportSnapshot::load(Path::new("."));
+    let reports = manna_core::reports::summary(&snapshot, &issue);
+    let report_detail = if report {
+        let detail = match &snapshot {
+            Ok(snapshot) => snapshot.detail(&issue, submission.as_deref()),
+            Err(error) => Err(error.clone()),
+        };
+        Some(detail.unwrap_or_else(|error| {
+            if json {
+                output_error_json(&error, EXIT_USER_ERROR)
+            }
+            output_error(&error, EXIT_USER_ERROR)
+        }))
+    } else {
+        None
+    };
     let data = ShowData {
         age: (&issue).into(),
         issue,
         dispatch_resolved,
         children,
+        reports,
+        report_detail,
     };
     if json {
         output_success_json(data);
@@ -4296,7 +4346,8 @@ fn main() {
             json,
             decision_markers,
             cached_drift,
-        } => cmd_state(json, decision_markers, cached_drift),
+            reports_only,
+        } => cmd_state(json, decision_markers, cached_drift, reports_only),
         Commands::Create {
             title,
             description,
@@ -4330,8 +4381,9 @@ fn main() {
             id,
             report,
             revision,
+            evidence,
             json,
-        } => managed_cli::cmd_submit(id, report, revision, json),
+        } => managed_cli::cmd_submit(id, report, revision, evidence, json),
         Commands::Accept {
             id,
             check,
@@ -4383,7 +4435,12 @@ fn main() {
             track,
             json,
         } => cmd_list(status, issue_type, track, json),
-        Commands::Show { id, json } => cmd_show(id, json),
+        Commands::Show {
+            id,
+            report,
+            submission,
+            json,
+        } => cmd_show(id, report, submission, json),
         Commands::Locate { id, json } => cmd_locate(id, json),
         Commands::Update {
             id,

@@ -1039,11 +1039,23 @@ fn now_cmp(left: &Value, right: &Value) -> Ordering {
 /// Managed-lifecycle summary per item, from the sidecar beside the board.
 /// Null for an unmanaged item; a human window renders what a coordinator
 /// still owes rather than guessing from status alone.
-fn managed_summaries(root: &Path, issues: &[Issue]) -> HashMap<String, Value> {
-    let store = crate::managed::ManagedStore::new(root);
-    let managed = match store.load_managed() {
-        Ok(file) => file,
-        Err(_) => return HashMap::new(),
+fn managed_summaries(
+    root: &Path,
+    snapshot: &Result<crate::reports::ReportSnapshot, String>,
+    issues: &[Issue],
+) -> HashMap<String, Value> {
+    // Preserve the existing managed projection if only the report journal is
+    // unreadable. Old clients must not see a supervised item as ordinary.
+    let fallback;
+    let managed = match snapshot {
+        Ok(snapshot) => &snapshot.managed,
+        Err(_) => {
+            fallback = match crate::managed::ManagedStore::new(root).load_managed() {
+                Ok(managed) => managed,
+                Err(_) => return HashMap::new(),
+            };
+            &fallback
+        }
     };
     let mut out = HashMap::new();
     for issue in issues {
@@ -1060,6 +1072,7 @@ fn managed_summaries(root: &Path, issues: &[Issue]) -> HashMap<String, Value> {
                 "accepted": record.accepted_checks().iter().map(|a| a.check.clone()).collect::<Vec<_>>(),
                 "outstanding": record.outstanding_checks(),
                 "submission": record.current_submission().map(|s| json!({
+                    "id": s.key(), "attempt": s.attempt,
                     "by": s.by, "at": s.at, "status": s.status, "revision": s.revision,
                 })),
                 "target": record.target.as_ref().map(|t| json!({
@@ -1138,7 +1151,8 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         .map(|issue| (issue.id.as_str(), issue.title.as_str()))
         .collect();
 
-    let managed_rows = managed_summaries(root, issues);
+    let reports = crate::reports::ReportSnapshot::load(root);
+    let managed_rows = managed_summaries(root, &reports, issues);
     let responsibility = crate::responsibility::directory(root, issues, if peers.is_empty() { None } else { Some(&peers) }, coord.get("drops").and_then(Value::as_array).map(Vec::as_slice));
     let mut rows = Vec::new();
     for issue in issues {
@@ -1199,6 +1213,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
                     .map_err(|error| format!("failed to serialize resolved dispatch: {error}"))?,
             );
         }
+        row.insert("reports".into(), crate::reports::summary(&reports, issue));
         row.insert("responsibility".into(), responsibility["work"][&issue.id].as_object()
             .map(|v| Value::Object(v.clone())).unwrap_or_else(|| json!({"status": "unavailable", "reason": responsibility["reason"]})));
         row.insert(
@@ -1474,6 +1489,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "attention": attention,
         "coord": coord,
         "responsibility": responsibility,
+        "reports": crate::reports::overview(&reports, issues),
         "counts": counts,
         "status_counts": status_counts,
         "total": issues.len(),

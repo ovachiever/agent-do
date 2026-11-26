@@ -602,6 +602,9 @@ def signature_paths(root: Path, gitdir: Path | None, include_coord: bool = True)
         board_dir / "workflow.yaml",
         board_dir / "federation.yaml",
         staffing_yaml_path(),
+        board_dir / "managed.json",
+        board_dir / "lifecycle.jsonl",
+        board_dir / "managed-intent.json",
     ]
     if gitdir:
         paths.extend([gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"])
@@ -681,6 +684,22 @@ def _track_waits(track: dict[str, Any], issues: list[dict[str, Any]], by_id: dic
     return True
 
 
+def report_overview(root: Path) -> dict[str, Any]:
+    """Constant-size canonical report facts for estate, without Git/Coord scans."""
+    try:
+        completed = subprocess.run(
+            [str(_state_binary()), "state", "--reports-only", "--json"],
+            cwd=root, capture_output=True, text=True, timeout=30, check=False,
+        )
+        payload = json.loads(completed.stdout)
+        if not completed.returncode and payload.get("success") and isinstance(payload.get("reports"), dict):
+            return payload["reports"]
+        raise RuntimeError(payload.get("error") or completed.stderr.strip() or "report overview unavailable")
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        return {"contract": "manna-reports/1", "availability": "unavailable", "reason": str(error),
+                "reported_items": None, "report_count": None, "decisions": None, "read": ["state", "--json"]}
+
+
 def summary(root: Path, markers: tuple[str, ...] = DECISION_MARKERS) -> dict[str, Any]:
     """Cheap index-row view of a board: counts and freshness, no git walk."""
     board_dir = root / ".manna"
@@ -735,4 +754,5 @@ def summary(root: Path, markers: tuple[str, ...] = DECISION_MARKERS) -> dict[str
         "drift_generated_at": drift["generated_at"],
         "latest_update": latest,
         "issues_modified_at": mtime_iso(board_dir / "issues.jsonl"),
+        "reports": report_overview(root),
     }

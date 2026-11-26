@@ -10,6 +10,7 @@ pub mod liveness;
 pub mod locate;
 pub mod managed;
 pub mod reconcile;
+pub mod reports;
 pub mod responsibility;
 pub mod staffing;
 pub mod state;
