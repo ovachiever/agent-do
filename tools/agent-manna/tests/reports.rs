@@ -538,6 +538,7 @@ fn reports_ordinary_transaction_recovers_once_and_remains_unmanaged() {
             actor_proof: actor.proof().into(),
             record_after: None,
             grants_after: None,
+            teams_after: None,
             event,
         })
         .unwrap();

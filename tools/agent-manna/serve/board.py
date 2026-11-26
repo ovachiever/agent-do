@@ -684,8 +684,8 @@ def _track_waits(track: dict[str, Any], issues: list[dict[str, Any]], by_id: dic
     return True
 
 
-def report_overview(root: Path) -> dict[str, Any]:
-    """Constant-size canonical report facts for estate, without Git/Coord scans."""
+def workflow_overviews(root: Path) -> dict[str, Any]:
+    """Batch constant-size canonical report and team facts without Git/Coord scans."""
     try:
         completed = subprocess.run(
             [str(_state_binary()), "state", "--reports-only", "--json"],
@@ -693,11 +693,19 @@ def report_overview(root: Path) -> dict[str, Any]:
         )
         payload = json.loads(completed.stdout)
         if not completed.returncode and payload.get("success") and isinstance(payload.get("reports"), dict):
-            return payload["reports"]
+            return {"reports": payload["reports"], "teams": payload.get("teams") or {
+                "contract": "manna-teams/1", "availability": "unavailable", "reason": "Manna lacks Teams discovery",
+                "assignments": None, "read": ["teams", "directory", "--json"]}}
         raise RuntimeError(payload.get("error") or completed.stderr.strip() or "report overview unavailable")
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
-        return {"contract": "manna-reports/1", "availability": "unavailable", "reason": str(error),
-                "reported_items": None, "report_count": None, "decisions": None, "read": ["state", "--json"]}
+        return {"reports": {"contract": "manna-reports/1", "availability": "unavailable", "reason": str(error),
+                "reported_items": None, "report_count": None, "decisions": None, "read": ["state", "--json"]},
+                "teams": {"contract": "manna-teams/1", "availability": "unavailable", "reason": str(error),
+                "assignments": None, "read": ["teams", "directory", "--json"]}}
+
+
+def report_overview(root: Path) -> dict[str, Any]:
+    return workflow_overviews(root)["reports"]
 
 
 def summary(root: Path, markers: tuple[str, ...] = DECISION_MARKERS) -> dict[str, Any]:
@@ -754,5 +762,5 @@ def summary(root: Path, markers: tuple[str, ...] = DECISION_MARKERS) -> dict[str
         "drift_generated_at": drift["generated_at"],
         "latest_update": latest,
         "issues_modified_at": mtime_iso(board_dir / "issues.jsonl"),
-        "reports": report_overview(root),
+        **workflow_overviews(root),
     }

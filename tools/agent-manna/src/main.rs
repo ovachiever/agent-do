@@ -172,6 +172,11 @@ enum Commands {
         #[command(subcommand)]
         command: managed_cli::lead_cli::LeadCommands,
     },
+    /// Durable staffing, host intents, work admission and pause control
+    Teams {
+        #[command(subcommand)]
+        command: managed_cli::teams_cli::TeamCommands,
+    },
 
     /// Coordinator-owned closure: require checks, correct, release, history, doctor
     Managed {
@@ -2332,7 +2337,8 @@ fn cmd_state(
             .load_issues()
             .unwrap_or_else(|error| handle_manna_error(error));
         let snapshot = manna_core::reports::ReportSnapshot::load(&root);
-        let data = serde_json::json!({"reports": manna_core::reports::overview(&snapshot, &issues)});
+            let data = serde_json::json!({"reports": manna_core::reports::overview(&snapshot, &issues),
+                "teams": manna_core::teams::overview(&root, &issues)});
         if json {
             output_success_json(data);
         }
@@ -4376,6 +4382,7 @@ fn main() {
         } => managed_cli::cmd_identity(json, bind_hook, preflight),
         Commands::Coordinator { command } => managed_cli::cmd_coordinator(command),
         Commands::Lead { command } => managed_cli::lead_cli::cmd_lead(command),
+        Commands::Teams { command } => managed_cli::teams_cli::cmd_teams(command),
         Commands::Managed { command } => managed_cli::cmd_managed(command),
         Commands::Submit {
             id,

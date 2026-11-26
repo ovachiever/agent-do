@@ -4195,6 +4195,7 @@ tools:
     - expose the wake demands open action drops raise to a host adapter (contract coord-wake/1), let one live consumer reserve a demand under its own coord identity, fence the transport with a durable dispatch-started mark, and record transport receipts (waiting, dispatching, submitted, unknown, failed, released) that never count as the recipient's acknowledgment; a holder that dies after dispatch-started leaves the outcome unknown until transport evidence establishes it
     commands:
       lead: "Responsibility routing: lead directory | sync | route <item> <path> --operation <id> [--note <text>] [--action]; resolves canonical Manna responsibility, records deduplicated catch-up drops, preserves dispatched recipients, and leaves unavailable leads pending"
+      work: "Durable work exchanges: work sync materializes Manna submissions/corrections and transfers as coord-wake/1 obligations; work ask <item> --operation <id> --note <text> [--reply-to <drop>] preserves authorship and reply relations; acknowledgment is not resolution"
       project: 'Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation <id>; migrate is explicit and project-local, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses Holy authenticated host execution at the recorded authority'
       touch: Renew current agent presence lease and report active peers
       whoami: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
@@ -4310,6 +4311,7 @@ tools:
       - worker
       interact:
       - lead
+      - work
       - project
       - touch
       - alias
@@ -4331,6 +4333,9 @@ tools:
       - bell
       attributes:
         lead:
+        - polymorphic
+        - composite
+        work:
         - polymorphic
         - composite
         project:
@@ -5072,6 +5077,7 @@ tools:
     - query issue history
     commands:
       lead: "Responsibility operations (manna-responsibility/1): lead apply|delegate --request <file|-> | directory | show <id> | check <id> --capability <power>; apply consumes explicit scopes, principal, expected generations, board/authority and operation IDs; no hiring or implicit authority"
+      teams: "Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request <file|->; directory and reconcile expose canonical waiting/listening/host intents; observe <assignment> reads trusted Holy receipts. No harness launch or model polling. Gate performs one exact local ref compare-and-swap under final authority/assignment/pause/reservation locks; MI owns review and candidate validation"
       init: Initialize .manna plus the tracked .handoff workflow scaffold
       migrate: Atomically admit a legacy board into strict paired workflow state
       status: Show current session and claimed issues
@@ -5191,6 +5197,7 @@ tools:
       - reconcile
       - coordinator
       - managed
+      - teams
       - submit
       - accept
       verify:
@@ -5206,6 +5213,10 @@ tools:
         - sensitive
         coordinator:
         - polymorphic
+        - sensitive
+        teams:
+        - polymorphic
+        - composite
         - sensitive
         managed:
         - polymorphic

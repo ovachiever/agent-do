@@ -110,7 +110,7 @@ fn coord_read(args: &[&str]) -> Result<Value, String> {
     Ok(value)
 }
 
-fn project_authority(board_id: &str, authority_id: &str) -> Result<PathBuf, String> {
+pub(super) fn project_authority(board_id: &str, authority_id: &str) -> Result<PathBuf, String> {
     let view = coord_read(&["project", "inspect", "--json"])?;
     let root = std::fs::canonicalize(".").map_err(|e| e.to_string())?;
     if view["contract"] != "coord-project/1"
@@ -130,7 +130,7 @@ fn project_authority(board_id: &str, authority_id: &str) -> Result<PathBuf, Stri
     .join("agent-do/coord-project.lock"))
 }
 
-fn lock_project(board_id: &str, authority_id: &str) -> Result<std::fs::File, String> {
+pub(super) fn lock_project(board_id: &str, authority_id: &str) -> Result<std::fs::File, String> {
     use fs2::FileExt;
     let path = project_authority(board_id, authority_id)?;
     if path.is_symlink() {
@@ -167,6 +167,18 @@ pub(super) fn lock_recovery_authority(
     pending: &[Intent],
 ) -> Result<Option<std::fs::File>, String> {
     let mut id = store.load_grants()?.authority_id;
+    if let Some(teams) = store.load_managed()?.teams {
+        if id.as_ref().is_some_and(|id| id != &teams.authority_id) {
+            return Err("authority_unavailable: Teams and responsibility routes differ".into());
+        }
+        id = Some(teams.authority_id);
+    }
+    for teams in pending.iter().filter_map(|i| i.teams_after.as_ref()) {
+        if id.as_ref().is_some_and(|id| id != &teams.authority_id) {
+            return Err("authority_unavailable: recovery cannot change Teams authority".into());
+        }
+        id = Some(teams.authority_id.clone());
+    }
     for intended in pending
         .iter()
         .filter_map(|i| i.grants_after.as_ref())
@@ -375,6 +387,8 @@ where
 }
 
 pub(super) fn catch_up() -> Value {
-    coord_read(&["lead", "sync", "--json"]).unwrap_or_else(|reason|
-        json!({"source": "pending", "reason": reason, "next": "agent-do coord lead sync --json"}))
+    let mut result = coord_read(&["lead", "sync", "--json"]).unwrap_or_else(|reason|
+        json!({"source": "pending", "reason": reason, "next": "agent-do coord lead sync --json"}));
+    result["work"] = super::teams_cli::catch_up();
+    result
 }

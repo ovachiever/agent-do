@@ -526,6 +526,8 @@ def managed_state(repo: Repo, item: str) -> dict[str, Any]:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, dict):
             raise ValueError("invalid managed metadata")
+        if data.get("version", 1) not in {0, 1} or data.get("teams") is not None:
+            raise ValueError("Teams requires the manna-teams/1 final-effect gate; this MI writer has not adopted it (mn-5e2dcf)")
         record = items.get(item)
         if record is None:
             return {"managed": False, "attempt": 1, "submission_id": None, "required": [], "source": source}

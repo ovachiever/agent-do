@@ -2841,7 +2841,7 @@ PY
     wait "$ACCEPT_PID" || race_exit=$?
     output=$(cat race-accept.out)
     check_exit 1 "$race_exit" "an accept that passed its preview is refused once the grant is revoked under the lock"
-    check_yaml "$output" "no longer holds coordinator authority" "the refusal names the lost authority"
+    check_yaml "$output" "missing_authority: current principal has no authority for this effect" "the refusal names the lost authority"
     output=$(MANNA_SESSION_ID="$LEAD_ID" MANNA_SESSION_TOKEN="$LEAD_TOKEN" "$MANNA" assess "$V_ID" --json 2>/dev/null | json_field 'str(len(d["accepted_checks"])) + "/" + d["authority"]["level"]')
     if [[ "$output" == "0/none" ]]; then
         pass "nothing was accepted and the session no longer coordinates"

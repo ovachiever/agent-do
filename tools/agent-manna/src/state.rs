@@ -1489,6 +1489,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "attention": attention,
         "coord": coord,
         "responsibility": responsibility,
+        "teams": crate::teams::directory(root, issues),
         "reports": crate::reports::overview(&reports, issues),
         "counts": counts,
         "status_counts": status_counts,

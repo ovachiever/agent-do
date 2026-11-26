@@ -15,5 +15,6 @@ pub mod responsibility;
 pub mod staffing;
 pub mod state;
 pub mod store;
+pub mod teams;
 pub mod track;
 pub mod workflow;

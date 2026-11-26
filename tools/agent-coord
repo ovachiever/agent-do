@@ -233,6 +233,9 @@ HELP = """agent-coord - Project-local state and interrupt broker
 Commands:
   project inspect                        Read coord-project/1 identity, migration and capabilities
   lead directory                         Current responsibility, presence and pending obligations
+  work sync                              Reconcile Manna mutations and unresolved exchanges into coord-wake/1
+  work ask <item> --operation <id> --note <text> [--reply-to <drop>]
+                                         Durable question/reply, routed from current work responsibility
   lead sync                              Reconcile durable Manna catch-up events into existing drops
   lead route <item> <path> --operation <id> [--note <text>] [--action]
                                          Address current lead; preserve the original recipient thereafter
@@ -3207,7 +3210,7 @@ class CoordStore:
         if row.get("type") not in (None, "item") or row.get("kind") not in (None, "item"):
             raise CoordinationRefused("invalid_work", "Only Manna items may reserve editing", item_id=item)
         intent = strict_json(board / "managed-intent.json", {"version": 1, "intents": []})
-        if not isinstance(intent, dict) or intent.get("version") != 1 or not isinstance(intent.get("intents"), list):
+        if not isinstance(intent, dict) or intent.get("version") not in {1, 2} or not isinstance(intent.get("intents"), list):
             raise CoordinationRefused("unsupported_schema", "Unknown Manna transaction shape")
         if any(entry.get("issue_id") in (item, "board") for entry in intent["intents"]):
             raise CoordinationRefused("work_pending", "Manna has an unfinished transaction; recover it before editing")
@@ -3250,6 +3253,25 @@ class CoordStore:
                    "claimant": row["claimed_by"], "claim_proof": row["claim_token_hash"],
                    "claimed_at": row["claimed_at"], "work_order": {"path": order, "digest": digest}}
         binding["id"] = "assignment-" + hashlib.sha256(json.dumps(binding, sort_keys=True).encode()).hexdigest()
+        managed = strict_json(canonical_manna_board(layout) / "managed.json", {"version": 1, "items": {}})
+        teams = managed.get("teams")
+        if teams is not None:
+            if managed.get("version") != 2 or teams.get("contract") != "manna-teams/1":
+                raise CoordinationRefused("unsupported_schema", "Unknown Teams admission contract")
+            assignments = [a for a in teams["assignments"].values() if a["selection"]["item"] == item or item in a["admissions"]]
+            if len(assignments) > 1:
+                raise CoordinationRefused("assignment_conflict", "Multiple Teams assignments name this work")
+            for assignment in assignments:
+                if any(run["paused"] and assignment["id"] in run["assignments"] for run in teams["runs"].values()):
+                    raise CoordinationRefused("paused", "Teams editing admission is paused")
+                admitted = assignment["admissions"].get(item)
+                worker = (assignment["launch"].get("binding") or {}).get("worker")
+                if (assignment["launch"]["state"] != "established" or not admitted
+                        or admitted["generation"] != assignment["generation"]
+                        or worker != {"session": row["claimed_by"], "proof": row["claim_token_hash"]}
+                        or admitted["claim"]["worker"] != worker
+                        or parse_iso(admitted["claim"]["at"]) != parse_iso(row["claimed_at"])):
+                    raise CoordinationRefused("admission_missing", "Use the exact Teams work-start request before reserving or verifying editing")
         return binding
 
     def reservation_view(self, item: str | None = None) -> dict[str, Any]:
@@ -3869,7 +3891,7 @@ class CoordStore:
             raise CoordinationRefused("authority_unavailable", "Responsibility belongs to a different recorded project authority")
 
     def _lead_recipient(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        pin = drop.get("for_lead") or {}
+        pin = drop.get("for_work") or drop.get("for_lead") or {}
         principal = pin.get("principal")
         if not isinstance(principal, dict):
             return {"state": "missing_lead", "agent_id": None, "candidates": [],
@@ -3889,7 +3911,7 @@ class CoordStore:
                     "claimant": principal.get("session"), "claim_proof": principal.get("proof")}, exact)
 
     def _lead_drop_locked(self, drops: list[dict[str, Any]], *, event: str, pin: dict[str, Any],
-                          owner: str, path: str, note: str, kind: str, request_digest: str) -> dict[str, Any]:
+                          owner: str, path: str, note: str, kind: str, request_digest: str, field: str = "for_lead") -> dict[str, Any]:
         drop_id = "drp-" + hashlib.sha256((pin["board_id"] + "|" + event).encode()).hexdigest()[:24]
         existing = self._find_drop(drops, drop_id)
         if existing:
@@ -3899,7 +3921,7 @@ class CoordStore:
         stamp = now_iso()
         drop = {"id": drop_id, "revision": 1, "status": "open", "kind": kind,
                 "path": path, "owner": owner, "owner_label": owner, "for": "lead:" + str(pin.get("item") or pin.get("scope")),
-                "for_agent_id": None, "for_lead": pin, "note": note, "key": event,
+                "for_agent_id": None, field: pin, "note": note, "key": event,
                 "created_at": stamp, "updated_at": stamp, "acks": {}, "resolved": None,
                 "request_digest": request_digest, "history": [{"event": "created", "at": stamp, "by": owner, "revision": 1}]}
         recipient = self._lead_recipient(drop, self._load_agents())
@@ -3926,6 +3948,7 @@ class CoordStore:
                                      else "presence_unknown" if gone else "missing_lead")
             row["pending_drops"] = [d["id"] for d in drops if d.get("status") != "resolved" and
                 ((d.get("for_lead") or {}).get("item") == item or item in (d.get("for_lead") or {}).get("work", [])
+                 or (d.get("for_work") or {}).get("item") == item
                  or (d.get("for_item") or {}).get("id") == item)]
             row["coord_source"] = "observed"
         view["coord_source"] = "observed"
@@ -4002,7 +4025,7 @@ class CoordStore:
             return {"success": True, "tool": "coord", "contract": "manna-responsibility/1", "events": events}
 
     def _drop_targets_me(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]] | None = None) -> bool:
-        if isinstance(drop.get("for_lead"), dict):
+        if isinstance(drop.get("for_lead"), dict) or isinstance(drop.get("for_work"), dict):
             current = self._lead_recipient(drop, agents or self._load_agents())
             return current["state"] == "resolved" and bool(set(current["candidates"]) & self._identity_group(agents).keys())
         for_item = drop.get("for_item")
@@ -4022,6 +4045,134 @@ class CoordStore:
             return True
         role = record.get("role")
         return isinstance(role, str) and bool(role) and target == role
+
+    def _work_snapshot(self) -> tuple[Path, dict[str, Any], dict[str, Any]]:
+        root, _ = canonical_board_root(self.project_root)
+        view, reason = manna_json(["teams", "directory", "--json"], cwd=root)
+        if not view or view.get("contract") != "manna-teams/1" or view.get("source") != "available" or view.get("incomplete"):
+            raise CoordinationRefused("source_unavailable", reason or str((view or {}).get("reason") or "Teams mutations are incomplete or unavailable"))
+        _, leads = self._lead_snapshot()
+        return root, view, leads
+
+    @contextmanager
+    def _work_locked(self, root: Path, view: dict[str, Any], leads: dict[str, Any]):
+        with self._lead_locked(root, leads):
+            names = {"coordinators.json", "managed.json", "managed-intent.json", "issues.jsonl", "federation.yaml", "lifecycle.jsonl"}
+            revision = view.get("source_revision")
+            if not isinstance(revision, dict) or set(revision) != names:
+                raise CoordinationRefused("unsupported_schema", "Teams snapshot lacks exact source revisions")
+            for name in names:
+                path = root / ".manna" / name
+                if path.is_symlink():
+                    raise CoordinationRefused("invalid_state", "Symlinked Teams source")
+                actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+                if actual != revision[name]:
+                    raise CoordinationRefused("stale_work", "Work changed during routing; reconcile the original event")
+            yield
+
+    def _work_drop(self, drops: list[dict[str, Any]], view: dict[str, Any], event: dict[str, Any],
+                   principal: dict[str, Any] | None, owner: str, note: str) -> dict[str, Any]:
+        # The semantic event is independent of delivery attempts and recipient
+        # generations. Transfer creates attention for its successor, preserving
+        # the old drop, acknowledgment, author and dispatched recipient binding.
+        route = hashlib.sha256(json.dumps(principal, sort_keys=True).encode()).hexdigest()[:24]
+        pin = {**event, "board_id": view["board_id"], "principal": principal}
+        # Assignment discovery is a projection, not a revision of the source
+        # report. Preserve the first delivery pin if staffing happens later.
+        source_event = {key: value for key, value in event.items() if key != "assignment_id"}
+        return self._lead_drop_locked(drops, event=event["event_id"] + ":" + route, pin=pin,
+            owner=owner, path=event.get("path") or ".manna/issues.jsonl", note=note, kind="action",
+            request_digest=hashlib.sha256(json.dumps([source_event, owner, note], sort_keys=True).encode()).hexdigest(), field="for_work")
+
+    def work_sync(self) -> dict[str, Any]:
+        root, view, leads = self._work_snapshot()
+        with self._work_locked(root, view, leads):
+            drops = self._load_drops()
+            events: list[str] = []
+            # Durable lifecycle journal is the outbox. A crash after its write
+            # and before this operation is repaired by the same semantic id.
+            for obligation in view.get("obligations", []):
+                if not obligation.get("active"):
+                    for previous in drops:
+                        if (previous.get("for_work") or {}).get("event_id") == obligation["event_id"] and previous.get("status") != "resolved":
+                            previous["status"] = "resolved"
+                            previous["resolved"] = {"by": "manna", "at": now_iso(), "reason": "The canonical submission was superseded, corrected or accepted",
+                                                    "evidence": obligation["source"], "revision": previous["revision"]}
+                            previous["history"].append({"event": "resolved", **previous["resolved"]})
+                    continue
+                event = {key: value for key, value in obligation.items() if key not in {"principal", "active"}}
+                drop = self._work_drop(drops, view, event, obligation.get("principal"), "manna:" + obligation["author"],
+                    "Work needs attention. Read the linked Manna report or correction; acknowledgment is not resolution or acceptance.")
+                events.append(drop["id"])
+            # Questions live only in Coord. Read them even after acknowledgment;
+            # a fresh watcher baseline cannot discard an unanswered question.
+            questions: dict[str, dict[str, Any]] = {}
+            for drop in drops:
+                event = drop.get("for_work") or {}
+                if event.get("action") == "question":
+                    questions.setdefault(event["event_id"], drop)
+            for original in questions.values():
+                event = original["for_work"]
+                resolved = next((d for d in drops if d.get("status") == "resolved" and (d.get("for_work") or {}).get("event_id") == event["event_id"]), None)
+                if resolved:
+                    # Resolution settles the semantic obligation, while each
+                    # historical delivery keeps its original recipient pin.
+                    for delivery in drops:
+                        if (delivery.get("for_work") or {}).get("event_id") == event["event_id"] and delivery.get("status") != "resolved":
+                            delivery["status"] = "resolved"
+                            delivery["resolved"] = {"by": "coord", "at": now_iso(), "reason": "The same work exchange was resolved",
+                                                    "evidence": resolved["id"], "revision": delivery["revision"]}
+                            delivery["history"].append({"event": "resolved", **delivery["resolved"]})
+                    continue
+                item = event["item"]
+                principal = (leads["work"].get(item, {}).get("appointment") or {}).get("principal")
+                if event.get("reply_to"):
+                    parent = self._find_drop(drops, event["reply_to"])
+                    principal = ((parent or {}).get("for_work") or {}).get("author_principal")
+                clean = {key: value for key, value in event.items() if key not in {"board_id", "principal"}}
+                routed = self._work_drop(drops, view, clean, principal, original["owner"], original["note"])
+                events.append(routed["id"])
+            for drop in drops:
+                if isinstance(drop.get("for_work"), dict) and not drop.get("for_agent_id"):
+                    recipient = self._lead_recipient(drop, self._load_agents())
+                    if recipient.get("agent_id"):
+                        drop["for_agent_id"] = recipient["agent_id"]
+                        if self._ring_locked(recipient["agent_id"]):
+                            drop["bell_queued_at"] = now_iso()
+            self._save_drops(drops)
+            return {"success": True, "tool": "coord", "contract": "manna-teams/1", "events": sorted(set(events)),
+                    "wake_contract": "coord-wake/1"}
+
+    def work_ask(self, item: str, operation: str, note: str, reply_to: str | None) -> dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation) or not note.strip():
+            raise CoordinationRefused("invalid_request", "A stable operation and a nonempty question/reply are required")
+        self.register_self()
+        author = self._manna_identity or manna_identity()
+        if not author:
+            raise CoordinationRefused("missing_authority", "Question author has no authenticated identity")
+        root, view, leads = self._work_snapshot()
+        if item not in leads["work"]:
+            raise CoordinationRefused("invalid_work", "Question item is absent from the canonical board")
+        with self._work_locked(root, view, leads):
+            drops = self._load_drops()
+            principal = (leads["work"][item].get("appointment") or {}).get("principal")
+            if reply_to:
+                parent = self._find_drop(drops, reply_to)
+                if not parent or (parent.get("for_work") or {}).get("item") != item:
+                    raise CoordinationRefused("invalid_request", "Reply must reference an existing exchange on this work")
+                principal = parent["for_work"].get("author_principal")
+            event = {"event_id": "question:" + operation, "action": "question", "item": item,
+                     "role": "reply" if reply_to else "lead", "reply_to": reply_to, "path": ".manna/issues.jsonl",
+                     "author": author["session"], "author_principal": {"session": author["session"], "proof": author["proof"]}}
+            existing = next((d for d in drops if (d.get("for_work") or {}).get("event_id") == event["event_id"]), None)
+            if existing:
+                old = {key: value for key, value in existing["for_work"].items() if key not in {"board_id", "principal"}}
+                if old != event or existing["note"] != note or existing["owner"] != self.agent_id:
+                    raise CoordinationRefused("operation_conflict", "Question operation already names other content or author")
+                return {"success": True, "tool": "coord", "duplicate": True, "drop": self._drop_view(existing, self._load_agents())}
+            drop = self._work_drop(drops, view, event, principal, self.agent_id, note)
+            self._save_drops(drops)
+            return {"success": True, "tool": "coord", "drop": self._drop_view(drop, self._load_agents())}
 
     # ------------------------------------------------------------------
     # Drops: a pointer handed to a peer, with a lifecycle.
@@ -4159,7 +4310,7 @@ class CoordStore:
                 data = json.loads(path.read_text())
             except FileNotFoundError:
                 return {"attempt": None, "managed": False, "source": source}
-            if not isinstance(data, dict) or data.get("version", 1) != 1 or not isinstance(data.get("items", {}), dict):
+            if not isinstance(data, dict) or data.get("version", 1) not in {1, 2} or not isinstance(data.get("items", {}), dict):
                 raise ValueError("invalid managed metadata")
             record = data.get("items", {}).get(item_id)
             if item_id not in data.get("items", {}):
@@ -4289,7 +4440,7 @@ class CoordStore:
 
     def _exact_recipient_ids(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]]) -> set[str]:
         """The sessions whose acknowledgment counts as the recipient's: the resolved id, its siblings, and proof-bound records."""
-        if isinstance(drop.get("for_lead"), dict):
+        if isinstance(drop.get("for_lead"), dict) or isinstance(drop.get("for_work"), dict):
             current = self._lead_recipient(drop, agents)
             return set(current.get("candidates", [])) if current["state"] == "resolved" else set()
         if isinstance(drop.get("for_item"), dict):
@@ -4315,7 +4466,7 @@ class CoordStore:
         for_item = drop.get("for_item") if isinstance(drop.get("for_item"), dict) else None
         target_id = drop.get("for_agent_id")
         recipient: dict[str, Any]
-        if isinstance(drop.get("for_lead"), dict):
+        if isinstance(drop.get("for_lead"), dict) or isinstance(drop.get("for_work"), dict):
             recipient = self._lead_recipient(drop, agents)
         elif for_item:
             current = self._resolve_item_recipient(for_item, agents)
@@ -4421,8 +4572,8 @@ class CoordStore:
 
     def _assignment_key(self, drop: dict[str, Any]) -> str | None:
         """The assignment instance a demand binds to: the pinned claim for an item drop, the named session for a direct one."""
-        if isinstance(drop.get("for_lead"), dict):
-            return hashlib.sha256(json.dumps(drop["for_lead"], sort_keys=True).encode()).hexdigest()[:DIGEST_PREFIX_HEX]
+        if isinstance(drop.get("for_lead"), dict) or isinstance(drop.get("for_work"), dict):
+            return hashlib.sha256(json.dumps(drop.get("for_work") or drop["for_lead"], sort_keys=True).encode()).hexdigest()[:DIGEST_PREFIX_HEX]
         for_item = drop.get("for_item")
         if isinstance(for_item, dict):
             material = "|".join(
@@ -4661,6 +4812,7 @@ class CoordStore:
             "addressing": addressing,
             "assignment": dict(for_item) if for_item else None,
             **({"responsibility": drop["for_lead"]} if isinstance(drop.get("for_lead"), dict) else {}),
+            **({"work": drop["for_work"]} if isinstance(drop.get("for_work"), dict) else {}),
             "recipient": {**recipient, "session": self._session_facts(recipient.get("agent_id"), agents, pulse_map)},
             "stage": delivery["stage"],
             "acknowledged": delivery.get("acknowledged"),
@@ -6363,6 +6515,15 @@ def parser() -> argparse.ArgumentParser:
     route_p.add_argument("--note")
     route_p.add_argument("--action", action="store_true")
 
+    work_p = sub.add_parser("work")
+    work_sub = work_p.add_subparsers(dest="work_command", required=True)
+    work_sub.add_parser("sync")
+    ask = work_sub.add_parser("ask")
+    ask.add_argument("item")
+    ask.add_argument("--operation", required=True)
+    ask.add_argument("--note", required=True)
+    ask.add_argument("--reply-to")
+
     touch_p = sub.add_parser("touch")
     touch_p.add_argument("--from-hook", action="store_true", help="read the hook's session_id from JSON stdin")
     sub.add_parser("whoami")
@@ -6638,6 +6799,11 @@ def main(argv: list[str]) -> int:
 
     if args.command == "project":
         result = project_view(Path.cwd()) if args.project_command == "inspect" else migrate_project(Path.cwd(), args.project_command, args.operation)
+        return print_payload(result, args.json)
+
+    if args.command == "work":
+        store = CoordStore(Path.cwd(), identify=args.work_command != "sync")
+        result = store.work_sync() if args.work_command == "sync" else store.work_ask(args.item, args.operation, args.note, args.reply_to)
         return print_payload(result, args.json)
 
     if args.command == "lead":

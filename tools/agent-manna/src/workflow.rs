@@ -3076,6 +3076,61 @@ fn install_init_managed(path: &Path, managed: &InitManagedText, label: &str) -> 
     install_managed_text(path, managed.before.as_deref(), &managed.after, label)
 }
 
+/// An interrupted atomic create can leave its fully written staging link next
+/// to README. Preserve only debris authenticated by this init journal, before
+/// the journal is retired and a fresh init inspects the handoff directory.
+fn archive_init_readme_temps(
+    base: &Path,
+    transaction: &BoardInitTransaction,
+) -> Result<(), String> {
+    let Some(readme) = &transaction.readme else {
+        return Ok(());
+    };
+    let entries = fs::read_dir(base.join(HANDOFF_DIR)).map_err(|e| e.to_string())?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(numbers) = name
+            .strip_prefix(".README.md.")
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        let parts = numbers.split('.').collect::<Vec<_>>();
+        if parts.len() != 2
+            || parts
+                .iter()
+                .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        let source = entry.path();
+        reject_symlink(&source, "init staging file")?;
+        if fs::read(&source).map_err(|e| e.to_string())? != readme.after.as_bytes() {
+            return Err("init staging file does not match its authenticated journal; preserved for inspection".into());
+        }
+        let directory = Path::new(".dev/manna-init-recovery");
+        safe_create_dir_all(base, directory)?;
+        let archived = base.join(directory).join(name);
+        reject_symlink(&archived, "init staging archive")?;
+        match fs::hard_link(&source, &archived) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && fs::read(&archived).map_err(|e| e.to_string())?
+                        == readme.after.as_bytes() => {}
+            Err(e) => return Err(format!("cannot preserve init staging file: {e}")),
+        }
+        sync_parent(&archived)?;
+        fs::remove_file(&source).map_err(|e| e.to_string())?;
+        sync_parent(&source)?;
+    }
+    Ok(())
+}
+
 fn pause_init_before_identity_for_test() {
     if std::env::var("MANNA_TESTING").as_deref() != Ok("1") {
         return;
@@ -3132,6 +3187,7 @@ fn apply_board_init_files(base: &Path, transaction: &BoardInitTransaction) -> Re
     if let Some(managed) = transaction.readme.as_ref() {
         install_init_managed(&readme, managed, "handoff README")?;
     }
+    archive_init_readme_temps(base, transaction)?;
 
     if transaction.workflow.is_some() {
         for relative in durable_visibility_paths() {
@@ -5729,6 +5785,58 @@ mod tests {
             .map(|relative| fs::read(temp.path().join(relative)).unwrap())
             .collect::<Vec<_>>();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn init_recovery_archives_authenticated_staging_link_and_refuses_foreign_bytes() {
+        for matching in [true, false] {
+            let temp = TempDir::new().unwrap();
+            Command::new("git")
+                .current_dir(temp.path())
+                .args(["init", "-q"])
+                .status()
+                .unwrap();
+            let store = MannaStore::new(temp.path());
+            let preparation = build_board_init(temp.path()).unwrap();
+            let path = write_board_init_transaction(temp.path(), &preparation.transaction).unwrap();
+            safe_create_dir_all(temp.path(), Path::new(HANDOFF_DIR)).unwrap();
+            let name = ".README.md.42.123456.tmp";
+            let debris = temp.path().join(HANDOFF_DIR).join(name);
+            let content = if matching {
+                preparation
+                    .transaction
+                    .readme
+                    .as_ref()
+                    .unwrap()
+                    .after
+                    .as_bytes()
+            } else {
+                b"unrelated preserved content"
+            };
+            fs::write(&debris, content).unwrap();
+            let result = initialize_workflow(temp.path(), &store);
+            if matching {
+                assert_eq!(result.unwrap().unwrap().recovered_transactions, 1);
+                assert!(!debris.exists());
+                assert_eq!(
+                    fs::read(temp.path().join(".dev/manna-init-recovery").join(name)).unwrap(),
+                    content
+                );
+                assert_eq!(
+                    initialize_workflow(temp.path(), &store)
+                        .unwrap()
+                        .unwrap()
+                        .recovered_transactions,
+                    0
+                );
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .contains("does not match its authenticated journal"));
+                assert_eq!(fs::read(&debris).unwrap(), content);
+                assert!(path.is_file());
+            }
+        }
     }
 
     fn issue(id: &str, title: &str) -> Issue {

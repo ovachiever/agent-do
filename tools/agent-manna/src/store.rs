@@ -454,6 +454,24 @@ impl MannaStore {
         self.mutate_issue_locked(id, |issue, _| issue.claim(session))
     }
 
+    /// Persist the exact prospective claim before publishing its board row.
+    /// The callback compares a recovery claim; it never releases another owner.
+    pub fn claim_issue_prepared<F>(&self, id: &str, session: &SessionIdentity, prepare: F) -> Result<Issue>
+    where F: FnOnce(&Issue, &Issue, &[Issue]) -> std::result::Result<(), String> {
+        self.mutate_issue_locked(id, |issue, issues| {
+            let before = issue.clone();
+            if issue.status == IssueStatus::Open { issue.claim(session)?; }
+            else if issue.status == IssueStatus::Blocked {
+                return Err("work_waiting: prerequisites keep this item blocked".into());
+            }
+            else {
+                issue.require_owner(session)?;
+                if issue.status != IssueStatus::InProgress { return Err("claim is not in progress".into()); }
+            }
+            prepare(&before, issue, issues)
+        })
+    }
+
     /// Claim with an integrity precondition evaluated after acquiring the
     /// board lock and reloading the row. This closes the validate-then-claim
     /// race as well as the open-then-write race.

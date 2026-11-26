@@ -308,6 +308,17 @@ def drops_for(estate: Estate, session: Session, item: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
+def test_teams_requires_final_effect_consumer(root: Path, base: dict[str, str]) -> None:
+    estate = Estate(root, "teams-consumer", base)
+    item = estate.create("Teams compatibility fence")
+    worker = Session(base, "teams-worker", named=False)
+    estate.claim(item, worker)
+    (estate.primary / ".manna/managed.json").write_text(json.dumps({"version": 2, "items": {}}))
+    refused = integ(["workspace", "add", item], cwd=estate.primary, env=worker.env)
+    require(refused.returncode != 0 and "manna-teams/1 final-effect gate" in refused.stderr,
+            f"a legacy MI writer admitted Teams work: {refused.stdout} {refused.stderr}")
+
+
 def test_config_states(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "config", base, enable=False)
     item = estate.create("config gate")
@@ -1520,6 +1531,7 @@ def main() -> None:
         base["MANNA_OPERATOR"] = "0"
         base["AGENT_DO_COORD_ISOLATION_NUDGE"] = "0"
         scenarios = [
+            test_teams_requires_final_effect_consumer,
             test_config_states,
             test_canonical_board_and_workspace,
             test_project_local_allocation,

@@ -350,16 +350,19 @@ impl ManagedRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ManagedFile {
     #[serde(default = "one")]
     pub version: u32,
     #[serde(default)]
     pub items: BTreeMap<String, ManagedRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teams: Option<crate::teams::TeamState>,
 }
 
 impl Default for ManagedFile {
     fn default() -> Self {
-        ManagedFile { version: SIDECAR_VERSION, items: BTreeMap::new() }
+        ManagedFile { version: SIDECAR_VERSION, items: BTreeMap::new(), teams: None }
     }
 }
 
@@ -404,6 +407,8 @@ pub struct Intent {
     /// transaction writes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grants_after: Option<GrantFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teams_after: Option<crate::teams::TeamState>,
     /// The audit line this transaction must leave.
     pub event: LifecycleEvent,
 }
@@ -531,9 +536,13 @@ impl ManagedStore {
         if managed.version == 0 {
             managed.version = SIDECAR_VERSION;
         }
-        if managed.version != SIDECAR_VERSION {
+        if managed.version != 1 && managed.version != 2 {
             return Err(format!("unsupported managed schema {}", managed.version));
         }
+        if managed.teams.is_some() && managed.version != 2 {
+            return Err("unsupported managed schema: Teams requires version 2".into());
+        }
+        if let Some(teams) = &managed.teams { teams.validate()?; }
         Ok(managed)
     }
 
@@ -608,8 +617,11 @@ impl ManagedStore {
         if intents.version == 0 {
             intents.version = SIDECAR_VERSION;
         }
-        if intents.version != SIDECAR_VERSION {
+        if intents.version != 1 && intents.version != 2 {
             return Err(format!("unsupported managed intent schema {}", intents.version));
+        }
+        if intents.intents.iter().any(|i| i.teams_after.is_some()) && intents.version != 2 {
+            return Err("unsupported managed intent schema: Teams requires version 2".into());
         }
         Ok(intents)
     }
@@ -694,6 +706,7 @@ impl ManagedStore {
     /// Make the intent durable: from here the outcome is recoverable.
     pub fn begin_transaction(&self, intent: &Intent) -> Result<(), String> {
         let mut intents = self.load_intents()?;
+        if intent.teams_after.is_some() { intents.version = 2; }
         intents.intents.push(intent.clone());
         self.save_intents(&intents)
     }
@@ -715,6 +728,13 @@ impl ManagedStore {
         }
         if let Some(grants) = intent.grants_after.as_ref() {
             self.save_grants(grants)?;
+        }
+        if let Some(teams) = intent.teams_after.as_ref() {
+            teams.validate()?;
+            let mut managed = self.load_managed()?;
+            managed.version = 2;
+            managed.teams = Some(teams.clone());
+            self.save_managed(&managed)?;
         }
         if !self.event_landed(&intent.txn)? {
             self.append_event(&intent.event)?;
@@ -1520,6 +1540,7 @@ mod tests {
             actor_proof: "sha256:operator".to_string(),
             record_after: None,
             grants_after: Some(grants_after),
+            teams_after: None,
             event: LifecycleEvent {
                 txn,
                 at: started_at,
@@ -1620,6 +1641,7 @@ mod tests {
             actor_proof: "sha256:worker".to_string(),
             record_after: Some(record(1)),
             grants_after: None,
+            teams_after: None,
             event: LifecycleEvent {
                 txn,
                 at: started_at,

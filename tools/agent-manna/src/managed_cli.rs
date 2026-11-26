@@ -40,6 +40,8 @@ use crate::{
 
 #[path = "lead_cli.rs"]
 pub mod lead_cli;
+#[path = "teams_cli.rs"]
+pub mod teams_cli;
 use manna_core::responsibility::{self, Capability, GrantAuthority};
 
 /// Test seam: `MANNA_MANAGED_FAULT=after_release_pending` ends the process
@@ -413,6 +415,7 @@ fn intent_for(
         actor_proof: session.proof().to_string(),
         record_after,
         grants_after,
+        teams_after: None,
         event,
     }
 }
@@ -1139,10 +1142,11 @@ pub fn cmd_submit(
             .map_err(|error| transaction_failed(&intent, error))?;
         Ok((Some(snapshot), None, Vec::<String>::new()))
     });
-    let (record, ordinary_report, warnings) = match result {
+    let (record, ordinary_report, mut warnings) = match result {
         Ok(value) => value,
         Err(error) => rejected(error, json),
     };
+    if let Some(warning) = teams_cli::route_work_if_enabled(&store) { warnings.push(warning); }
     let Some(record) = record else {
         emit(serde_json::json!({
             "issue": issue, "age": crate::IssueAge::from(&issue),
@@ -1204,10 +1208,11 @@ fn cmd_correct(id: String, reason: String, json: bool) -> ! {
             Some(serde_json::json!({"submission": key})),
         ))
     });
-    let (record, authority, warnings) = match result {
+    let (record, authority, mut warnings) = match result {
         Ok(value) => value,
         Err(error) => rejected(error, json),
     };
+    if let Some(warning) = teams_cli::route_work_if_enabled(&store) { warnings.push(warning); }
     emit(
         ManagedData {
             issue: IssueData {

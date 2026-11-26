@@ -1,0 +1,780 @@
+#!/usr/bin/env python3
+"""Executed isolated Teams/Coord protocol checks; no app, native harness or network.
+
+Run after cargo build --release --manifest-path tools/agent-manna/Cargo.toml.
+The only fabricated authority/host records are test inputs inside a disposable
+project outside all live Git ancestors. All tested transitions use real CLIs.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = ROOT / "tools/agent-manna/target/release/manna-core"
+COORD = ROOT / "tools/agent-coord"
+
+
+class Fixture:
+    def __init__(self, cleanup):
+        self.temp = tempfile.TemporaryDirectory(prefix="manna-teams-")
+        self.base = Path(self.temp.name).resolve()
+        self.root = self.base / "project"
+        self.root.mkdir()
+        (self.base / "home").mkdir()
+        self.anchors = {}
+        cleanup(self.close)
+        self.command("lead", ["git", "init", "-q", "-b", "main"])
+        self.manna("lead", ["init"])
+        self.track = self.manna("lead", ["create", "Program", "--type", "track"])["issue"]["id"]
+        self.item = self.create("First")
+        self.other = self.create("Second")
+        self.project = self.coord("lead", ["project", "migrate", "--operation", "fixture-cutover"])["project"]
+        self.grants = {"version": 2, "grants": []}
+        for actor in ["lead", "successor", "worker", "other-worker"]:
+            capabilities = ["configure", "review", "accept", "release", "staff", "scope", "pause", "stop", "integrate", "appoint", "transfer"]
+            self.grants["grants"].append({"id": "fixture-" + actor, "coordinator_id": actor,
+                "coordinator_proof": self.principal(actor)["proof"], "scope": {"project": True, "items": [], "tracks": []},
+                "reason": "isolated fixture grant", "granted_at": "2026-11-01T00:00:00Z", "granted_by": "fixture-operator",
+                "authority": {"capabilities": capabilities, "delegable": capabilities}})
+            self.coord(actor, ["touch"])
+        self.save("coordinators.json", self.grants)
+        (self.root / "source.txt").write_text("base\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture base")
+
+    def close(self):
+        for process in self.anchors.values():
+            process.stdin.close()
+            process.wait(timeout=5)
+        self.temp.cleanup()
+
+    @staticmethod
+    def token(actor):
+        return "fixture-teams-only-012345678901234567890123456789-" + actor
+
+    def principal(self, actor):
+        return {"session": actor, "proof": "sha256:" + hashlib.sha256(self.token(actor).encode()).hexdigest()}
+
+    def env(self, actor, extra=None):
+        if actor not in self.anchors:
+            self.anchors[actor] = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        anchor = self.anchors[actor]
+        start = subprocess.check_output(["ps", "-p", str(anchor.pid), "-o", "lstart="], text=True).strip()
+        return {"PATH": os.environ["PATH"], "HOME": str(self.base / "home"), "AGENT_DO_HOME": str(self.base / "home/.agent-do"),
+            "MANNA_SESSION_ID": actor, "MANNA_SESSION_TOKEN": self.token(actor),
+            "AGENT_DO_COORD_PID": str(anchor.pid), "AGENT_DO_COORD_PID_START": start,
+            "MANNA_STATE_AGENT_DO": "none", "MANNA_STATE_LIVE_DRIFT": "0", **(extra or {})}
+
+    def command(self, actor, args, *, body=None, ok=True, extra=None):
+        result = subprocess.run([str(a) for a in args], cwd=self.root, env=self.env(actor, extra),
+            input=None if body is None else json.dumps(body), capture_output=True, text=True, timeout=25)
+        if ok and result.returncode:
+            raise AssertionError(f"{args}: {result.returncode}\n{result.stdout}\n{result.stderr}")
+        if not ok:
+            assert result.returncode != 0, result.stdout
+        return result
+
+    def manna(self, actor, args, **kwargs):
+        json_flag = [] if args[0] in {"init", "create", "claim", "block", "unblock", "handoff", "abandon", "done"} else ["--json"]
+        result = self.command(actor, [CORE, *args, *json_flag], **kwargs)
+        return yaml.safe_load(result.stdout)
+
+    def coord(self, actor, args, **kwargs):
+        return json.loads(self.command(actor, [COORD, *args, "--json"], **kwargs).stdout)
+
+    def git(self, *args):
+        return self.command("lead", ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", *args]).stdout.strip()
+
+    def save(self, name, value):
+        (self.root / ".manna" / name).write_text(json.dumps(value))
+
+    def load(self, name):
+        return json.loads((self.root / ".manna" / name).read_text())
+
+    def create(self, title):
+        return self.manna("lead", ["create", title, "--track", self.track])["issue"]["id"]
+
+    def order(self, item):
+        row = self.manna("lead", ["show", item])["issue"]
+        return {"path": row["prompt"], "digest": row["handoff_digest"]}
+
+    def request(self, operation, **fields):
+        return {"contract": "manna-teams/1", "board_id": self.project["board_id"],
+            "authority_id": self.project["authority_id"], "operation_id": operation, **fields}
+
+    def team(self, command, request, actor="lead", **kwargs):
+        return self.manna(actor, ["teams", command, "--request", "-"], body=request, **kwargs)
+
+    def plan(self, items=None, operation="plan", surface="holy", mode="team"):
+        request = self.request(operation, mode=mode, surface=surface, selections=[{"item": item, "host": "fixture-host",
+            "runtime": "codex", "work_order": self.order(item), "paths": [f"src/{item}"]} for item in (items or [self.item, self.other])])
+        return self.team("plan", request), request
+
+    def view(self):
+        return self.manna("lead", ["teams", "directory"])
+
+    def assignment(self, item):
+        return next(row["assignment"] for row in self.view()["assignments"].values() if row["assignment"]["selection"]["item"] == item)
+
+    def dispatch(self, item, operation=None):
+        a = self.assignment(item)
+        return self.team("dispatch", self.request(operation or "dispatch-" + item, assignment=a["id"],
+            expected_generation=a["generation"], run_generation=self.view()["runs"][a["run"]]["generation"]))
+
+    def install_reader_fixture(self):
+        # A read-only stand-in for Holy's authenticated host journal. Core reads
+        # it itself; a model cannot pass its own JSON through the observe CLI.
+        program = self.base / "host-reader"
+        program.write_text("#!/usr/bin/env python3\nimport json,sys,pathlib\nq=json.load(sys.stdin)\np=pathlib.Path(__file__).parent/'observations'/q['assignment_id']\nprint(p.read_text())\n")
+        program.chmod(0o700)
+        (self.base / "observations").mkdir(exist_ok=True)
+        m = self.load("managed.json")
+        m["teams"]["readers"]["fixture-host"] = {"program": str(program), "sha256": "sha256:" + hashlib.sha256(program.read_bytes()).hexdigest(), "home": str(self.base / "home")}
+        self.save("managed.json", m)
+
+    def observation(self, item, actor="worker", state="established"):
+        a = self.assignment(item)
+        return {"contract": "manna-host-observation/1", "board_id": self.project["board_id"], "assignment_id": a["id"],
+            "launch_id": a["launch"]["id"], "attempt": a["attempt"], "generation": a["generation"], "host": "fixture-host",
+            "state": state, "receipt": "host-observation-1", "binding": None if state != "established" else {
+                "worker": self.principal(actor), "host": "fixture-host", "runtime": "codex", "conversation": "native-" + actor,
+                "incarnation": "runtime-1", "roster_entry": "roster-" + actor, "terminal_route": "holy://terminal/" + actor,
+                "receipt": "launch-receipt-" + a["id"]}, "interruptions": {}}
+
+    def observe(self, observation, **kwargs):
+        (self.base / "observations" / observation["assignment_id"]).write_text(json.dumps(observation))
+        return self.manna("lead", ["teams", "observe", observation["assignment_id"]], **kwargs)
+
+    def bind(self, item, actor="worker"):
+        return self.observe(self.observation(item, actor))
+
+    def start_request(self, item):
+        a = self.assignment(item)
+        return self.request("start-" + item, assignment=a["id"], expected_generation=a["generation"],
+            run_generation=self.view()["runs"][a["run"]]["generation"], item=item, work_order=self.order(item), checkout=str(self.root))
+
+    def ready(self, items=None):
+        planned, req = self.plan(items)
+        self.install_reader_fixture()
+        for index, item in enumerate(items or [self.item, self.other]):
+            self.dispatch(item)
+            self.bind(item, "worker" if index == 0 else "other-worker")
+        return planned, req
+
+    def lead(self, actor="lead", expected=0):
+        return self.manna("lead", ["lead", "apply", "--request", "-"], body={
+            "contract": "manna-responsibility/1", "board_id": self.project["board_id"], "authority_id": self.project["authority_id"],
+            "operation_id": "appoint-" + actor, "action": "appoint" if expected == 0 else "transfer", "mode": "lead",
+            "principal": self.principal(actor), "selections": [{"scope": "project", "expected_generation": expected}],
+            "reason": "fixture leadership", "briefs": []})
+
+
+class TeamsTests(unittest.TestCase):
+    def setUp(self):
+        self.f = Fixture(self.addCleanup)
+
+    def assert_interruption_demand(self, requests, active):
+        """Check both host intents and real Coord wake drops, retaining history."""
+        view = self.f.view()
+        for request in requests:
+            route = next(r for r in view["obligations"] if r["event_id"] == request)
+            self.assertEqual(route["active"], active, route)
+            self.assertEqual(any(i["kind"] == "interrupt" and i["request"]["operation_id"] == request
+                for i in view["intents"]), active)
+        self.f.coord("worker", ["work", "sync"])
+        drops = self.f.coord("worker", ["drops", "--all"])["drops"]
+        for request in requests:
+            routed = [d for d in drops if (d.get("for_work") or {}).get("event_id") == request]
+            self.assertTrue(routed, request)
+            self.assertTrue(all(d["status"] == ("open" if active else "resolved") for d in routed), routed)
+
+    def test_track_item_overlap_is_symmetric(self):
+        f = self.f
+        f.manna("lead", ["handoff", "attach", f.track])
+        planned, request = f.plan([f.track], mode="track")
+        same = f.team("plan", {**request, "operation_id": "same-track"})
+        self.assertEqual(same["run"]["assignments"], planned["run"]["assignments"])
+        for mode in ["item", "team"]:
+            for divergent in [False, True]:
+                with self.subTest(mode=mode, divergent=divergent):
+                    selection = {**request["selections"][0], "item": f.item, "work_order": f.order(f.item)}
+                    if divergent:
+                        selection.update(host="another-host", runtime="claude", paths=["src/another"])
+                    refused = f.team("plan", f.request(f"child-{mode}-{divergent}", mode=mode,
+                        surface="holy", selections=[selection]), ok=False)
+                    self.assertIn("assignment_conflict", refused["error"])
+        # Reassess releases the child from the frozen set, so it can be staffed
+        # separately. Trying to absorb it again must refuse in the other order.
+        a = f.assignment(f.track)
+        f.team("reassess", f.request("release-child-scope", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.track), selected_items=[f.other], reason="Narrow selected work"))
+        f.plan([f.item], mode="item", operation="child-alone")
+        refused = f.team("reassess", f.request("absorb-child", assignment=a["id"], expected_generation=2,
+            work_order=f.order(f.track), selected_items=[f.item, f.other], reason="Cannot absorb another worker"), ok=False)
+        self.assertIn("assignment_conflict", refused["error"])
+        reverse = Fixture(self.addCleanup)
+        reverse.manna("lead", ["handoff", "attach", reverse.track])
+        reverse.plan([reverse.item], mode="item")
+        refused = reverse.team("plan", reverse.request("track-after-child", mode="track", surface="holy",
+            selections=[{"item": reverse.track, "host": "fixture-host", "runtime": "codex",
+                "paths": ["src/track"], "work_order": reverse.order(reverse.track)}]), ok=False)
+        self.assertIn("assignment_conflict", refused["error"])
+
+    def test_pause_interruptions_settle_on_trusted_results(self):
+        f = self.f
+        f.ready([f.item])
+        a = f.assignment(f.item)
+        for outcome in ["waiting", "interrupted", "not_interruptible"]:
+            with self.subTest(outcome=outcome):
+                generation = f.view()["runs"][a["run"]]["generation"]
+                f.team("control", f.request("pause-" + outcome, run=a["run"], expected_generation=generation,
+                    paused=True, reason="Keep quiet while paused"))
+                request = f.assignment(f.item)["interruptions"][-1]["operation_id"]
+                self.assert_interruption_demand([request], True)
+                for pending in ["requested", "unknown"]:
+                    observation = f.observation(f.item)
+                    observation["interruptions"] = {request: pending}
+                    f.observe(observation)
+                    self.assert_interruption_demand([request], True)
+                observation["interruptions"] = {request: outcome}
+                f.observe(observation)
+                f.observe(observation)
+                self.assert_interruption_demand([request], False)
+                # A later uncertain reader result cannot undo an attested result.
+                observation["interruptions"] = {request: "unknown"}
+                f.observe(observation)
+                self.assert_interruption_demand([request], False)
+                recorded = f.assignment(f.item)["interruptions"][-1]
+                self.assertEqual(recorded["outcome"], outcome)
+                self.assertEqual(recorded["receipt"], observation["receipt"])
+                self.assertTrue(f.view()["assignments"][a["id"]]["paused"])
+                self.assertIn("paused", f.team("start", f.start_request(f.item), "worker", ok=False)["error"])
+                f.team("control", f.request("resume-" + outcome, run=a["run"], expected_generation=generation + 1,
+                    paused=False, reason="Continue"))
+
+    def test_resume_retires_pause_requests_without_rearming_history(self):
+        f = self.f
+        _, plan = f.ready([f.item])
+        a = f.assignment(f.item)
+        second = f.team("plan", {**plan, "operation_id": "second-controller"})["run"]
+        for index, run in enumerate([a["run"], second["id"]]):
+            f.team("control", f.request(f"pause-{index}", run=run, expected_generation=1, paused=True, reason="Hold"))
+        requests = [i["operation_id"] for i in f.assignment(f.item)["interruptions"]]
+        self.assert_interruption_demand(requests, True)
+        # Records from Rev 1 lack supersession metadata. Resume upgrades their
+        # lifecycle without losing the original request or claiming a host result.
+        managed = f.load("managed.json")
+        for interruption in managed["teams"]["assignments"][a["id"]]["interruptions"]:
+            interruption.pop("cause", None)
+            interruption.pop("superseded_by", None)
+        f.save("managed.json", managed)
+        f.team("control", f.request("resume-one", run=a["run"], expected_generation=2, paused=False, reason="One controller resumes"))
+        self.assert_interruption_demand(requests, True)
+        f.team("control", f.request("resume-all", run=second["id"], expected_generation=2, paused=False, reason="All controllers resume"))
+        self.assert_interruption_demand(requests, False)
+        f.team("control", f.request("pause-again", run=a["run"], expected_generation=3, paused=True, reason="New hold"))
+        self.assert_interruption_demand(requests, False)
+        current = f.assignment(f.item)["interruptions"]
+        self.assertEqual(len(current), 3)
+        self.assertTrue(all(i["outcome"] is None for i in current))
+        self.assert_interruption_demand([current[-1]["operation_id"]], True)
+
+    def test_resume_preserves_unsettled_prerequisite_interruptions(self):
+        f = self.f
+        f.ready([f.item])
+        a = f.assignment(f.item)
+        f.team("start", f.start_request(f.item), "worker")
+        f.manna("worker", ["block", f.item, f.other])
+        f.manna("lead", ["teams", "reconcile"])
+        prerequisite = f.assignment(f.item)["interruptions"][-1]["operation_id"]
+        f.team("control", f.request("pause-blocked", run=a["run"], expected_generation=1, paused=True, reason="Hold"))
+        pause = f.assignment(f.item)["interruptions"][-1]["operation_id"]
+        self.assert_interruption_demand([prerequisite, pause], True)
+        f.team("control", f.request("resume-blocked", run=a["run"], expected_generation=2, paused=False, reason="Resume control only"))
+        self.assert_interruption_demand([pause], False)
+        self.assert_interruption_demand([prerequisite], True)
+
+    def test_reassess_supersedes_previous_direction_interruptions(self):
+        f = self.f
+        f.ready([f.item])
+        a = f.assignment(f.item)
+        order = f.root / f.order(f.item)["path"]
+        order.write_text(order.read_text() + "\nChanged direction.\n")
+        f.manna("lead", ["handoff", "seal", f.item])
+        f.manna("lead", ["teams", "reconcile"])
+        requests = [i["operation_id"] for i in f.assignment(f.item)["interruptions"]]
+        self.assertTrue(requests)
+        self.assert_interruption_demand(requests, True)
+        revised = f.team("reassess", f.request("adopt-direction", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.item), replace=False, reason="Adopt revised sealed order"))["assignment"]
+        self.assertEqual(revised["generation"], 2)
+        self.assertEqual(revised["launch"]["id"], a["launch"]["id"])
+        self.assert_interruption_demand(requests, False)
+        f.bind(f.item)
+        f.manna("lead", ["teams", "reconcile"])
+        self.assert_interruption_demand(requests, False)
+        order.write_text(order.read_text() + "\nAnother direction.\n")
+        f.manna("lead", ["handoff", "seal", f.item])
+        f.manna("lead", ["teams", "reconcile"])
+        self.assert_interruption_demand([f.assignment(f.item)["interruptions"][-1]["operation_id"]], True)
+
+    def test_replacement_retires_interrupts_for_the_old_launch(self):
+        f = self.f
+        f.ready([f.item])
+        a = f.assignment(f.item)
+        f.team("control", f.request("pause-replace", run=a["run"], expected_generation=1, paused=True, reason="Hold"))
+        requests = [i["operation_id"] for i in f.assignment(f.item)["interruptions"]]
+        self.assert_interruption_demand(requests, True)
+        f.observe(f.observation(f.item, state="stopped"))
+        replacement = f.team("reassess", f.request("replace-stopped", assignment=a["id"], expected_generation=1,
+            replace=True, work_order=f.order(f.item), reason="Replace stopped host"))["assignment"]
+        self.assertNotEqual(replacement["launch"]["id"], a["launch"]["id"])
+        self.assert_interruption_demand(requests, False)
+        self.assertEqual(len(replacement["history"]), 1)
+
+    def test_completion_retires_interrupt_demand(self):
+        f = self.f
+        f.ready([f.item])
+        a = f.assignment(f.item)
+        f.team("start", f.start_request(f.item), "worker")
+        f.team("control", f.request("pause-before-done", run=a["run"], expected_generation=1, paused=True, reason="Hold"))
+        requests = [i["operation_id"] for i in f.assignment(f.item)["interruptions"]]
+        self.assert_interruption_demand(requests, True)
+        f.manna("worker", ["done", f.item])
+        self.assert_interruption_demand(requests, False)
+        self.assertEqual(f.view()["assignments"][a["id"]]["phase"], "done")
+
+    def test_reassess_refuses_nonactionable_selected_work(self):
+        f = self.f
+        f.manna("lead", ["handoff", "attach", f.track])
+        decision = f.create("[FIELD CHECK] Human check")
+        dream = f.manna("lead", ["create", "Future idea", "--type", "dream", "--track", f.track])["issue"]["id"]
+        refused = f.team("plan", f.request("field-check-alone", mode="item", surface="holy",
+            selections=[{"item": decision, "host": "fixture-host", "runtime": "codex",
+                "paths": ["src/field"], "work_order": f.order(decision)}]), ok=False)
+        self.assertEqual(refused["reason"], "invalid_work")
+        f.plan([f.track], mode="track")
+        a = f.assignment(f.track)
+        self.assertEqual(set(a["selected_orders"]), {f.item, f.other})
+        for selected in [[decision], [dream], [f.track], []]:
+            with self.subTest(selected=selected):
+                refused = f.team("reassess", f.request("invalid-" + str(len(selected)) + "-" + (selected[0] if selected else "empty"),
+                    assignment=a["id"], expected_generation=1, work_order=f.order(f.track),
+                    selected_items=selected, reason="Cannot staff human decisions or non-items"), ok=False)
+                self.assertIn(refused["reason"], {"invalid_work", "invalid_scope"}, refused)
+                self.assertEqual(f.assignment(f.track), a)
+
+    def test_reassess_seeds_prerequisites_without_fake_wakes(self):
+        f = self.f
+        f.manna("lead", ["handoff", "attach", f.track])
+        f.plan([f.track], mode="track")
+        f.install_reader_fixture()
+        f.dispatch(f.track)
+        f.bind(f.track)
+        a = f.assignment(f.track)
+        ready = f.create("New ready child")
+        blocked = f.create("New waiting child")
+        f.manna("lead", ["block", blocked, f.other])
+        f.team("reassess", f.request("select-new", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.track), selected_items=[f.item, ready, blocked], reason="Select newly requested work"))
+        updated = f.assignment(f.track)
+        self.assertEqual(set(updated["prerequisites"]), {f.item, ready, blocked})
+        self.assertEqual(updated["prerequisites"][blocked]["dependencies"], {f.other: False})
+        f.bind(f.track)
+        view = f.manna("lead", ["teams", "reconcile"])
+        self.assertFalse(any(r["action"] == "eligibility_changed" for r in view["obligations"]))
+        f.manna("lead", ["unblock", blocked, f.other])
+        view = f.manna("lead", ["teams", "reconcile"])
+        changes = [r for r in view["obligations"] if r["action"] == "eligibility_changed"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(changes[0]["item"], blocked)
+        self.assertTrue(changes[0]["active"])
+        repeated = f.manna("lead", ["teams", "reconcile"])
+        self.assertEqual([r for r in repeated["obligations"] if r["action"] == "eligibility_changed"], changes)
+
+    def test_completed_track_selection_can_reassess_new_work(self):
+        f = self.f
+        f.manna("lead", ["handoff", "attach", f.track])
+        f.plan([f.track], mode="track")
+        f.install_reader_fixture()
+        f.dispatch(f.track)
+        f.bind(f.track)
+        a = f.assignment(f.track)
+        for child in [f.item, f.other]:
+            f.manna("worker", ["claim", child])
+            f.manna("worker", ["done", child])
+        added = f.create("Explicit next selection")
+        self.assertEqual(f.manna("lead", ["show", f.track])["issue"]["status"], "open")
+        self.assertEqual(f.view()["assignments"][a["id"]]["phase"], "done")
+        self.assertFalse(f.view()["assignments"][a["id"]]["listening_required"])
+        self.assertEqual(f.manna("lead", ["state", "--reports-only"])["teams"]["listening_required"], 0)
+        refused = f.team("reassess", f.request("empty-unfinished", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.track), reason="No unfinished selected work"), ok=False)
+        self.assertIn("invalid_scope", refused["error"])
+        f.team("reassess", f.request("reopen-selection", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.track), selected_items=[f.item, f.other, added], reason="Staff newly added child"))
+        f.bind(f.track)
+        view = f.view()
+        self.assertTrue(view["assignments"][a["id"]]["listening_required"])
+        self.assertEqual([i["item"] for i in view["intents"] if i["kind"] == "work_start"], [added])
+        self.assertEqual(f.manna("lead", ["state", "--reports-only"])["teams"]["listening_required"], 1)
+
+    def test_mixed_waiting_duplicate_clients_and_added_work(self):
+        f = self.f
+        f.manna("lead", ["block", f.other, f.item])
+        planned, request = f.ready()
+        repeated = f.team("plan", request)
+        self.assertEqual(planned, repeated)
+        overlap, _ = f.plan([f.item], "overlap")
+        self.assertEqual(overlap["run"]["assignments"], [f.assignment(f.item)["id"]])
+        self.assertEqual(len(f.view()["assignments"]), 2)
+        overview = f.manna("lead", ["state", "--reports-only"])["teams"]
+        self.assertEqual(overview["assignments"], 2)
+        self.assertEqual(overview["listening_required"], 2)
+        f.create("Added later")
+        self.assertEqual(len(f.view()["assignments"]), 2)
+        start = f.start_request(f.item)
+        self.assertTrue(f.team("start", start, "worker")["admitted"])
+        self.assertTrue(f.team("start", start, "worker")["admitted"])
+        refusal = f.team("start", f.start_request(f.other), "other-worker", ok=False)
+        self.assertIn("prerequisite", refusal["error"])
+        self.assertNotIn("claimed_by", f.manna("lead", ["show", f.other])["issue"])
+        intents = f.view()["intents"]
+        self.assertEqual(sum(i["kind"] == "listen" for i in intents), 2)
+        self.assertFalse(any(i["kind"] == "work_start" and i["item"] == f.other for i in intents))
+        f.manna("worker", ["done", f.item])
+        f.manna("lead", ["teams", "reconcile"])
+        eligibility = next(d for d in f.coord("other-worker", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "eligibility_changed")
+        self.assertEqual(eligibility["for_work"]["principal"], f.principal("other-worker"))
+        f.coord("other-worker", ["drop", "ack", eligibility["id"]])
+        f.manna("lead", ["teams", "reconcile"])
+        self.assertEqual(next(d for d in f.coord("other-worker", ["drops", "--all"])["drops"] if d["id"] == eligibility["id"])["status"], "open")
+        self.assertTrue(f.team("start", f.start_request(f.other), "other-worker")["admitted"])
+        f.manna("lead", ["teams", "reconcile"])
+        self.assertEqual(next(d for d in f.coord("other-worker", ["drops", "--all"])["drops"] if d["id"] == eligibility["id"])["status"], "resolved")
+
+    def test_holy_receipt_rejects_missing_thread_only_stale_and_untrusted(self):
+        f = self.f
+        f.plan([f.item])
+        a = f.assignment(f.item)
+        refused = f.team("bind", f.request("forged", assignment=a["id"], expected_generation=1,
+            conversation="task-id", incarnation="one"), actor="worker", ok=False)
+        self.assertIn("holy_binding_missing", refused["error"])
+        self.assertIn("host_unavailable", f.manna("lead", ["teams", "observe", a["id"]], ok=False)["error"])
+        f.install_reader_fixture()
+        f.dispatch(f.item)
+        observation = f.observation(f.item)
+        observation["binding"]["roster_entry"] = None
+        self.assertIn("holy_binding_missing", f.observe(observation, ok=False)["error"])
+        observation = f.observation(f.item)
+        observation["launch_id"] = "wrong-launch"
+        self.assertIn("stale_host_binding", f.observe(observation, ok=False)["error"])
+        valid = f.observation(f.item)
+        f.observe(valid)
+        fake_bin = f.base / "untrusted-bin"
+        fake_bin.mkdir()
+        marker = f.base / "caller-interpreter-executed"
+        fake_python = fake_bin / "python3"
+        fake_python.write_text(f"#!/bin/sh\ncase \"$1\" in */host-reader) touch '{marker}'; exit 9;; esac\nexec '{sys.executable}' \"$@\"\n")
+        fake_python.chmod(0o700)
+        f.observe(valid, extra={"PATH": str(fake_bin) + ":" + os.environ["PATH"], "PYTHONPATH": str(fake_bin), "HOME": str(fake_bin)})
+        self.assertFalse(marker.exists())
+        f.observe(valid)
+        self.assertEqual(len(f.assignment(f.item)["launch"]["observations"]), 1)
+        reader = f.base / "host-reader"
+        reader.write_text(reader.read_text() + "# changed\n")
+        self.assertIn("untrusted_host_reader", f.observe(valid, ok=False)["error"])
+        self.assertNotIn("claimed_by", f.manna("lead", ["show", f.item])["issue"])
+
+    def test_partial_unknown_launch_and_pause_resume(self):
+        f = self.f
+        f.plan()
+        f.install_reader_fixture()
+        f.dispatch(f.item)
+        f.bind(f.item)
+        f.dispatch(f.other)
+        f.observe(f.observation(f.other, "other-worker", "unknown"))
+        self.assertIn("outcome_unknown", f.team("dispatch", f.request("retry-blind",
+            assignment=f.assignment(f.other)["id"], expected_generation=1), ok=False)["error"])
+        run = f.assignment(f.item)["run"]
+        pause = f.request("pause", run=run, expected_generation=1, paused=True, reason="new direction")
+        f.team("control", pause)
+        f.team("control", pause)
+        self.assertIn("paused", f.team("start", f.start_request(f.item), "worker", ok=False)["error"])
+        self.assertEqual(sum(i["kind"] == "interrupt" for i in f.view()["intents"]), 2)
+        f.team("control", f.request("resume", run=run, expected_generation=2, paused=False, reason="continue"))
+        self.assertTrue(f.team("start", f.start_request(f.item), "worker")["admitted"])
+        self.assertEqual(f.assignment(f.other)["launch"]["state"], "unknown")
+
+    def test_manual_claim_and_claim_reservation_crash_recovery(self):
+        f = self.f
+        f.ready()
+        f.manna("manual", ["claim", f.other])
+        self.assertIn("claimed by session manual", f.team("start", f.start_request(f.other), "other-worker", ok=False)["error"].lower())
+        req = f.start_request(f.item)
+        result = f.command("worker", [CORE, "teams", "start", "--request", "-", "--json"], body=req,
+            extra={"MANNA_MANAGED_FAULT": "after_teams_claim"}, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(f.assignment(f.item)["admissions"][f.item]["reservation"], None)
+        self.assertTrue(f.team("start", req, "worker")["admitted"])
+        self.assertEqual(f.manna("lead", ["show", f.other])["issue"]["claimed_by"], "manual")
+
+    def test_unknown_sidecar_and_incomplete_intent_fail_closed(self):
+        f = self.f
+        _, req = f.plan([f.item])
+        m = f.load("managed.json")
+        m["version"] = 99
+        f.save("managed.json", m)
+        self.assertIn("unsupported", f.team("plan", req, ok=False)["error"])
+        m["version"] = 2
+        f.save("managed.json", m)
+        req["operation_id"] = "crash-plan"
+        result = f.command("lead", [CORE, "teams", "plan", "--request", "-", "--json"], body=req,
+            extra={"MANNA_MANAGED_FAULT": "after_teams_intent"}, ok=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("incomplete", f.team("plan", req, ok=False)["error"])
+        f.manna("lead", ["managed", "recover", "board"])
+        self.assertEqual(f.team("plan", req)["run"]["selected"], [f.item])
+
+    def test_revision_and_revoked_staffing_block_work_start(self):
+        f = self.f
+        f.ready([f.item])
+        p = f.root / f.order(f.item)["path"]
+        p.write_text(p.read_text() + "\nChanged work direction.\n")
+        self.assertIn("work_order_revised", f.team("start", f.start_request(f.item), "worker", ok=False)["error"])
+        f.manna("lead", ["handoff", "seal", f.item])
+        self.assertIn("revised", f.team("start", f.start_request(f.item), "worker", ok=False)["error"])
+        f.plan([f.other], operation="other-plan")
+        f.dispatch(f.other)
+        f.bind(f.other, "other-worker")
+        grants = f.load("coordinators.json")
+        grants["grants"][0]["revoked"] = {"at": "2026-11-26T00:00:00Z", "by": "fixture-operator", "reason": "staffing withdrawn"}
+        f.save("coordinators.json", grants)
+        self.assertIn("missing_authority", f.team("start", f.start_request(f.other), "other-worker", ok=False)["error"])
+        self.assertNotIn("claimed_by", f.manna("lead", ["show", f.other])["issue"])
+
+    def test_automatic_reports_corrections_ack_transfer_and_replay(self):
+        f = self.f
+        f.ready([f.item])
+        f.lead()
+        f.manna("lead", ["managed", "require", f.item, "--check", "source", "--check", "field"])
+        f.team("start", f.start_request(f.item), "worker")
+        report = f.base / "report.md"
+        report.write_text("Implemented source; field acceptance remains separate.\n")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
+        drops = f.coord("lead", ["drops", "--all"])["drops"]
+        submitted = next(d for d in drops if (d.get("for_work") or {}).get("action") == "submit")
+        self.assertEqual(submitted["for_work"]["principal"], f.principal("lead"))
+        f.coord("lead", ["drop", "ack", submitted["id"]])
+        self.assertEqual(next(d for d in f.coord("lead", ["drops", "--all"])["drops"] if d["id"] == submitted["id"])["status"], "open")
+        self.assertEqual(f.view()["assignments"][f.assignment(f.item)["id"]]["phase"], "awaiting_review")
+        f.lead("successor", 1)
+        f.manna("lead", ["teams", "reconcile"])
+        transferred = [d for d in f.coord("lead", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "submit"]
+        self.assertEqual(len(transferred), 2)
+        self.assertEqual(next(d for d in transferred if d["id"] == submitted["id"])["for_agent_id"], submitted["for_agent_id"])
+        self.assertTrue(any(d["for_work"]["principal"] == f.principal("successor") for d in transferred))
+        f.manna("successor", ["managed", "correct", f.item, "--reason", "Add the missing regression"])
+        correction = next(d for d in f.coord("worker", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "correct")
+        self.assertEqual(correction["for_work"]["principal"], f.principal("worker"))
+        self.assertTrue(any(i["kind"] == "listen" for i in f.view()["intents"]))
+        before = len(f.coord("worker", ["drops", "--all"])["drops"])
+        f.manna("worker", ["teams", "reconcile"])
+        self.assertEqual(len(f.coord("worker", ["drops", "--all"])["drops"]), before)
+        f.coord("worker", ["drop", "ack", correction["id"]])
+        self.assertEqual(next(d for d in f.coord("worker", ["drops", "--all"])["drops"] if d["id"] == correction["id"])["status"], "open")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
+        self.assertEqual(next(d for d in f.coord("worker", ["drops", "--all"])["drops"] if d["id"] == correction["id"])["status"], "resolved")
+        self.assertEqual(f.manna("lead", ["show", f.item])["issue"]["status"], "in_progress")
+
+    def test_question_reply_and_transfer_need_no_rearming(self):
+        f = self.f
+        f.ready([f.item])
+        f.lead()
+        question = f.coord("worker", ["work", "ask", f.item, "--operation", "question-one", "--note", "Which existing format applies?"])["drop"]
+        duplicate = f.coord("worker", ["work", "ask", f.item, "--operation", "question-one", "--note", "Which existing format applies?"])
+        self.assertTrue(duplicate["duplicate"])
+        f.coord("lead", ["drop", "ack", question["id"]])
+        f.lead("successor", 1)
+        f.coord("successor", ["work", "sync"])
+        questions = [d for d in f.coord("successor", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("event_id") == "question:question-one"]
+        self.assertEqual(len(questions), 2)
+        successor = next(d for d in questions if d["for_work"]["principal"] == f.principal("successor"))
+        self.assertEqual(successor["owner"], question["owner"])
+        reply = f.coord("successor", ["work", "ask", f.item, "--operation", "answer-one", "--note", "Use the existing report format.", "--reply-to", successor["id"]])["drop"]
+        self.assertEqual(reply["for_work"]["principal"], f.principal("worker"))
+        self.assertEqual(reply["for_work"]["reply_to"], successor["id"])
+        f.coord("successor", ["drop", "resolve", successor["id"], "--reason", "Answered", "--evidence", reply["id"]])
+        f.coord("successor", ["work", "sync"])
+        self.assertEqual(len([d for d in f.coord("successor", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("event_id") == "question:question-one"]), 2)
+        self.assertTrue(all(d["status"] == "resolved" for d in f.coord("successor", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("event_id") == "question:question-one"))
+
+    def test_standalone_claim_reports_survive_later_assignment_discovery(self):
+        f = self.f
+        f.lead()
+        f.manna("lead", ["managed", "require", f.item, "--check", "source"])
+        f.manna("worker", ["claim", f.item])
+        report = f.base / "standalone-report.md"
+        report.write_text("Ordinary managed worker report.\n")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
+        original = [d for d in f.coord("lead", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "submit"]
+        self.assertEqual(len(original), 1)
+        f.plan([f.item])
+        f.manna("lead", ["teams", "reconcile"])
+        repeated = [d for d in f.coord("lead", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "submit"]
+        self.assertEqual([d["id"] for d in repeated], [d["id"] for d in original])
+        f.manna("lead", ["managed", "correct", f.item, "--reason", "Keep the ordinary worker as recipient"])
+        correction = next(d for d in f.coord("worker", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "correct")
+        self.assertEqual(correction["for_work"]["principal"], f.principal("worker"))
+
+    def test_standalone_teams_binding_needs_no_holy_reader(self):
+        f = self.f
+        f.plan([f.item], surface="standalone", mode="item")
+        f.dispatch(f.item)
+        a = f.assignment(f.item)
+        f.team("bind", f.request("standalone-bind", assignment=a["id"], expected_generation=1,
+            conversation="standalone-native", incarnation="standalone-incarnation"), actor="worker")
+        self.assertTrue(f.team("start", f.start_request(f.item), "worker")["admitted"])
+
+    def test_pause_final_effect_and_after_effect_recovery(self):
+        f = self.f
+        f.ready([f.item])
+        f.manna("lead", ["managed", "require", f.item, "--check", "source", "--check", "field"])
+        f.team("start", f.start_request(f.item), "worker")
+        report = f.base / "report.md"
+        report.write_text("Candidate source ready.\n")
+        submission = f.manna("worker", ["submit", f.item, "--report", str(report)])["managed"]["submission"]["id"]
+        old = f.git("rev-parse", "HEAD")
+        f.git("branch", "candidate-target", old)
+        (f.root / "source.txt").write_text("candidate\n")
+        f.git("add", "source.txt")
+        f.git("commit", "-qm", "candidate")
+        new = f.git("rev-parse", "HEAD")
+        a = f.assignment(f.item)
+        view = f.view()
+        decision = f.manna("lead", ["lead", "check", f.item, "--capability", "integrate"])["authority"]["decision"]
+        req = f.request("land-one", fence=view["assignments"][a["id"]]["final_fence"], decision=decision,
+            submission=submission, target="refs/heads/candidate-target", expected_sha=old, new_sha=new)
+        run = a["run"]
+        f.team("control", f.request("pause-effect", run=run, expected_generation=1, paused=True, reason="pause before landing"))
+        self.assertIn("stale_assignment", f.team("gate", req, ok=False)["error"])
+        self.assertEqual(f.git("rev-parse", "candidate-target"), old)
+        f.team("control", f.request("resume-effect", run=run, expected_generation=2, paused=False, reason="continue"))
+        req["fence"] = f.view()["assignments"][a["id"]]["final_fence"]
+        f.command("lead", [CORE, "teams", "gate", "--request", "-", "--json"], body=req,
+            extra={"MANNA_MANAGED_FAULT": "after_teams_effect"}, ok=False)
+        self.assertEqual(f.git("rev-parse", "candidate-target"), new)
+        f.team("control", f.request("pause-after-effect", run=run, expected_generation=3, paused=True, reason="effect already completed"))
+        self.assertTrue(f.team("gate", req)["duplicate"])
+        self.assertTrue(f.team("gate", req)["duplicate"])
+        self.assertEqual(f.manna("lead", ["show", f.item])["issue"]["status"], "in_progress")
+
+    def test_confirmed_host_loss_replacement_preserves_assignment(self):
+        f = self.f
+        f.ready([f.item])
+        original = f.assignment(f.item)
+        f.observe(f.observation(f.item, state="unknown"))
+        req = f.request("replacement", assignment=original["id"], expected_generation=1, replace=True,
+            reason="replace confirmed absent execution", work_order=f.order(f.item))
+        self.assertIn("execution_unknown", f.team("reassess", req, ok=False)["error"])
+        f.observe(f.observation(f.item, state="absent"))
+        replaced = f.team("reassess", req)["assignment"]
+        self.assertEqual(replaced["id"], original["id"])
+        self.assertEqual(replaced["attempt"], 2)
+        self.assertNotEqual(replaced["launch"]["id"], original["launch"]["id"])
+        self.assertEqual(len(replaced["history"]), 1)
+
+    def test_one_worker_track_freezes_selected_children_and_preserves_next(self):
+        f = self.f
+        f.manna("lead", ["handoff", "attach", f.track])
+        f.manna("lead", ["block", f.other, f.item])
+        f.plan([f.track], mode="track")
+        f.install_reader_fixture()
+        f.dispatch(f.track)
+        f.bind(f.track)
+        a = f.assignment(f.track)
+        added = f.create("Added after staffing")
+        self.assertNotIn(added, a["selected_orders"])
+        def start(item):
+            return f.request("start-" + item, assignment=a["id"], expected_generation=1,
+                item=item, work_order=f.order(item), checkout=str(f.root))
+        self.assertTrue(f.team("start", start(f.item), "worker")["admitted"])
+        self.assertIn("prerequisite", f.team("start", start(f.other), "worker", ok=False)["error"])
+        f.manna("worker", ["done", f.item])
+        self.assertTrue(f.team("start", start(f.other), "worker")["admitted"])
+        reservations = f.coord("worker", ["guard", "assignment", f.other])["reservations"]
+        self.assertEqual(next(r for r in reservations if r["assignment"]["item_id"] == f.item)["state"], "released")
+        self.assertEqual(next(r for r in reservations if r["assignment"]["item_id"] == f.other)["state"], "active")
+        f.manna("worker", ["done", f.other])
+        self.assertIn("not staffed", f.team("start", start(added), "worker", ok=False)["error"])
+        self.assertEqual(len(f.view()["assignments"]), 1)
+        self.assertEqual(f.view()["assignments"][a["id"]]["phase"], "done")
+        self.assertFalse(f.view()["assignments"][a["id"]]["listening_required"])
+        self.assertFalse(any(i["kind"] == "listen" for i in f.view()["intents"]))
+        self.assertFalse(any(i["kind"] == "work_start" for i in f.view()["intents"]))
+        f.plan([added], operation="staff-added-explicitly", mode="item")
+        refused = f.team("reassess", f.request("overlapping-reassessment", assignment=a["id"], expected_generation=1,
+            work_order=f.order(f.track), selected_items=[added], reason="test overlapping selected scope"), ok=False)
+        self.assertIn("assignment_conflict", refused["error"])
+
+    def test_claim_before_row_crash_and_revised_direction_are_recoverable(self):
+        f = self.f
+        f.ready([f.item])
+        req = f.start_request(f.item)
+        f.command("worker", [CORE, "teams", "start", "--request", "-", "--json"], body=req,
+            extra={"MANNA_MANAGED_FAULT": "before_teams_claim"}, ok=False)
+        self.assertNotIn("claimed_by", f.manna("lead", ["show", f.item])["issue"])
+        self.assertTrue(any(i["kind"] == "recover_start" for i in f.view()["intents"]) or
+                        f.assignment(f.item)["admissions"][f.item]["reservation"] is None)
+        self.assertTrue(f.team("start", req, "worker")["admitted"])
+        order = f.order(f.item)
+        p = f.root / order["path"]
+        p.write_text(p.read_text() + "\nRevised direction.\n")
+        f.manna("worker", ["handoff", "seal", f.item])
+        view = f.manna("lead", ["teams", "reconcile"])
+        self.assertTrue(any(i["kind"] == "interrupt" for i in view["intents"]))
+        self.assertIn("revised", f.team("start", f.start_request(f.item), "worker", ok=False)["error"])
+
+    def test_two_clients_converge_and_pause_wins_against_waiting_start(self):
+        from concurrent.futures import ThreadPoolExecutor
+        f = self.f
+        selection = {"item": f.item, "host": "fixture-host", "runtime": "codex", "work_order": f.order(f.item), "paths": ["src/one"]}
+        left = f.request("left-client", mode="team", surface="holy", selections=[selection])
+        right = {**left, "operation_id": "right-client"}
+        with ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(lambda req: f.team("plan", req), [left, right]))
+        self.assertEqual(results[0]["run"]["assignments"], results[1]["run"]["assignments"])
+        self.assertEqual(len(f.view()["assignments"]), 1)
+        f.install_reader_fixture()
+        f.dispatch(f.item)
+        f.bind(f.item)
+        req = f.start_request(f.item)
+        actor_env = f.env("worker", {"MANNA_MANAGED_PAUSE_BEFORE_LOCK": "1.5"})
+        child = subprocess.Popen([CORE, "teams", "start", "--request", "-", "--json"], cwd=f.root,
+            env=actor_env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            child.stdin.write(json.dumps(req))
+            child.stdin.close()
+            child.stdin = None
+            run = f.assignment(f.item)["run"]
+            f.team("control", f.request("racing-pause", run=run, expected_generation=1, paused=True, reason="pause wins"))
+            out, err = child.communicate(timeout=15)
+            self.assertNotEqual(child.returncode, 0, (out, err))
+            self.assertNotIn("claimed_by", f.manna("lead", ["show", f.item])["issue"])
+        finally:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
