@@ -1103,6 +1103,10 @@ pub struct Resolution {
     pub state: ResolutionState,
     pub replicas: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_root: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<ResolvedIssue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -1177,6 +1181,7 @@ fn load_registry() -> RegistryFile {
 
 #[derive(Debug)]
 struct Replica {
+    root: PathBuf,
     manifest: FederationManifest,
     target_row: std::result::Result<Option<(String, Issue)>, String>,
 }
@@ -1253,6 +1258,80 @@ fn validate_replica_root(root: &Path) -> std::result::Result<bool, String> {
     }
 }
 
+/// Linked worktrees share the primary board, not the branch's copied rows.
+/// Only collapse a verified Git worktree layout; a submodule or separate
+/// clone is still an independent replica. Broken links must not fall back to
+/// a stale worker board.
+fn canonical_replica_root(root: &Path) -> std::result::Result<PathBuf, String> {
+    let canonical = |path: &Path| {
+        fs::canonicalize(path)
+            .map_err(|error| format!("cannot resolve {}: {}", path.display(), error))
+    };
+    let git = root.join(".git");
+    let metadata = match fs::symlink_metadata(&git) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return canonical(root),
+        Err(error) => return Err(format!("cannot inspect {}: {}", git.display(), error)),
+    };
+    if metadata.is_dir() {
+        return canonical(root);
+    }
+    ensure_regular_or_missing(&git, "registered board gitfile")?;
+    let text = fs::read_to_string(&git).map_err(|error| error.to_string())?;
+    let gitdir = text
+        .trim()
+        .strip_prefix("gitdir: ")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("invalid gitfile: {}", git.display()))?;
+    let admin = canonical(&root.join(gitdir))?;
+    let commondir = admin.join("commondir");
+    ensure_regular_or_missing(&commondir, "Git commondir")?;
+    let common = match fs::read_to_string(&commondir) {
+        Ok(value) if !value.trim().is_empty() => canonical(&admin.join(value.trim()))?,
+        Ok(_) => return Err(format!("empty Git commondir: {}", commondir.display())),
+        // Gitfiles for submodules/separate git dirs have no commondir.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if admin
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                == Some("worktrees")
+            {
+                return Err(format!(
+                    "missing Git worktree commondir: {}",
+                    commondir.display()
+                ));
+            }
+            return canonical(root);
+        }
+        Err(error) => return Err(format!("cannot read {}: {}", commondir.display(), error)),
+    };
+    if common.file_name().and_then(|name| name.to_str()) != Some(".git")
+        || admin.parent() != Some(common.join("worktrees").as_path())
+    {
+        return Err(format!(
+            "cannot verify primary checkout for {}",
+            root.display()
+        ));
+    }
+    let backlink = admin.join("gitdir");
+    ensure_regular_or_missing(&backlink, "Git worktree backlink")?;
+    let backlink = fs::read_to_string(&backlink).map_err(|error| error.to_string())?;
+    if canonical(&admin.join(backlink.trim()))? != canonical(&git)? {
+        return Err(format!(
+            "Git worktree backlink disagrees for {}",
+            root.display()
+        ));
+    }
+    let primary = common
+        .parent()
+        .ok_or("Git common directory has no parent")?;
+    if !validate_replica_root(primary)? {
+        return Err(format!("primary board unavailable: {}", primary.display()));
+    }
+    Ok(primary.to_path_buf())
+}
+
 fn target_replicas(
     target: &MannaUri,
     registry: &RegistryFile,
@@ -1260,7 +1339,10 @@ fn target_replicas(
     let mut replicas = Vec::new();
     let mut candidate_count = 0;
     let mut errors = Vec::new();
-    for entry in registry.boards.values() {
+    let mut seen = HashSet::new();
+    let mut entries: Vec<_> = registry.boards.iter().collect();
+    entries.sort_by_key(|(slug, _)| *slug);
+    for (_, entry) in entries {
         let root = PathBuf::from(&entry.path);
         match validate_replica_root(&root) {
             Ok(true) => {}
@@ -1305,12 +1387,36 @@ fn target_replicas(
         if manifest.board_id != target.board_id {
             continue;
         }
+        let canonical = match canonical_replica_root(&root) {
+            Ok(value) => value,
+            Err(error) => {
+                candidate_count += 1;
+                errors.push(error);
+                continue;
+            }
+        };
+        let manifest = match load_manifest(&canonical, None) {
+            Ok(Some(primary)) if primary.board_id == manifest.board_id => primary,
+            _ => {
+                candidate_count += 1;
+                errors.push(format!(
+                    "{}: primary federation identity missing, invalid, or disagrees with worktree",
+                    canonical.display()
+                ));
+                continue;
+            }
+        };
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
         candidate_count += 1;
         replicas.push(Replica {
             manifest,
-            target_row: read_target_row(&root, &target.issue_id),
+            target_row: read_target_row(&canonical, &target.issue_id),
+            root: canonical,
         });
     }
+    replicas.sort_by(|left, right| left.root.cmp(&right.root));
     (replicas, candidate_count, errors)
 }
 
@@ -1324,6 +1430,8 @@ fn resolve_target(
             Resolution {
                 state: ResolutionState::Unavailable,
                 replicas: 0,
+                board_root: None,
+                board_name: None,
                 issue: None,
                 detail: Some("counterpart board unavailable on this machine".to_string()),
             },
@@ -1336,6 +1444,8 @@ fn resolve_target(
             Resolution {
                 state: ResolutionState::Ambiguous,
                 replicas: count,
+                board_root: None,
+                board_name: None,
                 issue: None,
                 detail: Some(errors.join("; ")),
             },
@@ -1358,6 +1468,8 @@ fn resolve_target(
             Resolution {
                 state: ResolutionState::Ambiguous,
                 replicas: count,
+                board_root: None,
+                board_name: None,
                 issue: None,
                 detail: Some(if errors.is_empty() {
                     "registered replicas disagree on target presence".to_string()
@@ -1374,6 +1486,8 @@ fn resolve_target(
             Resolution {
                 state: ResolutionState::Missing,
                 replicas: count,
+                board_root: None,
+                board_name: None,
                 issue: None,
                 detail: Some(format!("registered board has no issue {}", target.issue_id)),
             },
@@ -1387,6 +1501,8 @@ fn resolve_target(
             Resolution {
                 state: ResolutionState::Ambiguous,
                 replicas: count,
+                board_root: None,
+                board_name: None,
                 issue: None,
                 detail: Some("registered replicas disagree on exact target row bytes".to_string()),
             },
@@ -1400,6 +1516,11 @@ fn resolve_target(
         Resolution {
             state: ResolutionState::Resolved,
             replicas: count,
+            board_root: Some(replicas[0].root.clone()),
+            board_name: replicas[0]
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned()),
             issue: Some(ResolvedIssue {
                 id: issue.id.clone(),
                 title: issue.title.clone(),
@@ -1469,7 +1590,7 @@ fn relations_with_registry(
         .iter()
         .filter(|relation| local_id.is_none_or(|id| relation.from == id))
     {
-        let (resolution, replicas, _) = if resolve {
+        let (mut resolution, replicas, _) = if resolve {
             let (resolution, replicas, errors) = resolve_target(&relation.to, registry);
             (Some(resolution), replicas, errors)
         } else {
@@ -1482,6 +1603,17 @@ fn relations_with_registry(
         } else {
             None
         };
+        if reciprocal == Some(Reciprocity::Ambiguous) {
+            if let Some(value) = resolution.as_mut() {
+                if value.state == ResolutionState::Resolved {
+                    value.state = ResolutionState::Ambiguous;
+                    value.board_root = None;
+                    value.board_name = None;
+                    value.issue = None;
+                    value.detail = Some("registered replicas disagree on reciprocity".to_string());
+                }
+            }
+        }
         reports.push(RelationReport {
             from: relation.from.clone(),
             kind: relation.kind,
@@ -1923,6 +2055,273 @@ mod tests {
             ambiguous.relations[0].reciprocity,
             Some(Reciprocity::Ambiguous)
         );
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args([
+                "-c",
+                "user.name=Federation test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn git_target() -> (TempDir, MannaStore, Issue) {
+        let (target, store, _) = setup();
+        let row = issue("mn-fed001");
+        store.append_issue(&row).unwrap();
+        write_manifest(
+            target.path(),
+            &FederationManifest {
+                version: 1,
+                board_id: TARGET_BOARD_ID.to_string(),
+                relations: vec![outbound(
+                    "mn-fed001",
+                    RelationKind::Counterpart,
+                    SOURCE_BOARD_ID,
+                    "mn-a1b2c3",
+                )],
+            },
+        );
+        git(target.path(), &["init", "-q"]);
+        git(target.path(), &["add", ".manna"]);
+        git(target.path(), &["commit", "-qm", "fixture"]);
+        (target, store, row)
+    }
+
+    fn linked_worktree(primary: &Path, destination: &Path) {
+        git(
+            primary,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                destination.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+    }
+
+    #[test]
+    fn linked_worktrees_resolve_primary_rows_reciprocity_and_metadata() {
+        let (source, _, source_issues) = setup();
+        write_manifest(
+            source.path(),
+            &FederationManifest {
+                version: 1,
+                board_id: SOURCE_BOARD_ID.to_string(),
+                relations: vec![outbound(
+                    "mn-a1b2c3",
+                    RelationKind::Counterpart,
+                    TARGET_BOARD_ID,
+                    "mn-fed001",
+                )],
+            },
+        );
+        let (target, _, _) = git_target();
+        let workers = TempDir::new().unwrap();
+        let lagging = workers.path().join("lagging worker");
+        let divergent = workers.path().join("divergent worker");
+        linked_worktree(target.path(), &lagging);
+        linked_worktree(target.path(), &divergent);
+        fs::write(lagging.join(".manna/issues.jsonl"), "").unwrap();
+        let mut row = issue("mn-fed001");
+        row.title = "Stale branch title".to_string();
+        fs::write(
+            divergent.join(".manna/issues.jsonl"),
+            serde_json::to_string(&row).unwrap(),
+        )
+        .unwrap();
+        // Stale declarations must not defeat the primary's reciprocity.
+        write_manifest(
+            &divergent,
+            &FederationManifest::empty(TARGET_BOARD_ID.to_string()),
+        );
+        let before = fs::read(divergent.join(".manna/issues.jsonl")).unwrap();
+        let entries = [
+            ("primary", target.path(), Some(TARGET_BOARD_ID)),
+            ("lagging", lagging.as_path(), Some(TARGET_BOARD_ID)),
+            ("divergent", divergent.as_path(), None),
+        ];
+        // The primary need not itself have been registered.
+        for entries in [&entries[..], &entries[1..]] {
+            let cache = registry(entries);
+            let reports =
+                relations_with_registry(source.path(), &source_issues, None, true, &cache).unwrap();
+            assert_eq!(resolution_state(&reports), ResolutionState::Resolved);
+            assert_eq!(
+                reports.relations[0].reciprocity,
+                Some(Reciprocity::Confirmed)
+            );
+            let result = reports.relations[0].resolution.as_ref().unwrap();
+            assert_eq!(result.replicas, 1);
+            assert_eq!(
+                result.board_root.as_ref(),
+                Some(&target.path().canonicalize().unwrap())
+            );
+            assert_eq!(
+                result.board_name.as_deref(),
+                target.path().file_name().and_then(|n| n.to_str())
+            );
+            assert_eq!(result.issue.as_ref().unwrap().title, "Issue mn-fed001");
+            let json = serde_json::to_value(result).unwrap();
+            assert_eq!(
+                json["board_root"],
+                target.path().canonicalize().unwrap().to_str().unwrap()
+            );
+            assert_eq!(
+                json["board_name"],
+                result.board_name.as_ref().unwrap().as_str()
+            );
+        }
+        assert_eq!(
+            before,
+            fs::read(divergent.join(".manna/issues.jsonl")).unwrap()
+        );
+    }
+
+    #[test]
+    fn independent_git_clones_still_fail_closed_on_rows_presence_and_reciprocity() {
+        let (source, _, source_issues) = setup();
+        write_manifest(
+            source.path(),
+            &FederationManifest {
+                version: 1,
+                board_id: SOURCE_BOARD_ID.to_string(),
+                relations: vec![outbound(
+                    "mn-a1b2c3",
+                    RelationKind::Counterpart,
+                    TARGET_BOARD_ID,
+                    "mn-fed001",
+                )],
+            },
+        );
+        let (target, _, _) = git_target();
+        let replicas = TempDir::new().unwrap();
+        let clone = replicas.path().join("clone");
+        git(
+            replicas.path(),
+            &[
+                "clone",
+                "-q",
+                target.path().to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
+        let cache = registry(&[
+            ("primary", target.path(), Some(TARGET_BOARD_ID)),
+            ("clone", &clone, Some(TARGET_BOARD_ID)),
+        ]);
+        let original = fs::read(clone.join(".manna/issues.jsonl")).unwrap();
+        let mut divergent = issue("mn-fed001");
+        divergent.title = "Divergent clone title".to_string();
+        for content in [String::new(), serde_json::to_string(&divergent).unwrap()] {
+            fs::write(clone.join(".manna/issues.jsonl"), content).unwrap();
+            let report =
+                relations_with_registry(source.path(), &source_issues, None, true, &cache).unwrap();
+            assert_eq!(resolution_state(&report), ResolutionState::Ambiguous);
+            let result = report.relations[0].resolution.as_ref().unwrap();
+            assert_eq!(result.replicas, 2);
+            assert!(result.board_root.is_none());
+            assert!(report.check_failed());
+        }
+        fs::write(clone.join(".manna/issues.jsonl"), original).unwrap();
+        write_manifest(
+            &clone,
+            &FederationManifest::empty(TARGET_BOARD_ID.to_string()),
+        );
+        let report =
+            relations_with_registry(source.path(), &source_issues, None, true, &cache).unwrap();
+        assert_eq!(resolution_state(&report), ResolutionState::Ambiguous);
+        assert_eq!(
+            report.relations[0].reciprocity,
+            Some(Reciprocity::Ambiguous)
+        );
+        assert!(report.relations[0]
+            .resolution
+            .as_ref()
+            .unwrap()
+            .board_root
+            .is_none());
+    }
+
+    #[test]
+    fn worktree_collapse_refuses_missing_or_mismatched_primary_identity() {
+        let (target, _, _) = git_target();
+        let workers = TempDir::new().unwrap();
+        let worker = workers.path().join("worker");
+        linked_worktree(target.path(), &worker);
+        let cache = registry(&[("worker", &worker, Some(TARGET_BOARD_ID))]);
+        let uri = MannaUri {
+            board_id: TARGET_BOARD_ID.to_string(),
+            issue_id: "mn-fed001".to_string(),
+        };
+        write_manifest(
+            target.path(),
+            &FederationManifest::empty(SOURCE_BOARD_ID.to_string()),
+        );
+        assert_eq!(
+            resolve_target(&uri, &cache).0.state,
+            ResolutionState::Ambiguous
+        );
+        fs::rename(
+            target.path().join(".manna"),
+            target.path().join("saved-manna"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_target(&uri, &cache).0.state,
+            ResolutionState::Ambiguous
+        );
+    }
+
+    #[test]
+    fn relative_gitfile_and_commondir_resolve_but_broken_backlink_refuses() {
+        let (target, _, _) = git_target();
+        let worker = target.path().join("worker");
+        linked_worktree(target.path(), &worker);
+        let gitfile = worker.join(".git");
+        let admin = PathBuf::from(
+            fs::read_to_string(&gitfile)
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        );
+        fs::write(
+            &gitfile,
+            format!(
+                "gitdir: ../.git/worktrees/{}\n",
+                admin.file_name().unwrap().to_str().unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            canonical_replica_root(&worker).unwrap(),
+            target.path().canonicalize().unwrap()
+        );
+        fs::write(
+            admin.join("gitdir"),
+            target.path().join(".git").to_str().unwrap(),
+        )
+        .unwrap();
+        assert!(canonical_replica_root(&worker).is_err());
+        fs::rename(admin.join("commondir"), admin.join("saved-commondir")).unwrap();
+        assert!(canonical_replica_root(&worker)
+            .unwrap_err()
+            .contains("missing Git worktree commondir"));
     }
 
     #[test]

@@ -71,6 +71,56 @@ def find_board_root(start: Path) -> Path | None:
     return None
 
 
+def canonical_board_root(root: Path, cached_id: str | None = None) -> Path:
+    """Validate a linked worktree's primary board before collapsing it.
+
+    Mirrors federation.rs: Gitfiles without commondir remain independent;
+    broken primary links and identity mismatches never use branch rows.
+    """
+    def regular(path: Path) -> None:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError(f"not a regular file: {path}")
+
+    def board_directory(path: Path) -> None:
+        if path.is_symlink() or not path.is_dir() or (path / ".manna").is_symlink() or not (path / ".manna").is_dir():
+            raise ValueError(f"invalid board directory: {path}")
+
+    board_directory(root)
+    git = root / ".git"
+    if not git.is_symlink() and (not git.exists() or git.is_dir()):
+        return root.resolve(strict=True)
+    regular(git)
+    text = git.read_text(encoding="utf-8").strip()
+    if not text.startswith("gitdir: ") or not text[8:]:
+        raise ValueError(f"invalid gitfile: {git}")
+    admin = (root / text[8:]).resolve(strict=True)
+    commondir = admin / "commondir"
+    regular(commondir)
+    if not commondir.exists():
+        if admin.parent.name == "worktrees":
+            raise ValueError(f"missing Git worktree commondir: {commondir}")
+        return root.resolve(strict=True)
+    value = commondir.read_text(encoding="utf-8").strip()
+    if not value:
+        raise ValueError(f"empty Git commondir: {commondir}")
+    common = (admin / value).resolve(strict=True)
+    if common.name != ".git" or admin.parent != common / "worktrees":
+        raise ValueError(f"cannot verify primary checkout for {root}")
+    backlink = admin / "gitdir"
+    regular(backlink)
+    if (admin / backlink.read_text(encoding="utf-8").strip()).resolve(strict=True) != git.resolve(strict=True):
+        raise ValueError(f"Git worktree backlink disagrees for {root}")
+    primary = common.parent
+    board_directory(primary)
+    local = read_federation(root / ".manna")
+    owner = read_federation(primary / ".manna")
+    identity = local.get("board_id")
+    if (not identity or local.get("error") or owner.get("error")
+            or owner.get("board_id") != identity or (cached_id and cached_id != identity)):
+        raise ValueError(f"primary federation identity missing, invalid, or disagrees with worktree: {primary}")
+    return primary
+
+
 def run(cmd: list[str], cwd: Path, timeout: float, any_exit: bool = False) -> str:
     """stdout of a command, or "" when it failed. `any_exit` keeps stdout on a
     nonzero exit, for verbs like reconcile that exit 1 *because* they found

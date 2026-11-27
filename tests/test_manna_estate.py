@@ -211,6 +211,89 @@ class WrapperContractTests(unittest.TestCase):
             timeout=30,
         )
 
+    def register_git_worktrees(self) -> tuple[Path, Path, Path]:
+        board_id = "mb-" + "2" * 32
+        (self.root / ".manna/federation.yaml").write_text(
+            f"version: 1\nboard_id: {board_id}\nrelations: []\n", encoding="utf-8"
+        )
+        git(self.root, "add", ".manna")
+        git(self.root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
+        worker = Path(self.tmp.name) / "worker with spaces"
+        other = Path(self.tmp.name) / "second worker"
+        clone = Path(self.tmp.name) / "clone"
+        for path in (worker, other):
+            git(self.root, "worktree", "add", "--detach", str(path), "HEAD")
+            (path / ".manna/issues.jsonl").write_text("", encoding="utf-8")
+        git(Path(self.tmp.name), "clone", "-q", str(self.root), str(clone))
+        registry = self.home / "manna/serve/boards.json"
+        data = json.loads(registry.read_text())
+        data["boards"]["project"]["board_id"] = board_id
+        for slug, path in (("a-worker", worker), ("b-worker", other), ("clone", clone)):
+            data["boards"][slug] = {"path": str(path), "board_id": board_id}
+        registry.write_text(json.dumps(data), encoding="utf-8")
+        return worker, other, clone
+
+    def test_worktrees_collapse_to_primary_but_clone_remains_and_cache_is_unchanged(self) -> None:
+        self.register_git_worktrees()
+        registry = self.home / "manna/serve/boards.json"
+        before = registry.read_bytes()
+        result = self.run_estate("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["count"], 3)
+        rows = {row["slug"]: row for row in payload["boards"]}
+        self.assertEqual(set(rows), {"project", "clone", "gone"})
+        self.assertEqual(rows["project"]["root"], str(self.root.resolve()))
+        self.assertEqual(rows["project"]["total"], len(ISSUES))
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_worktree_only_registration_locates_primary_and_preserves_url(self) -> None:
+        worker, _, _ = self.register_git_worktrees()
+        registry = self.home / "manna/serve/boards.json"
+        data = json.loads(registry.read_text())
+        data["boards"] = {"a-worker": data["boards"]["a-worker"]}
+        registry.write_text(json.dumps(data), encoding="utf-8")
+        result = self.run_estate("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["count"], 1)
+        row = payload["boards"][0]
+        self.assertEqual(row["root"], str(self.root.resolve()))
+        self.assertEqual(row["total"], len(ISSUES))
+        self.assertEqual(row["url"], "/a-worker")
+        from unittest.mock import patch
+        with patch.dict(os.environ, {"AGENT_DO_HOME": str(self.home)}):
+            self.assertEqual(estate_lib.serve_lib.Handler.resolve_board(None, "a-worker"), self.root.resolve())
+        self.assertEqual((worker / ".manna/issues.jsonl").read_text(), "")
+
+    def test_missing_or_mismatched_primary_stays_visible_as_error(self) -> None:
+        worker, _, _ = self.register_git_worktrees()
+        primary_manifest = self.root / ".manna/federation.yaml"
+        primary_manifest.write_text("version: 1\nboard_id: mb-" + "3" * 32 + "\nrelations: []\n")
+        for missing in (False, True):
+            if missing:
+                (self.root / ".manna").rename(self.root / "saved-manna")
+            result = self.run_estate("--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            rows = {row["slug"]: row for row in json.loads(result.stdout)["boards"]}
+            self.assertIn("a-worker", rows)
+            self.assertFalse(rows["a-worker"]["exists"])
+            self.assertIn("error", rows["a-worker"])
+            self.assertEqual(rows["a-worker"]["root"], str(worker))
+
+    def test_relative_gitfile_and_broken_backlink(self) -> None:
+        worker, _, _ = self.register_git_worktrees()
+        gitfile = worker / ".git"
+        admin = Path(gitfile.read_text().strip()[8:])
+        gitfile.write_text("gitdir: " + os.path.relpath(admin, worker.resolve()) + "\n")
+        self.assertEqual(estate_lib.serve_lib.board_lib.canonical_board_root(worker), self.root.resolve())
+        (admin / "gitdir").write_text(str(self.root / ".git"))
+        with self.assertRaisesRegex(ValueError, "backlink"):
+            estate_lib.serve_lib.board_lib.canonical_board_root(worker)
+        (admin / "commondir").rename(admin / "saved-commondir")
+        with self.assertRaisesRegex(ValueError, "missing Git worktree commondir"):
+            estate_lib.serve_lib.board_lib.canonical_board_root(worker)
+
     def test_json_has_every_registered_board_and_required_rollups(self) -> None:
         result = self.run_estate("--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -227,7 +310,7 @@ class WrapperContractTests(unittest.TestCase):
         self.assertEqual([row["slug"] for row in payload["boards"]], ["project", "gone"])
 
         project, gone = payload["boards"]
-        self.assertEqual(project["root"], str(self.root))
+        self.assertEqual(project["root"], str(self.root.resolve()))
         self.assertTrue(project["exists"])
         self.assertEqual(project["total"], len(ISSUES))
         self.assertEqual(

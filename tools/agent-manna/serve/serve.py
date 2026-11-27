@@ -223,9 +223,32 @@ def load_registry_file() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def load_registry() -> dict[str, dict[str, Any]]:
+def load_registry(*, canonical: bool = False) -> dict[str, dict[str, Any]]:
     boards = load_registry_file().get("boards")
-    return boards if isinstance(boards, dict) else {}
+    boards = boards if isinstance(boards, dict) else {}
+    if not canonical:
+        return boards
+    # A derived view only: preserve the on-disk cache and existing URL slugs.
+    # Prefer a primary's own slug, even if the worktree sorts before it.
+    candidates = []
+    for slug, entry in sorted(boards.items()):
+        resolved = canonical_registry_entry(entry)
+        candidates.append((Path(resolved["path"]) != Path(entry.get("path", "")).resolve(), slug, resolved))
+    result, seen = {}, set()
+    for _, slug, entry in sorted(candidates):
+        key = entry["path"]
+        if key not in seen:
+            seen.add(key)
+            result[slug] = entry
+    return result
+
+
+def canonical_registry_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    root = Path(entry.get("path", ""))
+    try:
+        return {**entry, "path": str(board_lib.canonical_board_root(root, entry.get("board_id")))}
+    except (OSError, ValueError, RuntimeError) as error:
+        return {**entry, "path": str(root), "canonical_error": str(error)}
 
 
 def decision_markers() -> tuple[str, ...]:
@@ -621,18 +644,20 @@ EMPTY_GLANCE = {"attention": {}, "needs_you": 0, "working": 0, "here": 0, "gone"
 
 def index_row(slug: str, entry: dict[str, Any], markers: tuple[str, ...], fast: bool = False) -> dict[str, Any]:
     root = Path(entry.get("path", ""))
-    if root.is_dir() and (root / ".manna").is_dir():
+    if not entry.get("canonical_error") and root.is_dir() and (root / ".manna").is_dir():
         row = board_lib.summary(root, markers)
         row["coord"] = CACHE.glance_if_warm(root) if fast else CACHE.glance(root)
     else:
         row = {"name": root.name, "root": str(root), "exists": False, "total": 0, "status_counts": {}, "dreams": 0, "decisions": 0, "drift_count": 0, "drift_generated_at": None, "latest_update": None, "issues_modified_at": None, "coord": EMPTY_GLANCE}
     row["slug"] = slug
     row["url"] = f"/{urllib.parse.quote(slug)}"
+    if entry.get("canonical_error"):
+        row["error"] = entry["canonical_error"]
     return row
 
 
 def registered_roots(boards: dict[str, dict[str, Any]]) -> list[Path]:
-    return [Path(e.get("path", "")) for e in boards.values() if (Path(e.get("path", "")) / ".manna").is_dir()]
+    return [Path(e.get("path", "")) for e in boards.values() if not e.get("canonical_error") and (Path(e.get("path", "")) / ".manna").is_dir()]
 
 
 def federation_signature() -> str:
@@ -645,7 +670,7 @@ def federation_signature() -> str:
         parts.append(f"registry:{stat.st_mtime_ns}:{stat.st_size}")
     except OSError:
         parts.append("registry:missing")
-    for slug, entry in sorted(load_registry().items()):
+    for slug, entry in sorted(load_registry(canonical=True).items()):
         root = Path(entry.get("path", ""))
         for relative in (".manna/federation.yaml", ".manna/issues.jsonl"):
             path = root / relative
@@ -734,7 +759,7 @@ def boards_index(fast: bool = False) -> dict[str, Any]:
     """The estate view. `fast` answers from what is already in hand — manna
     counts always, presence only where a bundle is warm — so the page can
     paint immediately and say honestly that coord is still being read."""
-    boards = load_registry()
+    boards = load_registry(canonical=True)
     markers = decision_markers()
     items = sorted(boards.items())
     if not fast:
@@ -763,7 +788,7 @@ def index_signature() -> str:
         parts.append(f"registry:{st.st_mtime_ns}:{st.st_size}")
     except OSError:
         parts.append("registry:missing")
-    boards = load_registry()
+    boards = load_registry(canonical=True)
     CACHE.refresh_bundles(registered_roots(boards))
     for slug, entry in sorted(boards.items()):
         root = Path(entry.get("path", ""))
@@ -813,6 +838,9 @@ class Handler(SimpleHTTPRequestHandler):
     def resolve_board(self, slug: str) -> Path | None:
         entry = load_registry().get(slug)
         if not entry:
+            return None
+        entry = canonical_registry_entry(entry)
+        if entry.get("canonical_error"):
             return None
         root = Path(entry.get("path", ""))
         return root if (root / ".manna").is_dir() else None
