@@ -44,6 +44,7 @@ import pty
 import re
 import shlex
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -308,14 +309,14 @@ def drops_for(estate: Estate, session: Session, item: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def test_teams_requires_final_effect_consumer(root: Path, base: dict[str, str]) -> None:
+def test_unknown_managed_schema_refuses(root: Path, base: dict[str, str]) -> None:
     estate = Estate(root, "teams-consumer", base)
     item = estate.create("Teams compatibility fence")
     worker = Session(base, "teams-worker", named=False)
     estate.claim(item, worker)
-    (estate.primary / ".manna/managed.json").write_text(json.dumps({"version": 2, "items": {}}))
+    (estate.primary / ".manna/managed.json").write_text(json.dumps({"version": 999, "items": {}}))
     refused = integ(["workspace", "add", item], cwd=estate.primary, env=worker.env)
-    require(refused.returncode != 0 and "manna-teams/1 final-effect gate" in refused.stderr,
+    require(refused.returncode != 0 and "unsupported managed schema" in refused.stderr,
             f"a legacy MI writer admitted Teams work: {refused.stdout} {refused.stderr}")
 
 
@@ -553,7 +554,7 @@ def test_submit_land_replay(root: Path, base: dict[str, str]) -> None:
     ran = estate.run_integrator()
     outcome = ran["processed"][0]
     require(outcome["outcome"] == "landed" and outcome["fast_forward"] is True and outcome["integrated_sha"] == source, f"landing: {outcome}")
-    require("merge --ff-only" in outcome["via"], f"the primary holds main, so the landing fast-forwards it: {outcome['via']}")
+    require("prepared git update-ref" in outcome["via"] and "guarded checkout" in outcome["via"], f"the primary holds main, so landing guards both the exact ref and checkout: {outcome['via']}")
     require(estate.tip() == source and (primary / "src" / "feature.txt").read_text() == "feature\n", "the primary checkout advanced with its working tree")
     require(count_commits(primary) == before + 1, "exactly one commit landed")
     state = estate.item_state(item)
@@ -1521,17 +1522,226 @@ def test_work_order_binding(root: Path, base: dict[str, str]) -> None:
     print("  ok: a submission answers one sealed work order; a reseal since blocks it before the checks and before the ref update")
 
 
+def test_target_move_at_checked_out_ref_effect(root, base):
+    f = Estate(root, "final-ref-race", base)
+    item = f.create("Target moves between final check and Git effect")
+    worker = Session(base, "final-ref-worker", named=False)
+    f.claim(item, worker)
+    ws = Path(f.workspace(item, worker)["workspace"]["path"])
+    mid = commit(ws, item, "src/step.txt", "step one\n", "feat: first step")
+    source = commit(ws, item, "src/step.txt", "step two\n", "feat: second step")
+    f.submit(item, worker, ws)
+    real_git = shutil.which("git")
+    shim = root / "git-race-bin"
+    shim.mkdir()
+    marker = root / "git-race-happened"
+    # One real, concurrent-equivalent Git fast-forward at the precise process
+    # boundary after the gate's read, before Git resolves the holder's HEAD.
+    (shim / "git").write_text("#!" + sys.executable + "\n" +
+        "import os,sys,pathlib,subprocess\n" +
+        f"real={real_git!r}; marker=pathlib.Path({str(marker)!r})\n" +
+        f"if ('merge' in sys.argv[1:] or ('update-ref' in sys.argv[1:] and '--stdin' in sys.argv[1:])) and pathlib.Path.cwd()==pathlib.Path({str(f.primary)!r}) and not marker.exists():\n" +
+        " marker.touch()\n" + f" subprocess.run([real,'merge','--ff-only',{mid!r}],check=True,stdout=subprocess.DEVNULL)\n" +
+        "os.execv(real,[real,*sys.argv[1:]])\n")
+    (shim / "git").chmod(0o755)
+    result = f.run_integrator(env=dict(f.integrator.env, PATH=str(shim) + os.pathsep + base["PATH"]))["processed"][0]
+    state = f.item_state(item)["entry"]
+    require(marker.exists(), "race injection executed")
+    require(result["outcome"] == "landed" and f.tip() == source, str(result))
+    require(state["rebuilds"] and state["result"]["base_sha"] == mid, "a target move at final effect must rebuild and validate against that exact base")
+    print("  ok: checked-out target moves at the final effect, then rebuilds and validates")
+
+
+class ReviewedEstate(Estate):
+    def __init__(self, root, name, base):
+        super().__init__(root, name, base, enable=False)
+        self.worker = Session(base, name + "-author", named=False)
+        grants = []
+        for actor in (self.lead, self.integrator, self.worker):
+            grants.append({"id": "fixture-" + actor.name, "coordinator_id": actor.name,
+                "coordinator_proof": actor.proof(self.primary), "scope": {"project": True, "items": [], "tracks": []},
+                "reason": "isolated test grant", "granted_at": "2026-11-01T00:00:00Z", "granted_by": "fixture",
+                "authority": {"capabilities": ["configure", "review", "integrate", "accept"], "delegable": []}})
+        (self.primary / ".manna/coordinators.json").write_text(json.dumps({"version": 2, "grants": grants}))
+        self.enable()
+        self.item = self.create("Reviewed feature " + name)
+        manna_json(["managed", "require", self.item, "--check", "installed"], cwd=self.primary, env=self.lead.env)
+        self.claim(self.item, self.worker)
+        self.ws = Path(self.workspace(self.item, self.worker)["workspace"]["path"])
+
+    def enable(self, target="main", checks=None):
+        args = ["enable", "--target", target, "--review-policy", "review-and-checks", "--authorized-by", "isolated fixture"]
+        for check in checks or ["sh ./ci.sh"]:
+            args += ["--check", check]
+        return integ_json(args, cwd=self.primary, env=self.integrator.env)
+
+    def change(self, path="src/feature.txt", content="reviewed\n"):
+        source = commit(self.ws, self.item, path, content, "feat: reviewed")
+        return self.submit(self.item, self.worker, self.ws)["entry"], source
+
+    def approve(self, entry, *, candidate=None, base=None, actor=None):
+        args = ["review", self.item, "--submission", entry["submission"]["id"], "--attempt", str(entry["attempt"]), "--evidence", "inspected exact submitted changes"]
+        if candidate:
+            args += ["--candidate", candidate, "--base", base]
+        return integ_json(args, cwd=self.primary, env=(actor or self.lead).env)
+
+    def revoke(self, approval):
+        return integ_json(["revoke-review", self.item, "--approval", approval, "--reason", "review withdrawn"], cwd=self.primary, env=self.lead.env)
+
+
+def test_review_decisions_and_final_acceptance(root, base):
+    f = ReviewedEstate(root, "review-decisions", base)
+    entry, source = f.change()
+    before = f.tip()
+    blocked = f.run_integrator()["processed"][0]
+    require(blocked["reason"] == "review_required" and f.tip() == before, str(blocked))
+    require(not (Path(entry["receipts"]) / "check-1.log").exists(), "missing approval must block before checks")
+    self_review = integ(["review", f.item, "--submission", entry["submission"]["id"], "--attempt", "1", "--evidence", "self"], cwd=f.primary, env=f.worker.env)
+    require(self_review.returncode != 0 and "independent_review_required" in self_review.stderr, "author with grants cannot self-review")
+    approved = f.approve(entry)["managed"]["acceptances"][-1]
+    require(approved["reviewer"]["principal"]["session"] == f.lead.name, "reviewer proof and appointment at issuance")
+    require(f.item_state(f.item)["review"]["approval"]["integration"]["id"] == approved["integration"]["id"], "status sees a newly issued approval before the next run")
+    f.revoke(approved["integration"]["id"])
+    require("approval_revoked" in f.item_state(f.item)["review"]["blocker"], "status re-reads revocation instead of showing its cached review")
+    require(f.run_integrator()["processed"][0]["reason"] == "approval_revoked", "revocation blocks")
+    f.approve(entry)
+    f.revoke(approved["integration"]["id"])
+    events = manna_json(["managed", "history", f.item], cwd=f.primary, env=f.lead.env)["events"]
+    require(events[-1]["detail"]["approval"]["integration"]["id"] == approved["integration"]["id"], "revocation audit names the affected older approval, not the latest decision")
+    fresh = f.submit(f.item, f.worker, f.ws)["entry"]
+    require(fresh["submission"]["id"] != entry["submission"]["id"], "new submission id even for unchanged bytes")
+    require(f.run_integrator()["processed"][0]["reason"] == "review_required", "resubmission invalidates old approval")
+    stale = integ(["review", f.item, "--submission", entry["submission"]["id"], "--attempt", "1", "--evidence", "stale"], cwd=f.primary, env=f.lead.env)
+    require(stale.returncode != 0 and "stale_submission" in stale.stderr, "stale approval request refuses")
+    f.approve(fresh)
+    landed = f.run_integrator()["processed"][0]
+    require(landed["outcome"] == "landed" and f.tip() == source, str(landed))
+    assess = manna_json(["assess", f.item], cwd=f.primary, env=f.lead.env)
+    require(not assess["closable"] and "installed" in assess["outstanding_checks"], "landing and review never satisfy installed acceptance")
+    require(f.row(f.item)["status"] == "in_progress", "integration never closes")
+    require(f.run_integrator()["processed"] == [], "landed submission is never replayed")
+    print("  ok: missing/revoked/stale/self approval, resubmission and separate final acceptance")
+
+
+def test_review_reuse_requires_exact_blob_changes(root, base):
+    f = ReviewedEstate(root, "review-reuse", base)
+    entry, source = f.change()
+    approval = f.approve(entry)["managed"]["acceptances"][-1]["integration"]["id"]
+    moved = f.external_commit("unrelated.txt", "new target content\n")
+    landed = f.run_integrator()["processed"][0]
+    require(landed["outcome"] == "landed" and landed["integrated_sha"] != source, str(landed))
+    result = f.item_state(f.item)["entry"]
+    require(result["result"]["base_sha"] == moved and result["gate"]["approval"] == approval, "rebuild checks reused only exact submitted blob transitions")
+
+    g = ReviewedEstate(root, "review-changed-candidate", base)
+    # Distant lines merge cleanly but change the same file's old/new blobs.
+    text = "".join(f"line {n}\n" for n in range(30))
+    initial = g.external_commit("src/shared.txt", text)
+    git(g.ws, "merge", "--ff-only", initial)
+    entry, _ = g.change("src/shared.txt", text.replace("line 1\n", "worker line\n"))
+    g.approve(entry)
+    g.external_commit("src/shared.txt", text.replace("line 28\n", "target line\n"))
+    blocked = g.run_integrator()["processed"][0]
+    require(blocked["reason"] == "review_content_changed", str(blocked))
+    result = g.item_state(g.item)["entry"]["result"]
+    require(not (Path(entry["receipts"]) / "check-1.log").exists(), "changed integration content waits for review before checks")
+    g.approve(entry, candidate=result["candidate_sha"], base=result["base_sha"])
+    require(g.run_integrator()["processed"][0]["outcome"] == "landed", "exact changed candidate can receive a new review")
+    print("  ok: moved targets rebuild; unchanged blob changes reuse approval; changed merge content needs review")
+
+
+def test_review_recovery_rechecks_live_prerequisites(root, base):
+    f = ReviewedEstate(root, "review-recovery", base)
+    entry, source = f.change()
+    approval = f.approve(entry)["managed"]["acceptances"][-1]["integration"]["id"]
+    crashed = integ(["run"], cwd=f.primary, env=dict(f.integrator.env, AGENT_GIT_INTEGRATION_FAULT="after_intent"))
+    require(crashed.returncode == FAULT_EXIT and f.tip() != source, "fault before ref")
+    f.revoke(approval)
+    recovered = integ_json(["recover"], cwd=f.primary, env=f.integrator.env)["recovered"][0]
+    require(recovered["reason"] == "approval_revoked" and f.tip() != source, str(recovered))
+    f.approve(entry)
+    crashed = integ(["run"], cwd=f.primary, env=dict(f.integrator.env, AGENT_GIT_INTEGRATION_FAULT="after_ref_update"))
+    require(crashed.returncode == FAULT_EXIT and f.tip() == source, "fault after ref")
+    f.revoke(f.item_state(f.item)["entry"]["gate"]["approval"])
+    count = count_commits(f.primary)
+    recovered = integ_json(["recover"], cwd=f.primary, env=f.integrator.env)["recovered"][0]
+    require(recovered["outcome"] == "landed" and count_commits(f.primary) == count, "completed effect remains completed after revocation")
+    require(integ_json(["recover"], cwd=f.primary, env=f.integrator.env)["recovered"] == [], "no duplicate recovered landing")
+    print("  ok: pending recovery rechecks revocation; completed landing is recorded once")
+
+
+def test_review_checkout_crash_restores_before_revalidation(root, base):
+    f = ReviewedEstate(root, "review-checkout-crash", base)
+    entry, source = f.change()
+    before = f.tip()
+    unrelated = f.primary / "keep-untracked.txt"
+    unrelated.write_text("keep my local work\n")
+    approval = f.approve(entry)["managed"]["acceptances"][-1]["integration"]["id"]
+    crashed = integ(["run"], cwd=f.primary, env=dict(f.integrator.env, MANNA_MANAGED_FAULT="after_integration_checkout"))
+    require(crashed.returncode != 0 and f.tip() == before, f"prepared ref remains unchanged after checkout crash: {crashed.stdout} {crashed.stderr}")
+    require(git(f.primary, "write-tree") == git(f.primary, "rev-parse", f"{source}^{{tree}}"), "checkout transition happened before the crash")
+    f.revoke(approval)
+    recovered = integ_json(["recover"], cwd=f.primary, env=f.integrator.env)["recovered"][0]
+    require(recovered["reason"] == "approval_revoked" and f.tip() == before, str(recovered))
+    require(git(f.primary, "write-tree") == git(f.primary, "rev-parse", f"{before}^{{tree}}"), "pending checkout restored before revoked landing is refused")
+    require(unrelated.read_text() == "keep my local work\n", "recovery preserves unrelated local work")
+    f.approve(entry)
+    require(f.run_integrator()["processed"][0]["outcome"] == "landed" and f.tip() == source, "renewed approval permits a fresh guarded landing")
+    print("  ok: checkout-before-ref crash restores only its transition, then rechecks live approval")
+
+
+def test_ref_hook_can_refuse_landing(root, base):
+    f = ReviewedEstate(root, "review-ref-hook", base)
+    entry, source = f.change()
+    before = f.tip()
+    f.approve(entry)
+    hook = f.primary / ".git/hooks/reference-transaction"
+    hook.write_text('#!/bin/sh\n[ "$1" = prepared ] || exit 0\nwhile read old new ref; do\n  [ "$ref" = refs/heads/main ] && exit 1\ndone\nexit 0\n')
+    hook.chmod(0o755)
+    result = f.run_integrator()["processed"][0]
+    require(result["reason"] == "target_checkout_busy" and f.tip() == before, f"reference hook can refuse the prepared target transaction: {result}")
+    require(git(f.primary, "write-tree") == git(f.primary, "rev-parse", f"{before}^{{tree}}"), "hook refusal occurs before checkout mutation")
+    hook.write_text("#!/bin/sh\nexit 0\n")
+    require(f.run_integrator()["processed"][0]["outcome"] == "landed" and f.tip() == source, "target lands only after its hook permits the effect")
+    print("  ok: reference-transaction hook refusal is respected before checkout and ref publication")
+
+
+def test_pending_reviewed_candidate_drift_refuses(root, base):
+    f = ReviewedEstate(root, "review-pending-drift", base)
+    entry, source = f.change()
+    before = f.tip()
+    f.approve(entry)
+    crashed = integ(["run"], cwd=f.primary, env=dict(f.integrator.env, AGENT_GIT_INTEGRATION_FAULT="after_intent"))
+    require(crashed.returncode == FAULT_EXIT, "stop after checks, before native gate")
+    intent = json.loads((f.primary / ".git/agent-do/integration/intent.json").read_text())
+    candidate = Path(intent["candidate_path"])
+    (candidate / "src/feature.txt").write_text("changed after validation\n")
+    recovered = integ_json(["recover"], cwd=f.primary, env=f.integrator.env)["recovered"][0]
+    require(recovered["reason"] == "candidate_changed" and f.tip() == before, str(recovered))
+    require((candidate / "src/feature.txt").read_text() == "changed after validation\n", "failed final gate retains drift evidence")
+    print("  ok: native final gate refuses candidate drift after successful checks")
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         base = {k: v for k, v in os.environ.items() if k not in THREAD_ENV_KEYS}
-        base["AGENT_DO_HOME"] = str(root / "home")
+        base["HOME"] = str(root / "home")
+        (root / "home").mkdir()
+        base["AGENT_DO_HOME"] = str(root / "home/.agent-do")
         base["AGENT_DO_TELEMETRY_SUPPRESS"] = "1"
         base["AGENT_DO_HOOK_AI"] = "off"
         base["MANNA_OPERATOR"] = "0"
         base["AGENT_DO_COORD_ISOLATION_NUDGE"] = "0"
         scenarios = [
-            test_teams_requires_final_effect_consumer,
+            test_review_decisions_and_final_acceptance,
+            test_review_reuse_requires_exact_blob_changes,
+            test_review_recovery_rechecks_live_prerequisites,
+            test_review_checkout_crash_restores_before_revalidation,
+            test_ref_hook_can_refuse_landing,
+            test_pending_reviewed_candidate_drift_refuses,
+            test_target_move_at_checked_out_ref_effect,
+            test_unknown_managed_schema_refuses,
             test_config_states,
             test_canonical_board_and_workspace,
             test_project_local_allocation,

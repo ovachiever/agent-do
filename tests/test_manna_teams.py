@@ -21,6 +21,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 CORE = ROOT / "tools/agent-manna/target/release/manna-core"
 COORD = ROOT / "tools/agent-coord"
+AGENT_GIT = ROOT / "tools/agent-git"
 
 
 class Fixture:
@@ -670,13 +671,127 @@ class TeamsTests(unittest.TestCase):
         self.assertEqual(f.git("rev-parse", "candidate-target"), old)
         f.team("control", f.request("resume-effect", run=run, expected_generation=2, paused=False, reason="continue"))
         req["fence"] = f.view()["assignments"][a["id"]]["final_fence"]
-        f.command("lead", [CORE, "teams", "gate", "--request", "-", "--json"], body=req,
-            extra={"MANNA_MANAGED_FAULT": "after_teams_effect"}, ok=False)
-        self.assertEqual(f.git("rev-parse", "candidate-target"), new)
-        f.team("control", f.request("pause-after-effect", run=run, expected_generation=3, paused=True, reason="effect already completed"))
-        self.assertTrue(f.team("gate", req)["duplicate"])
-        self.assertTrue(f.team("gate", req)["duplicate"])
+        self.assertIn("review_required", f.team("gate", req, ok=False)["error"])
+        self.assertEqual(f.git("rev-parse", "candidate-target"), old)
+
+    def prepare_reviewed_integration(self):
+        f = self.f
+        f.ready([f.item])
+        f.manna("lead", ["managed", "require", f.item, "--check", "source", "--check", "field"])
+        ws = f.base / "worker-checkout"
+        f.git("worktree", "add", "-b", "reviewed-worker", str(ws), "HEAD")
+        req = f.start_request(f.item)
+        req["checkout"] = str(ws)
+        f.team("start", req, "worker")
+        def mi(actor, *args, **kwargs):
+            return f.command(actor, [AGENT_GIT, "integration", *args, "--json"], **kwargs)
+        self.mi = mi
+        mi("lead", "enable", "--target", "main", "--review-policy", "review-and-checks", "--check",
+            "test -f src/" + f.item + "/change.txt", "--authorized-by", "isolated test")
+        mi("worker", "workspace", "add", f.item)
+        path = ws / "src" / f.item / "change.txt"
+        path.parent.mkdir(parents=True)
+        path.write_text("reviewed implementation\n")
+        f.git("-C", str(ws), "add", "src")
+        f.git("-C", str(ws), "commit", "-qm", "feat: candidate\n\nManna: " + f.item)
+        entry = json.loads(mi("worker", "submit", f.item).stdout)["entry"]
+        approved = json.loads(mi("lead", "review", f.item, "--submission", entry["submission"]["id"], "--attempt", "1", "--evidence", "inspected exact source").stdout)
+        return entry, approved["managed"]["acceptances"][-1], ws
+
+    def test_reviewed_mi_supervision_refuses_checks_first_policy(self):
+        f = self.f
+        f.lead()
+        entry, approval, ws = self.prepare_reviewed_integration()
+        old = f.git("rev-parse", "main")
+        f.git("config", "agent-do.integration.review-policy", "checks-first")
+        blocked = json.loads(self.mi("lead", "run").stdout)["processed"][0]
+        self.assertEqual(blocked["reason"], "review_policy_required")
+        self.assertEqual(f.git("rev-parse", "main"), old)
+        f.git("config", "agent-do.integration.review-policy", "review-and-checks")
+        self.assertEqual(json.loads(self.mi("lead", "run").stdout)["processed"][0]["outcome"], "landed")
+
+    def test_reviewed_mi_pause_at_final_gate_and_completed_effect_recovery(self):
+        f = self.f
+        entry, approval, ws = self.prepare_reviewed_integration()
+        old = f.git("rev-parse", "main")
+        crashed = self.mi("lead", "run", extra={"AGENT_GIT_INTEGRATION_FAULT": "after_intent"}, ok=False)
+        self.assertEqual(crashed.returncode, 70)
+        run = f.assignment(f.item)["run"]
+        f.team("control", f.request("pause-final", run=run, expected_generation=1, paused=True, reason="pause before final effect"))
+        recovered = json.loads(self.mi("lead", "recover").stdout)["recovered"][0]
+        self.assertEqual(recovered["reason"], "stale_assignment")
+        self.assertEqual(f.git("rev-parse", "main"), old)
+        f.team("control", f.request("resume-final", run=run, expected_generation=2, paused=False, reason="resume"))
+        crashed = self.mi("lead", "run", extra={"AGENT_GIT_INTEGRATION_FAULT": "after_ref_update"}, ok=False)
+        self.assertEqual(crashed.returncode, 70)
+        new = f.git("rev-parse", "main")
+        self.assertNotEqual(new, old)
+        f.team("control", f.request("pause-completed", run=run, expected_generation=3, paused=True, reason="already landed"))
+        recovered = json.loads(self.mi("lead", "recover").stdout)["recovered"][0]
+        self.assertEqual(recovered["outcome"], "landed")
+        self.assertEqual(f.git("rev-parse", "main"), new)
+        self.assertEqual(json.loads(self.mi("lead", "recover").stdout)["recovered"], [])
+        self.assertFalse(f.manna("lead", ["assess", f.item])["closable"])
         self.assertEqual(f.manna("lead", ["show", f.item])["issue"]["status"], "in_progress")
+
+    def test_reviewed_mi_transfer_preserves_verdict_and_fences_old_decisions(self):
+        f = self.f
+        # Appoint before the submission; the same ordinary sessions keep their identity.
+        f.manna("lead", ["lead", "apply", "--request", "-"], body={"contract": "manna-responsibility/1",
+            "board_id": f.project["board_id"], "authority_id": f.project["authority_id"],
+            "operation_id": "appoint-reviewer", "action": "appoint", "mode": "lead",
+            "selections": [{"scope": "item:" + f.item, "expected_generation": 0}], "principal": f.principal("lead"),
+            "reason": "isolated review lead", "briefs": []})
+        entry, approval, ws = self.prepare_reviewed_integration()
+        self.mi("lead", "run", extra={"AGENT_GIT_INTEGRATION_FAULT": "after_intent"}, ok=False)
+        intent_path = f.root / ".git/agent-do/integration/intent.json"
+        gate = json.loads(intent_path.read_text())["gate"]
+        f.manna("lead", ["lead", "apply", "--request", "-"], body={"contract": "manna-responsibility/1",
+            "board_id": f.project["board_id"], "authority_id": f.project["authority_id"],
+            "operation_id": "transfer-reviewer", "action": "transfer", "mode": "lead",
+            "selections": [{"scope": "item:" + f.item, "expected_generation": 1}], "principal": f.principal("successor"),
+            "reason": "successor takes over", "briefs": []})
+        stale_review = dict(gate, action="review", evidence="old in-flight review")
+        refused = f.manna("lead", ["managed", "integration", "--request", "-"], body=stale_review, ok=False)
+        self.assertIn("stale_appointment", refused["error"])
+        refused = json.loads(self.mi("lead", "recover").stdout)["recovered"][0]
+        self.assertEqual(refused["reason"], "stale_appointment")
+        landed = json.loads(self.mi("successor", "run").stdout)["processed"][0]
+        self.assertEqual(landed["outcome"], "landed")
+        record = f.load("managed.json")["items"][f.item]
+        self.assertEqual(record["acceptances"][0], approval)
+        self.assertEqual(record["acceptances"][0]["reviewer"]["principal"], f.principal("lead"))
+
+    def test_reviewed_mi_native_effect_crash_recovers_without_duplicate_landing(self):
+        f = self.f
+        entry, approval, ws = self.prepare_reviewed_integration()
+        old = f.git("rev-parse", "main")
+        interrupted = self.mi("lead", "run", extra={"MANNA_MANAGED_FAULT": "after_teams_effect_intent"}, ok=False)
+        self.assertIn("interrupted", interrupted.stdout)
+        self.assertEqual(f.git("rev-parse", "main"), old)
+        self.assertTrue((f.root / ".git/config.lock").exists())
+        # Retained intent is on the Teams journal, and its recognizable
+        # abandoned policy lock is recovered without touching a Git writer.
+        fresh = json.loads(self.mi("lead", "recover", extra={"MANNA_MANAGED_FAULT": "after_teams_effect"}).stdout)["recovered"][0]
+        self.assertEqual(fresh["outcome"], "landed")
+        self.assertFalse((f.root / ".git/config.lock").exists())
+        states = f.load("managed.json")["teams"]["operations"].values()
+        effects = [v["result"] for v in states if v["result"].get("target") == "refs/heads/main"]
+        self.assertTrue(effects)
+        self.assertTrue(all(v["state"] == "completed" for v in effects))
+        new = f.git("rev-parse", "main")
+        self.assertEqual(json.loads(self.mi("lead", "run").stdout)["processed"], [])
+        self.assertEqual(f.git("rev-parse", "main"), new)
+
+    def test_reviewed_mi_submission_enforces_admitted_editing_paths(self):
+        f = self.f
+        entry, approval, ws = self.prepare_reviewed_integration()
+        (ws / "outside.txt").write_text("outside assignment\n")
+        f.git("-C", str(ws), "add", "outside.txt")
+        f.git("-C", str(ws), "commit", "-qm", "out of scope")
+        refused = self.mi("worker", "submit", f.item, ok=False)
+        self.assertIn("outside_reservation", refused.stdout + refused.stderr)
+        self.assertEqual(f.load("managed.json")["items"][f.item]["submission"]["id"], entry["submission"]["id"])
 
     def test_confirmed_host_loss_replacement_preserves_assignment(self):
         f = self.f

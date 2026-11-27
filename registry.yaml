@@ -1656,13 +1656,15 @@ tools:
       conflicts: List unmerged files with conflict-marker counts
       recover: Read-only reflog and unreachable-commit report
       sweep: Preview safe local branch deletion; mutate only with --apply
-      integration enable: Opt this repository into Managed Integration (target, checks, authority) in the common git dir's config
+      integration enable: Opt this repository into Managed Integration (target, checks-first or review-and-checks policy, checks, authority) in the common git dir's config
       integration disable: Stop new dispatch and automatic landing; keep status, recovery, pending submissions and worktrees
       integration config: Show the integration policy and whether it is off, enabled, disabled or invalid
       integration workspace add: Register one worktree and branch for the current assignment attempt, bound to the claimant
       integration workspace list: List registered assignment workspaces with their latest submission state
       integration submit: Queue the workspace branch tip for integration, pinning commit, submission id, attempt and evidence
-      integration run: Build, validate and land queued submissions against the unchanged tested base; one integrator per repository
+      integration review: Record independent approval for an exact submission and attempt, reviewed blob transitions, target and policy in existing Manna decisions
+      integration revoke-review: Revoke a recorded pre-landing approval; final Manna acceptance stays separate
+      integration run: Review, validate and land queued submissions against the unchanged tested base; one integrator per repository
       integration recover: Finish or void a landing interrupted before or after the ref update, never landing twice
       integration status: Report building, queued, integrating, landed or blocked per item with reason, receipts and next action
     examples:
@@ -1715,6 +1717,8 @@ tools:
       - integration disable
       - integration workspace add
       - integration submit
+      - integration review
+      - integration revoke-review
       - integration run
       - integration recover
       verify:
@@ -1736,6 +1740,10 @@ tools:
         integration enable:
         - sensitive
         integration disable:
+        - sensitive
+        integration review:
+        - sensitive
+        integration revoke-review:
         - sensitive
         integration run:
         - composite
@@ -5077,7 +5085,7 @@ tools:
     - query issue history
     commands:
       lead: "Responsibility operations (manna-responsibility/1): lead apply|delegate --request <file|-> | directory | show <id> | check <id> --capability <power>; apply consumes explicit scopes, principal, expected generations, board/authority and operation IDs; no hiring or implicit authority"
-      teams: "Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request <file|->; directory and reconcile expose canonical waiting/listening/host intents; observe <assignment> reads trusted Holy receipts. No harness launch or model polling. Gate performs one exact local ref compare-and-swap under final authority/assignment/pause/reservation locks; MI owns review and candidate validation"
+      teams: "Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request <file|->; directory and reconcile expose canonical waiting/listening/host intents; observe <assignment> reads trusted Holy receipts. No harness launch or model polling. Gate consumes manna-integration/1 approval and exact-candidate receipts under final authority/assignment/pause/reservation/policy locks; MI owns candidate validation"
       init: Initialize .manna plus the tracked .handoff workflow scaffold
       migrate: Atomically admit a legacy board into strict paired workflow state
       status: Show current session and claimed issues
@@ -5088,7 +5096,7 @@ tools:
       done: 'Mark a claimed issue as done; a managed item closes only on recorded acceptance by an authorized coordinator, and a track only when every item in it is done: done <id> [--assessment <digest>]'
       identity: 'Print this session''s public label and ownership proof (the token never prints) with resolution (manna-identity/1) and identity_health (session-identity-health/1, mismatches are not healthy); identity --preflight [--json] checks the launch environment against the canonical clear-list without resolving identity or accessing state, reports names/readers/consequences but no values, permits a complete valid deliberate Manna pin and exits 2 on any leak (launch-preflight/1); under the Antigravity CLI the session is the conversation its hook bound to the agy process, reported in a host block: identity [--json] | identity --bind-hook antigravity (hook-only: nominates the conversationId on stdin for the agy process above the hook; taken only from a hook of the signed Antigravity CLI process that holds that conversation''s presence lock, one conversation per process; a command is refused before its input is read)'
       coordinator: 'Scoped coordinator authority, operator-granted and proof-bound: coordinator grant --session <id> --proof <sha256> [--item <id>] [--track <id>] [--project] [--capability <power>] [--delegable <power>] --reason <text> | revoke <grant-id> --reason <text> | list'
-      managed: 'Coordinator-owned closure: managed require <id> --check <name>... | correct <id> --reason <text> | release <id> --reason <text> [--isolated-checkout <path>] (needs coord to have verified the worker dead or stopped, or a validated separate working tree; also completes an interrupted release) | history <id> | recover <id|board> (finish an incomplete state-plus-audit transaction: an item id for the operator, a granted coordinator, or the session that started it; board for a grant or revocation, operator only) | doctor [--probe] (commands, hook registration, and with --probe an end-to-end run through the real binaries and hooks)'
+      managed: 'integration --request <file|-> (manna-integration/1 exact-submission review, revoke, inspect and guarded landing; schema-3 decisions remain separate from final acceptance) | Coordinator-owned closure: managed require <id> --check <name>... | correct <id> --reason <text> | release <id> --reason <text> [--isolated-checkout <path>] (needs coord to have verified the worker dead or stopped, or a validated separate working tree; also completes an interrupted release) | history <id> | recover <id|board> (finish an incomplete state-plus-audit transaction: an item id for the operator, a granted coordinator, or the session that started it; board for a grant or revocation, operator only) | doctor [--probe] (commands, hook registration, and with --probe an end-to-end run through the real binaries and hooks)'
       submit: 'Claim-holder records a managed submission or an optional ordinary report without changing completion rules (not acceptance): submit <id> --report <file|-> [--revision <ref>] [--evidence <receipt>]...'
       accept: 'Coordinator records one required check for the submission it reviewed at an explicitly pinned integration target; a submission or attempt that moved since the look is refused under the lock: accept <id> --check <name> --target <ref> --evidence <text> --submission <sub-id> --attempt <n> [--repin]'
       assess: 'Read-only closure assessment: target revision and kind, trailer evidence by relation, outstanding acceptance, incomplete transactions, authority, exact next action, and an assessment token (assess:v2 when closable, blocked:v2 otherwise) that done recomputes under the lock: assess <id> [--target <ref>] [--deployed <sha>]'

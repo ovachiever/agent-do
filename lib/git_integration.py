@@ -67,6 +67,7 @@ CONFIG_SECTION = "agent-do.integration"
 CONFIG_KEYS = {
     "enabled",
     "target",
+    "review-policy",
     "check",
     "authorized-by",
     "authorized-at",
@@ -127,6 +128,70 @@ EXIT_CONTENDED = 2
 # reasons the integrator retries on its own once the operator clears them.
 WORKER_REASONS = {"conflict", "checks_failed", "candidate_changed", "board_paths", "stale_submission", "reassigned", "claim_changed", "work_order_revised", "item_closed"}
 RETRYABLE_REASONS = {"target_checkout_busy", "config_disabled", "config_invalid", "config_changed"}
+REVIEW_REASONS = {"review_required", "approval_stale", "approval_revoked", "review_content_changed", "review_policy_required"}
+GATE_REASONS = REVIEW_REASONS | {"stale_appointment", "stale_assignment", "effect_blocked", "work_waiting", "missing_authority", "reservation_missing", "stale_reservation", "outside_reservation", "admission_missing", "config_busy", "validation_missing", "target_changed"}
+RETRYABLE_REASONS |= REVIEW_REASONS | {"stale_appointment", "stale_assignment", "effect_blocked", "work_waiting", "missing_authority", "config_busy"}
+
+
+def gate_reason(message: str) -> str:
+    for reason in sorted(GATE_REASONS | WORKER_REASONS | RETRYABLE_REASONS):
+        if reason + ":" in message:
+            return reason
+    return "validation_missing"
+
+
+def integration_request(entry: dict[str, Any], cfg: Config, base: str, candidate: str) -> dict[str, Any]:
+    worker, order = entry.get("worker"), entry.get("work_order")
+    if not isinstance(worker, dict) or any(not worker.get(key) for key in ("claimed_by", "proof", "claimed_at")):
+        raise Refusal("claim_changed: submission has no complete claim incarnation; submit again under the current claim")
+    if not isinstance(order, dict) or not order.get("prompt") or not order.get("digest"):
+        raise Refusal("work_order_revised: submission has no sealed work-order binding")
+    return {"contract": "manna-integration/1", "action": "inspect", "item": entry["item"],
+            "attempt": entry["attempt"], "submission": entry["submission"]["id"], "source_sha": entry["source_sha"],
+            "claim": {"item": entry["item"], "worker": {"session": worker["claimed_by"], "proof": worker["proof"]},
+                      "at": worker["claimed_at"], "attempt": entry["attempt"],
+                      "work_order": {"path": order["prompt"], "digest": order["digest"]}},
+            "target": "refs/heads/" + entry["target"], "policy_digest": cfg.digest,
+            "base_sha": base, "candidate_sha": candidate, "entry": entry["id"],
+            "approval": None, "decision": None, "team_fence": None, "evidence": None}
+
+
+def integration_call(repo: Repo, request: dict[str, Any]) -> dict[str, Any]:
+    proc = run([*manna_program(), "managed", "integration", "--request", "-", "--json"],
+               cwd=repo.canonical_root, stdin_text=json.dumps(request))
+    try:
+        payload = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        payload = {}
+    if proc.returncode or payload.get("success") is False:
+        raise Refusal(payload.get("error") or proc.stderr or proc.stdout or "integration gate unavailable", gate_exit=proc.returncode)
+    if payload.get("contract") != "manna-integration/1" and request["action"] != "land":
+        raise Refusal("validation_missing: Manna does not advertise manna-integration/1")
+    return payload
+
+
+def cmd_review(repo: Repo, args: argparse.Namespace, out: Out) -> int:
+    cfg = Config(repo)
+    cfg.require_enabled(args.verb)
+    entry = latest_entry(Store(repo).queue(), args.item)
+    if not entry or entry["status"] in {"superseded", "landed"}:
+        raise Refusal("review_required: no current unlanded integration submission")
+    if args.verb == "review":
+        if entry["submission"]["id"] != args.submission or entry["attempt"] != args.attempt:
+            raise Refusal("stale_submission: name the exact submission and attempt reviewed")
+        if bool(args.candidate) != bool(args.base):
+            raise Refusal("--candidate and --base must be supplied together for a changed integration candidate")
+        candidate = repo.resolve(args.candidate) if args.candidate else entry["source_sha"]
+        base = repo.resolve(args.base) if args.base else entry.get("source_base") or repo.merge_base(entry["base_sha"], entry["source_sha"])
+        if not candidate or not base:
+            raise Refusal("review_content_changed: review base or candidate unavailable")
+        request = integration_request(entry, cfg, base, candidate)
+        request.update(action="review", evidence=args.evidence)
+    else:
+        request = integration_request(entry, cfg, entry.get("source_base") or entry["base_sha"], entry["source_sha"])
+        request.update(action="revoke", approval=args.approval, evidence=args.reason)
+    result = integration_call(repo, request)
+    return out.emit({"ok": True, **result}, [f"{args.verb} recorded for {args.item} submission {entry['submission']['id']}; final acceptance is unchanged."])
 
 
 class Refusal(Exception):
@@ -286,6 +351,7 @@ class Config:
         self.enabled_raw = values.get("enabled", [None])[-1]
         self.target = (values.get("target") or [None])[-1]
         self.checks = values.get("check", [])
+        self.review_policy = (values.get("review-policy") or ["checks-first"])[-1]
         self.authorized_by = (values.get("authorized-by") or [None])[-1]
         self.authorized_at = (values.get("authorized-at") or [None])[-1]
         self.enabled_by = (values.get("enabled-by") or [None])[-1]
@@ -320,7 +386,7 @@ class Config:
             problems.append(f"`enabled` must be true or false, not {self.enabled_raw!r}")
         if len(self.values.get("enabled", [])) > 1:
             problems.append("`enabled` is set more than once")
-        for key in ("target", "authorized-by", "workspace-root", "candidate-path", "board-id"):
+        for key in ("target", "review-policy", "authorized-by", "workspace-root", "candidate-path", "board-id"):
             if len(self.values.get(key, [])) > 1:
                 problems.append(f"`{key}` is set more than once")
         for key, value in (("workspace-root", self.workspace_root), ("candidate-path", self.candidate_path)):
@@ -343,6 +409,8 @@ class Config:
             board = self.repo.board_id()
             if self.board_id and board and self.board_id != board:
                 problems.append(f"`board-id` {self.board_id} does not match the canonical board {board}")
+        if self.review_policy not in {"checks-first", "review-and-checks"}:
+            problems.append("`review-policy` must be checks-first or review-and-checks")
         if problems:
             return "invalid", problems
         return ("enabled" if enabled else "disabled"), problems
@@ -356,6 +424,7 @@ class Config:
             "enabled": self.enabled,
             "target": self.target,
             "checks": list(self.checks),
+            "review_policy": self.review_policy,
             "authorized_by": self.authorized_by,
             "authorized_at": self.authorized_at,
             "enabled_by": self.enabled_by,
@@ -526,11 +595,21 @@ def managed_state(repo: Repo, item: str) -> dict[str, Any]:
         items = data.get("items") if isinstance(data, dict) else None
         if not isinstance(items, dict):
             raise ValueError("invalid managed metadata")
-        if data.get("version", 1) not in {0, 1} or data.get("teams") is not None:
-            raise ValueError("Teams requires the manna-teams/1 final-effect gate; this MI writer has not adopted it (mn-5e2dcf)")
+        if data.get("version", 1) not in {0, 1, 2, 3}:
+            raise ValueError("unsupported managed schema")
+        teams = data.get("teams")
+        admission = None
+        if teams is not None:
+            if not isinstance(teams, dict) or teams.get("contract") != "manna-teams/1":
+                raise ValueError("unsupported Teams contract")
+            for assignment in teams.get("assignments", {}).values():
+                if item in assignment.get("admissions", {}):
+                    if admission is not None:
+                        raise ValueError("multiple team admissions for item")
+                    admission = assignment["admissions"][item]
         record = items.get(item)
         if record is None:
-            return {"managed": False, "attempt": 1, "submission_id": None, "required": [], "source": source}
+            return {"managed": False, "attempt": 1, "submission_id": None, "required": [], "source": source, "admission": admission, "teams": teams is not None}
         if not isinstance(record, dict) or type(record.get("attempt")) is not int or record["attempt"] < 1:
             raise ValueError("invalid managed attempt")
         submission = record.get("submission") if isinstance(record.get("submission"), dict) else None
@@ -539,6 +618,8 @@ def managed_state(repo: Repo, item: str) -> dict[str, Any]:
             submission_id = submission.get("id") or f"legacy:{submission.get('attempt')}:{submission.get('at')}"
         return {
             "managed": True,
+            "admission": admission,
+            "teams": teams is not None,
             "attempt": record["attempt"],
             "submission_id": submission_id,
             "required": list(record.get("required") or []),
@@ -741,6 +822,7 @@ def cmd_enable(repo: Repo, args: argparse.Namespace, out: Out) -> int:
     label = best_effort_label(repo)
     config_set(repo, "enabled", "true")
     config_set(repo, "target", args.target)
+    config_set(repo, "review-policy", args.review_policy)
     config_set(repo, "check", None)
     for command in args.check:
         config_set(repo, "check", command, add=True)
@@ -845,6 +927,8 @@ def cmd_workspace_add(repo: Repo, args: argparse.Namespace, out: Out) -> int:
     work_order = work_order_binding(row)
     managed = managed_state(repo, item)
     attempt = int(managed["attempt"])
+    if cfg.review_policy == "review-and-checks" and not managed["managed"]:
+        raise Refusal("review_required: a coordinator configures managed closure before reviewed integration")
     store = Store(repo)
     target = cfg.target or ""
     with store.lock("state.lock", blocking=True):
@@ -886,7 +970,8 @@ def cmd_workspace_add(repo: Repo, args: argparse.Namespace, out: Out) -> int:
             branch = f"{BRANCH_PREFIX}{item}-a{attempt}"
             if run(["git", "check-ref-format", "--branch", branch], cwd=repo.canonical_root).returncode != 0:
                 raise Refusal(f"derived branch name is invalid: {branch}")
-            if repo.resolve(f"refs/heads/{branch}") is not None:
+            admitted = managed.get("admission")
+            if not admitted and repo.resolve(f"refs/heads/{branch}") is not None:
                 raise Refusal(f"branch {branch} already exists but no workspace record names it; decide what it is before registering (nothing was deleted or reused)")
             base = repo.tip(target)
             if base is None:
@@ -898,21 +983,33 @@ def cmd_workspace_add(repo: Repo, args: argparse.Namespace, out: Out) -> int:
                 if prior_tip:
                     start = prior_tip
                     inherited_from = {"attempt": previous.get("attempt"), "branch": previous.get("branch"), "sha": prior_tip}
-            if args.path:
+            if admitted:
+                path = Path(admitted["checkout"])
+                if args.path and Path(args.path).resolve() != path.resolve():
+                    raise Refusal("stale_reservation: workspace must be the Teams-admitted checkout")
+                checkout = next((t for t in repo.worktrees() if Path(t["path"]).resolve() == path.resolve()), None)
+                if not checkout or not checkout.get("branch") or checkout["branch"] == target:
+                    raise Refusal("Teams workspace must be an isolated branch worktree")
+                branch = checkout["branch"]
+                if any(r["path"] == str(path) or r["branch"] == branch for r in rows):
+                    raise Refusal("Teams checkout is already registered to another assignment attempt")
+                start = repo.resolve(f"refs/heads/{branch}")
+            elif args.path:
                 path = Path(os.path.abspath(os.path.expanduser(args.path)))
             elif cfg.workspace_root:
                 path = Path(cfg.workspace_root) / f"{repo.repo_name}-{item}-a{attempt}"
             else:
                 path = repo.layout.default_path(branch)
-            if os.path.lexists(path):
+            if os.path.lexists(path) and not admitted:
                 raise Refusal(f"workspace destination already exists; refusing to overwrite: {path}")
             if path == repo.canonical_root or path.resolve() == (Path(cfg.candidate_path) if cfg.candidate_path else default_candidate_path(repo)).resolve():
                 raise Refusal(f"workspace destination collides with the primary checkout or the integrator's candidate tree: {path}")
-            git(["branch", branch, start], cwd=repo.canonical_root)
-            add = run([str(ROOT / "tools" / "agent-git"), "worktree", "add", branch, "--path", str(path), "--json"], cwd=repo.canonical_root)
-            if add.returncode != 0:
-                run(["git", "branch", "-D", branch], cwd=repo.canonical_root)
-                raise Refusal(f"could not create the workspace worktree: {(add.stderr or add.stdout).strip()}")
+            if not admitted:
+                git(["branch", branch, start], cwd=repo.canonical_root)
+                add = run([str(ROOT / "tools" / "agent-git"), "worktree", "add", branch, "--path", str(path), "--json"], cwd=repo.canonical_root)
+                if add.returncode != 0:
+                    run(["git", "branch", "-D", branch], cwd=repo.canonical_root)
+                    raise Refusal(f"could not create the workspace worktree: {(add.stderr or add.stdout).strip()}")
             record = {
                 "item": item,
                 "attempt": attempt,
@@ -1014,6 +1111,8 @@ def cmd_submit(repo: Repo, args: argparse.Namespace, out: Out) -> int:
     work_order = work_order_binding(row)
     managed = managed_state(repo, item)
     attempt = int(managed["attempt"])
+    if cfg.review_policy == "review-and-checks" and not managed["managed"]:
+        raise Refusal("review_required: a coordinator configures managed closure before reviewed integration")
     store = Store(repo)
     target = cfg.target or ""
     with store.lock("state.lock", blocking=True):
@@ -1048,6 +1147,16 @@ def cmd_submit(repo: Repo, args: argparse.Namespace, out: Out) -> int:
                 + ". Board edits (claims, seals, handoffs) belong to the canonical checkout; remove them from the branch and resubmit.",
                 board_paths=owned,
             )
+        if managed.get("admission"):
+            reservation = managed["admission"].get("reservation") or {}
+            request = {"contract": "coord-reservation/1", "operation_id": new_id("mi-verify-", item),
+                       "authority_id": reservation.get("assignment", {}).get("authority_id"),
+                       "assignment": reservation.get("assignment"), "expected_generation": reservation.get("generation"), "paths": changed}
+            project, error = coord_json(["project", "inspect"], cwd=repo.canonical_root)
+            request["authority_id"] = (project or {}).get("project", {}).get("authority_id")
+            checked = run([*coord_program(), "guard", "verify", "--request", "-", "--json"], cwd=record["path"], stdin_text=json.dumps(request))
+            if checked.returncode:
+                raise Refusal("reservation verification refused: " + (checked.stdout or checked.stderr))
         commits: list[dict[str, str]] = []
         for line in git(["log", "--format=%H%x1f%s%x1f%(trailers:key=Manna,valueonly)", f"{merge_base or base}..{source}"], cwd=repo.canonical_root).splitlines():
             parts = line.split("\x1f")
@@ -1114,6 +1223,7 @@ def cmd_submit(repo: Repo, args: argparse.Namespace, out: Out) -> int:
             "branch": branch,
             "source_sha": source,
             "base_sha": base,
+            "source_base": merge_base or base,
             "target": target,
             "worker": binding,
             "work_order": work_order,
@@ -1378,6 +1488,7 @@ class Integrator:
     # -- outcomes -----------------------------------------------------------
 
     def block(self, entry: dict[str, Any], reason: str, detail: list[str], *, result: dict[str, Any] | None = None) -> dict[str, Any]:
+        previous_reason = (entry.get("result") or {}).get("reason")
         entry["status"] = "blocked"
         merged = dict(entry.get("result") or {})
         merged.update(result or {})
@@ -1389,7 +1500,7 @@ class Integrator:
         entry.setdefault("history", []).append({"at": now_iso(), "event": "blocked", "reason": reason})
         summary = self.write_summary(entry, "blocked", reason, detail)
         routing: dict[str, Any] | None = None
-        if reason in WORKER_REASONS:
+        if (reason in WORKER_REASONS or reason in REVIEW_REASONS) and (reason != previous_reason or not entry.get("routing")):
             routing = self.route(entry, "action", summary, f"integration of {entry['item']} blocked: {reason}; see {summary.name} for the receipts and the next action")
         self.save_entry(entry)
         self.store.event("blocked", entry=entry["id"], item=entry["item"], reason=reason, retryable=merged["retryable"], routing=routing)
@@ -1400,6 +1511,10 @@ class Integrator:
         queue row first (the landing is then durable), the receipt, the routing
         record, the audit line, and the intent last, so an interruption anywhere
         in the tail is finished by `recover`, never replayed as a landing."""
+        if (entry.get("gate") or {}).get("team_fence"):
+            # Also finish the Teams effect journal after a host crash. This
+            # operation only replays its receipt once the candidate is landed.
+            integration_call(self.repo, entry["gate"])
         already_recorded = entry.get("status") == "landed"
         if already_recorded and self.store.intent() is None:
             return {"entry": entry["id"], "item": entry["item"], "outcome": "landed", "already": True}
@@ -1457,6 +1572,27 @@ class Integrator:
         self.store.remove("intent.json")
         return {"entry": entry["id"], "item": entry["item"], "outcome": "landed", "integrated_sha": candidate, "fast_forward": result.get("fast_forward"), "via": via, "summary": str(summary), "routing": routing, "recovered": recovered, "tail_recovered": already_recorded}
 
+    def restore_pending_checkout(self, intent: dict[str, Any]) -> None:
+        transition = intent.get("checkout_transition")
+        if not transition:
+            return
+        target, base, candidate = intent["target"], intent["base"], intent["candidate"]
+        tip = self.repo.tip(target)
+        if tip and self.repo.is_ancestor(candidate, tip):
+            return  # The ref effect completed; the checkout update belongs to it.
+        holder = self.repo.checkout_holding(target)
+        if tip != base or not holder or str(holder) != transition.get("holder") or transition.get("base") != base or transition.get("candidate") != candidate:
+            raise Refusal("checkout_recovery_required: an interrupted checkout transition no longer matches its target/holder; intent retained and nothing overwritten")
+        # This is the inverse of our recorded two-tree transition. Git keeps
+        # unrelated dirt and refuses any intervening overlapping edits. It is
+        # also a no-op if the crash happened before the forward transition.
+        restored = run(["git", "read-tree", "-u", "-m", candidate, base], cwd=holder)
+        if restored.returncode:
+            raise Refusal("checkout_recovery_required: Git refused to restore the interrupted checkout; intent retained: " + (restored.stderr or restored.stdout).strip())
+        intent.pop("checkout_transition", None)
+        self.store.save("intent.json", intent)
+        self.store.event("checkout_transition_restored", entry=intent["entry"], holder=str(holder), base=base, candidate=candidate)
+
     # -- landing ------------------------------------------------------------
 
     def land(self, entry: dict[str, Any], candidate: str, base: str, *, tested_digest: str) -> tuple[str, str]:
@@ -1488,27 +1624,39 @@ class Integrator:
                 "work_order": entry.get("work_order"),
                 "checks": result.get("checks"),
                 "candidate_integrity": result.get("candidate_integrity"),
+                "candidate_path": str(self.candidate_path or self.configured_candidate_path()),
+                "gate": entry.get("gate"),
                 "written_at": now_iso(),
                 "by": self.label,
             },
         )
         self.store.event("landing_intent", entry=entry["id"], candidate=candidate, base=base, target=target, holder=str(holder) if holder else None, config_digest=tested_digest)
         fault("after_intent")
-        if holder is not None:
-            proc = run(["git", *INTEGRATOR_IDENT, "merge", "--ff-only", "--no-edit", candidate], cwd=holder)
-            if proc.returncode != 0:
-                self.store.remove("intent.json")
-                tip = self.repo.tip(target)
-                if tip != base:
-                    return "moved", f"{target} moved to {tip} while landing"
-                return "busy", f"the checkout holding {target} at {holder} refused the fast-forward: {(proc.stderr or proc.stdout).strip()}"
-            via = f"git merge --ff-only in the checkout holding {target} ({holder}); dirty files there were preserved by git's own overwrite guard"
-        else:
-            proc = run(["git", "update-ref", "-m", f"integrate {entry['item']} {entry['id']}", f"refs/heads/{target}", candidate, base], cwd=self.repo.canonical_root)
-            if proc.returncode != 0:
-                self.store.remove("intent.json")
-                return "moved", f"compare-and-swap on refs/heads/{target} refused: {(proc.stderr or proc.stdout).strip()}"
-            via = f"git update-ref compare-and-swap on refs/heads/{target} (no checkout holds it)"
+        gate = entry.get("gate")
+        if not gate:
+            self.store.remove("intent.json")
+            return "validation_missing", "no reviewed candidate gate; rebuild and validate"
+        try:
+            landed = integration_call(self.repo, gate)
+        except Refusal as refusal:
+            tip = self.repo.tip(target)
+            if tip and self.repo.is_ancestor(candidate, tip):
+                # The host may have died after the effect but before returning
+                # its receipt. Reconcile the same durable Teams operation;
+                # its completed/pending journal prevents a second ref update.
+                try:
+                    integration_call(self.repo, gate)
+                except Refusal as pending:
+                    raise Refusal("landing effect completed; receipt recovery remains pending: " + pending.message)
+                return "landed", "recovered guarded ref effect after response loss"
+            if refusal.extra.get("gate_exit") not in {None, 1, 2}:
+                # Unknown host outcome retains the exact intent for recovery.
+                raise Refusal("integration effect interrupted; run recover: " + refusal.message)
+            self.restore_pending_checkout(self.store.intent() or {})
+            self.store.remove("intent.json")
+            reason = gate_reason(refusal.message)
+            return ("moved" if reason == "target_changed" else reason), refusal.message
+        via = landed.get("via") or "guarded Teams ref effect (recovered receipt)"
         fault("after_ref_update")
         return "landed", via
 
@@ -1645,6 +1793,7 @@ class Integrator:
             if repo.is_ancestor(source, base):
                 entry["result"] = dict(entry.get("result") or {}, candidate_sha=source, base_sha=base, checks=[], policy_digest=self.cfg.digest)
                 git(["update-ref", f"{CANDIDATE_REF_PREFIX}{entry['id']}", source], cwd=repo.canonical_root)
+                entry.pop("gate", None)
                 return self.complete(entry, source, base, f"already contained in {target} at {short_hex(base)}; nothing moved", tested_digest=self.cfg.digest)
             self.reset_candidate(base)
             path = self.candidate_path
@@ -1669,6 +1818,17 @@ class Integrator:
             if owned:
                 return self.block(entry, "board_paths", ["the combined result changes board-owned paths: " + ", ".join(owned)], result={"base_sha": base, "candidate_sha": candidate, "candidate_ref": f"{CANDIDATE_REF_PREFIX}{entry['id']}"})
             tested = self.cfg
+            request = integration_request(entry, tested, base, candidate)
+            try:
+                review = integration_call(repo, request)
+            except Refusal as refusal:
+                return self.block(entry, gate_reason(refusal.message), [refusal.message])
+            entry["review"] = review
+            if review.get("blocker"):
+                return self.block(entry, gate_reason(review["blocker"]), [review["blocker"]], result={"base_sha": base, "candidate_sha": candidate})
+            request.update(action="land", approval=((review.get("approval") or {}).get("integration") or {}).get("id"),
+                           decision=review["decision"], team_fence=review.get("team_fence"))
+            entry["gate"] = request
             validation_pass += 1
             checks = self.run_checks(entry, candidate, receipts, validation_pass=validation_pass)
             integrity = self.verify_candidate(candidate, receipts)
@@ -1734,6 +1894,7 @@ class Integrator:
                 entry["rebuilds"] = rebuilds
                 self.store.event("rebuild", entry=entry["id"], tested_base=base, target_now=tip)
                 continue
+            self.save_entry(entry)
             state, detail = self.land(entry, candidate, base, tested_digest=tested.digest)
             if state == "landed":
                 return self.complete(entry, candidate, base, detail, tested_digest=tested.digest)
@@ -1742,7 +1903,7 @@ class Integrator:
                 entry["rebuilds"] = rebuilds
                 self.store.event("rebuild", entry=entry["id"], tested_base=base, note=detail)
                 continue
-            return self.block(entry, "target_checkout_busy", [detail, "nothing was changed in that checkout; clean it (or commit) and run the integrator again"])
+            return self.block(entry, state, [detail])
 
     def run_checks(self, entry: dict[str, Any], candidate: str, receipts: Path, *, validation_pass: int = 1) -> list[dict[str, Any]]:
         path = self.candidate_path
@@ -1784,6 +1945,7 @@ class Integrator:
         outcomes: list[dict[str, Any]] = []
         intent = self.store.intent()
         if intent:
+            self.restore_pending_checkout(intent)
             entries = self.store.queue()
             entry = next((row for row in entries if row.get("id") == intent.get("entry")), None)
             if entry is None:
@@ -1824,6 +1986,9 @@ class Integrator:
                         self.store.event("intent_voided", entry=entry["id"], reason=stale[0])
                         outcomes.append(self.block(entry, stale[0], stale[1] + ["found while recovering an interrupted landing; the landing was voided and nothing moved"]))
                     else:
+                        entry["gate"] = intent.get("gate")
+                        if intent.get("checks") is not None:
+                            entry.setdefault("result", {}).update(checks=intent["checks"], candidate_integrity=intent.get("candidate_integrity"))
                         self.store.event("recover_retry", entry=entry["id"], candidate=candidate, base=base, config_digest=tested_digest, claimed_at=(intent.get("worker") or {}).get("claimed_at"))
                         state, detail = self.land(entry, candidate, base, tested_digest=tested_digest)
                         if state == "landed":
@@ -1834,7 +1999,7 @@ class Integrator:
                             self.save_entry(entry)
                             outcomes.append({"entry": entry["id"], "outcome": "requeued", "reason": detail})
                         else:
-                            outcomes.append(self.block(entry, "target_checkout_busy", [detail]))
+                            outcomes.append(self.block(entry, state, [detail]))
         for entry in self.store.queue():
             if entry.get("status") == "integrating":
                 entry["status"] = "queued"
@@ -1887,6 +2052,10 @@ def next_action_for(entry: dict[str, Any]) -> str:
         return "a run is in progress or was interrupted; `agent-do git integration recover` settles it"
     if status == "superseded":
         return f"nothing; superseded by {entry.get('superseded_by')}"
+    if reason in REVIEW_REASONS:
+        return f"reviewer: inspect submission {entry['submission']['id']} attempt {entry['attempt']}, then `agent-do git integration review {item} --submission {entry['submission']['id']} --attempt {entry['attempt']} --evidence <review>`; changed candidates also name --base and --candidate"
+    if reason in GATE_REASONS:
+        return "resolve the named authority, assignment, pause or reservation condition, then run integration again; final acceptance stays separate"
     if reason == "conflict":
         return f"worker: merge {entry.get('target')} into {entry.get('branch')} in the workspace, resolve, commit, then `agent-do git integration submit {item}`"
     if reason == "checks_failed":
@@ -1975,6 +2144,7 @@ def item_status(repo: Repo, store: Store, item: str, workspaces: list[dict[str, 
         if isinstance(drop.get("for_item"), dict) and drop["for_item"].get("id") == item
     ]
     evidence: dict[str, Any] = {}
+    review: dict[str, Any] | None = None
     if entry:
         result = entry.get("result") or {}
         evidence = {
@@ -1988,10 +2158,21 @@ def item_status(repo: Repo, store: Store, item: str, workspaces: list[dict[str, 
             "binding": entry.get("worker"),
             "work_order": entry.get("work_order"),
             "assignment_at_landing": result.get("assignment_at_landing"),
+            "review": entry.get("review"),
             "rebuilds": entry.get("rebuilds"),
             "revalidations": entry.get("revalidations"),
             "routing": entry.get("routing"),
         }
+        if state not in {"landed", "superseded"}:
+            # Queue evidence is historical. Controls need a fresh canonical
+            # answer after a review/revocation, without running the integrator.
+            cfg = Config(repo)
+            try:
+                cfg.require_enabled("status review")
+                request = integration_request(entry, cfg, result.get("base_sha") or entry.get("source_base") or entry["base_sha"], result.get("candidate_sha") or entry["source_sha"])
+                review = integration_call(repo, request)
+            except Refusal as refusal:
+                review = {"contract": "manna-integration/1", "blocker": refusal.message, "approval": None}
     return {
         "item": item,
         "state": state,
@@ -2000,6 +2181,7 @@ def item_status(repo: Repo, store: Store, item: str, workspaces: list[dict[str, 
         "workspace": workspace,
         "entry": entry,
         "evidence": evidence,
+        "review": review,
         "obligations": obligations,
         "next_action": next_action_for(entry) if entry else (f"worker: commit in {workspace['path']} then `agent-do git integration submit {item}`" if workspace else f"claimant: `agent-do git integration workspace add {item}`"),
     }
@@ -2057,6 +2239,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     enable = sub.add_parser("enable")
     enable.add_argument("--target", required=False)
+    enable.add_argument("--review-policy", choices=["checks-first", "review-and-checks"], default="checks-first")
     enable.add_argument("--check", action="append", default=[])
     enable.add_argument("--authorized-by", dest="authorized_by")
     enable.add_argument("--workspace-root", dest="workspace_root")
@@ -2078,6 +2261,18 @@ def build_parser() -> argparse.ArgumentParser:
     submit.add_argument("item")
     submit.add_argument("--report")
     submit.add_argument("--evidence", action="append", default=[])
+
+    review = sub.add_parser("review")
+    review.add_argument("item")
+    review.add_argument("--submission", required=True)
+    review.add_argument("--attempt", required=True, type=int)
+    review.add_argument("--candidate")
+    review.add_argument("--base")
+    review.add_argument("--evidence", required=True)
+    revoke = sub.add_parser("revoke-review")
+    revoke.add_argument("item")
+    revoke.add_argument("--approval", required=True)
+    revoke.add_argument("--reason", required=True)
 
     run_parser = sub.add_parser("run")
     run_parser.add_argument("--once", action="store_true")
@@ -2111,6 +2306,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_workspace_add(repo, args, out) if args.workspace_verb == "add" else cmd_workspace_list(repo, args, out)
         if args.verb == "submit":
             return cmd_submit(repo, args, out)
+        if args.verb in {"review", "revoke-review"}:
+            return cmd_review(repo, args, out)
         if args.verb == "run":
             return cmd_run(repo, args, out)
         if args.verb == "recover":

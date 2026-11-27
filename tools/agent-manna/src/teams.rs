@@ -1042,7 +1042,7 @@ pub fn obligations(
     for event in events {
         let role = match event.action.as_str() {
             "submit" | "report" => "lead",
-            "correct" => "worker",
+            "correct" | "integration review" | "integration revoke" => "worker",
             _ => continue,
         };
         let Ok(issue) = item(issues, &event.issue_id) else {

@@ -52,7 +52,7 @@ Commands:
   conflicts        List unmerged files and conflict-marker counts
   recover          Read-only reflog and unreachable-commit report
   sweep [--apply]  Preview safe local branch cleanup; apply explicitly
-  integration enable --target <branch> --check <cmd> [--check <cmd>...] --authorized-by <who>
+  integration enable --review-policy checks-first|review-and-checks --target <branch> --check <cmd> [--check <cmd>...] --authorized-by <who>
                      [--workspace-root <dir>] [--candidate-path <dir>]
     Opt this repository into Managed Integration. The policy lives in the
     common git dir's config ([agent-do "integration"]), shared by every
@@ -75,6 +75,11 @@ Commands:
     (manna submit when the item is managed), the attempt and the evidence.
     A commit saves progress; a submission requests integration; manna done
     records closure. Board-owned paths in the branch are refused.
+  integration review <mn-id> --submission <sub-id> --attempt <n> --evidence <text> [--candidate <sha> --base <sha>]
+    Record independent exact-content approval in Manna. Changed candidates
+    need their own review; this never satisfies final installed acceptance.
+  integration revoke-review <mn-id> --approval <id> --reason <text>
+    Withdraw one recorded integration approval without erasing history.
   integration run [--once]
     The one integrator per repository: builds each queued submission
     against the current target in a detached candidate worktree, runs the

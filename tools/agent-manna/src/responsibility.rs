@@ -35,7 +35,7 @@ pub enum Capability {
 pub fn capability_for_verb(verb: &str) -> Result<Capability, String> {
     match verb {
         "managed require" => Ok(Capability::Configure),
-        "managed correct" => Ok(Capability::Review),
+        "managed correct" | "integration review" | "integration revoke" => Ok(Capability::Review),
         "managed release" => Ok(Capability::Release),
         "accept" | "close" => Ok(Capability::Accept),
         _ => Err(format!("unsupported authority operation {verb}")),

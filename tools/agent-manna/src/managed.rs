@@ -213,6 +213,9 @@ pub struct Submission {
 /// submission of one attempt at one pinned integration target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Acceptance {
+    /// A pre-landing verdict, never a final acceptance check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration: Option<IntegrationApproval>,
     pub check: String,
     pub attempt: u32,
     /// The submission key this verdict was given on. An acceptance written
@@ -227,6 +230,26 @@ pub struct Acceptance {
     pub evidence: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<crate::responsibility::DecisionFence>,
+}
+
+/// Exact-content approval in the existing decision history. Appointment is
+/// recorded on Acceptance.reviewer at issuance; ordinary transfer does not
+/// invalidate history. A fresh decision still requires current authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationApproval {
+    pub id: String,
+    pub source_sha: String,
+    pub base_sha: String,
+    pub reviewed_sha: String,
+    pub content_digest: String,
+    pub target: String,
+    pub policy_digest: String,
+    pub claim: crate::teams::Claim,
+    pub grant: Option<String>,
+    pub revoked: Option<Revocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated: Option<Revocation>,
 }
 
 /// A coordinator releasing an attempt so a replacement may claim.
@@ -308,6 +331,7 @@ impl ManagedRecord {
         };
         self.acceptances
             .iter()
+            .filter(|acceptance| acceptance.integration.is_none())
             .filter(|acceptance| acceptance.attempt == self.attempt)
             .filter(|acceptance| target == Some(acceptance.target_sha.as_str()))
             .filter(|acceptance| acceptance.submission == submission)
@@ -536,18 +560,25 @@ impl ManagedStore {
         if managed.version == 0 {
             managed.version = SIDECAR_VERSION;
         }
-        if managed.version != 1 && managed.version != 2 {
+        if ![1, 2, 3].contains(&managed.version) {
             return Err(format!("unsupported managed schema {}", managed.version));
         }
-        if managed.teams.is_some() && managed.version != 2 {
+        if managed.teams.is_some() && managed.version < 2 {
             return Err("unsupported managed schema: Teams requires version 2".into());
+        }
+        if managed.items.values().any(|r| r.acceptances.iter().any(|a| a.integration.is_some())) && managed.version < 3 {
+            return Err("unsupported managed schema: integration review requires version 3".into());
         }
         if let Some(teams) = &managed.teams { teams.validate()?; }
         Ok(managed)
     }
 
     pub fn save_managed(&self, managed: &ManagedFile) -> Result<(), String> {
-        Self::write_json(&self.managed_path(), managed)
+        let mut managed = managed.clone();
+        if managed.items.values().any(|r| r.acceptances.iter().any(|a| a.integration.is_some())) {
+            managed.version = 3;
+        }
+        Self::write_json(&self.managed_path(), &managed)
     }
 
     pub fn record_for(&self, id: &str) -> Result<Option<ManagedRecord>, String> {
@@ -617,11 +648,14 @@ impl ManagedStore {
         if intents.version == 0 {
             intents.version = SIDECAR_VERSION;
         }
-        if intents.version != 1 && intents.version != 2 {
+        if ![1, 2, 3].contains(&intents.version) {
             return Err(format!("unsupported managed intent schema {}", intents.version));
         }
-        if intents.intents.iter().any(|i| i.teams_after.is_some()) && intents.version != 2 {
+        if intents.intents.iter().any(|i| i.teams_after.is_some()) && intents.version < 2 {
             return Err("unsupported managed intent schema: Teams requires version 2".into());
+        }
+        if intents.intents.iter().any(|i| i.record_after.as_ref().is_some_and(|r| r.acceptances.iter().any(|a| a.integration.is_some()))) && intents.version < 3 {
+            return Err("unsupported managed intent schema: integration review requires version 3".into());
         }
         Ok(intents)
     }
@@ -706,7 +740,8 @@ impl ManagedStore {
     /// Make the intent durable: from here the outcome is recoverable.
     pub fn begin_transaction(&self, intent: &Intent) -> Result<(), String> {
         let mut intents = self.load_intents()?;
-        if intent.teams_after.is_some() { intents.version = 2; }
+        if intent.teams_after.is_some() { intents.version = intents.version.max(2); }
+        if intent.record_after.as_ref().is_some_and(|r| r.acceptances.iter().any(|a| a.integration.is_some())) { intents.version = 3; }
         intents.intents.push(intent.clone());
         self.save_intents(&intents)
     }
@@ -1259,7 +1294,7 @@ mod tests {
             pinned_at: Utc::now(),
             pinned_by: "lead".to_string(),
         });
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: "sub-aaaaaaaaaaaa".to_string(),
@@ -1273,7 +1308,7 @@ mod tests {
         assert_eq!(blockers.len(), 1, "{blockers:?}");
         assert!(blockers[0].contains("deployed"));
 
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "deployed".to_string(),
             attempt: 1,
             submission: "sub-aaaaaaaaaaaa".to_string(),
@@ -1284,6 +1319,33 @@ mod tests {
             evidence: "release 42".to_string(),
         });
         assert!(closure_blockers(&target, &rec).is_empty());
+
+        // A pre-landing verdict cannot satisfy the identically named final
+        // check, even at the same target and exact submission/attempt.
+        rec.acceptances[0].integration = Some(IntegrationApproval {
+            id: "review-one".into(), source_sha: "abc".into(), base_sha: "abc".into(),
+            reviewed_sha: "abc".into(), content_digest: "sha256:fixture".into(),
+            target: "refs/heads/main".into(), policy_digest: "sha256:policy".into(),
+            claim: crate::teams::Claim {
+                item: rec.id.clone(), attempt: 1, at: Utc::now(),
+                worker: crate::responsibility::Principal { session: "worker".into(), proof: "sha256:worker".into() },
+                work_order: crate::teams::WorkOrder { path: ".handoff/work.md".into(), digest: "sha256:order".into() },
+            },
+            grant: Some("grant-x".into()), revoked: None, invalidated: None,
+        });
+        let blockers = closure_blockers(&target, &rec);
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert!(blockers[0].contains("integration"));
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join(".manna")).unwrap();
+        let store = ManagedStore::new(dir.path());
+        let mut file = ManagedFile::default();
+        file.items.insert(rec.id.clone(), rec);
+        store.save_managed(&file).unwrap();
+        let loaded = store.load_managed().unwrap();
+        assert_eq!(loaded.version, 3, "review decisions require readers that preserve them");
+        assert_eq!(loaded.items, file.items);
     }
 
     #[test]
@@ -1308,7 +1370,7 @@ mod tests {
             pinned_by: "lead".to_string(),
         });
         rec.required = vec!["integration".to_string()];
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: "sub-bbbbbbbbbbbb".to_string(),
@@ -1318,7 +1380,7 @@ mod tests {
             at: Utc::now(),
             evidence: "old attempt".to_string(),
         });
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "integration".to_string(),
             attempt: 2,
             submission: "sub-bbbbbbbbbbbb".to_string(),
@@ -1355,7 +1417,7 @@ mod tests {
             correction: None,
         };
         rec.submission = Some(first.clone());
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: first.key(),
@@ -1410,7 +1472,7 @@ mod tests {
             status: "submitted".to_string(),
             correction: None,
         });
-        rec.acceptances.push(Acceptance { reviewer: None,
+        rec.acceptances.push(Acceptance { integration: None, reviewer: None,
             check: "integration".to_string(),
             attempt: 1,
             submission: String::new(),

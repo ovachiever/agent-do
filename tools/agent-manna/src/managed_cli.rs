@@ -42,6 +42,8 @@ use crate::{
 pub mod lead_cli;
 #[path = "teams_cli.rs"]
 pub mod teams_cli;
+#[path = "integration_cli.rs"]
+pub mod integration_cli;
 use manna_core::responsibility::{self, Capability, GrantAuthority};
 
 /// Test seam: `MANNA_MANAGED_FAULT=after_release_pending` ends the process
@@ -99,6 +101,13 @@ pub enum CoordinatorCommands {
 
 #[derive(Subcommand)]
 pub enum ManagedCommands {
+    /// Exact-submission review and final landing gate (manna-integration/1 JSON)
+    Integration {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
     /// Put an item under coordinator-owned closure with named required checks
     Require {
         id: String,
@@ -869,6 +878,7 @@ where
 
 pub fn cmd_managed(command: ManagedCommands) -> ! {
     match command {
+        ManagedCommands::Integration { request, json } => integration_cli::command(request, json),
         ManagedCommands::Require {
             id,
             checks,
@@ -1117,6 +1127,13 @@ pub fn cmd_submit(
         };
         let superseded = record.submission.replace(submission.clone());
         if let Some(previous) = superseded.clone() {
+            for decision in &mut record.acceptances {
+                if let Some(review) = &mut decision.integration {
+                    if review.invalidated.is_none() {
+                        review.invalidated = Some(Revocation { at, by: actor.clone(), reason: format!("superseded by submission {}", submission.id) });
+                    }
+                }
+            }
             record.history.push(previous);
         }
         let snapshot = record.clone();
@@ -1328,6 +1345,7 @@ pub fn cmd_accept(
             }
         }
         record.acceptances.push(Acceptance {
+            integration: None,
             check: check_name.clone(),
             attempt: record.attempt,
             submission: submission_key.clone(),
@@ -2729,7 +2747,7 @@ fn cmd_doctor(probe: bool, json: bool) -> ! {
         "manna": {
             "path": exe,
             "version": env!("CARGO_PKG_VERSION"),
-            "capabilities": [CAPABILITY, responsibility::CONTRACT, manna_core::reports::CONTRACT],
+            "capabilities": [CAPABILITY, responsibility::CONTRACT, manna_core::reports::CONTRACT, integration_cli::CONTRACT],
             "note": "the wrapper picks target/release first, then target/debug, then PATH; this is the binary that answered",
         },
         "coord": coord_detail,

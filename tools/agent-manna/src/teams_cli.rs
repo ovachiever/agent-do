@@ -800,6 +800,8 @@ struct EffectRequest {
     target: String,
     expected_sha: String,
     new_sha: String,
+    #[serde(default)]
+    integration: Option<super::integration_cli::Request>,
 }
 
 /// This is MI's short local ref effect, not a candidate builder or scheduler.
@@ -838,7 +840,8 @@ fn final_effect(req: EffectRequest, session: &SessionIdentity) -> Result<Value, 
             let target = String::from_utf8(resolve.stdout).map_err(|e| e.to_string())?.trim().to_string();
             // A recorded intent plus its exact ref result proves an already
             // completed effect. Finish its receipt even if a pause came later.
-            if replay.is_some() && target == req.new_sha {
+            if replay.is_some() && (target == req.new_sha || Command::new("git")
+                .args(["merge-base", "--is-ancestor", &req.new_sha, &target]).output().map_err(|e| e.to_string())?.status.success()) {
                 let result = state.record(&req.operation_id, session, digest.clone(), json!({"state": "completed", "target": req.target, "sha": req.new_sha}));
                 persist(&store, session, state, "teams_effect_recovered", &result)?;
                 return Ok(json!({"effect": result, "duplicate": true}));
@@ -860,20 +863,56 @@ fn final_effect(req: EffectRequest, session: &SessionIdentity) -> Result<Value, 
             let (_coord, reservation) = current_reservation(&req.board_id, &req.authority_id, ad)?;
             if Some(&reservation) != ad.reservation.as_ref() { return Err("stale_reservation: editing boundary changed before effect".into()); }
             if target != req.expected_sha { return Err("target_changed: rebuild and validate the candidate".into()); }
+            let integration = req.integration.as_ref().ok_or("review_required: manna-integration/1 candidate and review binding required")?;
+            if integration.action != "land" || integration.item != issue.id || integration.submission != req.submission
+                || integration.base_sha != req.expected_sha || integration.candidate_sha != req.new_sha || integration.target != req.target
+                || integration.team_fence.as_ref() != Some(&req.fence) || integration.decision.as_ref() != Some(&req.decision) {
+                return Err("invalid_request: integration and Teams fences differ".into());
+            }
+            let policy_guard = super::integration_cli::PolicyGuard::acquire()?;
+            super::integration_cli::verify(integration, issue, &managed, &grants, true)?;
+            super::integration_cli::validate_receipt(integration)?;
+            // Actual candidate changes must remain inside the admitted editing
+            // boundary, including changes introduced by a conflict resolution.
+            let changed = Command::new("git").args(["diff", "--name-only", "-z", &req.expected_sha, &req.new_sha, "--"])
+                .output().map_err(|e| e.to_string())?;
+            if !changed.status.success() { return Err("candidate_unavailable".into()); }
+            let paths = reservation["paths"].as_array().ok_or("invalid_reservation")?;
+            for bytes in changed.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+                let path = std::str::from_utf8(bytes).map_err(|_| "outside_reservation: non-UTF8 path")?;
+                if !paths.iter().filter_map(Value::as_str).any(|p| p == "." || path == p || path.starts_with(&format!("{}/", p.trim_end_matches('/')))) {
+                    return Err(format!("outside_reservation: {path}"));
+                }
+            }
             let pending = state.record(&req.operation_id, session, digest.clone(), json!({"state": "pending", "target": req.target,
                 "expected_sha": req.expected_sha, "new_sha": req.new_sha, "fence": req.fence, "submission": req.submission}));
             persist(&store, session, state.clone(), "teams_effect_intent", &pending)?;
             fault("after_teams_effect_intent");
-            let output = Command::new("git").args(["update-ref", "--no-deref", &req.target, &req.new_sha, &req.expected_sha])
-                .output().map_err(|e| e.to_string())?;
-            if !output.status.success() { return Err(format!("effect_failed: {}", String::from_utf8_lossy(&output.stderr))); }
+            let via = super::integration_cli::advance(integration)?;
+            drop(policy_guard);
             fault("after_teams_effect");
             let completed = state.record(&req.operation_id, session, digest.clone(), json!({"state": "completed", "target": req.target, "sha": req.new_sha}));
             persist(&store, session, state, "teams_effect_completed", &completed)?;
-            Ok(json!({"effect": completed, "duplicate": false, "accepted": false}))
+            Ok(json!({"effect": completed, "duplicate": false, "accepted": false, "via": via}))
         };
         run().map_err(MannaError::MutationRejected)
     }).map_err(|e| e.to_string())
+}
+
+pub(super) fn integration_effect(
+    board: &str, authority: &str, fence: teams::FinalFence,
+    req: super::integration_cli::Request, session: &SessionIdentity,
+) -> Result<Value, String> {
+    let effect = EffectRequest {
+        contract: teams::CONTRACT.into(), board_id: board.into(), authority_id: authority.into(),
+        // One durable effect per validated gate. A resumed/rebuilt admission
+        // can use a new fence; the old candidate stays recorded for recovery.
+        operation_id: format!("mi:{}", responsibility::digest(&req)),
+        fence, decision: req.decision.clone().ok_or("missing_authority: integration decision required")?,
+        submission: req.submission.clone(), target: req.target.clone(),
+        expected_sha: req.base_sha.clone(), new_sha: req.candidate_sha.clone(), integration: Some(req),
+    };
+    final_effect(effect, session)
 }
 
 pub fn cmd_teams(command: TeamCommands) -> ! {

@@ -3210,7 +3210,7 @@ class CoordStore:
         if row.get("type") not in (None, "item") or row.get("kind") not in (None, "item"):
             raise CoordinationRefused("invalid_work", "Only Manna items may reserve editing", item_id=item)
         intent = strict_json(board / "managed-intent.json", {"version": 1, "intents": []})
-        if not isinstance(intent, dict) or intent.get("version") not in {1, 2} or not isinstance(intent.get("intents"), list):
+        if not isinstance(intent, dict) or intent.get("version") not in {1, 2, 3} or not isinstance(intent.get("intents"), list):
             raise CoordinationRefused("unsupported_schema", "Unknown Manna transaction shape")
         if any(entry.get("issue_id") in (item, "board") for entry in intent["intents"]):
             raise CoordinationRefused("work_pending", "Manna has an unfinished transaction; recover it before editing")
@@ -3256,7 +3256,7 @@ class CoordStore:
         managed = strict_json(canonical_manna_board(layout) / "managed.json", {"version": 1, "items": {}})
         teams = managed.get("teams")
         if teams is not None:
-            if managed.get("version") != 2 or teams.get("contract") != "manna-teams/1":
+            if managed.get("version") not in {2, 3} or teams.get("contract") != "manna-teams/1":
                 raise CoordinationRefused("unsupported_schema", "Unknown Teams admission contract")
             assignments = [a for a in teams["assignments"].values() if a["selection"]["item"] == item or item in a["admissions"]]
             if len(assignments) > 1:
@@ -4310,7 +4310,7 @@ class CoordStore:
                 data = json.loads(path.read_text())
             except FileNotFoundError:
                 return {"attempt": None, "managed": False, "source": source}
-            if not isinstance(data, dict) or data.get("version", 1) not in {1, 2} or not isinstance(data.get("items", {}), dict):
+            if not isinstance(data, dict) or data.get("version", 1) not in {1, 2, 3} or not isinstance(data.get("items", {}), dict):
                 raise ValueError("invalid managed metadata")
             record = data.get("items", {}).get(item_id)
             if item_id not in data.get("items", {}):

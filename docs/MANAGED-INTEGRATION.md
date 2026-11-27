@@ -10,7 +10,9 @@ an item, lands an unsubmitted commit, or deletes a branch or worktree.
 
 Implementation: `lib/git_integration.py` behind `tools/agent-git`
 (`integration` verb). Fixtures: `tests/test_git_integration.py` (run by
-`./test.sh`). Item: mn-54fe40.
+`./test.sh`). Items: mn-54fe40, mn-5e2dcf. The final Manna gate is
+`tools/agent-manna/src/integration_cli.rs`, composed with the existing Teams
+gate in `teams_cli.rs` for admitted work.
 
 ## Where things live
 
@@ -21,6 +23,7 @@ lives with the common git dir, not in a checkout and not in a branch.
 |---|---|---|
 | Policy | `<common git dir>/config`, section `[agent-do "integration"]` | A tracked file is a branch policy: the branch being landed could rewrite it. The private config is per-repository, untracked, read identically from every worktree (verified), and writable only with filesystem access to the primary checkout. |
 | Workspaces, queue, landing intent, audit | `<common git dir>/agent-do/integration/` (`workspaces.json`, `queue.json`, `intent.json`, `candidate.json`, `events.jsonl`, `receipts/<entry>/`) | Durable across every worktree and every session; the same place coord keeps its state (`<git dir>/agent-do/coord`). The receipts hold the report, every check log by validation pass (`check-<n>.log`, `check-<n>.pass2.log`), `candidate-drift.patch` when the checks changed the tree, and `summary.md`. |
+| Pre-landing reviews | Existing `.manna/managed.json` `items[id].acceptances[].integration` | The managed decision carries the reviewer fence, exact submission and attempt, approved content, policy, target, revocation and invalidation. There is no separate approval ledger. |
 | Pinned refs | `refs/integration/submissions/<entry>` (the exact submitted commit), `refs/integration/candidates/<entry>` (the tested candidate) | A worker may move its branch; recovery and audit need the commits that were actually submitted and tested to stay reachable. |
 | Worker branches | `integration/<mn-id>-a<N>` | One per assignment attempt; never deleted by this tool. |
 | Workspaces | `<canonical-project>/.dev/worktrees/integration-<mn-id>-a<N>` by default; configured roots retain `<workspace-root>/<repo>-<mn-id>-a<N>` | Uses the same canonical-root and placement policy as `agent-do git worktree add`, including invocation from a linked checkout or subdirectory. Existing workspace records keep their paths. |
@@ -48,7 +51,12 @@ validation commands, run with `sh -c` in the candidate tree), `authorized-by`
 (required text: who approved integration authority), `authorized-at`,
 `enabled-by`, `board-id` (the canonical board's federation id, pinned at enable
 time), `workspace-root`, `candidate-path`, `disabled-reason`, `disabled-at`,
-`disabled-by`. Any other key makes the policy invalid.
+`disabled-by`, `review-policy` (`checks-first` or `review-and-checks`). Any other
+key makes the policy invalid. An absent `review-policy` preserves existing
+`checks-first` repositories. A lead-supervised assignment requires
+`review-and-checks`; independent work can use either policy. Reviewed work must
+already have managed final acceptance configured. Neither a claim nor a review
+enables integration on a live repository.
 
 The policy digest (sha256 over every key and value) is what the integrator
 pins. Each landing records the digest its checks ran under (`config_digest`)
@@ -65,12 +73,14 @@ and worktrees are retained), `invalid` (every managed operation refuses and
 ## Commands
 
 ```
-agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, 2026-11-03" [--workspace-root <dir>] [--candidate-path <dir>]
+agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, <date>" --review-policy review-and-checks [--workspace-root <dir>] [--candidate-path <dir>]
 agent-do git integration disable --reason "pause for review"
 agent-do git integration config [--json]
 agent-do git integration workspace add <mn-id> [--path <dir>]      # the claimant, from anywhere in the repository
 agent-do git integration workspace list
 agent-do git integration submit <mn-id> [--report <file>] [--evidence <text>...]
+agent-do git integration review <mn-id> --submission <id> --attempt <n> --evidence "review receipt" [--base <sha> --candidate <sha>]
+agent-do git integration revoke-review <mn-id> --approval <id> --reason "reason"
 agent-do git integration run [--once]                              # the integrator
 agent-do git integration recover
 agent-do git integration status [<mn-id>] [--json]
@@ -94,6 +104,14 @@ coord drops for the item, and the exact next action.
 | `landed` | the target advanced; receipts record submission SHA, candidate, integrated SHA, base, checks | the coordinator reviews and accepts in manna |
 | `blocked` | with a reason (below) | named per reason |
 | `superseded` | a newer submission for the same attempt replaced it | nothing; history |
+
+Review blocks (`review_required`, `approval_stale`, `approval_revoked`,
+`review_content_changed`, `review_policy_required`) are retryable and post an
+existing item-addressed action drop. The next action names the submission and
+attempt requiring review. Pause, waiting, stale appointment/assignment and
+missing integration authority also block at the final gate. Review/revoke
+decisions use the existing managed lifecycle and Teams work exchanges; they
+do not create a new mailbox or accept the work.
 
 Blocked reasons. Worker-owed reasons are routed as **action drops** addressed
 to the worker on the item (`coord drop add --for-item --action`) and are not
@@ -203,36 +221,103 @@ to pass `ci.sh` landed the original broken commit; now it blocks.)
 
 ### Main checkout safety (how the ref moves)
 
-Verified in a scratch repository on 2026-11-03 (git 2.56):
+Candidate creation, repository checks and human/model review happen outside
+the board lock. The short final effect acquires locks in this order:
+integrator, Manna board, recorded project authority, Coord reservation (when
+assigned), Git configuration, prepared Git ref transaction. Claim, work-order
+revision, current submission, authority generations, Teams pause/waiting,
+editing reservation, review and policy are re-read under these locks. Pause,
+transfer, resubmission and review revocation use the same board lock, so each
+orders before or after the ref effect, never between its check and write.
+Normal Git policy writers are excluded by `config.lock`; an interrupted
+Manna-owned guard can recover only its own marked, unlocked file.
 
-- `git update-ref refs/heads/main <new> <old>` is an atomic compare-and-swap
-  that refuses a moved ref (exit 128). Moving a ref under a checked-out branch
-  that way leaves that working tree showing phantom staged changes, so it is
-  never done where the branch is checked out.
-- `git merge --ff-only <candidate>` in the checkout that holds the target
-  keeps dirty files that the landing does not touch, refuses when a dirty file
-  overlaps (`Your local changes ... would be overwritten`) and refuses while a
-  merge or rebase is in progress. Nothing is stashed, reset or cleaned there.
+`git update-ref --stdin` starts and prepares a transaction naming the exact
+old and new SHAs. Preparation acquires the target lock and rejects a moved
+base. If the branch has a checkout, the gate first records its transition in
+the existing MI intent, then uses `git read-tree -u -m <base> <candidate>` to
+update the index and working tree with Git's overwrite guards. Unrelated dirt
+is preserved; overlapping dirt and an in-progress merge/rebase are refused.
+The prepared transaction commits only after that succeeds. No stash, reset or
+clean runs in the target checkout. Git aborts an uncommitted transaction when
+its input closes ([Git transaction protocol](https://git-scm.com/docs/git-update-ref)).
 
-So: the candidate is built and checked in the integrator's own detached
-worktree; when a worktree holds the target branch, the landing is
-`merge --ff-only` run there (`target_checkout_busy` when git refuses);
-otherwise it is the compare-and-swap. A target that moved between the test
-and the landing is rebuilt and retested, never forced. Immediately before the
-ref update, after the checks and the policy comparison, the assignment is
-re-read from the canonical board (claim proof and claim incarnation, managed
-attempt and current submission, item not closed, work-order digest): a claim
-that moved while the checks ran blocks (`reassigned`, or `claim_changed` when
-the same worker reclaimed) and a work order resealed meanwhile blocks
-(`work_order_revised`), with nothing landed. What remains is the instant
-between that
-read and the ref write; for a managed item, manna's own acceptance
-(`accept --submission --attempt`, refused when either moved) is the gate that
-keeps a landing nobody reviewed from closing the item. The candidate is the
-source commit itself when it already descends from the base (fast-forward,
-integrated SHA = submission SHA), else a merge commit whose message carries
-the submission id, source SHA, entry id and `Manna:` trailer; the queue
-records both SHAs either way.
+This replaces the earlier pre-read followed by `merge --ff-only`, which could
+read a newly moved target after validation. A fixture moves the target exactly
+at the ref subprocess: the new path rebuilds and checks against that new base.
+An interrupted checkout transition is restored by the inverse guarded
+two-tree operation before pending recovery revalidates authorization. A changed
+holder/base or overlapping intervening edit refuses with
+`checkout_recovery_required`, retaining the intent and user data.
+
+The source commit is the candidate when it descends from the base; otherwise
+the candidate is a merge commit with submission/source/entry provenance and
+the `Manna:` trailer. Required checks validate that exact candidate. Neither
+ref publication nor pre-landing review satisfies final Manna acceptance.
+
+### Exact review and the Holy consumer contract
+
+`review-and-checks` requires a Review-capable principal different from the
+submission author by proof and session. Existing managed acceptance records
+gain an optional `integration` field; final `accepted_checks()` excludes those
+records. Managed files and intents containing these decisions use schema 3;
+schema 1/2 data still reads, and older readers must refuse schema 3 rather than
+rewrite it while dropping review fields. Coord's managed readers support 3.
+
+An integration decision records the submission, attempt, full claim/work-order
+binding, source, reviewed base/candidate, target, policy digest, evidence,
+reviewer principal and appointment generations at issuance. It also records
+revocation/invalidation. Resubmitting invalidates every earlier approval for
+that submission, even if the bytes are unchanged. A normal lead transfer keeps
+an already issued approval valid; newly requested former-lead decisions fail
+their appointment fence. An explicit revocation blocks a pending effect.
+
+Approval reuse requires equality of the ordered raw path, mode and full
+old/new blob transitions from reviewed base to reviewed candidate. This is
+conservative: unrelated target changes can reuse a review, but a clean merge
+that changes the same file's blob cannot. A moved target always rebuilds and
+checks the candidate. Changed combined content needs an explicit review using
+the returned `base_sha` and `candidate_sha`; a conflict must be resolved and
+submitted as a new revision, which requires new approval.
+
+Holy may use the public `review`/`revoke-review` commands above. For a control
+that read state earlier, use `manna managed integration --request <file|->
+--json` with `contract: "manna-integration/1"`. `manna managed doctor` advertises
+this capability. A request contains:
+
+| Field | Meaning |
+|---|---|
+| `action` | `inspect`, `review`, `revoke`, or the integrator-only `land` |
+| `item`, `attempt`, `submission`, `source_sha` | Exact managed submission identity |
+| `claim` | `{item, worker:{session,proof}, at, attempt, work_order:{path,digest}}` |
+| `target`, `policy_digest` | Local `refs/heads/...` and complete repository policy digest |
+| `base_sha`, `candidate_sha` | Exact commits being reviewed/validated |
+| `decision` | Copy the `inspect` response's caller fence for a delayed review/revoke; no stale-generation retry by silently refreshing |
+| `approval`, `evidence` | Approval ID for revoke/land; evidence text required for review/revoke |
+| `team_fence`, `entry` | Inspect's Teams fence and MI queue entry, pinned by the integrator for landing |
+
+Inspection returns `review_policy`, `approval` (the full managed decision or
+null), `blocker`, `content_digest`, `decision`, `team_fence`, `board_id` and
+`authority_id`. It does not issue a review. For a review control, inspect as the
+reviewer, then submit the same exact request with that returned decision fence
+and `action: "review"`. Integrator authority is checked separately at landing.
+Raw `land` calls without the matching durable MI intent, successful required
+command receipts and unchanged detached candidate are refused. The Teams gate
+also verifies the actual combined diff stays inside the admitted reservation.
+
+`git integration status --json` exposes `items[].review` as a fresh canonical
+inspection for pending work. `items[].evidence.review` and `entry.review` are
+historical validation snapshots. A null live approval or an inspection failure
+must never be displayed as approval based on that snapshot. `state`/`reason`
+describe the last integration attempt, while the live `review.blocker` can
+change immediately after review/revocation, before another run. Landed items
+keep their receipt history and have no pending live review.
+
+Holy's final combined acceptance uses existing `manna accept` against the
+exact submission/attempt and integrated SHA for every required source and
+installed/deployed check, followed by `assess` and its guarded close. The
+integration response explicitly says `accepted: false`. This source lane
+does not implement Holy UI controls or claim installed acceptance.
 
 ### Transaction recovery
 
@@ -247,12 +332,13 @@ and `recover`, a pending intent is settled first, in this order:
 |---|---|
 | the queue row already says landed (crash in the tail) | finish the record: the receipt, one info drop (an existing one is never repeated), the audit line, then retire the intent |
 | the target already contains the candidate | the ref moved before the crash: complete the record (`recovered: true`); if the policy or the assignment (claim, work order) changed since the test the record says so; never land again |
+| a recorded checkout transition ran but the ref did not move | restore that transition with Git's overwrite guards, retaining unrelated dirt; a changed holder/base or intervening overlap stops safely with the intent intact |
 | the target moved | void the intent, requeue; the candidate stays pinned and the next run rebuilds against the new base |
 | the policy is not enabled for that target any more | void the intent, requeue |
 | the policy digest is not the tested one (or the intent predates digests) | void the intent, requeue for validation under the policy now in force; the candidate stays pinned |
 | the intent records no claim binding, or one that differs from the queue row's (an intent from before claim binding, or an edited one) | void the intent, requeue; nothing is re-landed on an unverified binding, and the next run judges the submission against the live claim |
 | the assignment moved (claim proof, claim incarnation, managed attempt or submission, closure, work-order digest), judged from the intent's own binding | void the intent, block with that reason, route to the worker on the item |
-| target, policy digest and assignment are exactly as tested | retry the same landing with the same candidate; nothing is rebuilt because nothing changed |
+| target, policy digest and assignment are exactly as tested | retry the same pinned gate; Manna rechecks review/revocation, authority, pause/waiting and reservation under the effect locks before publishing |
 
 The intent is retired last: `complete` writes the queue row (the landing is
 durable from then on), then the receipt, then the routing record, then the
@@ -268,6 +354,13 @@ recovery re-landed a candidate after the required checks had changed; it now
 voids and requeues it. The reviewed `complete` removed the intent before the
 row, receipt and audit were written; the order is now the reverse.)
 
+The native gate adds `MANNA_MANAGED_FAULT=after_integration_checkout` and uses
+the existing `after_teams_effect_intent|after_teams_effect` seams. An unknown
+native outcome preserves the MI intent. Teams' existing durable operation
+journal completes an already observed effect once, including response loss;
+pending operations still revalidate their original fences. Later pause or
+revocation never turns a completed effect into a second ref update.
+
 ### Workspaces, binding, replacement
 
 `workspace add <mn-id>` reads the canonical row (`manna show --json`), requires
@@ -281,6 +374,12 @@ It then runs `coord touch` at the canonical root
 in the worker's own process, which binds the worker's coord record to its
 proof there (how `drop add --for-item` finds it), and again inside the
 workspace.
+
+For Teams-admitted work, `workspace add` adopts the already admitted isolated
+checkout and reservation. It refuses the canonical/target checkout and checks
+actual submitted paths through Coord. It does not allocate a second editing
+boundary. Review-required work without a managed final-acceptance record
+refuses before workspace allocation or submission.
 
 A later `workspace add` by the same proof under the same claim is idempotent
 (it follows a resealed work order, history kept). Under a new claim, whether a
@@ -378,18 +477,38 @@ local integration authority, recorded in the command itself:
 
 ```
 cd <the chosen repository's primary checkout>
-agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, <date>, <channel>"
+agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, <date>, <channel>" --review-policy review-and-checks
 ```
 
-Then two real assignments: each worker claims, runs `workspace add`, commits,
-submits; the operator runs `agent-do git integration run` (or a scheduler
-does); the coordinator accepts in manna against the integrated SHA that
+Then two real managed assignments: each worker claims, starts its Teams work
+when assigned, runs `workspace add`, commits and submits; an independent
+authorized reviewer approves the exact submission; the integrator runs
+`agent-do git integration run`; the coordinator later accepts in manna against the integrated SHA that
 `status` prints. Demonstrating recovery means interrupting one landing with
 the fault seam, or killing the process, and running `recover`. Rolling out to
 another repository is the same `enable` command there, nothing repository
 specific. `disable --reason` stops it without losing anything.
 
 ## Verification receipts
+
+mn-5e2dcf (2026-11-26): the full 31-scenario MI suite executed successfully in
+disposable repositories, homes and identities. Five reviewed Teams scenarios
+and the existing bare final-gate regression passed, together with 16 managed
+unit tests and 11 responsibility tests. The release binary compiled. The
+review-decision scenario also reran after correcting the revocation audit to
+name the affected older approval. Commands and logs are in the sealed item
+handoff; local logs remain in the implementation checkout's
+`.dev/mn-5e2dcf/receipts/`.
+
+Coverage includes both policies; missing, stale, revoked and self approval;
+resubmission invalidation; unchanged-blob reuse versus changed combined
+content; pause and lead transfer at the final gate; reservation bounds;
+candidate drift after checks; moved-target compare-and-swap; reference hook
+refusal; checkout-before-ref, pending-effect and completed-effect recovery;
+and final acceptance remaining outstanding. Registry validation passed with
+103/103 declarations, zero errors and zero warnings; focused Git/Manna help
+drift checks found zero missing or undocumented verbs. No live repository
+was enabled, and no installed application or native host was launched.
 
 Round three (2026-11-03, after the independent re-review of ba76f34), three
 more scenarios, each run through the real CLI in its own estate and each
