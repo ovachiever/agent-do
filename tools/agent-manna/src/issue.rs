@@ -14,7 +14,9 @@ pub struct SessionIdentity {
     id: String,
     token_hash: String,
     /// The human at the keyboard, derived only when no agent runtime pinned an
-    /// identity and stdin is a terminal. The operator is the estate's root:
+    /// identity and stdin is a terminal, or the authenticated Holy GUI path
+    /// passes its independent process and credential checks. The operator is
+    /// the estate's root:
     /// `require_owner` never refuses it. Nothing on the board stores this
     /// flag; it exists for the life of one process.
     operator: bool,
@@ -36,9 +38,8 @@ impl SessionIdentity {
         })
     }
 
-    /// Mark this identity as the operator. Only the terminal-derivation path
-    /// in the binary calls it; an explicit `MANNA_SESSION_ID` pin never does,
-    /// so a pinned label spelled `operator-…` carries no root authority.
+    /// Mark an independently verified operator. A pin's spelling never
+    /// grants authority; callers must establish the terminal or GUI boundary.
     pub fn into_operator(mut self) -> Self {
         self.operator = true;
         self

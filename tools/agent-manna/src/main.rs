@@ -901,9 +901,20 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
     match (id, token) {
         (Some(id), Some(token)) => {
             return SessionIdentity::from_token(&id, &token)
-                .map(|identity| ResolvedIdentity {
-                    identity,
-                    source: IdentitySource::Explicit,
+                .and_then(|identity| {
+                    let identity = if std::env::var("MANNA_OPERATOR").as_deref()
+                        == Ok(manna_core::gui_operator::REQUEST)
+                    {
+                        host::verify_gui_operator_origin(host_session())?;
+                        manna_core::gui_operator::authenticate(&identity)?;
+                        identity.into_operator()
+                    } else {
+                        identity
+                    };
+                    Ok(ResolvedIdentity {
+                        identity,
+                        source: IdentitySource::Explicit,
+                    })
                 })
                 .map_err(|message| IdentityRefusal::new("invalid-pin", None, message));
         }
@@ -922,6 +933,12 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
             ))
         }
         (None, None) => {}
+    }
+    if std::env::var("MANNA_OPERATOR").as_deref() == Ok(manna_core::gui_operator::REQUEST) {
+        return Err(IdentityRefusal::new(
+            "invalid-pin", None,
+            "GUI operator authority requires Holy's complete private identity pin",
+        ));
     }
 
     // A runtime whose session is bound to its process (the Antigravity CLI)
@@ -1029,6 +1046,10 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
         ));
     }
     if operator_fallback_enabled() {
+        host::operator_environment_guard()
+            .and_then(|_| host::ProcessTable::ancestry(std::process::id()))
+            .and_then(|table| host::operator_ancestry_guard(&table, std::process::id()))
+            .map_err(|message| IdentityRefusal::new("unpinned", None, message))?;
         if let Some(user) = operator_user() {
             return runtime_session_identity("operator", &user)
                 .map(|identity| ResolvedIdentity {

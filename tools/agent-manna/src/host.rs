@@ -136,11 +136,124 @@ const READABLE_BINDING_VERSIONS: [u32; 2] = [2, BINDING_VERSION];
 /// `claude` and `codex` are listed so the *nearest* runtime decides: an `agy`
 /// started inside a Claude session is Antigravity, and a Claude session
 /// started inside `agy` is Claude.
-const RUNTIME_EXECUTABLES: [(&str, &str); 3] = [
+const RUNTIME_EXECUTABLES: [(&str, &str); 4] = [
     ("claude", "claude"),
     ("codex", "codex"),
     ("agy", ANTIGRAVITY),
+    ("opencode", "opencode"),
 ];
+
+/// Presence, including an empty value, withholds operator authority. These
+/// are evidence of an agent context, never evidence of a human context.
+pub const OPERATOR_AGENT_MARKERS: &[&str] = &[
+    "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_SANDBOX",
+    "CLAUDE_THREAD_ID",
+    "CLAUDE_SESSION_ID",
+    "CLAUDE_AGENT_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_ENV_FILE",
+    ANTIGRAVITY_MARKER_ENV,
+    "AGY_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE",
+    "OPENCODE_CLIENT",
+    "AGENT_DO_HOOK_RUNTIME",
+    "AGENT_DO_COORD_SESSION",
+    "AGENT_DO_COORD_RUNTIME",
+];
+
+/// Unlike HostSession::Environment, this proves *absence* of every recognized
+/// runtime. Environment also describes Claude/Codex with their markers removed.
+pub fn operator_ancestry_guard(table: &ProcessTable, pid: u32) -> Result<(), String> {
+    if !table.reaches_root(pid) {
+        return Err("operator authority requires complete process ancestry".into());
+    }
+    if let Some(runtime) = table.nearest_runtime(pid) {
+        return Err(format!(
+            "operator authority is refused beneath {}",
+            runtime.runtime
+        ));
+    }
+    Ok(())
+}
+
+pub fn operator_environment_guard() -> Result<(), String> {
+    operator_environment_from(|name| std::env::var_os(name).is_some())
+}
+
+fn operator_environment_from(present: impl Fn(&str) -> bool) -> Result<(), String> {
+    if let Some(name) = OPERATOR_AGENT_MARKERS.iter().find(|name| present(name)) {
+        return Err(format!(
+            "operator authority is refused with agent marker {}",
+            name
+        ));
+    }
+    Ok(())
+}
+
+/// A Holy credential alone cannot elevate a shell. The origin must also be
+/// the running GUI or an authenticated SSH account carrying its host-local
+/// Holy credential. Code is checked against the kernel, not argv or PATH.
+pub fn verify_gui_operator_origin(session: &HostSession) -> Result<(), String> {
+    operator_environment_guard()?;
+    let pid = std::process::id();
+    let table = ProcessTable::ancestry(pid)?;
+    operator_ancestry_guard(&table, pid)?;
+    gui_operator_session_guard(session)?;
+    gui_operator_origin_from(&table, pid, |origin, requirement| {
+        verify_running_code(origin, requirement)?;
+        let row = table.get(origin).ok_or("operator origin disappeared")?;
+        if incarnation_is_live(origin, &row.start) != Some(true) {
+            return Err("operator origin changed during verification".into());
+        }
+        Ok(())
+    })
+}
+
+fn gui_operator_session_guard(session: &HostSession) -> Result<(), String> {
+    if matches!(session, HostSession::Environment) {
+        Ok(())
+    } else {
+        Err("GUI operator authority requires a fully observed, non-agent host session".into())
+    }
+}
+
+fn gui_operator_origin_from(
+    table: &ProcessTable,
+    pid: u32,
+    verify: impl Fn(u32, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    operator_ancestry_guard(table, pid)?;
+    let mut cursor = table
+        .get(pid)
+        .ok_or("caller is absent from process table")?
+        .ppid;
+    while cursor > 1 {
+        let row = table
+            .get(cursor)
+            .ok_or("parent is absent from process table")?;
+        let requirement = match row.name.as_str() {
+            // Local development builds are ad-hoc signed. The private Holy
+            // credential is required independently; a bundle identifier is
+            // not a credential and never suffices on its own.
+            "holy-ghostty" => Some("identifier \"org.holyghostty.app\" or identifier \"org.holyghostty.app.debug\""),
+            "sshd" | "sshd-session" => Some("anchor apple and (identifier \"com.apple.sshd\" or identifier \"com.apple.sshd-session\")"),
+            _ => None,
+        };
+        if let Some(requirement) = requirement {
+            verify(row.pid, requirement)?;
+            return Ok(());
+        }
+        cursor = row.ppid;
+    }
+    Err(
+        "GUI operator authority requires a verified Holy GUI or authenticated Host Link SSH origin"
+            .into(),
+    )
+}
 
 /// Runtimes whose session is bound to the runtime process by its hook. The
 /// others keep riding the environment exactly as before.
@@ -968,8 +1081,8 @@ fn verify_running_code(pid: u32, requirement: &str) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 fn verify_running_code(_pid: u32, _requirement: &str) -> Result<(), String> {
     Err(
-        "this platform offers no code-signing identity to check a runtime process against; \
-the Antigravity CLI is identified on macOS only"
+        "this platform offers no supported code-signing identity to verify a running process; \
+runtime and GUI operator code verification is available on macOS only"
             .to_string(),
     )
 }
@@ -1810,6 +1923,66 @@ mod tests {
     const CONVERSATION: &str = "ec33ebf9-0cba-4100-8142-c61503f6c587";
     const OTHER: &str = "055a398f-db14-4c5f-abbb-1bf03f8120a7";
     const THIRD: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn gui_table(origin: &str, outer: &str) -> ProcessTable {
+        table(&format!("10 1 Thu Nov 12 22:42:56 2026 {outer}\n20 10 Thu Nov 12 22:42:56 2026 {origin}\n30 20 Thu Nov 12 22:42:56 2026 manna-core\n"))
+    }
+
+    #[test]
+    fn gui_operator_accepts_only_verified_gui_or_ssh_origins() {
+        for origin in ["holy-ghostty", "sshd", "sshd-session"] {
+            let table = gui_table(origin, "launchd");
+            assert!(gui_operator_origin_from(&table, 30, |pid, requirement| {
+                assert_eq!(pid, 20);
+                assert!(requirement.contains("identifier"));
+                Ok(())
+            })
+            .is_ok());
+            assert!(
+                gui_operator_origin_from(&table, 30, |_, _| Err("forged code".into())).is_err()
+            );
+        }
+        assert!(gui_operator_origin_from(&gui_table("zsh", "launchd"), 30, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn gui_operator_rejects_agents_even_above_a_genuine_gui() {
+        for runtime in ["claude", "codex", "agy", "opencode"] {
+            let table = gui_table("holy-ghostty", runtime);
+            assert!(gui_operator_origin_from(&table, 30, |_, _| panic!(
+                "must refuse before code verification"
+            ))
+            .is_err());
+            let table = gui_table(runtime, "holy-ghostty");
+            assert!(gui_operator_origin_from(&table, 30, |_, _| panic!(
+                "must refuse before code verification"
+            ))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn gui_operator_rejects_missing_cyclic_and_unseen_ancestry() {
+        for text in ["", "30 99 Thu Nov 12 22:42:56 2026 manna-core\n", "30 20 Thu Nov 12 22:42:56 2026 manna-core\n20 30 Thu Nov 12 22:42:56 2026 holy-ghostty\n"] {
+            assert!(gui_operator_origin_from(&table(text), 30, |_, _| panic!("unseen ancestry")).is_err());
+        }
+        assert!(gui_operator_session_guard(&HostSession::Environment).is_ok());
+        assert!(gui_operator_session_guard(&HostSession::Unseen {
+            reason: "fixture".into()
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn gui_operator_rejects_every_agent_marker_even_empty() {
+        assert!(operator_environment_from(|_| false).is_ok());
+        for marker in OPERATOR_AGENT_MARKERS {
+            assert!(
+                operator_environment_from(|name| name == *marker).is_err(),
+                "{marker}"
+            );
+        }
+    }
 
     /// A witness that says what the test tells it to.
     struct Witness {

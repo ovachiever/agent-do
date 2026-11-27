@@ -44,6 +44,45 @@ The Rust binary is `manna-core`. The wrapper resolves `target/release/manna-core
 falls back to `target/debug/manna-core`, and can also use a `manna-core` binary on
 `$PATH`.
 
+### Authenticated Holy operator completion
+
+Holy requests operator authority on the existing `done` and `identity` paths
+with `MANNA_OPERATOR=holy-gui` and its private `MANNA_SESSION_ID`/`MANNA_SESSION_TOKEN`
+pin. This is a request, not an override. Manna requires all of the following:
+
+- The system process table shows the complete ancestry and no `claude`,
+  `codex`, `agy`, or `opencode` anywhere above the caller. An unreadable or
+  incomplete ancestry and `HostSession::Unseen` refuse authority.
+- No agent session/runtime marker is present, even with an empty value.
+- A running Holy GUI or Apple-signed SSH server is in that ancestry. Its
+  code identity and running code hash are verified using the kernel process,
+  and its process incarnation must remain unchanged during verification.
+- The pin matches the existing, same-user, mode-0600 regular `manna-actor.json`
+  under `~/Library/Application Support/org.holyghostty.app/HolyGhostty/`
+  (or `org.holyghostty.app.debug`). Symlinks and malformed credentials refuse.
+
+Holy checks the originating GUI with `identity --json` before remote completion.
+Host Link uses the target account's existing Holy credential; forwarded session
+labels/tokens do not confer operator authority on that host. The helper preserves
+agent markers, and the target Manna binary repeats the ancestry and credential
+checks. A target without its own Holy credential refuses; no identity is silently
+enrolled. Running-code verification currently supports macOS only.
+
+As with Manna's existing machine key, this is a same-account process boundary,
+not a sandbox against someone who can modify the trusted application or read
+and replace that account's private files. Local development builds are ad-hoc
+signed, so the bundle identifier is never sufficient without the private
+credential and non-agent ancestry. No environment setting, public `holy-` label,
+or agent-owned terminal alone grants operator authority. Ordinary explicit pins
+retain their existing ownership semantics unless this request passes every gate.
+
+Focused validation: `cargo test --lib host::tests`,
+`cargo test --lib gui_operator::tests`, and `cargo test --test gui_operator`.
+The ignored child entry in the last suite is executed four times by its parent
+under actual fixture executables named for each runtime. Positive real CLI
+completion is exercised by Holy's guarded, app-hosted candidate tests, with
+`TEST_RUNNER_HOLY_MANNA_CANDIDATE_AGENT_DO` pointing at an isolated built checkout.
+
 ### Verify Installation
 
 ```bash
