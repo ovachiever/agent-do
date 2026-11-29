@@ -214,6 +214,33 @@ class DerivationTests(unittest.TestCase):
         private = {"claim_token_hash", "legacy_migration", "act_token", "actor"}
         self.assertFalse(private & nested_keys(payload))
 
+    def test_state_cli_v2_inference_omits_actor_on_unannotated_board(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            config = home / "manna" / "staffing.yaml"
+            config.parent.mkdir()
+            schema = (REPO / "tools" / "agent-manna" / "SCHEMA.md").read_text(encoding="utf-8")
+            yaml = "version: 2\n" + schema.split("```yaml\nversion: 2\n", 1)[1].split("```", 1)[0]
+            config.write_text(yaml, encoding="utf-8")
+            config.chmod(0o600)
+            completed = subprocess.run(
+                [str(board_lib._state_binary()), "state", "--json", "--cached-drift"],
+                cwd=self.root,
+                env={**os.environ, "AGENT_DO_HOME": str(home), "MANNA_STATE_AGENT_DO": "none"},
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            payload = json.loads(completed.stdout)
+            self.assertTrue(payload["staffing"]["present"])
+            self.assertTrue(payload["staffing"]["valid"])
+            self.assertNotIn("actor", nested_keys(payload))
+            by_id = {row["id"]: row for row in payload["all"]}
+            self.assertEqual(by_id["mn-aaaaaa"]["dispatch_resolved"]["intent_source"], "default")
+            self.assertEqual(by_id["mn-ffffff"]["dispatch_resolved"]["intent"], "operator")
+            self.assertIsNone(by_id["mn-ffffff"]["dispatch_resolved"]["runtime"])
+            for issue_id in ("mn-track1", "mn-dream1", "mn-done00"):
+                self.assertNotIn("dispatch_resolved", by_id[issue_id])
+
     def test_state_cli_attaches_hash_current_presentation_cache_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = make_board(Path(tmp) / "project").resolve()

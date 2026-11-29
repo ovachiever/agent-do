@@ -107,7 +107,7 @@ Each line is a complete JSON object representing one issue.
 | `prompt` | String or null | No | Strict boards require repository-relative Markdown below `.handoff/` | Work-order file paired with this item |
 | `handoff_digest` | String or null | No | `sha256:<64 lowercase hex>` | Board-side binding for the canonical handoff with its binding field normalized |
 | `legacy_migration` | Object or null | No | Version 1 annotation written only by `migrate` | Historical admission disposition (`paired`, `history`, or `exempt`), migration time, prior pointer, and released legacy owner when applicable |
-| `dispatch` | Object or null | No | Non-empty `DispatchSpec` (`actor`, `runtime`, `tier`, `model`, `level`, `isolation`, `wave_hint`, `rationale`); omitted when unset | Optional per-ticket staffing intent and topological wave hint |
+| `dispatch` | Object or null | No | Non-empty `DispatchSpec` (`actor`, `intent`, `runtime`, `tier`, `model`, `level`, `isolation`, `wave_hint`, `rationale`); omitted when unset | Optional per-ticket staffing intent and topological wave hint |
 
 v1 rows carry none of the new optional fields (`type`, `track`, `source`,
 `prompt`, `handoff_digest`, `claim_token_hash`, `dispatch`); they deserialize as `type: item` and re-serialize unchanged (lazy
@@ -117,10 +117,11 @@ upgrade — the file is never rewritten just to add defaults).
 
 Items (and dispatchable tracks) may carry an optional `dispatch` object set at
 `manna create` or `manna update` time (individual flags `--actor`, `--runtime`,
-`--tier`, `--model`, `--level`, `--isolation`, `--wave-hint`, `--rationale`, or
+`--intent`, `--tier`, `--model`, `--level`, `--isolation`, `--wave-hint`, `--rationale`, or
 structured `--dispatch '<json>'` / `--clear-dispatch`):
 
 - `actor`: `builder` | `reviewer` | `operator`
+- `intent`: 1-64 ASCII `[a-z0-9_-]` characters, trimmed and normalized lowercase; `--dispatch-intent` aliases `--intent`, and `update --intent ""` clears it
 - `runtime`: `codex` | `claude` | `antigravity`
 - `tier`: `flagship` | `fast`
 - `model`: explicit model override string (1–200 chars, no control characters; takes precedence over `tier`)
@@ -154,11 +155,191 @@ runtimes:
     level: high
 ```
 
+Version 1 remains supported unchanged, including direct `flagship` / `fast`
+and nested `tiers` models. Version 2 adds a canonical `runtimes.<lab>.model`,
+an ordered `intents` map, and `defaults.intent`. Runtime model resolution uses
+`model` first, then the effective tier's model. Model identifiers are always
+configuration data, never hardcoded model names in the resolver.
+
+The canonical version 2 policy is:
+
+```yaml
+version: 2
+
+defaults:
+  intent: systems_math
+  isolation: worktree
+
+runtimes:
+  codex:
+    model: gpt-6-astra
+    level: xhigh
+    isolation: worktree
+  claude:
+    model: claude-fable-5-2
+    level: high
+    isolation: worktree
+  antigravity:
+    model: gemini-4-carbon
+    level: high
+    isolation: worktree
+
+intents:
+  audit:
+    runtime: codex
+    model: gpt-6-astra
+    level: max
+    isolation: worktree
+    description: Adversarial code/table verification, 1-ULP numerical proofs, security and authority gates
+    match_any:
+      - "[security]"
+      - "security:"
+      - authority
+      - adversarial
+      - "1-ulp"
+      - attest
+      - red-team
+      - keychain
+      - permission
+  design:
+    runtime: antigravity
+    model: gemini-4-carbon
+    level: high
+    isolation: worktree
+    description: Actual visual design, agent-do design rounds, layout/typography/color direction, screenshot pixel polish
+    match_any:
+      - "design:"
+      - "[design]"
+      - "design polish"
+      - dpt
+      - ballot
+      - typography
+      - palette
+      - visual
+      - screenshot
+      - midjourney
+  data_arch:
+    runtime: antigravity
+    model: gemini-4-carbon
+    level: high
+    isolation: worktree
+    description: Memory/storage/seed/columnar optimization, RAM and lookup latency cuts, cross-repo/schema refactoring, parser hardening, Markdown/reading clarity
+    match_any:
+      - compression
+      - columnar
+      - seed
+      - seeds
+      - shrink
+      - footprint
+      - memory
+      - latency
+      - lookup
+      - lookups
+      - "cross-repo"
+      - "cross-board"
+      - federation
+      - lineage
+      - markdown
+      - parser
+      - deserializ
+      - chaldean
+  feature:
+    runtime: claude
+    model: claude-fable-5-2
+    level: high
+    isolation: worktree
+    description: Multi-file product features, SwiftUI/React/TypeScript component and store wiring, cross-layer app workflows, specs and prose
+    match_any:
+      - "[ux]"
+      - "[roster]"
+      - "[board]"
+      - "[panes]"
+      - "[summary]"
+      - "[secondchair]"
+      - "[docs]"
+      - "roster:"
+      - "board:"
+      - "war plan"
+      - swiftui
+      - popover
+      - sidebar
+      - "menu bar"
+      - companion
+      - deai
+      - substack
+  systems_math:
+    runtime: codex
+    model: gpt-6-astra
+    level: xhigh
+    isolation: worktree
+    description: Localized mathematical/astronomical precision, Rust/Zig/SQLite/Git/tmux/SSH invariants, surgical shared-file diffs
+    match_any:
+      - rust
+      - zig
+      - sqlite
+      - tmux
+      - ssh
+      - ephemeris
+      - ketu
+      - dasha
+      - sidereal
+      - solstice
+      - lock
+      - invariant
+      - "state-machine"
+      - protocol
+      - daemon
+      - socket
+```
+
+Each intent requires `runtime`. Its optional `model`, `level`, and `isolation`
+inherit that runtime's defaults; `description` is explanatory and `match_any`
+contains cue words or phrases. `defaults.intent` must name a configured intent
+or the reserved human-only `operator` intent. Intent keys are normalized
+lowercase and must be unique after normalization. YAML declaration order wins
+equal scores; JSON consumers should use the resolved row rather than infer
+priority from JSON object order.
+
+Explicit dispatch metadata takes precedence. `dispatch.intent` seeds the lab,
+model, effort, and isolation. Explicit fields override that seed. An explicit
+runtime selects that lab's model, preventing a model from another lab from
+leaking into the selection. Intent effort and isolation remain in force until
+their own explicit flags override them. An explicit tier also resolves the model through
+the runtime configuration instead of the intent's model. An explicit model
+wins over both. Without a configured intent, built-in intent names select only
+a runtime (`audit` / `systems_math`: codex; `data_arch` / `design`: antigravity;
+`feature`: claude). They never invent a model identifier. Other valid intent
+identifiers without a configuration use the ordinary runtime defaults.
+
+On `show --json`, `list --json`, and `state --json`, un-annotated unfinished
+items and paired claimable tracks receive recommendations only when a valid
+policy with nonempty `intents` is present. Done items, dreams, and umbrella or
+waiting tracks stay un-annotated. Decision markers use the board's existing
+leading-tag rule. Decisions, titles beginning `field check:`, and titles
+containing `[field check]` resolve to `operator` before cue scoring, with no
+runtime, model, effort, or isolation.
+
+Each matched cue contributes 2 points in the title and 1 in the description,
+counted once per field regardless of repeated occurrences. Matching is ASCII
+case-insensitive. Single alphanumeric words require ASCII word boundaries
+(`seed` never matches `exceed`); a trailing `*` explicitly enables prefix
+matching (`deserializ*`). Phrases and punctuation cues match substrings. No
+positive score uses `defaults.intent` and its full configuration; no configured
+default means no recommendation. Read-time inference never writes board rows
+or changes claims, handoff seals, or lifecycle eligibility.
+
 `manna state --json` emits top-level `staffing` (`path`, `present`, `valid`,
-`error`, `defaults`, `runtimes`) and attaches `dispatch_resolved` (`actor`,
-`runtime`, `tier`, `model`, `model_source: explicit|staffing_yaml|unconfigured`,
-`level`, `isolation`, `wave_hint`, `rationale`) to every row carrying `dispatch`.
-Dreams are parked sparks and refuse `dispatch` metadata until converted.
+`error`, `defaults`, `runtimes`, `intents`). `defaults.default_intent` names the
+fallback intent; normalized runtimes expose `model` alongside the v1 tier
+fields, and normalized intents expose inherited model, effort, and isolation.
+`dispatch_resolved` contains `runtime`, `tier`, `model`,
+`model_source: explicit|staffing_yaml|unconfigured`, `level`, `isolation`,
+`wave_hint`, and `rationale`. An intent selection also includes `intent` and
+`intent_source: explicit|inferred|default`. `actor` is present only for authored
+`dispatch` blocks (default `builder`), never for inferred recommendations.
+Authored operator rows without harness fields remain human-only. Invalid YAML
+is reported through `staffing.valid: false` and `staffing.error`; automatic
+classification is disabled. Dreams refuse authored dispatch until converted.
 
 ### Workflow and handoff pairing
 

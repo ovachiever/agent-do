@@ -1206,10 +1206,14 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             })
         });
         let mut row = public_issue(issue)?;
-        if let Some(dispatch) = issue.dispatch.as_ref() {
+        if let Some(dispatch) = staffing.resolve_issue(
+            issue,
+            decision,
+            is_paired(issue) && !dispatch_waits && blockers.is_empty(),
+        ) {
             row.insert(
                 "dispatch_resolved".to_string(),
-                serde_json::to_value(staffing.resolve(dispatch))
+                serde_json::to_value(dispatch)
                     .map_err(|error| format!("failed to serialize resolved dispatch: {error}"))?,
             );
         }

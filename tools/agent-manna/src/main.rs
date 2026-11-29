@@ -2296,12 +2296,13 @@ fn cmd_list(
     };
 
     // Filter and map to summaries
-    let staffing = issues
+    let staffing = load_staffing_policy();
+    let markers = DEFAULT_DECISION_MARKERS
         .iter()
-        .any(|issue| issue.dispatch.is_some())
-        .then(load_staffing_policy);
+        .map(|marker| marker.to_string())
+        .collect::<Vec<_>>();
     let summaries: Vec<IssueSummary> = issues
-        .into_iter()
+        .iter()
         .filter(|i| filter.as_ref().is_none_or(|f| &i.status == f))
         .filter(|i| type_filter.is_none_or(|f| i.issue_type == f))
         .filter(|i| {
@@ -2310,11 +2311,8 @@ fn cmd_list(
                 .is_none_or(|f| i.track.as_ref() == Some(f))
         })
         .map(|i| {
-            let dispatch_resolved = i.dispatch.as_ref().and_then(|spec| {
-                staffing
-                    .as_ref()
-                    .map(|policy| policy.resolve(spec))
-            });
+            let dispatch_resolved = staffing.resolve_on_board(i, &issues, &markers);
+            let i = i.clone();
             IssueSummary {
                 gate: (i.issue_type == IssueType::Dream).then(|| DREAM_INERT_MARKER.to_string()),
                 updated: dated(i.updated_at),
@@ -2437,10 +2435,14 @@ fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) ->
                 .collect::<Vec<_>>(),
         )
     });
-    let dispatch_resolved = issue
-        .dispatch
-        .as_ref()
-        .map(|spec| load_staffing_policy().resolve(spec));
+    let dispatch_resolved = load_staffing_policy().resolve_on_board(
+        &issue,
+        &issues,
+        &DEFAULT_DECISION_MARKERS
+            .iter()
+            .map(|marker| marker.to_string())
+            .collect::<Vec<_>>(),
+    );
     let snapshot = manna_core::reports::ReportSnapshot::load(Path::new("."));
     let reports = manna_core::reports::summary(&snapshot, &issue);
     let report_detail = if report {

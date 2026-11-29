@@ -1,11 +1,12 @@
 //! Per-ticket dispatch staffing metadata and declarative `~/.agent-do/manna/staffing.yaml`
-//! tier-to-model resolution.
+//! intent and tier-to-model resolution.
 //!
-//! Tickets store intent (`actor`, `runtime`, `tier` or explicit `model` override,
+//! Tickets store authored choices (`actor`, `intent`, `runtime`, `tier` or explicit `model` override,
 //! `level`, `isolation`, `wave_hint`, `rationale`), never machine-resolved tier
 //! models. `~/.agent-do/manna/staffing.yaml` maps `(runtime, tier)` to current
 //! model identifiers at read time so Holy Board and Watchtower pre-select
-//! per-ticket models and launch waves without hardcoded model rot.
+//! per-ticket models and launch waves without hardcoded model rot. Un-annotated
+//! actionable work may receive deterministic, read-only intent recommendations.
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,6 +15,8 @@ use std::str::FromStr;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::issue::{Issue, IssueStatus, IssueType};
 
 const STAFFING_VERSION: u32 = 1;
 const MAX_MODEL_LEN: usize = 200;
@@ -210,6 +213,8 @@ impl FromStr for DispatchIsolation {
 #[serde(deny_unknown_fields)]
 pub struct DispatchSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<DispatchActor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<DispatchRuntime>,
@@ -229,7 +234,8 @@ pub struct DispatchSpec {
 
 impl DispatchSpec {
     pub fn is_empty(&self) -> bool {
-        self.actor.is_none()
+        self.intent.is_none()
+            && self.actor.is_none()
             && self.runtime.is_none()
             && self.tier.is_none()
             && self.model.is_none()
@@ -242,6 +248,7 @@ impl DispatchSpec {
     /// Normalize string whitespace and collapse an all-empty block to `None` so
     /// clearing the last remaining field never leaves `"dispatch":{}` on disk.
     pub fn into_normalized(mut self) -> Option<Self> {
+        self.intent = self.intent.map(|value| value.trim().to_ascii_lowercase());
         self.model = self
             .model
             .map(|value| value.trim().to_string())
@@ -254,6 +261,9 @@ impl DispatchSpec {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(intent) = self.intent.as_deref() {
+            validate_intent_identifier(intent)?;
+        }
         if self.is_empty() {
             return Err(
                 "dispatch block cannot be empty; omit dispatch or specify at least one field"
@@ -283,6 +293,18 @@ impl DispatchSpec {
     }
 }
 
+fn validate_intent_identifier(value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || b"_-".contains(&ch))
+    {
+        return Err("dispatch intent must be 1-64 ASCII characters [a-z0-9_-]".to_string());
+    }
+    Ok(())
+}
+
 fn validate_model_identifier(value: &str, field: &str) -> Result<(), String> {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -303,7 +325,9 @@ fn validate_model_identifier(value: &str, field: &str) -> Result<(), String> {
 fn parse_structured_dispatch(raw: &str) -> Result<DispatchSpec, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("Invalid --dispatch payload: expected a non-empty JSON or YAML mapping".to_string());
+        return Err(
+            "Invalid --dispatch payload: expected a non-empty JSON or YAML mapping".to_string(),
+        );
     }
     // Accept JSON first, then YAML mapping syntax; require an object/mapping so
     // scalars like `--dispatch flagship` fail loudly instead of misparsing.
@@ -341,6 +365,9 @@ fn parse_wave_hint_positive(raw: &str) -> Result<u32, String> {
 /// CLI flags for setting `dispatch` at `manna create` time.
 #[derive(Args, Debug, Clone, Default)]
 pub struct CreateDispatchArgs {
+    /// Staffing intent resolved via ~/.agent-do/manna/staffing.yaml
+    #[arg(long, alias = "dispatch-intent", value_name = "INTENT")]
+    pub intent: Option<String>,
     /// Structured dispatch staffing block as JSON or YAML object
     #[arg(long, value_name = "JSON")]
     pub dispatch: Option<String>,
@@ -380,7 +407,8 @@ pub struct CreateDispatchArgs {
 
 impl CreateDispatchArgs {
     pub fn has_any(&self) -> bool {
-        self.dispatch.is_some()
+        self.intent.is_some()
+            || self.dispatch.is_some()
             || self.actor.is_some()
             || self.runtime.is_some()
             || self.tier.is_some()
@@ -399,6 +427,9 @@ impl CreateDispatchArgs {
             Some(raw) => parse_structured_dispatch(raw)?,
             None => DispatchSpec::default(),
         };
+        if let Some(intent) = &self.intent {
+            spec.intent = Some(intent.clone());
+        }
         if let Some(actor) = self.actor.as_deref() {
             spec.actor = Some(actor.parse::<DispatchActor>()?);
         }
@@ -439,6 +470,9 @@ impl CreateDispatchArgs {
 /// CLI flags for mutating or clearing `dispatch` at `manna update` time.
 #[derive(Args, Debug, Clone, Default)]
 pub struct UpdateDispatchArgs {
+    /// Staffing intent (empty string clears it)
+    #[arg(long, alias = "dispatch-intent", value_name = "INTENT")]
+    pub intent: Option<String>,
     /// Replace dispatch block from JSON/YAML object (empty string or 'null' clears it)
     #[arg(long, value_name = "JSON")]
     pub dispatch: Option<String>,
@@ -447,6 +481,7 @@ pub struct UpdateDispatchArgs {
     #[arg(
         long = "clear-dispatch",
         conflicts_with_all = [
+            "intent",
             "dispatch",
             "actor",
             "runtime",
@@ -496,6 +531,7 @@ pub struct UpdateDispatchArgs {
 impl UpdateDispatchArgs {
     pub fn has_any(&self) -> bool {
         self.clear_dispatch
+            || self.intent.is_some()
             || self.dispatch.is_some()
             || self.actor.is_some()
             || self.runtime.is_some()
@@ -521,6 +557,7 @@ impl UpdateDispatchArgs {
             }
         }
         [
+            self.intent.as_deref(),
             self.actor.as_deref(),
             self.runtime.as_deref(),
             self.tier.as_deref(),
@@ -554,6 +591,10 @@ impl UpdateDispatchArgs {
             }
             None => existing.cloned().unwrap_or_default(),
         };
+
+        if let Some(intent) = &self.intent {
+            spec.intent = (!intent.trim().is_empty()).then(|| intent.clone());
+        }
 
         if let Some(actor) = self.actor.as_deref() {
             spec.actor = if actor.trim().is_empty() {
@@ -635,10 +676,23 @@ pub enum ModelSource {
     Unconfigured,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentSource {
+    Explicit,
+    Inferred,
+    Default,
+}
+
 /// Effective staffing resolved for one ticket against `~/.agent-do/manna/staffing.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedDispatch {
-    pub actor: DispatchActor,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<DispatchActor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intent_source: Option<IntentSource>,
     pub runtime: Option<DispatchRuntime>,
     pub tier: Option<DispatchTier>,
     pub model: Option<String>,
@@ -652,6 +706,8 @@ pub struct ResolvedDispatch {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaffingDefaultsConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<DispatchRuntime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -674,6 +730,8 @@ pub struct RuntimeTierModels {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeStaffingConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flagship: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -704,7 +762,9 @@ impl RuntimeStaffingConfig {
     fn resolved_flagship(&self) -> Result<Option<String>, String> {
         merge_tier_model(
             self.flagship.as_deref(),
-            self.tiers.as_ref().and_then(|tiers| tiers.flagship.as_deref()),
+            self.tiers
+                .as_ref()
+                .and_then(|tiers| tiers.flagship.as_deref()),
             "flagship",
         )
     }
@@ -758,10 +818,86 @@ pub struct StaffingConfigFile {
     pub defaults: StaffingDefaultsConfig,
     #[serde(default)]
     pub runtimes: RuntimeStaffingMap,
+    #[serde(default)]
+    pub intents: StaffingIntents,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IntentStaffingConfig {
+    pub runtime: DispatchRuntime,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub level: Option<DispatchLevel>,
+    #[serde(default)]
+    pub isolation: Option<DispatchIsolation>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub match_any: Vec<String>,
+}
+
+/// YAML declaration order is the tie breaker. Keep it even when serde_json's
+/// object representation sorts keys; never classify from the JSON snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaffingIntents(Vec<(String, IntentStaffingConfig)>);
+
+impl Serialize for StaffingIntents {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, value) in &self.0 {
+            map.serialize_entry(key, value)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for StaffingIntents {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct IntentsVisitor;
+        impl<'de> serde::de::Visitor<'de> for IntentsVisitor {
+            type Value = StaffingIntents;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("an ordered mapping of staffing intents")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut intents = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, IntentStaffingConfig>()? {
+                    let key = key.trim().to_ascii_lowercase();
+                    validate_intent_identifier(&key).map_err(serde::de::Error::custom)?;
+                    if intents.iter().any(|(name, _)| name == &key) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate staffing intent '{key}'"
+                        )));
+                    }
+                    intents.push((key, value));
+                }
+                Ok(StaffingIntents(intents))
+            }
+        }
+        deserializer.deserialize_map(IntentsVisitor)
+    }
+}
+
+impl StaffingIntents {
+    fn get(&self, name: &str) -> Option<&IntentStaffingConfig> {
+        self.0
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, config)| config)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NormalizedRuntimeStaffing {
+    pub model: Option<String>,
     pub flagship: Option<String>,
     pub fast: Option<String>,
     pub tier: DispatchTier,
@@ -770,6 +906,10 @@ pub struct NormalizedRuntimeStaffing {
 }
 
 impl NormalizedRuntimeStaffing {
+    pub fn default_model(&self, tier: DispatchTier) -> Option<&str> {
+        self.model.as_deref().or_else(|| self.model_for(tier))
+    }
+
     pub fn model_for(&self, tier: DispatchTier) -> Option<&str> {
         match tier {
             DispatchTier::Flagship => self.flagship.as_deref(),
@@ -780,6 +920,7 @@ impl NormalizedRuntimeStaffing {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NormalizedStaffingDefaults {
+    pub default_intent: Option<String>,
     pub runtime: DispatchRuntime,
     pub tier: DispatchTier,
     pub model: Option<String>,
@@ -820,6 +961,7 @@ pub struct StaffingPolicy {
     pub error: Option<String>,
     pub defaults: NormalizedStaffingDefaults,
     pub runtimes: NormalizedRuntimes,
+    pub intents: StaffingIntents,
 }
 
 impl Default for StaffingPolicy {
@@ -829,17 +971,13 @@ impl Default for StaffingPolicy {
 }
 
 impl StaffingPolicy {
-    fn fallback(
-        path: Option<PathBuf>,
-        present: bool,
-        valid: bool,
-        error: Option<String>,
-    ) -> Self {
+    fn fallback(path: Option<PathBuf>, present: bool, valid: bool, error: Option<String>) -> Self {
         let default_runtime = DispatchRuntime::Codex;
         let default_tier = DispatchTier::Flagship;
         let default_level = DispatchLevel::Max;
         let default_isolation = DispatchIsolation::Worktree;
         let empty_runtime = NormalizedRuntimeStaffing {
+            model: None,
             flagship: None,
             fast: None,
             tier: default_tier,
@@ -852,6 +990,7 @@ impl StaffingPolicy {
             valid,
             error,
             defaults: NormalizedStaffingDefaults {
+                default_intent: None,
                 runtime: default_runtime,
                 tier: default_tier,
                 model: None,
@@ -864,15 +1003,30 @@ impl StaffingPolicy {
                 claude: empty_runtime.clone(),
                 antigravity: empty_runtime,
             },
+            intents: StaffingIntents::default(),
         }
     }
 
-    fn from_config(path: Option<PathBuf>, config: StaffingConfigFile) -> Result<Self, String> {
-        if config.version != STAFFING_VERSION {
+    fn from_config(path: Option<PathBuf>, mut config: StaffingConfigFile) -> Result<Self, String> {
+        if !matches!(config.version, 1 | 2) {
             return Err(format!(
-                "unsupported staffing.yaml version {} (expected {})",
-                config.version, STAFFING_VERSION
+                "unsupported staffing.yaml version {} (expected 1 or 2)",
+                config.version
             ));
+        }
+
+        let default_intent = config
+            .defaults
+            .intent
+            .as_ref()
+            .map(|value| value.trim().to_ascii_lowercase());
+        if let Some(name) = default_intent.as_deref() {
+            validate_intent_identifier(name)?;
+            if name != "operator" && config.intents.get(name).is_none() {
+                return Err(format!(
+                    "staffing.yaml defaults.intent '{name}' is not configured"
+                ));
+            }
         }
 
         let base_runtime = config.defaults.runtime.unwrap_or(DispatchRuntime::Codex);
@@ -887,6 +1041,7 @@ impl StaffingPolicy {
             |entry: Option<&RuntimeStaffingConfig>| -> Result<NormalizedRuntimeStaffing, String> {
                 match entry {
                     Some(cfg) => Ok(NormalizedRuntimeStaffing {
+                        model: normalized_model(cfg.model.as_deref())?,
                         flagship: cfg.resolved_flagship()?,
                         fast: cfg.resolved_fast()?,
                         tier: cfg.tier.unwrap_or(base_tier),
@@ -894,6 +1049,7 @@ impl StaffingPolicy {
                         isolation: cfg.isolation.unwrap_or(base_isolation),
                     }),
                     None => Ok(NormalizedRuntimeStaffing {
+                        model: None,
                         flagship: None,
                         fast: None,
                         tier: base_tier,
@@ -909,13 +1065,26 @@ impl StaffingPolicy {
             antigravity: normalize_runtime(config.runtimes.antigravity.as_ref())?,
         };
 
+        for (_, intent) in &mut config.intents.0 {
+            let runtime = runtimes.get(intent.runtime);
+            intent.model = normalized_model(intent.model.as_deref())?
+                .or_else(|| runtime.default_model(runtime.tier).map(str::to_string));
+            intent.level = Some(intent.level.unwrap_or(runtime.level));
+            intent.isolation = Some(intent.isolation.unwrap_or(runtime.isolation));
+            intent.match_any = intent
+                .match_any
+                .iter()
+                .map(|cue| cue.trim().to_ascii_lowercase())
+                .filter(|cue| !cue.is_empty())
+                .collect();
+        }
+
         let default_rt = runtimes.get(base_runtime);
         let effective_default_tier = config.defaults.tier.unwrap_or(default_rt.tier);
         let effective_default_level = config.defaults.level.unwrap_or(default_rt.level);
-        let effective_default_isolation =
-            config.defaults.isolation.unwrap_or(default_rt.isolation);
+        let effective_default_isolation = config.defaults.isolation.unwrap_or(default_rt.isolation);
         let default_model = default_rt
-            .model_for(effective_default_tier)
+            .default_model(effective_default_tier)
             .map(str::to_string);
         let model_source = if default_model.is_some() {
             ModelSource::StaffingYaml
@@ -929,6 +1098,7 @@ impl StaffingPolicy {
             valid: true,
             error: None,
             defaults: NormalizedStaffingDefaults {
+                default_intent,
                 runtime: base_runtime,
                 tier: effective_default_tier,
                 model: default_model,
@@ -937,60 +1107,69 @@ impl StaffingPolicy {
                 isolation: effective_default_isolation,
             },
             runtimes,
+            intents: config.intents,
         })
     }
 
-    /// Resolve a ticket's `DispatchSpec` against `~/.agent-do/manna/staffing.yaml`.
+    /// Resolve authored fields without persisting machine-local recommendations.
     pub fn resolve(&self, dispatch: &DispatchSpec) -> ResolvedDispatch {
-        let actor = dispatch.actor.unwrap_or(DispatchActor::Builder);
-
-        // Operator rows represent human actions (decisions, field checks) and do
-        // not fabricate a worker harness unless explicitly specified on the row.
-        if actor == DispatchActor::Operator
-            && dispatch.runtime.is_none()
-            && dispatch.tier.is_none()
-            && dispatch.model.is_none()
-            && dispatch.level.is_none()
-            && dispatch.isolation.is_none()
+        let actor = Some(dispatch.actor.unwrap_or(DispatchActor::Builder));
+        let intent = dispatch.intent.as_deref();
+        let has_harness = dispatch.runtime.is_some()
+            || dispatch.tier.is_some()
+            || dispatch.model.is_some()
+            || dispatch.level.is_some()
+            || dispatch.isolation.is_some();
+        if !has_harness
+            && ((actor == Some(DispatchActor::Operator) && intent.is_none())
+                || intent == Some("operator"))
         {
-            return ResolvedDispatch {
-                actor,
-                runtime: None,
-                tier: None,
-                model: None,
-                model_source: None,
-                level: None,
-                isolation: None,
-                wave_hint: dispatch.wave_hint,
-                rationale: dispatch.rationale.clone(),
-            };
+            return Self::operator(actor, IntentSource::Explicit, dispatch);
         }
 
-        let runtime = dispatch.runtime.unwrap_or(self.defaults.runtime);
+        let seed = intent.and_then(|name| self.intents.get(name));
+        let runtime = dispatch
+            .runtime
+            .or_else(|| seed.map(|cfg| cfg.runtime))
+            .or_else(|| intent.and_then(builtin_intent_runtime))
+            .unwrap_or(self.defaults.runtime);
         let rt_cfg = self.runtimes.get(runtime);
-        let level = dispatch.level.unwrap_or(rt_cfg.level);
-        let isolation = dispatch.isolation.unwrap_or(rt_cfg.isolation);
-
-        let (tier, model, model_source) = if let Some(explicit_model) = dispatch.model.as_ref() {
+        // A runtime override resets model selection to that lab. Other seeded
+        // intent fields remain in force unless their own explicit flag wins.
+        let level = dispatch
+            .level
+            .or_else(|| seed.and_then(|cfg| cfg.level))
+            .unwrap_or(rt_cfg.level);
+        let isolation = dispatch
+            .isolation
+            .or_else(|| seed.and_then(|cfg| cfg.isolation))
+            .unwrap_or(rt_cfg.isolation);
+        let effective_tier = dispatch.tier.unwrap_or(rt_cfg.tier);
+        let (tier, model, model_source) = if let Some(model) = &dispatch.model {
             (
                 dispatch.tier,
-                Some(explicit_model.clone()),
+                Some(model.clone()),
                 Some(ModelSource::Explicit),
             )
         } else {
-            let effective_tier = dispatch.tier.unwrap_or(rt_cfg.tier);
-            match rt_cfg.model_for(effective_tier) {
-                Some(configured) => (
-                    Some(effective_tier),
-                    Some(configured.to_string()),
-                    Some(ModelSource::StaffingYaml),
-                ),
-                None => (Some(effective_tier), None, Some(ModelSource::Unconfigured)),
-            }
+            let configured = seed
+                .filter(|_| dispatch.runtime.is_none() && dispatch.tier.is_none())
+                .and_then(|cfg| cfg.model.as_deref())
+                .or_else(|| rt_cfg.default_model(effective_tier));
+            (
+                Some(effective_tier),
+                configured.map(str::to_string),
+                Some(if configured.is_some() {
+                    ModelSource::StaffingYaml
+                } else {
+                    ModelSource::Unconfigured
+                }),
+            )
         };
-
         ResolvedDispatch {
             actor,
+            intent: dispatch.intent.clone(),
+            intent_source: intent.map(|_| IntentSource::Explicit),
             runtime: Some(runtime),
             tier,
             model,
@@ -1002,12 +1181,160 @@ impl StaffingPolicy {
         }
     }
 
+    fn operator(
+        actor: Option<DispatchActor>,
+        source: IntentSource,
+        dispatch: &DispatchSpec,
+    ) -> ResolvedDispatch {
+        ResolvedDispatch {
+            actor,
+            intent: Some("operator".to_string()),
+            intent_source: Some(source),
+            runtime: None,
+            tier: None,
+            model: None,
+            model_source: None,
+            level: None,
+            isolation: None,
+            wave_hint: dispatch.wave_hint,
+            rationale: dispatch.rationale.clone(),
+        }
+    }
+
     pub fn resolve_optional(&self, dispatch: Option<&DispatchSpec>) -> Option<ResolvedDispatch> {
         dispatch.map(|spec| self.resolve(spec))
     }
 
+    /// Shared read-time policy for show/list/state. State already derives the
+    /// decision and track eligibility, so it passes those facts directly.
+    pub fn resolve_issue(
+        &self,
+        issue: &Issue,
+        decision: bool,
+        claimable_track: bool,
+    ) -> Option<ResolvedDispatch> {
+        if let Some(dispatch) = &issue.dispatch {
+            return Some(self.resolve(dispatch));
+        }
+        if issue.status == IssueStatus::Done
+            || !(issue.issue_type == IssueType::Item
+                || (issue.issue_type == IssueType::Track && claimable_track))
+            || !self.present
+            || !self.valid
+            || self.intents.0.is_empty()
+        {
+            return None;
+        }
+        let title = issue.title.trim().to_ascii_lowercase();
+        if decision || title.starts_with("field check:") || title.contains("[field check]") {
+            return Some(Self::operator(
+                None,
+                IntentSource::Inferred,
+                &DispatchSpec::default(),
+            ));
+        }
+        let description = issue
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut best = None;
+        let mut best_score = 0;
+        for (name, config) in &self.intents.0 {
+            let score: usize = config
+                .match_any
+                .iter()
+                .map(|cue| {
+                    2 * usize::from(matches_cue(&title, cue))
+                        + usize::from(matches_cue(&description, cue))
+                })
+                .sum();
+            // Strict > keeps the first declared intent on equal scores.
+            if score > best_score {
+                best_score = score;
+                best = Some(name);
+            }
+        }
+        let (intent, source) = match best {
+            Some(name) => (name, IntentSource::Inferred),
+            None => (
+                self.defaults.default_intent.as_ref()?,
+                IntentSource::Default,
+            ),
+        };
+        let mut resolved = self.resolve(&DispatchSpec {
+            intent: Some(intent.clone()),
+            ..DispatchSpec::default()
+        });
+        // This is a recommendation, never authored actor metadata. The serve
+        // public contract forbids actor anywhere on an un-annotated board.
+        resolved.actor = None;
+        resolved.intent_source = Some(source);
+        Some(resolved)
+    }
+
+    pub fn resolve_on_board(
+        &self,
+        issue: &Issue,
+        issues: &[Issue],
+        markers: &[String],
+    ) -> Option<ResolvedDispatch> {
+        let claimable_track = crate::track::is_dispatchable_track(issue) && {
+            let children = crate::track::track_children(issues, issue, &[], markers);
+            (children.next.is_some() || (children.total > 0 && children.open == 0))
+                && issue.blocked_by.iter().all(|id| {
+                    issues
+                        .iter()
+                        .any(|row| &row.id == id && row.status == IssueStatus::Done)
+                })
+        };
+        self.resolve_issue(
+            issue,
+            crate::state::is_decision(&issue.title, markers),
+            claimable_track,
+        )
+    }
+
     pub fn snapshot_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+}
+
+fn normalized_model(value: Option<&str>) -> Result<Option<String>, String> {
+    value
+        .map(|value| {
+            validate_model_identifier(value, "staffing.yaml model")?;
+            Ok(value.trim().to_string())
+        })
+        .transpose()
+}
+
+fn builtin_intent_runtime(intent: &str) -> Option<DispatchRuntime> {
+    match intent {
+        "audit" | "systems_math" => Some(DispatchRuntime::Codex),
+        "data_arch" | "design" => Some(DispatchRuntime::Antigravity),
+        "feature" => Some(DispatchRuntime::Claude),
+        _ => None,
+    }
+}
+
+fn matches_cue(text: &str, cue: &str) -> bool {
+    if cue.is_empty() {
+        return false;
+    }
+    if let Some(stem) = cue
+        .strip_suffix('*')
+        .filter(|stem| !stem.is_empty() && stem.bytes().all(|ch| ch.is_ascii_alphanumeric()))
+    {
+        return text
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| word.starts_with(stem));
+    }
+    if cue.bytes().all(|ch| ch.is_ascii_alphanumeric()) {
+        text.split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|word| word == cue)
+    } else {
+        text.contains(cue)
     }
 }
 
@@ -1055,6 +1382,7 @@ pub fn load_staffing_policy_from_path(path: Option<PathBuf>) -> StaffingPolicy {
                 version: STAFFING_VERSION,
                 defaults: StaffingDefaultsConfig::default(),
                 runtimes: RuntimeStaffingMap::default(),
+                intents: StaffingIntents::default(),
             },
         )
         .unwrap_or_else(|error| StaffingPolicy::fallback(Some(path), true, false, Some(error)));
@@ -1078,6 +1406,124 @@ pub fn load_staffing_policy_from_path(path: Option<PathBuf>) -> StaffingPolicy {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn policy(yaml: &str) -> StaffingPolicy {
+        StaffingPolicy::from_config(None, serde_yaml::from_str(yaml).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn v2_normalizes_intents_and_resolves_defaults_and_manual_tiers() {
+        let config = policy(
+            r#"
+version: 2
+defaults: {intent: zeta}
+runtimes:
+  claude: {model: runtime-claude, level: high, isolation: checkout}
+  codex: {flagship: tier-codex, fast: fast-codex, level: xhigh}
+intents:
+  zeta: {runtime: claude, match_any: [" Seed ", "deserializ*"]}
+  alpha: {runtime: codex, model: intent-codex, level: max}
+"#,
+        );
+        assert_eq!(config.intents.0[0].0, "zeta");
+        let normalized = config.snapshot_value();
+        assert_eq!(normalized["intents"]["zeta"]["model"], "runtime-claude");
+        assert_eq!(normalized["intents"]["zeta"]["level"], "high");
+        assert_eq!(normalized["intents"]["zeta"]["isolation"], "checkout");
+        let row = Issue::new("mn-aaaaaa".into(), "Unmatched work".into()).unwrap();
+        let resolved = config.resolve_issue(&row, false, false).unwrap();
+        assert_eq!(resolved.intent_source, Some(IntentSource::Default));
+        assert_eq!(resolved.runtime, Some(DispatchRuntime::Claude));
+        assert_eq!(resolved.model.as_deref(), Some("runtime-claude"));
+        assert_eq!(resolved.isolation, Some(DispatchIsolation::Checkout));
+        let resolved = config.resolve(&DispatchSpec {
+            intent: Some("alpha".into()),
+            tier: Some(DispatchTier::Fast),
+            ..DispatchSpec::default()
+        });
+        assert_eq!(resolved.model.as_deref(), Some("fast-codex"));
+        assert_eq!(resolved.level, Some(DispatchLevel::Max));
+        let cfg = policy(
+            "version: 2\nruntimes:\n  codex: {model: canonical, flagship: old, fast: fast}\n",
+        );
+        assert_eq!(
+            cfg.resolve(&DispatchSpec::default()).model.as_deref(),
+            Some("canonical")
+        );
+    }
+
+    #[test]
+    fn v2_order_is_declaration_order_and_cues_are_bounded() {
+        for (text, cue, expected) in [
+            ("seed file", "seed", true),
+            ("seeds", "seed", false),
+            ("exceed", "seed", false),
+            ("reseed", "seed", false),
+            ("seeds", "seed*", true),
+            ("reseed", "seed*", false),
+            ("deserialization", "deserializ*", true),
+            ("deserialize", "deserializ", false),
+            ("[security] boundary", "[security]", true),
+            ("a cross-repo change", "cross-repo", true),
+            ("menu bar window", "menu bar", true),
+            ("rust", "", false),
+        ] {
+            assert_eq!(matches_cue(text, cue), expected, "{text} / {cue}");
+        }
+        let cfg = policy(
+            r#"
+version: 2
+intents:
+  zeta: {runtime: claude, match_any: [seed]}
+  alpha: {runtime: codex, match_any: [seed]}
+"#,
+        );
+        let row = Issue::new("mn-aaaaaa".into(), "Seed file".into()).unwrap();
+        assert_eq!(
+            cfg.resolve_issue(&row, false, false)
+                .unwrap()
+                .intent
+                .as_deref(),
+            Some("zeta")
+        );
+        let no_match = Issue::new("mn-aaaaaa".into(), "Unmatched".into()).unwrap();
+        assert!(cfg.resolve_issue(&no_match, false, false).is_none());
+        let human = policy(
+            "version: 2\ndefaults: {intent: operator}\nintents:\n  zeta: {runtime: claude}\n",
+        );
+        let resolved = human.resolve_issue(&no_match, false, false).unwrap();
+        assert_eq!(resolved.intent.as_deref(), Some("operator"));
+        assert_eq!(resolved.intent_source, Some(IntentSource::Default));
+        assert!(resolved.runtime.is_none());
+        assert!(resolved.actor.is_none());
+    }
+
+    #[test]
+    fn v2_invalid_policies_fail_closed() {
+        for yaml in [
+            "version: 2\ndefaults: {intent: missing}\n",
+            "version: 2\nintents:\n  bad.key: {runtime: codex}\n",
+            "version: 2\nintents:\n  audit: {runtime: codex}\n  AUDIT: {runtime: claude}\n",
+            "version: 2\nintents:\n  audit: {runtime: unknown}\n",
+            "version: 2\nintents:\n  audit: {runtime: codex, model: ''}\n",
+            "version: 2\nruntimes:\n  codex: {model: ''}\n",
+            "version: 2\nintents:\n  audit: {runtime: codex, typo: true}\n",
+        ] {
+            let temp = TempDir::new().unwrap();
+            let path = temp.path().join("staffing.yaml");
+            fs::write(&path, yaml).unwrap();
+            let cfg = load_staffing_policy_from_path(Some(path));
+            assert!(!cfg.valid, "{yaml}");
+            assert!(cfg.error.is_some());
+            assert!(cfg
+                .resolve_issue(
+                    &Issue::new("mn-aaaaaa".into(), "[SECURITY] audit".into()).unwrap(),
+                    false,
+                    false
+                )
+                .is_none());
+        }
+    }
 
     #[test]
     fn cli_parsers_accept_canonical_values_and_reject_typos() {
@@ -1193,7 +1639,7 @@ runtimes:
             ..DispatchSpec::default()
         };
         let resolved = policy.resolve(&claude_fast);
-        assert_eq!(resolved.actor, DispatchActor::Builder);
+        assert_eq!(resolved.actor, Some(DispatchActor::Builder));
         assert_eq!(resolved.runtime, Some(DispatchRuntime::Claude));
         assert_eq!(resolved.tier, Some(DispatchTier::Fast));
         assert_eq!(resolved.model.as_deref(), Some("claude-sonnet-5"));
@@ -1211,8 +1657,11 @@ runtimes:
             ..DispatchSpec::default()
         };
         let resolved_explicit = policy.resolve(&explicit);
-        assert_eq!(resolved_explicit.actor, DispatchActor::Reviewer);
-        assert_eq!(resolved_explicit.runtime, Some(DispatchRuntime::Antigravity));
+        assert_eq!(resolved_explicit.actor, Some(DispatchActor::Reviewer));
+        assert_eq!(
+            resolved_explicit.runtime,
+            Some(DispatchRuntime::Antigravity)
+        );
         assert_eq!(resolved_explicit.tier, None);
         assert_eq!(
             resolved_explicit.model.as_deref(),
@@ -1220,7 +1669,10 @@ runtimes:
         );
         assert_eq!(resolved_explicit.model_source, Some(ModelSource::Explicit));
         assert_eq!(resolved_explicit.level, Some(DispatchLevel::High));
-        assert_eq!(resolved_explicit.isolation, Some(DispatchIsolation::Checkout));
+        assert_eq!(
+            resolved_explicit.isolation,
+            Some(DispatchIsolation::Checkout)
+        );
 
         // Operator ticket without worker fields stays human-only.
         let operator = DispatchSpec {
@@ -1229,7 +1681,7 @@ runtimes:
             ..DispatchSpec::default()
         };
         let resolved_op = policy.resolve(&operator);
-        assert_eq!(resolved_op.actor, DispatchActor::Operator);
+        assert_eq!(resolved_op.actor, Some(DispatchActor::Operator));
         assert_eq!(resolved_op.runtime, None);
         assert_eq!(resolved_op.model, None);
         assert_eq!(resolved_op.isolation, None);
