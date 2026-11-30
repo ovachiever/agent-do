@@ -6,21 +6,20 @@ version: 1
 roles:
   fast:
     chain:
-      - anthropic/claude-haiku-4-5-20251001
-      - openai/gpt-5.6-luna
-      - anthropic/claude-sonnet-5
+      - openrouter/openai/gpt-6.1-terra
+      - google/gemini-3.5-flash-lite
+      - anthropic/claude-haiku-5-5
     env: AGENT_DO_MODEL_FAST
     generation:
-      effort: low
-      thinking: adaptive
+      effort: none
   vision:
     chain:
+      - google/gemini-4-neon
       - anthropic/claude-sonnet-5
       - openai/gpt-5.6-terra
-      - anthropic/claude-haiku-4-5-20251001
     env: AGENT_DO_MODEL_VISION
     generation:
-      effort: medium
+      effort: high
       thinking: adaptive
   deep:
     chain:
@@ -157,6 +156,68 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
     docs: https://developers.openai.com/api/docs/models/gpt-5.6-luna
+  openrouter/openai/gpt-6.1-terra:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-11-30.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  google/gemini-4-neon:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon on 2026-11-30.
+    provider: google
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high, xhigh]
+  google/gemini-3.5-flash-lite:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite on 2026-11-30.
+    provider: google
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+  anthropic/claude-haiku-5-5:
+    # Read from GET /v1/models/claude-haiku-5-5 on 2026-11-30.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          adaptive: {supported: true}
+          disabled: {supported: true}
+          enabled: {supported: false}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: true}
+        max: {supported: true}
 
 # Published ceilings that are not per-model: API page limits, quotas, caps.
 # Read them with `agent-do harness quantity lookup <provider>.<subject>.<name>`
@@ -174,9 +235,18 @@ limits:
       unit: records
       source: 'https://platform.claude.com/docs/en/api/models-list — limit: defaults to 20, ranges from 1 to 1000'
       verified: '2026-08-03'
+  google/models_list:
+    provider: google
+    page_limit:
+      value: 1000
+      unit: records
+      source: 'https://ai.google.dev/api/models#method:-models.list — pageSize maximum is 1000'
+      verified: '2026-11-30'
 
 retired:
   anthropic:
     - claude-3-sonnet-20240229
     - claude-sonnet-4-20250514
   openai: []
+  openrouter: []
+  google: []

@@ -25,6 +25,8 @@ VALID_ROLES = ("fast", "vision", "deep")
 PROVIDER_KEYS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "google": "GOOGLE_API_KEY",
 }
 PROVIDER_TIMEOUT_SECONDS = 15
 
@@ -108,7 +110,9 @@ def _candidate_refs(role: str, config: dict[str, Any]) -> list[tuple[str, str]]:
     roles = config.get("roles") or {}
     role_config = roles.get(role) if isinstance(roles, dict) else None
     if not isinstance(role_config, dict):
-        raise ModelConfigError(f"unknown model role '{role}'; expected one of: {', '.join(VALID_ROLES)}")
+        raise ModelConfigError(
+            f"unknown model role '{role}'; expected one of: {', '.join(VALID_ROLES)}"
+        )
 
     candidates: list[str] = []
     env_name = str(role_config.get("env") or "").strip()
@@ -151,7 +155,9 @@ def candidates(role: str) -> list[dict[str, Any]]:
 
 def resolve(role: str) -> dict[str, Any]:
     if role not in VALID_ROLES:
-        raise ModelConfigError(f"unknown model role '{role}'; expected one of: {', '.join(VALID_ROLES)}")
+        raise ModelConfigError(
+            f"unknown model role '{role}'; expected one of: {', '.join(VALID_ROLES)}"
+        )
     available = candidates(role)
     if available:
         return available[0]
@@ -160,7 +166,9 @@ def resolve(role: str) -> dict[str, Any]:
     )
 
 
-def generation_params(model: str, provider: str = "anthropic", role: str | None = None) -> dict[str, Any]:
+def generation_params(
+    model: str, provider: str = "anthropic", role: str | None = None
+) -> dict[str, Any]:
     """Map role-level generation policy onto one model's advertised capabilities."""
     config = load_config()
     record = model_record(config, provider, model)
@@ -181,24 +189,61 @@ def generation_params(model: str, provider: str = "anthropic", role: str | None 
     thinking = policy.get("thinking")
     if provider == "anthropic":
         thinking_caps = capabilities.get("thinking") or {}
-        thinking_types = thinking_caps.get("types") if isinstance(thinking_caps, dict) else {}
-        selected_thinking = thinking_types.get(thinking) if isinstance(thinking_types, dict) and thinking else None
-        if isinstance(selected_thinking, dict) and selected_thinking.get("supported") is True:
+        thinking_types = (
+            thinking_caps.get("types") if isinstance(thinking_caps, dict) else {}
+        )
+        selected_thinking = (
+            thinking_types.get(thinking)
+            if isinstance(thinking_types, dict) and thinking
+            else None
+        )
+        if (
+            isinstance(selected_thinking, dict)
+            and selected_thinking.get("supported") is True
+        ):
             params["thinking"] = {"type": thinking, "display": "omitted"}
 
         effort_caps = capabilities.get("effort") or {}
-        selected_effort = effort_caps.get(effort) if isinstance(effort_caps, dict) and effort else None
-        if effort_caps.get("supported") is True and (
-            selected_effort is None or not isinstance(selected_effort, dict) or selected_effort.get("supported") is True
+        selected_effort = (
+            effort_caps.get(effort)
+            if isinstance(effort_caps, dict) and effort
+            else None
+        )
+        if (
+            effort
+            and effort != "none"
+            and effort_caps.get("supported") is True
+            and (
+                selected_effort is None
+                or not isinstance(selected_effort, dict)
+                or selected_effort.get("supported") is True
+            )
         ):
             params.setdefault("output_config", {})["effort"] = effort
-    elif provider == "openai":
+    elif provider in ("openai", "openrouter"):
         effort_caps = capabilities.get("reasoning_effort") or {}
-        supported_values = effort_caps.get("values") if isinstance(effort_caps, dict) else None
-        if effort_caps.get("supported") is True and effort and (
-            not isinstance(supported_values, list) or effort in supported_values
+        supported_values = (
+            effort_caps.get("values") if isinstance(effort_caps, dict) else None
+        )
+        if (
+            effort_caps.get("supported") is True
+            and effort
+            and (not isinstance(supported_values, list) or effort in supported_values)
         ):
             params.setdefault("reasoning", {})["effort"] = effort
+    elif provider == "google":
+        level_caps = capabilities.get("thinking_level") or {}
+        supported_values = (
+            level_caps.get("values") if isinstance(level_caps, dict) else None
+        )
+        if (
+            level_caps.get("supported") is True
+            and effort
+            and (not isinstance(supported_values, list) or effort in supported_values)
+        ):
+            params.setdefault("thinkingConfig", {})["thinkingLevel"] = str(
+                effort
+            ).upper()
 
     return params
 
@@ -214,7 +259,9 @@ def role_snapshot() -> dict[str, Any]:
                 "candidates": candidates(role),
                 "chain": (config.get("roles") or {}).get(role, {}).get("chain", []),
                 "env": (config.get("roles") or {}).get(role, {}).get("env"),
-                "generation": (config.get("roles") or {}).get(role, {}).get("generation", {}),
+                "generation": (config.get("roles") or {})
+                .get(role, {})
+                .get("generation", {}),
             }
             for role in VALID_ROLES
         },
@@ -249,7 +296,9 @@ def _provider_request(provider: str, url: str) -> dict[str, Any]:
     env_name = PROVIDER_KEYS.get(provider)
     key = os.environ.get(env_name or "")
     if not key:
-        raise ProviderProbeError(provider, None, f"{env_name or provider + ' key'} is not configured")
+        raise ProviderProbeError(
+            provider, None, f"{env_name or provider + ' key'} is not configured"
+        )
     if provider == "anthropic":
         headers = {
             "x-api-key": key,
@@ -257,6 +306,10 @@ def _provider_request(provider: str, url: str) -> dict[str, Any]:
         }
     elif provider == "openai":
         headers = {"Authorization": f"Bearer {key}"}
+    elif provider == "openrouter":
+        headers = {"Authorization": f"Bearer {key}", "User-Agent": "agent-do/1.0"}
+    elif provider == "google":
+        headers = {"x-goog-api-key": key}
     else:
         raise ProviderProbeError(provider, None, f"unsupported provider: {provider}")
     request = Request(url, headers=headers)
@@ -264,11 +317,17 @@ def _provider_request(provider: str, url: str) -> dict[str, Any]:
         with urlopen(request, timeout=PROVIDER_TIMEOUT_SECONDS) as response:
             payload = json.load(response)
     except HTTPError as exc:
-        raise ProviderProbeError(provider, exc.code, f"{provider} returned HTTP {exc.code}") from exc
+        raise ProviderProbeError(
+            provider, exc.code, f"{provider} returned HTTP {exc.code}"
+        ) from exc
     except (URLError, TimeoutError, ValueError) as exc:
-        raise ProviderProbeError(provider, None, f"{provider} request failed: {exc}") from exc
+        raise ProviderProbeError(
+            provider, None, f"{provider} request failed: {exc}"
+        ) from exc
     if not isinstance(payload, dict):
-        raise ProviderProbeError(provider, None, f"{provider} returned a non-object response")
+        raise ProviderProbeError(
+            provider, None, f"{provider} returned a non-object response"
+        )
     return payload
 
 
@@ -302,6 +361,27 @@ def fetch_provider_models(provider: str) -> list[dict[str, Any]]:
         payload = _provider_request(provider, "https://api.openai.com/v1/models")
         values = payload.get("data") or []
         return [item for item in values if isinstance(item, dict)]
+    if provider == "openrouter":
+        payload = _provider_request(provider, "https://openrouter.ai/api/v1/models")
+        values = payload.get("data") or []
+        return [item for item in values if isinstance(item, dict)]
+    if provider == "google":
+        page_limit = _declared_limit(provider, "models_list", "page_limit")
+        values: list[dict[str, Any]] = []
+        page_token: str | None = None
+        while True:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models?pageSize={page_limit}"
+            if page_token:
+                url += f"&pageToken={quote(page_token)}"
+            payload = _provider_request(provider, url)
+            for item in payload.get("models") or []:
+                if isinstance(item, dict) and item.get("name"):
+                    normalized = dict(item)
+                    normalized["id"] = str(item["name"]).removeprefix("models/")
+                    values.append(normalized)
+            page_token = payload.get("nextPageToken")
+            if not page_token:
+                return values
     if provider != "anthropic":
         raise ProviderProbeError(provider, None, f"unsupported provider: {provider}")
 
@@ -313,20 +393,30 @@ def fetch_provider_models(provider: str) -> list[dict[str, Any]]:
         if after_id:
             url += f"&after_id={quote(after_id)}"
         payload = _provider_request(provider, url)
-        values.extend(item for item in (payload.get("data") or []) if isinstance(item, dict))
+        values.extend(
+            item for item in (payload.get("data") or []) if isinstance(item, dict)
+        )
         if not payload.get("has_more"):
             return values
         after_id = payload.get("last_id")
         if not after_id:
-            raise ProviderProbeError(provider, None, "Anthropic pagination said has_more without last_id")
+            raise ProviderProbeError(
+                provider, None, "Anthropic pagination said has_more without last_id"
+            )
 
 
-def probe_provider_model(provider: str, model: str) -> tuple[str, dict[str, Any] | None]:
+def probe_provider_model(
+    provider: str, model: str
+) -> tuple[str, dict[str, Any] | None]:
     """Classify one list-missing model without turning a 403 into retirement."""
     if provider == "anthropic":
         url = f"https://api.anthropic.com/v1/models/{quote(model, safe='')}"
     elif provider == "openai":
         url = f"https://api.openai.com/v1/models/{quote(model, safe='')}"
+    elif provider == "google":
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(model, safe='')}"
+    elif provider == "openrouter":
+        return "retired", None
     else:
         return "error", None
     try:
@@ -339,7 +429,9 @@ def probe_provider_model(provider: str, model: str) -> tuple[str, dict[str, Any]
         return "error", None
 
 
-def _anthropic_capability_record(item: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+def _anthropic_capability_record(
+    item: dict[str, Any], previous: dict[str, Any]
+) -> dict[str, Any]:
     record = {
         "provider": "anthropic",
         "endpoint": "messages",
@@ -370,14 +462,18 @@ def doctor_report(
     warnings: list[str] = []
 
     for provider in sorted(set(PROVIDER_KEYS) | {item[0] for item in refs}):
-        provider_refs = [model for item_provider, model in refs if item_provider == provider]
+        provider_refs = [
+            model for item_provider, model in refs if item_provider == provider
+        ]
         env_name = PROVIDER_KEYS.get(provider, f"{provider.upper()}_API_KEY")
         if not credential_present(provider):
             message = f"{provider}: {env_name} absent; optional provider skipped"
             providers[provider] = {"status": "skipped", "models": 0, "warning": message}
             warnings.append(message)
             for model in provider_refs:
-                models.append({"provider": provider, "model": model, "status": "unchecked"})
+                models.append(
+                    {"provider": provider, "model": model, "status": "unchecked"}
+                )
             continue
         try:
             listing = fetch_models(provider)
@@ -405,7 +501,9 @@ def doctor_report(
             if status == "retired":
                 retired_candidates.setdefault(provider, []).append(model)
             elif status == "unavailable":
-                warnings.append(f"{provider}/{model}: unavailable to these credentials; not retired")
+                warnings.append(
+                    f"{provider}/{model}: unavailable to these credentials; not retired"
+                )
             elif status == "available" and provider == "anthropic" and item:
                 key = f"{provider}/{model}"
                 previous = model_record(config, provider, model)
@@ -424,7 +522,9 @@ def doctor_report(
     }
 
 
-def apply_doctor_fixes(report: dict[str, Any], config: dict[str, Any] | None = None) -> dict[str, Any]:
+def apply_doctor_fixes(
+    report: dict[str, Any], config: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """Persist only verified retirements plus provider-published capability refreshes."""
     config = copy.deepcopy(config or load_config())
     retired = config.setdefault("retired", {})
@@ -448,7 +548,9 @@ def write_config(config: dict[str, Any]) -> None:
     else:
         content = json.dumps(config, indent=2) + "\n"
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, delete=False
+    ) as handle:
         handle.write(content)
         temp_path = Path(handle.name)
     temp_path.replace(path)

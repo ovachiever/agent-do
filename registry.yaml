@@ -2053,6 +2053,8 @@ tools:
       optional:
       - ANTHROPIC_API_KEY
       - OPENAI_API_KEY
+      - OPENROUTER_API_KEY
+      - GOOGLE_API_KEY
     contracts:
       connect:
       - source webcam
@@ -4969,6 +4971,8 @@ tools:
       optional:
       - ANTHROPIC_API_KEY
       - OPENAI_API_KEY
+      - OPENROUTER_API_KEY
+      - GOOGLE_API_KEY
       features:
         ANTHROPIC_API_KEY:
           unlocks: Anthropic internal model calls and live capability verification
@@ -4984,6 +4988,20 @@ tools:
           - doctor OpenAI verification
           recommended: false
           setup: agent-do creds store OPENAI_API_KEY --stdin
+        OPENROUTER_API_KEY:
+          unlocks: OpenRouter internal fast-model routing and live catalog verification
+          required_for:
+          - OpenRouter runtime candidates
+          - doctor OpenRouter verification
+          recommended: true
+          setup: agent-do creds store OPENROUTER_API_KEY --stdin
+        GOOGLE_API_KEY:
+          unlocks: Google Gemini internal vision/fast calls and live model verification
+          required_for:
+          - Google runtime candidates
+          - doctor Google verification
+          recommended: true
+          setup: agent-do creds store GOOGLE_API_KEY --stdin
       notes:
       - Provider keys are optional individually; doctor warns and skips an unconfigured provider.
     contracts:
@@ -5075,6 +5093,8 @@ tools:
       optional:
       - ANTHROPIC_API_KEY
       - OPENAI_API_KEY
+      - OPENROUTER_API_KEY
+      - GOOGLE_API_KEY
     capabilities:
     - track issues and dependencies
     - durable ticket, track and project lead appointments, explicit independence, generation-fenced transfers, capability-bounded delegation and shared responsibility views (manna-responsibility/1)

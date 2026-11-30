@@ -9,6 +9,9 @@ from base64 import b64encode
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.error import HTTPError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 try:
     import anthropic
@@ -44,6 +47,8 @@ def ai_requested(name: str, override: str | None = None) -> bool:
     available = (
         (anthropic is not None and bool(os.environ.get("ANTHROPIC_API_KEY")))
         or (openai is not None and bool(os.environ.get("OPENAI_API_KEY")))
+        or bool(os.environ.get("OPENROUTER_API_KEY"))
+        or bool(os.environ.get("GOOGLE_API_KEY"))
     )
     if value in {"1", "true", "yes", "on", "always"}:
         return available
@@ -100,7 +105,9 @@ def _plain_content(content: Any) -> str:
     for item in content:
         if not isinstance(item, dict):
             continue
-        if item.get("type") in {"text", "input_text", "output_text"} and item.get("text"):
+        if item.get("type") in {"text", "input_text", "output_text"} and item.get(
+            "text"
+        ):
             texts.append(str(item["text"]))
     return "\n".join(texts)
 
@@ -118,7 +125,9 @@ def _image_payload(image: Any) -> tuple[str, str]:
     data = image.get("data") or image.get("base64")
     if not data:
         raise ValueError("image mapping requires path, data, or base64")
-    return str(image.get("mime_type") or image.get("media_type") or "image/png"), str(data)
+    return str(image.get("mime_type") or image.get("media_type") or "image/png"), str(
+        data
+    )
 
 
 def _cap_tokens(provider: str, model: str, requested: int) -> int:
@@ -141,9 +150,16 @@ def _anthropic_call(
 ) -> LLMResponse:
     if anthropic is None or not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("ANTHROPIC_API_KEY or Anthropic SDK is unavailable")
-    system_parts = [_plain_content(item.get("content")) for item in messages if item.get("role") == "system"]
+    system_parts = [
+        _plain_content(item.get("content"))
+        for item in messages
+        if item.get("role") == "system"
+    ]
     vendor_messages = [
-        {"role": item.get("role", "user"), "content": _plain_content(item.get("content"))}
+        {
+            "role": item.get("role", "user"),
+            "content": _plain_content(item.get("content")),
+        }
         for item in messages
         if item.get("role") in {"user", "assistant"}
     ]
@@ -171,7 +187,9 @@ def _anthropic_call(
     if json_schema:
         output_config = kwargs.setdefault("output_config", {})
         output_config["format"] = {"type": "json_schema", "schema": json_schema}
-    response = anthropic.Anthropic(timeout=timeout_seconds, max_retries=max_retries).messages.create(**kwargs)
+    response = anthropic.Anthropic(
+        timeout=timeout_seconds, max_retries=max_retries
+    ).messages.create(**kwargs)
     return LLMResponse(_message_text(response), "anthropic", model, response)
 
 
@@ -193,7 +211,9 @@ def _openai_call(
         message_role = item.get("role", "user")
         if message_role == "system":
             message_role = "developer"
-        vendor_messages.append({"role": message_role, "content": _plain_content(item.get("content"))})
+        vendor_messages.append(
+            {"role": message_role, "content": _plain_content(item.get("content"))}
+        )
     if images:
         blocks = [
             {"type": "input_image", "image_url": f"data:{mime};base64,{data}"}
@@ -201,7 +221,10 @@ def _openai_call(
         ]
         if vendor_messages and vendor_messages[-1]["role"] == "user":
             text = _plain_content(vendor_messages[-1]["content"])
-            vendor_messages[-1]["content"] = [{"type": "input_text", "text": text}, *blocks]
+            vendor_messages[-1]["content"] = [
+                {"type": "input_text", "text": text},
+                *blocks,
+            ]
         else:
             vendor_messages.append({"role": "user", "content": blocks})
     kwargs: dict[str, Any] = {
@@ -220,15 +243,190 @@ def _openai_call(
                 "strict": True,
             }
         }
-    response = openai.OpenAI(timeout=timeout_seconds, max_retries=max_retries).responses.create(**kwargs)
+    response = openai.OpenAI(
+        timeout=timeout_seconds, max_retries=max_retries
+    ).responses.create(**kwargs)
     return LLMResponse(str(response.output_text or ""), "openai", model, response)
 
 
+def _http_json_post(
+    url: str,
+    headers: dict[str, str],
+    body: dict[str, Any],
+    *,
+    timeout_seconds: float,
+    max_retries: int,
+) -> dict[str, Any]:
+    encoded = json.dumps(body).encode("utf-8")
+    attempts = max(0, max_retries) + 1
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        req = Request(url, data=encoded, headers=headers, method="POST")
+        try:
+            with urlopen(req, timeout=timeout_seconds) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except HTTPError as exc:
+            if exc.code in (400, 401, 403, 404) or attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+        except Exception as exc:
+            if attempt + 1 >= attempts:
+                raise
+            last_exc = exc
+    raise RuntimeError("HTTP request exhausted retries") from last_exc
+
+
+def _openrouter_call(
+    role: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    *,
+    json_schema: dict[str, Any] | None,
+    images: list[Any],
+    max_tokens: int,
+    timeout_seconds: float,
+    max_retries: int,
+) -> LLMResponse:
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if not key:
+        raise RuntimeError("OPENROUTER_API_KEY is unavailable")
+    vendor_messages: list[dict[str, Any]] = [
+        {
+            "role": item.get("role", "user"),
+            "content": _plain_content(item.get("content")),
+        }
+        for item in messages
+    ]
+    if images:
+        blocks: list[dict[str, Any]] = [
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{data}"}}
+            for mime, data in (_image_payload(image) for image in images)
+        ]
+        if vendor_messages and vendor_messages[-1]["role"] == "user":
+            text = _plain_content(vendor_messages[-1]["content"])
+            vendor_messages[-1]["content"] = [{"type": "text", "text": text}, *blocks]
+        else:
+            vendor_messages.append({"role": "user", "content": blocks})
+    body: dict[str, Any] = {
+        "model": model,
+        "messages": vendor_messages,
+        "max_tokens": _cap_tokens("openrouter", model, max_tokens),
+    }
+    body.update(generation_params(model, "openrouter", role))
+    if json_schema:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "agent_do_response",
+                "strict": True,
+                "schema": json_schema,
+            },
+        }
+    response = _http_json_post(
+        "https://openrouter.ai/api/v1/chat/completions",
+        {
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "User-Agent": "agent-do/1.0",
+        },
+        body,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+    )
+    choices = response.get("choices") or []
+    message = (
+        choices[0].get("message", {})
+        if choices and isinstance(choices[0], dict)
+        else {}
+    )
+    text = _plain_content(message.get("content"))
+    return LLMResponse(text, "openrouter", model, response)
+
+
+def _google_call(
+    role: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    *,
+    json_schema: dict[str, Any] | None,
+    images: list[Any],
+    max_tokens: int,
+    timeout_seconds: float,
+    max_retries: int,
+) -> LLMResponse:
+    key = os.environ.get("GOOGLE_API_KEY")
+    if not key:
+        raise RuntimeError("GOOGLE_API_KEY is unavailable")
+    system_parts = [
+        _plain_content(item.get("content"))
+        for item in messages
+        if item.get("role") == "system"
+    ]
+    contents: list[dict[str, Any]] = []
+    for item in messages:
+        msg_role = item.get("role", "user")
+        if msg_role == "system":
+            continue
+        contents.append(
+            {
+                "role": "model" if msg_role == "assistant" else "user",
+                "parts": [{"text": _plain_content(item.get("content"))}],
+            }
+        )
+    if images:
+        img_parts = [
+            {"inlineData": {"mimeType": mime, "data": data}}
+            for mime, data in (_image_payload(image) for image in images)
+        ]
+        if contents and contents[-1]["role"] == "user":
+            contents[-1]["parts"] = [*img_parts, *contents[-1]["parts"]]
+        else:
+            contents.append({"role": "user", "parts": img_parts})
+    gen_config: dict[str, Any] = {
+        "maxOutputTokens": _cap_tokens("google", model, max_tokens),
+    }
+    gen_config.update(generation_params(model, "google", role))
+    if json_schema:
+        gen_config["responseMimeType"] = "application/json"
+    body: dict[str, Any] = {
+        "contents": contents,
+        "generationConfig": gen_config,
+    }
+    if system_parts:
+        body["systemInstruction"] = {
+            "parts": [{"text": "\n\n".join(part for part in system_parts if part)}]
+        }
+    response = _http_json_post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{quote(model, safe='')}:generateContent",
+        {"x-goog-api-key": key, "Content-Type": "application/json"},
+        body,
+        timeout_seconds=timeout_seconds,
+        max_retries=max_retries,
+    )
+    candidates_list = response.get("candidates") or []
+    parts = (
+        candidates_list[0].get("content", {}).get("parts") or []
+        if candidates_list and isinstance(candidates_list[0], dict)
+        else []
+    )
+    texts = [
+        str(part.get("text"))
+        for part in parts
+        if isinstance(part, dict) and part.get("text") and not part.get("thought")
+    ]
+    return LLMResponse("\n".join(texts), "google", model, response)
+
+
 def _model_not_found(exc: Exception) -> bool:
-    return getattr(exc, "status_code", getattr(exc, "status", None)) == 404
+    return (
+        getattr(exc, "status_code", getattr(exc, "status", getattr(exc, "code", None)))
+        == 404
+    )
 
 
-def _report_fallback(role: str, failed: dict[str, Any], selected: dict[str, Any]) -> None:
+def _report_fallback(
+    role: str, failed: dict[str, Any], selected: dict[str, Any]
+) -> None:
     print(
         f"agent-do models: {failed['provider']}/{failed['model']} was not found; "
         f"falling back to {selected['provider']}/{selected['model']}",
@@ -268,14 +466,22 @@ def llm_call(
             selected["provider"] == "anthropic"
             and anthropic is not None
             and os.environ.get("ANTHROPIC_API_KEY")
-        ) or (
+        )
+        or (
             selected["provider"] == "openai"
             and openai is not None
             and os.environ.get("OPENAI_API_KEY")
         )
+        or (
+            selected["provider"] == "openrouter"
+            and os.environ.get("OPENROUTER_API_KEY")
+        )
+        or (selected["provider"] == "google" and os.environ.get("GOOGLE_API_KEY"))
     ]
     if not chain:
-        raise RuntimeError(f"no configured provider credential and SDK can serve model role '{role}'")
+        raise RuntimeError(
+            f"no configured provider credential and SDK can serve model role '{role}'"
+        )
     last_error: Exception | None = None
     failed: dict[str, Any] | None = None
     for selected in chain:
@@ -285,15 +491,47 @@ def llm_call(
         try:
             if selected["provider"] == "anthropic":
                 return _anthropic_call(
-                    role, selected["model"], messages, json_schema=json_schema,
-                    images=images or [], max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds, max_retries=max_retries,
+                    role,
+                    selected["model"],
+                    messages,
+                    json_schema=json_schema,
+                    images=images or [],
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
                 )
             if selected["provider"] == "openai":
                 return _openai_call(
-                    role, selected["model"], messages, json_schema=json_schema,
-                    images=images or [], max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds, max_retries=max_retries,
+                    role,
+                    selected["model"],
+                    messages,
+                    json_schema=json_schema,
+                    images=images or [],
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
+                )
+            if selected["provider"] == "openrouter":
+                return _openrouter_call(
+                    role,
+                    selected["model"],
+                    messages,
+                    json_schema=json_schema,
+                    images=images or [],
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
+                )
+            if selected["provider"] == "google":
+                return _google_call(
+                    role,
+                    selected["model"],
+                    messages,
+                    json_schema=json_schema,
+                    images=images or [],
+                    max_tokens=max_tokens,
+                    timeout_seconds=timeout_seconds,
+                    max_retries=max_retries,
                 )
             raise RuntimeError(f"unsupported model provider: {selected['provider']}")
         except Exception as exc:

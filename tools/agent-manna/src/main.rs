@@ -31,7 +31,8 @@ use manna_core::reconcile::{
     prompt_pointer, Finding, FindingKind, LintFinding,
 };
 use manna_core::staffing::{
-    load_staffing_policy, CreateDispatchArgs, DispatchSpec, ResolvedDispatch, UpdateDispatchArgs,
+    load_classification_cache, load_staffing_policy, maybe_spawn_background_classifier,
+    CreateDispatchArgs, DispatchSpec, ResolvedDispatch, UpdateDispatchArgs,
 };
 use manna_core::state::{
     derive_board_state, direct_coord_program, StateOptions, DEFAULT_DECISION_MARKERS,
@@ -2301,6 +2302,8 @@ fn cmd_list(
         .iter()
         .map(|marker| marker.to_string())
         .collect::<Vec<_>>();
+    let staffing_cache = load_classification_cache(Path::new("."));
+    let mut staffing_cache_miss = false;
     let summaries: Vec<IssueSummary> = issues
         .iter()
         .filter(|i| filter.as_ref().is_none_or(|f| &i.status == f))
@@ -2311,7 +2314,15 @@ fn cmd_list(
                 .is_none_or(|f| i.track.as_ref() == Some(f))
         })
         .map(|i| {
-            let dispatch_resolved = staffing.resolve_on_board(i, &issues, &markers);
+            let dispatch_resolved =
+                staffing.resolve_on_board_cached(i, &issues, &markers, Some(&staffing_cache));
+            if dispatch_resolved.is_some()
+                && i.dispatch.is_none()
+                && dispatch_resolved.as_ref().and_then(|d| d.intent.as_deref()) != Some("operator")
+                && !staffing.has_cached_classification(i, &staffing_cache)
+            {
+                staffing_cache_miss = true;
+            }
             let i = i.clone();
             IssueSummary {
                 gate: (i.issue_type == IssueType::Dream).then(|| DREAM_INERT_MARKER.to_string()),
@@ -2327,6 +2338,10 @@ fn cmd_list(
             }
         })
         .collect();
+
+    if staffing_cache_miss {
+        maybe_spawn_background_classifier(Path::new("."));
+    }
 
     if json {
         output_success_json(IssueListData { issues: summaries });
@@ -2435,14 +2450,24 @@ fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) ->
                 .collect::<Vec<_>>(),
         )
     });
-    let dispatch_resolved = load_staffing_policy().resolve_on_board(
+    let staffing_cache = load_classification_cache(Path::new("."));
+    let staffing_policy = load_staffing_policy();
+    let dispatch_resolved = staffing_policy.resolve_on_board_cached(
         &issue,
         &issues,
         &DEFAULT_DECISION_MARKERS
             .iter()
             .map(|marker| marker.to_string())
             .collect::<Vec<_>>(),
+        Some(&staffing_cache),
     );
+    if dispatch_resolved.is_some()
+        && issue.dispatch.is_none()
+        && dispatch_resolved.as_ref().and_then(|d| d.intent.as_deref()) != Some("operator")
+        && !staffing_policy.has_cached_classification(&issue, &staffing_cache)
+    {
+        maybe_spawn_background_classifier(Path::new("."));
+    }
     let snapshot = manna_core::reports::ReportSnapshot::load(Path::new("."));
     let reports = manna_core::reports::summary(&snapshot, &issue);
     let report_detail = if report {

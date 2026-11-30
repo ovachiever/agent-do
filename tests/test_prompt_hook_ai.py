@@ -19,7 +19,9 @@ def require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def run_hook(prompt: str, *, cwd: Path | None = None, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_hook(
+    prompt: str, *, cwd: Path | None = None, env: dict[str, str]
+) -> subprocess.CompletedProcess[str]:
     payload = {"prompt": prompt}
     if cwd is not None:
         payload["cwd"] = str(cwd)
@@ -36,8 +38,13 @@ def run_hook(prompt: str, *, cwd: Path | None = None, env: dict[str, str]) -> su
 
 def main() -> int:
     router_path = ROOT / "hooks" / "claude" / "agent-do-prompt-router.py"
-    spec = importlib.util.spec_from_file_location("agent_do_prompt_router_test", router_path)
-    require(spec is not None and spec.loader is not None, "could not load prompt router for catalog check")
+    spec = importlib.util.spec_from_file_location(
+        "agent_do_prompt_router_test", router_path
+    )
+    require(
+        spec is not None and spec.loader is not None,
+        "could not load prompt router for catalog check",
+    )
     router = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(router)
     compact_catalog = router.build_ai_catalog(router.load_registry())
@@ -46,9 +53,15 @@ def main() -> int:
         len(compact_catalog) == len(router.load_registry().get("tools", {})),
         f"compact classifier catalog lost tools: {len(compact_catalog)}",
     )
-    require(len(encoded_catalog) < 15_000, f"classifier catalog exceeded 15KB latency budget: {len(encoded_catalog)}")
     require(
-        all(set(entry) <= {"tool", "description", "entrypoints"} for entry in compact_catalog),
+        len(encoded_catalog) < 15_000,
+        f"classifier catalog exceeded 15KB latency budget: {len(encoded_catalog)}",
+    )
+    require(
+        all(
+            set(entry) <= {"tool", "description", "entrypoints"}
+            for entry in compact_catalog
+        ),
         "classifier catalog included heavyweight registry fields",
     )
 
@@ -73,7 +86,7 @@ class _Response:
 class _Messages:
     def create(self, **kwargs):
         prompt = kwargs["messages"][0]["content"]
-        assert kwargs["model"] == "claude-haiku-4-5-20251001"
+        assert kwargs["model"] == "claude-haiku-5-5"
         assert kwargs["max_tokens"] == 600
         assert "thinking" not in kwargs
         assert "output_config" not in kwargs
@@ -159,20 +172,36 @@ class Anthropic:
         env["PYTHONPATH"] = f"{tmp}:{env.get('PYTHONPATH', '')}"
         env["ANTHROPIC_API_KEY"] = "test-key"
         env["AGENT_DO_HOOK_AI"] = "1"
+        env["AGENT_DO_CREDS_PLATFORM"] = "unknown"
+        env.pop("OPENROUTER_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
         env.pop("AGENT_DO_AI_MODEL", None)
         env.pop("AGENT_DO_AI_MAX_TOKENS", None)
         env.pop("AGENT_DO_AI_EFFORT", None)
 
         suggest = run_hook("deploy this on vercel and check logs", env=env)
-        require(suggest.returncode == 0, f"AI prompt hook failed: {suggest.stderr}\\n{suggest.stdout}")
+        require(
+            suggest.returncode == 0,
+            f"AI prompt hook failed: {suggest.stderr}\\n{suggest.stdout}",
+        )
         suggest_payload = json.loads(suggest.stdout)
         suggest_context = suggest_payload["hookSpecificOutput"]["additionalContext"]
-        require("agent-do vercel deploy <project>" in suggest_context, f"expected exact AI suggestion: {suggest_context}")
-        require("agent-do context search" not in suggest_context, f"unexpected weak context suggestion: {suggest_context}")
+        require(
+            "agent-do vercel deploy <project>" in suggest_context,
+            f"expected exact AI suggestion: {suggest_context}",
+        )
+        require(
+            "agent-do context search" not in suggest_context,
+            f"unexpected weak context suggestion: {suggest_context}",
+        )
 
         weak = run_hook("maybe look around", env=env)
         require(weak.returncode == 0, f"weak AI prompt hook failed: {weak.stderr}")
-        require(weak.stdout.strip() == "", f"expected low-confidence suggestion suppression, got: {weak.stdout}")
+        require(
+            weak.stdout.strip() == "",
+            f"expected low-confidence suggestion suppression, got: {weak.stdout}",
+        )
 
         project = tmp / "project"
         project.mkdir()
@@ -194,25 +223,55 @@ class Anthropic:
         current_env["AGENT_DO_HOME"] = str(coord_home)
         current_env["CODEX_THREAD_ID"] = "peer-two"
 
-        focus = run_hook("fix the render config in this repo", cwd=project, env=current_env)
+        focus = run_hook(
+            "fix the render config in this repo", cwd=project, env=current_env
+        )
         require(focus.returncode == 0, f"coord AI focus context failed: {focus.stderr}")
         focus_payload = json.loads(focus.stdout)
         focus_context = focus_payload["hookSpecificOutput"]["additionalContext"]
-        require(focus_payload.get("decision") != "block", f"did not expect blocking hook output: {focus_payload}")
-        require("Coord Focus Required" in focus_context, f"expected coord focus context: {focus_context}")
-        require("agent-do coord focus set" in focus_context, f"expected focus command: {focus_context}")
-        require("render.yaml" in focus_context, f"expected AI focus path: {focus_context}")
+        require(
+            focus_payload.get("decision") != "block",
+            f"did not expect blocking hook output: {focus_payload}",
+        )
+        require(
+            "Coord Focus Required" in focus_context,
+            f"expected coord focus context: {focus_context}",
+        )
+        require(
+            "agent-do coord focus set" in focus_context,
+            f"expected focus command: {focus_context}",
+        )
+        require(
+            "render.yaml" in focus_context, f"expected AI focus path: {focus_context}"
+        )
 
         discussion = run_hook("wait what was pr 6?", cwd=project, env=current_env)
-        require(discussion.returncode == 0, f"discussion hook failed: {discussion.stderr}")
-        require(discussion.stdout.strip() == "", f"expected discussion prompt to pass silently: {discussion.stdout}")
+        require(
+            discussion.returncode == 0, f"discussion hook failed: {discussion.stderr}"
+        )
+        require(
+            discussion.stdout.strip() == "",
+            f"expected discussion prompt to pass silently: {discussion.stdout}",
+        )
 
-        docs = run_hook("use Opus 4.8 as an in-app API in this project", cwd=project, env=current_env)
+        docs = run_hook(
+            "use Opus 4.8 as an in-app API in this project",
+            cwd=project,
+            env=current_env,
+        )
         require(docs.returncode == 0, f"docs hook failed: {docs.stderr}")
         docs_payload = json.loads(docs.stdout)
         docs_context = docs_payload["hookSpecificOutput"]["additionalContext"]
-        require("agent-do context retrieve 'Anthropic API Opus 4.8 model docs' --require-fresh --require-official --prefer-latest --max-tokens 8000" in docs_context, f"expected strict context retrieve command: {docs_context}")
-        require("agent-do context fetch-llms docs.claude.com --trust official" in docs_context, f"expected Anthropic source fallback: {docs_context}")
+        require(
+            "agent-do context retrieve 'Anthropic API Opus 4.8 model docs' --require-fresh --require-official --prefer-latest --max-tokens 8000"
+            in docs_context,
+            f"expected strict context retrieve command: {docs_context}",
+        )
+        require(
+            "agent-do context fetch-llms docs.claude.com --trust official"
+            in docs_context,
+            f"expected Anthropic source fallback: {docs_context}",
+        )
 
     print("prompt hook AI tests passed")
     return 0

@@ -41,7 +41,9 @@ import board as board_lib  # noqa: E402
 import digest as digest_lib  # noqa: E402
 
 STATIC_DIR = SERVE_DIR / "static"
-AGENT_DO = Path(os.environ.get("MANNA_SERVE_AGENT_DO") or (SERVE_DIR.parents[2] / "agent-do"))
+AGENT_DO = Path(
+    os.environ.get("MANNA_SERVE_AGENT_DO") or (SERVE_DIR.parents[2] / "agent-do")
+)
 
 # The port is machine-local configuration, never a shipped constant: one
 # machine's memorable number is another machine's occupied port. First run
@@ -70,7 +72,16 @@ COORD_REFRESH_SECONDS = 10.0
 # for <root>/<project>/<sub-project>/.manna, the deepest layout this was built
 # against, and shallow enough never to crawl a home directory.
 SCAN_DEPTH = 3
-SCAN_SKIP = {".git", "node_modules", "target", ".venv", "venv", "__pycache__", ".manna", ".handoff"}
+SCAN_SKIP = {
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".manna",
+    ".handoff",
+}
 
 
 def source_hash() -> str:
@@ -145,7 +156,12 @@ def serve_identity() -> dict[str, str]:
         except (OSError, json.JSONDecodeError):
             pass
     import secrets
-    data = {"session_id": f"serve-{secrets.token_hex(8)}", "token": secrets.token_hex(32), "created_at": utc_now_iso()}
+
+    data = {
+        "session_id": f"serve-{secrets.token_hex(8)}",
+        "token": secrets.token_hex(32),
+        "created_at": utc_now_iso(),
+    }
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.chmod(path, 0o600)
     return data
@@ -154,33 +170,62 @@ def serve_identity() -> dict[str, str]:
 # One token per daemon process, handed to the page inside its state (same
 # origin only) and required on every write: a cross-site page cannot read it.
 import secrets as _secrets
+
 ACT_TOKEN = _secrets.token_hex(16)
 
 # What a click may run. Every action is a manna verb; nothing edits a file.
 ACTIONS = {
-    "fix": {"argv": ["manna", "reconcile", "--fix", "--json"], "needs_id": False, "confirm": False},
+    "fix": {
+        "argv": ["manna", "reconcile", "--fix", "--json"],
+        "needs_id": False,
+        "confirm": False,
+    },
     "sync": {"argv": ["manna", "sync"], "needs_id": False, "confirm": False},
-    "close": {"argv": None, "needs_id": True, "confirm": False},   # claim then done
-    "promote": {"argv": ["manna", "update", "{id}", "--type", "item"], "needs_id": True, "confirm": False},
+    "close": {"argv": None, "needs_id": True, "confirm": False},  # claim then done
+    "promote": {
+        "argv": ["manna", "update", "{id}", "--type", "item"],
+        "needs_id": True,
+        "confirm": False,
+    },
     "delete": {"argv": ["manna", "delete", "{id}"], "needs_id": True, "confirm": True},
 }
 
 
 def run_manna(root: Path, argv: list[str]) -> dict[str, Any]:
     ident = serve_identity()
-    env = {**os.environ, "MANNA_SESSION_ID": ident["session_id"], "MANNA_SESSION_TOKEN": ident["token"]}
+    env = {
+        **os.environ,
+        "MANNA_SESSION_ID": ident["session_id"],
+        "MANNA_SESSION_TOKEN": ident["token"],
+    }
     try:
-        done = subprocess.run([str(AGENT_DO), *argv], cwd=str(root), env=env, capture_output=True, text=True, timeout=60, check=False)
+        done = subprocess.run(
+            [str(AGENT_DO), *argv],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"code": -1, "stdout": "", "stderr": str(error)[:400]}
-    return {"code": done.returncode, "stdout": done.stdout[-4000:], "stderr": done.stderr[-4000:]}
+    return {
+        "code": done.returncode,
+        "stdout": done.stdout[-4000:],
+        "stderr": done.stderr[-4000:],
+    }
 
 
-def perform(slug: str, root: Path, action: str, issue_id: str | None, confirm: bool) -> dict[str, Any]:
+def perform(
+    slug: str, root: Path, action: str, issue_id: str | None, confirm: bool
+) -> dict[str, Any]:
     spec = ACTIONS.get(action)
     if not spec:
         return {"ok": False, "error": "unknown action"}
-    if spec["needs_id"] and not (issue_id and re.fullmatch(r"mn-[0-9a-f]{6,}", issue_id)):
+    if spec["needs_id"] and not (
+        issue_id and re.fullmatch(r"mn-[0-9a-f]{6,}", issue_id)
+    ):
         return {"ok": False, "error": "an item id is required"}
     if spec["confirm"] and not confirm:
         return {"ok": False, "error": "confirm required", "needs_confirm": True}
@@ -197,7 +242,10 @@ def perform(slug: str, root: Path, action: str, issue_id: str | None, confirm: b
     ok = all(st["code"] == 0 for st in steps)
     with CACHE.lock:  # the next read re-derives; the file signature will move anyway
         CACHE.states.pop(slug, None)
-    sys.stdout.write(f"[act] {slug} {action} {issue_id or ''} -> {'ok' if ok else 'refused'}\n"); sys.stdout.flush()
+    sys.stdout.write(
+        f"[act] {slug} {action} {issue_id or ''} -> {'ok' if ok else 'refused'}\n"
+    )
+    sys.stdout.flush()
     return {"ok": ok, "action": action, "id": issue_id, "steps": steps}
 
 
@@ -233,7 +281,13 @@ def load_registry(*, canonical: bool = False) -> dict[str, dict[str, Any]]:
     candidates = []
     for slug, entry in sorted(boards.items()):
         resolved = canonical_registry_entry(entry)
-        candidates.append((Path(resolved["path"]) != Path(entry.get("path", "")).resolve(), slug, resolved))
+        candidates.append(
+            (
+                Path(resolved["path"]) != Path(entry.get("path", "")).resolve(),
+                slug,
+                resolved,
+            )
+        )
     result, seen = {}, set()
     for _, slug, entry in sorted(candidates):
         key = entry["path"]
@@ -246,7 +300,10 @@ def load_registry(*, canonical: bool = False) -> dict[str, dict[str, Any]]:
 def canonical_registry_entry(entry: dict[str, Any]) -> dict[str, Any]:
     root = Path(entry.get("path", ""))
     try:
-        return {**entry, "path": str(board_lib.canonical_board_root(root, entry.get("board_id")))}
+        return {
+            **entry,
+            "path": str(board_lib.canonical_board_root(root, entry.get("board_id"))),
+        }
     except (OSError, ValueError, RuntimeError) as error:
         return {**entry, "path": str(root), "canonical_error": str(error)}
 
@@ -254,23 +311,39 @@ def canonical_registry_entry(entry: dict[str, Any]) -> dict[str, Any]:
 def decision_markers() -> tuple[str, ...]:
     """Shipped role markers plus whatever this machine added; never a person's name in code."""
     extra = load_registry_file().get("decision_markers")
-    extra = [m for m in extra if isinstance(m, str) and m.strip()] if isinstance(extra, list) else []
+    extra = (
+        [m for m in extra if isinstance(m, str) and m.strip()]
+        if isinstance(extra, list)
+        else []
+    )
     return tuple(dict.fromkeys([*board_lib.DECISION_MARKERS, *extra]))
 
 
-def save_registry(boards: dict[str, dict[str, Any]], markers: list[str] | None = None) -> None:
+def save_registry(
+    boards: dict[str, dict[str, Any]], markers: list[str] | None = None
+) -> None:
     current = load_registry_file()
-    payload = {"version": 1, "boards": boards, "decision_markers": markers if markers is not None else current.get("decision_markers", [])}
+    payload = {
+        "version": 1,
+        "boards": boards,
+        "decision_markers": markers
+        if markers is not None
+        else current.get("decision_markers", []),
+    }
     path = registry_path()
     tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
     os.replace(tmp, path)
 
 
 def add_decision_marker(tag: str) -> list[str]:
     tag = tag.strip()
     if not (tag.startswith("[") and tag.endswith("]") and len(tag) > 2):
-        raise ValueError(f"a decision marker is a bracketed tag like [NAME], not {tag!r}")
+        raise ValueError(
+            f"a decision marker is a bracketed tag like [NAME], not {tag!r}"
+        )
     current = load_registry_file()
     markers = [m for m in current.get("decision_markers", []) if isinstance(m, str)]
     if tag.upper() not in {m.upper() for m in markers}:
@@ -295,7 +368,10 @@ def register_board(root: Path) -> tuple[str, bool]:
     boards = load_registry()
     slug = slug_for(root, boards)
     fresh = slug not in boards
-    entry = {"path": str(root), "registered_at": boards.get(slug, {}).get("registered_at") or utc_now_iso()}
+    entry = {
+        "path": str(root),
+        "registered_at": boards.get(slug, {}).get("registered_at") or utc_now_iso(),
+    }
     board_id = board_lib.read_federation(root / ".manna").get("board_id")
     if board_id:
         entry["board_id"] = board_id
@@ -313,7 +389,9 @@ def scan_boards(scan_root: Path) -> list[Path]:
         if depth >= SCAN_DEPTH:
             return
         try:
-            children = sorted(p for p in directory.iterdir() if p.is_dir() and not p.is_symlink())
+            children = sorted(
+                p for p in directory.iterdir() if p.is_dir() and not p.is_symlink()
+            )
         except OSError:
             return
         for child in children:
@@ -341,11 +419,17 @@ def read_daemon() -> dict[str, Any] | None:
 
 def health(host: str, port: int) -> dict[str, Any] | None:
     try:
-        with urllib.request.urlopen(f"http://{host}:{port}/api/health", timeout=2) as resp:
+        with urllib.request.urlopen(
+            f"http://{host}:{port}/api/health", timeout=2
+        ) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and data.get("server") == SERVER_NAME else {"foreign": True}
+    return (
+        data
+        if isinstance(data, dict) and data.get("server") == SERVER_NAME
+        else {"foreign": True}
+    )
 
 
 def pid_alive(pid: int) -> bool:
@@ -367,6 +451,7 @@ def _digests_enabled() -> bool:
     try:
         sys.path.insert(0, str(SERVE_DIR.parents[2] / "lib"))
         from ai_router import ai_requested  # type: ignore
+
         return ai_requested(digest_lib.FLAG_NAME)
     except Exception:
         return False
@@ -386,9 +471,15 @@ def coord_digest(peers: list[dict[str, Any]], coord: dict[str, Any]) -> str:
     for peer in peers:
         slim = {k: v for k, v in peer.items() if k not in ("age", "age_seconds")}
         if isinstance(slim.get("pulse"), dict):
-            slim["pulse"] = {k: v for k, v in slim["pulse"].items() if k != "updated_at"}
+            slim["pulse"] = {
+                k: v for k, v in slim["pulse"].items() if k != "updated_at"
+            }
         stable_peers.append(slim)
-    return hashlib.sha256(json.dumps({"p": stable_peers, "c": coord}, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:16]
+    return hashlib.sha256(
+        json.dumps({"p": stable_peers, "c": coord}, sort_keys=True, default=str).encode(
+            "utf-8"
+        )
+    ).hexdigest()[:16]
 
 
 # Buckets whose rows the page renders directly. The core serializes each as an
@@ -402,10 +493,15 @@ def hydrate_buckets(state: dict[str, Any]) -> None:
     """Re-share row objects: every rendered bucket points at the same dict as
     all[], keyed by id, so per-row enrichment applied once reaches every
     sheet — including waves[].items and tracks[].items."""
-    index = {row.get("id"): row for row in state.get("all") or [] if isinstance(row, dict)}
+    index = {
+        row.get("id"): row for row in state.get("all") or [] if isinstance(row, dict)
+    }
 
     def swap(rows: list[Any]) -> list[Any]:
-        return [index.get(row.get("id"), row) if isinstance(row, dict) else row for row in rows]
+        return [
+            index.get(row.get("id"), row) if isinstance(row, dict) else row
+            for row in rows
+        ]
 
     for key in ROW_BUCKETS:
         if isinstance(state.get(key), list):
@@ -440,9 +536,16 @@ def prepare_digests(slug: str, state: dict[str, Any], schedule_missing: bool) ->
     cache file's change re-signs the page.
     """
     report = digest_lib.plan(slug, state.get("all") or [])
-    state["digests"] = {"ready": report["ready"], "missing": report["missing"], "model": report["model"], "generating": False}
+    state["digests"] = {
+        "ready": report["ready"],
+        "missing": report["missing"],
+        "model": report["model"],
+        "generating": False,
+    }
     if schedule_missing and report["missing_rows"] and DIGESTS_ENABLED:
-        state["digests"]["generating"] = digest_lib.schedule(slug, report["missing_rows"])
+        state["digests"]["generating"] = digest_lib.schedule(
+            slug, report["missing_rows"]
+        )
 
 
 class BoardCache:
@@ -501,8 +604,18 @@ class BoardCache:
             peers, coord = [], board_lib.EMPTY_COORD
         else:
             peers = board_lib.coord_peers(root, AGENT_DO)
-            coord = board_lib.coord_snapshot(root, AGENT_DO, peers) if peers else board_lib.EMPTY_COORD
-        value = {"fetched_at": now, "peers": peers, "coord": coord, "digest": coord_digest(peers, coord), "glance": board_lib.glance_from_peers(peers)}
+            coord = (
+                board_lib.coord_snapshot(root, AGENT_DO, peers)
+                if peers
+                else board_lib.EMPTY_COORD
+            )
+        value = {
+            "fetched_at": now,
+            "peers": peers,
+            "coord": coord,
+            "digest": coord_digest(peers, coord),
+            "glance": board_lib.glance_from_peers(peers),
+        }
         with self.lock:
             self.bundles[key] = value
         return value
@@ -511,7 +624,14 @@ class BoardCache:
         """Bring every stale bundle current in parallel, one worker per core."""
         now = time.monotonic()
         with self.lock:
-            stale = [r for r in roots if not (self.bundles.get(str(r)) and now - self.bundles[str(r)]["fetched_at"] < COORD_REFRESH_SECONDS)]
+            stale = [
+                r
+                for r in roots
+                if not (
+                    self.bundles.get(str(r))
+                    and now - self.bundles[str(r)]["fetched_at"] < COORD_REFRESH_SECONDS
+                )
+            ]
         if not stale:
             return
         workers = max(1, min(len(stale), os.cpu_count() or 1))
@@ -545,7 +665,9 @@ class BoardCache:
                     self.drift_done[key] = base_sig
                     self.drift_stamps[key] = self.drift_stamps.get(key, 0) + 1
 
-            thread = threading.Thread(target=run, name=f"drift:{root.name}", daemon=True)
+            thread = threading.Thread(
+                target=run, name=f"drift:{root.name}", daemon=True
+            )
             self.drift_jobs[key] = (base_sig, thread)
             thread.start()
 
@@ -557,7 +679,9 @@ class BoardCache:
             live = self.drifts.get(key)
         if not live:
             return
-        file_part = state["drift"].get("file") if isinstance(state.get("drift"), dict) else None
+        file_part = (
+            state["drift"].get("file") if isinstance(state.get("drift"), dict) else None
+        )
         state["drift"] = {
             "present": True,
             "generated_at": live.get("generated_at"),
@@ -570,17 +694,33 @@ class BoardCache:
 
     # -- the page
 
-    def signature(self, root: Path, slug: str | None = None, bundle: dict[str, Any] | None = None) -> str:
+    def signature(
+        self, root: Path, slug: str | None = None, bundle: dict[str, Any] | None = None
+    ) -> str:
         """What a board stream watches: board/git files, live presence,
         federation targets, the drift stamp (bumped when a background
         reconcile finishes, so the page updates without having waited), and
         the optional digest cache."""
         bundle = bundle if bundle is not None else self.bundle(root)
-        sig = (self.base_signature(root) + "|coord:" + bundle["digest"]
-               + "|federation:" + federation_signature()
-               + "|drift:" + str(self.drift_stamps.get(str(root), 0)))
+        sig = (
+            self.base_signature(root)
+            + "|coord:"
+            + bundle["digest"]
+            + "|federation:"
+            + federation_signature()
+            + "|drift:"
+            + str(self.drift_stamps.get(str(root), 0))
+        )
         if slug:
             sig += "|" + self.digest_signature(slug)
+        try:
+            import staffing_classify as sc_lib  # type: ignore
+
+            cpath = sc_lib.cache_path(root)
+            stat = cpath.stat()
+            sig += f"|staffing_cache:{stat.st_mtime_ns}:{stat.st_size}"
+        except Exception:
+            pass
         return sig
 
     def build_lock(self, slug: str) -> threading.Lock:
@@ -608,13 +748,18 @@ class BoardCache:
             # inline (old serve.py measured the 41.7s lock convoy; the rebase
             # reintroduced it inline at 36-60s per page).
             state = board_lib.derive(
-                root, None, decision_markers(), live=False,
+                root,
+                None,
+                decision_markers(),
+                live=False,
                 coord={"peers": bundle["peers"], "coord": bundle["coord"]},
             )
             hydrate_buckets(state)
             self.overlay_drift(key, state)
             state["slug"] = slug
-            state["coord_refreshed_ago"] = round(time.monotonic() - bundle["fetched_at"], 1)
+            state["coord_refreshed_ago"] = round(
+                time.monotonic() - bundle["fetched_at"], 1
+            )
             state["coord_refresh_seconds"] = COORD_REFRESH_SECONDS
             state["act_token"] = ACT_TOKEN
             state["actor"] = serve_identity()["session_id"]
@@ -642,13 +787,32 @@ CACHE = BoardCache()
 EMPTY_GLANCE = {"attention": {}, "needs_you": 0, "working": 0, "here": 0, "gone": 0}
 
 
-def index_row(slug: str, entry: dict[str, Any], markers: tuple[str, ...], fast: bool = False) -> dict[str, Any]:
+def index_row(
+    slug: str, entry: dict[str, Any], markers: tuple[str, ...], fast: bool = False
+) -> dict[str, Any]:
     root = Path(entry.get("path", ""))
-    if not entry.get("canonical_error") and root.is_dir() and (root / ".manna").is_dir():
+    if (
+        not entry.get("canonical_error")
+        and root.is_dir()
+        and (root / ".manna").is_dir()
+    ):
         row = board_lib.summary(root, markers)
         row["coord"] = CACHE.glance_if_warm(root) if fast else CACHE.glance(root)
     else:
-        row = {"name": root.name, "root": str(root), "exists": False, "total": 0, "status_counts": {}, "dreams": 0, "decisions": 0, "drift_count": 0, "drift_generated_at": None, "latest_update": None, "issues_modified_at": None, "coord": EMPTY_GLANCE}
+        row = {
+            "name": root.name,
+            "root": str(root),
+            "exists": False,
+            "total": 0,
+            "status_counts": {},
+            "dreams": 0,
+            "decisions": 0,
+            "drift_count": 0,
+            "drift_generated_at": None,
+            "latest_update": None,
+            "issues_modified_at": None,
+            "coord": EMPTY_GLANCE,
+        }
     row["slug"] = slug
     row["url"] = f"/{urllib.parse.quote(slug)}"
     if entry.get("canonical_error"):
@@ -657,7 +821,12 @@ def index_row(slug: str, entry: dict[str, Any], markers: tuple[str, ...], fast: 
 
 
 def registered_roots(boards: dict[str, dict[str, Any]]) -> list[Path]:
-    return [Path(e.get("path", "")) for e in boards.values() if not e.get("canonical_error") and (Path(e.get("path", "")) / ".manna").is_dir()]
+    return [
+        Path(e.get("path", ""))
+        for e in boards.values()
+        if not e.get("canonical_error")
+        and (Path(e.get("path", "")) / ".manna").is_dir()
+    ]
 
 
 def federation_signature() -> str:
@@ -698,12 +867,18 @@ def resolved_relations(root: Path) -> dict[str, Any] | None:
         data = json.loads(out)
     except json.JSONDecodeError:
         return None
-    if not isinstance(data, dict) or not data.get("success") or not isinstance(data.get("relations"), list):
+    if (
+        not isinstance(data, dict)
+        or not data.get("success")
+        or not isinstance(data.get("relations"), list)
+    ):
         return None
     return data
 
 
-def attach_resolved_relations(state: dict[str, Any], payload: dict[str, Any] | None) -> None:
+def attach_resolved_relations(
+    state: dict[str, Any], payload: dict[str, Any] | None
+) -> None:
     if not payload:
         return
     reports = [row for row in payload.get("relations", []) if isinstance(row, dict)]
@@ -733,25 +908,37 @@ def fast_state(slug: str, root: Path) -> dict[str, Any]:
     marks the intentional live-data gap either way."""
     with CACHE.lock:
         bundle = CACHE.bundles.get(str(root))
-    warm = bundle is not None and time.monotonic() - bundle["fetched_at"] < FAST_BUNDLE_MAX_AGE
+    warm = (
+        bundle is not None
+        and time.monotonic() - bundle["fetched_at"] < FAST_BUNDLE_MAX_AGE
+    )
     if not warm:
-        threading.Thread(target=lambda: CACHE.bundle(root), name=f"warm:{slug}", daemon=True).start()
+        threading.Thread(
+            target=lambda: CACHE.bundle(root), name=f"warm:{slug}", daemon=True
+        ).start()
     state = board_lib.derive(
-        root, None, decision_markers(), live=False,
+        root,
+        None,
+        decision_markers(),
+        live=False,
         coord={"peers": bundle["peers"], "coord": bundle["coord"]} if warm else None,
     )
     hydrate_buckets(state)
     if not warm:
         mark_coordination_unknown(state)
     prepare_digests(slug, state, schedule_missing=False)
-    state.update({
-        "slug": slug,
-        "act_token": ACT_TOKEN,
-        "actor": serve_identity()["session_id"],
-        "coord_refresh_seconds": COORD_REFRESH_SECONDS,
-        "coord_refreshed_ago": round(time.monotonic() - bundle["fetched_at"], 1) if warm else None,
-        "building": True,
-    })
+    state.update(
+        {
+            "slug": slug,
+            "act_token": ACT_TOKEN,
+            "actor": serve_identity()["session_id"],
+            "coord_refresh_seconds": COORD_REFRESH_SECONDS,
+            "coord_refreshed_ago": round(time.monotonic() - bundle["fetched_at"], 1)
+            if warm
+            else None,
+            "building": True,
+        }
+    )
     return state
 
 
@@ -771,14 +958,28 @@ def boards_index(fast: bool = False) -> dict[str, Any]:
         rows = list(pool.map(lambda kv: index_row(kv[0], kv[1], markers, fast), items))
     # needs-you first, then freshest, missing boards last
     rows.sort(key=lambda r: r.get("latest_update") or "", reverse=True)
-    rows.sort(key=lambda r: (not r["exists"], -(r.get("coord") or {}).get("needs_you", 0), -(r.get("coord") or {}).get("working", 0)))
+    rows.sort(
+        key=lambda r: (
+            not r["exists"],
+            -(r.get("coord") or {}).get("needs_you", 0),
+            -(r.get("coord") or {}).get("working", 0),
+        )
+    )
     totals = {
         "needs_you": sum((r.get("coord") or {}).get("needs_you", 0) for r in rows),
         "working": sum((r.get("coord") or {}).get("working", 0) for r in rows),
         "here": sum((r.get("coord") or {}).get("here", 0) for r in rows),
     }
     building = sum(1 for r in rows if r["exists"] and r.get("coord") is None)
-    return {"generated_at": utc_now_iso(), "boards": rows, "count": len(rows), "registry": str(registry_path()), "decision_markers": list(markers), "totals": totals, "building": building}
+    return {
+        "generated_at": utc_now_iso(),
+        "boards": rows,
+        "count": len(rows),
+        "registry": str(registry_path()),
+        "decision_markers": list(markers),
+        "totals": totals,
+        "building": building,
+    }
 
 
 def index_signature() -> str:
@@ -792,7 +993,11 @@ def index_signature() -> str:
     CACHE.refresh_bundles(registered_roots(boards))
     for slug, entry in sorted(boards.items()):
         root = Path(entry.get("path", ""))
-        parts.append(slug + "=" + (CACHE.signature(root) if (root / ".manna").is_dir() else "missing"))
+        parts.append(
+            slug
+            + "="
+            + (CACHE.signature(root) if (root / ".manna").is_dir() else "missing")
+        )
     return "|".join(parts)
 
 
@@ -821,15 +1026,25 @@ class Handler(SimpleHTTPRequestHandler):
 
     # -- helpers
 
-    def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def send_bytes(
+        self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK
+    ) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK) -> None:
-        self.send_bytes(json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), "application/json; charset=utf-8", status)
+    def send_json(
+        self, payload: dict[str, Any], status: HTTPStatus = HTTPStatus.OK
+    ) -> None:
+        self.send_bytes(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
+                "utf-8"
+            ),
+            "application/json; charset=utf-8",
+            status,
+        )
 
     def send_page(self, name: str) -> None:
         path = STATIC_DIR / name
@@ -884,13 +1099,32 @@ class Handler(SimpleHTTPRequestHandler):
         except (ValueError, OSError):
             return self.send_json({"error": "bad request body"}, HTTPStatus.BAD_REQUEST)
         if not isinstance(body, dict) or body.get("token") != ACT_TOKEN:
-            return self.send_json({"error": "act token missing or stale; reload the page"}, HTTPStatus.FORBIDDEN)
-        result = perform(parts[0], root, str(body.get("action") or ""), body.get("id") if isinstance(body.get("id"), str) else None, bool(body.get("confirm")))
-        return self.send_json(result, HTTPStatus.OK if result.get("ok") or result.get("needs_confirm") else HTTPStatus.CONFLICT)
+            return self.send_json(
+                {"error": "act token missing or stale; reload the page"},
+                HTTPStatus.FORBIDDEN,
+            )
+        result = perform(
+            parts[0],
+            root,
+            str(body.get("action") or ""),
+            body.get("id") if isinstance(body.get("id"), str) else None,
+            bool(body.get("confirm")),
+        )
+        return self.send_json(
+            result,
+            HTTPStatus.OK
+            if result.get("ok") or result.get("needs_confirm")
+            else HTTPStatus.CONFLICT,
+        )
 
     def do_GET(self) -> None:  # noqa: N802
         if not self.host_allowed():
-            return self.send_json({"error": "host not allowed; address this daemon by 127.0.0.1 or localhost"}, HTTPStatus.FORBIDDEN)
+            return self.send_json(
+                {
+                    "error": "host not allowed; address this daemon by 127.0.0.1 or localhost"
+                },
+                HTTPStatus.FORBIDDEN,
+            )
         parsed = urllib.parse.urlparse(self.path)
         parts = [urllib.parse.unquote(p) for p in parsed.path.split("/") if p]
 
@@ -905,7 +1139,12 @@ class Handler(SimpleHTTPRequestHandler):
         slug = parts[0]
         root = self.resolve_board(slug)
         if root is None:
-            return self.send_json({"error": f"no registered board named {slug!r}; run `agent-do manna serve` inside the project"}, HTTPStatus.NOT_FOUND)
+            return self.send_json(
+                {
+                    "error": f"no registered board named {slug!r}; run `agent-do manna serve` inside the project"
+                },
+                HTTPStatus.NOT_FOUND,
+            )
         rest = parts[1:]
         if not rest:
             return self.send_page("board.html")
@@ -919,7 +1158,10 @@ class Handler(SimpleHTTPRequestHandler):
                 _, state = CACHE.state(slug, root)
                 return self.send_json(state)
             if rest == ["api", "events"]:
-                return self.stream(lambda: CACHE.signature(root, slug), lambda: CACHE.state(slug, root)[1])
+                return self.stream(
+                    lambda: CACHE.signature(root, slug),
+                    lambda: CACHE.state(slug, root)[1],
+                )
             if rest == ["api", "summary"]:
                 return self.send_summary(slug, root, parsed.query)
             if rest == ["api", "handoff"]:
@@ -927,17 +1169,36 @@ class Handler(SimpleHTTPRequestHandler):
             if rest == ["api", "ask"]:
                 question = urllib.parse.parse_qs(parsed.query).get("q", [""])[0]
                 if not DIGESTS_ENABLED:
-                    return self.send_json({"answer": None, "cited": [], "error": "asking needs a model credential (AGENT_DO_SERVE_AI)"})
+                    return self.send_json(
+                        {
+                            "answer": None,
+                            "cited": [],
+                            "error": "asking needs a model credential (AGENT_DO_SERVE_AI)",
+                        }
+                    )
                 _, state = CACHE.state(slug, root)
                 return self.send_json(digest_lib.ask(state.get("all", []), question))
         except RuntimeError as error:
-            sys.stdout.write(f"[error] {slug} {'/'.join(rest)}: {error}\n"); sys.stdout.flush()
-            return self.send_json({"error": str(error), "slug": slug}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            sys.stdout.write(f"[error] {slug} {'/'.join(rest)}: {error}\n")
+            sys.stdout.flush()
+            return self.send_json(
+                {"error": str(error), "slug": slug}, HTTPStatus.INTERNAL_SERVER_ERROR
+            )
         return self.send_json({"error": "unknown path"}, HTTPStatus.NOT_FOUND)
 
     def route_api(self, parts: list[str], query: str) -> None:
         if parts == ["health"]:
-            return self.send_json({"server": SERVER_NAME, "pid": os.getpid(), "port": self.server.server_address[1], "boards": len(load_registry()), "started_at": getattr(self.server, "started_at", None), "source": SOURCE_HASH, "digests": DIGESTS_ENABLED})
+            return self.send_json(
+                {
+                    "server": SERVER_NAME,
+                    "pid": os.getpid(),
+                    "port": self.server.server_address[1],
+                    "boards": len(load_registry()),
+                    "started_at": getattr(self.server, "started_at", None),
+                    "source": SOURCE_HASH,
+                    "digests": DIGESTS_ENABLED,
+                }
+            )
         if parts == ["boards"]:
             fast = urllib.parse.parse_qs(query).get("fast", ["0"])[0] == "1"
             return self.send_json(boards_index(fast))
@@ -961,21 +1222,31 @@ class Handler(SimpleHTTPRequestHandler):
         _, state = CACHE.state(slug, root)
         row = next((r for r in state.get("all", []) if r.get("id") == issue_id), None)
         if row is None:
-            return self.send_json({"error": f"no issue {issue_id!r} on this board"}, HTTPStatus.NOT_FOUND)
+            return self.send_json(
+                {"error": f"no issue {issue_id!r} on this board"}, HTTPStatus.NOT_FOUND
+            )
         prompt = row.get("prompt")
         if not prompt:
-            return self.send_json({"error": f"{issue_id} has no paired handoff"}, HTTPStatus.NOT_FOUND)
+            return self.send_json(
+                {"error": f"{issue_id} has no paired handoff"}, HTTPStatus.NOT_FOUND
+            )
         handoff_root = (root / ".handoff").resolve()
         local = (root / str(prompt)).resolve()
         if not (local.is_relative_to(handoff_root) and local.suffix == ".md"):
-            return self.send_json({"error": "handoff path escapes .handoff/"}, HTTPStatus.FORBIDDEN)
+            return self.send_json(
+                {"error": "handoff path escapes .handoff/"}, HTTPStatus.FORBIDDEN
+            )
         if not local.is_file():
-            return self.send_json({"error": f"handoff file missing: {prompt}"}, HTTPStatus.NOT_FOUND)
-        return self.send_json({
-            "id": issue_id,
-            "path": str(prompt),
-            "content": local.read_text(encoding="utf-8", errors="replace"),
-        })
+            return self.send_json(
+                {"error": f"handoff file missing: {prompt}"}, HTTPStatus.NOT_FOUND
+            )
+        return self.send_json(
+            {
+                "id": issue_id,
+                "path": str(prompt),
+                "content": local.read_text(encoding="utf-8", errors="replace"),
+            }
+        )
 
     def stream(self, signature_fn, payload_fn) -> None:
         """Server-sent events: a fresh payload whenever the signature moves."""
@@ -993,15 +1264,20 @@ class Handler(SimpleHTTPRequestHandler):
                 try:
                     sig = signature_fn()
                     if sig != previous:
-                        payload = json.dumps(payload_fn(), ensure_ascii=False, separators=(",", ":"))
-                        self.wfile.write(f"event: state\ndata: {payload}\n\n".encode("utf-8"))
+                        payload = json.dumps(
+                            payload_fn(), ensure_ascii=False, separators=(",", ":")
+                        )
+                        self.wfile.write(
+                            f"event: state\ndata: {payload}\n\n".encode("utf-8")
+                        )
                         previous = sig
                     else:
                         self.wfile.write(b": hb\n\n")
                 except RuntimeError as error:
                     if str(error) != reported:
                         reported = str(error)
-                        sys.stdout.write(f"[stream error] {error}\n"); sys.stdout.flush()
+                        sys.stdout.write(f"[stream error] {error}\n")
+                        sys.stdout.flush()
                     self.wfile.write(b": hb\n\n")
                 self.wfile.flush()
                 time.sleep(POLL_INTERVAL_SECONDS)
@@ -1014,9 +1290,17 @@ def _send_summary(handler: "Handler", slug: str, root: Path, query: str) -> None
     _, state = CACHE.state(slug, root)
     row = next((r for r in state.get("all", []) if r.get("id") == issue_id), None)
     if row is None:
-        return handler.send_json({"error": "no such item on this board"}, HTTPStatus.NOT_FOUND)
+        return handler.send_json(
+            {"error": "no such item on this board"}, HTTPStatus.NOT_FOUND
+        )
     if not DIGESTS_ENABLED:
-        return handler.send_json({"id": issue_id, "summary": None, "error": "summaries need a model credential (AGENT_DO_SERVE_AI)"})
+        return handler.send_json(
+            {
+                "id": issue_id,
+                "summary": None,
+                "error": "summaries need a model credential (AGENT_DO_SERVE_AI)",
+            }
+        )
     result = digest_lib.summarize(slug, row)
     result["id"] = issue_id
     return handler.send_json(result)
@@ -1029,7 +1313,17 @@ def run_server(host: str, port: int) -> None:
     server.stopping = False
     bound_port = server.server_address[1]
     daemon_path().write_text(
-        json.dumps({"pid": os.getpid(), "host": host, "port": bound_port, "started_at": server.started_at, "log": str(log_path())}, indent=2) + "\n",
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "host": host,
+                "port": bound_port,
+                "started_at": server.started_at,
+                "log": str(log_path()),
+            },
+            indent=2,
+        )
+        + "\n",
         encoding="utf-8",
     )
 
@@ -1049,12 +1343,25 @@ def run_server(host: str, port: int) -> None:
             time.sleep(POLL_INTERVAL_SECONDS * 5)
             try:
                 if source_hash() != SOURCE_HASH:
-                    os.execv(sys.executable, [sys.executable, str(Path(__file__).resolve()), "--foreground", "--host", host, "--port", str(bound_port)])
+                    os.execv(
+                        sys.executable,
+                        [
+                            sys.executable,
+                            str(Path(__file__).resolve()),
+                            "--foreground",
+                            "--host",
+                            host,
+                            "--port",
+                            str(bound_port),
+                        ],
+                    )
             except OSError:
                 continue
 
     threading.Thread(target=watch_source, name="source-watch", daemon=True).start()
-    print(f"{SERVER_NAME}: http://{host}:{bound_port}/  (read-only; boards register via `agent-do manna serve`)")
+    print(
+        f"{SERVER_NAME}: http://{host}:{bound_port}/  (read-only; boards register via `agent-do manna serve`)"
+    )
     sys.stdout.flush()
     try:
         server.serve_forever()
@@ -1078,7 +1385,12 @@ def ensure_daemon(host: str, port: int) -> dict[str, Any]:
         live = health(existing.get("host", host), int(existing.get("port", port)))
         if live and not live.get("foreign"):
             if live.get("source") == SOURCE_HASH:
-                return {"status": "running", "port": int(existing["port"]), "pid": int(existing["pid"]), "host": existing.get("host", host)}
+                return {
+                    "status": "running",
+                    "port": int(existing["port"]),
+                    "pid": int(existing["pid"]),
+                    "host": existing.get("host", host),
+                }
             # The code on disk moved under the daemon: restart so the page
             # renders the current derivation, not the one it booted with.
             stop_daemon()
@@ -1086,14 +1398,31 @@ def ensure_daemon(host: str, port: int) -> dict[str, Any]:
     probe = health(host, port)
     if probe and not probe.get("foreign"):
         if probe.get("source") == SOURCE_HASH:
-            return {"status": "running", "port": port, "pid": probe.get("pid"), "host": host}
-        raise RuntimeError(f"a {SERVER_NAME} on port {port} runs different code and is not this home's daemon; stop it or pick another --port")
+            return {
+                "status": "running",
+                "port": port,
+                "pid": probe.get("pid"),
+                "host": host,
+            }
+        raise RuntimeError(
+            f"a {SERVER_NAME} on port {port} runs different code and is not this home's daemon; stop it or pick another --port"
+        )
     if probe and probe.get("foreign"):
-        raise RuntimeError(f"port {port} is held by something that is not {SERVER_NAME}; pick another with --port")
+        raise RuntimeError(
+            f"port {port} is held by something that is not {SERVER_NAME}; pick another with --port"
+        )
 
     log = log_path().open("ab")
     child = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--foreground", "--host", host, "--port", str(port)],
+        [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--foreground",
+            "--host",
+            host,
+            "--port",
+            str(port),
+        ],
         stdout=log,
         stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL,
@@ -1107,7 +1436,12 @@ def ensure_daemon(host: str, port: int) -> dict[str, Any]:
         if current and current.get("pid") == child.pid:
             live = health(host, int(current["port"]))
             if live and not live.get("foreign"):
-                return {"status": "started", "port": int(current["port"]), "pid": child.pid, "host": host}
+                return {
+                    "status": "started",
+                    "port": int(current["port"]),
+                    "pid": child.pid,
+                    "host": host,
+                }
         time.sleep(POLL_INTERVAL_SECONDS / 10)
     raise RuntimeError(f"daemon exited with code {child.returncode}; see {log_path()}")
 
@@ -1202,19 +1536,29 @@ def main(argv: list[str]) -> int:
         current = read_daemon()
         live = None
         if current and pid_alive(int(current.get("pid", 0))):
-            live = health(current.get("host", args.host), int(current.get("port", args.port)))
+            live = health(
+                current.get("host", args.host), int(current.get("port", args.port))
+            )
         boards = load_registry()
         payload = {
             "running": bool(live and not live.get("foreign")),
             "daemon": current if live else None,
-            "index": f"http://{current.get('host', args.host)}:{current.get('port')}/" if live and current else None,
-            "boards": {slug: entry.get("path") for slug, entry in sorted(boards.items())},
+            "index": f"http://{current.get('host', args.host)}:{current.get('port')}/"
+            if live and current
+            else None,
+            "boards": {
+                slug: entry.get("path") for slug, entry in sorted(boards.items())
+            },
             "count": len(boards),
         }
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
-            print("running:", payload["running"], "" if not payload["index"] else payload["index"])
+            print(
+                "running:",
+                payload["running"],
+                "" if not payload["index"] else payload["index"],
+            )
             for slug, path in payload["boards"].items():
                 print(f"  /{slug}  {path}")
         return 0
@@ -1227,7 +1571,11 @@ def main(argv: list[str]) -> int:
             print(f"error: {error}", file=sys.stderr)
             return 2
         payload = {"decision_markers": list(decision_markers()), "added": markers}
-        print(json.dumps(payload, indent=2) if args.json else "decision markers: " + " ".join(payload["decision_markers"]))
+        print(
+            json.dumps(payload, indent=2)
+            if args.json
+            else "decision markers: " + " ".join(payload["decision_markers"])
+        )
         if not args.scan and board_lib.find_board_root(Path.cwd()) is None:
             return 0
 
@@ -1237,7 +1585,11 @@ def main(argv: list[str]) -> int:
         for root in found:
             slug, fresh = register_board(root)
             added.append({"slug": slug, "path": str(root), "new": fresh})
-        payload = {"scanned": str(Path(args.scan).resolve()), "found": len(found), "registered": added}
+        payload = {
+            "scanned": str(Path(args.scan).resolve()),
+            "found": len(found),
+            "registered": added,
+        }
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
@@ -1266,10 +1618,22 @@ def main(argv: list[str]) -> int:
         return 1
 
     base = f"http://{daemon['host']}:{daemon['port']}"
-    payload: dict[str, Any] = {"success": True, "daemon": daemon["status"], "pid": daemon["pid"], "port": daemon["port"], "index": f"{base}/"}
+    payload: dict[str, Any] = {
+        "success": True,
+        "daemon": daemon["status"],
+        "pid": daemon["pid"],
+        "port": daemon["port"],
+        "index": f"{base}/",
+    }
     if root is not None:
         slug, _ = register_board(root)
-        payload.update({"slug": slug, "board": str(root), "url": f"{base}/{urllib.parse.quote(slug)}"})
+        payload.update(
+            {
+                "slug": slug,
+                "board": str(root),
+                "url": f"{base}/{urllib.parse.quote(slug)}",
+            }
+        )
         if args.open:
             webbrowser.open(payload["url"])
     else:

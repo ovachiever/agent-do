@@ -14,7 +14,14 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from models import apply_doctor_fixes, doctor_report, generation_params, load_config, parse_model_ref, resolve  # noqa: E402
+from models import (
+    apply_doctor_fixes,
+    doctor_report,
+    generation_params,
+    load_config,
+    parse_model_ref,
+    resolve,
+)  # noqa: E402
 
 
 def require(condition: bool, message: str) -> None:
@@ -33,7 +40,10 @@ def fixture_config(path: Path) -> None:
                         "env": "TEST_FAST_MODEL",
                         "generation": {"effort": "low", "thinking": "adaptive"},
                     },
-                    "vision": {"chain": ["anthropic/live-model"], "env": "TEST_VISION_MODEL"},
+                    "vision": {
+                        "chain": ["anthropic/live-model"],
+                        "env": "TEST_VISION_MODEL",
+                    },
                     "deep": {
                         "chain": ["deep-model"],
                         "env": "TEST_DEEP_MODEL",
@@ -44,7 +54,10 @@ def fixture_config(path: Path) -> None:
                     "live-model": {
                         "provider": "anthropic",
                         "capabilities": {
-                            "thinking": {"supported": True, "types": {"adaptive": {"supported": True}}},
+                            "thinking": {
+                                "supported": True,
+                                "types": {"adaptive": {"supported": True}},
+                            },
                             "effort": {"supported": True, "low": {"supported": True}},
                         },
                     },
@@ -67,18 +80,31 @@ def main() -> None:
             os.environ["AGENT_DO_MODELS_FILE"] = str(config)
             os.environ.pop("TEST_FAST_MODEL", None)
             selected = resolve("fast")
-            require(selected["model"] == "live-model", f"retired entry was not skipped: {selected}")
-            require(parse_model_ref("openai/gpt-test") == ("openai", "gpt-test"), "provider prefix lost")
-            require(parse_model_ref("claude-test") == ("anthropic", "claude-test"), "bare model must remain Anthropic")
+            require(
+                selected["model"] == "live-model",
+                f"retired entry was not skipped: {selected}",
+            )
+            require(
+                parse_model_ref("openai/gpt-test") == ("openai", "gpt-test"),
+                "provider prefix lost",
+            )
+            require(
+                parse_model_ref("claude-test") == ("anthropic", "claude-test"),
+                "bare model must remain Anthropic",
+            )
 
             os.environ["TEST_FAST_MODEL"] = "env-model"
             selected = resolve("fast")
-            require(selected["model"] == "env-model", f"env override did not win: {selected}")
+            require(
+                selected["model"] == "env-model",
+                f"env override did not win: {selected}",
+            )
 
             os.environ.pop("TEST_FAST_MODEL", None)
             params = generation_params("live-model", "anthropic", "fast")
             require(
-                params == {
+                params
+                == {
                     "thinking": {"type": "adaptive", "display": "omitted"},
                     "output_config": {"effort": "low"},
                 },
@@ -86,7 +112,10 @@ def main() -> None:
             )
             os.environ["AGENT_DO_AI_EFFORT"] = "medium"
             overridden = generation_params("live-model", "anthropic", "fast")
-            require(overridden["output_config"] == {"effort": "medium"}, f"effort env override lost: {overridden}")
+            require(
+                overridden["output_config"] == {"effort": "medium"},
+                f"effort env override lost: {overridden}",
+            )
             os.environ.pop("AGENT_DO_AI_EFFORT", None)
 
             env = old_env.copy()
@@ -103,11 +132,19 @@ def main() -> None:
             )
             require(result.returncode == 0, result.stderr or result.stdout)
             payload = json.loads(result.stdout)
-            require(payload["model"] == "live-model", f"unexpected CLI resolution: {payload}")
-            require(len(payload["candidates"]) == 1, f"resolved JSON must expose fallback candidates: {payload}")
+            require(
+                payload["model"] == "live-model",
+                f"unexpected CLI resolution: {payload}",
+            )
+            require(
+                len(payload["candidates"]) == 1,
+                f"resolved JSON must expose fallback candidates: {payload}",
+            )
 
             env.pop("ANTHROPIC_API_KEY", None)
             env.pop("OPENAI_API_KEY", None)
+            env.pop("OPENROUTER_API_KEY", None)
+            env.pop("GOOGLE_API_KEY", None)
             doctor = subprocess.run(
                 [str(ROOT / "agent-do"), "models", "doctor", "--json"],
                 cwd=ROOT,
@@ -119,7 +156,10 @@ def main() -> None:
             require(doctor.returncode == 0, doctor.stderr or doctor.stdout)
             doctor_payload = json.loads(doctor.stdout)
             require(
-                all(item["status"] == "skipped" for item in doctor_payload["providers"].values()),
+                all(
+                    item["status"] == "skipped"
+                    for item in doctor_payload["providers"].values()
+                ),
                 f"missing optional keys must warn-and-skip: {doctor_payload}",
             )
 
@@ -131,6 +171,7 @@ def main() -> None:
             )
 
             check_cross_provider_fallback(Path(tmp))
+            check_openrouter_and_google_generation(Path(tmp))
             check_doctor_retired_vs_unavailable(Path(tmp))
         finally:
             os.environ.clear()
@@ -139,33 +180,113 @@ def main() -> None:
     print("model resolution tests passed")
 
 
+def check_openrouter_and_google_generation(tmp: Path) -> None:
+    config = tmp / "or-google-models.yaml"
+    config.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "roles": {
+                    "fast": {
+                        "chain": ["openrouter/openai/gpt-6.1-terra"],
+                        "generation": {"effort": "none"},
+                    },
+                    "vision": {
+                        "chain": ["google/gemini-4-neon"],
+                        "generation": {"effort": "high"},
+                    },
+                    "deep": {"chain": ["anthropic/claude-opus-4-8"]},
+                },
+                "models": {
+                    "openrouter/openai/gpt-6.1-terra": {
+                        "provider": "openrouter",
+                        "max_tokens": 128000,
+                        "capabilities": {
+                            "reasoning_effort": {
+                                "supported": True,
+                                "values": ["none", "low", "medium", "high"],
+                            }
+                        },
+                    },
+                    "google/gemini-4-neon": {
+                        "provider": "google",
+                        "max_tokens": 65536,
+                        "capabilities": {
+                            "thinking_level": {
+                                "supported": True,
+                                "values": ["low", "medium", "high", "xhigh"],
+                            }
+                        },
+                    },
+                },
+                "retired": {"openrouter": [], "google": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    old_config = os.environ.get("AGENT_DO_MODELS_FILE")
+    try:
+        os.environ["AGENT_DO_MODELS_FILE"] = str(config)
+        fast = resolve("fast")
+        require(
+            fast["provider"] == "openrouter"
+            and fast["model"] == "openai/gpt-6.1-terra",
+            f"unexpected OpenRouter fast resolution: {fast}",
+        )
+        require(
+            generation_params("openai/gpt-6.1-terra", "openrouter", "fast")
+            == {"reasoning": {"effort": "none"}},
+            "OpenRouter fast effort=none did not map cleanly",
+        )
+        vision = resolve("vision")
+        require(
+            vision["provider"] == "google" and vision["model"] == "gemini-4-neon",
+            f"unexpected Google vision resolution: {vision}",
+        )
+        require(
+            generation_params("gemini-4-neon", "google", "vision")
+            == {"thinkingConfig": {"thinkingLevel": "HIGH"}},
+            "Google vision thinkingLevel=HIGH did not map cleanly",
+        )
+    finally:
+        if old_config is None:
+            os.environ.pop("AGENT_DO_MODELS_FILE", None)
+        else:
+            os.environ["AGENT_DO_MODELS_FILE"] = old_config
+
+
 def check_cross_provider_fallback(tmp: Path) -> None:
     import ai_router
 
     config = tmp / "fallback-models.yaml"
     config.write_text(
-        json.dumps({
-            "version": 1,
-            "roles": {
-                "fast": {
-                    "chain": ["anthropic/missing-model", "openai/live-openai"],
-                    "generation": {"effort": "low"},
-                },
-                "vision": {"chain": ["openai/live-openai"]},
-                "deep": {"chain": ["openai/live-openai"]},
-            },
-            "models": {
-                "openai/live-openai": {
-                    "provider": "openai",
-                    "max_tokens": 128,
-                    "capabilities": {
-                        "reasoning_effort": {"supported": True, "values": ["low", "max"]},
+        json.dumps(
+            {
+                "version": 1,
+                "roles": {
+                    "fast": {
+                        "chain": ["anthropic/missing-model", "openai/live-openai"],
+                        "generation": {"effort": "low"},
                     },
-                    "generation": {"reasoning": {"effort": "max"}},
-                }
-            },
-            "retired": {"anthropic": [], "openai": []},
-        }),
+                    "vision": {"chain": ["openai/live-openai"]},
+                    "deep": {"chain": ["openai/live-openai"]},
+                },
+                "models": {
+                    "openai/live-openai": {
+                        "provider": "openai",
+                        "max_tokens": 128,
+                        "capabilities": {
+                            "reasoning_effort": {
+                                "supported": True,
+                                "values": ["low", "max"],
+                            },
+                        },
+                        "generation": {"reasoning": {"effort": "max"}},
+                    }
+                },
+                "retired": {"anthropic": [], "openai": []},
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -184,8 +305,13 @@ def check_cross_provider_fallback(tmp: Path) -> None:
             self.responses = self
 
         def create(self, **kwargs):
-            require(kwargs["model"] == "live-openai", f"wrong fallback request: {kwargs}")
-            require(kwargs["reasoning"] == {"effort": "low"}, f"reasoning params lost: {kwargs}")
+            require(
+                kwargs["model"] == "live-openai", f"wrong fallback request: {kwargs}"
+            )
+            require(
+                kwargs["reasoning"] == {"effort": "low"},
+                f"reasoning params lost: {kwargs}",
+            )
             return SimpleNamespace(output_text="ok")
 
     old_anthropic, old_openai = ai_router.anthropic, ai_router.openai
@@ -197,11 +323,21 @@ def check_cross_provider_fallback(tmp: Path) -> None:
         os.environ["OPENAI_API_KEY"] = "fake-openai"
         ai_router.anthropic = SimpleNamespace(Anthropic=FakeAnthropicClient)
         ai_router.openai = SimpleNamespace(OpenAI=FakeOpenAIClient)
-        response = ai_router.llm_call("fast", [{"role": "user", "content": "hello"}], max_tokens=64)
-        require(response.provider == "openai" and response.text == "ok", f"cross-provider fallback failed: {response}")
+        response = ai_router.llm_call(
+            "fast", [{"role": "user", "content": "hello"}], max_tokens=64
+        )
+        require(
+            response.provider == "openai" and response.text == "ok",
+            f"cross-provider fallback failed: {response}",
+        )
         os.environ.pop("ANTHROPIC_API_KEY", None)
-        response = ai_router.llm_call("fast", [{"role": "user", "content": "hello"}], max_tokens=64)
-        require(response.provider == "openai", f"unconfigured optional provider was not skipped: {response}")
+        response = ai_router.llm_call(
+            "fast", [{"role": "user", "content": "hello"}], max_tokens=64
+        )
+        require(
+            response.provider == "openai",
+            f"unconfigured optional provider was not skipped: {response}",
+        )
     finally:
         ai_router.anthropic, ai_router.openai = old_anthropic, old_openai
         if old_config is None:
@@ -230,13 +366,17 @@ def check_doctor_retired_vs_unavailable(tmp: Path) -> None:
 
     models_module._provider_request = forbidden_request
     try:
-        forbidden_status, _ = models_module.probe_provider_model("openai", "restricted-model")
+        forbidden_status, _ = models_module.probe_provider_model(
+            "openai", "restricted-model"
+        )
     finally:
         models_module._provider_request = original_request
     require(forbidden_status == "unavailable", "mock 403 must classify as unavailable")
 
     def probe(provider: str, _model: str):
-        return ("retired", None) if provider == "anthropic" else (forbidden_status, None)
+        return (
+            ("retired", None) if provider == "anthropic" else (forbidden_status, None)
+        )
 
     report = doctor_report(
         config,
@@ -244,9 +384,15 @@ def check_doctor_retired_vs_unavailable(tmp: Path) -> None:
         probe_model=probe,
         credential_present=lambda _provider: True,
     )
-    require(report["retired_candidates"] == {"anthropic": ["retired-model"]}, f"403 became retirement: {report}")
+    require(
+        report["retired_candidates"] == {"anthropic": ["retired-model"]},
+        f"403 became retirement: {report}",
+    )
     restricted = next(item for item in report["models"] if item["provider"] == "openai")
-    require(restricted["status"] == "unavailable", f"credential-scoped model misclassified: {report}")
+    require(
+        restricted["status"] == "unavailable",
+        f"credential-scoped model misclassified: {report}",
+    )
 
     fix_path = tmp / "doctor-fix.yaml"
     fix_path.write_text(json.dumps(config), encoding="utf-8")
@@ -260,8 +406,14 @@ def check_doctor_retired_vs_unavailable(tmp: Path) -> None:
             os.environ.pop("AGENT_DO_MODELS_FILE", None)
         else:
             os.environ["AGENT_DO_MODELS_FILE"] = old_path
-    require(fixed["retired"]["anthropic"] == ["retired-model"], f"verified retirement not persisted: {fixed}")
-    require(fixed["retired"]["openai"] == [], f"unavailable model persisted as retired: {fixed}")
+    require(
+        fixed["retired"]["anthropic"] == ["retired-model"],
+        f"verified retirement not persisted: {fixed}",
+    )
+    require(
+        fixed["retired"]["openai"] == [],
+        f"unavailable model persisted as retired: {fixed}",
+    )
 
 
 if __name__ == "__main__":

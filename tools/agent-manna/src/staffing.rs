@@ -8,13 +8,15 @@
 //! per-ticket models and launch waves without hardcoded model rot. Un-annotated
 //! actionable work may receive deterministic, read-only intent recommendations.
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::issue::{Issue, IssueStatus, IssueType};
 
@@ -1008,9 +1010,9 @@ impl StaffingPolicy {
     }
 
     fn from_config(path: Option<PathBuf>, mut config: StaffingConfigFile) -> Result<Self, String> {
-        if !matches!(config.version, 1 | 2) {
+        if !matches!(config.version, 1 | 2 | 3) {
             return Err(format!(
-                "unsupported staffing.yaml version {} (expected 1 or 2)",
+                "unsupported staffing.yaml version {} (expected 1, 2 or 3)",
                 config.version
             ));
         }
@@ -1205,6 +1207,32 @@ impl StaffingPolicy {
         dispatch.map(|spec| self.resolve(spec))
     }
 
+    pub fn rubric_hash(&self) -> String {
+        let mut parts = Vec::with_capacity(self.intents.0.len() + 1);
+        parts.push("staffing-rubric/1".to_string());
+        for (name, cfg) in &self.intents.0 {
+            let desc = cfg.description.as_deref().unwrap_or("").trim();
+            parts.push(format!("{name}\x1f{desc}"));
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(parts.join("\0").as_bytes());
+        format!("{:x}", hasher.finalize())[..16].to_string()
+    }
+
+    pub fn issue_classification_hash(&self, issue: &Issue) -> String {
+        let rubric = self.rubric_hash();
+        let title = issue.title.trim();
+        let desc = issue.description.as_deref().unwrap_or("").trim();
+        let handoff = issue.handoff_digest.as_deref().unwrap_or("").trim();
+        let material = format!(
+            "staffing-item/1\0{rubric}\0{}\0{title}\0{desc}\0{handoff}",
+            issue.id
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(material.as_bytes());
+        format!("{:x}", hasher.finalize())[..16].to_string()
+    }
+
     /// Shared read-time policy for show/list/state. State already derives the
     /// decision and track eligibility, so it passes those facts directly.
     pub fn resolve_issue(
@@ -1212,6 +1240,16 @@ impl StaffingPolicy {
         issue: &Issue,
         decision: bool,
         claimable_track: bool,
+    ) -> Option<ResolvedDispatch> {
+        self.resolve_issue_cached(issue, decision, claimable_track, None)
+    }
+
+    pub fn resolve_issue_cached(
+        &self,
+        issue: &Issue,
+        decision: bool,
+        claimable_track: bool,
+        cache: Option<&StaffingClassificationCache>,
     ) -> Option<ResolvedDispatch> {
         if let Some(dispatch) = &issue.dispatch {
             return Some(self.resolve(dispatch));
@@ -1232,6 +1270,37 @@ impl StaffingPolicy {
                 IntentSource::Inferred,
                 &DispatchSpec::default(),
             ));
+        }
+        if let Some(entry) = cache.and_then(|c| c.items.get(&issue.id)) {
+            if entry.hash == self.issue_classification_hash(issue) {
+                let cached_intent = entry.intent.trim().to_ascii_lowercase();
+                let rationale = entry
+                    .rationale
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
+                if cached_intent == "operator" {
+                    return Some(Self::operator(
+                        None,
+                        IntentSource::Inferred,
+                        &DispatchSpec {
+                            rationale,
+                            ..DispatchSpec::default()
+                        },
+                    ));
+                }
+                if self.intents.get(&cached_intent).is_some() {
+                    let mut resolved = self.resolve(&DispatchSpec {
+                        intent: Some(cached_intent),
+                        rationale,
+                        ..DispatchSpec::default()
+                    });
+                    resolved.actor = None;
+                    resolved.intent_source = Some(IntentSource::Inferred);
+                    return Some(resolved);
+                }
+            }
         }
         let description = issue
             .description
@@ -1279,6 +1348,16 @@ impl StaffingPolicy {
         issues: &[Issue],
         markers: &[String],
     ) -> Option<ResolvedDispatch> {
+        self.resolve_on_board_cached(issue, issues, markers, None)
+    }
+
+    pub fn resolve_on_board_cached(
+        &self,
+        issue: &Issue,
+        issues: &[Issue],
+        markers: &[String],
+        cache: Option<&StaffingClassificationCache>,
+    ) -> Option<ResolvedDispatch> {
         let claimable_track = crate::track::is_dispatchable_track(issue) && {
             let children = crate::track::track_children(issues, issue, &[], markers);
             (children.next.is_some() || (children.total > 0 && children.open == 0))
@@ -1288,10 +1367,11 @@ impl StaffingPolicy {
                         .any(|row| &row.id == id && row.status == IssueStatus::Done)
                 })
         };
-        self.resolve_issue(
+        self.resolve_issue_cached(
             issue,
             crate::state::is_decision(&issue.title, markers),
             claimable_track,
+            cache,
         )
     }
 
@@ -1311,11 +1391,138 @@ fn normalized_model(value: Option<&str>) -> Result<Option<String>, String> {
 
 fn builtin_intent_runtime(intent: &str) -> Option<DispatchRuntime> {
     match intent {
-        "audit" | "systems_math" => Some(DispatchRuntime::Codex),
-        "data_arch" | "design" => Some(DispatchRuntime::Antigravity),
-        "feature" => Some(DispatchRuntime::Claude),
+        "audit" | "spec_audit" | "systems_math" => Some(DispatchRuntime::Codex),
+        "data_arch" | "design" | "fast_code_ui" | "corpus_audit" => {
+            Some(DispatchRuntime::Antigravity)
+        }
+        "feature" | "architecture" | "editorial_prose" => Some(DispatchRuntime::Claude),
         _ => None,
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct StaffingClassificationEntry {
+    #[serde(default)]
+    pub hash: String,
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub rationale: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct StaffingClassificationFile {
+    #[serde(default)]
+    items: HashMap<String, StaffingClassificationEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StaffingClassificationCache {
+    pub items: HashMap<String, StaffingClassificationEntry>,
+}
+
+pub fn board_cache_hash(root: &Path) -> String {
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    format!("{:x}", hasher.finalize())[..16].to_string()
+}
+
+pub fn load_classification_cache(root: &Path) -> StaffingClassificationCache {
+    let Some(home) = agent_do_home() else {
+        return StaffingClassificationCache::default();
+    };
+    load_classification_cache_at(&home, root)
+}
+
+pub fn load_classification_cache_at(home: &Path, root: &Path) -> StaffingClassificationCache {
+    let path = home
+        .join("manna")
+        .join("staffing-cache")
+        .join(format!("{}.json", board_cache_hash(root)));
+    let Ok(text) = fs::read_to_string(path) else {
+        return StaffingClassificationCache::default();
+    };
+    serde_json::from_str::<StaffingClassificationFile>(&text)
+        .map(|parsed| StaffingClassificationCache {
+            items: parsed.items,
+        })
+        .unwrap_or_default()
+}
+
+impl StaffingPolicy {
+    pub fn has_cached_classification(
+        &self,
+        issue: &Issue,
+        cache: &StaffingClassificationCache,
+    ) -> bool {
+        let Some(entry) = cache.items.get(&issue.id) else {
+            return false;
+        };
+        if entry.hash != self.issue_classification_hash(issue) {
+            return false;
+        }
+        let cached_intent = entry.intent.trim().to_ascii_lowercase();
+        cached_intent == "operator" || self.intents.get(&cached_intent).is_some()
+    }
+}
+
+pub fn maybe_spawn_background_classifier(root: &Path) {
+    let disabled = ["0", "false", "no", "off", "never", "disabled"];
+    for flag in ["AGENT_DO_AI", "AGENT_DO_MANNA_AI", "AGENT_DO_SERVE_AI"] {
+        if let Ok(val) = std::env::var(flag) {
+            if disabled.contains(&val.trim().to_ascii_lowercase().as_str()) {
+                return;
+            }
+        }
+    }
+    let has_cred = [
+        "OPENROUTER_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+    .iter()
+    .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+    if !has_cred {
+        return;
+    }
+    let python = std::env::var("AGENT_DO_PYTHON")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let pin = agent_do_home()?.join("python-path");
+            fs::read_to_string(pin)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let Some(python_bin) = python else {
+        return;
+    };
+    if !Path::new(&python_bin).is_file() {
+        return;
+    }
+    let Some(script) = std::env::current_exe().ok().and_then(|exe| {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            let candidate = ancestor.join("serve").join("staffing_classify.py");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }) else {
+        return;
+    };
+    let _ = std::process::Command::new(python_bin)
+        .arg(script)
+        .arg("--board")
+        .arg(root)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 fn matches_cue(text: &str, cue: &str) -> bool {
@@ -1717,6 +1924,83 @@ runtimes:
             ..UpdateDispatchArgs::default()
         };
         assert_eq!(clear_remaining.apply(Some(&updated)).unwrap(), None);
+    }
+
+    #[test]
+    fn v3_cached_classification_overrides_cues_and_invalidates_on_rubric_or_text_change() {
+        let home = TempDir::new().unwrap();
+        let board = TempDir::new().unwrap();
+        let cfg = policy(
+            r#"
+version: 3
+defaults: {intent: systems_math}
+runtimes:
+  codex: {model: gpt-6-astra, level: high}
+  claude: {model: claude-opus-5-5, level: high}
+  antigravity: {model: gemini-4-neon, level: high}
+intents:
+  fast_code_ui: {runtime: antigravity, description: "Visual polish and dense grids", match_any: ["design:"]}
+  systems_math: {runtime: codex, description: "Daemon and native harness invariants"}
+"#,
+        );
+        let mut issue = Issue::new(
+            "mn-523f53".into(),
+            "Holy Ghost: prove native control for Codex, Claude and Antigravity".into(),
+        )
+        .unwrap();
+        issue.description = Some("Governing design: HOLY-GHOST-MASTER-PRODUCT-DESIGN.".into());
+
+        // Without cache, substring cue "design:" would pick fast_code_ui.
+        assert_eq!(
+            cfg.resolve_issue(&issue, false, false)
+                .unwrap()
+                .intent
+                .as_deref(),
+            Some("fast_code_ui")
+        );
+
+        // Write matching content-hashed classification cache entry.
+        let cache_dir = home.path().join("manna").join("staffing-cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let cache_file = cache_dir.join(format!("{}.json", board_cache_hash(board.path())));
+        let expected_hash = cfg.issue_classification_hash(&issue);
+        fs::write(
+            &cache_file,
+            serde_json::json!({
+                "version": 1,
+                "items": {
+                    "mn-523f53": {
+                        "hash": expected_hash,
+                        "intent": "systems_math",
+                        "rationale": "Probes native harness runtime and follow-up invariants."
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let loaded = load_classification_cache_at(home.path(), board.path());
+        let resolved = cfg
+            .resolve_issue_cached(&issue, false, false, Some(&loaded))
+            .unwrap();
+        assert_eq!(resolved.intent.as_deref(), Some("systems_math"));
+        assert_eq!(resolved.intent_source, Some(IntentSource::Inferred));
+        assert_eq!(resolved.runtime, Some(DispatchRuntime::Codex));
+        assert_eq!(resolved.model.as_deref(), Some("gpt-6-astra"));
+        assert_eq!(resolved.level, Some(DispatchLevel::High));
+        assert_eq!(
+            resolved.rationale.as_deref(),
+            Some("Probes native harness runtime and follow-up invariants.")
+        );
+        assert!(resolved.actor.is_none());
+
+        // Mutating the issue title invalidates the content hash cleanly.
+        issue.title.push_str(" (revised)");
+        let after_edit = cfg
+            .resolve_issue_cached(&issue, false, false, Some(&loaded))
+            .unwrap();
+        assert_eq!(after_edit.intent.as_deref(), Some("fast_code_ui"));
     }
 
     #[test]
