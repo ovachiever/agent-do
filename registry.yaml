@@ -4943,7 +4943,7 @@ tools:
   models:
     description: Capability-aware model roles for agent-do's internal LLM calls
     capabilities:
-    - resolve fast, vision, and deep internal model roles
+    - resolve fast, vision, deep, and corpus_audit internal model roles
     - expose provider, endpoint, modality, and generation capability records
     - preserve explicit user-selected models outside agent-do internals
     commands:

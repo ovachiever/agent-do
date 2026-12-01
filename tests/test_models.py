@@ -195,6 +195,10 @@ def check_openrouter_and_google_generation(tmp: Path) -> None:
                         "chain": ["google/gemini-4-neon"],
                         "generation": {"effort": "high"},
                     },
+                    "corpus_audit": {
+                        "chain": ["google/gemini-4-carbon"],
+                        "generation": {"effort": "medium"},
+                    },
                     "deep": {"chain": ["anthropic/claude-opus-4-8"]},
                 },
                 "models": {
@@ -205,6 +209,16 @@ def check_openrouter_and_google_generation(tmp: Path) -> None:
                             "reasoning_effort": {
                                 "supported": True,
                                 "values": ["none", "low", "medium", "high"],
+                            }
+                        },
+                    },
+                    "google/gemini-4-carbon": {
+                        "provider": "google",
+                        "max_tokens": 65536,
+                        "capabilities": {
+                            "thinking_level": {
+                                "supported": True,
+                                "values": ["low", "medium", "high", "xhigh"],
                             }
                         },
                     },
@@ -247,6 +261,17 @@ def check_openrouter_and_google_generation(tmp: Path) -> None:
             generation_params("gemini-4-neon", "google", "vision")
             == {"thinkingConfig": {"thinkingLevel": "HIGH"}},
             "Google vision thinkingLevel=HIGH did not map cleanly",
+        )
+        corpus_audit = resolve("corpus_audit")
+        require(
+            corpus_audit["provider"] == "google"
+            and corpus_audit["model"] == "gemini-4-carbon",
+            f"unexpected Google corpus_audit resolution: {corpus_audit}",
+        )
+        require(
+            generation_params("gemini-4-carbon", "google", "corpus_audit")
+            == {"thinkingConfig": {"thinkingLevel": "MEDIUM"}},
+            "Google corpus_audit thinkingLevel=MEDIUM did not map cleanly",
         )
     finally:
         if old_config is None:

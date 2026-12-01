@@ -21,7 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover - depends on host Python package
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MODELS_FILE = ROOT_DIR / "models.yaml"
-VALID_ROLES = ("fast", "vision", "deep")
+VALID_ROLES = ("fast", "vision", "deep", "corpus_audit")
 PROVIDER_KEYS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
@@ -250,6 +250,10 @@ def generation_params(
 
 def role_snapshot() -> dict[str, Any]:
     config = load_config()
+    declared = config.get("roles") or {}
+    active_roles = [
+        role for role in VALID_ROLES if isinstance(declared, dict) and role in declared
+    ]
     return {
         "version": config.get("version"),
         "file": str(models_file()),
@@ -257,13 +261,11 @@ def role_snapshot() -> dict[str, Any]:
             role: {
                 "resolved": resolve(role),
                 "candidates": candidates(role),
-                "chain": (config.get("roles") or {}).get(role, {}).get("chain", []),
-                "env": (config.get("roles") or {}).get(role, {}).get("env"),
-                "generation": (config.get("roles") or {})
-                .get(role, {})
-                .get("generation", {}),
+                "chain": declared.get(role, {}).get("chain", []),
+                "env": declared.get(role, {}).get("env"),
+                "generation": declared.get(role, {}).get("generation", {}),
             }
-            for role in VALID_ROLES
+            for role in active_roles
         },
         "retired": config.get("retired") or {},
     }

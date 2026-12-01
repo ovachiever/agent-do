@@ -30,6 +30,12 @@ roles:
     generation:
       effort: max
       thinking: adaptive
+  corpus_audit:
+    chain:
+      - google/gemini-4-carbon
+    env: AGENT_DO_MODEL_CORPUS_AUDIT
+    generation:
+      effort: medium
 
 # Capability records below were read from Anthropic's complete /v1/models
 # response on 2026-07-20. `agent-do models doctor` refreshes and verifies them.
@@ -169,6 +175,20 @@ models:
       reasoning_effort:
         supported: true
         values: [none, low, medium, high, xhigh, max]
+  google/gemini-4-carbon:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon on 2026-12-01.
+    provider: google
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high, xhigh]
   google/gemini-4-neon:
     # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon on 2026-11-30.
     provider: google
