@@ -151,7 +151,6 @@ CLAUDE_SETTINGS_SPECS=(
     "PreToolUse|Bash|agent-do-zpc-trigger.py|5"
     "PostToolUse|Edit|Write|agent-do-zpc-trigger.py|5"
     "SessionEnd||agent-do-coord-stop.sh|10"
-    "Stop||agent-do-zpc-write-nudge.sh|5"
     "PostToolUse|ExitPlanMode|agent-do-zpc-position-nudge.sh|5"
     "PostToolUse|Edit|Write|agent-do-quantity-check.py|5"
     "PostToolUse|Edit|Write|MultiEdit|agent-do-prose-lint.py|5"
@@ -853,7 +852,6 @@ CLAUDE_HOOK_SPECS=(
     "agent-do-coord-doorbell.py|hooks/claude/agent-do-coord-doorbell.py|py|required"
     "agent-do-pretooluse-check.py|hooks/claude/agent-do-pretooluse-check.py|py|required"
     "agent-do-coord-stop.sh|hooks/claude/agent-do-coord-stop.sh|sh|required"
-    "agent-do-zpc-write-nudge.sh|hooks/claude/agent-do-zpc-write-nudge.sh|sh|optional"
     "agent-do-zpc-position-nudge.sh|hooks/claude/agent-do-zpc-position-nudge.sh|sh|optional"
     "agent-do-quantity-check.py|hooks/claude/agent-do-quantity-check.py|py|required"
     "agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py|py|required"
@@ -1133,9 +1131,9 @@ print_settings_snippet() {
     echo ""
     claude_settings_merge print
     echo ""
-    echo "Note: agent-do's Stop entry is the zpc write nudge, and nothing else."
+    echo "Note: agent-do's Stop entries are coord-doorbell and pulse-record (no ZPC write nudge)."
     echo "Auto-commit, DPT scoring, and other turn-end behavior stay yours to"
-    echo "register: add your own scripts alongside it under Stop."
+    echo "register: add your own scripts alongside them under Stop."
     echo ""
 }
 

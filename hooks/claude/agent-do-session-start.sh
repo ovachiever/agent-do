@@ -651,167 +651,10 @@ zpc_store_root() {
     return 1
 }
 
-# At least one recorded line under .zpc/memory/. An initialized-but-empty store
-# has nothing worth embedding, so it keeps the advisory.
-zpc_has_records() {
-    local file
-    for file in "$1"/.zpc/memory/*.jsonl; do
-        [ -f "$file" ] || continue
-        grep -q '[^[:space:]]' "$file" 2>/dev/null && return 0
-    done
-    return 1
-}
-
-# Mark where this session started, for the Stop-event write nudge
-# (agent-do-zpc-write-nudge.sh) to measure against. Two facts plus one clock:
-# HEAD at the mark, recorded rows at the mark, and the file's own mtime, which
-# is what lets the nudge tell this session's edits from dirt that was already
-# in the tree. Written here rather than lazily at the first Stop so that work
-# done in the opening turn still counts.
-zpc_write_session_baseline() {
-    local state_dir baseline total n f store_root
-    [ -n "$CWD" ] || return 0
-    [ -n "$SESSION_ID" ] || return 0
-    store_root=$(zpc_store_root "$CWD") || return 0
-
-    state_dir="$store_root/.zpc/.state"
-    mkdir -p "$state_dir" 2>/dev/null || return 0
-
-    # One marker pair per session accumulates forever otherwise. Session-start
-    # is the once-per-session place to sweep it.
-    find "$state_dir" -maxdepth 1 -type f \
-        \( -name 'session-*.baseline' -o -name 'write-nudge-*.done' \) \
-        -mtime +7 -delete 2>/dev/null
-
-    baseline="$state_dir/session-$(printf '%s' "$SESSION_ID" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-64).baseline"
-    # SessionStart fires again on resume and compact with the same session_id.
-    # Keeping the first mark keeps the clock honest.
-    [ -f "$baseline" ] && return 0
-
-    total=0
-    for f in "$store_root"/.zpc/memory/*.jsonl; do
-        [ -f "$f" ] || continue
-        n=$(wc -l < "$f" 2>/dev/null | tr -d '[:space:]')
-        case "$n" in
-            ''|*[!0-9]*) continue ;;
-        esac
-        total=$((total + n))
-    done
-
-    {
-        printf 'head=%s\n' "$(cd "$store_root" && git rev-parse HEAD 2>/dev/null || printf '')"
-        printf 'zpc_lines=%s\n' "$total"
-    } > "$baseline" 2>/dev/null || return 0
-}
-
-# Preferences are the user's, not the project's, so they travel: an empty store
-# and a directory that will never have one both get them. Emits nothing and
-# reports failure unless there is real content, which keeps every caller's
-# existing fallback intact.
-append_zpc_preferences() {
-    local prefs_out prefs_rc
-
-    [ "${AGENT_DO_ZPC_INJECT:-1}" != "0" ] || return 1
-    [ -n "$AGENT_DO_DIR" ] || return 1
-    [ -x "$AGENT_DO_DIR/agent-do" ] || return 1
-
-    prefs_out=$(cd "$1" && export AGENT_DO_ZPC_SOURCE=hook && bounded_run 3 "$AGENT_DO_DIR/agent-do" zpc inject --preferences 2>/dev/null)
-    prefs_rc=$?
-    [ "$prefs_rc" -eq 0 ] && [ -n "$prefs_out" ] || return 1
-
-    # No second cut here. `inject --preferences` fits its own blob to a budget
-    # read from the quantity authority and marks what it dropped with both
-    # numbers; a belt applied on top of that would cut at a byte offset it has
-    # no way to place, which is exactly how the project blob came to deliver
-    # zero claims. This hook's constraint is time, and bounded_run above is it.
-
-    CONTEXT="$CONTEXT
-
----
-
-## ZPC Preferences (global memory)
-
-Preferences recorded across earlier sessions, loaded below. They are user-level, not project-level: they hold here regardless of what this directory contains.
-
-$prefs_out
-
-Log new ones where they happen: \`agent-do zpc learn\` and \`agent-do zpc decide\`."
-    return 0
-}
-
-append_zpc_memory() {
-    local inject_out inject_rc store_root
-
-    [ -n "$CWD" ] || return 0
-
-    # No store anywhere up the tree, and none coming: auto-init already declined
-    # this directory (not a git worktree, or it has no store-only mode to use).
-    # Preferences are still his, so they still arrive.
-    if ! store_root=$(zpc_store_root "$CWD"); then
-        append_zpc_preferences "$CWD"
-        return 0
-    fi
-
-    # The advisory below only *asks* the agent to go read the store, and asking
-    # is not a mechanism. When there are records to show, put the memory itself
-    # in context. Every failure mode (kill-switch, empty store, missing
-    # dispatcher, nonzero exit, timeout) falls through to the advisory, so the
-    # section degrades instead of disappearing.
-    if [ "${AGENT_DO_ZPC_INJECT:-1}" != "0" ] &&
-       [ -n "$AGENT_DO_DIR" ] &&
-       [ -x "$AGENT_DO_DIR/agent-do" ]; then
-        if zpc_has_records "$store_root"; then
-            # Run from the store's own root, which is $CWD for a session opened
-            # at the top and the walked-up answer otherwise. AGENT_DO_ZPC_SOURCE
-            # tags the access log; the export dies with the subshell so it never
-            # leaks into the rest of the hook.
-            inject_out=$(cd "$store_root" && export AGENT_DO_ZPC_SOURCE=hook && bounded_run 3 "$AGENT_DO_DIR/agent-do" zpc inject 2>/dev/null)
-            inject_rc=$?
-
-            if [ "$inject_rc" -eq 0 ] && [ -n "$inject_out" ]; then
-                # The blob arrives already fitted. It used to be cut again here,
-                # at 6000 characters, and the receipt is worth keeping: against a
-                # store of 197 rows that cut landed inside the protocol header,
-                # so the session received the boilerplate, none of the claims,
-                # and the four words `[zpc inject truncated]` to describe the
-                # loss. Two bounds on one payload is one bound too many — only
-                # inject can rank what it is cutting, so only inject cuts. What
-                # this hook owes the session is time, and bounded_run is that.
-
-                CONTEXT="$CONTEXT
-
----
-
-## ZPC Project Memory
-
-This project's recorded memory, loaded below. Read it before coding; it is already in context, so do not re-run \`agent-do zpc inject\`.
-
-$inject_out
-
-Keep the loop closed: \`agent-do zpc learn\` and \`agent-do zpc decide\` as you work, \`agent-do zpc harvest\` after significant work."
-                return 0
-            fi
-        else
-            # A store with nothing in it yet — every project's first session,
-            # now that init runs automatically. Preferences beat an advisory
-            # nobody reads.
-            append_zpc_preferences "$store_root" && return 0
-        fi
-    fi
-
-    CONTEXT="$CONTEXT
-
----
-
-## ZPC Memory Available
-
-This project has ZPC memory at \`.zpc/\`. At session start:
-\`\`\`
-agent-do zpc status      # Memory health + counts
-agent-do zpc patterns    # Established conventions — read before coding
-\`\`\`
-Log lessons and decisions as you work. Run \`agent-do zpc harvest\` after significant work."
-}
+# ZPC v2 (docs/ZPC-V2.md): SessionStart injects zero ZPC lessons, decisions, or
+# preferences so every session begins Turn 1 with fresh eyes, and writes no
+# Stop-nudge baseline. Store resolution helpers above stay intact for auto-init
+# and tests/test_hook_store_resolution.py.
 
 # --- Inject tooling reminder ---
 CONTEXT="## TOOLING REMINDER - agent-do
@@ -919,14 +762,9 @@ agent-do dpt score /tmp/after.png            # 0-100 with per-layer breakdown
 Screenshots for evaluation. Snapshots for inventory. Both, in that order."
 fi
 
-# --- Detect ZPC project → embed memory (advisory fallback) ---
-# Auto-init first: the baseline and the memory block below both read the store
-# this may have just created. The toplevel is resolved once and feeds both
-# auto-init's placement and the store walk's ceiling.
+# --- Auto-init .zpc store-only in git worktrees (no SessionStart ZPC injection) ---
 zpc_resolve_toplevel
 zpc_autoinit
-zpc_write_session_baseline
-append_zpc_memory
 
 append_bootstrap_prompt
 append_coord_context

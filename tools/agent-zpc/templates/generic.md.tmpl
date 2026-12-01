@@ -1,6 +1,6 @@
-# ZPC — Structured Project Memory
+# ZPC: Structured Project Memory (v2)
 
-This project uses Zero Point Coder (ZPC) for persistent memory across AI coding sessions. All memory operations use the `agent-do zpc` CLI tool.
+This project uses Zero Point Coder (`agent-do zpc`) with zero startup memory dump and zero mandatory lesson quotas (`docs/ZPC-V2.md`).
 
 ## Setup
 
@@ -8,45 +8,23 @@ This project uses Zero Point Coder (ZPC) for persistent memory across AI coding 
 agent-do zpc init
 ```
 
-## Session Start
+## Search Memory on Demand
 
-```bash
-agent-do zpc status          # Memory state
-agent-do zpc patterns        # Established conventions — follow these
-```
-
-## During Work
-
-### Capture Lessons
-When an error resolves, a correction occurs, or a convention is discovered:
-```bash
-agent-do zpc learn "context" "problem" "solution" "takeaway" --tags "tag1,tag2"
-```
-
-### Log Decisions
-For architectural choices or trade-offs:
-```bash
-agent-do zpc decide "problem" --options "a,b,c" --chosen "b" --rationale "why" --confidence 0.8
-```
-
-### Search Memory
 ```bash
 agent-do zpc query --tag mypy          # By tag
-agent-do zpc query --type decisions    # All decisions
+agent-do zpc query --type decisions    # Recorded decisions
 agent-do zpc query --text "docker"     # Free text
+agent-do zpc status                    # Store health + counts
 ```
 
-## After Work
+## Positions and Retractions
 
 ```bash
-agent-do zpc harvest                   # Consolidate lessons into patterns
+agent-do zpc position add "<claim>" --verdict "<v>" --confidence low|med|high --falsifier "<what would change it>"
+agent-do zpc retract <id> --evidence "<receipt>"
 ```
 
-## Multi-Agent
+## Multi-Agent Policy
 
-Include `agent-do zpc inject` output in spawned agent context.
-
-Before reporting completion:
-1. Log all error-resolution pairs
-2. Log significant decisions
-3. Include: "Lessons logged: N (new) | Decisions logged: N (new)"
+- Do not pre-inject `agent-do zpc inject` into spawned agent prompts; keep new sessions unanchored so they read live code first.
+- Logging zero lessons is the normal outcome; enforce invariants in tests, types, and linters rather than session diaries.

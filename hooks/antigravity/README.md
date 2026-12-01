@@ -66,7 +66,7 @@ Every event binds first (the same conversation again changes nothing and checks 
 | `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the coord doorbell, the prompt router and the zpc trigger, their context injected; Holy state `working` |
 | `PreToolUse` (`run_command`) | pulse activity; agent-do's command check and zpc trigger. Advice rides on `allow`; a refusal is `deny` |
 | `PostToolUse` (every tool) | pulse activity; Holy state `working`; for an edit, the touch ledger and the zpc trigger; for a scheduled wake-up, Holy's watcher |
-| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop or by the zpc write nudge; Holy state `finished`, `failed` or `idle` |
+| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop; Holy state `finished`, `failed` or `idle` |
 
 The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 

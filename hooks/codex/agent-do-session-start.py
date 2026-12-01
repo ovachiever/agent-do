@@ -6,29 +6,17 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
-ZPC_INJECT_TIMEOUT = 3
 ZPC_AUTOINIT_TIMEOUT = 3
 
 # Wall-clock bound on one JSON read from agent-do. The coord pair spends it
 # once between them rather than twice in turn, because they run at the same
 # time; every other read here spends it alone.
 JSON_READ_TIMEOUT = 4
-
-# No size bound lives here any more, and its absence is the fix. `zpc inject`
-# fits its own blob to a budget read from the quantity authority and marks any
-# cut with both numbers; a second cut applied here could only land at a byte
-# offset, because this file holds none of the sections and cannot weigh them.
-# It used to cut at 6000 characters, which against a real store meant the
-# session got the protocol header, no claims at all, and four words admitting
-# something had gone missing. What a hook owes a session is promptness, and
-# ZPC_INJECT_TIMEOUT above is the whole of that obligation.
 
 
 def read_payload() -> dict:
@@ -76,7 +64,9 @@ def run_json(cmd: list[str], cwd: str | None = None) -> dict:
         return {}
 
 
-def run_capture(cmd: list[str], cwd: str | None = None, timeout: int = 10) -> tuple[int, str, str]:
+def run_capture(
+    cmd: list[str], cwd: str | None = None, timeout: int = 10
+) -> tuple[int, str, str]:
     try:
         proc = subprocess.run(
             cmd,
@@ -94,14 +84,20 @@ def run_capture(cmd: list[str], cwd: str | None = None, timeout: int = 10) -> tu
 def native_bootstrap(agent_do: str, cwd: str | None, ask: str, root: str) -> bool:
     mode = os.environ.get("AGENT_DO_BOOTSTRAP_PROMPT_MODE", "").strip().lower()
     if not mode:
-        mode = "native" if sys.platform == "darwin" and shutil.which("osascript") else "context"
+        mode = (
+            "native"
+            if sys.platform == "darwin" and shutil.which("osascript")
+            else "context"
+        )
 
     if mode == "disabled":
         return True
     if mode != "native":
         return False
 
-    auto_response = os.environ.get("AGENT_DO_BOOTSTRAP_AUTO_RESPONSE", "").strip().lower()
+    auto_response = (
+        os.environ.get("AGENT_DO_BOOTSTRAP_AUTO_RESPONSE", "").strip().lower()
+    )
     if auto_response == "bootstrap":
         response = "Bootstrap"
     elif auto_response == "not_now":
@@ -114,7 +110,7 @@ def native_bootstrap(agent_do: str, cwd: str | None, ask: str, root: str) -> boo
                 "osascript",
                 "-e",
                 (
-                    f'display dialog {json.dumps(ask)} '
+                    f"display dialog {json.dumps(ask)} "
                     'with title "agent-do Bootstrap" '
                     'buttons {"Not now", "Bootstrap"} default button "Bootstrap"\n'
                     "button returned of result"
@@ -135,15 +131,20 @@ def native_bootstrap(agent_do: str, cwd: str | None, ask: str, root: str) -> boo
             log_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
             log_dir = Path("/tmp")
-        timestamp = subprocess.run(
-            ["date", "+%Y%m%d-%H%M%S"], capture_output=True, text=True, check=False
-        ).stdout.strip() or "now"
+        timestamp = (
+            subprocess.run(
+                ["date", "+%Y%m%d-%H%M%S"], capture_output=True, text=True, check=False
+            ).stdout.strip()
+            or "now"
+        )
         log_file = log_dir / f"bootstrap-{timestamp}-{os.getpid()}.log"
         project_label = Path(root).name or root
 
         try:
             with log_file.open("w") as fh:
-                fh.write(f"agent-do bootstrap --yes\nproject: {root}\nstarted: {timestamp}\n---\n")
+                fh.write(
+                    f"agent-do bootstrap --yes\nproject: {root}\nstarted: {timestamp}\n---\n"
+                )
                 fh.flush()
                 completed = subprocess.run(
                     [agent_do, "bootstrap", "--yes"],
@@ -191,7 +192,7 @@ def native_bootstrap(agent_do: str, cwd: str | None, ask: str, root: str) -> boo
                         "osascript",
                         "-e",
                         (
-                            f'display dialog {json.dumps(failure_message)} '
+                            f"display dialog {json.dumps(failure_message)} "
                             'with title "agent-do Bootstrap failed" '
                             'buttons {"Dismiss", "Open log"} default button "Open log"\n'
                             "button returned of result"
@@ -203,7 +204,10 @@ def native_bootstrap(agent_do: str, cwd: str | None, ask: str, root: str) -> boo
                     subprocess.run(["open", str(log_file)], check=False)
         else:
             status = "completed" if run_exit == 0 else f"FAILED (exit {run_exit})"
-            print(f"[agent-do bootstrap] {status} for {project_label}. Log: {log_file}", file=sys.stderr)
+            print(
+                f"[agent-do bootstrap] {status} for {project_label}. Log: {log_file}",
+                file=sys.stderr,
+            )
     return True
 
 
@@ -375,7 +379,7 @@ def coord(agent_do: str, cwd: str | None) -> str:
             "Other active peers exist in this repo, and you have not declared focus yet.\n"
             + "\n".join(lines)
             + "\n\nSet focus before overlapping work starts:\n"
-            "`agent-do coord focus set \"<goal>\" --path <path> [--path <path> ...]`\n"
+            '`agent-do coord focus set "<goal>" --path <path> [--path <path> ...]`\n'
         )
     return ""
 
@@ -528,20 +532,6 @@ def zpc_store_root(cwd: str) -> Path | None:
     return None
 
 
-def zpc_has_records(cwd: str) -> bool:
-    """At least one recorded line under .zpc/memory/. An initialized-but-empty
-    store has nothing worth embedding, so it keeps the advisory."""
-    for path in (Path(cwd) / ".zpc" / "memory").glob("*.jsonl"):
-        try:
-            with path.open(encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    if line.strip():
-                        return True
-        except OSError:
-            continue
-    return False
-
-
 def zpc_autoinit(agent_do: str | None, cwd: str | None, toplevel: Path | None) -> None:
     """Give every project a store, without the hook ever writing a tracked file.
 
@@ -595,116 +585,6 @@ def zpc_autoinit(agent_do: str | None, cwd: str | None, toplevel: Path | None) -
     )
 
 
-def run_zpc_inject(agent_do: str, cwd: str, preferences: bool = False) -> str:
-    """Inject stdout, or "" on any failure.
-
-    Output lands in a temp file rather than a pipe: inject detaches a harvest,
-    and any background writer holding the read end open would outlast the
-    timeout that exists to bound this call. start_new_session isolates the
-    process group so a timeout kill takes the whole spawn without reaching the
-    deliberately detached harvest, which carries its own group.
-    """
-    # AGENT_DO_ZPC_SOURCE tags the access log; the copy keeps it out of the
-    # rest of the hook's environment.
-    env = dict(os.environ)
-    env["AGENT_DO_ZPC_SOURCE"] = "hook"
-    try:
-        with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
-            # cwd must be inside the project: inject resolves the store from there.
-            proc = subprocess.Popen(
-                [agent_do, "zpc", "inject"] + (["--preferences"] if preferences else []),
-                cwd=cwd,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=out,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            try:
-                code = proc.wait(timeout=ZPC_INJECT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait()
-                return ""
-            if code != 0:
-                return ""
-            out.seek(0)
-            return out.read()
-    except Exception:
-        return ""
-
-
-def zpc_preferences_section(agent_do: str | None, cwd: str) -> str:
-    """Preferences are the user's, not the project's, so they travel: an empty
-    store and a directory that will never have one both get them. Returns ""
-    unless there is real content, which keeps every caller's fallback intact."""
-    if not agent_do:
-        return ""
-    preferences = run_zpc_inject(agent_do, cwd, preferences=True).rstrip("\n")
-    if not preferences.strip():
-        return ""
-    return (
-        "## ZPC Preferences (global memory)\n\n"
-        "Preferences recorded across earlier sessions, loaded below. They are "
-        "user-level, not project-level: they hold here regardless of what this "
-        "directory contains.\n\n"
-        f"{preferences}\n\n"
-        "Log new ones where they happen: `agent-do zpc learn` and "
-        "`agent-do zpc decide`.\n"
-    )
-
-
-def zpc(agent_do: str | None, cwd: str | None) -> str:
-    if not cwd:
-        return ""
-
-    embedding = bool(agent_do) and os.environ.get("AGENT_DO_ZPC_INJECT", "1") != "0"
-
-    # No store anywhere up the tree, and none coming: auto-init already declined
-    # this directory (not a git worktree, or it has no store-only mode to use).
-    # Preferences are still his, so they still arrive.
-    store_root = zpc_store_root(cwd)
-    if store_root is None:
-        return zpc_preferences_section(agent_do, cwd) if embedding else ""
-    root = str(store_root)
-
-    # The advisory below only *asks* the agent to go read the store, and asking
-    # is not a mechanism. When there are records to show, put the memory itself
-    # in context. Every failure mode (kill-switch, empty store, missing
-    # dispatcher, nonzero exit, timeout) falls through to the advisory, so the
-    # section degrades instead of disappearing.
-    if embedding:
-        if zpc_has_records(root):
-            # Run from the store's own root, which is cwd for a session opened
-            # at the top and the walked-up answer otherwise.
-            memory = run_zpc_inject(agent_do, root).rstrip("\n")
-            if memory.strip():
-                return (
-                    "## ZPC Project Memory\n\n"
-                    "This project's recorded memory, loaded below. Read it before coding; "
-                    "it is already in context, so do not re-run `agent-do zpc inject`.\n\n"
-                    f"{memory}\n\n"
-                    "Keep the loop closed: `agent-do zpc learn` and `agent-do zpc decide` as "
-                    "you work, `agent-do zpc harvest` after significant work.\n"
-                )
-        else:
-            # A store with nothing in it yet — every project's first session,
-            # now that init runs automatically. Preferences beat an advisory
-            # nobody reads.
-            section = zpc_preferences_section(agent_do, root)
-            if section:
-                return section
-
-    return (
-        "## ZPC Memory Available\n\n"
-        "This project has `.zpc/` memory. Start with `agent-do zpc status` and "
-        "`agent-do zpc patterns` before coding.\n"
-    )
-
-
 def frontend_context(cwd: str | None) -> str:
     if not is_frontend_project(cwd):
         return ""
@@ -733,7 +613,7 @@ def main() -> None:
     sections = [
         "## TOOLING REMINDER - agent-do\n\n"
         "Before writing raw automation or vendor API glue, check whether `agent-do` already has the path:\n"
-        "`agent-do suggest \"task\"`, `agent-do suggest --project`, `agent-do find <keyword>`, "
+        '`agent-do suggest "task"`, `agent-do suggest --project`, `agent-do find <keyword>`, '
         "`agent-do --list`, `agent-do <tool> --help`.\n"
     ]
 
@@ -746,9 +626,7 @@ def main() -> None:
             )
             if part
         )
-    sections.extend(
-        part for part in (frontend_context(cwd), zpc(agent_do, cwd)) if part
-    )
+    sections.extend(part for part in (frontend_context(cwd),) if part)
 
     context = "\n---\n\n".join(sections)
     json.dump(

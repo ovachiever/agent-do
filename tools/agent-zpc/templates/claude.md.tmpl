@@ -1,58 +1,28 @@
-# Zero Point Coder
+# Zero Point Coder (ZPC v2)
 
-You are augmented by ZPC — persistent structured memory that compounds across sessions.
+Project memory is delivered mid-session via triggered tripwires (`docs/ZPC-V2.md`), never preloaded as a startup dump.
 
-## Memory Protocol
+## On-Demand Queries
 
-At session start: `agent-do zpc status`
-Before implementing: `agent-do zpc patterns`
+Search historical records only when investigating a subtle subsystem trap:
 
-### Capture Lessons
-
-When an error resolves, user corrects your approach, or a convention is discovered:
-
-```
-agent-do zpc learn "context" "problem" "solution" "takeaway" --tags "tag1,tag2"
+```bash
+agent-do zpc query --text "<topic>"
+agent-do zpc query --type decisions
+agent-do zpc status
 ```
 
-### Log Decisions
+## Falsifiable Positions and Clean-Room Counsel
 
-For architectural choices or trade-offs:
+Record hard measured claims with an explicit falsifier:
 
-```
-agent-do zpc decide "problem" --options "a,b,c" --chosen "b" --rationale "why" --confidence 0.8
-```
-
-Before deciding, check existing: `agent-do zpc query --type decisions`
-
-### Consolidation
-
-Run `agent-do zpc harvest` periodically or after swarm builds.
-
-## Agent Protocol
-
-When spawning agents, include output of `agent-do zpc inject` in their context.
-
-Agents use `agent-do zpc learn` and `agent-do zpc decide` — not manual JSONL writes.
-
-### Agent Completion Checklist
-
-Before reporting done:
-1. Log all error-resolution pairs: `agent-do zpc learn ...`
-2. Log significant decisions: `agent-do zpc decide ...`
-3. Include: "Lessons logged: N (new) | Decisions logged: N (new)"
-
-## Swarm Coordination
-
-### Pre-Spawn
-
-```
-agent-do zpc decide "splitting strategy" --options "..." --chosen "..." --rationale "..."
+```bash
+agent-do zpc position add "<claim>" --verdict "<v>" --confidence low|med|high --falsifier "<what would change it>"
+agent-do zpc retract --candidate <id> --evidence "<receipt>"
+agent-do zpc counsel --brief <file>
 ```
 
-### Post-Build
+## Recording Policy
 
-```
-agent-do zpc harvest
-agent-do zpc promote <tag> --to team
-```
+- Do not pre-inject `agent-do zpc inject` into spawned agents; let fresh sessions inspect live code directly.
+- Logging zero lessons during coding is the normal outcome. Routine fixes belong in unit tests, types, linters, or code comments rather than `.zpc/`.

@@ -1,24 +1,14 @@
-# ZPC — Structured Project Memory
+# ZPC: Structured Project Memory (v2)
 
-This project uses Zero Point Coder for persistent memory across sessions.
+Project memory uses triggered mid-session tripwires (`docs/ZPC-V2.md`), not startup memory dumps or turn-end quotas.
 
-## Core Commands
+## Commands
 
-- `agent-do zpc status` — Check memory state at session start
-- `agent-do zpc patterns` — Review conventions before implementing
-- `agent-do zpc learn "ctx" "prob" "sol" "takeaway" --tags "t1,t2"` — Capture lesson
-- `agent-do zpc decide "problem" --options "a,b" --chosen a --rationale "why"` — Log decision
-- `agent-do zpc query --tag X` — Search memory
-- `agent-do zpc harvest` — Consolidate lessons into patterns
+- `agent-do zpc query --text "<topic>"` - Search memory on demand
+- `agent-do zpc query --type decisions` - Inspect recorded decisions
+- `agent-do zpc position add "<claim>" --verdict "<v>" --confidence low|med|high --falsifier "<what would change it>"` - Record falsifiable position
+- `agent-do zpc retract <id> --evidence "<receipt>"` - Retract stale claim when live code contradicts it
 
-## When to Capture
+## Policy
 
-- Error resolved → `agent-do zpc learn`
-- User correction → `agent-do zpc learn`
-- Architecture choice → `agent-do zpc decide`
-- Convention discovered → `agent-do zpc learn`
-
-## Before Deciding
-
-Check existing decisions: `agent-do zpc query --type decisions`
-Do not re-derive settled decisions.
+Live code always outranks memory. Writing zero lessons during coding is expected; put routine protections into tests and code.
