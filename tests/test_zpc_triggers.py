@@ -12,6 +12,7 @@ a scratch AGENT_DO_HOME so the machine's real store is never touched.
 from __future__ import annotations
 
 import json
+from datetime import date, timedelta
 import os
 import subprocess
 import tempfile
@@ -38,6 +39,13 @@ def run(project: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
 def checked(project: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
     result = run(project, env, *args)
     require(result.returncode == 0, f"zpc {' '.join(args)} failed: {result.stderr or result.stdout}")
+    if args and args[0] == "learn":
+        # Legacy source fixture: add the v2 lease promotion now requires.
+        path = project / ".zpc/memory/lessons.jsonl"
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        entries[-1].update(category="workflow", lease_days=60, verified_at=date.today().isoformat(),
+                           expires_at=(date.today() + timedelta(days=60)).isoformat())
+        path.write_text("".join(json.dumps(row) + "\n" for row in entries))
     return result
 
 
@@ -173,14 +181,16 @@ def main() -> None:
                 "--when", "path:test_*.py", "--when", "command:pytest|python3 tests/",
                 "--when", "prompt:write (a|the) test", "--scope", "user")
 
-        # An always-rule, for the session-start slice.
-        always = json_result(checked(
-            source, env, "promote", "3", "--to", "global", "--json",
-            "--rule", "State the point plainly at its natural length",
-            "--why", "Erik stops reading padded prose, so a padded answer is an unread answer",
-            "--when", "always", "--scope", "user",
-        ))
-        require(always["promoted"] == 1, f"always-rule must land: {always}")
+        # The optional always shelf is disabled by default for new writes.
+        always = run(source, env, "promote", "3", "--to", "global",
+                     "--rule", "State the point plainly", "--why", "clarity",
+                     "--when", "always", "--scope", "user")
+        require(always.returncode == 2, "new always rules must refuse by default")
+        # Pre-v2 data remains queryable in the explicit manual read surface.
+        with store.open("a") as out:
+            out.write(json.dumps({"id": "les-aabbcc", "rule": "State the point plainly",
+                                  "takeaway": "State the point plainly", "tags": ["preference"],
+                                  "when": [{"kind": "always", "match": ""}]}) + "\n")
 
         # ── delivery: session start carries always rows and a count ─────────
         consumer = tmp / "consumer"
@@ -263,7 +273,7 @@ def main() -> None:
         require(fresh["promoted"] == 1, f"fresh rule must land: {fresh}")
         fresh_id = [r for r in rows(store) if r["rule"].startswith("Second")][0]["id"]
 
-        # ── the hook: one delivery per session per kind, never a block ───────
+        # ── the hook: one delivery per session across kinds, never a block ───────
         hook_env = env.copy()
         hook_env["AGENT_DO_REPO"] = str(ROOT)
         session = {"session_id": "sess-trigger-0001", "cwd": str(consumer)}
@@ -277,15 +287,15 @@ def main() -> None:
 
         by_bash = hook_context(hook({**session, "hook_event_name": "PreToolUse", "tool_name": "Bash",
                                      "tool_input": {"command": "git commit -m 'x'"}}, hook_env, consumer))
-        require("Second: prove the premise" in by_bash, f"the command hook must deliver: {by_bash}")
+        require(by_bash == "", f"the command hook must deduplicate across sensors: {by_bash}")
         not_bash = hook_context(hook({**session, "hook_event_name": "PreToolUse", "tool_name": "Read",
                                       "tool_input": {"command": "git commit"}}, hook_env, consumer))
         require(not_bash == "", f"only Bash commands are command triggers: {not_bash}")
 
-        by_edit = hook_context(hook({**session, "hook_event_name": "PostToolUse", "tool_name": "Write",
+        by_edit = hook_context(hook({**session, "hook_event_name": "PreToolUse", "tool_name": "Write",
                                      "tool_input": {"file_path": str(consumer / "widget.test.js")}},
                                     hook_env, consumer))
-        require("Second: prove the premise" in by_edit, f"the edit hook must deliver: {by_edit}")
+        require(by_edit == "", f"the file hook must deduplicate across sensors: {by_edit}")
 
         other_session = hook_context(hook({"session_id": "sess-trigger-0002", "cwd": str(consumer),
                                            "hook_event_name": "UserPromptSubmit",

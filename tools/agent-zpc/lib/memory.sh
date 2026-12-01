@@ -3,6 +3,26 @@
 # Sourced by agent-zpc. Do not run directly.
 
 cmd_learn() {
+    # Legacy manual diary syntax remains queryable; only explicit v2 tripwires
+    # can enter sensor delivery. The daily archival pass preserves old diaries.
+    local v2=false arg
+    for arg in "$@"; do
+        case "$arg" in
+            --rule|--why|--when|--category|--lease-days|--verified-at|--expires-at|--code-anchor) v2=true ;;
+        esac
+    done
+    if [[ "$v2" == false && $# -gt 0 && "$1" != --* ]]; then
+        _learn_legacy_diary "$@"
+        return $?
+    fi
+    ensure_zpc
+
+    local project_root
+    project_root="$(git rev-parse --show-toplevel 2>/dev/null)" || project_root="$(dirname "$ZPC_DIR")"
+    python3 "$ZPC_LIB_DIR/tripwire_cli.py" "$ZPC_MEMORY_DIR/lessons.jsonl" "$project_root" "$@"
+}
+
+_learn_legacy_diary() {
     ensure_zpc
 
     local context="" problem="" solution="" takeaway="" tags=""

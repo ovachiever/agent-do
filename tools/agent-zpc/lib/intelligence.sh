@@ -3,6 +3,13 @@
 # Sourced by agent-zpc. Do not run directly.
 
 cmd_harvest() {
+    local arg
+    for arg in "$@"; do
+        if [[ "$arg" == "--daily" || "$arg" == "--archive-legacy" || "$arg" == "--install-schedule" ]]; then
+            python3 "$ZPC_LIB_DIR/curator.py" "$@"
+            return $?
+        fi
+    done
     ensure_zpc
     mkdir -p "$ZPC_STATE_DIR"
 
@@ -14,7 +21,7 @@ cmd_harvest() {
             --dry-run) dry_run=true; shift ;;
             --since) since="$2"; shift 2 ;;
             --help|-h)
-                echo "Usage: agent-zpc harvest [--auto] [--dry-run] [--since last]"
+                echo "Usage: agent-zpc harvest [--daily] [--archive-legacy] [--dry-run] [--since 24h]"
                 return 0
                 ;;
             *) shift ;;
@@ -303,7 +310,7 @@ PYTHON
 cmd_query() {
     ensure_zpc
 
-    local tag="" since="" text="" qtype="all" limit=20 include_global=false
+    local tag="" since="" text="" qtype="all" limit=20 include_global=false include_archive=false
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -313,6 +320,7 @@ cmd_query() {
             --type) qtype="$2"; shift 2 ;;
             --limit|-n) limit="$2"; shift 2 ;;
             --global) include_global=true; shift ;;
+            --archive) include_archive=true; shift ;;
             --help|-h)
                 echo "Usage: agent-zpc query [--global] [--tag X] [--since DATE] [--text \"...\"] [--type lessons|decisions|all]"
                 return 0
@@ -328,7 +336,7 @@ cmd_query() {
     local global_lessons_file="$ZPC_GLOBAL_DIR/global-lessons.jsonl"
 
     local result
-    result=$(python3 << 'PYTHON' - "$lessons_file" "$decisions_file" "$global_lessons_file" "$tag" "$since" "$text" "$qtype" "$limit" "$include_global" "$ZPC_LIB_DIR"
+    result=$(python3 << 'PYTHON' - "$lessons_file" "$decisions_file" "$global_lessons_file" "$tag" "$since" "$text" "$qtype" "$limit" "$include_global" "$ZPC_LIB_DIR" "$include_archive" "$ZPC_DIR"
 import json, sys, os
 
 lessons_file, decisions_file, global_lessons_file = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -389,6 +397,17 @@ if include_global and qtype in ("all", "lessons") and os.path.exists(global_less
         if matches(obj, tag, since, text):
             results.append(obj)
 
+if sys.argv[11] == "true":
+    from pathlib import Path
+    for archive_file in sorted((Path(sys.argv[12]) / "archive").glob("**/*.jsonl")):
+        kind = "lesson" if archive_file.name.startswith("lessons") else "decision"
+        if qtype not in ("all", kind + "s"):
+            continue
+        for obj in local_claims(str(archive_file), "les-" if kind == "lesson" else "dec-", kind, scope="archive"):
+            obj["_archive"] = str(archive_file)
+            if matches(obj, tag, since, text):
+                results.append(obj)
+
 # Sort by date descending, limit
 results.sort(key=lambda x: x.get("date", ""), reverse=True)
 results = results[:limit]
@@ -413,14 +432,14 @@ else:
         retraction = r.pop("_retraction", None)
         challenges = r.pop("_challenges", 0)
         r.pop("_retracted", None)
-        scope_label = "[global] " if scope == "global" else ""
+        scope_label = f"[{scope}] " if scope != "project" else ""
         date = r.get("date", "?")
         # A retracted row is still findable — the point of never deleting it is
         # that its correction can be read beside it.
         state = " [RETRACTED]" if retraction else (f" [challenged: {challenges}]" if challenges else "")
         handle = f" {r['id']}" if r.get("id") else ""
         if t == "lesson":
-            print(f"{scope_label}[{date}]{handle} LESSON:{state} {r.get('takeaway', '?')}")
+            print(f"{scope_label}[{date}]{handle} LESSON:{state} {r.get('rule') or r.get('takeaway', '?')}")
             print(f"  Context: {r.get('context', '')}")
             print(f"  Problem: {r.get('problem', '')}")
             print(f"  Tags: {', '.join(r.get('tags', []))}")
@@ -997,6 +1016,13 @@ if target == "global":
         refuse(missing)
     selected = [triggers.stamp(selected[0], rule=rule, why=why, whens=whens,
                                seen_in=seen_in, scope=scope, promoted_from=promoted_from)]
+    from pathlib import Path
+    errors = triggers.tripwire_errors(selected[0], Path(sys.argv[11]))
+    if triggers.delivery_error(selected[0], Path(sys.argv[11])) == "expired lease":
+        errors.append("expired lease")
+    if errors:
+        refuse(errors)
+
 
 # Existing destination rows, by the identity promote has always used.
 existing = {}

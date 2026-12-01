@@ -84,7 +84,7 @@ _zpc_store_prefix() {
 _zpc_backfill() {
     local file="$1" prefix="$2"
     [[ -f "$file" ]] || return 0
-    _epistemics backfill "$file" "$prefix" 2>/dev/null || true
+    python3 "$ZPC_LIB_DIR/triggers.py" backfill "$file" "$prefix" 2>/dev/null || true
 }
 
 _zpc_backfill_stores() {

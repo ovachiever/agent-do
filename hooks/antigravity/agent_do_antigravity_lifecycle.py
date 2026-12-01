@@ -82,7 +82,8 @@ PROMPT_HOOKS = (
     ("agent-do-zpc-trigger.py", 10),
 )
 COMMAND_HOOKS = (("agent-do-pretooluse-check.py", 5), ("agent-do-zpc-trigger.py", 5))
-EDIT_HOOKS = (("agent-do-touch-ledger.py", 5), ("agent-do-zpc-trigger.py", 5))
+EDIT_HOOKS = (("agent-do-touch-ledger.py", 5),)
+FILE_HOOKS = (("agent-do-zpc-trigger.py", 5),)
 STOP_HOOKS = (("agent-do-coord-doorbell.py", 5),)
 
 # Antigravity tools and the Claude tool names agent-do's hooks know them by.
@@ -1249,6 +1250,15 @@ def run(
         return inject(contexts) or None
 
     if event == "PreToolUse":
+        if tool_name in ("read_file", "edit_file", "write_file"):
+            path = arguments.get("Path") or arguments.get("path") or arguments.get("file_path") or ""
+            claude = dict(base, hook_event_name="PreToolUse",
+                          tool_name={"read_file": "Read", "edit_file": "Edit", "write_file": "Write"}[tool_name],
+                          tool_input={"file_path": path})
+            contexts = [context_of(run_script(root, name, seconds, claude, cwd, env))
+                        for name, seconds in FILE_HOOKS]
+            reason = "\n\n".join(c for c in contexts if c)
+            return {"decision": "allow", "reason": reason} if reason else None
         if tool_name != COMMAND_TOOL:
             return None
         command = (

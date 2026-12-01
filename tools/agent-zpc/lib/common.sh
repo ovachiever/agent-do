@@ -224,7 +224,15 @@ append_jsonl() {
         fi
         return 1
     }
-    echo "$line" >> "$file"
+    python3 - "$ZPC_LIB_DIR" "$file" "$line" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from triggers import store_lock
+with store_lock(Path(sys.argv[2])):
+    with open(sys.argv[2], "a") as stream:
+        stream.write(sys.argv[3] + "\n")
+PY
 }
 
 read_jsonl() {

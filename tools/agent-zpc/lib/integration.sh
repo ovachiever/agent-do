@@ -321,7 +321,12 @@ _inject_trigger() {
     esac
 
     local result
-    result=$(python3 "$ZPC_LIB_DIR/triggers.py" match "$global_file" "$kind" "$value" 2>/dev/null) || result='{"fired":[],"text":""}'
+    local project_file="" project_root="$PWD"
+    if [[ -n "$ZPC_DIR" ]]; then
+        project_file="$ZPC_MEMORY_DIR/lessons.jsonl"
+        project_root="$(git rev-parse --show-toplevel 2>/dev/null)" || project_root="$(dirname "$ZPC_DIR")"
+    fi
+    result=$(python3 "$ZPC_LIB_DIR/triggers.py" match "$global_file" "$kind" "$value" "$project_file" "$project_root" 2>/dev/null) || result='{"fired":[],"text":"","kind":"unknown","entries":[]}'
 
     # A delivery is exposure: the claim was just repeated into somebody's
     # context. The receipt is what re-litigation and status count.
@@ -339,7 +344,7 @@ _inject_trigger() {
     fi
 
     if [[ "${OUTPUT_FORMAT:-text}" == "json" ]]; then
-        printf '%s' "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"additionalContext": d["text"], "fired": d["fired"], "kind": d["kind"]}))'
+        printf '%s' "$result" | python3 -c 'import json,sys; d=json.load(sys.stdin); d["additionalContext"]=d.pop("text"); print(json.dumps(d))'
     else
         printf '%s' "$result" | python3 -c 'import json,sys; t=json.load(sys.stdin)["text"]; print(t) if t else None'
     fi

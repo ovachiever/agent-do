@@ -40,6 +40,12 @@
             "command": "~/.codex/hooks/agent-do-pulse-record.sh",
             "timeout": 5,
             "statusMessage": "Recording session pulse"
+          },
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-zpc-trigger.py",
+            "timeout": 5,
+            "statusMessage": "Checking dated project tripwires"
           }
         ]
       }
@@ -63,6 +69,17 @@
             "command": "~/.codex/hooks/agent-do-pulse-record.sh",
             "timeout": 5,
             "statusMessage": "Recording session pulse"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|exec_command|shell_command|read_file|edit_file|write_file|apply_patch|functions.exec_command|functions.apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-zpc-trigger.py",
+            "timeout": 5,
+            "statusMessage": "Checking dated project tripwires"
           }
         ]
       }

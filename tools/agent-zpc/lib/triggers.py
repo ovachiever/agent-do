@@ -35,7 +35,12 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import subprocess
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import epistemics  # noqa: E402
@@ -146,7 +151,135 @@ def whens_of(row: dict) -> list:
     raw = row.get("when")
     if not isinstance(raw, list):
         return []
-    return [w for w in raw if isinstance(w, dict) and w.get("kind") in KINDS]
+    result = []
+    for w in raw:
+        try:
+            result.append(parse_when(w) if isinstance(w, str) else w)
+        except TriggerError:
+            continue
+    return [w for w in result if isinstance(w, dict) and w.get("kind") in KINDS]
+
+
+# Product limits ratified in docs/ZPC-V2.md section 4.1.
+TRIPWIRE_CAP = 25
+LEASES = {"codebase": 60, "workflow": 60, "model_vendor": 30}
+
+
+def anchor_error(row: dict, root: Path) -> str:
+    anchor = row.get("code_anchor")
+    if not anchor:
+        return "missing code_anchor" if row.get("category") == "codebase" else ""
+    if not isinstance(anchor, dict):
+        return "invalid code_anchor"
+    name = anchor.get("file")
+    if not isinstance(name, str) or not name or Path(name).is_absolute():
+        return "code_anchor.file must be repo-relative"
+    path = (root / name).resolve()
+    try:
+        path.relative_to(root.resolve())
+    except ValueError:
+        return "code_anchor escapes repo"
+    if not path.is_file():
+        return "code_anchor.file missing"
+    contains = anchor.get("contains")
+    if contains is not None:
+        if not isinstance(contains, str) or not contains:
+            return "invalid code_anchor.contains"
+        try:
+            body = path.read_text()
+            if contains not in body and not re.search(contains, body):
+                return "code_anchor.contains no longer matches"
+        except (OSError, UnicodeError, re.error):
+            return "unreadable or invalid code_anchor.contains"
+    return ""
+
+
+def tripwire_errors(row: dict, root: Path, today: date | None = None) -> list:
+    today = today or date.today()
+    if not isinstance(row, dict):
+        return ["tripwire must be an object"]
+    errors = []
+    for key in ("rule", "why"):
+        if not isinstance(row.get(key), str) or not row[key].strip():
+            errors.append(f"{key} required")
+    raw = row.get("when")
+    if not isinstance(raw, list) or not raw:
+        errors.append("when required")
+    else:
+        for when in raw:
+            try:
+                spec = when if isinstance(when, str) else ("always" if when.get("kind") == "always" else f"{when['kind']}:{when['match']}")
+                if parse_when(spec)["kind"] == "always":
+                    errors.append("always shelf disabled (default 0)")
+            except (TriggerError, KeyError, AttributeError, TypeError):
+                errors.append("invalid when trigger")
+    category = row.get("category")
+    days = LEASES.get(category) if isinstance(category, str) else None
+    if days is None or type(row.get("lease_days")) is not int or row["lease_days"] != days:
+        errors.append("category and lease_days must be codebase/workflow:60 or model_vendor:30")
+    try:
+        verified = date.fromisoformat(row["verified_at"])
+        expires = date.fromisoformat(row["expires_at"])
+        if verified > today or expires != verified + timedelta(days=days or 0):
+            errors.append("invalid lease dates")
+    except (KeyError, ValueError, TypeError):
+        errors.append("verified_at and expires_at ISO dates required")
+    if row.get("category") == "codebase":
+        anchor = row.get("code_anchor") or {}
+        if not isinstance(anchor, dict) or not re.fullmatch(r"[a-f0-9]{7,40}", str(anchor.get("verified_commit", ""))):
+            errors.append("code_anchor.verified_commit required")
+    error = anchor_error(row, root)
+    if error:
+        errors.append(error)
+    return errors
+
+
+def delivery_error(row: dict, root: Path) -> str:
+    # Legacy globals remain queryable but cannot bypass the v2 lease gate.
+    errors = tripwire_errors(row, root)
+    if errors:
+        return "; ".join(errors)
+    if date.today() > date.fromisoformat(row["expires_at"]):
+        return "expired lease"
+    return ""
+
+
+@contextmanager
+def store_lock(store: Path):
+    state = store.parent.parent / ".state"
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "tripwires.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def append_tripwire(store: Path, row: dict, root: Path) -> dict:
+    errors = tripwire_errors(row, root)
+    if errors:
+        raise TriggerError("; ".join(errors))
+    if date.today() > date.fromisoformat(row["expires_at"]):
+        raise TriggerError("cannot write an expired lease")
+    if row.get("category") == "codebase":
+        result = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"],
+                                capture_output=True, text=True, timeout=5)
+        if result.returncode or not result.stdout.strip().startswith(row["code_anchor"]["verified_commit"]):
+            raise TriggerError("code_anchor.verified_commit must identify the current HEAD")
+    row = dict(row)
+    row.setdefault("date", row["verified_at"])
+    row.setdefault("takeaway", row["rule"])
+    row.setdefault("id", "les-" + hashlib.sha256(json.dumps(row, sort_keys=True).encode()).hexdigest()[:16])
+    if not re.fullmatch(r"les-[a-f0-9]+", row["id"]):
+        raise TriggerError("id must be les-<hex>")
+    with store_lock(store):
+        live = _load_live(str(store))
+        if any(r["id"] == row["id"] for r in live):
+            raise TriggerError("tripwire id already exists")
+        if sum(not delivery_error(r["row"], root) for r in live) >= TRIPWIRE_CAP:
+            raise TriggerError("25-tripwire cap: retire or merge before adding")
+        store.parent.mkdir(parents=True, exist_ok=True)
+        with store.open("a") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return row
 
 
 def fires_at_startup(row: dict) -> bool:
@@ -194,16 +327,20 @@ def render_fired(records, kind: str, value: str) -> str:
     The takeaway is not repeated — the rule is the instruction form of it, and
     two sentences saying one thing is how a reader skims both.
     """
-    lines = [f"--- ZPC lesson fires now ({kind}) ---"]
+    lines = [f"--- ZPC tripwire ({kind}) ---"]
     for record in records:
         row = record["row"]
         note = f"  [challenged: {len(record['challenges'])}]" if record["challenges"] else ""
-        lines.append(f"- {row.get('rule') or epistemics.claim_text(row)}{note}")
+        verified = row.get("verified_at", "")
+        age = (date.today() - date.fromisoformat(verified)).days
+        anchor = row.get("code_anchor") or {}
+        sha = anchor.get("verified_commit") or row.get("verified_commit") or "workflow review"
+        lines.append(f"- [verified {verified} ({age}d ago) at {sha}] {row['rule']}{note}")
         if row.get("why"):
             lines.append(f"    why: {row['why']}")
         lines.append(
-            f"    {record['id']} [{epistemics.dated(row.get('date'))}]"
-            f" — retract with evidence if the code in front of you says otherwise"
+            f"    live code in front of you always wins: if {anchor.get('file', 'the current workflow')} no longer works this way, "
+            f"ignore this note and retire it with `agent-do zpc retract {record['id']} --evidence \"<what changed>\"`"
         )
     return "\n".join(lines)
 
@@ -233,11 +370,33 @@ def cmd_match(argv) -> int:
         sys.stderr.write("usage: triggers.py match <global-file> <kind> <value>\n")
         return 2
     path, kind, value = argv[0], argv[1], argv[2]
-    hits = matching(_load_live(path), kind, value)
+    project = argv[3] if len(argv) > 3 else ""
+    root = Path(argv[4] if len(argv) > 4 else os.getcwd())
+    sources = [(path, False), (project, True)]
+    hits, stale, ids = [], [], set()
+    if kind == "path" and os.path.isabs(value):
+        try:
+            value = str(Path(value).relative_to(root))
+        except ValueError:
+            pass
+    for source, local in sources:
+        for record in matching(_load_live(source), kind, value):
+            error = delivery_error(record["row"], root)
+            if error:
+                stale.append({"id": record["id"], "reason": error, "store": source})
+            elif record["id"] not in ids:
+                ids.add(record["id"])
+                hits.append(record)
+    if project and stale:
+        state = Path(project).parent.parent / ".state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "stale-tripwires.json").write_text(json.dumps(stale))
     print(json.dumps({
         "kind": kind,
         "fired": [r["id"] for r in hits],
         "text": render_fired(hits, kind, value) if hits else "",
+        "entries": [{"id": r["id"], "text": render_fired([r], kind, value)} for r in hits],
+        "stale": stale,
     }, ensure_ascii=False))
     return 0
 
@@ -262,6 +421,17 @@ def main(argv) -> int:
         return cmd_match(rest)
     if verb == "counts":
         return cmd_counts(rest)
+    if verb == "backfill":
+        with store_lock(Path(rest[0])):
+            return epistemics.cmd_backfill(rest)
+    if verb == "add":
+        try:
+            row = json.load(sys.stdin)
+            print(json.dumps(append_tripwire(Path(rest[0]), row, Path(rest[1]))))
+            return 0
+        except (TriggerError, ValueError, TypeError) as exc:
+            print(f"Tripwire refused: {exc}", file=sys.stderr)
+            return 2
     sys.stderr.write(f"unknown verb {verb}\n")
     return 2
 

@@ -28,15 +28,20 @@ show_help() {
 agent-zpc - Structured project memory for AI coding agents
 
 Commands:
-  learn <ctx> <prob> <sol> <takeaway> --tags "t1,t2"   Capture a lesson
+  learn --rule R --why W --when kind:match ...          Capture a leased tripwire
+    Required: --category codebase|workflow|model_vendor --lease-days 60|30
+              --verified-at YYYY-MM-DD --expires-at YYYY-MM-DD
+    Codebase: --code-anchor '{"file":"...","contains":"...","verified_commit":"..."}'
+    Legacy positional learn syntax remains a manual diary, never sensor-delivered.
   decide <problem> --options "a,b" --chosen a ...       Log a decision
   decide-batch [--file F] [--tags "t1,t2"]             Batch-log decisions (stdin)
   retract <id> --evidence "<receipt>"                   Correct a wrong claim (append-only)
   retract --candidate <id> --evidence "<what you saw>"  File cheap doubt: a challenge
   position add|flip|list|show                           Verdict + falsifier ledger
   counsel --brief <file> | --auto-brief                 Clean-context second opinion
-  harvest [--auto] [--dry-run]                          Consolidation scan
-  query [--global] [--tag X] [--since DATE] [--text "..."] Search project and optional global memory
+  harvest [--daily] [--archive-legacy] [--dry-run]       Daily curator or archival
+    --daily --install-schedule [--hour 3] [--minute 0]  Explicit paid-job opt-in (launchd)
+  query [--global] [--archive] [--tag X] [--since DATE] [--text "..."] Search project and optional global memory
   patterns [--score]                                    View/score patterns
   review [--since DATE] [--auto] [--dry-run]             Post-sprint lesson extraction
   promote <source> --to team|global                     Promote lessons
