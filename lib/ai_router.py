@@ -147,6 +147,7 @@ def _anthropic_call(
     max_tokens: int,
     timeout_seconds: float,
     max_retries: int,
+    effort: str | None = None,
 ) -> LLMResponse:
     if anthropic is None or not os.environ.get("ANTHROPIC_API_KEY"):
         raise RuntimeError("ANTHROPIC_API_KEY or Anthropic SDK is unavailable")
@@ -181,7 +182,7 @@ def _anthropic_call(
         "max_tokens": _cap_tokens("anthropic", model, max_tokens),
         "messages": vendor_messages,
     }
-    kwargs.update(generation_params(model, "anthropic", role))
+    kwargs.update(generation_params(model, "anthropic", role, effort_override=effort))
     if system_parts:
         kwargs["system"] = "\n\n".join(part for part in system_parts if part)
     if json_schema:
@@ -203,6 +204,7 @@ def _openai_call(
     max_tokens: int,
     timeout_seconds: float,
     max_retries: int,
+    effort: str | None = None,
 ) -> LLMResponse:
     if openai is None or not os.environ.get("OPENAI_API_KEY"):
         raise RuntimeError("OPENAI_API_KEY or OpenAI SDK is unavailable")
@@ -233,7 +235,7 @@ def _openai_call(
         "max_output_tokens": _cap_tokens("openai", model, max_tokens),
         "store": False,
     }
-    kwargs.update(generation_params(model, "openai", role))
+    kwargs.update(generation_params(model, "openai", role, effort_override=effort))
     if json_schema:
         kwargs["text"] = {
             "format": {
@@ -286,6 +288,7 @@ def _openrouter_call(
     max_tokens: int,
     timeout_seconds: float,
     max_retries: int,
+    effort: str | None = None,
 ) -> LLMResponse:
     key = os.environ.get("OPENROUTER_API_KEY")
     if not key:
@@ -312,7 +315,7 @@ def _openrouter_call(
         "messages": vendor_messages,
         "max_tokens": _cap_tokens("openrouter", model, max_tokens),
     }
-    body.update(generation_params(model, "openrouter", role))
+    body.update(generation_params(model, "openrouter", role, effort_override=effort))
     if json_schema:
         body["response_format"] = {
             "type": "json_schema",
@@ -353,6 +356,7 @@ def _google_call(
     max_tokens: int,
     timeout_seconds: float,
     max_retries: int,
+    effort: str | None = None,
 ) -> LLMResponse:
     key = os.environ.get("GOOGLE_API_KEY")
     if not key:
@@ -385,7 +389,7 @@ def _google_call(
     gen_config: dict[str, Any] = {
         "maxOutputTokens": _cap_tokens("google", model, max_tokens),
     }
-    gen_config.update(generation_params(model, "google", role))
+    gen_config.update(generation_params(model, "google", role, effort_override=effort))
     if json_schema:
         gen_config["responseMimeType"] = "application/json"
     body: dict[str, Any] = {
@@ -457,6 +461,7 @@ def llm_call(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     timeout_seconds: float = DEFAULT_CLIENT_TIMEOUT_SECONDS,
     max_retries: int = DEFAULT_CLIENT_RETRIES,
+    effort: str | None = None,
 ) -> LLMResponse:
     """Call an internal role, crossing providers only on model-not-found."""
     chain = [
@@ -499,6 +504,7 @@ def llm_call(
                     max_tokens=max_tokens,
                     timeout_seconds=timeout_seconds,
                     max_retries=max_retries,
+                    effort=effort,
                 )
             if selected["provider"] == "openai":
                 return _openai_call(
@@ -510,6 +516,7 @@ def llm_call(
                     max_tokens=max_tokens,
                     timeout_seconds=timeout_seconds,
                     max_retries=max_retries,
+                    effort=effort,
                 )
             if selected["provider"] == "openrouter":
                 return _openrouter_call(
@@ -521,6 +528,7 @@ def llm_call(
                     max_tokens=max_tokens,
                     timeout_seconds=timeout_seconds,
                     max_retries=max_retries,
+                    effort=effort,
                 )
             if selected["provider"] == "google":
                 return _google_call(
@@ -532,6 +540,7 @@ def llm_call(
                     max_tokens=max_tokens,
                     timeout_seconds=timeout_seconds,
                     max_retries=max_retries,
+                    effort=effort,
                 )
             raise RuntimeError(f"unsupported model provider: {selected['provider']}")
         except Exception as exc:

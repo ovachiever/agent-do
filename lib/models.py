@@ -167,7 +167,11 @@ def resolve(role: str) -> dict[str, Any]:
 
 
 def generation_params(
-    model: str, provider: str = "anthropic", role: str | None = None
+    model: str,
+    provider: str = "anthropic",
+    role: str | None = None,
+    *,
+    effort_override: str | None = None,
 ) -> dict[str, Any]:
     """Map role-level generation policy onto one model's advertised capabilities."""
     config = load_config()
@@ -185,7 +189,9 @@ def generation_params(
     if not isinstance(capabilities, dict):
         capabilities = {}
 
-    effort = os.environ.get("AGENT_DO_AI_EFFORT") or policy.get("effort")
+    effort = (
+        os.environ.get("AGENT_DO_AI_EFFORT") or effort_override or policy.get("effort")
+    )
     thinking = policy.get("thinking")
     if provider == "anthropic":
         thinking_caps = capabilities.get("thinking") or {}

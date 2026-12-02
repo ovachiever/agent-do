@@ -252,6 +252,30 @@ def check_openrouter_and_google_generation(tmp: Path) -> None:
             == {"reasoning": {"effort": "none"}},
             "OpenRouter fast effort=none did not map cleanly",
         )
+        require(
+            generation_params(
+                "openai/gpt-6.1-terra",
+                "openrouter",
+                "fast",
+                effort_override="low",
+            )
+            == {"reasoning": {"effort": "low"}},
+            "OpenRouter fast effort_override=low did not map cleanly",
+        )
+        os.environ["AGENT_DO_AI_EFFORT"] = "high"
+        try:
+            require(
+                generation_params(
+                    "openai/gpt-6.1-terra",
+                    "openrouter",
+                    "fast",
+                    effort_override="low",
+                )
+                == {"reasoning": {"effort": "high"}},
+                "AGENT_DO_AI_EFFORT must still outrank effort_override",
+            )
+        finally:
+            os.environ.pop("AGENT_DO_AI_EFFORT", None)
         vision = resolve("vision")
         require(
             vision["provider"] == "google" and vision["model"] == "gemini-4-neon",

@@ -2,7 +2,7 @@
 """Content-hashed staffing intent classification for Manna boards.
 
 Evaluates actionable un-pinned Manna items against `~/.agent-do/manna/staffing.yaml`
-using `agent-do`'s configured `fast` model (`openai/gpt-6.1-terra`, `effort: none`)
+using `agent-do`'s configured `fast` model (`openai/gpt-6.1-terra`, `effort: low`)
 and persists hash-keyed recommendations under `$AGENT_DO_HOME/manna/staffing-cache/`.
 Pure-Rust `manna state`, `list`, and `show` read the cache in under a millisecond
 without blocking UI refreshes on network calls.
@@ -111,7 +111,7 @@ def load_staffing_intents() -> list[tuple[str, dict[str, Any]]]:
 
 
 def policy_rubric_hash(intents: list[tuple[str, dict[str, Any]]]) -> str:
-    parts = ["staffing-rubric/1"]
+    parts = ["staffing-rubric/3"]
     for name, cfg in intents:
         desc = str(cfg.get("description") or "").strip()
         parts.append(f"{name}\x1f{desc}")
@@ -243,21 +243,23 @@ def _build_system_prompt(intents: list[tuple[str, dict[str, Any]]]) -> str:
         desc = str(cfg.get("description") or "").strip()
         table_lines.append(f"- `{name}` ({runtime} / {model} / {level}): {desc}")
     table_lines.append(
-        "- `operator` (human gate): Live hardware, second-machine, or installed-app interactive checks and owner policy gates."
+        "- `operator` (human-only action): Pure human tasks with no agent coding, CLI provisioning, or automated verification work (such as physical hardware or unlocked-desktop checks, legal/billing sign-off, or pure human product decisions)."
     )
     joined_table = "\n".join(table_lines)
     return (
         "# Role\n"
-        "Route each software ticket to the single best specialist intent from the staffing table below.\n\n"
-        "# Staffing Intent Table\n"
+        "Deduce the primary cognitive responsibility of each ticket and route it to the single best specialist role from the staffing table below.\n\n"
+        "# Staffing Roles\n"
         f"{joined_table}\n\n"
-        "# Routing Rules\n"
-        "- Judge each ticket by the cognitive shape of the work and its owned file paths rather than incidental words.\n"
-        "- Instead of picking visual/UI intents when a systems ticket merely cites a 'governing design' document, route daemon/socket/ACP/SSH/tmux/Rust/Zig/kernel/harness invariants to `systems_math`.\n"
-        "- Instead of sending Metal/Zig/SIMD kernels or AI-harness controller R&D to `architecture`, route them to `systems_math`.\n"
-        "- Route Swift 6 `@Sendable` / `@MainActor` actor-isolated product features to `feature` (or `architecture` when open-ended across 20+ files).\n"
-        "- Keep each `rationale` to one plain sentence under 140 characters explaining what the ticket actually modifies.\n"
-        '- Return JSON matching `{"results": [{"id": "<ticket-id>", "intent": "<intent-name>", "rationale": "<one sentence>"}]}`.'
+        "# Deduction Rules\n"
+        "- Judge each ticket by what makes it genuinely hard to get right, looking past surface nouns in the title.\n"
+        "- `engineering` (Codex) is the default builder. Whenever the primary challenge is how the system works under the hood (logic, data models, storage, queries, ingestion/sync, rules, calculations, state machines, concurrency, CLI/system tooling, cloud/SSO/service provisioning via CLI, integrations, permissions, or bug fixes), route to `engineering`, even when the output feeds a UI.\n"
+        "- Reserve `product_ux` (Claude) for tickets whose primary craft is how a human experiences, navigates, or converses with an interface, and `architecture` (Claude) for ambiguous 0-to-1 shaping or thorny 20+ file cross-cutting restructures.\n"
+        "- Route high-density operational views (tables, grids, worksheets, queues, forms), live visual/layout QA polish, and fast mechanical multi-file sweeps to `surface_and_sweep` (Antigravity), and whole-repo or massive-corpus/multimodal synthesis to `corpus_synthesis` (Antigravity).\n"
+        "- Route adversarial code/spec reviews, security/boundary checks, invariant proofs, and end-to-end test/release-gate verification to `verification` (Codex).\n"
+        "- Agents have CLI access to cloud, database, hosting, browser, and identity tools. Use `operator` ONLY when a ticket has zero coding, CLI provisioning, or automated verification work for an agent to perform; if an agent builds, provisions, or verifies before human sign-off, route to the matching agent role (`engineering` or `verification`).\n"
+        "- Write `rationale` first in one plain sentence under 140 characters stating the core responsibility, then choose `intent`.\n"
+        '- Return JSON matching `{"results": [{"id": "<ticket-id>", "rationale": "<one sentence>", "intent": "<role-name>"}]}`.'
     )
 
 
@@ -290,11 +292,11 @@ def _classify_batch(
                 "items": {
                     "type": "object",
                     "additionalProperties": False,
-                    "required": ["id", "intent", "rationale"],
+                    "required": ["id", "rationale", "intent"],
                     "properties": {
                         "id": {"type": "string"},
-                        "intent": {"type": "string", "enum": valid_names},
                         "rationale": {"type": "string"},
+                        "intent": {"type": "string", "enum": valid_names},
                     },
                 },
             }
@@ -308,6 +310,7 @@ def _classify_batch(
         ],
         json_schema=schema,
         max_tokens=ai_max_tokens(),
+        effort="low",
     )
     parsed = _extract_json(response.text)
     if not isinstance(parsed, dict) or not isinstance(parsed.get("results"), list):

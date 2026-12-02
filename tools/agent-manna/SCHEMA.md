@@ -307,9 +307,20 @@ leaking into the selection. Intent effort and isolation remain in force until
 their own explicit flags override them. An explicit tier also resolves the model through
 the runtime configuration instead of the intent's model. An explicit model
 wins over both. Without a configured intent, built-in intent names select only
-a runtime (`audit` / `systems_math`: codex; `data_arch` / `design`: antigravity;
-`feature`: claude). They never invent a model identifier. Other valid intent
+a runtime (`engineering` / `verification` / `audit` / `spec_audit` / `systems_math`: codex;
+`surface_and_sweep` / `corpus_synthesis` / `data_arch` / `design` / `fast_code_ui` / `corpus_audit`: antigravity;
+`product_ux` / `architecture` / `editorial` / `feature` / `editorial_prose`: claude). They never invent a model identifier. Other valid intent
 identifiers without a configuration use the ordinary runtime defaults.
+
+Version 3 (`tools/agent-manna/staffing.yaml`) replaces project-specific keyword
+lists with seven project-agnostic cognitive roles (`engineering` and
+`verification` on Codex; `product_ux`, `architecture`, and `editorial` on
+Claude; `surface_and_sweep` and `corpus_synthesis` on Antigravity) with
+`defaults.intent: engineering`. Content-hashed classifications written by
+`tools/agent-manna/serve/staffing_classify.py` (`effort: low` rationale-first
+deduction under `$AGENT_DO_HOME/manna/staffing-cache/<board-hash>.json`) take
+precedence over `match_any` cue scoring whenever the entry's hash matches the
+active rubric (`staffing-rubric/3`) and issue content (`staffing-item/1`).
 
 On `show --json`, `list --json`, and `state --json`, un-annotated unfinished
 items and paired claimable tracks receive recommendations only when a valid

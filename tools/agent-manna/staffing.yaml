@@ -1,0 +1,63 @@
+version: 3
+
+defaults:
+  intent: engineering
+  isolation: worktree
+
+runtimes:
+  codex:
+    model: gpt-6-astra
+    level: high
+    isolation: worktree
+  claude:
+    model: claude-opus-5-5
+    level: high
+    isolation: worktree
+  antigravity:
+    model: gemini-4-neon
+    level: high
+    isolation: worktree
+
+intents:
+  engineering:
+    runtime: codex
+    model: gpt-6-astra
+    level: high
+    isolation: worktree
+    description: "General software engineering and the default builder role (how the system works under the hood): data models, storage, queries, sync/ingestion pipelines, APIs, business rules, calculations, state machines, concurrency, CLI/system tooling, infrastructure/auth wiring, and bug fixes"
+  verification:
+    runtime: codex
+    model: gpt-6-astra
+    level: high
+    isolation: worktree
+    description: "Adversarial code and spec review, security and permission boundary checks, race-condition and invariant proofs, and test or release-gate verification"
+  product_ux:
+    runtime: claude
+    model: claude-opus-5-5
+    level: high
+    isolation: worktree
+    description: "Cohesive user-facing screens, multi-step interactive flows, navigation and layout ergonomics, and conversational or AI-assisted user experiences where interaction feel and UX judgment are the primary job"
+  architecture:
+    runtime: claude
+    model: claude-fable-5-2
+    level: high
+    isolation: worktree
+    description: "Ambiguous 0-to-1 product or domain design and thorny, cross-cutting restructures spanning 20+ files where figuring out the right shape across layers is the work"
+  editorial:
+    runtime: claude
+    model: claude-opus-4-6
+    level: high
+    isolation: worktree
+    description: "Long-form writing, essays, narratives, briefings, and human-facing copy where voice, warmth, nuance, and clarity are the primary deliverable"
+  surface_and_sweep:
+    runtime: antigravity
+    model: gemini-4-neon
+    level: high
+    isolation: worktree
+    description: "High-density operational views (tables, grids, worksheets, queues, forms), live screenshot and visual QA polish, and fast, well-defined mechanical changes across files"
+  corpus_synthesis:
+    runtime: antigravity
+    model: gemini-4-carbon
+    level: med
+    isolation: worktree
+    description: "Reading whole repositories, massive document/log/transcript corpora (>200K tokens), or multimodal inputs (images, PDFs, audio, video) at once to map drift, audit reality, or extract structured findings"

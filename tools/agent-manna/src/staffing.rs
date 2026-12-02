@@ -1209,7 +1209,7 @@ impl StaffingPolicy {
 
     pub fn rubric_hash(&self) -> String {
         let mut parts = Vec::with_capacity(self.intents.0.len() + 1);
-        parts.push("staffing-rubric/1".to_string());
+        parts.push("staffing-rubric/3".to_string());
         for (name, cfg) in &self.intents.0 {
             let desc = cfg.description.as_deref().unwrap_or("").trim();
             parts.push(format!("{name}\x1f{desc}"));
@@ -1391,11 +1391,15 @@ fn normalized_model(value: Option<&str>) -> Result<Option<String>, String> {
 
 fn builtin_intent_runtime(intent: &str) -> Option<DispatchRuntime> {
     match intent {
-        "audit" | "spec_audit" | "systems_math" => Some(DispatchRuntime::Codex),
-        "data_arch" | "design" | "fast_code_ui" | "corpus_audit" => {
+        "engineering" | "verification" | "audit" | "spec_audit" | "systems_math" => {
+            Some(DispatchRuntime::Codex)
+        }
+        "surface_and_sweep" | "corpus_synthesis" | "data_arch" | "design" | "fast_code_ui" | "corpus_audit" => {
             Some(DispatchRuntime::Antigravity)
         }
-        "feature" | "architecture" | "editorial_prose" => Some(DispatchRuntime::Claude),
+        "product_ux" | "editorial" | "feature" | "architecture" | "editorial_prose" => {
+            Some(DispatchRuntime::Claude)
+        }
         _ => None,
     }
 }
