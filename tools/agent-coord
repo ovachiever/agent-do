@@ -3142,6 +3142,10 @@ class CoordStore:
                 existing_focus["phase"] = "stopped"
                 existing_focus["updated_at"] = now_iso()
                 self._save_focus(focus)
+            claims = self._load_claims()
+            remaining_claims = [item for item in claims if item.get("owner") != self.agent_id]
+            if len(remaining_claims) != len(claims):
+                self._save_claims(remaining_claims)
             label = current.get("alias") or self.agent_id
             summary = f"{label} stopped" + (f": {note}" if note else "")
             self._append_event(kind="stop", summary=summary)
@@ -3479,7 +3483,8 @@ class CoordStore:
         alias = self.self_record(refresh=False).get("alias")
         with self.locked():
             claims = self._load_claims()
-            for existing in claims:
+            agents = self._load_agents()
+            for existing in list(claims):
                 if existing.get("path") != normalized:
                     continue
                 if existing.get("owner") == self.agent_id:
@@ -3494,6 +3499,12 @@ class CoordStore:
                         summary=f"{alias or self.agent_id} updated claim on {normalized}",
                     )
                     return True, existing, None
+                owner_id = str(existing.get("owner") or "")
+                owner_record = agents.get(owner_id, {})
+                owner_status = classify_presence(owner_record) if owner_record else "unknown"
+                if owner_status in {"stopped", "dead", "stale", "pid-reused"}:
+                    claims.remove(existing)
+                    continue
                 owner = existing.get("owner_alias") or existing.get("owner")
                 return False, existing, f"{normalized} is already claimed by {owner}"
 
