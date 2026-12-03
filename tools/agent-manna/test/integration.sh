@@ -14,6 +14,9 @@ TEST_DIR=$(mktemp -d)
 PASSED=0
 FAILED=0
 export AGENT_DO_HOME="$TEST_DIR/.agent-do-home"
+# `manna sync` runs the steward intake (a model call) when the catalog is
+# stale. These cases exercise board mechanics, never a provider.
+export AGENT_DO_MANNA_AI=0
 # Individual cases supply runtime identities explicitly. Do not let Claude
 # Code's native Bash export turn no-identity cases into authenticated callers.
 unset CLAUDE_CODE_SESSION_ID

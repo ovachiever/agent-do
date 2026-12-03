@@ -1,22 +1,148 @@
-//! Content-hashed Manna Board Steward cache reader (`~/.agent-do/manna/steward-cache/`).
+//! Git-tracked Manna steward catalog (`.manna/steward.json`, `steward-catalog/2`).
 //!
-//! Attaches AI-derived cross-track `circuits`, per-item `touch_paths` (for
-//! collision-free War Plan wave packing without fake `blocked_by` locks),
-//! cycle-checked `missing_blockers`, and board hygiene `findings` in under a
-//! millisecond during `manna state --json` without mutating `.manna/issues.jsonl`.
+//! The catalog is the one structured record of what each open board row is:
+//! its `work_kind`, a clean `display_title`, a one-sentence `summary`, a
+//! `priority`, a `circuit`, the `footprint` a builder will touch (`paths`
+//! plus `shared_surfaces` such as a project index or a migrations directory),
+//! its `readiness`, a per-row `content_hash`, and the unified `staffing`
+//! recommendation. A `board` section carries the whole-board Steward pass:
+//! `circuits`, `missing_blockers`, and hygiene `findings`.
+//!
+//! It travels through Git beside `issues.jsonl` and never changes a row in
+//! that file. The writer is `serve/steward.py`, which holds `.manna/board.lock`
+//! (the same lock every issue mutation takes) for each read-modify-write. This
+//! module is the reader: it attaches catalog facts to `manna state --json` and
+//! to staffing resolution, and decides when a write command should start the
+//! intake. A row whose `content_hash` no longer matches its title, description
+//! and handoff digest is stale: it stays visible, is marked `fresh: false`,
+//! and never supplies a staffing recommendation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::issue::{Issue, IssueStatus, IssueType};
-use crate::staffing::board_cache_hash;
 
-const STEWARD_SCHEMA_PREFIX: &str = "steward-board/1";
+pub const STEWARD_CATALOG_FILE: &str = ".manna/steward.json";
+pub const STEWARD_CATALOG_SCHEMA: &str = "steward-catalog/2";
+const STEWARD_BOARD_PREFIX: &str = "steward-board/2";
+const STEWARD_ITEM_PREFIX: &str = "steward-item/2";
+const STEWARD_SCRIPT: &str = "steward.py";
+/// Hex characters kept from a SHA-256 digest (64 bits). A parity contract
+/// with `SHORT_DIGEST_HEX_CHARS` in `serve/steward.py`: stored hashes are
+/// compared byte for byte across the two.
+const SHORT_DIGEST_HEX_CHARS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkKind {
+    Dream,
+    Track,
+    Build,
+    Verify,
+    Check,
+    Maintenance,
+    SerialDriver,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    P0,
+    P1,
+    P2,
+    P3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Readiness {
+    Ready,
+    NeedsSpec,
+}
+
+/// What a builder on this row will touch. `paths` are the row's own files or
+/// narrow module directories; `shared_surfaces` are files or directories many
+/// rows contend on without naming them (a project index that changes whenever
+/// a source file is added, a migrations directory on a schema edit).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Footprint {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub shared_surfaces: Vec<String>,
+}
+
+impl Footprint {
+    /// `paths` then `shared_surfaces`, each once, in catalog order.
+    pub fn all_paths(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.paths
+            .iter()
+            .chain(&self.shared_surfaces)
+            .filter(|path| seen.insert(path.as_str()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The intake's staffing recommendation as resolved on the machine that ran
+/// it. Read-time resolution uses `intent` and `rationale` through the local
+/// staffing policy; the remaining fields record what that intent meant where
+/// the intake ran.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CatalogStaffing {
+    #[serde(default)]
+    pub intent: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub runtime: Option<String>,
+    #[serde(default)]
+    pub tier: Option<String>,
+    #[serde(default)]
+    pub level: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+}
+
+/// A hygiene finding the per-ticket intake raised about its own row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ItemFinding {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CatalogItem {
+    pub content_hash: String,
+    pub work_kind: WorkKind,
+    pub display_title: String,
+    pub summary: String,
+    pub priority: Priority,
+    #[serde(default)]
+    pub circuit: String,
+    #[serde(default)]
+    pub footprint: Footprint,
+    pub readiness: Readiness,
+    #[serde(default)]
+    pub staffing: Option<CatalogStaffing>,
+    #[serde(default)]
+    pub findings: Vec<ItemFinding>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StewardCircuitFile {
@@ -26,16 +152,6 @@ pub struct StewardCircuitFile {
     pub label: String,
     #[serde(default)]
     pub summary: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct StewardItemEntry {
-    #[serde(default)]
-    pub circuit: String,
-    #[serde(default)]
-    pub circuit_label: String,
-    #[serde(default)]
-    pub touch_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -60,22 +176,187 @@ pub struct StewardFinding {
     pub summary: String,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-struct StewardCacheFile {
+/// The whole-board Steward pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CatalogBoard {
     #[serde(default)]
-    hash: String,
+    pub hash: String,
     #[serde(default)]
-    updated_at: Option<String>,
+    pub updated_at: Option<String>,
     #[serde(default)]
-    model: Option<String>,
+    pub model: Option<String>,
     #[serde(default)]
-    circuits: Vec<StewardCircuitFile>,
+    pub circuits: Vec<StewardCircuitFile>,
     #[serde(default)]
-    items: HashMap<String, StewardItemEntry>,
+    pub missing_blockers: Vec<StewardMissingBlocker>,
     #[serde(default)]
-    missing_blockers: Vec<StewardMissingBlocker>,
-    #[serde(default)]
-    findings: Vec<StewardFinding>,
+    pub findings: Vec<StewardFinding>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StewardCatalog {
+    pub schema: String,
+    pub board: CatalogBoard,
+    pub items: BTreeMap<String, CatalogItem>,
+    /// Rows present in the file that did not parse. They are skipped, never
+    /// repaired here, and reported so a bad merge is visible.
+    #[serde(skip)]
+    pub invalid_items: Vec<String>,
+}
+
+impl StewardCatalog {
+    pub fn empty() -> Self {
+        StewardCatalog {
+            schema: STEWARD_CATALOG_SCHEMA.to_string(),
+            ..StewardCatalog::default()
+        }
+    }
+
+    /// Parse catalog text. The envelope is strict (an object carrying this
+    /// schema); rows are lenient, so one row a merge damaged costs that row
+    /// and nothing else.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(text)
+            .map_err(|error| format!("{STEWARD_CATALOG_FILE} is not valid JSON: {error}"))?;
+        let object = value
+            .as_object()
+            .ok_or_else(|| format!("{STEWARD_CATALOG_FILE} must be a JSON object"))?;
+        let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
+        if schema != STEWARD_CATALOG_SCHEMA {
+            return Err(format!(
+                "{STEWARD_CATALOG_FILE} carries schema {schema:?}; this binary reads {STEWARD_CATALOG_SCHEMA}"
+            ));
+        }
+        let board = object
+            .get("board")
+            .cloned()
+            .map(serde_json::from_value::<CatalogBoard>)
+            .transpose()
+            .map_err(|error| format!("{STEWARD_CATALOG_FILE} board section is invalid: {error}"))?
+            .unwrap_or_default();
+        let mut items = BTreeMap::new();
+        let mut invalid_items = Vec::new();
+        if let Some(rows) = object.get("items") {
+            let rows = rows
+                .as_object()
+                .ok_or_else(|| format!("{STEWARD_CATALOG_FILE} items must be a JSON object"))?;
+            for (id, row) in rows {
+                match serde_json::from_value::<CatalogItem>(row.clone()) {
+                    Ok(item) => {
+                        items.insert(id.clone(), item);
+                    }
+                    Err(_) => invalid_items.push(id.clone()),
+                }
+            }
+        }
+        invalid_items.sort();
+        Ok(StewardCatalog {
+            schema: schema.to_string(),
+            board,
+            items,
+            invalid_items,
+        })
+    }
+
+    /// The exact bytes both writers produce: keys sorted, two-space indent,
+    /// one trailing newline. `serve/steward.py` emits the same form, so a
+    /// catalog rewritten by either side diffs only where a fact changed.
+    pub fn to_canonical_json(&self) -> Result<String, String> {
+        let value = serde_json::to_value(self)
+            .map_err(|error| format!("failed to serialize steward catalog: {error}"))?;
+        let mut text = serde_json::to_string_pretty(&value)
+            .map_err(|error| format!("failed to serialize steward catalog: {error}"))?;
+        text.push('\n');
+        Ok(text)
+    }
+}
+
+/// What `.manna/steward.json` holds right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogLoad {
+    /// No catalog has been written for this board.
+    Absent,
+    /// A file is there and cannot be read as this schema; the reason is kept.
+    Invalid(String),
+    Present(StewardCatalog),
+}
+
+impl CatalogLoad {
+    pub fn catalog(&self) -> Option<&StewardCatalog> {
+        match self {
+            CatalogLoad::Present(catalog) => Some(catalog),
+            _ => None,
+        }
+    }
+}
+
+pub fn catalog_path(root: &Path) -> PathBuf {
+    root.join(STEWARD_CATALOG_FILE)
+}
+
+pub fn load_catalog(root: &Path) -> CatalogLoad {
+    let path = catalog_path(root);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CatalogLoad::Absent,
+        Err(error) => {
+            return CatalogLoad::Invalid(format!("cannot inspect {STEWARD_CATALOG_FILE}: {error}"))
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return CatalogLoad::Invalid(format!("{STEWARD_CATALOG_FILE} is not a regular file"))
+        }
+        Ok(_) => {}
+    }
+    match fs::read_to_string(&path) {
+        Ok(text) => match StewardCatalog::parse(&text) {
+            Ok(catalog) => CatalogLoad::Present(catalog),
+            Err(error) => CatalogLoad::Invalid(error),
+        },
+        Err(error) => CatalogLoad::Invalid(format!("cannot read {STEWARD_CATALOG_FILE}: {error}")),
+    }
+}
+
+fn short_digest(material: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(material.as_bytes());
+    format!("{:x}", hasher.finalize())[..SHORT_DIGEST_HEX_CHARS].to_string()
+}
+
+/// Per-row content hash shared with `serve/steward.py`: the row's id and
+/// type, its title, its description, and its handoff digest. A catalog row
+/// whose stored hash differs describes text that no longer exists.
+pub fn item_content_hash(issue: &Issue) -> String {
+    let title = issue.title.trim();
+    let description = issue.description.as_deref().unwrap_or("").trim();
+    let handoff = issue.handoff_digest.as_deref().unwrap_or("").trim();
+    short_digest(&format!(
+        "{STEWARD_ITEM_PREFIX}\0{}\0{}\0{title}\0{description}\0{handoff}",
+        issue.id, issue.issue_type
+    ))
+}
+
+/// Whole-board hash shared with `serve/steward.py`. It covers every row that
+/// is not a dream, whatever its status, by id, type, track, and content hash.
+/// Claims, closes, and blocker edits therefore leave it alone: the Steward
+/// pass reruns when tickets are added, removed, rewritten, or moved between
+/// tracks, and its blocker and finding output is filtered live at read time.
+pub fn board_state_hash(issues: &[Issue]) -> String {
+    let mut rows: Vec<&Issue> = issues
+        .iter()
+        .filter(|issue| issue.issue_type != IssueType::Dream)
+        .collect();
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut parts = Vec::with_capacity(rows.len() + 1);
+    parts.push(STEWARD_BOARD_PREFIX.to_string());
+    for issue in rows {
+        parts.push(format!(
+            "{}\x1f{}\x1f{}\x1f{}",
+            issue.id,
+            issue.issue_type,
+            issue.track.as_deref().unwrap_or(""),
+            item_content_hash(issue)
+        ));
+    }
+    short_digest(&parts.join("\0"))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,35 +367,65 @@ pub struct ResolvedStewardCircuit {
     pub open: usize,
 }
 
+/// A catalog row joined to the live board row it describes.
+#[derive(Debug, Clone)]
+pub struct ResolvedStewardItem {
+    pub entry: CatalogItem,
+    pub circuit_label: String,
+    /// The row's stored hash matches the board row as it is now.
+    pub fresh: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StewardSnapshot {
     pub present: bool,
     pub fresh: bool,
     pub needs_warm: bool,
+    pub error: Option<String>,
     pub updated_at: Option<String>,
     pub model: Option<String>,
+    /// Open rows with no catalog row, or one describing older text.
+    pub stale_items: usize,
+    pub invalid_items: Vec<String>,
     pub circuits: Vec<ResolvedStewardCircuit>,
-    pub items: HashMap<String, StewardItemEntry>,
+    pub items: HashMap<String, ResolvedStewardItem>,
     pub missing_blockers: Vec<StewardMissingBlocker>,
     pub findings: Vec<StewardFinding>,
 }
 
 impl StewardSnapshot {
+    /// The per-row `steward` object on `manna state --json`. `touch_paths`
+    /// is the whole footprint (`paths` then `shared_surfaces`) under the key
+    /// existing readers already pack waves from. Staffing is deliberately
+    /// absent: `dispatch_resolved` is the staffing surface.
     pub fn item_value(&self, issue_id: &str) -> Option<Value> {
-        let entry = self.items.get(issue_id)?;
+        let item = self.items.get(issue_id)?;
+        let entry = &item.entry;
         Some(json!({
             "circuit": entry.circuit,
-            "circuit_label": entry.circuit_label,
-            "touch_paths": entry.touch_paths,
+            "circuit_label": item.circuit_label,
+            "touch_paths": entry.footprint.all_paths(),
+            "work_kind": entry.work_kind,
+            "display_title": entry.display_title,
+            "summary": entry.summary,
+            "priority": entry.priority,
+            "footprint": entry.footprint,
+            "readiness": entry.readiness,
+            "fresh": item.fresh,
         }))
     }
 
     pub fn to_value(&self) -> Value {
         json!({
+            "schema": STEWARD_CATALOG_SCHEMA,
+            "catalog": STEWARD_CATALOG_FILE,
             "present": self.present,
             "fresh": self.fresh,
+            "error": self.error,
             "updated_at": self.updated_at,
             "model": self.model,
+            "stale_items": self.stale_items,
+            "invalid_items": self.invalid_items,
             "circuits": self.circuits.iter().map(|c| json!({
                 "id": c.id,
                 "label": c.label,
@@ -125,50 +436,6 @@ impl StewardSnapshot {
             "findings": self.findings,
         })
     }
-}
-
-fn agent_do_home() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("AGENT_DO_HOME") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            return Some(PathBuf::from(trimmed));
-        }
-    }
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".agent-do"))
-}
-
-pub fn board_state_hash(issues: &[Issue]) -> String {
-    let mut active: Vec<&Issue> = issues
-        .iter()
-        .filter(|i| i.status != IssueStatus::Done && i.issue_type != IssueType::Dream)
-        .collect();
-    active.sort_by(|a, b| a.id.cmp(&b.id));
-
-    let mut parts = Vec::with_capacity(active.len() + 1);
-    parts.push(STEWARD_SCHEMA_PREFIX.to_string());
-    for issue in active {
-        let mut blocked: Vec<&str> = issue
-            .blocked_by
-            .iter()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .collect();
-        blocked.sort_unstable();
-        let blocked_joined = blocked.join(",");
-        let kind = issue.issue_type.to_string();
-        let status = issue.status.to_string();
-        let track = issue.track.as_deref().unwrap_or("");
-        let title = issue.title.trim();
-        let desc = issue.description.as_deref().unwrap_or("").trim();
-        let handoff = issue.handoff_digest.as_deref().unwrap_or("").trim();
-        parts.push(format!(
-            "{}\x1f{kind}\x1f{status}\x1f{track}\x1f{blocked_joined}\x1f{title}\x1f{desc}\x1f{handoff}",
-            issue.id
-        ));
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(parts.join("\0").as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
 }
 
 fn has_path(adj: &HashMap<String, HashSet<String>>, start: &str, target: &str) -> bool {
@@ -191,135 +458,628 @@ fn has_path(adj: &HashMap<String, HashSet<String>>, start: &str, target: &str) -
 }
 
 pub fn resolve_steward_snapshot(root: &Path, issues: &[Issue]) -> StewardSnapshot {
-    let Some(home) = agent_do_home() else {
-        return StewardSnapshot::default();
-    };
-    resolve_steward_snapshot_at(&home, root, issues)
+    resolve_steward_snapshot_from(&load_catalog(root), issues)
 }
 
-pub fn resolve_steward_snapshot_at(home: &Path, root: &Path, issues: &[Issue]) -> StewardSnapshot {
-    let actionable_items: HashMap<&str, &Issue> = issues
+pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> StewardSnapshot {
+    let open_rows: Vec<&Issue> = issues
         .iter()
-        .filter(|i| i.status != IssueStatus::Done && i.issue_type == IssueType::Item)
-        .map(|i| (i.id.as_str(), i))
+        .filter(|issue| issue.status != IssueStatus::Done)
         .collect();
-    if actionable_items.is_empty() {
-        return StewardSnapshot {
-            present: false,
-            fresh: true,
-            needs_warm: false,
-            ..StewardSnapshot::default()
-        };
-    }
-
-    let expected_hash = board_state_hash(issues);
-    let path = home
-        .join("manna")
-        .join("steward-cache")
-        .join(format!("{}.json", board_cache_hash(root)));
-    let Ok(text) = fs::read_to_string(path) else {
-        return StewardSnapshot {
-            present: false,
-            fresh: false,
-            needs_warm: true,
-            ..StewardSnapshot::default()
-        };
-    };
-    let Ok(parsed) = serde_json::from_str::<StewardCacheFile>(&text) else {
-        return StewardSnapshot {
-            present: false,
-            fresh: false,
-            needs_warm: true,
-            ..StewardSnapshot::default()
-        };
-    };
-
-    let fresh = parsed.hash == expected_hash;
-    let mut items = HashMap::new();
-    let mut circuit_counts: HashMap<String, usize> = HashMap::new();
-    for (id, entry) in parsed.items {
-        if actionable_items.contains_key(id.as_str()) && !entry.circuit.is_empty() {
-            *circuit_counts.entry(entry.circuit.clone()).or_insert(0) += 1;
-            items.insert(id, entry);
+    // A dream is a parked spark: it gets a catalog row when a full pass
+    // runs, and never makes the catalog stale by lacking one.
+    let cataloged = open_rows
+        .iter()
+        .filter(|issue| issue.issue_type != IssueType::Dream)
+        .count();
+    let catalog = match load {
+        CatalogLoad::Present(catalog) => catalog,
+        CatalogLoad::Absent | CatalogLoad::Invalid(_) => {
+            let error = match load {
+                CatalogLoad::Invalid(reason) => Some(reason.clone()),
+                _ => None,
+            };
+            return StewardSnapshot {
+                present: false,
+                fresh: cataloged == 0 && error.is_none(),
+                needs_warm: cataloged > 0,
+                error,
+                stale_items: cataloged,
+                ..StewardSnapshot::default()
+            };
         }
+    };
+
+    let actionable_items: HashMap<&str, &Issue> = open_rows
+        .iter()
+        .filter(|issue| issue.issue_type == IssueType::Item)
+        .map(|issue| (issue.id.as_str(), *issue))
+        .collect();
+    let circuit_labels: HashMap<&str, &str> = catalog
+        .board
+        .circuits
+        .iter()
+        .map(|circuit| (circuit.id.as_str(), circuit.label.as_str()))
+        .collect();
+
+    let mut items = HashMap::new();
+    let mut circuit_counts: HashMap<&str, usize> = HashMap::new();
+    let mut stale_items = 0;
+    for issue in &open_rows {
+        let counts = issue.issue_type != IssueType::Dream;
+        let Some(entry) = catalog.items.get(&issue.id) else {
+            stale_items += usize::from(counts);
+            continue;
+        };
+        let fresh = entry.content_hash == item_content_hash(issue);
+        if !fresh {
+            stale_items += usize::from(counts);
+        }
+        let circuit_label = circuit_labels
+            .get(entry.circuit.as_str())
+            .copied()
+            .unwrap_or("");
+        if issue.issue_type == IssueType::Item {
+            if let Some((declared, _)) = circuit_labels.get_key_value(entry.circuit.as_str()) {
+                *circuit_counts.entry(*declared).or_insert(0) += 1;
+            }
+        }
+        items.insert(
+            issue.id.clone(),
+            ResolvedStewardItem {
+                entry: entry.clone(),
+                circuit_label: circuit_label.to_string(),
+                fresh,
+            },
+        );
     }
 
-    let mut circuits: Vec<(usize, ResolvedStewardCircuit)> = parsed
+    let mut circuits: Vec<(usize, ResolvedStewardCircuit)> = catalog
+        .board
         .circuits
-        .into_iter()
+        .iter()
         .enumerate()
-        .filter_map(|(idx, c)| {
-            let open = circuit_counts.get(&c.id).copied().unwrap_or(0);
-            (open > 0).then_some((
-                idx,
-                ResolvedStewardCircuit {
-                    id: c.id,
-                    label: c.label,
-                    summary: c.summary,
-                    open,
-                },
-            ))
+        .filter_map(|(index, circuit)| {
+            let open = circuit_counts.get(circuit.id.as_str()).copied().unwrap_or(0);
+            (open > 0).then(|| {
+                (
+                    index,
+                    ResolvedStewardCircuit {
+                        id: circuit.id.clone(),
+                        label: circuit.label.clone(),
+                        summary: circuit.summary.clone(),
+                        open,
+                    },
+                )
+            })
         })
         .collect();
     circuits.sort_by(|a, b| b.1.open.cmp(&a.1.open).then_with(|| a.0.cmp(&b.0)));
-    let resolved_circuits: Vec<ResolvedStewardCircuit> =
-        circuits.into_iter().map(|(_, c)| c).collect();
 
-    // Live-filter missing_blockers so an applied blocker or newly claimed/closed
-    // item disappears immediately without waiting for the background re-warm.
+    // Live-filter missing_blockers so an applied blocker or a newly claimed or
+    // closed item disappears at once, without waiting for another Steward pass.
     let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
     for (id, issue) in &actionable_items {
-        for blk in &issue.blocked_by {
-            if actionable_items.contains_key(blk.as_str()) && blk != id {
-                adj.entry((*id).to_string()).or_default().insert(blk.clone());
+        for blocker in &issue.blocked_by {
+            if actionable_items.contains_key(blocker.as_str()) && blocker != id {
+                adj.entry((*id).to_string())
+                    .or_default()
+                    .insert(blocker.clone());
             }
         }
     }
+    let direct_edges = adj.clone();
     let mut missing_blockers = Vec::new();
-    for cand in parsed.missing_blockers {
-        let Some(from_issue) = actionable_items.get(cand.id.as_str()) else {
+    for candidate in &catalog.board.missing_blockers {
+        let Some(from_issue) = actionable_items.get(candidate.id.as_str()) else {
             continue;
         };
-        if !actionable_items.contains_key(cand.blocked_by.as_str())
-            || cand.id == cand.blocked_by
+        if !actionable_items.contains_key(candidate.blocked_by.as_str())
+            || candidate.id == candidate.blocked_by
             || from_issue.status == IssueStatus::InProgress
-            || has_path(&adj, &cand.id, &cand.blocked_by)
-            || has_path(&adj, &cand.blocked_by, &cand.id)
+            || has_path(&adj, &candidate.id, &candidate.blocked_by)
+            || has_path(&adj, &candidate.blocked_by, &candidate.id)
         {
             continue;
         }
-        adj.entry(cand.id.clone())
+        adj.entry(candidate.id.clone())
             .or_default()
-            .insert(cand.blocked_by.clone());
-        missing_blockers.push(cand);
+            .insert(candidate.blocked_by.clone());
+        missing_blockers.push(candidate.clone());
     }
 
-    let findings = parsed
+    let edge_between = |a: &str, b: &str| {
+        direct_edges.get(a).is_some_and(|set| set.contains(b))
+            || direct_edges.get(b).is_some_and(|set| set.contains(a))
+    };
+    let mut findings: Vec<StewardFinding> = catalog
+        .board
         .findings
-        .into_iter()
-        .filter(|f| {
-            let valid_ids: Vec<&String> = f
+        .iter()
+        .filter(|finding| {
+            let valid: Vec<&str> = finding
                 .ids
                 .iter()
-                .filter(|id| actionable_items.contains_key(id.as_str()))
+                .map(String::as_str)
+                .filter(|id| actionable_items.contains_key(id))
                 .collect();
-            if f.kind == "duplicate" {
-                valid_ids.len() >= 2
-            } else {
-                !valid_ids.is_empty()
+            match finding.kind.as_str() {
+                "duplicate" => valid.len() >= 2,
+                // The board hash ignores blocker edits, so a finding about an
+                // edge is shown only while that edge is still on the board.
+                "bad_blocker" => valid.iter().enumerate().any(|(index, a)| {
+                    valid[index + 1..].iter().any(|b| edge_between(a, b))
+                        || (valid.len() == 1
+                            && direct_edges.get(*a).is_some_and(|set| !set.is_empty()))
+                }),
+                _ => !valid.is_empty(),
             }
         })
+        .cloned()
         .collect();
+    let mut item_ids: Vec<&String> = items
+        .iter()
+        .filter(|(id, item)| item.fresh && actionable_items.contains_key(id.as_str()))
+        .map(|(id, _)| id)
+        .collect();
+    item_ids.sort();
+    for id in item_ids {
+        for finding in &items[id].entry.findings {
+            let covered = findings
+                .iter()
+                .any(|existing| existing.kind == finding.kind && existing.ids.contains(id));
+            if !covered {
+                findings.push(StewardFinding {
+                    kind: finding.kind.clone(),
+                    severity: finding.severity.clone(),
+                    ids: vec![id.clone()],
+                    summary: finding.summary.clone(),
+                });
+            }
+        }
+    }
 
+    let fresh = stale_items == 0 && catalog.board.hash == board_state_hash(issues);
     StewardSnapshot {
         present: true,
         fresh,
         needs_warm: !fresh,
-        updated_at: parsed.updated_at,
-        model: parsed.model,
-        circuits: resolved_circuits,
+        error: None,
+        updated_at: catalog.board.updated_at.clone(),
+        model: catalog.board.model.clone(),
+        stale_items,
+        invalid_items: catalog.invalid_items.clone(),
+        circuits: circuits.into_iter().map(|(_, circuit)| circuit).collect(),
         items,
         missing_blockers,
         findings,
+    }
+}
+
+fn agent_do_home() -> Option<PathBuf> {
+    crate::staffing::agent_do_home()
+}
+
+/// The intake runs a model. It is off when any AI flag says so, when no
+/// provider credential is in the environment, or when the Python runtime or
+/// the pipeline script cannot be found.
+fn intake_command(root: &Path) -> Option<Command> {
+    let disabled = ["0", "false", "no", "off", "never", "disabled"];
+    for flag in ["AGENT_DO_AI", "AGENT_DO_MANNA_AI", "AGENT_DO_SERVE_AI"] {
+        if let Ok(value) = std::env::var(flag) {
+            if disabled.contains(&value.trim().to_ascii_lowercase().as_str()) {
+                return None;
+            }
+        }
+    }
+    let has_credential = [
+        "OPENROUTER_API_KEY",
+        "GOOGLE_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    if !has_credential {
+        return None;
+    }
+    let python = std::env::var("AGENT_DO_PYTHON")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            let pin = agent_do_home()?.join("python-path");
+            fs::read_to_string(pin)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })?;
+    if !Path::new(&python).is_file() {
+        return None;
+    }
+    let script = std::env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .skip(1)
+            .map(|ancestor| ancestor.join("serve").join(STEWARD_SCRIPT))
+            .find(|candidate| candidate.is_file())
+    })?;
+    let mut command = Command::new(python);
+    command.arg(script).arg("--board").arg(root);
+    Some(command)
+}
+
+/// Write-time intake for one row: called after `create`, `dream`, `update`,
+/// `handoff seal`, and `handoff attach`. Detached, so the command that
+/// changed the row returns at once; the intake lands in the catalog under
+/// the board lock when the model answers. Nothing is started while the
+/// row's catalog entry already describes its current text.
+pub fn spawn_item_intake(root: &Path, issue: &Issue) {
+    if issue.status == IssueStatus::Done {
+        return;
+    }
+    if let CatalogLoad::Present(catalog) = load_catalog(root) {
+        if catalog
+            .items
+            .get(&issue.id)
+            .is_some_and(|entry| entry.content_hash == item_content_hash(issue))
+        {
+            return;
+        }
+    }
+    let Some(mut command) = intake_command(root) else {
+        return;
+    };
+    let _ = command
+        .arg("--item")
+        .arg(&issue.id)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+/// `manna sync`: bring the whole catalog current and wait for it. Every
+/// stale row is taken in, then the whole-board Steward pass runs. The result
+/// is a receipt for the sync output and never a reason for sync to fail.
+pub fn run_board_intake(root: &Path, issues: &[Issue]) -> Value {
+    let snapshot = resolve_steward_snapshot(root, issues);
+    if snapshot.fresh {
+        return json!({"ran": false, "warm": true, "catalog": STEWARD_CATALOG_FILE});
+    }
+    let Some(mut command) = intake_command(root) else {
+        return json!({
+            "ran": false,
+            "skipped": "ai_disabled_or_unconfigured",
+            "stale_items": snapshot.stale_items,
+            "catalog": STEWARD_CATALOG_FILE,
+        });
+    };
+    let output = match command
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return json!({"ran": false, "error": format!("steward intake did not start: {error}")})
+        }
+    };
+    match serde_json::from_slice::<Value>(&output.stdout) {
+        Ok(receipt) if receipt.is_object() => receipt,
+        _ => json!({
+            "ran": false,
+            "error": format!(
+                "steward intake returned no receipt (exit {:?}): {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn issue(id: &str, title: &str) -> Issue {
+        let mut issue = Issue::new(id.to_string(), title.to_string()).unwrap();
+        issue.description = Some(format!("{title} description"));
+        issue
+    }
+
+    fn entry(issue: &Issue, circuit: &str) -> CatalogItem {
+        CatalogItem {
+            content_hash: item_content_hash(issue),
+            work_kind: WorkKind::Build,
+            display_title: issue.title.clone(),
+            summary: "One sentence.".to_string(),
+            priority: Priority::P2,
+            circuit: circuit.to_string(),
+            footprint: Footprint {
+                paths: vec!["src/roster/RosterView.swift".to_string()],
+                shared_surfaces: vec!["app/App.xcodeproj/project.pbxproj".to_string()],
+            },
+            readiness: Readiness::Ready,
+            staffing: Some(CatalogStaffing {
+                intent: "engineering".to_string(),
+                actor: Some("builder".to_string()),
+                runtime: Some("codex".to_string()),
+                tier: Some("flagship".to_string()),
+                level: Some("high".to_string()),
+                rationale: Some("Core logic work.".to_string()),
+            }),
+            findings: Vec::new(),
+            model: Some("openrouter/openai/gpt-6.1-terra".to_string()),
+            updated_at: Some("2026-12-03T05:00:00Z".to_string()),
+        }
+    }
+
+    fn catalog(issues: &[Issue], rows: Vec<(&Issue, &str)>) -> StewardCatalog {
+        let mut catalog = StewardCatalog::empty();
+        catalog.board.hash = board_state_hash(issues);
+        catalog.board.circuits = vec![
+            StewardCircuitFile {
+                id: "roster-ux".to_string(),
+                label: "Roster UX".to_string(),
+                summary: "Roster work.".to_string(),
+            },
+            StewardCircuitFile {
+                id: "host-link".to_string(),
+                label: "Host Link".to_string(),
+                summary: "Transport work.".to_string(),
+            },
+        ];
+        for (issue, circuit) in rows {
+            catalog.items.insert(issue.id.clone(), entry(issue, circuit));
+        }
+        catalog
+    }
+
+    #[test]
+    fn catalog_round_trips_through_the_tracked_file_byte_for_byte() {
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let b = issue("mn-bbbbbb", "Fix admission lane");
+        let issues = vec![a.clone(), b.clone()];
+        let mut written = catalog(&issues, vec![(&a, "roster-ux"), (&b, "host-link")]);
+        written.board.findings.push(StewardFinding {
+            kind: "duplicate".to_string(),
+            severity: "warn".to_string(),
+            ids: vec![a.id.clone(), b.id.clone()],
+            summary: "Same change asked twice.".to_string(),
+        });
+        let board = TempDir::new().unwrap();
+        fs::create_dir_all(board.path().join(".manna")).unwrap();
+        let text = written.to_canonical_json().unwrap();
+        fs::write(catalog_path(board.path()), &text).unwrap();
+
+        let CatalogLoad::Present(read) = load_catalog(board.path()) else {
+            panic!("catalog did not load");
+        };
+        assert_eq!(read, written);
+        assert_eq!(read.to_canonical_json().unwrap(), text);
+        assert!(text.ends_with("}\n"));
+        // Sorted keys: the envelope reads board, items, schema.
+        let board_at = text.find("\"board\"").unwrap();
+        let items_at = text.find("\"items\"").unwrap();
+        let schema_at = text.find("\"schema\"").unwrap();
+        assert!(board_at < items_at && items_at < schema_at);
+    }
+
+    /// `tests/fixtures/steward-catalog-v2.json` was written by the Python
+    /// writer (`serve/steward.py::canonical_json`). Reading it and writing it
+    /// back must reproduce it exactly: both sides emit one canonical form,
+    /// non-ASCII text, explicit nulls, and empty containers included.
+    /// `tests/test_manna_steward.py` holds the Python half of this proof.
+    #[test]
+    fn python_written_fixture_round_trips_to_identical_bytes() {
+        let fixture = include_str!("../tests/fixtures/steward-catalog-v2.json");
+        let catalog = StewardCatalog::parse(fixture).unwrap();
+        assert!(catalog.invalid_items.is_empty());
+        assert_eq!(catalog.items.len(), 3);
+        assert_eq!(catalog.to_canonical_json().unwrap(), fixture);
+
+        let lead = &catalog.items["mn-aaaaaa"];
+        assert_eq!(lead.work_kind, WorkKind::Build);
+        assert_eq!(lead.priority, Priority::P1);
+        assert_eq!(
+            lead.footprint.shared_surfaces,
+            vec!["app/App.xcodeproj/project.pbxproj".to_string()]
+        );
+        assert_eq!(lead.staffing.as_ref().unwrap().intent, "engineering");
+        let check = &catalog.items["mn-bbbbbb"];
+        assert_eq!(check.work_kind, WorkKind::Check);
+        assert_eq!(check.readiness, Readiness::NeedsSpec);
+        assert_eq!(check.findings[0].kind, "park_as_dream");
+        assert_eq!(check.staffing.as_ref().unwrap().runtime, None);
+        assert_eq!(catalog.items["mn-cccccc"].work_kind, WorkKind::Dream);
+        assert!(catalog.items["mn-cccccc"].staffing.is_none());
+        let driver: WorkKind = serde_json::from_str("\"serial_driver\"").unwrap();
+        assert_eq!(driver, WorkKind::SerialDriver);
+    }
+
+    #[test]
+    fn absent_wrong_schema_and_damaged_rows_never_supply_facts() {
+        let board = TempDir::new().unwrap();
+        fs::create_dir_all(board.path().join(".manna")).unwrap();
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let issues = vec![a.clone()];
+        assert_eq!(load_catalog(board.path()), CatalogLoad::Absent);
+        let absent = resolve_steward_snapshot(board.path(), &issues);
+        assert!(!absent.present && !absent.fresh && absent.needs_warm);
+        assert_eq!(absent.stale_items, 1);
+
+        fs::write(
+            catalog_path(board.path()),
+            "{\"schema\": \"steward-catalog/1\", \"items\": {}}\n",
+        )
+        .unwrap();
+        let old = resolve_steward_snapshot(board.path(), &issues);
+        assert!(!old.present && !old.fresh);
+        assert!(old.error.as_deref().unwrap().contains("steward-catalog/2"));
+
+        fs::write(catalog_path(board.path()), "<<<<<<< ours\n{}\n").unwrap();
+        assert!(matches!(
+            load_catalog(board.path()),
+            CatalogLoad::Invalid(_)
+        ));
+
+        // One damaged row costs that row only.
+        let good = serde_json::to_value(entry(&a, "roster-ux")).unwrap();
+        let text = json!({
+            "schema": STEWARD_CATALOG_SCHEMA,
+            "board": {"hash": board_state_hash(&issues)},
+            "items": {"mn-aaaaaa": good, "mn-zzzzzz": {"work_kind": "teleport"}},
+        })
+        .to_string();
+        let parsed = StewardCatalog::parse(&text).unwrap();
+        assert_eq!(parsed.invalid_items, vec!["mn-zzzzzz".to_string()]);
+        assert!(parsed.items.contains_key("mn-aaaaaa"));
+    }
+
+    #[test]
+    fn content_hash_invalidates_one_row_when_its_text_or_seal_changes() {
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let b = issue("mn-bbbbbb", "Fix admission lane");
+        let issues = vec![a.clone(), b.clone()];
+        let load = CatalogLoad::Present(catalog(
+            &issues,
+            vec![(&a, "roster-ux"), (&b, "host-link")],
+        ));
+        let fresh = resolve_steward_snapshot_from(&load, &issues);
+        assert!(fresh.present && fresh.fresh && fresh.stale_items == 0);
+        assert!(fresh.items["mn-aaaaaa"].fresh && fresh.items["mn-bbbbbb"].fresh);
+
+        for mutate in [
+            (|row: &mut Issue| row.title.push_str(" and grouping")) as fn(&mut Issue),
+            |row: &mut Issue| row.description = Some("Rewritten scope.".to_string()),
+            |row: &mut Issue| row.handoff_digest = Some("sha256:feed".to_string()),
+            |row: &mut Issue| row.issue_type = IssueType::Track,
+        ] {
+            let mut edited = a.clone();
+            mutate(&mut edited);
+            assert_ne!(item_content_hash(&edited), item_content_hash(&a));
+            let after = vec![edited, b.clone()];
+            let stale = resolve_steward_snapshot_from(&load, &after);
+            assert!(stale.present && !stale.fresh && stale.needs_warm);
+            assert_eq!(stale.stale_items, 1);
+            assert!(!stale.items["mn-aaaaaa"].fresh);
+            assert!(stale.items["mn-bbbbbb"].fresh);
+            let row = stale.item_value("mn-aaaaaa").unwrap();
+            assert_eq!(row["fresh"], json!(false));
+        }
+    }
+
+    #[test]
+    fn claims_closes_and_blocker_edits_leave_the_board_hash_alone() {
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let b = issue("mn-bbbbbb", "Fix admission lane");
+        let before = board_state_hash(&[a.clone(), b.clone()]);
+
+        let mut claimed = a.clone();
+        claimed.status = IssueStatus::InProgress;
+        claimed.claimed_by = Some("worker".to_string());
+        let mut blocked = b.clone();
+        blocked.blocked_by = vec![a.id.clone()];
+        assert_eq!(board_state_hash(&[claimed, blocked]), before);
+        let mut done = a.clone();
+        done.status = IssueStatus::Done;
+        assert_eq!(board_state_hash(&[done, b.clone()]), before);
+
+        let mut moved = b.clone();
+        moved.track = Some("mn-track1".to_string());
+        assert_ne!(board_state_hash(&[a.clone(), moved]), before);
+        let c = issue("mn-cccccc", "New ticket");
+        assert_ne!(board_state_hash(&[a.clone(), b.clone(), c]), before);
+        let mut dream = issue("mn-dddddd", "A spark");
+        dream.issue_type = IssueType::Dream;
+        assert_eq!(board_state_hash(&[a, b, dream]), before);
+    }
+
+    #[test]
+    fn row_value_carries_footprint_and_never_staffing() {
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let issues = vec![a.clone()];
+        let load = CatalogLoad::Present(catalog(&issues, vec![(&a, "roster-ux")]));
+        let snapshot = resolve_steward_snapshot_from(&load, &issues);
+        let row = snapshot.item_value("mn-aaaaaa").unwrap();
+        assert_eq!(row["circuit_label"], json!("Roster UX"));
+        assert_eq!(row["work_kind"], json!("build"));
+        assert_eq!(row["readiness"], json!("ready"));
+        assert_eq!(row["priority"], json!("p2"));
+        assert_eq!(
+            row["touch_paths"],
+            json!([
+                "src/roster/RosterView.swift",
+                "app/App.xcodeproj/project.pbxproj"
+            ])
+        );
+        assert_eq!(
+            row["footprint"]["shared_surfaces"],
+            json!(["app/App.xcodeproj/project.pbxproj"])
+        );
+        assert!(row.get("staffing").is_none());
+        assert!(!row.to_string().contains("\"actor\""));
+        assert_eq!(snapshot.circuits.len(), 1);
+        assert_eq!(snapshot.circuits[0].open, 1);
+    }
+
+    #[test]
+    fn findings_and_missing_blockers_are_filtered_against_the_live_board() {
+        let a = issue("mn-aaaaaa", "Add Lead view sorting");
+        let mut b = issue("mn-bbbbbb", "Add sweep sheet");
+        let c = issue("mn-cccccc", "Design first ticket");
+        let issues = vec![a.clone(), b.clone(), c.clone()];
+        let mut written = catalog(
+            &issues,
+            vec![(&a, "roster-ux"), (&b, "roster-ux"), (&c, "host-link")],
+        );
+        written.board.missing_blockers = vec![
+            StewardMissingBlocker {
+                id: b.id.clone(),
+                blocked_by: a.id.clone(),
+                rationale: "Sheet builds on the sorted view.".to_string(),
+            },
+            StewardMissingBlocker {
+                id: a.id.clone(),
+                blocked_by: b.id.clone(),
+                rationale: "Reverse edge would cycle.".to_string(),
+            },
+        ];
+        written.board.findings = vec![StewardFinding {
+            kind: "bad_blocker".to_string(),
+            severity: "warn".to_string(),
+            ids: vec![b.id.clone(), a.id.clone()],
+            summary: "Edge looks inverted.".to_string(),
+        }];
+        let item = written.items.get_mut(&c.id).unwrap();
+        item.readiness = Readiness::NeedsSpec;
+        item.findings = vec![ItemFinding {
+            kind: "park_as_dream".to_string(),
+            severity: "warn".to_string(),
+            summary: "Ticket says design first.".to_string(),
+        }];
+        let load = CatalogLoad::Present(written);
+
+        let open = resolve_steward_snapshot_from(&load, &issues);
+        assert_eq!(open.missing_blockers.len(), 1);
+        assert_eq!(open.missing_blockers[0].id, b.id);
+        // No edge exists yet, so the bad_blocker finding has nothing to show.
+        let kinds: Vec<&str> = open.findings.iter().map(|f| f.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["park_as_dream"]);
+        assert_eq!(open.findings[0].ids, vec![c.id.clone()]);
+        assert_eq!(
+            open.item_value(&c.id).unwrap()["readiness"],
+            json!("needs_spec")
+        );
+
+        b.blocked_by = vec![a.id.clone()];
+        let applied = resolve_steward_snapshot_from(&load, &[a.clone(), b.clone(), c.clone()]);
+        assert!(applied.missing_blockers.is_empty());
+        assert!(applied.findings.iter().any(|f| f.kind == "bad_blocker"));
+        // Blocker edits do not make the catalog stale.
+        assert!(applied.fresh);
     }
 }

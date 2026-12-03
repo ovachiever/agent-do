@@ -1153,9 +1153,15 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
 
     let reports = crate::reports::ReportSnapshot::load(root);
     let managed_rows = managed_summaries(root, &reports, issues);
-    let staffing_cache = crate::staffing::load_classification_cache(root);
-    let steward_snapshot = crate::steward::resolve_steward_snapshot(root, issues);
-    let mut staffing_cache_miss = false;
+    // One read of the git-tracked catalog serves both the per-row steward
+    // facts and the staffing recommendations. Reading state never starts the
+    // intake: `.manna/steward.json` is tracked, and only a write command
+    // (`create`, `update`, `handoff seal`, `sync`) may change it.
+    let steward_catalog = crate::steward::load_catalog(root);
+    let staffing_cache =
+        crate::staffing::StaffingClassificationCache::from_catalog(steward_catalog.catalog());
+    let steward_snapshot =
+        crate::steward::resolve_steward_snapshot_from(&steward_catalog, issues);
     let responsibility = crate::responsibility::directory(root, issues, if peers.is_empty() { None } else { Some(&peers) }, coord.get("drops").and_then(Value::as_array).map(Vec::as_slice));
     let mut rows = Vec::new();
     for issue in issues {
@@ -1216,12 +1222,6 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             claimable_track,
             Some(&staffing_cache),
         ) {
-            if issue.dispatch.is_none()
-                && dispatch.intent.as_deref() != Some("operator")
-                && !staffing.has_cached_classification(issue, &staffing_cache)
-            {
-                staffing_cache_miss = true;
-            }
             row.insert(
                 "dispatch_resolved".to_string(),
                 serde_json::to_value(dispatch)
@@ -1295,9 +1295,6 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         }
         attach_cached_presentation(&mut row, presentation);
         rows.push(Value::Object(row));
-    }
-    if staffing_cache_miss || steward_snapshot.needs_warm {
-        crate::staffing::maybe_spawn_background_classifier(root);
     }
 
     let row_index: HashMap<String, usize> = rows

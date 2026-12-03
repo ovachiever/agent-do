@@ -1,0 +1,1607 @@
+#!/usr/bin/env python3
+"""Manna steward: per-ticket intake and whole-board review into `.manna/steward.json`.
+
+One pipeline writes the git-tracked steward catalog (`steward-catalog/2`):
+
+1. **Per-ticket intake** reads one ticket in full (title, description, the
+   whole `.handoff/` work order, and the repository's `git ls-files`) and
+   records what the ticket is: `work_kind`, `display_title`, `summary`,
+   `priority`, `circuit`, `footprint` (`paths` plus `shared_surfaces`),
+   `readiness`, and the unified `staffing` recommendation. It runs for one
+   ticket after `manna create`, `manna update`, and `manna handoff seal`.
+2. **Whole-board Steward** reads the compact catalog record of every active
+   ticket in one pass and curates `circuits`, `missing_blockers`, and hygiene
+   `findings`. It runs on `manna sync`, and after an intake that leaves every
+   ticket current.
+
+Every row carries a `content_hash` of its ticket's title, description, and
+handoff digest, so only tickets whose text changed are read again. The model
+is the `fast` role (`gpt-6.1-terra`) at `effort: low`.
+
+The catalog is written under `.manna/board.lock`, the lock every issue
+mutation in `manna-core` takes, and `issues.jsonl` is never touched. Model
+calls happen outside the lock; each result is re-checked against the board
+under the lock before it lands, so an answer about text that changed while the
+model was thinking is dropped. `manna-core` (`src/steward.rs`) is the reader.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import yaml
+
+SERVE_DIR = Path(__file__).resolve().parent
+REPO_LIB = SERVE_DIR.parents[2] / "lib"
+if str(REPO_LIB) not in sys.path:
+    sys.path.insert(0, str(REPO_LIB))
+
+FLAG_NAME = "AGENT_DO_MANNA_AI"
+CATALOG_SCHEMA = "steward-catalog/2"
+CATALOG_REL = ".manna/steward.json"
+BOARD_LOCK_REL = ".manna/board.lock"
+ITEM_HASH_PREFIX = "steward-item/2"
+BOARD_HASH_PREFIX = "steward-board/2"
+# Hex characters kept from a SHA-256 digest (64 bits). The width is a parity
+# contract, never a tuning knob: Rust `steward::short_digest` keeps the same
+# count, and a row's stored hash is compared byte for byte across the two.
+SHORT_DIGEST_HEX_CHARS = 16
+
+LLM_WORK_KINDS = ("build", "verify", "check", "maintenance", "serial_driver")
+WORK_KINDS = ("dream", "track") + LLM_WORK_KINDS
+PRIORITIES = ("p0", "p1", "p2", "p3")
+READINESS = ("ready", "needs_spec")
+BOARD_FINDING_KINDS = ("duplicate", "stale_or_shipped", "bad_blocker", "park_as_dream")
+SEVERITIES = ("warn", "info")
+
+# The Rust default `DispatchTier` (`src/staffing.rs`): an intent or runtime
+# that names no tier resolves to this one.
+DEFAULT_TIER = "flagship"
+# Deterministic rows get the priority their type implies: a dream is parked,
+# an umbrella track is ordinary planned work.
+DREAM_PRIORITY = "p3"
+TRACK_PRIORITY = "p2"
+
+DECISION_MARKERS = (
+    "[DECISION]",
+    "[OWNER]",
+    "[HUMAN]",
+    "[APPROVAL]",
+    "[GATE]",
+    "[POLICY]",
+)
+
+# Directories too wide to separate one builder from another.
+BROAD_ROOT_SEGMENTS = {
+    ".",
+    "src",
+    "lib",
+    "app",
+    "apps",
+    "packages",
+    "tools",
+    "macos",
+    "macos/Sources",
+    "macos/Sources/HolyGhostty",
+    "macos/Tests",
+    "macos/Tests/HolyGhostty",
+    "tests",
+    "docs",
+}
+
+PATH_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)+|[A-Za-z0-9_+-]+\.(?:swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md))(?!\w)"
+)
+
+# `[DRIVER]` anywhere in a title's bracket tags marks a ticket that sequences
+# other lanes instead of building one change.
+DRIVER_MARKER_RE = re.compile(r"\[[^\]]*\bDRIVER\b[^\]]*\]", re.IGNORECASE)
+
+# A ticket that tells its reader to design before building. Matched only
+# outside quotations and code spans, so a ticket that describes this rule is
+# not caught by it. The hyphenated compound counts as a marker standing alone
+# (`[DESIGN-FIRST]`, `Spec-first: ...`) and never as a modifier of the next
+# word ("design-first wording"): this match overrides the model, so a miss
+# costs nothing (the model still reads the ticket) and a false hit holds a
+# buildable ticket back.
+DESIGN_FIRST_RE = re.compile(
+    r"\b(?:design|spec)[ \t]+first\b(?!-)"
+    r"|\b(?:design|spec)-first\b(?![ \t]+[A-Za-z])"
+    r"|\b(?:do not|don't|dont)\s+(?:build|implement|start)\b[^.\n]*?\b(?:yet|until|from this (?:text|ticket|description))\b"
+    r"|\bnot\s+(?:yet\s+)?ready\s+to\s+build\b"
+    r"|\bneeds?\s+(?:a\s+)?spec\b",
+    re.IGNORECASE,
+)
+QUOTED_SPAN_RE = re.compile(
+    r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”", re.DOTALL
+)
+
+# Source files whose creation edits a shared project index, and that index.
+PROJECT_INDEXED_SOURCE_SUFFIX = ".swift"
+PROJECT_INDEX_SUFFIX = ".xcodeproj/project.pbxproj"
+MIGRATION_DIR_NAMES = {"migrations", "migrate"}
+SCHEMA_FILE_NAMES = {"schema.prisma", "schema.sql", "schema.rb", "structure.sql"}
+
+# `char::is_whitespace` in Rust (Unicode White_Space). `str.strip()` with no
+# argument also strips U+001C..U+001F, which would break hash parity.
+RUST_WHITESPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0 "
+    "           "
+    "    　"
+)
+
+
+class CatalogError(RuntimeError):
+    """The tracked catalog cannot be read or safely rewritten."""
+
+
+# --------------------------------------------------------------------------
+# Environment and staffing policy
+# --------------------------------------------------------------------------
+
+
+def _ai_enabled() -> bool:
+    if os.environ.get("AGENT_DO_SERVE_AI", "").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+        "never",
+        "disabled",
+    }:
+        return False
+    from ai_router import ai_requested  # type: ignore
+
+    return bool(ai_requested(FLAG_NAME))
+
+
+def agent_do_home() -> Path:
+    raw = os.environ.get("AGENT_DO_HOME", "").strip()
+    if raw:
+        return Path(raw)
+    return Path.home() / ".agent-do"
+
+
+def staffing_yaml_path() -> Path:
+    return agent_do_home() / "manna" / "staffing.yaml"
+
+
+def load_staffing_config() -> dict[str, Any]:
+    """The raw `staffing.yaml` mapping, or `{}` when absent or unsupported."""
+    path = staffing_yaml_path()
+    if not path.is_file():
+        return {}
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict) or raw.get("version", 1) not in (1, 2, 3):
+        return {}
+    return raw
+
+
+def load_staffing_intents() -> list[tuple[str, dict[str, Any]]]:
+    """Ordered `(intent_name, config)` pairs from `staffing.yaml`."""
+    intents_raw = load_staffing_config().get("intents")
+    if not isinstance(intents_raw, dict) or not intents_raw:
+        return []
+    ordered: list[tuple[str, dict[str, Any]]] = []
+    for key, cfg in intents_raw.items():
+        if not isinstance(key, str) or not isinstance(cfg, dict):
+            continue
+        norm_key = key.strip().lower()
+        if norm_key:
+            ordered.append((norm_key, cfg))
+    return ordered
+
+
+def resolve_staffing(
+    intent: str, work_kind: str, rationale: str, config: dict[str, Any]
+) -> dict[str, Any]:
+    """The unified staffing record for one ticket.
+
+    `intent` and `rationale` are the intake's deduction. `runtime`, `tier`,
+    and `level` record what `staffing.yaml` says that intent means on this
+    machine; `manna-core` resolves the intent again through the reader's own
+    policy at read time.
+    """
+    rationale = rationale or None
+    if intent == "operator":
+        return {
+            "intent": "operator",
+            "actor": "operator",
+            "runtime": None,
+            "tier": None,
+            "level": None,
+            "rationale": rationale,
+        }
+    intents = config.get("intents") if isinstance(config.get("intents"), dict) else {}
+    runtimes = (
+        config.get("runtimes") if isinstance(config.get("runtimes"), dict) else {}
+    )
+    defaults = (
+        config.get("defaults") if isinstance(config.get("defaults"), dict) else {}
+    )
+    cfg = next(
+        (
+            value
+            for key, value in intents.items()
+            if isinstance(key, str)
+            and key.strip().lower() == intent
+            and isinstance(value, dict)
+        ),
+        {},
+    )
+    runtime = cfg.get("runtime") or defaults.get("runtime")
+    runtime_cfg = runtimes.get(runtime) if isinstance(runtime, str) else None
+    if not isinstance(runtime_cfg, dict):
+        runtime_cfg = {}
+
+    def text(value: Any) -> str | None:
+        return str(value) if isinstance(value, str) and value.strip() else None
+
+    return {
+        "intent": intent,
+        "actor": "reviewer" if work_kind == "verify" else "builder",
+        "runtime": text(runtime),
+        "tier": text(cfg.get("tier"))
+        or text(runtime_cfg.get("tier"))
+        or text(defaults.get("tier"))
+        or DEFAULT_TIER,
+        "level": text(cfg.get("level"))
+        or text(runtime_cfg.get("level"))
+        or text(defaults.get("level")),
+        "rationale": rationale,
+    }
+
+
+# --------------------------------------------------------------------------
+# Board rows and hashes (parity with `src/steward.rs`)
+# --------------------------------------------------------------------------
+
+
+def load_board_issues(root: Path) -> list[dict[str, Any]]:
+    issues_file = root / ".manna" / "issues.jsonl"
+    if not issues_file.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for line in issues_file.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                obj = json.loads(line)
+                if isinstance(obj, dict) and obj.get("id"):
+                    rows.append(obj)
+    except (OSError, json.JSONDecodeError):
+        return []
+    return rows
+
+
+def issue_type(row: dict[str, Any]) -> str:
+    return str(row.get("type") or "item")
+
+
+def _trim(value: Any) -> str:
+    return str(value or "").strip(RUST_WHITESPACE)
+
+
+def _short_digest(material: str) -> str:
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:SHORT_DIGEST_HEX_CHARS]
+
+
+def item_content_hash(row: dict[str, Any]) -> str:
+    """Per-ticket content hash shared with Rust `steward::item_content_hash`."""
+    return _short_digest(
+        "\0".join(
+            [
+                ITEM_HASH_PREFIX,
+                str(row.get("id") or ""),
+                issue_type(row),
+                _trim(row.get("title")),
+                _trim(row.get("description")),
+                _trim(row.get("handoff_digest")),
+            ]
+        )
+    )
+
+
+def board_state_hash(issues: list[dict[str, Any]]) -> str:
+    """Whole-board hash shared with Rust `steward::board_state_hash`.
+
+    Every row that is not a dream, whatever its status, by id, type, track,
+    and content hash. Claims, closes, and blocker edits leave it alone.
+    """
+    rows = sorted(
+        (row for row in issues if issue_type(row) != "dream"),
+        key=lambda row: str(row["id"]),
+    )
+    parts = [BOARD_HASH_PREFIX]
+    for row in rows:
+        parts.append(
+            "\x1f".join(
+                [
+                    str(row["id"]),
+                    issue_type(row),
+                    str(row.get("track") or ""),
+                    item_content_hash(row),
+                ]
+            )
+        )
+    return _short_digest("\0".join(parts))
+
+
+def is_open(row: dict[str, Any]) -> bool:
+    return row.get("status") != "done"
+
+
+def is_paired(row: dict[str, Any]) -> bool:
+    return bool(row.get("prompt")) and bool(row.get("handoff_digest"))
+
+
+def needs_model(row: dict[str, Any]) -> bool:
+    """Items and dispatchable tracks are read by the model; dreams and
+    umbrella tracks get the row their type implies."""
+    kind = issue_type(row)
+    return kind == "item" or (kind == "track" and is_paired(row))
+
+
+def cataloged_rows(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Open rows whose catalog entry counts toward freshness (dreams never do)."""
+    return [row for row in issues if is_open(row) and issue_type(row) != "dream"]
+
+
+def actionable_items(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = [row for row in issues if is_open(row) and issue_type(row) == "item"]
+    rows.sort(key=lambda row: str(row["id"]))
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Catalog file
+# --------------------------------------------------------------------------
+
+
+def empty_catalog() -> dict[str, Any]:
+    return {
+        "schema": CATALOG_SCHEMA,
+        "board": {
+            "hash": "",
+            "updated_at": None,
+            "model": None,
+            "circuits": [],
+            "missing_blockers": [],
+            "findings": [],
+        },
+        "items": {},
+    }
+
+
+def canonical_json(catalog: dict[str, Any]) -> str:
+    """The exact bytes of the tracked file: sorted keys, two-space indent, one
+    trailing newline. Rust `StewardCatalog::to_canonical_json` emits the same."""
+    return json.dumps(catalog, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+
+
+def catalog_path(root: Path) -> Path:
+    return root / CATALOG_REL
+
+
+def load_catalog(root: Path) -> dict[str, Any]:
+    """Read the catalog; an absent file is an empty catalog.
+
+    A file that is not this schema raises: the writer never overwrites a
+    catalog it cannot read (a merge conflict, a newer schema).
+    """
+    path = catalog_path(root)
+    if path.is_symlink():
+        raise CatalogError(f"{CATALOG_REL} is a symlink; refusing to follow it")
+    if not path.exists():
+        return empty_catalog()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CatalogError(
+            f"{CATALOG_REL} is unreadable ({exc}); resolve or delete it, then run `agent-do manna sync`"
+        ) from exc
+    if not isinstance(data, dict) or data.get("schema") != CATALOG_SCHEMA:
+        found = data.get("schema") if isinstance(data, dict) else type(data).__name__
+        raise CatalogError(
+            f"{CATALOG_REL} carries schema {found!r}; this writer owns {CATALOG_SCHEMA}"
+        )
+    catalog = empty_catalog()
+    board = data.get("board")
+    if isinstance(board, dict):
+        for key in catalog["board"]:
+            if key in board:
+                catalog["board"][key] = board[key]
+    items = data.get("items")
+    if isinstance(items, dict):
+        catalog["items"] = {
+            str(key): value for key, value in items.items() if isinstance(value, dict)
+        }
+    return catalog
+
+
+@contextlib.contextmanager
+def board_lock(root: Path) -> Iterator[None]:
+    """Hold `.manna/board.lock` exclusively: the same `flock` `manna-core`
+    takes around every issue mutation."""
+    manna_dir = root / ".manna"
+    if manna_dir.is_symlink() or not manna_dir.is_dir():
+        raise CatalogError(f"{manna_dir} is not a board directory")
+    fd = os.open(root / BOARD_LOCK_REL, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            tmp.unlink()
+
+
+def update_catalog(
+    root: Path,
+    mutate: Callable[[dict[str, Any], list[dict[str, Any]]], Any],
+) -> Any:
+    """Read-modify-write the catalog under the board lock.
+
+    `mutate(catalog, issues)` sees the catalog and the board rows as they are
+    under the lock. Rows for tickets that are done or gone are pruned on every
+    write. The file is rewritten only when its bytes change.
+    """
+    with board_lock(root):
+        issues = load_board_issues(root)
+        catalog = load_catalog(root)
+        path = catalog_path(root)
+        before = path.read_text(encoding="utf-8") if path.exists() else None
+        result = mutate(catalog, issues)
+        open_ids = {str(row["id"]) for row in issues if is_open(row)}
+        catalog["items"] = {
+            key: value for key, value in catalog["items"].items() if key in open_ids
+        }
+        after = canonical_json(catalog)
+        if after != before:
+            _atomic_write(path, after)
+        return result
+
+
+# --------------------------------------------------------------------------
+# Repository index, paths, and shared surfaces
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RepoIndex:
+    """`git ls-files`, less the board's own paperwork."""
+
+    files: frozenset[str]
+    dirs: frozenset[str]
+    by_base: dict[str, list[str]]
+    listing: tuple[str, ...]
+
+    @classmethod
+    def from_files(cls, raw_files: list[str]) -> "RepoIndex":
+        files: set[str] = set()
+        dirs: set[str] = set()
+        by_base: dict[str, list[str]] = defaultdict(list)
+        for rel in raw_files:
+            rel = rel.strip().strip("/")
+            if not rel or rel.startswith(".manna/") or rel.startswith(".handoff/"):
+                continue
+            files.add(rel)
+            by_base[os.path.basename(rel)].append(rel)
+            parent = os.path.dirname(rel)
+            while parent:
+                dirs.add(parent)
+                parent = os.path.dirname(parent)
+        return cls(
+            files=frozenset(files),
+            dirs=frozenset(dirs),
+            by_base=dict(by_base),
+            listing=tuple(sorted(files)),
+        )
+
+    @classmethod
+    def load(cls, root: Path) -> "RepoIndex":
+        try:
+            proc = subprocess.run(
+                ["git", "ls-files"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            raw_files = proc.stdout.splitlines() if proc.returncode == 0 else []
+        except (OSError, subprocess.SubprocessError):
+            raw_files = []
+        return cls.from_files(raw_files)
+
+
+def normalize_path(raw: str, index: RepoIndex) -> str | None:
+    """A repo-relative path a builder could touch, or `None`.
+
+    Resolves exact tracked files and directories, unique path suffixes, and
+    unique basenames. A path that is not tracked yet is kept when its parent
+    directory is tracked: that is a file the ticket will create.
+    """
+    cleaned = raw.strip().strip("`'\"()[]{}:;,")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.rstrip("/")
+    if ":" in cleaned:  # `File.ext:455`
+        cleaned = cleaned.split(":", 1)[0]
+    if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
+        return None
+    if cleaned.startswith(".manna") or cleaned.startswith(".handoff"):
+        return None
+    if cleaned in BROAD_ROOT_SEGMENTS:
+        return None
+    if cleaned in index.files or cleaned in index.dirs:
+        return cleaned
+    if "/" in cleaned:
+        suffix = "/" + cleaned
+        matches = [f for f in index.files if f.endswith(suffix)]
+        if len(matches) == 1:
+            return matches[0]
+        dir_matches = [d for d in index.dirs if d.endswith(suffix)]
+        if len(dir_matches) == 1:
+            return dir_matches[0]
+        if matches or dir_matches:
+            return None  # ambiguous
+        parent = os.path.dirname(cleaned)
+        if parent in index.dirs or not index.files:
+            return cleaned
+        return None
+    base_hits = index.by_base.get(cleaned) or []
+    if len(base_hits) == 1:
+        return base_hits[0]
+    return None
+
+
+def _dedupe(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for value in values:
+        if value and value not in seen:
+            seen.add(value)
+            out.append(value)
+    return out
+
+
+def extract_mentioned_paths(text: str, index: RepoIndex) -> list[str]:
+    """Every path the text names that resolves against the repository."""
+    found: list[str] = []
+    for match in PATH_TOKEN_RE.finditer(text):
+        norm = normalize_path(match.group(1), index)
+        if norm:
+            found.append(norm)
+    return _dedupe(found)
+
+
+def _common_dir_depth(a: str, b: str) -> int:
+    depth = 0
+    for left, right in zip(a.split("/"), b.split("/")):
+        if left != right:
+            break
+        depth += 1
+    return depth
+
+
+def _nearest_project_indexes(path: str, project_indexes: list[str]) -> list[str]:
+    """The project index a new source file lands in: the project whose root
+    directory contains the file, deepest first. With no containing project,
+    every project index is a candidate, so all of them are named."""
+    containing = []
+    for candidate in project_indexes:
+        project_root = os.path.dirname(os.path.dirname(candidate))
+        if not project_root or path.startswith(project_root + "/"):
+            containing.append((len(project_root), candidate))
+    if containing:
+        deepest = max(length for length, _ in containing)
+        return [candidate for length, candidate in containing if length == deepest]
+    return list(project_indexes)
+
+
+def infer_shared_surfaces(paths: list[str], index: RepoIndex) -> list[str]:
+    """Shared files a footprint implies without naming them.
+
+    - A new source file of a project-indexed language adds the project index
+      (`*.xcodeproj/project.pbxproj`): every ticket that adds such a file
+      edits that one index.
+    - A path inside a migrations directory, or a schema file, adds the
+      migrations directory: migrations are ordered, so two tickets adding
+      one contend on the directory.
+    """
+    project_indexes = sorted(
+        f for f in index.files if f.endswith(PROJECT_INDEX_SUFFIX)
+    )
+    migration_dirs = sorted(
+        d for d in index.dirs if os.path.basename(d) in MIGRATION_DIR_NAMES
+    )
+    surfaces: list[str] = []
+    for path in paths:
+        is_new = path not in index.files and path not in index.dirs
+        if (
+            is_new
+            and path.endswith(PROJECT_INDEXED_SOURCE_SUFFIX)
+            and project_indexes
+        ):
+            surfaces.extend(_nearest_project_indexes(path, project_indexes))
+        segments = path.split("/")
+        for position, segment in enumerate(segments):
+            if segment in MIGRATION_DIR_NAMES:
+                surfaces.append("/".join(segments[: position + 1]))
+                break
+        else:
+            if os.path.basename(path) in SCHEMA_FILE_NAMES and migration_dirs:
+                best = max(_common_dir_depth(path, d) for d in migration_dirs)
+                surfaces.extend(
+                    d for d in migration_dirs if _common_dir_depth(path, d) == best
+                )
+    return _dedupe(surfaces)
+
+
+# --------------------------------------------------------------------------
+# Deterministic ticket signals
+# --------------------------------------------------------------------------
+
+
+def is_structural_operator(title: str) -> bool:
+    upper = title.upper()
+    lower = title.strip().lower()
+    if lower.startswith("field check:") or "[field check]" in lower:
+        return True
+    return any(marker in upper for marker in DECISION_MARKERS)
+
+
+def has_driver_marker(title: str) -> bool:
+    return bool(DRIVER_MARKER_RE.search(title))
+
+
+def detect_design_first(text: str) -> str | None:
+    """The phrase that tells the reader to design before building, or `None`.
+
+    Quotations and code spans are removed first: a ticket that quotes the
+    phrase to describe it is not giving the instruction.
+    """
+    unquoted = QUOTED_SPAN_RE.sub(" ", text)
+    match = DESIGN_FIRST_RE.search(unquoted)
+    return " ".join(match.group(0).split()) if match else None
+
+
+def strip_markers(title: str) -> str:
+    """Drop leading `[TAG]` markers (parity with Rust `state::strip_markers`)."""
+    original = title.lstrip()
+    rest = original
+    while rest.startswith("["):
+        close = rest.find("]", 1)
+        if close == -1:
+            break
+        rest = rest[close + 1 :].lstrip()
+    stripped = rest.strip()
+    return stripped or original
+
+
+def _clean(text: Any) -> str:
+    return " ".join(str(text or "").replace("—", "; ").split()).strip()
+
+
+def _first_sentence(text: str) -> str:
+    cleaned = _clean(text)
+    match = re.search(r"(?<=[.!?])\s", cleaned)
+    return cleaned[: match.start()] if match else cleaned
+
+
+def read_handoff(root: Path, prompt_rel: str | None) -> str:
+    """The whole work order, less its YAML frontmatter. Never truncated."""
+    if not prompt_rel:
+        return ""
+    candidate = (root / prompt_rel).resolve()
+    try:
+        if not candidate.is_relative_to(root.resolve()) or not candidate.is_file():
+            return ""
+        text = candidate.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return ""
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            text = text[end + 5 :]
+    return text.strip()
+
+
+def deterministic_entry(row: dict[str, Any]) -> dict[str, Any]:
+    """The catalog row for a dream or an umbrella track: what its type implies,
+    with no model call."""
+    kind = issue_type(row)
+    title = _trim(row.get("title"))
+    display = strip_markers(title)
+    return {
+        "content_hash": item_content_hash(row),
+        "work_kind": "dream" if kind == "dream" else "track",
+        "display_title": display,
+        "summary": _first_sentence(str(row.get("description") or "")) or display,
+        "priority": DREAM_PRIORITY if kind == "dream" else TRACK_PRIORITY,
+        "circuit": "",
+        "footprint": {"paths": [], "shared_surfaces": []},
+        "readiness": "needs_spec" if kind == "dream" else "ready",
+        "staffing": None,
+        "findings": [],
+        "model": None,
+        "updated_at": _now_iso(),
+    }
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --------------------------------------------------------------------------
+# Per-ticket intake
+# --------------------------------------------------------------------------
+
+
+def intent_names(intents: list[tuple[str, dict[str, Any]]]) -> list[str]:
+    """Selectable staffing roles. With no `staffing.yaml`, the intake still
+    separates agent work from human-only work."""
+    names = [name for name, _ in intents] or ["agent"]
+    return names + ["operator"]
+
+
+def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
+    """The project-agnostic part of the intake system prompt."""
+    table_lines = []
+    for name, cfg in intents:
+        runtime = cfg.get("runtime", "")
+        model = cfg.get("model") or ""
+        level = cfg.get("level") or ""
+        desc = str(cfg.get("description") or "").strip()
+        table_lines.append(f"- `{name}` ({runtime} / {model} / {level}): {desc}")
+    if not intents:
+        table_lines.append(
+            "- `agent`: Any work an agent builds, provisions, reviews, or verifies."
+        )
+    table_lines.append(
+        "- `operator` (human-only action): Pure human tasks with no agent coding, CLI provisioning, or automated verification work (such as physical hardware or unlocked-desktop checks, legal/billing sign-off, or pure human product decisions)."
+    )
+    joined_table = "\n".join(table_lines)
+    return (
+        "# Role\n"
+        "You are the Manna intake clerk. Read one ticket in full (its title, its description, and its entire work order) against the repository's tracked files, and return the ticket's structured catalog record. Judge the ticket by what its text actually asks for, looking past surface nouns and bracket tags in the title.\n\n"
+        "# Staffing Roles\n"
+        f"{joined_table}\n\n"
+        "# Record Fields\n"
+        "1. `rationale` then `intent`: write `rationale` first, one plain sentence stating the ticket's core responsibility, then choose the single best staffing role.\n"
+        "   - `engineering` is the default builder. Whenever the primary challenge is how the system works under the hood (logic, data models, storage, queries, ingestion/sync, rules, calculations, state machines, concurrency, CLI/system tooling, cloud/SSO/service provisioning via CLI, integrations, permissions, or bug fixes), route to `engineering`, even when the output feeds a UI.\n"
+        "   - Reserve `product_ux` for tickets whose primary craft is how a human experiences, navigates, or converses with an interface, and `architecture` for ambiguous 0-to-1 shaping or thorny cross-cutting restructures.\n"
+        "   - Route high-density operational views, live visual/layout QA polish, and fast mechanical multi-file sweeps to `surface_and_sweep`, and whole-repo or massive-corpus/multimodal synthesis to `corpus_synthesis`.\n"
+        "   - Route adversarial code/spec reviews, security/boundary checks, invariant proofs, and end-to-end test/release-gate verification to `verification`.\n"
+        "   - Agents have CLI access to cloud, database, hosting, browser, and identity tools. Use `operator` ONLY when a ticket has zero coding, CLI provisioning, or automated verification work for an agent to perform.\n"
+        "   - Choose only from the roles listed above.\n"
+        "2. `display_title`: the title a person scans on a board. Plain words, no leading `[BRACKET]` tags, no ticket ids, no trailing punctuation.\n"
+        "3. `summary`: one plain-English sentence saying what will exist or be true when the ticket is done.\n"
+        "4. `work_kind`:\n"
+        "   - `build`: one agent changes product code, configuration, or documents to deliver this ticket.\n"
+        "   - `verify`: the work is to review, audit, test, or prove something others built, without owning a product change.\n"
+        "   - `check`: a human-only action or decision with no agent work.\n"
+        "   - `maintenance`: upkeep with no new behavior for a user (test-suite repair, refactors, tooling or dependency housekeeping, cleanup).\n"
+        "   - `serial_driver`: the ticket sequences or coordinates several other tickets or lanes (a rollout, a release train, a multi-lane program driver) and must not be fanned out as one parallel builder.\n"
+        "5. `readiness` and `readiness_reason`: `needs_spec` when the ticket's own text says the design, decision, or specification must come first (it tells the reader to design first, not to build yet, or not to build from this text), or when it states a goal with no buildable scope. Otherwise `ready`. A ticket that merely quotes or describes such wording as a rule for other tickets is `ready`. Give the reason in one sentence, quoting the deciding words.\n"
+        "6. `priority`: `p0` for breakage, data loss, or security that blocks use now; `p1` for work other tickets wait on or that the text calls urgent; `p2` for ordinary planned work; `p3` for polish and nice-to-have.\n"
+        "7. `paths`: every repo-relative file or narrow module directory a builder will edit or create for this ticket. Choose from `# Tracked Files` and from the ticket's `mentioned_paths` (paths its text names that exist); a mentioned path that is only read or cited is not part of the footprint. Name files the ticket will create by their full intended path. Use specific files or narrow subsystem directories, never a root-wide directory. Leave `paths` empty for `check` tickets and for work that edits nothing.\n"
+        "8. `shared_surfaces`: tracked files or directories this ticket changes that many unrelated tickets also change without naming them: a project manifest or project index that lists every source file, a lockfile, a registry or routing table, a schema-migration directory. Leave empty when there are none.\n"
+        "9. `circuit`: the `id` of the one existing circuit in `circuits` this ticket belongs to, or an empty string when none fits.\n"
+        "Plain English throughout, no em-dashes."
+    )
+
+
+def intake_system_prompt(
+    intents: list[tuple[str, dict[str, Any]]], index: RepoIndex
+) -> str:
+    listing = "\n".join(index.listing) if index.listing else "(no tracked files)"
+    return f"{intake_instructions(intents)}\n\n# Tracked Files\n{listing}"
+
+
+def intake_schema(valid_intents: list[str]) -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        "rationale": {"type": "string"},
+        "intent": {"type": "string", "enum": valid_intents},
+        "display_title": {"type": "string"},
+        "summary": {"type": "string"},
+        "work_kind": {"type": "string", "enum": list(LLM_WORK_KINDS)},
+        "readiness": {"type": "string", "enum": list(READINESS)},
+        "readiness_reason": {"type": "string"},
+        "priority": {"type": "string", "enum": list(PRIORITIES)},
+        "paths": {"type": "array", "items": {"type": "string"}},
+        "shared_surfaces": {"type": "array", "items": {"type": "string"}},
+        "circuit": {"type": "string"},
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties),
+        "properties": properties,
+    }
+
+
+@dataclass(frozen=True)
+class IntakeContext:
+    root: Path
+    index: RepoIndex
+    intents: list[tuple[str, dict[str, Any]]]
+    staffing_config: dict[str, Any]
+    circuits: list[dict[str, str]]
+    tracks_by_id: dict[str, str]
+    system_prompt: str
+
+    @classmethod
+    def build(
+        cls, root: Path, issues: list[dict[str, Any]], catalog: dict[str, Any]
+    ) -> "IntakeContext":
+        index = RepoIndex.load(root)
+        intents = load_staffing_intents()
+        return cls(
+            root=root,
+            index=index,
+            intents=intents,
+            staffing_config=load_staffing_config(),
+            circuits=[
+                c for c in catalog["board"].get("circuits") or [] if isinstance(c, dict)
+            ],
+            tracks_by_id={
+                str(row["id"]): str(row.get("title") or "")
+                for row in issues
+                if issue_type(row) == "track"
+            },
+            system_prompt=intake_system_prompt(intents, index),
+        )
+
+
+def build_entry(
+    row: dict[str, Any],
+    answer: dict[str, Any],
+    ctx: IntakeContext,
+    *,
+    model: str | None,
+) -> dict[str, Any]:
+    """Turn one intake answer into a catalog row.
+
+    The model's reading is checked against the repository and against what
+    the ticket's own structure states outright: a decision marker is a
+    human check, a `[DRIVER]` tag is a serial driver, and a ticket that says
+    to design first is not ready, whatever the answer said.
+    """
+    title = _trim(row.get("title"))
+    description = str(row.get("description") or "")
+    kind = issue_type(row)
+    valid_intents = set(intent_names(ctx.intents))
+
+    intent = str(answer.get("intent") or "").strip().lower()
+    if intent not in valid_intents:
+        intent = ""
+    work_kind = str(answer.get("work_kind") or "").strip()
+    if work_kind not in LLM_WORK_KINDS:
+        work_kind = "build"
+    readiness = str(answer.get("readiness") or "").strip()
+    if readiness not in READINESS:
+        readiness = "ready"
+    priority = str(answer.get("priority") or "").strip()
+    if priority not in PRIORITIES:
+        priority = "p2"
+
+    structural = is_structural_operator(title)
+    if structural or intent == "operator":
+        work_kind, intent = "check", "operator"
+    elif work_kind == "check":
+        intent = "operator"
+    if has_driver_marker(title) and work_kind != "check":
+        work_kind = "serial_driver"
+    if kind == "track":
+        work_kind = "track"
+
+    # The floor reads the ticket's own words, title and description. A handoff
+    # is a long document that also describes, reports, and quotes; a phrase
+    # match there cannot tell an instruction from a mention (measured: this
+    # rule's own delivery notes held their ticket back twice), so the handoff
+    # is left to the model, which reads all of it and answers `readiness`.
+    directive = detect_design_first(f"{title}\n{description}")
+    if directive:
+        readiness = "needs_spec"
+
+    paths: list[str] = []
+    if work_kind != "check":
+        paths.extend(extract_mentioned_paths(f"{title}\n{description}", ctx.index))
+        for raw in answer.get("paths") or []:
+            if isinstance(raw, str):
+                norm = normalize_path(raw, ctx.index)
+                if norm:
+                    paths.append(norm)
+    paths = _dedupe(paths)
+
+    shared: list[str] = infer_shared_surfaces(paths, ctx.index)
+    if work_kind != "check":
+        for raw in answer.get("shared_surfaces") or []:
+            if isinstance(raw, str):
+                norm = normalize_path(raw, ctx.index)
+                if norm and (norm in ctx.index.files or norm in ctx.index.dirs):
+                    shared.append(norm)
+    shared = _dedupe(shared)
+
+    findings: list[dict[str, str]] = []
+    if readiness == "needs_spec":
+        reason = _clean(answer.get("readiness_reason"))
+        if directive:
+            reason = f'Ticket text says "{directive}": design it before anyone builds it.'
+        findings.append(
+            {
+                "kind": "park_as_dream",
+                "severity": "warn",
+                "summary": reason
+                or "Ticket has no buildable scope yet; park it as a dream or give it a spec.",
+            }
+        )
+
+    circuit_ids = {str(c.get("id") or "") for c in ctx.circuits}
+    circuit = slugify_circuit(str(answer.get("circuit") or ""), default="")
+    if circuit not in circuit_ids:
+        circuit = ""
+
+    rationale = _clean(answer.get("rationale"))
+    staffing = (
+        resolve_staffing(intent, work_kind, rationale, ctx.staffing_config)
+        if intent and intent != "agent"
+        else None
+    )
+    display = _clean(answer.get("display_title")) or strip_markers(title)
+    return {
+        "content_hash": item_content_hash(row),
+        "work_kind": work_kind,
+        "display_title": display,
+        "summary": _clean(answer.get("summary"))
+        or _first_sentence(description)
+        or display,
+        "priority": priority,
+        "circuit": circuit,
+        "footprint": {"paths": paths, "shared_surfaces": shared},
+        "readiness": readiness,
+        "staffing": staffing,
+        "findings": findings,
+        "model": model,
+        "updated_at": _now_iso(),
+    }
+
+
+def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
+    """Read one ticket in full with the model and return its catalog row."""
+    from ai_router import _extract_json, ai_max_tokens, llm_call  # type: ignore
+
+    title = _trim(row.get("title"))
+    description = str(row.get("description") or "").strip()
+    handoff_text = read_handoff(ctx.root, row.get("prompt"))
+    ticket = {
+        "id": str(row["id"]),
+        "type": issue_type(row),
+        "track": ctx.tracks_by_id.get(
+            str(row.get("track") or ""), str(row.get("track") or "")
+        ),
+        "title": title,
+        "description": description,
+        "work_order": handoff_text,
+        "mentioned_paths": extract_mentioned_paths(
+            f"{title}\n{description}\n{handoff_text}", ctx.index
+        ),
+    }
+    response = llm_call(
+        "fast",
+        [
+            {"role": "system", "content": ctx.system_prompt},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {"ticket": ticket, "circuits": ctx.circuits}, ensure_ascii=False
+                ),
+            },
+        ],
+        json_schema=intake_schema(intent_names(ctx.intents)),
+        max_tokens=ai_max_tokens(),
+        effort="low",
+    )
+    answer = _extract_json(response.text)
+    if not isinstance(answer, dict):
+        raise ValueError("intake answer was not a JSON object")
+    return build_entry(
+        row,
+        answer,
+        ctx,
+        model=f"{response.provider}/{response.model}",
+    )
+
+
+# --------------------------------------------------------------------------
+# Whole-board Steward
+# --------------------------------------------------------------------------
+
+
+def slugify_circuit(raw: str, *, default: str = "general") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", raw.strip().lower()).strip("-")
+    return slug or default
+
+
+def _has_path_in_dag(adj: dict[str, set[str]], start: str, target: str) -> bool:
+    stack = [start]
+    visited: set[str] = set()
+    while stack:
+        node = stack.pop()
+        if node == target:
+            return True
+        if node in visited:
+            continue
+        visited.add(node)
+        stack.extend(adj.get(node, ()))
+    return False
+
+
+def validate_missing_blockers(
+    raw_blockers: list[Any],
+    active_items_by_id: dict[str, dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Keep only cycle-free, non-redundant missing blockers between active items."""
+    # `adj[a]` = prerequisites `a` already waits on.
+    adj: dict[str, set[str]] = defaultdict(set)
+    for item_id, row in active_items_by_id.items():
+        for blk in row.get("blocked_by") or []:
+            blk_id = str(blk)
+            if blk_id in active_items_by_id and blk_id != item_id:
+                adj[item_id].add(blk_id)
+
+    accepted: list[dict[str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for entry in raw_blockers:
+        if not isinstance(entry, dict):
+            continue
+        item_id = str(entry.get("id") or "").strip()
+        blocker_id = str(entry.get("blocked_by") or "").strip()
+        rationale = _clean(entry.get("rationale"))
+        if (
+            not item_id
+            or not blocker_id
+            or item_id == blocker_id
+            or (item_id, blocker_id) in seen_pairs
+            or item_id not in active_items_by_id
+            or blocker_id not in active_items_by_id
+        ):
+            continue
+        # Never block an in-progress item behind an unstarted one.
+        if active_items_by_id[item_id].get("status") == "in_progress":
+            continue
+        if _has_path_in_dag(adj, item_id, blocker_id):
+            continue  # already waits on it, directly or transitively
+        if _has_path_in_dag(adj, blocker_id, item_id):
+            continue  # would close a cycle
+        adj[item_id].add(blocker_id)
+        seen_pairs.add((item_id, blocker_id))
+        accepted.append(
+            {
+                "id": item_id,
+                "blocked_by": blocker_id,
+                "rationale": rationale or f"Requires {blocker_id} to land first.",
+            }
+        )
+    return accepted
+
+
+def board_instructions() -> str:
+    return (
+        "# Role\n"
+        "You are the Manna Board Steward. Each ticket below is a compact structured record already read in full by intake (`title`, `summary`, `work_kind`, `readiness`, `priority`, `paths`). Review all of them across tracks and return a cohesive organization and sanity check of the whole board.\n\n"
+        "# Responsibilities\n"
+        "1. **Circuits (`circuits` + per-item `circuit`)**:\n"
+        "   - Group every ticket into 2 to 8 cohesive circuits of related work across tracks.\n"
+        "   - Give each circuit a short kebab-case `id`, a crisp 2-4 word `label`, and a plain one-sentence `summary`.\n"
+        "   - Keep an existing circuit's `id` and `label` (see `existing_circuits`) when it still describes its tickets, so groupings stay stable from one review to the next.\n"
+        "   - Every ticket in the input MUST appear in `items` and reference one declared circuit `id`.\n"
+        "2. **Missing Logical Blockers (`missing_blockers`)**:\n"
+        "   - Emit `{id, blocked_by, rationale}` ONLY when ticket `id` genuinely CANNOT be built or verified until `blocked_by`'s feature, schema, API, or prerequisite behavior exists first, AND `blocked_by` is not already in `id`'s `blocked_by` list.\n"
+        "   - Do NOT emit a blocker merely because two independent tickets share `paths`: shared paths already keep them out of the same launch wave while leaving either free to go first.\n"
+        "3. **Board Hygiene Findings (`findings`)**:\n"
+        "   - `duplicate`: two open tickets asking for the same change.\n"
+        "   - `stale_or_shipped`: an open ticket clearly superseded or already satisfied by other work.\n"
+        "   - `bad_blocker`: an existing `blocked_by` edge that appears inverted or is artificial file-locking between independent asks.\n"
+        "   - `park_as_dream`: a ticket whose `readiness` is `needs_spec`, or that states a wish with no buildable scope, and should be parked as a dream or given a spec before anyone builds it.\n"
+        "   - Keep `findings` high-signal (`[]` when the board is clean). Plain English, one sentence each, no em-dashes."
+    )
+
+
+def board_schema() -> dict[str, Any]:
+    def obj(properties: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "required": list(properties),
+            "properties": properties,
+        }
+
+    text = {"type": "string"}
+    return obj(
+        {
+            "circuits": {
+                "type": "array",
+                "items": obj({"id": text, "label": text, "summary": text}),
+            },
+            "items": {
+                "type": "array",
+                "items": obj({"id": text, "circuit": text}),
+            },
+            "missing_blockers": {
+                "type": "array",
+                "items": obj({"id": text, "blocked_by": text, "rationale": text}),
+            },
+            "findings": {
+                "type": "array",
+                "items": obj(
+                    {
+                        "kind": {"type": "string", "enum": list(BOARD_FINDING_KINDS)},
+                        "severity": {"type": "string", "enum": list(SEVERITIES)},
+                        "ids": {"type": "array", "items": text},
+                        "summary": text,
+                    }
+                ),
+            },
+        }
+    )
+
+
+def compact_record(
+    row: dict[str, Any], entry: dict[str, Any] | None, tracks_by_id: dict[str, str]
+) -> dict[str, Any]:
+    """One ticket as the whole-board Steward reads it: the intake's structured
+    record, never raw ticket text cut to a budget. A ticket intake has not
+    read yet is described by its own title and description, whole."""
+    fresh = bool(entry) and entry.get("content_hash") == item_content_hash(row)
+    title = _trim(row.get("title"))
+    record: dict[str, Any] = {
+        "id": str(row["id"]),
+        "status": str(row.get("status") or "open"),
+        "track": tracks_by_id.get(
+            str(row.get("track") or ""), str(row.get("track") or "")
+        ),
+        "blocked_by": [str(b) for b in (row.get("blocked_by") or []) if b],
+    }
+    if fresh and entry:
+        footprint = entry.get("footprint") or {}
+        record.update(
+            {
+                "title": entry.get("display_title") or strip_markers(title),
+                "summary": entry.get("summary") or "",
+                "work_kind": entry.get("work_kind"),
+                "readiness": entry.get("readiness"),
+                "priority": entry.get("priority"),
+                "paths": _dedupe(
+                    list(footprint.get("paths") or [])
+                    + list(footprint.get("shared_surfaces") or [])
+                ),
+            }
+        )
+    else:
+        record.update(
+            {
+                "title": strip_markers(title),
+                "summary": _clean(row.get("description")),
+            }
+        )
+    return record
+
+
+def review_board(
+    root: Path, issues: list[dict[str, Any]], catalog: dict[str, Any]
+) -> dict[str, Any]:
+    """Run the whole-board Steward over the catalog and return the new
+    `board` section plus per-item circuit assignments."""
+    from ai_router import _extract_json, ai_max_tokens, llm_call  # type: ignore
+
+    board_hash = board_state_hash(issues)
+    actionable = actionable_items(issues)
+    now_iso = _now_iso()
+    if not actionable:
+        return {
+            "board": {
+                "hash": board_hash,
+                "updated_at": now_iso,
+                "model": None,
+                "circuits": [],
+                "missing_blockers": [],
+                "findings": [],
+            },
+            "circuits_by_item": {},
+        }
+
+    tracks_by_id = {
+        str(row["id"]): str(row.get("title") or "")
+        for row in issues
+        if issue_type(row) == "track"
+    }
+    active_by_id = {str(row["id"]): row for row in actionable}
+    records = [
+        compact_record(row, catalog["items"].get(str(row["id"])), tracks_by_id)
+        for row in actionable
+    ]
+    existing = [c for c in catalog["board"].get("circuits") or [] if isinstance(c, dict)]
+    response = llm_call(
+        "fast",
+        [
+            {"role": "system", "content": board_instructions()},
+            {
+                "role": "user",
+                "content": json.dumps(
+                    {
+                        "board": root.name,
+                        "existing_circuits": existing,
+                        "tickets": records,
+                    },
+                    ensure_ascii=False,
+                ),
+            },
+        ],
+        json_schema=board_schema(),
+        max_tokens=ai_max_tokens(),
+        effort="low",
+    )
+    parsed = _extract_json(response.text)
+    if not isinstance(parsed, dict):
+        raise ValueError("board steward answer was not a JSON object")
+
+    circuits_out: list[dict[str, str]] = []
+    circuits_by_id: dict[str, dict[str, str]] = {}
+    for raw_c in parsed.get("circuits") or []:
+        if not isinstance(raw_c, dict):
+            continue
+        cid = slugify_circuit(str(raw_c.get("id") or raw_c.get("label") or ""))
+        if cid in circuits_by_id:
+            continue
+        entry = {
+            "id": cid,
+            "label": _clean(raw_c.get("label")) or cid,
+            "summary": _clean(raw_c.get("summary")),
+        }
+        circuits_by_id[cid] = entry
+        circuits_out.append(entry)
+    if not circuits_out:
+        fallback = {
+            "id": "core-work",
+            "label": "Core Work",
+            "summary": "Active board items.",
+        }
+        circuits_out.append(fallback)
+        circuits_by_id[fallback["id"]] = fallback
+    default_cid = circuits_out[0]["id"]
+
+    circuits_by_item: dict[str, str] = {}
+    for raw_i in parsed.get("items") or []:
+        if not isinstance(raw_i, dict):
+            continue
+        iid = str(raw_i.get("id") or "").strip()
+        if iid not in active_by_id:
+            continue
+        cid = slugify_circuit(str(raw_i.get("circuit") or ""))
+        circuits_by_item[iid] = cid if cid in circuits_by_id else default_cid
+    for iid in active_by_id:  # a ticket the model omitted still gets a circuit
+        circuits_by_item.setdefault(iid, default_cid)
+    used = set(circuits_by_item.values())
+    circuits_out = [c for c in circuits_out if c["id"] in used]
+
+    findings_out: list[dict[str, Any]] = []
+    for raw_f in parsed.get("findings") or []:
+        if not isinstance(raw_f, dict):
+            continue
+        kind = str(raw_f.get("kind") or "").strip()
+        if kind not in BOARD_FINDING_KINDS:
+            continue
+        severity = str(raw_f.get("severity") or "info").strip()
+        if severity not in SEVERITIES:
+            severity = "info"
+        ids = _dedupe(
+            [
+                str(x).strip()
+                for x in (raw_f.get("ids") or [])
+                if str(x).strip() in active_by_id
+            ]
+        )
+        summary = _clean(raw_f.get("summary"))
+        if ids and summary:
+            findings_out.append(
+                {"kind": kind, "severity": severity, "ids": ids, "summary": summary}
+            )
+
+    return {
+        "board": {
+            "hash": board_hash,
+            "updated_at": now_iso,
+            "model": f"{response.provider}/{response.model}",
+            "circuits": circuits_out,
+            "missing_blockers": validate_missing_blockers(
+                parsed.get("missing_blockers") or [], active_by_id
+            ),
+            "findings": findings_out,
+        },
+        "circuits_by_item": circuits_by_item,
+    }
+
+
+# --------------------------------------------------------------------------
+# The run: stale tickets in, then the board
+# --------------------------------------------------------------------------
+
+
+def stale_rows(
+    issues: list[dict[str, Any]],
+    catalog: dict[str, Any],
+    *,
+    only: set[str] | None = None,
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    """Open rows whose catalog entry is missing or describes older text.
+
+    A full run also gives dreams their rows; a run scoped to named tickets
+    reads exactly those.
+    """
+    rows = []
+    for row in issues:
+        if not is_open(row):
+            continue
+        row_id = str(row["id"])
+        if only is not None and row_id not in only:
+            continue
+        entry = catalog["items"].get(row_id)
+        if (
+            force
+            or not isinstance(entry, dict)
+            or entry.get("content_hash") != item_content_hash(row)
+        ):
+            rows.append(row)
+    return rows
+
+
+def catalog_is_fresh(issues: list[dict[str, Any]], catalog: dict[str, Any]) -> bool:
+    """Parity with Rust `StewardSnapshot.fresh`."""
+    for row in cataloged_rows(issues):
+        entry = catalog["items"].get(str(row["id"]))
+        if not isinstance(entry, dict) or entry.get(
+            "content_hash"
+        ) != item_content_hash(row):
+            return False
+    return catalog["board"].get("hash") == board_state_hash(issues)
+
+
+def is_board_warm(root: Path) -> bool:
+    issues = load_board_issues(root)
+    if not cataloged_rows(issues):
+        return True
+    try:
+        return catalog_is_fresh(issues, load_catalog(root))
+    except CatalogError:
+        return False
+
+
+def run_lock_path(root: Path) -> Path:
+    directory = agent_do_home() / "manna" / "steward-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:SHORT_DIGEST_HEX_CHARS]
+    return directory / f"{digest}.lock"
+
+
+def _commit_entry(root: Path, row: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """Land one intake result. Under the board lock the ticket must still be
+    open and still carry the text that was read; otherwise the answer is
+    about a ticket that no longer exists and is dropped."""
+
+    def mutate(catalog: dict[str, Any], issues: list[dict[str, Any]]) -> bool:
+        current = next((r for r in issues if str(r["id"]) == str(row["id"])), None)
+        if (
+            current is None
+            or not is_open(current)
+            or item_content_hash(current) != entry["content_hash"]
+        ):
+            return False
+        previous = catalog["items"].get(str(row["id"]))
+        if not entry.get("circuit") and isinstance(previous, dict):
+            declared = {str(c.get("id")) for c in catalog["board"].get("circuits") or []}
+            if previous.get("circuit") in declared:
+                entry["circuit"] = previous["circuit"]
+        catalog["items"][str(row["id"])] = entry
+        return True
+
+    return bool(update_catalog(root, mutate))
+
+
+def run(
+    root: Path, *, items: list[str] | None = None, force: bool = False
+) -> dict[str, Any]:
+    """Bring the catalog current.
+
+    With `items`, read exactly those tickets (the write-time intake after
+    `create`, `update`, `handoff seal`), then run the whole-board Steward only
+    if every ticket is now current. Without `items`, read every stale ticket
+    and then run the whole-board Steward (`manna sync`).
+    """
+    root = root.resolve()
+    if not _ai_enabled():
+        return {"ran": False, "skipped": "ai_disabled_or_unconfigured"}
+
+    only = set(items) if items else None
+    with open(run_lock_path(root), "w", encoding="utf-8") as run_lock:
+        # Runs on one board take turns. A run that waited re-reads the board,
+        # so a ticket created while another run was busy is never missed.
+        fcntl.flock(run_lock.fileno(), fcntl.LOCK_EX)
+        try:
+            issues = load_board_issues(root)
+            catalog = load_catalog(root)
+        except CatalogError as exc:
+            return {"ran": False, "error": str(exc), "catalog": CATALOG_REL}
+
+        targets = stale_rows(issues, catalog, only=only, force=force)
+        receipt: dict[str, Any] = {
+            "ran": True,
+            "catalog": CATALOG_REL,
+            "intake": {
+                "targets": len(targets),
+                "written": 0,
+                "deterministic": 0,
+                "superseded": 0,
+                "errors": [],
+            },
+        }
+        intake = receipt["intake"]
+        model_rows = [row for row in targets if needs_model(row)]
+        plain_rows = [row for row in targets if not needs_model(row)]
+        used_model: str | None = None
+
+        try:
+            for row in plain_rows:
+                if _commit_entry(root, row, deterministic_entry(row)):
+                    intake["written"] += 1
+                    intake["deterministic"] += 1
+                else:
+                    intake["superseded"] += 1
+
+            if model_rows:
+                ctx = IntakeContext.build(root, issues, catalog)
+                # Tickets are read concurrently and each answer lands as it
+                # arrives, so an interrupted run keeps everything it finished.
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    futures = {
+                        pool.submit(intake_item, row, ctx): row for row in model_rows
+                    }
+                    for future in concurrent.futures.as_completed(futures):
+                        row = futures[future]
+                        try:
+                            entry = future.result()
+                        except Exception as exc:
+                            intake["errors"].append(
+                                {
+                                    "id": str(row["id"]),
+                                    "error": f"{type(exc).__name__}: {exc}",
+                                }
+                            )
+                            continue
+                        used_model = entry.get("model") or used_model
+                        if _commit_entry(root, row, entry):
+                            intake["written"] += 1
+                        else:
+                            intake["superseded"] += 1
+            if used_model:
+                intake["model"] = used_model
+
+            issues = load_board_issues(root)
+            catalog = load_catalog(root)
+            rows_current = not stale_rows(
+                [row for row in issues if issue_type(row) != "dream"], catalog
+            )
+            board_stale = catalog["board"].get("hash") != board_state_hash(issues)
+            if (force and only is None) or (
+                board_stale and (only is None or rows_current)
+            ):
+                try:
+                    review = review_board(root, issues, catalog)
+                except Exception as exc:
+                    receipt["board"] = {
+                        "reviewed": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                else:
+
+                    def land(current: dict[str, Any], _: list[dict[str, Any]]) -> None:
+                        current["board"] = review["board"]
+                        for item_id, circuit in review["circuits_by_item"].items():
+                            entry = current["items"].get(item_id)
+                            if isinstance(entry, dict):
+                                entry["circuit"] = circuit
+
+                    update_catalog(root, land)
+                    board = review["board"]
+                    receipt["board"] = {
+                        "reviewed": True,
+                        "items": len(review["circuits_by_item"]),
+                        "circuits": len(board["circuits"]),
+                        "missing_blockers": len(board["missing_blockers"]),
+                        "findings": len(board["findings"]),
+                        "model": board["model"],
+                        "hash": board["hash"],
+                    }
+            else:
+                receipt["board"] = {
+                    "reviewed": False,
+                    "reason": "warm" if not board_stale else "tickets_still_stale",
+                }
+
+            # A run with nothing left to write still prunes closed tickets.
+            update_catalog(root, lambda *_: None)
+            receipt["fresh"] = catalog_is_fresh(
+                load_board_issues(root), load_catalog(root)
+            )
+        except CatalogError as exc:
+            receipt["error"] = str(exc)
+        return receipt
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Per-ticket intake and whole-board Steward into .manna/steward.json"
+    )
+    parser.add_argument("--board", default=".", help="Repository or board root")
+    parser.add_argument(
+        "--item",
+        action="append",
+        default=None,
+        metavar="ID",
+        help="Read only this ticket (repeatable); default is every stale ticket",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="Read tickets again even when current"
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Exit 0 if the catalog is stale, 1 if it is current",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit a JSON receipt")
+    args = parser.parse_args(argv)
+
+    root = Path(args.board).resolve()
+    if args.check_only:
+        return 0 if not is_board_warm(root) else 1
+
+    receipt = run(root, items=args.item, force=args.force)
+    if args.json:
+        print(json.dumps(receipt, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

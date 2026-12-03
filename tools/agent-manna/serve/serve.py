@@ -713,21 +713,14 @@ class BoardCache:
         )
         if slug:
             sig += "|" + self.digest_signature(slug)
+        # The steward catalog (`.manna/steward.json`) feeds staffing
+        # recommendations and per-row steward facts in `manna state --json`,
+        # and the intake writes it after the command that changed a ticket
+        # has returned.
         try:
-            import staffing_classify as sc_lib  # type: ignore
-
-            cpath = sc_lib.cache_path(root)
-            stat = cpath.stat()
-            sig += f"|staffing_cache:{stat.st_mtime_ns}:{stat.st_size}"
-        except Exception:
-            pass
-        try:
-            import board_steward as bs_lib  # type: ignore
-
-            spath = bs_lib.steward_cache_path(root)
-            sstat = spath.stat()
-            sig += f"|steward_cache:{sstat.st_mtime_ns}:{sstat.st_size}"
-        except Exception:
+            stat = (root / ".manna" / "steward.json").stat()
+            sig += f"|steward_catalog:{stat.st_mtime_ns}:{stat.st_size}"
+        except OSError:
             pass
         return sig
 

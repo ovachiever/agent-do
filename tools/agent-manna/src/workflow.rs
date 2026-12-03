@@ -31,6 +31,7 @@ pub const BOARD_FILE: &str = ".manna/board.yaml";
 pub const HANDOFF_ORDER_FILE: &str = ".manna/handoff-order.yaml";
 pub const HANDOFF_README: &str = ".handoff/README.md";
 const FEDERATION_MANIFEST_FILE: &str = ".manna/federation.yaml";
+const STEWARD_CATALOG_FILE: &str = crate::steward::STEWARD_CATALOG_FILE;
 pub const HANDOFF_ARCHIVE_DIR: &str = ".handoff/.archive";
 const LEGACY_SOURCE_ARCHIVE_DIR: &str = ".handoff/.archive/legacy-sources";
 const HANDOFF_SYNC_STAGE_DIR: &str = ".handoff/.sync";
@@ -688,6 +689,7 @@ pub fn untracked_durable_paths(base: &Path) -> Result<Vec<PathBuf>, String> {
             ".manna/coordinators.json",
             ".manna/managed.json",
             ".manna/lifecycle.jsonl",
+            STEWARD_CATALOG_FILE,
         ])
         .filter(|relative| base.join(relative).is_file())
         .filter_map(
@@ -717,7 +719,7 @@ fn workflow_gitignore_content(existing: &str) -> String {
     }
     if !existing.contains(marker) {
         updated.push_str(&format!(
-            "\n{}\n!.manna/\n.manna/*\n!.manna/issues.jsonl\n!.manna/sessions.jsonl\n!.manna/board.yaml\n!.manna/workflow.yaml\n!.manna/handoff-order.yaml\n!.manna/federation.yaml\n!.manna/drift.yaml\n!.manna/coordinators.json\n!.manna/managed.json\n!.manna/lifecycle.jsonl\n.manna/board.lock\n.manna/transactions/\n!.handoff/\n!.handoff/**\n",
+            "\n{}\n!.manna/\n.manna/*\n!.manna/issues.jsonl\n!.manna/sessions.jsonl\n!.manna/board.yaml\n!.manna/workflow.yaml\n!.manna/handoff-order.yaml\n!.manna/federation.yaml\n!.manna/steward.json\n!.manna/drift.yaml\n!.manna/coordinators.json\n!.manna/managed.json\n!.manna/lifecycle.jsonl\n.manna/board.lock\n.manna/transactions/\n!.handoff/\n!.handoff/**\n",
             marker
         ));
     } else {
@@ -725,6 +727,7 @@ fn workflow_gitignore_content(existing: &str) -> String {
             "!.manna/board.yaml",
             "!.manna/handoff-order.yaml",
             "!.manna/federation.yaml",
+            "!.manna/steward.json",
             "!.manna/coordinators.json",
             "!.manna/managed.json",
             "!.manna/lifecycle.jsonl",
@@ -769,6 +772,31 @@ fn ensure_workflow_tracked(base: &Path) -> Result<bool, String> {
         ));
     }
     Ok(true)
+}
+
+/// Make `.manna/steward.json` visible to Git where the board's ignore rules
+/// still hide it. The catalog is optional state, so it stays out of the
+/// durable-file set that `init` and `migrate` must prove visible: only
+/// `manna sync`, the command that writes the whole catalog, converges the
+/// allowlist. Returns whether `.gitignore` changed.
+pub fn ensure_steward_catalog_visible(base: &Path) -> Result<bool, String> {
+    if !git_path_ignored(base, Path::new(STEWARD_CATALOG_FILE))? {
+        return Ok(false);
+    }
+    let gitignore = base.join(".gitignore");
+    reject_symlink(&gitignore, ".gitignore")?;
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    let updated = workflow_gitignore_content(&existing);
+    if updated != existing {
+        atomic_write_replace(&gitignore, &updated)?;
+    }
+    if git_path_ignored(base, Path::new(STEWARD_CATALOG_FILE))? {
+        return Err(format!(
+            "{} is still ignored by Git after the allowlist rule was written",
+            STEWARD_CATALOG_FILE
+        ));
+    }
+    Ok(updated != existing)
 }
 
 fn validate_new_handoff_root(base: &Path) -> Result<(), String> {

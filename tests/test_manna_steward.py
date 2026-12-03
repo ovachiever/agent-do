@@ -1,0 +1,1195 @@
+#!/usr/bin/env python3
+"""Regression coverage for the git-tracked Manna steward catalog (`.manna/steward.json`).
+
+Covers the unified pipeline in `tools/agent-manna/serve/steward.py` and its
+Rust reader (`src/steward.rs`):
+
+- catalog round-tripping and byte parity between the Python writer and Rust,
+- per-ticket content-hash invalidation (one edited ticket is read again, the
+  others are left alone),
+- `shared_surfaces` inference (project index on a new source file, migrations
+  directory on a schema edit),
+- `needs_spec` and `serial_driver` classification, including the structural
+  overrides that hold whatever the model answers,
+- unified staffing read back through `manna state --json`,
+- the whole-board Steward (circuits, cycle-checked missing blockers, findings),
+- the board lock, superseded answers, and the `manna sync` receipt.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+from pathlib import Path
+
+import yaml
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+SERVE_DIR = ROOT / "tools" / "agent-manna" / "serve"
+LIB_DIR = ROOT / "lib"
+FIXTURE = ROOT / "tools" / "agent-manna" / "tests" / "fixtures" / "steward-catalog-v2.json"
+for extra in (str(SERVE_DIR), str(LIB_DIR)):
+    if extra not in sys.path:
+        sys.path.insert(0, extra)
+
+import steward  # noqa: E402
+
+BANNED_PROJECT_JARGON = (
+    "swift",
+    "swiftui",
+    "xcode",
+    "pbxproj",
+    "zig",
+    "metal",
+    "simd",
+    "ephemeris",
+    "ketu",
+    "sidereal",
+    "substack",
+    "deai",
+    "stateful sql",
+)
+
+PBXPROJ = "app/App.xcodeproj/project.pbxproj"
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+# --------------------------------------------------------------------------
+# Unit: deterministic inference
+# --------------------------------------------------------------------------
+
+
+def test_shared_surfaces_inference() -> None:
+    index = steward.RepoIndex.from_files(
+        [
+            PBXPROJ,
+            "app/Sources/Roster/RosterView.swift",
+            "tools/cli/tool.xcodeproj/project.pbxproj",
+            "tools/cli/Sources/main.swift",
+            "db/migrations/001_init.sql",
+            "db/schema.sql",
+            "services/billing/migrations/0001_initial.py",
+            "services/billing/schema.prisma",
+            "src/hostlink/agent.py",
+            ".manna/issues.jsonl",
+            ".handoff/README.md",
+        ]
+    )
+    require(".manna/issues.jsonl" not in index.files, "board paperwork leaked into index")
+
+    # A new source file edits the project index of the project that contains it.
+    require(
+        steward.infer_shared_surfaces(["app/Sources/Roster/SweepSheet.swift"], index)
+        == [PBXPROJ],
+        "new source file under app/ must add app's project index",
+    )
+    require(
+        steward.infer_shared_surfaces(["tools/cli/Sources/flags.swift"], index)
+        == ["tools/cli/tool.xcodeproj/project.pbxproj"],
+        "new source file must pick the nearest containing project",
+    )
+    # With no containing project, every project index is a candidate.
+    require(
+        steward.infer_shared_surfaces(["src/hostlink/Bridge.swift"], index)
+        == [PBXPROJ, "tools/cli/tool.xcodeproj/project.pbxproj"],
+        "uncontained new source file must name every project index",
+    )
+    # Editing an existing source file does not touch the project index.
+    require(
+        steward.infer_shared_surfaces(["app/Sources/Roster/RosterView.swift"], index)
+        == [],
+        "existing source file must not add a project index",
+    )
+    # A new or existing migration contends on its migrations directory.
+    require(
+        steward.infer_shared_surfaces(["db/migrations/002_add_leads.sql"], index)
+        == ["db/migrations"],
+        "migration file must add its migrations directory",
+    )
+    # A schema edit adds the nearest migrations directory.
+    require(
+        steward.infer_shared_surfaces(["services/billing/schema.prisma"], index)
+        == ["services/billing/migrations"],
+        "schema edit must add the nearest migrations directory",
+    )
+    require(
+        steward.infer_shared_surfaces(["db/schema.sql"], index) == ["db/migrations"],
+        "schema.sql must add db/migrations",
+    )
+    require(
+        steward.infer_shared_surfaces(["src/hostlink/agent.py"], index) == [],
+        "ordinary file must add no shared surface",
+    )
+
+    # Path normalization: tracked, unique basename, new file, refusals.
+    require(
+        steward.normalize_path("RosterView.swift", index)
+        == "app/Sources/Roster/RosterView.swift",
+        "unique basename must resolve",
+    )
+    require(
+        steward.normalize_path("`Sources/Roster/RosterView.swift:455`", index)
+        == "app/Sources/Roster/RosterView.swift",
+        "suffix with line number must resolve",
+    )
+    require(
+        steward.normalize_path("app/Sources/Roster/SweepSheet.swift", index)
+        == "app/Sources/Roster/SweepSheet.swift",
+        "new file in a tracked directory must be kept",
+    )
+    for refused in ("nowhere/Ghost.swift", "tools", "../etc/passwd", "/abs/path.py",
+                    ".manna/issues.jsonl", ".handoff/README.md"):
+        require(
+            steward.normalize_path(refused, index) is None,
+            f"{refused!r} must not become a footprint path",
+        )
+
+
+def test_design_first_and_driver_signals() -> None:
+    directives = [
+        "Design first, do not build from this text.",
+        "Spec-first: the shape is undecided.",
+        "Do not build yet; the contract is open.",
+        "Don't implement this until the schema ruling lands.",
+        "This is not yet ready to build.",
+        "Needs a spec before any code.",
+        "[DESIGN-FIRST] Rework admission",
+    ]
+    for text in directives:
+        require(
+            steward.detect_design_first(text) is not None,
+            f"directive not detected: {text!r}",
+        )
+    not_directives = [
+        # A ticket describing the rule, in quotes or code, is not giving it.
+        'Tickets whose text says "design first / do not build yet" get `readiness: needs_spec`.',
+        "Mark such rows `needs_spec` and raise a finding.",
+        "Do not build a second index; reuse the first.",
+        "Build the roster sort.",
+        "```\ndesign first\n```",
+        # The compound as a modifier describes; it does not instruct. Measured
+        # on this board: a delivery note about the rule held its own ticket back.
+        "Design-first wording outside quotations is needs_spec.",
+        "A spec-first approach was considered and dropped.",
+        "Make the design first-class in the roster.",
+    ]
+    for text in not_directives:
+        require(
+            steward.detect_design_first(text) is None,
+            f"false positive on: {text!r} -> {steward.detect_design_first(text)!r}",
+        )
+
+    require(steward.has_driver_marker("[ACCOUNTS][L0][DRIVER] Roll out accounts"), "driver tag")
+    require(steward.has_driver_marker("[lane driver] Release train"), "driver tag words")
+    require(not steward.has_driver_marker("Update the GPU driver shim"), "prose driver")
+    require(not steward.has_driver_marker("[DRIVERS] Printer drivers"), "plural tag")
+    require(steward.is_structural_operator("Field check: reboot the studio"), "field check")
+    require(steward.is_structural_operator("[DECISION] Pick the vendor"), "decision marker")
+    require(
+        steward.strip_markers("[HOLY][BOARD] War plan waves") == "War plan waves",
+        "strip_markers",
+    )
+
+
+def test_deterministic_rows_and_staffing_records() -> None:
+    """Dreams and umbrella tracks get the row their type implies, with no
+    model call; staffing records what `staffing.yaml` says an intent means."""
+    dream = {"id": "mn-d00001", "type": "dream", "title": "  [IDEA] Voice roster ",
+             "description": "Speak a name to jump to it. Maybe later."}
+    row = steward.deterministic_entry(dream)
+    require(
+        (row["work_kind"], row["readiness"], row["priority"], row["staffing"], row["model"])
+        == ("dream", "needs_spec", "p3", None, None)
+        and row["display_title"] == "Voice roster"
+        and row["summary"] == "Speak a name to jump to it."
+        and row["content_hash"] == steward.item_content_hash(dream)
+        and row["footprint"] == {"paths": [], "shared_surfaces": []},
+        f"dream row: {row}",
+    )
+    umbrella = {"id": "mn-t00001", "type": "track", "title": "Roster program"}
+    row = steward.deterministic_entry(umbrella)
+    require(
+        (row["work_kind"], row["readiness"], row["priority"]) == ("track", "ready", "p2")
+        and row["summary"] == "Roster program",
+        f"umbrella track row: {row}",
+    )
+    require(not steward.needs_model(dream) and not steward.needs_model(umbrella),
+            "dreams and umbrella tracks must not cost a model call")
+    require(
+        steward.needs_model({**umbrella, "prompt": ".handoff/x.md", "handoff_digest": "sha256:1"})
+        and steward.needs_model({"id": "mn-i00001", "title": "An item"}),
+        "items and dispatchable tracks are read by the model",
+    )
+    # Dreams never count toward freshness; done rows never count at all.
+    rows = [dream, umbrella, {"id": "mn-i00002", "title": "Closed", "status": "done"}]
+    require([r["id"] for r in steward.cataloged_rows(rows)] == ["mn-t00001"],
+            "cataloged_rows must be open non-dream rows")
+
+    config = {
+        "defaults": {"intent": "engineering"},
+        "runtimes": {"codex": {"model": "gpt-6-astra", "level": "high"},
+                     "antigravity": {"model": "gemini-4-neon", "level": "high", "tier": "fast"}},
+        "intents": {"engineering": {"runtime": "codex", "level": "high"},
+                    "corpus_synthesis": {"runtime": "antigravity", "level": "med"}},
+    }
+    require(
+        steward.resolve_staffing("engineering", "build", "Core logic.", config)
+        == {"intent": "engineering", "actor": "builder", "runtime": "codex",
+            "tier": "flagship", "level": "high", "rationale": "Core logic."},
+        "builder staffing record",
+    )
+    require(
+        steward.resolve_staffing("corpus_synthesis", "verify", "", config)
+        == {"intent": "corpus_synthesis", "actor": "reviewer", "runtime": "antigravity",
+            "tier": "fast", "level": "med", "rationale": None},
+        "reviewer staffing record must take the runtime's declared tier",
+    )
+    require(
+        steward.resolve_staffing("operator", "check", "A person decides.", config)
+        == {"intent": "operator", "actor": "operator", "runtime": None, "tier": None,
+            "level": None, "rationale": "A person decides."},
+        "operator staffing record",
+    )
+    # Hash inputs: id, type, title, description, handoff digest; nothing else.
+    base = {"id": "mn-i00003", "title": "Sort leads", "description": "Sort them."}
+    digest = steward.item_content_hash(base)
+    require(
+        steward.item_content_hash({**base, "status": "in_progress", "claimed_by": "x",
+                                   "blocked_by": ["mn-i00001"], "track": "mn-t00001",
+                                   "title": "  Sort leads\n"}) == digest,
+        "status, claims, blockers, track and outer whitespace must not change the content hash",
+    )
+    for change in ({"title": "Sort leads first"}, {"description": "Sort them all."},
+                   {"handoff_digest": "sha256:feed"}, {"type": "dream"}, {"id": "mn-i00004"}):
+        require(steward.item_content_hash({**base, **change}) != digest,
+                f"{change} must change the content hash")
+
+
+def test_design_first_floor_reads_the_ticket_not_the_handoff() -> None:
+    """The deterministic floor is the title and description. A handoff that
+    mentions the wording leaves `readiness` to the model's answer."""
+    index = steward.RepoIndex.from_files(["src/roster.py", "README.md"])
+    ctx = steward.IntakeContext(
+        root=Path("."),
+        index=index,
+        intents=[("engineering", {})],
+        staffing_config={
+            "defaults": {"intent": "engineering"},
+            "runtimes": {"codex": {"model": "gpt-6-astra", "level": "high"}},
+            "intents": {"engineering": {"runtime": "codex", "level": "high"}},
+        },
+        circuits=[],
+        tracks_by_id={},
+        system_prompt="",
+    )
+
+    def answer(readiness: str) -> dict:
+        return {
+            "rationale": "Core logic.",
+            "intent": "engineering",
+            "display_title": "Sort the roster",
+            "summary": "The roster sorts by lead.",
+            "work_kind": "build",
+            "readiness": readiness,
+            "readiness_reason": "The handoff says the shape is undecided.",
+            "priority": "p2",
+            "paths": ["src/roster.py"],
+            "shared_surfaces": [],
+            "circuit": "",
+        }
+
+    # The handoff is not an argument at all: nothing in it can reach the floor.
+    plain = {"id": "mn-f00001", "title": "Sort the roster", "description": "Sort it by lead."}
+    row = steward.build_entry(plain, answer("ready"), ctx, model="p/m")
+    require(row["readiness"] == "ready" and row["findings"] == [], f"model's ready must stand: {row}")
+    # The model's own needs_spec (its reading of the handoff) is kept, with its reason.
+    row = steward.build_entry(plain, answer("needs_spec"), ctx, model="p/m")
+    require(
+        row["readiness"] == "needs_spec"
+        and row["findings"][0]["kind"] == "park_as_dream"
+        and "undecided" in row["findings"][0]["summary"],
+        f"model's needs_spec must carry its reason: {row}",
+    )
+    # The ticket's own description is the floor, whatever the model answered.
+    told = {**plain, "description": "Design first, do not build from this text."}
+    row = steward.build_entry(told, answer("ready"), ctx, model="p/m")
+    require(
+        row["readiness"] == "needs_spec" and "Design first" in row["findings"][0]["summary"],
+        f"a description that says design first must hold the ticket: {row}",
+    )
+
+
+def test_canonical_bytes_match_rust_fixture() -> None:
+    """The fixture is the shared proof: Rust parses it and re-emits identical
+    bytes (`python_written_fixture_round_trips_to_identical_bytes`); here the
+    Python writer does the same."""
+    text = FIXTURE.read_text(encoding="utf-8")
+    require(
+        steward.canonical_json(json.loads(text)) == text,
+        "Python canonical_json no longer reproduces the shared fixture",
+    )
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        root = Path(tmp_raw)
+        (root / ".manna").mkdir()
+        (root / steward.CATALOG_REL).write_text(text, encoding="utf-8")
+        loaded = steward.load_catalog(root)
+        require(steward.canonical_json(loaded) == text, "load_catalog lost a field")
+
+        # The writer never overwrites a catalog it cannot read.
+        for bad in ("<<<<<<< ours\n{}\n", '{"schema": "steward-catalog/3", "items": {}}'):
+            (root / steward.CATALOG_REL).write_text(bad, encoding="utf-8")
+            try:
+                steward.update_catalog(root, lambda *_: None)
+            except steward.CatalogError:
+                pass
+            else:
+                raise AssertionError(f"unreadable catalog was overwritten: {bad!r}")
+            require(
+                (root / steward.CATALOG_REL).read_text(encoding="utf-8") == bad,
+                "refused catalog must be left exactly as found",
+            )
+
+
+def test_prompts_are_project_agnostic() -> None:
+    canonical_yaml = ROOT / "tools" / "agent-manna" / "staffing.yaml"
+    lower_yaml = canonical_yaml.read_text(encoding="utf-8").lower()
+    for term in BANNED_PROJECT_JARGON:
+        require(term not in lower_yaml, f"jargon {term!r} leaked into staffing.yaml")
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        home = Path(tmp_raw)
+        (home / "manna").mkdir()
+        shutil.copyfile(canonical_yaml, home / "manna" / "staffing.yaml")
+        with mock.patch.dict(os.environ, {"AGENT_DO_HOME": str(home)}):
+            intents = steward.load_staffing_intents()
+    require(
+        [name for name, _ in intents]
+        == [
+            "engineering",
+            "verification",
+            "product_ux",
+            "architecture",
+            "editorial",
+            "surface_and_sweep",
+            "corpus_synthesis",
+        ],
+        f"unexpected intent order: {[name for name, _ in intents]}",
+    )
+    for prompt in (steward.intake_instructions(intents), steward.board_instructions()):
+        lower = prompt.lower()
+        for term in BANNED_PROJECT_JARGON:
+            require(term not in lower, f"jargon {term!r} leaked into a system prompt")
+    schema = steward.intake_schema(steward.intent_names(intents))
+    keys = list(schema["properties"].keys())
+    require(
+        keys[:2] == ["rationale", "intent"] and schema["required"] == keys,
+        f"rationale must precede intent and every field is required: {keys}",
+    )
+    require(
+        schema["properties"]["work_kind"]["enum"]
+        == ["build", "verify", "check", "maintenance", "serial_driver"],
+        f"unexpected work_kind enum: {schema['properties']['work_kind']}",
+    )
+
+
+# --------------------------------------------------------------------------
+# Integration: a real board, a fake model, the real Rust reader
+# --------------------------------------------------------------------------
+
+
+class Board:
+    def __init__(self, tmp: Path) -> None:
+        self.manna_bin = ROOT / "tools" / "agent-manna" / "agent-manna"
+        self.home = tmp / "agent-do-home"
+        (self.home / "manna").mkdir(parents=True)
+        shutil.copyfile(
+            ROOT / "tools" / "agent-manna" / "staffing.yaml",
+            self.home / "manna" / "staffing.yaml",
+        )
+        self.repo = tmp / "steward-repo"
+        for rel, body in {
+            PBXPROJ: "// project index\n",
+            "app/Sources/Roster/RosterView.swift": "// roster\n",
+            "src/hostlink/agent.py": "# agent\n",
+            "db/migrations/001_init.sql": "-- init\n",
+            "db/schema.sql": "-- schema\n",
+        }.items():
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body)
+        self.git("init", "-q")
+        self.git("config", "user.email", "test@example.com")
+        self.git("config", "user.name", "Test")
+        self.git("add", "app", "src", "db")
+        self.git("commit", "-q", "-m", "init")
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "AGENT_DO_HOME": str(self.home),
+                "AGENT_DO_AI": "1",
+                # The CLI never starts an intake in this test; the test calls
+                # the pipeline itself with a fake model.
+                "AGENT_DO_MANNA_AI": "0",
+                "OPENROUTER_API_KEY": "fake-openrouter-key",
+                "MANNA_SESSION_ID": "ses_steward_test",
+                "MANNA_SESSION_TOKEN": "steward-test-token-0123456789abcdef0123456789abcdef",
+            }
+        )
+        for var in (
+            "CODEX_THREAD_ID",
+            "CLAUDE_THREAD_ID",
+            "CLAUDE_SESSION_ID",
+            "CLAUDE_AGENT_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "AGENT_DO_SERVE_AI",
+        ):
+            env.pop(var, None)
+        self.env = env
+        self.ai_env = {**env, "AGENT_DO_MANNA_AI": "1"}
+        self.manna("init")
+
+    def git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", *args], cwd=self.repo, check=True, capture_output=True, text=True
+        ).stdout
+
+    def manna(self, *args: str) -> dict:
+        proc = subprocess.run(
+            [str(self.manna_bin), *args],
+            cwd=self.repo,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        # Commands without a --json flag answer in YAML.
+        return json.loads(proc.stdout) if "--json" in args else yaml.safe_load(proc.stdout)
+
+    def create(self, title: str, desc: str, *extra: str) -> str:
+        return self.manna("create", title, desc, *extra, "--json")["issue"]["id"]
+
+    def state(self) -> dict:
+        return self.manna("state", "--json")
+
+    def catalog_text(self) -> str:
+        return (self.repo / steward.CATALOG_REL).read_text(encoding="utf-8")
+
+    def catalog(self) -> dict:
+        return json.loads(self.catalog_text())
+
+
+def test_pipeline_end_to_end() -> None:
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        board = Board(Path(tmp_raw))
+        repo = board.repo
+
+        id_sort = board.create(
+            "[ROSTER] Add Lead view sorting in RosterView.swift",
+            "Updates RosterView.swift section grouping and adds a LeadSort helper.",
+        )
+        id_sweep = board.create(
+            "Add Sweep Done Workers sheet on top of Lead view",
+            "Requires Lead view sorting to exist first.",
+        )
+        id_driver = board.create(
+            "[ACCOUNTS][L0][DRIVER] Roll out accounts across lanes",
+            "Sequences the accounts tickets lane by lane.",
+        )
+        id_design = board.create(
+            "Rework HostLink admission",
+            "Design first, do not build from this text. The admission model is undecided.",
+        )
+        id_check = board.create(
+            "Field check: reboot the studio and confirm the roster",
+            "A person reboots and looks.",
+        )
+        id_schema = board.create(
+            "Add leads table to the schema",
+            "Edits db/schema.sql and adds the migration.",
+        )
+        id_tests = board.create(
+            "[TESTS] Repair the flaky roster suite",
+            "Stabilize existing tests; no behavior change.",
+        )
+        id_track = board.create(
+            "Roster program", "Umbrella for roster work.", "--type", "track"
+        )
+        id_dream = board.manna("dream", "Voice-driven roster")["issue"]["id"]
+        all_ids = [id_sort, id_sweep, id_driver, id_design, id_check, id_schema, id_tests]
+
+        # `issues.jsonl` must be byte-identical before and after the pipeline.
+        issues_file = repo / ".manna" / "issues.jsonl"
+        issues_before = issues_file.read_bytes()
+
+        answers = {
+            id_sort: {
+                "rationale": "Sorting logic over the roster model.",
+                "intent": "engineering",
+                "display_title": "Add Lead view sorting",
+                "summary": "The roster sorts and groups leads first.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Scope names the file and the change.",
+                "priority": "p1",
+                # A new source file, an ambiguous-free tracked file, one bogus path.
+                "paths": ["app/Sources/Roster/LeadSort.swift", "nowhere/Ghost.swift"],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            id_sweep: {
+                "rationale": "Interaction design of the sweep sheet.",
+                "intent": "product_ux",
+                "display_title": "Add Sweep Done Workers sheet",
+                "summary": "A sheet sweeps finished workers off the Lead view.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Buildable once sorting exists.",
+                "priority": "p2",
+                "paths": ["app/Sources/Roster"],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            # The model misreads the driver as a plain build: the tag wins.
+            id_driver: {
+                "rationale": "Coordinates the accounts rollout.",
+                "intent": "engineering",
+                "display_title": "Roll out accounts across lanes",
+                "summary": "Accounts tickets land lane by lane.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Sequence is stated.",
+                "priority": "p1",
+                "paths": [],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            # The model calls a design-first ticket ready: its own text wins.
+            id_design: {
+                "rationale": "Admission model for the transport.",
+                "intent": "architecture",
+                "display_title": "Rework HostLink admission",
+                "summary": "HostLink admission follows a decided model.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Looks buildable.",
+                "priority": "p2",
+                "paths": ["src/hostlink/agent.py"],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            # The model routes a field check to an agent: the marker wins.
+            id_check: {
+                "rationale": "Reboot and confirm.",
+                "intent": "engineering",
+                "display_title": "Reboot the studio and confirm the roster",
+                "summary": "A person confirms the roster after a reboot.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Clear action.",
+                "priority": "p3",
+                "paths": ["app/Sources/Roster/RosterView.swift"],
+                "shared_surfaces": [PBXPROJ],
+                "circuit": "",
+            },
+            id_schema: {
+                "rationale": "Schema and migration for leads.",
+                "intent": "engineering",
+                "display_title": "Add leads table",
+                "summary": "The schema carries a leads table.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Files named.",
+                "priority": "p2",
+                "paths": [],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            # A track created on a strict board carries a sealed work order, so
+            # the model reads it; its type keeps `work_kind: track` whatever
+            # the answer says.
+            id_track: {
+                "rationale": "Shapes the roster program across its tickets.",
+                "intent": "architecture",
+                "display_title": "Roster program",
+                "summary": "The roster program's tickets land in order.",
+                "work_kind": "build",
+                "readiness": "ready",
+                "readiness_reason": "Track order is stated.",
+                "priority": "p2",
+                "paths": [],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+            id_tests: {
+                "rationale": "Test-suite upkeep with no behavior change.",
+                "intent": "verification",
+                "display_title": "Repair the flaky roster suite",
+                "summary": "The roster suite passes reliably.",
+                "work_kind": "maintenance",
+                "readiness": "ready",
+                "readiness_reason": "Scope is upkeep.",
+                "priority": "p3",
+                "paths": [],
+                "shared_surfaces": [],
+                "circuit": "",
+            },
+        }
+        board_answer = {
+            "circuits": [
+                {"id": "roster-ux", "label": "Roster & Lead UX",
+                 "summary": "Session roster grouping and worker cleanup."},
+                {"id": "Platform Core", "label": "Platform Core",
+                 "summary": "Transport, accounts, and schema."},
+            ],
+            "items": [
+                {"id": id_sort, "circuit": "roster-ux"},
+                {"id": id_sweep, "circuit": "roster-ux"},
+                {"id": id_tests, "circuit": "roster-ux"},
+                {"id": id_design, "circuit": "platform-core"},
+                {"id": id_schema, "circuit": "platform-core"},
+                {"id": id_driver, "circuit": "no-such-circuit"},
+                # id_check omitted: must be backfilled.
+            ],
+            "missing_blockers": [
+                {"id": id_sweep, "blocked_by": id_sort,
+                 "rationale": "Sweep sheet builds on the new Lead view section model."},
+                # Reverse edge would form a cycle; the validator must drop it.
+                {"id": id_sort, "blocked_by": id_sweep, "rationale": "Bogus reverse edge."},
+            ],
+            "findings": [
+                {"kind": "stale_or_shipped", "severity": "info", "ids": [id_schema],
+                 "summary": "Verify whether the leads table already landed."},
+                {"kind": "duplicate", "severity": "warn", "ids": [id_sort, "mn-gone00"],
+                 "summary": "Dropped at read time: only one live id."},
+            ],
+        }
+        calls: list[dict] = []
+        call_lock = threading.Lock()
+        on_intake: dict[str, object] = {}
+
+        def fake_llm_call(role: str, messages: list[dict[str, str]], **kwargs):
+            require(
+                role == "fast" and kwargs.get("effort") == "low",
+                f"model must be the fast role at effort low: {role} {kwargs}",
+            )
+            user = json.loads(messages[1]["content"])
+            if "ticket" in user:
+                ticket = user["ticket"]
+                with call_lock:
+                    calls.append({"kind": "intake", "id": ticket["id"], "user": user,
+                                  "system": messages[0]["content"]})
+                hook = on_intake.get(ticket["id"])
+                if callable(hook):
+                    hook()
+                payload = answers[ticket["id"]]
+            else:
+                with call_lock:
+                    calls.append({"kind": "board", "user": user})
+                payload = board_answer
+            return SimpleNamespace(
+                provider="openrouter", model="openai/gpt-6.1-terra", text=json.dumps(payload)
+            )
+
+        def run(**kwargs) -> dict:
+            with mock.patch.dict(os.environ, board.ai_env, clear=True):
+                import ai_router
+
+                with mock.patch.object(ai_router, "llm_call", side_effect=fake_llm_call):
+                    return steward.run(repo, **kwargs)
+
+        # --- AI off: nothing runs, nothing is written -----------------------
+        with mock.patch.dict(os.environ, board.env, clear=True):
+            off = steward.run(repo)
+        require(off == {"ran": False, "skipped": "ai_disabled_or_unconfigured"}, f"{off}")
+        require(not (repo / steward.CATALOG_REL).exists(), "catalog written with AI off")
+        cold = board.state()["steward"]
+        require(
+            cold["present"] is False and cold["fresh"] is False
+            and cold["stale_items"] == len(all_ids) + 1,
+            f"cold board must report every cataloged row stale: {cold}",
+        )
+
+        # --- Scoped write-time intake (create / update / handoff seal) ------
+        scoped = run(items=[id_sort])
+        require(
+            scoped["intake"] == {"targets": 1, "written": 1, "deterministic": 0,
+                                 "superseded": 0, "errors": [],
+                                 "model": "openrouter/openai/gpt-6.1-terra"},
+            f"unexpected scoped receipt: {scoped}",
+        )
+        require(
+            scoped["board"] == {"reviewed": False, "reason": "tickets_still_stale"},
+            f"board pass must wait until every ticket is current: {scoped}",
+        )
+        require(
+            [c["kind"] for c in calls] == ["intake"] and calls[0]["id"] == id_sort,
+            f"scoped run must read exactly its ticket: {calls}",
+        )
+        require(list(board.catalog()["items"]) == [id_sort], "scoped run wrote other rows")
+        intake_call = calls[0]
+        # The full handoff and the full file listing reach the model, untruncated.
+        handoff_rel = board.manna("show", id_sort, "--json")["issue"]["prompt"]
+        handoff_body = steward.read_handoff(repo, handoff_rel)
+        require(
+            intake_call["user"]["ticket"]["work_order"] == handoff_body and handoff_body,
+            "intake did not receive the whole work order",
+        )
+        for tracked in (PBXPROJ, "db/migrations/001_init.sql", "src/hostlink/agent.py"):
+            require(tracked in intake_call["system"], f"{tracked} missing from file listing")
+        require(
+            "app/Sources/Roster/RosterView.swift"
+            in intake_call["user"]["ticket"]["mentioned_paths"],
+            f"mentioned paths not resolved: {intake_call['user']['ticket']}",
+        )
+
+        # --- Full run (`manna sync`): every stale ticket, then the board ----
+        calls.clear()
+        full = run()
+        intake_ids = sorted(c["id"] for c in calls if c["kind"] == "intake")
+        require(
+            intake_ids == sorted((set(all_ids) - {id_sort}) | {id_track}),
+            f"full run must read every stale ticket once and skip the current one: {intake_ids}",
+        )
+        require(
+            full["intake"]["targets"] == len(all_ids) - 1 + 2
+            and full["intake"]["written"] == len(all_ids) - 1 + 2
+            and full["intake"]["deterministic"] == 1
+            and full["intake"]["errors"] == [],
+            f"unexpected full receipt: {full}",
+        )
+        require(
+            full["board"]["reviewed"] is True
+            and full["board"]["circuits"] == 2
+            and full["board"]["missing_blockers"] == 1
+            and full["board"]["items"] == len(all_ids)
+            and full["fresh"] is True,
+            f"unexpected board receipt: {full}",
+        )
+        board_calls = [c for c in calls if c["kind"] == "board"]
+        require(len(board_calls) == 1, f"expected one whole-board pass: {len(board_calls)}")
+        records = {r["id"]: r for r in board_calls[0]["user"]["tickets"]}
+        require(
+            set(records) == set(all_ids),
+            f"whole-board pass must see every active item and no track or dream: {set(records)}",
+        )
+        require(
+            records[id_design]["readiness"] == "needs_spec"
+            and records[id_driver]["work_kind"] == "serial_driver"
+            and records[id_sort]["title"] == "Add Lead view sorting"
+            and PBXPROJ in records[id_sort]["paths"]
+            and "description" not in records[id_sort],
+            f"board pass must read compact structured records: {records[id_sort]}",
+        )
+
+        require(issues_file.read_bytes() == issues_before, "pipeline changed issues.jsonl")
+        text = board.catalog_text()
+        catalog = json.loads(text)
+        require(steward.canonical_json(catalog) == text, "catalog file is not canonical")
+        require(catalog["schema"] == "steward-catalog/2", f"schema: {catalog['schema']}")
+        rows = catalog["items"]
+
+        # work_kind, readiness, and the structural overrides.
+        require(rows[id_sort]["work_kind"] == "build", f"{rows[id_sort]}")
+        require(rows[id_tests]["work_kind"] == "maintenance", f"{rows[id_tests]}")
+        require(
+            rows[id_driver]["work_kind"] == "serial_driver",
+            f"[DRIVER] tag must classify serial_driver: {rows[id_driver]}",
+        )
+        require(
+            rows[id_design]["readiness"] == "needs_spec"
+            and rows[id_design]["findings"][0]["kind"] == "park_as_dream"
+            and "Design first" in rows[id_design]["findings"][0]["summary"],
+            f"design-first ticket must be needs_spec with a park_as_dream finding: {rows[id_design]}",
+        )
+        require(
+            all(rows[i]["readiness"] == "ready" and rows[i]["findings"] == []
+                for i in all_ids if i != id_design),
+            "only the design-first ticket may be needs_spec",
+        )
+        require(
+            rows[id_check]["work_kind"] == "check"
+            and rows[id_check]["staffing"]["intent"] == "operator"
+            and rows[id_check]["staffing"]["actor"] == "operator"
+            and rows[id_check]["staffing"]["runtime"] is None
+            and rows[id_check]["footprint"] == {"paths": [], "shared_surfaces": []},
+            f"field check must be a human check with no footprint: {rows[id_check]}",
+        )
+        require(
+            rows[id_track]["work_kind"] == "track"
+            and rows[id_track]["staffing"]["intent"] == "architecture"
+            and rows[id_track]["readiness"] == "ready",
+            f"a dispatchable track keeps work_kind track and gets staffing: {rows[id_track]}",
+        )
+        require(
+            rows[id_dream]["work_kind"] == "dream"
+            and rows[id_dream]["readiness"] == "needs_spec"
+            and rows[id_dream]["display_title"] == "Voice-driven roster"
+            and rows[id_dream]["staffing"] is None
+            and rows[id_dream]["model"] is None,
+            f"dream row must be deterministic: {rows[id_dream]}",
+        )
+
+        # Footprints and shared surfaces.
+        require(
+            rows[id_sort]["footprint"]
+            == {
+                "paths": ["app/Sources/Roster/RosterView.swift",
+                          "app/Sources/Roster/LeadSort.swift"],
+                "shared_surfaces": [PBXPROJ],
+            },
+            f"new source file must add the project index: {rows[id_sort]['footprint']}",
+        )
+        require(
+            rows[id_schema]["footprint"]
+            == {"paths": ["db/schema.sql"], "shared_surfaces": ["db/migrations"]},
+            f"schema edit must add the migrations directory: {rows[id_schema]['footprint']}",
+        )
+        require(
+            rows[id_sweep]["footprint"]
+            == {"paths": ["app/Sources/Roster"], "shared_surfaces": []},
+            f"{rows[id_sweep]['footprint']}",
+        )
+
+        # Display titles, staffing, circuits.
+        require(rows[id_sort]["display_title"] == "Add Lead view sorting", "display_title")
+        require(
+            rows[id_sort]["staffing"]
+            == {"intent": "engineering", "actor": "builder", "runtime": "codex",
+                "tier": "flagship", "level": "high",
+                "rationale": "Sorting logic over the roster model."},
+            f"unified staffing: {rows[id_sort]['staffing']}",
+        )
+        require(
+            rows[id_sort]["circuit"] == "roster-ux"
+            and rows[id_design]["circuit"] == "platform-core"
+            and rows[id_driver]["circuit"] == "roster-ux"  # unknown circuit -> default
+            and rows[id_check]["circuit"] == "roster-ux"  # omitted -> backfilled
+            and rows[id_track]["circuit"] == "",
+            f"circuit assignment: { {k: v['circuit'] for k, v in rows.items()} }",
+        )
+        require(
+            [c["id"] for c in catalog["board"]["circuits"]] == ["roster-ux", "platform-core"],
+            f"circuit ids must be slugs: {catalog['board']['circuits']}",
+        )
+        for row_id, row in rows.items():
+            current = next(
+                r for r in steward.load_board_issues(repo) if r["id"] == row_id
+            )
+            require(
+                row["content_hash"] == steward.item_content_hash(current),
+                f"{row_id}: stored content_hash does not match its ticket",
+            )
+
+        # --- Git visibility --------------------------------------------------
+        ignored = subprocess.run(
+            ["git", "check-ignore", "--no-index", "-q", steward.CATALOG_REL], cwd=repo
+        ).returncode
+        require(ignored == 1, "steward.json must be visible to Git")
+        board.git("add", ".manna", ".handoff")
+        board.git("commit", "-q", "-m", "board")
+        require(
+            steward.CATALOG_REL in board.git("ls-files", ".manna"),
+            "steward.json did not enter the Git index",
+        )
+
+        # --- Rust reader parity ---------------------------------------------
+        state = board.state()
+        top = state["steward"]
+        require(
+            top["present"] is True and top["fresh"] is True and top["stale_items"] == 0
+            and top["schema"] == "steward-catalog/2" and top["error"] is None,
+            f"Rust did not recognize the catalog as fresh (hash parity): {top}",
+        )
+        require(
+            [(c["id"], c["open"]) for c in top["circuits"]]
+            == [("roster-ux", 5), ("platform-core", 2)],
+            f"unexpected resolved circuits: {top['circuits']}",
+        )
+        require(
+            len(top["missing_blockers"]) == 1
+            and top["missing_blockers"][0]["id"] == id_sweep
+            and top["missing_blockers"][0]["blocked_by"] == id_sort,
+            f"unexpected missing_blockers: {top['missing_blockers']}",
+        )
+        kinds = sorted((f["kind"], tuple(f["ids"])) for f in top["findings"])
+        require(
+            kinds == [("park_as_dream", (id_design,)), ("stale_or_shipped", (id_schema,))],
+            f"findings must merge board and per-ticket findings and drop dead ones: {kinds}",
+        )
+        by_id = {row["id"]: row for row in state["all"]}
+        sort_row = by_id[id_sort]["steward"]
+        require(
+            sort_row["work_kind"] == "build" and sort_row["readiness"] == "ready"
+            and sort_row["priority"] == "p1" and sort_row["fresh"] is True
+            and sort_row["circuit_label"] == "Roster & Lead UX"
+            and sort_row["display_title"] == "Add Lead view sorting"
+            and sort_row["footprint"] == rows[id_sort]["footprint"]
+            and sort_row["touch_paths"]
+            == rows[id_sort]["footprint"]["paths"] + [PBXPROJ],
+            f"per-row steward facts: {sort_row}",
+        )
+        require(
+            by_id[id_design]["steward"]["readiness"] == "needs_spec"
+            and by_id[id_driver]["steward"]["work_kind"] == "serial_driver"
+            and by_id[id_dream]["steward"]["work_kind"] == "dream",
+            "Rust rows lost readiness or work_kind",
+        )
+        require('"actor"' not in json.dumps(state["steward"]) and "staffing" not in sort_row,
+                "steward state must not carry staffing or actor")
+        expected_staffing = {
+            id_sort: ("engineering", "codex", "gpt-6-astra", "high"),
+            id_sweep: ("product_ux", "claude", "claude-opus-5-5", "high"),
+            id_design: ("architecture", "claude", "claude-fable-5-2", "high"),
+            id_tests: ("verification", "codex", "gpt-6-astra", "high"),
+            id_check: ("operator", None, None, None),
+        }
+        for issue_id, (intent, runtime, model, level) in expected_staffing.items():
+            resolved = by_id[issue_id]["dispatch_resolved"]
+            require(
+                (resolved["intent"], resolved["runtime"], resolved["model"], resolved["level"])
+                == (intent, runtime, model, level)
+                and resolved["intent_source"] == "inferred",
+                f"{issue_id}: Rust did not resolve catalog staffing: {resolved}",
+            )
+        require(
+            by_id[id_sort]["dispatch_resolved"]["rationale"]
+            == "Sorting logic over the roster model.",
+            "staffing rationale did not round-trip into Rust state",
+        )
+
+        # --- Warm: nothing to read, nothing rewritten -----------------------
+        calls.clear()
+        warm = run()
+        require(
+            calls == [] and warm["intake"]["targets"] == 0
+            and warm["board"] == {"reviewed": False, "reason": "warm"} and warm["fresh"],
+            f"warm run must make no model call: {warm} {calls}",
+        )
+        require(board.catalog_text() == text, "warm run rewrote the catalog")
+        require(steward.is_board_warm(repo), "is_board_warm disagrees")
+
+        # --- Claims, blockers, and closes do not invalidate anything --------
+        board.manna("block", id_sweep, id_sort)
+        after_block = board.state()["steward"]
+        require(
+            after_block["missing_blockers"] == [] and after_block["fresh"] is True,
+            f"applied blocker must vanish at once and keep the catalog fresh: {after_block}",
+        )
+        board.manna("claim", id_tests)
+        require(board.state()["steward"]["fresh"] is True, "a claim made the catalog stale")
+
+        # --- Content-hash invalidation: one edited ticket, one read ---------
+        board.manna("update", id_sweep, "--description",
+                    "Requires Lead view sorting. Adds a new SweepSheet source file.")
+        stale_state = board.state()
+        require(
+            stale_state["steward"]["fresh"] is False
+            and stale_state["steward"]["stale_items"] == 1,
+            f"edited ticket must make exactly one row stale: {stale_state['steward']}",
+        )
+        stale_by_id = {row["id"]: row for row in stale_state["all"]}
+        require(
+            stale_by_id[id_sweep]["steward"]["fresh"] is False
+            and stale_by_id[id_sort]["steward"]["fresh"] is True,
+            "per-row freshness must follow the edited ticket only",
+        )
+        # A stale staffing recommendation is never used: cue scoring answers.
+        require(
+            stale_by_id[id_sweep]["dispatch_resolved"].get("rationale") is None,
+            f"stale catalog staffing leaked: {stale_by_id[id_sweep]['dispatch_resolved']}",
+        )
+        answers[id_sweep] = {**answers[id_sweep],
+                             "paths": ["app/Sources/Roster/SweepSheet.swift"]}
+        untouched_before = {i: rows[i]["updated_at"] for i in all_ids if i != id_sweep}
+        calls.clear()
+        reread = run(items=[id_sweep])
+        require(
+            [c.get("id") for c in calls if c["kind"] == "intake"] == [id_sweep],
+            f"only the edited ticket may be read again: {calls}",
+        )
+        require(
+            reread["intake"]["written"] == 1 and reread["board"]["reviewed"] is True
+            and reread["fresh"] is True,
+            f"an intake that leaves every ticket current runs the board pass: {reread}",
+        )
+        rows = board.catalog()["items"]
+        require(
+            rows[id_sweep]["footprint"]
+            == {"paths": ["app/Sources/Roster/SweepSheet.swift"],
+                "shared_surfaces": [PBXPROJ]},
+            f"re-read ticket footprint: {rows[id_sweep]['footprint']}",
+        )
+        require(
+            all(rows[i]["updated_at"] == stamp for i, stamp in untouched_before.items()),
+            "unchanged tickets were rewritten",
+        )
+        require(board.state()["steward"]["fresh"] is True, "Rust disagrees after re-read")
+
+        # --- Superseded: the ticket changes while the model is thinking -----
+        board.manna("update", id_schema, "--description", "Edits db/schema.sql only.")
+
+        def edit_mid_flight() -> None:
+            board.manna("update", id_schema, "--description",
+                        "Edits db/schema.sql; a later rewrite of this ticket.")
+
+        on_intake[id_schema] = edit_mid_flight
+        calls.clear()
+        raced = run(items=[id_schema])
+        on_intake.clear()
+        require(
+            raced["intake"]["superseded"] == 1 and raced["intake"]["written"] == 0,
+            f"an answer about replaced text must be dropped: {raced}",
+        )
+        current = next(r for r in steward.load_board_issues(repo) if r["id"] == id_schema)
+        require(
+            board.catalog()["items"][id_schema]["content_hash"]
+            != steward.item_content_hash(current),
+            "superseded answer landed under the new text's hash",
+        )
+        settled = run()
+        require(settled["fresh"] is True, f"follow-up run must settle the board: {settled}")
+
+        # --- The board lock is the one manna-core takes ----------------------
+        # While the writer is inside its read-modify-write, a second handle
+        # on `.manna/board.lock` cannot take the lock: the catalog is written
+        # under the same flock every issue mutation in manna-core holds.
+        held_during_write: list[bool] = []
+
+        def probe(_catalog: dict, _issues: list) -> None:
+            fd = os.open(repo / ".manna" / "board.lock", os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held_during_write.append(True)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                held_during_write.append(False)
+            finally:
+                os.close(fd)
+
+        steward.update_catalog(repo, probe)
+        require(held_during_write == [True],
+                "catalog writer must hold .manna/board.lock while it writes")
+        fd = os.open(repo / ".manna" / "board.lock", os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after the write
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+        # --- Closed and deleted tickets leave the catalog ---------------------
+        board.manna("done", id_tests)
+        calls.clear()
+        pruned = run()
+        require(
+            id_tests not in board.catalog()["items"],
+            f"a done ticket must be pruned from the catalog: {pruned}",
+        )
+        require(
+            [c["kind"] for c in calls] == [] and pruned["fresh"] is True,
+            f"closing a ticket must not cost a model call: {calls} {pruned}",
+        )
+
+        # --- `manna sync` receipt (Rust gate) ---------------------------------
+        sync = board.manna("sync")
+        require(
+            sync["steward"] == {"ran": False, "warm": True,
+                                "catalog": ".manna/steward.json",
+                                "gitignore_updated": False},
+            f"warm sync receipt: {sync.get('steward')}",
+        )
+        board.manna("update", id_driver, "--description", "Sequences accounts, lane by lane.")
+        sync = board.manna("sync")
+        require(
+            sync["steward"]["ran"] is False
+            and sync["steward"]["skipped"] == "ai_disabled_or_unconfigured"
+            and sync["steward"]["stale_items"] == 1,
+            f"sync with AI off must say so and count the stale row: {sync['steward']}",
+        )
+
+
+def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
+    """A board whose `.gitignore` predates the catalog ignores it under
+    `.manna/*`. `manna sync` writes the allowlist rule."""
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        board = Board(Path(tmp_raw))
+        gitignore = board.repo / ".gitignore"
+        gitignore.write_text(
+            "# agent-do workflow: .manna and .handoff are durable state\n"
+            "!.manna/\n.manna/*\n!.manna/issues.jsonl\n!.manna/sessions.jsonl\n"
+            "!.manna/board.yaml\n!.manna/workflow.yaml\n!.manna/handoff-order.yaml\n"
+            "!.manna/federation.yaml\n!.manna/drift.yaml\n!.manna/coordinators.json\n"
+            "!.manna/managed.json\n!.manna/lifecycle.jsonl\n.manna/board.lock\n"
+            ".manna/transactions/\n!.handoff/\n!.handoff/**\n"
+        )
+
+        def ignored() -> bool:
+            return subprocess.run(
+                ["git", "check-ignore", "--no-index", "-q", steward.CATALOG_REL],
+                cwd=board.repo,
+            ).returncode == 0
+
+        require(ignored(), "fixture board must start out ignoring the catalog")
+        board.create("Add a thing", "Does a thing.")
+        sync = board.manna("sync")
+        require(
+            sync["steward"].get("gitignore_updated") is True,
+            f"sync must report the allowlist write: {sync['steward']}",
+        )
+        require(
+            "!.manna/steward.json" in gitignore.read_text().splitlines() and not ignored(),
+            "sync did not allowlist .manna/steward.json",
+        )
+        again = board.manna("sync")
+        require(again["steward"].get("gitignore_updated") is False, "allowlist not idempotent")
+
+    # A freshly scaffolded ignore block carries the rule from the start.
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        root = Path(tmp_raw)
+        subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+        (root / ".gitignore").write_text(".manna/\n")
+        manna_bin = ROOT / "tools" / "agent-manna" / "agent-manna"
+        base = os.environ.copy()
+        base.update({
+            "AGENT_DO_HOME": str(root / "home"),
+            "AGENT_DO_MANNA_AI": "0",
+            "MANNA_SESSION_ID": "ses_steward_scaffold",
+            "MANNA_SESSION_TOKEN": "steward-scaffold-token-0123456789abcdef0123456789",
+        })
+        for var in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID", "CLAUDE_SESSION_ID",
+                    "CLAUDE_AGENT_ID", "CLAUDE_CODE_SESSION_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID"):
+            base.pop(var, None)
+        subprocess.run([str(manna_bin), "init"], cwd=root, env=base, check=True,
+                       capture_output=True, text=True)
+        require(
+            "!.manna/steward.json" in (root / ".gitignore").read_text().splitlines(),
+            "scaffolded .gitignore block is missing the steward allowlist rule",
+        )
+
+
+def main() -> None:
+    test_shared_surfaces_inference()
+    test_design_first_and_driver_signals()
+    test_deterministic_rows_and_staffing_records()
+    test_design_first_floor_reads_the_ticket_not_the_handoff()
+    test_canonical_bytes_match_rust_fixture()
+    test_prompts_are_project_agnostic()
+    test_pipeline_end_to_end()
+    test_sync_allowlists_catalog_on_an_ignoring_board()
+    print("manna steward catalog, intake, board steward & Rust parity tests passed")
+
+
+if __name__ == "__main__":
+    main()

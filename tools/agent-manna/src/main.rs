@@ -31,17 +31,18 @@ use manna_core::reconcile::{
     prompt_pointer, Finding, FindingKind, LintFinding,
 };
 use manna_core::staffing::{
-    load_classification_cache, load_staffing_policy, maybe_spawn_background_classifier,
-    CreateDispatchArgs, DispatchSpec, ResolvedDispatch, UpdateDispatchArgs,
+    load_classification_cache, load_staffing_policy, CreateDispatchArgs, DispatchSpec,
+    ResolvedDispatch, UpdateDispatchArgs,
 };
 use manna_core::state::{
     derive_board_state, direct_coord_program, StateOptions, DEFAULT_DECISION_MARKERS,
 };
+use manna_core::steward;
 use manna_core::store::MannaStore;
 use manna_core::track::{is_paired, pairable, track_children, track_close_refusal, TrackChildren};
 use manna_core::workflow::{
     adopt_handoff, attach_handoff, canonical_handoff_path, create_paired_issue,
-    delete_paired_issue, detach_handoff, find_orphan_handoffs, handoff_manna_id, handoff_order_ids,
+    delete_paired_issue, detach_handoff, ensure_steward_catalog_visible, find_orphan_handoffs, handoff_manna_id, handoff_order_ids,
     handoff_presentation_drift, initialize_workflow, load_workflow_for_board, migrate_legacy_board,
     rebind_handoff_metadata, recover_legacy_migration, recover_pair_transactions,
     regenerate_handoff, runtime_session_identity, runtime_session_label, seal_handoff,
@@ -784,6 +785,11 @@ struct HandoffSyncData {
     ordered_items: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     held_claimed: Vec<String>,
+    /// Receipt of the steward catalog pass `sync` ran (`.manna/steward.json`):
+    /// what was taken in, what the whole-board Steward wrote, or why nothing
+    /// ran. Present only on `manna sync`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    steward: Option<serde_json::Value>,
 }
 
 impl From<HandoffSyncResult> for HandoffSyncData {
@@ -793,6 +799,7 @@ impl From<HandoffSyncResult> for HandoffSyncData {
             renamed: result.renamed,
             ordered_items: result.ordered_items,
             held_claimed: result.held_claimed,
+            steward: None,
         }
     }
 }
@@ -1773,7 +1780,7 @@ fn cmd_create(request: CreateRequest) -> ! {
         }
     }
 
-    maybe_spawn_background_classifier(Path::new("."));
+    steward::spawn_item_intake(Path::new("."), &issue);
     output_with_exit(CreateData::new(issue), json, EXIT_SUCCESS);
 }
 
@@ -1953,7 +1960,6 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
         ));
     }
 
-    maybe_spawn_background_classifier(Path::new("."));
     output_success(DoneData {
         completed: IssueData::new(completed.issue),
         released: completed.released,
@@ -2057,7 +2063,29 @@ fn cmd_sync() -> ! {
         Ok(result) => result,
         Err(error) => output_error(&error, EXIT_USER_ERROR),
     };
-    output_success(HandoffSyncData::from(result));
+    // Sync is the command that makes the tracked catalog current: every row
+    // whose text changed is taken in, then the whole-board Steward runs. It
+    // waits, so the catalog is on disk and committable when sync returns. A
+    // catalog pass that cannot run is reported in the receipt and never fails
+    // the presentation sync that already landed.
+    let mut data = HandoffSyncData::from(result);
+    let visibility = ensure_steward_catalog_visible(Path::new("."));
+    let mut receipt = match store.load_issues() {
+        Ok(issues) => steward::run_board_intake(Path::new("."), &issues),
+        Err(error) => serde_json::json!({"ran": false, "error": error.to_string()}),
+    };
+    if let Some(fields) = receipt.as_object_mut() {
+        match visibility {
+            Ok(updated) => {
+                fields.insert("gitignore_updated".to_string(), updated.into());
+            }
+            Err(error) => {
+                fields.insert("gitignore_error".to_string(), error.into());
+            }
+        }
+    }
+    data.steward = Some(receipt);
+    output_success(data);
 }
 
 fn cmd_abandon(id: String) -> ! {
@@ -2123,6 +2151,8 @@ fn cmd_handoff_seal(id: String) -> ! {
         Ok(issue) => issue,
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     };
+    // A new seal is new work-order text: the row's catalog entry is stale.
+    steward::spawn_item_intake(Path::new("."), &sealed);
     output_success(IssueData::new(sealed));
 }
 
@@ -2211,12 +2241,15 @@ fn cmd_handoff_attach(id: String) -> ! {
         attach_handoff(Path::new("."), &store, config, &issue, &issue, None)
     };
     match attached {
-        Ok(attached) => output_success(HandoffAttachData {
-            changed: true,
-            adopted,
-            age: (&attached).into(),
-            issue: attached,
-        }),
+        Ok(attached) => {
+            steward::spawn_item_intake(Path::new("."), &attached);
+            output_success(HandoffAttachData {
+                changed: true,
+                adopted,
+                age: (&attached).into(),
+                issue: attached,
+            })
+        }
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     }
 }
@@ -2238,7 +2271,6 @@ fn cmd_block(id: String, blocker_id: String) -> ! {
         Err(error) => handle_manna_error(error),
     };
 
-    maybe_spawn_background_classifier(Path::new("."));
     output_success(IssueData::new(issue));
 }
 
@@ -2259,7 +2291,6 @@ fn cmd_unblock(id: String, blocker_id: String) -> ! {
         Err(error) => handle_manna_error(error),
     };
 
-    maybe_spawn_background_classifier(Path::new("."));
     output_success(IssueData::new(issue));
 }
 
@@ -2307,7 +2338,6 @@ fn cmd_list(
         .map(|marker| marker.to_string())
         .collect::<Vec<_>>();
     let staffing_cache = load_classification_cache(Path::new("."));
-    let mut staffing_cache_miss = false;
     let summaries: Vec<IssueSummary> = issues
         .iter()
         .filter(|i| filter.as_ref().is_none_or(|f| &i.status == f))
@@ -2320,13 +2350,6 @@ fn cmd_list(
         .map(|i| {
             let dispatch_resolved =
                 staffing.resolve_on_board_cached(i, &issues, &markers, Some(&staffing_cache));
-            if dispatch_resolved.is_some()
-                && i.dispatch.is_none()
-                && dispatch_resolved.as_ref().and_then(|d| d.intent.as_deref()) != Some("operator")
-                && !staffing.has_cached_classification(i, &staffing_cache)
-            {
-                staffing_cache_miss = true;
-            }
             let i = i.clone();
             IssueSummary {
                 gate: (i.issue_type == IssueType::Dream).then(|| DREAM_INERT_MARKER.to_string()),
@@ -2342,10 +2365,6 @@ fn cmd_list(
             }
         })
         .collect();
-
-    if staffing_cache_miss {
-        maybe_spawn_background_classifier(Path::new("."));
-    }
 
     if json {
         output_success_json(IssueListData { issues: summaries });
@@ -2465,13 +2484,6 @@ fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) ->
             .collect::<Vec<_>>(),
         Some(&staffing_cache),
     );
-    if dispatch_resolved.is_some()
-        && issue.dispatch.is_none()
-        && dispatch_resolved.as_ref().and_then(|d| d.intent.as_deref()) != Some("operator")
-        && !staffing_policy.has_cached_classification(&issue, &staffing_cache)
-    {
-        maybe_spawn_background_classifier(Path::new("."));
-    }
     let snapshot = manna_core::reports::ReportSnapshot::load(Path::new("."));
     let reports = manna_core::reports::summary(&snapshot, &issue);
     let report_detail = if report {
@@ -2743,7 +2755,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
         .dispatch
         .as_ref()
         .map(|spec| load_staffing_policy().resolve(spec));
-    maybe_spawn_background_classifier(Path::new("."));
+    steward::spawn_item_intake(Path::new("."), &updated);
     output_with_exit(
         UpdateData {
             issue: updated,

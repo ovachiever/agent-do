@@ -13,6 +13,7 @@ All data is stored in `.manna/` directory:
 - `.manna/workflow.yaml` - Strict workflow version and canonical handoff root
 - `.manna/federation.yaml` - Required tracked board identity and optional outbound cross-board relations
 - `.manna/federation-archive/*.yaml` - Tracked manifests retired by an intentional project fork
+- `.manna/steward.json` - Tracked steward catalog (`steward-catalog/2`): per-ticket intake records and the whole-board Steward pass
 - `.manna/transactions/` - Ignored write-ahead journal for interrupted pair changes
 - `.manna/transactions/legacy-board-migration.yaml` - Authenticated whole-board admission journal, present only while migration is pending
 - `.manna/transactions/federation.yaml` - Authenticated federation mutation journal, present only while a write is pending
@@ -316,11 +317,12 @@ Version 3 (`tools/agent-manna/staffing.yaml`) replaces project-specific keyword
 lists with seven project-agnostic cognitive roles (`engineering` and
 `verification` on Codex; `product_ux`, `architecture`, and `editorial` on
 Claude; `surface_and_sweep` and `corpus_synthesis` on Antigravity) with
-`defaults.intent: engineering`. Content-hashed classifications written by
-`tools/agent-manna/serve/staffing_classify.py` (`effort: low` rationale-first
-deduction under `$AGENT_DO_HOME/manna/staffing-cache/<board-hash>.json`) take
-precedence over `match_any` cue scoring whenever the entry's hash matches the
-active rubric (`staffing-rubric/3`) and issue content (`staffing-item/1`).
+`defaults.intent: engineering`. The staffing recommendation the per-ticket
+intake wrote into the git-tracked steward catalog (`.manna/steward.json`,
+`items.<id>.staffing`; see "steward.json" below) takes precedence over
+`match_any` cue scoring whenever the catalog row's `content_hash` matches the
+ticket as it is now and its `intent` exists in the reader's policy. A row
+describing older text supplies nothing and cue scoring answers.
 
 On `show --json`, `list --json`, and `state --json`, un-annotated unfinished
 items and paired claimable tracks receive recommendations only when a valid
@@ -604,6 +606,119 @@ the board unchanged and an unmanaged board never has them.
   intent with `issue_id: board` (a grant or revocation) holds every managed
   item and every grant change until the operator runs `managed recover
   board`.
+
+## steward.json
+
+`.manna/steward.json` is the git-tracked steward catalog (`schema:
+steward-catalog/2`): what each open row is, and how the board hangs
+together. It travels through Git beside `issues.jsonl` and never changes a
+row in that file (rows and pair-journal digests stay byte-compatible).
+
+```json
+{
+  "schema": "steward-catalog/2",
+  "board": {
+    "hash": "<16 hex>",
+    "updated_at": "<ISO8601 UTC>",
+    "model": "<provider/model>",
+    "circuits": [{"id": "kebab-id", "label": "2-4 words", "summary": "one sentence"}],
+    "missing_blockers": [{"id": "mn-a", "blocked_by": "mn-b", "rationale": "one sentence"}],
+    "findings": [{"kind": "duplicate|stale_or_shipped|bad_blocker|park_as_dream",
+                  "severity": "warn|info", "ids": ["mn-a"], "summary": "one sentence"}]
+  },
+  "items": {
+    "mn-xxxxxx": {
+      "content_hash": "<16 hex>",
+      "work_kind": "dream|track|build|verify|check|maintenance|serial_driver",
+      "display_title": "clean human title, no [TAG] clutter",
+      "summary": "one plain-English sentence of scope",
+      "priority": "p0|p1|p2|p3",
+      "circuit": "kebab-id or empty",
+      "footprint": {"paths": ["..."], "shared_surfaces": ["..."]},
+      "readiness": "ready|needs_spec",
+      "staffing": {"intent": "...", "actor": "builder|reviewer|operator",
+                   "runtime": "...", "tier": "...", "level": "...", "rationale": "..."},
+      "findings": [{"kind": "park_as_dream", "severity": "warn", "summary": "..."}],
+      "model": "<provider/model or null>",
+      "updated_at": "<ISO8601 UTC>"
+    }
+  }
+}
+```
+
+The file has one canonical form (keys sorted, two-space indent, UTF-8, one
+trailing newline) that both writers emit, so a rewrite diffs only where a
+fact changed. Rows exist for open rows only; a done or deleted ticket's row
+is pruned on the next write.
+
+**Hashes.** `content_hash` is the first 16 hex characters of SHA-256 over
+`steward-item/2`, the row's id, type, trimmed title, trimmed description, and
+handoff digest, joined by NUL. A catalog row whose hash differs from its
+ticket is stale: it stays visible, is marked `fresh: false`, and never
+supplies staffing. `board.hash` covers every row that is not a dream,
+whatever its status, by id, type, track, and content hash. Claims, closes,
+and blocker edits leave it alone; adding, removing, rewriting, or re-tracking
+a ticket changes it.
+
+**Footprint.** `paths` are the files or narrow module directories a builder
+will edit or create, checked against `git ls-files` (a path not tracked yet
+is kept when its parent directory is tracked). `shared_surfaces` are files or
+directories many tickets contend on without naming them. Two are inferred
+without the model: a new source file of a project-indexed language adds the
+project index (`*.xcodeproj/project.pbxproj`) of the project that contains
+it, and a path inside a migrations directory or a schema file adds the
+migrations directory.
+
+**Structural overrides.** What a ticket states outright holds whatever the
+model answered: a decision marker or `field check:` title is `work_kind:
+check` staffed to `operator` with an empty footprint; a `[DRIVER]` title tag
+is `serial_driver`; a dispatchable track stays `track`; and a title or
+description that tells the reader to design first or not to build yet
+(outside quotations and code spans) is `readiness: needs_spec` with a
+`park_as_dream` finding quoting the phrase. The same wording inside a
+handoff is the model's to judge: a handoff also describes and reports, and a
+phrase match there cannot tell an instruction from a mention. Dreams and umbrella tracks get the row their type implies with no
+model call.
+
+**Writer.** `tools/agent-manna/serve/steward.py` (the `fast` model role,
+`effort: low`) is the only writer, and holds `.manna/board.lock`, the lock
+every issue mutation takes, for each read-modify-write. Model calls happen
+outside the lock; under the lock each answer is re-checked against the
+ticket, and one about text that changed meanwhile is dropped. It never
+overwrites a catalog it cannot read (a merge conflict, another schema).
+
+- **Per-ticket intake** runs detached after `create`, `update`, `handoff
+  seal`, and `handoff attach` for that ticket, when its catalog row is
+  missing or stale. It reads the title, the description, the whole handoff
+  (no truncation), and the full `git ls-files` listing. When that leaves
+  every ticket current, the whole-board pass follows.
+- **Whole-board Steward** runs on `manna sync`, which first reads every
+  stale ticket and waits for the result. It reads one compact structured
+  record per active item (the intake's `display_title`, `summary`,
+  `work_kind`, `readiness`, `priority`, and footprint) and curates
+  `circuits`, `missing_blockers`, and `findings`.
+
+`sync` reports the pass under `steward` (`ran`, `intake`, `board`, `fresh`,
+or `warm` / `skipped` with the reason, plus `gitignore_updated`), and adds
+`!.manna/steward.json` to a `.gitignore` that still hides the catalog. A
+pass that cannot run never fails the sync. Reading (`state`, `list`, `show`)
+never starts the intake: only a write command changes this tracked file.
+The intake is off when `AGENT_DO_AI`, `AGENT_DO_MANNA_AI`, or
+`AGENT_DO_SERVE_AI` is `0|false|no|off|never|disabled`, or when no provider
+credential is present.
+
+**Reader.** `manna state --json` emits top-level `steward` (`schema`,
+`catalog`, `present`, `fresh`, `error`, `updated_at`, `model`, `stale_items`,
+`invalid_items`, `circuits` with live `open` counts, `missing_blockers`,
+`findings`) and a per-row `steward` object (`circuit`, `circuit_label`,
+`touch_paths` = `paths` then `shared_surfaces`, `work_kind`, `display_title`,
+`summary`, `priority`, `footprint`, `readiness`, `fresh`). Missing blockers
+and findings are filtered against the live board on every read: an applied
+blocker, a closed ticket, or a removed edge disappears at once. A row that
+does not parse is skipped and named in `invalid_items`; a file that is not
+this schema is reported in `error` and supplies nothing. `manna lint`
+reports an existing catalog that is not in the Git index as
+`workflow_tracking`.
 
 ## drift.yaml
 

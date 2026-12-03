@@ -5121,7 +5121,7 @@ tools:
       accept: 'Coordinator records one required check for the submission it reviewed at an explicitly pinned integration target; a submission or attempt that moved since the look is refused under the lock: accept <id> --check <name> --target <ref> --evidence <text> --submission <sub-id> --attempt <n> [--repin]'
       assess: 'Read-only closure assessment: target revision and kind, trailer evidence by relation, outstanding acceptance, incomplete transactions, authority, exact next action, and an assessment token (assess:v2 when closable, blocked:v2 otherwise) that done recomputes under the lock: assess <id> [--target <ref>] [--deployed <sha>]'
       order: Move a paired item to a dense one-based handoff priority and synchronize generated presentation
-      sync: Derive numbered handoff filenames, blocker launch gates, and the README index from board state
+      sync: Derive numbered handoff filenames, blocker launch gates, and the README index from board state, then bring the git-tracked steward catalog (.manna/steward.json) current and wait for it (per-ticket intake of every stale ticket, then the whole-board Steward); the receipt is the steward field
       abandon: Release a claimed issue back to open
       handoff: 'Seal and bind an intentional canonical handoff edit (handoff seal <id>); give an existing track its dispatch work order idempotently, adopting a document already at the canonical path (handoff attach <track-id>)'
       federation: Initialize, inspect, or explicitly fork a portable Manna federation identity
@@ -5268,6 +5268,7 @@ tools:
         - polymorphic
         sync:
         - composite
+        - long_running
         reconcile:
         - polymorphic
         serve:

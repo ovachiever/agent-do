@@ -16,7 +16,6 @@ use std::str::FromStr;
 use clap::Args;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::issue::{Issue, IssueStatus, IssueType};
 
@@ -1207,30 +1206,11 @@ impl StaffingPolicy {
         dispatch.map(|spec| self.resolve(spec))
     }
 
-    pub fn rubric_hash(&self) -> String {
-        let mut parts = Vec::with_capacity(self.intents.0.len() + 1);
-        parts.push("staffing-rubric/3".to_string());
-        for (name, cfg) in &self.intents.0 {
-            let desc = cfg.description.as_deref().unwrap_or("").trim();
-            parts.push(format!("{name}\x1f{desc}"));
-        }
-        let mut hasher = Sha256::new();
-        hasher.update(parts.join("\0").as_bytes());
-        format!("{:x}", hasher.finalize())[..16].to_string()
-    }
-
+    /// The hash a catalog staffing recommendation must carry to be used:
+    /// the steward catalog's per-row content hash. A recommendation made
+    /// for older text is ignored and cue scoring answers instead.
     pub fn issue_classification_hash(&self, issue: &Issue) -> String {
-        let rubric = self.rubric_hash();
-        let title = issue.title.trim();
-        let desc = issue.description.as_deref().unwrap_or("").trim();
-        let handoff = issue.handoff_digest.as_deref().unwrap_or("").trim();
-        let material = format!(
-            "staffing-item/1\0{rubric}\0{}\0{title}\0{desc}\0{handoff}",
-            issue.id
-        );
-        let mut hasher = Sha256::new();
-        hasher.update(material.as_bytes());
-        format!("{:x}", hasher.finalize())[..16].to_string()
+        crate::steward::item_content_hash(issue)
     }
 
     /// Shared read-time policy for show/list/state. State already derives the
@@ -1404,54 +1384,48 @@ fn builtin_intent_runtime(intent: &str) -> Option<DispatchRuntime> {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// One row's staffing recommendation from `.manna/steward.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaffingClassificationEntry {
-    #[serde(default)]
     pub hash: String,
-    #[serde(default)]
     pub intent: String,
-    #[serde(default)]
     pub rationale: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-struct StaffingClassificationFile {
-    #[serde(default)]
-    items: HashMap<String, StaffingClassificationEntry>,
-}
-
+/// Staffing recommendations read from the git-tracked steward catalog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StaffingClassificationCache {
     pub items: HashMap<String, StaffingClassificationEntry>,
 }
 
-pub fn board_cache_hash(root: &Path) -> String {
-    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let mut hasher = Sha256::new();
-    hasher.update(canonical.to_string_lossy().as_bytes());
-    format!("{:x}", hasher.finalize())[..16].to_string()
+impl StaffingClassificationCache {
+    pub fn from_catalog(catalog: Option<&crate::steward::StewardCatalog>) -> Self {
+        let Some(catalog) = catalog else {
+            return StaffingClassificationCache::default();
+        };
+        let items = catalog
+            .items
+            .iter()
+            .filter_map(|(id, item)| {
+                let staffing = item.staffing.as_ref()?;
+                (!staffing.intent.trim().is_empty()).then(|| {
+                    (
+                        id.clone(),
+                        StaffingClassificationEntry {
+                            hash: item.content_hash.clone(),
+                            intent: staffing.intent.clone(),
+                            rationale: staffing.rationale.clone(),
+                        },
+                    )
+                })
+            })
+            .collect();
+        StaffingClassificationCache { items }
+    }
 }
 
 pub fn load_classification_cache(root: &Path) -> StaffingClassificationCache {
-    let Some(home) = agent_do_home() else {
-        return StaffingClassificationCache::default();
-    };
-    load_classification_cache_at(&home, root)
-}
-
-pub fn load_classification_cache_at(home: &Path, root: &Path) -> StaffingClassificationCache {
-    let path = home
-        .join("manna")
-        .join("staffing-cache")
-        .join(format!("{}.json", board_cache_hash(root)));
-    let Ok(text) = fs::read_to_string(path) else {
-        return StaffingClassificationCache::default();
-    };
-    serde_json::from_str::<StaffingClassificationFile>(&text)
-        .map(|parsed| StaffingClassificationCache {
-            items: parsed.items,
-        })
-        .unwrap_or_default()
+    StaffingClassificationCache::from_catalog(crate::steward::load_catalog(root).catalog())
 }
 
 impl StaffingPolicy {
@@ -1469,64 +1443,6 @@ impl StaffingPolicy {
         let cached_intent = entry.intent.trim().to_ascii_lowercase();
         cached_intent == "operator" || self.intents.get(&cached_intent).is_some()
     }
-}
-
-pub fn maybe_spawn_background_classifier(root: &Path) {
-    let disabled = ["0", "false", "no", "off", "never", "disabled"];
-    for flag in ["AGENT_DO_AI", "AGENT_DO_MANNA_AI", "AGENT_DO_SERVE_AI"] {
-        if let Ok(val) = std::env::var(flag) {
-            if disabled.contains(&val.trim().to_ascii_lowercase().as_str()) {
-                return;
-            }
-        }
-    }
-    let has_cred = [
-        "OPENROUTER_API_KEY",
-        "GOOGLE_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "OPENAI_API_KEY",
-    ]
-    .iter()
-    .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
-    if !has_cred {
-        return;
-    }
-    let python = std::env::var("AGENT_DO_PYTHON")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            let pin = agent_do_home()?.join("python-path");
-            fs::read_to_string(pin)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
-    let Some(python_bin) = python else {
-        return;
-    };
-    if !Path::new(&python_bin).is_file() {
-        return;
-    }
-    let Some(script) = std::env::current_exe().ok().and_then(|exe| {
-        for ancestor in exe.ancestors().skip(1).take(4) {
-            let candidate = ancestor.join("serve").join("staffing_classify.py");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-        None
-    }) else {
-        return;
-    };
-    let _ = std::process::Command::new(python_bin)
-        .arg(script)
-        .arg("--board")
-        .arg(root)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
 }
 
 fn matches_cue(text: &str, cue: &str) -> bool {
@@ -1931,9 +1847,13 @@ runtimes:
     }
 
     #[test]
-    fn v3_cached_classification_overrides_cues_and_invalidates_on_rubric_or_text_change() {
-        let home = TempDir::new().unwrap();
+    fn catalog_staffing_overrides_cues_and_invalidates_on_text_change() {
+        use crate::steward::{
+            catalog_path, CatalogItem, CatalogStaffing, Footprint, Priority, Readiness,
+            StewardCatalog, WorkKind,
+        };
         let board = TempDir::new().unwrap();
+        fs::create_dir_all(board.path().join(".manna")).unwrap();
         let cfg = policy(
             r#"
 version: 3
@@ -1954,7 +1874,7 @@ intents:
         .unwrap();
         issue.description = Some("Governing design: HOLY-GHOST-MASTER-PRODUCT-DESIGN.".into());
 
-        // Without cache, substring cue "design:" would pick fast_code_ui.
+        // Without a catalog row, substring cue "design:" would pick fast_code_ui.
         assert_eq!(
             cfg.resolve_issue(&issue, false, false)
                 .unwrap()
@@ -1962,29 +1882,44 @@ intents:
                 .as_deref(),
             Some("fast_code_ui")
         );
+        assert!(load_classification_cache(board.path()).items.is_empty());
 
-        // Write matching content-hashed classification cache entry.
-        let cache_dir = home.path().join("manna").join("staffing-cache");
-        fs::create_dir_all(&cache_dir).unwrap();
-        let cache_file = cache_dir.join(format!("{}.json", board_cache_hash(board.path())));
-        let expected_hash = cfg.issue_classification_hash(&issue);
+        // Write the git-tracked catalog row the intake would write.
+        let mut catalog = StewardCatalog::empty();
+        catalog.items.insert(
+            issue.id.clone(),
+            CatalogItem {
+                content_hash: cfg.issue_classification_hash(&issue),
+                work_kind: WorkKind::Build,
+                display_title: "Prove native control".into(),
+                summary: "Proves native harness control.".into(),
+                priority: Priority::P1,
+                circuit: String::new(),
+                footprint: Footprint::default(),
+                readiness: Readiness::Ready,
+                staffing: Some(CatalogStaffing {
+                    intent: "systems_math".into(),
+                    actor: Some("builder".into()),
+                    runtime: Some("codex".into()),
+                    tier: Some("flagship".into()),
+                    level: Some("high".into()),
+                    rationale: Some(
+                        "Probes native harness runtime and follow-up invariants.".into(),
+                    ),
+                }),
+                findings: Vec::new(),
+                model: None,
+                updated_at: None,
+            },
+        );
         fs::write(
-            &cache_file,
-            serde_json::json!({
-                "version": 1,
-                "items": {
-                    "mn-523f53": {
-                        "hash": expected_hash,
-                        "intent": "systems_math",
-                        "rationale": "Probes native harness runtime and follow-up invariants."
-                    }
-                }
-            })
-            .to_string(),
+            catalog_path(board.path()),
+            catalog.to_canonical_json().unwrap(),
         )
         .unwrap();
 
-        let loaded = load_classification_cache_at(home.path(), board.path());
+        let loaded = load_classification_cache(board.path());
+        assert!(cfg.has_cached_classification(&issue, &loaded));
         let resolved = cfg
             .resolve_issue_cached(&issue, false, false, Some(&loaded))
             .unwrap();
@@ -2001,6 +1936,7 @@ intents:
 
         // Mutating the issue title invalidates the content hash cleanly.
         issue.title.push_str(" (revised)");
+        assert!(!cfg.has_cached_classification(&issue, &loaded));
         let after_edit = cfg
             .resolve_issue_cached(&issue, false, false, Some(&loaded))
             .unwrap();
