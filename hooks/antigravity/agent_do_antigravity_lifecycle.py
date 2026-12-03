@@ -1053,6 +1053,8 @@ def authorize_holy_fallback(
     """Decide whether an unbound hook event may still update Holy's verified pane (mn-b718c3)."""
     if not CONVERSATION_UUID.fullmatch(conversation):
         return False, "conversationId is not a UUID"
+    # Only legacy records use conflict fallback. New subagent refusals never
+    # enter it and must not publish parent pane state.
     if bind_state == "conflict":
         binding, why = read_host_binding(home, pane.agy_pid)
         if binding is None:

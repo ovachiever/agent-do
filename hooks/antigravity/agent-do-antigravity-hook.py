@@ -10,28 +10,12 @@ What it does, in order:
 
 1. Binds the conversation. The payload's `conversationId` goes unchanged to
    `manna identity --bind-hook antigravity`, which records it against the
-   `agy` process above this hook. From then on every `agent-do manna` and
-   `agent-do coord` call made under that process is that conversation, by
-   ancestry, and reads no identity from the environment. Every event binds
-   (an unchanged bind writes nothing): `agy` fires SessionStart for a new
-   conversation only, so a resumed one is first seen at PreInvocation.
-
-   Manna accepts the bind because this hook runs where `agy` runs its hooks:
-   in the `agy` process's own session. A command the agent runs is started
-   in a session of its own and is refused, so running this script as a tool
-   binds nothing. Manna also requires the process above to be the signed
-   Antigravity CLI holding that conversation's presence lock. One process
-   binds one conversation, the first its hooks name. When this hook is run
-   for any other conversation in the same process, Manna records the
-   conflict and gives nobody an identity beneath that process for as long
-   as it runs. That is what a subagent's first event does: a subagent runs
-   inside its parent's `agy` process, its commands cannot be told from the
-   parent's there, and so from that event on neither is identified until
-   the parent conversation is resumed in a process of its own. Any other
-   conversation the process's hooks come to name does the same. Delivering
-   that event to Manna is this hook's part in it, and it is why the hook is
-   registered for every event that comes before a command. A conversation
-   still bound to another running process is not taken a second time.
+   `agy` process above this hook. The first verified root binds that live
+   PID and start time. Other conversations' hooks are ignored without
+   overwriting or invalidating the root binding. Every command must carry
+   ANTIGRAVITY_CONVERSATION_ID matching the bound root; ancestry alone is
+   insufficient. Hook provenance, signed code and presence-lock checks
+   remain required. A conversation bound to another live process is refused.
 2. Registers coord presence the first time a process is bound to a
    conversation (and on every SessionStart), in projects that already use
    coord.
@@ -124,7 +108,7 @@ def reply_for(event: str) -> dict:
 
 def clear_list(root: Path) -> list[str]:
     """Variables a launcher clears (lib/launch-identity.json): the same ones
-    this hook withholds from the calls it backgrounds."""
+    this hook clears before supplying its verified root marker."""
     try:
         contract = json.loads((root / "lib" / "launch-identity.json").read_text(encoding="utf-8"))
         return [str(entry["name"]) for entry in contract["clear"]]
@@ -173,8 +157,8 @@ def bind(root: Path, raw: str) -> dict:
     refusal = {"error": message or done.stdout.strip() or done.stderr.strip() or f"manna exited {done.returncode}"}
     resolution = answer.get("resolution") if isinstance(answer, dict) else None
     if isinstance(resolution, dict) and isinstance(resolution.get("state"), str):
-        # Which refusal it was: `conflict` (a second conversation on this
-        # process, a subagent's included), `not-a-hook` (run as a command),
+        # Which refusal it was: `subagent` (a different conversation on this
+        # process), `conflict` (a legacy record awaiting a root hook), `not-a-hook` (run as a command),
         # `unavailable`, `payload`.
         refusal["state"] = resolution["state"]
     return refusal
@@ -214,14 +198,12 @@ def uses_coord(cwd: Path) -> bool:
     return (path / "agent-do" / "coord").is_dir()
 
 
-def child_env(root: Path, pane: object = None) -> dict[str, str]:
-    """This hook's environment without any session's identity in it.
+def child_env(root: Path, pane: object = None, *, conversation: str = "") -> dict[str, str]:
+    """Clear inherited identities, then supply the verified root marker.
 
-    The foreground call resolves the conversation by ancestry and needs none
-    of these. The backgrounded pulse call outlives this hook, loses that
-    ancestry, and must then find nothing to mistake for the session; the
-    runtime label is the one thing it is told, because it can no longer see
-    the agy process to work it out.
+    After a successful root bind, foreground calls receive that verified
+    conversation as the mandatory command marker. A detached pulse still
+    cannot resolve identity once its process ancestry is gone.
 
     A tmux pane is a claim like any other. `TMUX` and `TMUX_PANE` are passed
     on only for a pane the lifecycle module verified to be this session's
@@ -232,6 +214,8 @@ def child_env(root: Path, pane: object = None) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if key not in cleared}
     env["AGENT_DO_COORD_RUNTIME"] = RUNTIME
     env["MANNA_OPERATOR"] = "0"
+    if conversation:
+        env["ANTIGRAVITY_CONVERSATION_ID"] = conversation
     if pane is not None:
         env["TMUX"] = pane.tmux
         env["TMUX_PANE"] = pane.pane_id
@@ -299,14 +283,14 @@ def stopped_on_error(payload: dict) -> bool:
 
 
 def pulse(root: Path, event: str, conversation: str, cwd: Path, payload: dict, env: dict[str, str]) -> None:
-    """Forward the event to the pulse hook Claude and Codex already use.
+    """Record while the verified agy ancestry and root marker are still present.
 
-    That script checks the project for a coord store, bounds the write, and
-    backgrounds it, so this call returns at once.
+    Detaching before identity resolution loses the runtime witness. Keep this
+    bounded call in the hook, using Coord's normal pulse entry point.
     """
     name = PULSE_EVENTS.get(event)
-    script = root / "hooks" / "claude" / "agent-do-pulse-record.sh"
-    if name is None or not script.is_file():
+    coord = root / "tools" / "agent-coord"
+    if name is None or not coord.is_file():
         return
     if event == "Stop" and stopped_on_error(payload):
         name = "StopFailure"
@@ -322,7 +306,8 @@ def pulse(root: Path, event: str, conversation: str, cwd: Path, payload: dict, e
         forwarded["prompt"] = payload["lastUserInput"]
     try:
         subprocess.run(
-            ["bash", str(script)],
+            [str(coord), "pulse", "record", "--from-hook"],
+            cwd=str(cwd),
             input=json.dumps(forwarded),
             text=True,
             env=env,
@@ -382,7 +367,7 @@ def main() -> int:
                     pane, why = life.verify_pane(dict(os.environ), os.getpid())
                     record["pane"] = pane.pane_id if pane is not None else None
                     record["pane_check"] = why
-                env = child_env(root, pane)
+                env = child_env(root, pane, conversation=conversation)
                 if cwd is not None and uses_coord(cwd):
                     if changed or event == "SessionStart":
                         problem = touch(root, cwd, env)
@@ -397,7 +382,7 @@ def main() -> int:
                 # Holy's pane indicator is not an agent-do identity: keep Manna,
                 # coord and agent-do's own hooks strictly bound-only while
                 # letting a verified pane show its root conversation's state
-                # across subagent conflicts and in-place CLI upgrades (mn-b718c3).
+                # across legacy lockouts and in-place CLI upgrades (mn-b718c3).
                 if lifecycle_is_off():
                     record["lifecycle"] = "off"
                 else:

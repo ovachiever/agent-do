@@ -51,7 +51,7 @@ Version 2 replaces `launch-identity/1`, the first submission of `mn-9c9959`, whi
 |---|---|---|---|
 | Claude Code | `claude` | the hook payload's `session_id` | the environment: the session-start hook exports `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` from the payload, over anything inherited |
 | Codex | `codex` | the thread id | the environment: Codex exports `CODEX_THREAD_ID` to every shell |
-| Antigravity CLI | `agy` | the conversation the `agy` process is running | the process tree: the conversation is bound to the `agy` process, and calls beneath it resolve it by ancestry |
+| Antigravity CLI | `agy` | the conversation the `agy` process is running | the process tree plus a mandatory `ANTIGRAVITY_CONVERSATION_ID` match to the verified root binding |
 
 Manna derives the ownership proof the same way for all three: an HMAC of the runtime name and that opaque id under the machine-local key (`$AGENT_DO_HOME/manna/session-identity.key`). The board stores a label (`claude-…`, `codex-…`, `antigravity-…` plus the first sixteen alphanumerics of the id) and a digest of the proof. The label is for people. Only the proof holds a claim.
 
@@ -79,7 +79,7 @@ Manna derives the ownership proof the same way for all three: an HMAC of the run
 
 5. **Resume by the native id.** For Antigravity that is `agy --conversation <conversation id>`. The resumed process is new; it runs the same conversation; the label and proof are the same, so its claims are still its own.
 
-6. **Expect a session that starts a subagent to lose its identity.** One `agy` process is one agent-do session. From the first hook event of a second conversation in that process, a subagent's included, nobody beneath the process is identified until the first conversation is resumed in a process of its own (step 5). A worker that must keep its claims does not start subagents, and a launcher that sees `conflict` resumes the conversation. Why is in [One process, one conversation](#one-process-one-conversation).
+6. **Keep the root identity across subagents.** Subagent hooks leave the root binding intact. Manna and Coord require each command's conversation marker to match that root; missing or different markers refuse without changing parent state. See [One process, one root binding](#one-process-one-root-binding).
 
 A launcher that wants a scripted lane with a fixed identity sets `MANNA_SESSION_ID` and a secret `MANNA_SESSION_TOKEN` on purpose. That pair is a bearer credential under every runtime: whoever holds both is that session. It is on the `clear` list for exactly that reason. Beneath `agy`, coord names such a lane by its proof and not by `AGENT_DO_COORD_SESSION`; see [Manna and coord must agree on the contract](#manna-and-coord-must-agree-on-the-contract).
 
@@ -126,7 +126,7 @@ The hooks change when their checked-out source is exposed to installed wrappers;
 
 ## Antigravity in detail
 
-`agy` names its conversation to its hooks as `conversationId` on stdin ([hooks reference](https://antigravity.google/docs/hooks/)). The agent-do hook (`hooks/antigravity/agent-do-antigravity-hook.py`) hands that payload to `manna identity --bind-hook antigravity`, and Manna records the conversation against the `agy` process above the hook, by pid and start time, under `$AGENT_DO_HOME/manna/host-sessions/antigravity/` (mode 0600). Every later call beneath that process is that conversation. Coord asks Manna for it, so there is one owner of the binding.
+`agy` names its conversation to its hooks as `conversationId` on stdin ([hooks reference](https://antigravity.google/docs/hooks/)). The agent-do hook (`hooks/antigravity/agent-do-antigravity-hook.py`) hands that payload to `manna identity --bind-hook antigravity`, and Manna records the conversation against the `agy` process above the hook, by pid and start time, under `$AGENT_DO_HOME/manna/host-sessions/antigravity/` (mode 0600). Every later call beneath that process requires `ANTIGRAVITY_CONVERSATION_ID` to be present, normalized-valid and equal to that bound root. Coord asks Manna for it, so there is one owner of the binding.
 
 ### What a bind rests on
 
@@ -135,25 +135,22 @@ The hook nominates a conversation. Nothing it says is taken on trust. The conver
 1. **The caller is a hook.** `agy` starts a hook as a plain child in its own process session and starts every tool command as the leader of a new session. A process enters a session only by being forked into it, so nothing a tool command starts can share the `agy` process's session. A caller that does not share it is refused before its input is read. Running the bind, or the adapter, as a command binds nothing.
 2. **The process is the Antigravity CLI.** Any command can start a process named `agy`. The code the process runs must satisfy the Antigravity CLI's code-signing requirement (Developer ID, Google LLC, team `EQHXZ8M8AV`, identifier `cli`), and it must be the code the process is actually running: Manna reads the running code's directory hash from the kernel's record of that process, checks the file at its path against the requirement, and requires the two hashes to agree. macOS only; on another platform nothing binds.
 3. **That process is running that conversation.** Antigravity keeps a presence lock per conversation, `<state directory>/presence/<conversation id>.lock`, and the process running the conversation holds it open. Manna takes the named conversation only when the kernel's open-file table shows this very process holding that lock. A hook cannot name a conversation its own `agy` process is not running.
-4. **It is the only conversation the process's hooks have named.** See the next section.
+4. **It is the first verified root for this PID and start time.** Other conversation hooks cannot replace or invalidate it.
 5. **No other running process holds the conversation.** A conversation still bound to another running `agy` process is not taken a second time, however genuinely the second process runs it. A resume takes it once the earlier process has ended.
 
-What a hook names goes on the process's record before any of this is asked. A conversation that fails a check is on record as named and not taken: it identifies nobody, and its next hook event asks again.
+Failed nominations may retain pending diagnostics, but reserve no root identity. The first conversation passing all checks binds under the store lock.
 
 Where the Antigravity CLI keeps its state, and optionally a replacement code requirement, come from agent-do's own trust record, `$AGENT_DO_HOME/manna/host-runtimes.json`, written by `./install.sh --antigravity`. It lives beside the session identity key. Pointing agent-do at another home to change what is trusted changes every proof with it.
 
-### One process, one conversation
+### One process, one root binding
 
-The first conversation a process's hooks name is the only one that process can be. After that:
+The first verified root conversation binds the live `(agy pid, start time)`. A hook naming a different conversation returns `subagent` without changing the root binding, claims, presence, pulse or Holy pane. The root keeps running its normal hooks and commands. Subagent shells run unhindered.
 
-- **The same conversation again** changes nothing and checks nothing once it has been taken. Every hook event binds, so this is the common case.
-- **Any other conversation** never replaces the first, and nothing is asked about it. The process is marked conflicted, and from then on every identity question beneath it is refused, for the first conversation's commands as much as the second's, for as long as the process runs. To go on, end that `agy` process and resume the conversation in one of its own.
+Commands acquire the root Manna/Coord identity only when `ANTIGRAVITY_CONVERSATION_ID` is present, a valid UUID after whitespace normalization, and equals the bound root UUID (case-insensitive). Missing, empty, malformed and different markers refuse with exit 2. There is no fallback to bare PID ancestry. The verified hook supplies its root marker to its foreground lifecycle calls after clearing inherited identities.
 
-It makes no difference what the second conversation is, and agent-do does not ask. The case that was measured is a subagent, a conversation the process hosts beside the first: its hooks fire in the same `agy` process under its own `conversationId`, its commands are started by that same process, and a parent's command ran between two events of its own subagent (`agy` 1.5.9). Antigravity documents the CLI's subagents as parallel background work the primary agent delegates while the session goes on, and as open to new instructions afterwards (`@name …`) ([subagents](https://antigravity.google/docs/subagents), "Asynchronous execution model"). Nothing the kernel records about a command beneath that process says which of the two conversations asked for it. Whatever else makes a process's hooks name a second conversation (`/new`, `/resume`, a side question, a swarm; none of them run against the real CLI here) is treated the same, by the same reasoning: two conversations, one process.
+A legacy `conflict` record remains unavailable on reads until its root hook passes process and presence-lock verification again. New subagent events never create a conflict. Fresh runtime launches still clear the marker through `lib/launch-identity.json` and `launch-preflight/1`.
 
-`agy` puts the conversation id in `ANTIGRAVITY_CONVERSATION_ID` for every command and hook it runs, replacing whatever it inherited. agent-do never uses that variable to choose a session, because a command line can set it to anything. It only ever takes identity away: a command whose value names another conversation than the bound one is refused. A command that carries the bound conversation's id, or no id at all, has shown nothing, since either is one `env` away. That is why a hosted conversation cannot simply be refused by its marker and its host left alone: the second review of this work made a subagent's command its parent by removing the variable, and again by setting it to the parent's id.
-
-The cost: **a session that starts a subagent has no agent-do identity for the rest of that `agy` process.** Its claims stay its own, held by the same proof, and it acts on them again once resumed in a process of its own.
+This implements Erik's December 1 ruling for `mn-77b683`, superseding the November 17 lockout. It is runtime attribution within one user's account, not protection against hostile code deliberately setting a known root marker or reading the local key. It adds no command rewriting or per-command tokens.
 
 ### States
 
@@ -163,8 +160,8 @@ Visible in `agent-do manna identity --json` as `resolution.state` on a refusal (
 |---|---|---|---|
 | `bound` | the hook has bound the conversation this `agy` process runs | `antigravity-<16>` with its proof; `resolution.source: host`; a `host` block names the conversation and the `agy` pid | `session-<12>`, `runtime: antigravity`, anchored to the `agy` process |
 | `unbound` | `agy` is the nearest runtime and nothing is bound to it: no hook has run, or the conversation its hook named has not been taken | refuses, exit 2, naming the hook and the reason | a session keyed to the `agy` process, holding no Manna identity, with the reason |
-| `conflict` | the process's hooks have named two conversations: a subagent's beside its parent's, or any other second one | refuses, exit 2, naming both, whatever the command's environment says | refuses, exit 2 |
-| `mismatch` | the command's `ANTIGRAVITY_CONVERSATION_ID` names another conversation than the bound one | refuses, exit 2; nothing changes | refuses, exit 2 |
+| `conflict` | legacy lockout awaiting a verified root hook | refuses, exit 2 | refuses, exit 2 |
+| `mismatch` | the command's `ANTIGRAVITY_CONVERSATION_ID` is missing, invalid or differs from the bound root | refuses, exit 2; nothing changes | refuses, exit 2 |
 | `nested` | `claude`, `codex` or another `agy` is nearest and was itself started beneath `agy` | refuses, exit 2; such an `agy` binds nothing | refuses, exit 2 |
 | `unverified` | the shell carries `agy`'s marker and no runtime is visible above it: inside the terminal sandbox, or a job detached from `agy` | refuses, exit 2, naming the sandbox setting | refuses, exit 2 |
 | `pinned` | a complete explicit Manna pin is set | the pinned lane; `resolution.source: explicit` | the session whose record already carries the pin's proof, or the one coord minted for that proof; never a session the pin merely names |
@@ -175,7 +172,7 @@ What follows from binding to pid and start time:
 
 - **Repeated tools** in one conversation are one actor.
 - **A second conversation** in a process of its own is a second actor.
-- **A second conversation in the same process** is nobody, and makes the first one nobody there too.
+- **A second conversation in the same process** acquires no root identity and leaves the root healthy.
 - **A recycled pane or pid** inherits nothing: a different process has no binding until its own hook runs, and a binding left by an earlier process with the same pid carries another start time and is ignored.
 - **Resume** keeps the actor, because the proof comes from the conversation id and not from the process.
 
@@ -208,7 +205,7 @@ The hook binds, registers coord presence, and forwards pulse telemetry. For an e
 - **No session-end event.** A session is retired when its `agy` process ends, which coord verifies from the anchor. There is no `coord stop` on exit.
 - **No prompt-submit or notification event.** A turn is counted from `PreInvocation` when the prompt changes, and coord's `needs-user` pulse state is never set by this hook.
 - **No hook, no identity.** A session whose hook is not registered, is switched off, or has not run yet is `unbound`. `install.sh` reports which of the CLI, the wrapper, the registration and the trust record is missing; `agy -p "/hooks"` lists what is loaded. A session started before the hook was registered stays unbound until it is restarted or resumed.
-- **The hook is also what sees a second conversation coming.** A subagent's `SessionStart` and `PreInvocation` come before its model is first called, and `PreToolUse` before each of its commands. Each returns something Antigravity acts on (steps to inject, whether the tool may run), so its answer has to arrive first; the documentation does not say that in so many words, and in the one recorded subagent turn all three came seconds before the subagent's command. Any one of them reaching Manna marks the process. That is why all of them are registered, and an entry trimmed to fewer events is not this contract.
+- **Subagent hooks are ignored.** Every registered event can bind a root or resume one; a different conversation never rebinds the PID or publishes root lifecycle state.
 - **A pulse names only its own conversation.** Beneath `agy`, coord records a hook payload only when the session it names is the conversation bound to that process.
 
 Registering a hook signs nobody in and starts nothing. `agy` uses its own sign-in.
@@ -228,6 +225,8 @@ Registering a hook signs nobody in and starts nothing. `agy` uses its own sign-i
 - **Not coord authentication.** Outside `agy`, coord names a session by a label in its environment, as it always has. A claim is held by the Manna proof, never by a coord record. Two coord writes identify nobody under any runtime, by design of their callers, and take the session they act on from their input: an explicit pulse (`pulse record --session`) and the doorbell (`bell check --from-hook`). A command beneath `agy` can use them as any other process can (`mn-748917`).
 
 ## What version 2 corrected
+
+This section records the original November review. Its multi-conversation lockout was superseded by `mn-77b683`; the current root-binding rule is specified above.
 
 The review of `launch-identity/1` reproduced three ways for one conversation to act as another, and asked for proof that an ordinary command works at all.
 

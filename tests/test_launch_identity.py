@@ -43,6 +43,16 @@ coord_loader.exec_module(coord_module)
 
 
 class LaunchIdentityTests(unittest.TestCase):
+    def test_antigravity_root_marker_remains_a_fresh_launch_leak(self):
+        self.assertIn("ANTIGRAVITY_CONVERSATION_ID", CLEAR)
+        self.assertIn("match", CLEAR["ANTIGRAVITY_CONVERSATION_ID"]["why"])
+        for value in ("", "ec33ebf9-0cba-4100-8142-c61503f6c587"):
+            env = dict(self.env, ANTIGRAVITY_CONVERSATION_ID=value)
+            result = subprocess.run([str(MANNA), "identity", "--preflight", "--json"],
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn("ANTIGRAVITY_CONVERSATION_ID", result.stdout)
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix="launch-identity-")
         self.addCleanup(self.scratch.cleanup)

@@ -6,7 +6,7 @@ It is the only entry that may speak for an Antigravity session. An older bridge 
 
 ## Why Antigravity needs a hook for this
 
-Claude Code and Codex put a session id in the environment of every shell they run, and agent-do trusts it. `agy` names its conversation to its hooks, as `conversationId` in the JSON it writes to their stdin ([hooks reference](https://antigravity.google/docs/hooks/)). The hook hands that payload to `manna identity --bind-hook antigravity`, which binds the conversation to the `agy` process above it; every later `agent-do` call beneath that process resolves the conversation by walking its ancestry. Nothing in the environment is read for identity there, so an `agy` started from inside a Claude or Codex session is never that session.
+Claude Code and Codex put a session id in the environment of every shell they run, and agent-do trusts it. `agy` names its conversation to its hooks, as `conversationId` in the JSON it writes to their stdin ([hooks reference](https://antigravity.google/docs/hooks/)). The hook hands that payload to `manna identity --bind-hook antigravity`, which binds the conversation to the `agy` process above it; every later `agent-do` call beneath that process resolves the conversation by walking its ancestry. The command must also carry a valid `ANTIGRAVITY_CONVERSATION_ID` matching that root. Inherited Claude or Codex variables never name the actor there.
 
 ## What makes a bind count
 
@@ -15,20 +15,20 @@ The hook only nominates a conversation. Manna takes it when these hold, and refu
 1. The caller is a hook: it runs in the `agy` process's own session. `agy` starts every tool command in a session of its own, so running this hook (or the bind) as a command binds nothing.
 2. The process above it is the signed Antigravity CLI, not merely something named `agy`.
 3. That process holds Antigravity's presence lock for the named conversation, so it is really running it. A hook cannot name a conversation its own process is not running.
-4. It is the only conversation that process's hooks have named. The first one named is the only one the process can be. Any other, of whatever kind, marks the process conflicted, and nobody is identified beneath it until the conversation is resumed in a process of its own.
+4. It is the first verified root conversation for this PID and start time. Subsequent subagent hooks cannot overwrite or invalidate it.
 5. No other running `agy` process is bound to the conversation, and the `agy` process was not itself started beneath another one. A resume takes a conversation once the earlier process has ended; an `agy` an agent starts from its own tools binds nothing.
 
-What a hook names is put on the process's record before any of this is checked. A conversation that fails a check is on record as named and not taken: nobody is identified, and its next event asks again.
+A failed nomination may retain pending diagnostics but does not reserve the root. The first conversation passing all checks binds atomically.
 
-## Subagents cost the session its identity
+## Subagents preserve the root session
 
-A subagent's conversation runs inside its parent's `agy` process. Its hooks fire there under its own `conversationId`, its commands are started by that same process, and they interleave with the parent's. Nothing the kernel records tells a subagent's command from its parent's, and `ANTIGRAVITY_CONVERSATION_ID` is the command's own to change, so the marker cannot keep them apart either.
+The parent keeps its root PID binding, Manna proof, claims, Coord presence and Holy pane state when subagent hooks fire. Different conversation hooks return `subagent` and write none of that state.
 
-So from a subagent's first hook event, the process is conflicted and neither the subagent nor its parent is identified beneath it: `agent-do manna` and `agent-do coord` refuse with exit 2 and name both conversations. The parent's claims are still held by its proof. It acts on them again once that `agy` process has ended and the conversation is resumed in one of its own (`agy --conversation <id>`).
+Every command must carry `ANTIGRAVITY_CONVERSATION_ID` matching the verified root UUID after trimming whitespace and normalizing letter case. Unset, empty, malformed or different values give no root Manna/Coord identity and refuse with exit 2. Ordinary shell commands remain unrestricted. The verified adapter supplies the root marker to its foreground hooks; new runtime launches still scrub inherited markers.
 
-A session that needs its agent-do identity does not start subagents. This is why every event that comes before a command is registered: the hook is the only thing that sees a second conversation coming, and it must reach Manna before that conversation's first command runs.
+Legacy conflict records require a verified root hook to recover. This is same-user runtime attribution, not protection against hostile code deliberately supplying a known root marker. No `CommandLine` rewriting or per-command tokens are used.
 
-The contract, including what a launcher must clear and how `agy` must be started, is in [docs/LAUNCH-IDENTITY.md](../../docs/LAUNCH-IDENTITY.md).
+The full contract is in [docs/LAUNCH-IDENTITY.md](../../docs/LAUNCH-IDENTITY.md).
 
 ## Install
 
@@ -177,4 +177,4 @@ agent-do manna identity --json  # label, proof, how it was resolved, and a host 
 AGENT_DO_ANTIGRAVITY_HOOK_LOG=/tmp/agy-hook.log agy   # one line per hook run: event, conversation, bound or why not
 ```
 
-The trace records event names, the conversation id and outcomes, and for a bound event the pane check: the pane taken as the session's, or the check that failed (`pane_check`). When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `conflict`, `unavailable`, `payload`). A subagent's events show as `conflict`, and so does every event of its parent after the subagent's first. It never records the prompt or a tool's arguments.
+The trace records event names, the conversation id and outcomes, and for a bound event the pane check: the pane taken as the session's, or the check that failed (`pane_check`). When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `subagent`, legacy `conflict`, `unavailable`, `payload`). A subagent's events show as `subagent`; the parent remains bound. It never records the prompt or a tool's arguments.

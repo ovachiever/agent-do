@@ -409,15 +409,12 @@ Identity:
   Claude Code and Codex sessions are named by the session id their hooks or runtime put in the
   environment. An Antigravity CLI session is named by the conversation its own hook bound to the
   agy process (`manna identity --bind-hook antigravity`): when agy is the nearest agent runtime
-  above a call, the process tree decides and no inherited variable is read, so a session
-  launched from inside another one never acts as its launcher. Beneath agy coord asks Manna and
-  acts only on an answer stated under the identity contract it knows; anything else, an older
-  Manna's answer included, identifies nobody (exit 2). The same exit 2 meets a process whose
-  hooks have named two conversations (a session that started a subagent is one, until it is
-  resumed in a process of its own), a command whose ANTIGRAVITY_CONVERSATION_ID names another
-  conversation than the bound one, a Claude or Codex started beneath agy, and a shell that
-  carries the variable with no agent runtime visible above it (agy's terminal sandbox does not
-  permit ps). A hook payload beneath agy may name only the conversation bound to that process.
+  above a call, its verified root binding and a mandatory matching
+  ANTIGRAVITY_CONVERSATION_ID decide. Missing, empty, invalid or different markers
+  acquire no root identity (exit 2), including with an older Manna that accepted bare
+  ancestry. Subagent hooks preserve the parent binding, claims and pane state.
+  A nested Claude/Codex or a marker without visible runtime ancestry still refuses.
+  A hook payload may name only the bound root conversation.
   What Manna answers depends on the agent-do home the caller's environment names, so beneath
   agy a caller that could have chosen that home is a conversation only once the session's
   record carries its Manna proof; otherwise exit 2. The conversation's own Antigravity hook,
@@ -478,10 +475,10 @@ RUNTIME_EXECUTABLES = {"claude": "claude", "codex": "codex", "agy": "antigravity
 
 # Runtimes whose session is bound to the runtime process by the runtime's own
 # hook instead of riding the environment. The Antigravity CLI names its
-# conversation only on its hooks' stdin (`conversationId`), so Manna binds it
+# root conversation on its hooks' stdin (`conversationId`), so Manna binds it
 # to the `agy` process (`manna identity --bind-hook antigravity`) and coord
-# asks Manna for it. Under such a runtime the process tree decides who the
-# caller is: nothing a launching Claude or Codex session left in the
+# asks Manna for it and requires the command marker to match. Nothing a
+# launching Claude or Codex session left in the
 # environment is read (mn-9c9959, docs/LAUNCH-IDENTITY.md).
 HOST_BOUND_RUNTIMES = frozenset({"antigravity"})
 HOST_BOUND_IDENTITY_SOURCE = "antigravity:conversationId"
@@ -1391,9 +1388,8 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
       pinned   the caller holds a complete explicit Manna pin, this process
                can see that it does, and Manna resolved that pin
       unbound  Manna says no conversation is bound to the process (`reason`)
-      refused  nobody can be identified here (`reason`): the process has run
-               two conversations (a subagent's beside its parent's counts),
-               this command's marker names another one,
+      refused  nobody can be identified here (`reason`): this command's marker
+               is absent, invalid or does not match the bound root,
                the ancestry cannot be read, Manna could not be asked, or its
                answer is not one this coord can act on. An older Manna that
                answers from the environment lands here, never in `pinned`.
@@ -1446,6 +1442,12 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
                 return refused(
                     "this shell runs under the Antigravity CLI, and manna's answer does not describe the agy process "
                     f"coord found above this call (pid {anchor_pid}); nobody is identified"
+                )
+            marker = os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip()
+            if CONVERSATION_ID.fullmatch(marker) is None or marker.lower() != conversation.lower():
+                return refused(
+                    "Subagent/unmatched conversations beneath agy do not hold Manna/Coord session identity: "
+                    f"{ANTIGRAVITY_MARKER_ENV} must be present, a valid UUID, and match the bound root conversation"
                 )
             return {
                 "status": "bound",
