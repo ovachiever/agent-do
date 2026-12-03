@@ -126,9 +126,7 @@ DESIGN_FIRST_RE = re.compile(
     r"|\bneeds?\s+(?:a\s+)?spec\b",
     re.IGNORECASE,
 )
-QUOTED_SPAN_RE = re.compile(
-    r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”", re.DOTALL
-)
+QUOTED_SPAN_RE = re.compile(r"```.*?```|`[^`\n]*`|\"[^\"\n]*\"|“[^”\n]*”", re.DOTALL)
 
 # Source files whose creation edits a shared project index, and that index.
 PROJECT_INDEXED_SOURCE_SUFFIX = ".swift"
@@ -138,11 +136,7 @@ SCHEMA_FILE_NAMES = {"schema.prisma", "schema.sql", "schema.rb", "structure.sql"
 
 # `char::is_whitespace` in Rust (Unicode White_Space). `str.strip()` with no
 # argument also strips U+001C..U+001F, which would break hash parity.
-RUST_WHITESPACE = (
-    "\t\n\x0b\x0c\r \x85\xa0 "
-    "           "
-    "    　"
-)
+RUST_WHITESPACE = "\t\n\x0b\x0c\r \x85\xa0                　"
 
 
 class CatalogError(RuntimeError):
@@ -639,20 +633,14 @@ def infer_shared_surfaces(paths: list[str], index: RepoIndex) -> list[str]:
       migrations directory: migrations are ordered, so two tickets adding
       one contend on the directory.
     """
-    project_indexes = sorted(
-        f for f in index.files if f.endswith(PROJECT_INDEX_SUFFIX)
-    )
+    project_indexes = sorted(f for f in index.files if f.endswith(PROJECT_INDEX_SUFFIX))
     migration_dirs = sorted(
         d for d in index.dirs if os.path.basename(d) in MIGRATION_DIR_NAMES
     )
     surfaces: list[str] = []
     for path in paths:
         is_new = path not in index.files and path not in index.dirs
-        if (
-            is_new
-            and path.endswith(PROJECT_INDEXED_SOURCE_SUFFIX)
-            and project_indexes
-        ):
+        if is_new and path.endswith(PROJECT_INDEXED_SOURCE_SUFFIX) and project_indexes:
             surfaces.extend(_nearest_project_indexes(path, project_indexes))
         segments = path.split("/")
         for position, segment in enumerate(segments):
@@ -809,13 +797,13 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "3. `summary`: one plain-English sentence saying what will exist or be true when the ticket is done.\n"
         "4. `work_kind`:\n"
         "   - `build`: one agent changes product code, configuration, or documents to deliver this ticket.\n"
-        "   - `verify`: the work is to review, audit, test, or prove something others built, without owning a product change.\n"
+        "   - `verify`: the work is primarily to review, audit, measure, reproduce, or verify something already built (including multi-machine recovery, concurrent-edit durability, or latency/behavior checks), even if it notes minor follow-up documentation or findings, rather than building a new product change.\n"
         "   - `check`: a human-only action or decision with no agent work.\n"
-        "   - `maintenance`: upkeep with no new behavior for a user (test-suite repair, refactors, tooling or dependency housekeeping, cleanup).\n"
-        "   - `serial_driver`: the ticket sequences or coordinates several other tickets or lanes (a rollout, a release train, a multi-lane program driver) and must not be fanned out as one parallel builder.\n"
+        "   - `maintenance`: upkeep or operational diagnostics with no new behavior for a user (test-suite repair, load-flake fixes, system/kernel/host watcher log correlation and guard upkeep, refactors, tooling or dependency housekeeping, cleanup).\n"
+        "   - `serial_driver`: the ticket sequences, repairs, or coordinates several other tickets or lanes (a rollout, a release train, a multi-lane program driver, or board/release work-order integrity and dependency-graph repair across planning records) and must not be fanned out as one parallel builder.\n"
         "5. `readiness` and `readiness_reason`: `needs_spec` when the ticket's own text says the design, decision, or specification must come first (it tells the reader to design first, not to build yet, or not to build from this text), or when it states a goal with no buildable scope. Otherwise `ready`. A ticket that merely quotes or describes such wording as a rule for other tickets is `ready`. Give the reason in one sentence, quoting the deciding words.\n"
         "6. `priority`: `p0` for breakage, data loss, or security that blocks use now; `p1` for work other tickets wait on or that the text calls urgent; `p2` for ordinary planned work; `p3` for polish and nice-to-have.\n"
-        "7. `paths`: every repo-relative file or narrow module directory a builder will edit or create for this ticket. Choose from `# Tracked Files` and from the ticket's `mentioned_paths` (paths its text names that exist); a mentioned path that is only read or cited is not part of the footprint. Name files the ticket will create by their full intended path. Use specific files or narrow subsystem directories, never a root-wide directory. Leave `paths` empty for `check` tickets and for work that edits nothing.\n"
+        "7. `paths`: every repo-relative file or narrow module directory a builder will edit or create for this ticket. Choose from `# Tracked Files` and from the ticket's `mentioned_paths` (paths its text names that exist); a mentioned path that is only read, executed, or cited is not part of the footprint. Name files the ticket will create by their full intended path. Do not invent or guess a documentation file that the ticket never asks to edit. Use specific files or narrow subsystem directories, never a root-wide directory. Leave `paths` empty for `check` tickets and for work that edits nothing.\n"
         "8. `shared_surfaces`: tracked files or directories this ticket changes that many unrelated tickets also change without naming them: a project manifest or project index that lists every source file, a lockfile, a registry or routing table, a schema-migration directory. Leave empty when there are none.\n"
         "9. `circuit`: the `id` of the one existing circuit in `circuits` this ticket belongs to, or an empty string when none fits.\n"
         "Plain English throughout, no em-dashes."
@@ -958,7 +946,9 @@ def build_entry(
     if readiness == "needs_spec":
         reason = _clean(answer.get("readiness_reason"))
         if directive:
-            reason = f'Ticket text says "{directive}": design it before anyone builds it.'
+            reason = (
+                f'Ticket text says "{directive}": design it before anyone builds it.'
+            )
         findings.append(
             {
                 "kind": "park_as_dream",
@@ -1252,7 +1242,9 @@ def review_board(
         compact_record(row, catalog["items"].get(str(row["id"])), tracks_by_id)
         for row in actionable
     ]
-    existing = [c for c in catalog["board"].get("circuits") or [] if isinstance(c, dict)]
+    existing = [
+        c for c in catalog["board"].get("circuits") or [] if isinstance(c, dict)
+    ]
     response = llm_call(
         "fast",
         [
@@ -1412,7 +1404,9 @@ def is_board_warm(root: Path) -> bool:
 def run_lock_path(root: Path) -> Path:
     directory = agent_do_home() / "manna" / "steward-locks"
     directory.mkdir(parents=True, exist_ok=True)
-    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:SHORT_DIGEST_HEX_CHARS]
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[
+        :SHORT_DIGEST_HEX_CHARS
+    ]
     return directory / f"{digest}.lock"
 
 
@@ -1431,7 +1425,9 @@ def _commit_entry(root: Path, row: dict[str, Any], entry: dict[str, Any]) -> boo
             return False
         previous = catalog["items"].get(str(row["id"]))
         if not entry.get("circuit") and isinstance(previous, dict):
-            declared = {str(c.get("id")) for c in catalog["board"].get("circuits") or []}
+            declared = {
+                str(c.get("id")) for c in catalog["board"].get("circuits") or []
+            }
             if previous.get("circuit") in declared:
                 entry["circuit"] = previous["circuit"]
         catalog["items"][str(row["id"])] = entry
