@@ -1,7 +1,7 @@
 //! Read-only dispatch packing. The state rows carry the hash-checked
 //! StewardSnapshot, never title guesses or a second classification engine.
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -108,6 +108,47 @@ fn push(wave: &mut Value, section: &str, mut row: Value, reason: &str) {
     wave[section].as_array_mut().unwrap().push(row);
 }
 
+/// Extract canonical `mn-xxxxxx` item tokens bounded by non-alphanumerics.
+pub(crate) fn manna_ids_in_text(raw: &str) -> Vec<&str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 9 <= bytes.len() {
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_ok
+            && bytes[i] == b'm'
+            && bytes[i + 1] == b'n'
+            && bytes[i + 2] == b'-'
+            && bytes[i + 3..i + 9]
+                .iter()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+            && (i + 9 == bytes.len() || !bytes[i + 9].is_ascii_alphanumeric())
+        {
+            out.push(&raw[i..i + 9]);
+            i += 9;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn identity_hex(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('-').next().unwrap_or(&lower);
+    if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_hexdigit()) {
+        tail.to_string()
+    } else {
+        lower
+    }
+}
+
+fn identities_match(left: &str, right: &str) -> bool {
+    let a = identity_hex(left);
+    let b = identity_hex(right);
+    !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
+}
+
 /// Later waves are alternate non-overlapping packs of *currently* ready
 /// builders. They never pretend a dependency has completed. Re-read before
 /// dispatching any wave; live claims are checked against every pack.
@@ -126,25 +167,76 @@ pub fn derive(states: &[Value]) -> Value {
         {
             unknown_roots.push(root.to_string());
         }
+        let mut done_ids: HashSet<&str> = HashSet::new();
+        let mut in_progress_owners: Vec<&str> = Vec::new();
+        let mut done_owners: Vec<&str> = Vec::new();
         for row in rows(state, "all") {
+            let id = text(row, "id");
             if !board_id.is_empty() {
                 targets
-                    .entry(format!("manna://{board_id}/{}", text(row, "id")))
+                    .entry(format!("manna://{board_id}/{id}"))
                     .or_default()
                     .push(row);
             }
-            if row["status"] == "done" || row["kind"] == "track" || row["kind"] == "dream" {
+            let claimed_by = text(row, "claimed_by");
+            if row["status"] == "done" {
+                if !id.is_empty() {
+                    done_ids.insert(id);
+                }
+                if !claimed_by.is_empty() && row["kind"] != "track" && row["kind"] != "dream" {
+                    done_owners.push(claimed_by);
+                }
                 continue;
+            }
+            if row["kind"] == "track" || row["kind"] == "dream" {
+                continue;
+            }
+            if row["status"] == "in_progress" && !claimed_by.is_empty() {
+                in_progress_owners.push(claimed_by);
             }
             let mut row = row.clone();
             row["board_root"] = root.into();
             row["board_id"] = state["board"]["board_id"].clone();
             all.push(row);
         }
+        let all_referenced_done = |raw: &str| -> bool {
+            let ids = manna_ids_in_text(raw);
+            !ids.is_empty() && ids.iter().all(|id| done_ids.contains(id))
+        };
+        let owns_in_progress = |agent: &str| -> bool {
+            !agent.is_empty() && in_progress_owners.iter().any(|c| identities_match(agent, c))
+        };
+        let owns_only_done = |agent: &str| -> bool {
+            !agent.is_empty()
+                && !owns_in_progress(agent)
+                && done_owners.iter().any(|c| identities_match(agent, c))
+        };
+        let peer_by_id: HashMap<&str, &Value> = rows(state, "peers")
+            .iter()
+            .filter_map(|p| {
+                let id = text(p, "agent_id");
+                (!id.is_empty()).then_some((id, p))
+            })
+            .collect();
+
         // Claims include exact proof-bound owners, and focus paths cover
         // working peers even when an older caller did not register claims.
+        // Claims or idle focus leftover from an already-done Manna item (where
+        // the session holds zero in-progress items) do not block new waves.
         for claim in rows(&state["coord"], "claims") {
-            if matches!(text(claim, "owner_status"), "active" | "idle" | "unknown") {
+            let status = text(claim, "owner_status");
+            if matches!(status, "active" | "idle" | "unknown") {
+                let owner = text(claim, "owner");
+                let reason_done = all_referenced_done(text(claim, "reason"));
+                let idle_done_worker = status == "idle"
+                    && !owns_in_progress(owner)
+                    && (owns_only_done(owner)
+                        || peer_by_id
+                            .get(owner)
+                            .is_some_and(|p| all_referenced_done(text(p, "goal"))));
+                if reason_done || idle_done_worker {
+                    continue;
+                }
                 if let Some(p) = path(root, text(claim, "path")) {
                     live_paths.push(p);
                 } else {
@@ -153,7 +245,15 @@ pub fn derive(states: &[Value]) -> Value {
             }
         }
         for peer in rows(state, "peers") {
-            if matches!(text(peer, "status"), "active" | "idle") && peer["mode"] != "read-only" {
+            let status = text(peer, "status");
+            if matches!(status, "active" | "idle") && peer["mode"] != "read-only" {
+                let agent_id = text(peer, "agent_id");
+                if !owns_in_progress(agent_id)
+                    && (all_referenced_done(text(peer, "goal"))
+                        || (status == "idle" && owns_only_done(agent_id)))
+                {
+                    continue;
+                }
                 for p in rows(peer, "paths") {
                     if let Some(p) = p.as_str().and_then(|p| path(root, p)) {
                         live_paths.push(p);
@@ -334,6 +434,74 @@ pub fn bind_claim(
     Ok(json!({"status":"bound","paths": paths}))
 }
 
+/// Best-effort cleanup of the caller's Coord footprint when `issue_id` closes
+/// or is abandoned. Inspects via `--observe` first so callers holding no
+/// matching claim or focus (such as a Lead closing by evidence) never mutate
+/// or renew their own Coord record.
+pub fn unbind_claim(
+    root: &Path,
+    issue_id: &str,
+    caller_session_id: &str,
+    has_other_in_progress: bool,
+    agent_do: &Path,
+) {
+    if issue_id.is_empty() || caller_session_id.is_empty() {
+        return;
+    }
+    if let Ok(claims) = crate::state::coord_json_command(
+        root,
+        agent_do,
+        &["claims", "--json", "--observe"],
+        Duration::from_secs(5),
+    ) {
+        for claim in rows(&claims, "claims") {
+            let owner = text(claim, "owner");
+            if identities_match(owner, caller_session_id)
+                && manna_ids_in_text(text(claim, "reason")).contains(&issue_id)
+            {
+                let p = text(claim, "path");
+                if !p.is_empty() {
+                    let _ = crate::state::coord_json_command(
+                        root,
+                        agent_do,
+                        &["--json", "release", p],
+                        Duration::from_secs(5),
+                    );
+                }
+            }
+        }
+    }
+    if !has_other_in_progress {
+        if let Ok(peers) = crate::state::coord_json_command(
+            root,
+            agent_do,
+            &["peers", "--all", "--json", "--observe"],
+            Duration::from_secs(5),
+        ) {
+            let should_clear = rows(&peers, "peers").iter().any(|peer| {
+                let id = text(peer, "agent_id");
+                if !identities_match(id, caller_session_id) {
+                    return false;
+                }
+                let goal = peer
+                    .get("focus")
+                    .and_then(|f| f.get("goal"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                manna_ids_in_text(goal).contains(&issue_id)
+            });
+            if should_clear {
+                let _ = crate::state::coord_json_command(
+                    root,
+                    agent_do,
+                    &["--json", "focus", "clear"],
+                    Duration::from_secs(5),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,5 +631,49 @@ mod tests {
             plan["waves"][0]["circuit_groups"][0]["board_root"],
             "/board/b"
         );
+    }
+
+    #[test]
+    fn dispatch_ignores_claims_and_idle_focus_from_done_manna_items_only() {
+        let mut done_item = item("mn-12737a", &["src/a"]);
+        done_item["status"] = "done".into();
+        done_item["claimed_by"] = "claude-7371aa516d4a4c7d".into();
+
+        let ready_a = item("mn-77b683", &["src/a"]);
+        let ready_b = item("mn-0415e6", &["src/b"]);
+
+        let mut state = board(vec![done_item, ready_a, ready_b]);
+        // 1. Stale claim naming the done ticket and idle peer whose goal names the done ticket: neither blocks.
+        state["coord"]["claims"] = json!([
+            {"path": "src/a", "owner": "session-7371aa516d4a", "owner_status": "idle", "reason": "mn-12737a"},
+            {"path": "src/b", "owner": "session-7371aa516d4a", "owner_status": "idle", "reason": "untagged helper"}
+        ]);
+        state["peers"] = json!([
+            {
+                "agent_id": "session-7371aa516d4a",
+                "status": "idle",
+                "mode": "writer",
+                "goal": "Build mn-12737a: git-tracked steward catalog",
+                "paths": ["src/a", "src/b"]
+            }
+        ]);
+        assert_eq!(builders(&derive(&[state.clone()])), ["mn-0415e6", "mn-77b683"]);
+
+        // 2. If that same session also holds an in_progress item, its untagged claims and focus DO block!
+        let mut active_item = item("mn-aaaaaa", &["src/c"]);
+        active_item["status"] = "in_progress".into();
+        active_item["claimed_by"] = "claude-7371aa516d4a4c7d".into();
+        let mut busy_state = state.clone();
+        busy_state["all"].as_array_mut().unwrap().push(active_item);
+        // src/a had explicit `--reason mn-12737a` (done), while focus still covers src/a & src/b for an in-progress owner!
+        assert!(builders(&derive(&[busy_state])).is_empty());
+
+        // 3. An unticketed active ad-hoc writer still blocks its claimed path.
+        let mut adhoc = state;
+        adhoc["coord"]["claims"] = json!([
+            {"path": "src/a", "owner": "session-999999999999", "owner_status": "active", "reason": "manual edit"}
+        ]);
+        adhoc["peers"] = json!([]);
+        assert_eq!(builders(&derive(&[adhoc])), ["mn-0415e6"]);
     }
 }

@@ -1971,6 +1971,8 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
         ));
     }
 
+    unbind_session_claim(&store, &completed.issue.id, &session);
+
     output_success(DoneData {
         completed: IssueData::new(completed.issue),
         released: completed.released,
@@ -2120,7 +2122,29 @@ fn cmd_abandon(id: String) -> ! {
         Err(error) => handle_manna_error(error),
     };
 
+    unbind_session_claim(&store, &issue.id, &session);
+
     output_success(IssueData::new(issue));
+}
+
+fn unbind_session_claim(store: &MannaStore, issue_id: &str, session: &SessionIdentity) {
+    let has_other_in_progress = store
+        .load_issues()
+        .map(|rows| {
+            rows.iter().any(|row| {
+                row.id != issue_id
+                    && row.status == IssueStatus::InProgress
+                    && row.claimed_by.as_deref() == Some(session.id())
+            })
+        })
+        .unwrap_or(true);
+    manna_core::plan::unbind_claim(
+        Path::new("."),
+        issue_id,
+        session.id(),
+        has_other_in_progress,
+        Path::new("agent-do"),
+    );
 }
 
 fn cmd_handoff_seal(id: String) -> ! {
@@ -2848,6 +2872,8 @@ fn cmd_delete(id: String) -> ! {
     } else if let Err(error) = store.delete_issue_owned(&issue.id, &session) {
         handle_manna_error(error);
     }
+    unbind_session_claim(&store, &issue.id, &session);
+
     output_success(IssueData::new(issue));
 }
 
