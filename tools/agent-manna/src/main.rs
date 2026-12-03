@@ -1773,6 +1773,7 @@ fn cmd_create(request: CreateRequest) -> ! {
         }
     }
 
+    maybe_spawn_background_classifier(Path::new("."));
     output_with_exit(CreateData::new(issue), json, EXIT_SUCCESS);
 }
 
@@ -1952,6 +1953,7 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
         ));
     }
 
+    maybe_spawn_background_classifier(Path::new("."));
     output_success(DoneData {
         completed: IssueData::new(completed.issue),
         released: completed.released,
@@ -2236,6 +2238,7 @@ fn cmd_block(id: String, blocker_id: String) -> ! {
         Err(error) => handle_manna_error(error),
     };
 
+    maybe_spawn_background_classifier(Path::new("."));
     output_success(IssueData::new(issue));
 }
 
@@ -2256,6 +2259,7 @@ fn cmd_unblock(id: String, blocker_id: String) -> ! {
         Err(error) => handle_manna_error(error),
     };
 
+    maybe_spawn_background_classifier(Path::new("."));
     output_success(IssueData::new(issue));
 }
 
@@ -2739,6 +2743,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
         .dispatch
         .as_ref()
         .map(|spec| load_staffing_policy().resolve(spec));
+    maybe_spawn_background_classifier(Path::new("."));
     output_with_exit(
         UpdateData {
             issue: updated,

@@ -15,6 +15,7 @@ pub mod reports;
 pub mod responsibility;
 pub mod staffing;
 pub mod state;
+pub mod steward;
 pub mod store;
 pub mod teams;
 pub mod track;

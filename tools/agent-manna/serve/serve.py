@@ -721,6 +721,14 @@ class BoardCache:
             sig += f"|staffing_cache:{stat.st_mtime_ns}:{stat.st_size}"
         except Exception:
             pass
+        try:
+            import board_steward as bs_lib  # type: ignore
+
+            spath = bs_lib.steward_cache_path(root)
+            sstat = spath.stat()
+            sig += f"|steward_cache:{sstat.st_mtime_ns}:{sstat.st_size}"
+        except Exception:
+            pass
         return sig
 
     def build_lock(self, slug: str) -> threading.Lock:

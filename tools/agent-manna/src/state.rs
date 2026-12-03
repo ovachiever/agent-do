@@ -1154,6 +1154,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
     let reports = crate::reports::ReportSnapshot::load(root);
     let managed_rows = managed_summaries(root, &reports, issues);
     let staffing_cache = crate::staffing::load_classification_cache(root);
+    let steward_snapshot = crate::steward::resolve_steward_snapshot(root, issues);
     let mut staffing_cache_miss = false;
     let responsibility = crate::responsibility::directory(root, issues, if peers.is_empty() { None } else { Some(&peers) }, coord.get("drops").and_then(Value::as_array).map(Vec::as_slice));
     let mut rows = Vec::new();
@@ -1289,10 +1290,13 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             "effective".to_string(),
             Value::String(effective.to_string()),
         );
+        if let Some(steward_item) = steward_snapshot.item_value(&issue.id) {
+            row.insert("steward".to_string(), steward_item);
+        }
         attach_cached_presentation(&mut row, presentation);
         rows.push(Value::Object(row));
     }
-    if staffing_cache_miss {
+    if staffing_cache_miss || steward_snapshot.needs_warm {
         crate::staffing::maybe_spawn_background_classifier(root);
     }
 
@@ -1521,6 +1525,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "drift": drift,
         "federation": federation,
         "staffing": staffing.snapshot_value(),
+        "steward": steward_snapshot.to_value(),
         "all": all,
     }))
 }

@@ -413,6 +413,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if missing else 1
 
     receipt = classify_board(root, max_batches=args.max_batches)
+    if args.max_batches is None:
+        try:
+            import board_steward  # type: ignore
+
+            steward_receipt = board_steward.review_board(root)
+            if args.json:
+                receipt["steward"] = steward_receipt
+        except Exception as exc:
+            sys.stderr.write(f"board_steward: {type(exc).__name__}: {exc}\n")
     if args.json:
         print(json.dumps(receipt, indent=2))
     return 0
