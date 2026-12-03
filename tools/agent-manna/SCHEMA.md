@@ -720,6 +720,41 @@ this schema is reported in `error` and supplies nothing. `manna lint`
 reports an existing catalog that is not in the Git index as
 `workflow_tracking`.
 
+## dispatch_plan (derived, not stored)
+
+`manna state --json [--linked <board-root> ...]` emits
+`dispatch_plan.schema = "manna-dispatch-plan/1"`. The same Rust planner
+serves CLI and web clients. Each row carries `board_root` and `board_id`;
+linked Git worktrees resolve to their canonical board. Missing boards and
+ambiguous board identities refuse the read.
+
+`waves[]` contains `number`, `active`, `launchable_builders`,
+`circuit_groups` (freshest item update first), `folded_maintenance`,
+`folded_verify_and_specs`, `folded_checks`, and `waiting`. Excluded rows
+carry `dispatch_reason`. Only fresh catalog `build` rows with `ready`
+readiness and nonempty, valid `footprint.paths` can enter a launch set.
+All local blockers and outbound `depends_on` targets must actually be done;
+unresolved targets never count as completed. Maintenance, checks, verify,
+serial drivers, stale and uncataloged rows never enter a launch set.
+
+A wave has no path/prefix overlap across paths and shared surfaces. An
+exact test-file footprint can omit its redundant broad test directory;
+a lone test directory and shared surfaces still reserve their subtree.
+Paths resolve relative to their board and through existing symlink ancestors.
+Live Coord claims and writer focus paths hold overlapping work out of every
+wave. Missing or failed coordination observations hold all otherwise-ready
+builders in `waiting`. Reads use `--observe` and renew no presence.
+
+Later waves pack other currently-ready builders, not predicted future
+completions. Re-read before dispatching any wave: a plan is an observation,
+not a reservation or launch authorization.
+
+A successful `manna claim` binds a fresh catalog's paths and shared surfaces
+to the claimant's Coord focus and advisory claims, returning `coord_binding`.
+Absent/stale or empty footprints explicitly report `skipped`. A binding
+failure returns nonzero and names the retained Manna claim; editing must wait
+for repair, and another worker's claim is never taken or released.
+
 ## drift.yaml
 
 Written atomically (temp + rename) by `reconcile --write-drift`. Shape:

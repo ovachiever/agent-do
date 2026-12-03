@@ -34,9 +34,7 @@ use manna_core::staffing::{
     load_classification_cache, load_staffing_policy, CreateDispatchArgs, DispatchSpec,
     ResolvedDispatch, UpdateDispatchArgs,
 };
-use manna_core::state::{
-    derive_board_state, direct_coord_program, StateOptions, DEFAULT_DECISION_MARKERS,
-};
+use manna_core::state::{direct_coord_program, StateOptions, DEFAULT_DECISION_MARKERS};
 use manna_core::steward;
 use manna_core::store::MannaStore;
 use manna_core::track::{is_paired, pairable, track_children, track_close_refusal, TrackChildren};
@@ -80,12 +78,15 @@ enum Commands {
 
     /// Emit the canonical derived board model
     State {
+        /// Include another canonical board in the same dispatch plan (repeatable)
+        #[arg(long, value_name = "BOARD_ROOT")]
+        linked: Vec<std::path::PathBuf>,
         /// Emit JSON instead of YAML
         #[arg(long)]
         json: bool,
 
         /// Only the bounded report overview, without Git, Coord or drift scans
-        #[arg(long)]
+        #[arg(long, conflicts_with = "linked")]
         reports_only: bool,
 
         /// Add a leading title marker that classifies a decision row
@@ -667,6 +668,7 @@ struct DoneData {
 
 #[derive(Serialize)]
 struct ClaimData {
+    coord_binding: serde_json::Value,
     #[serde(flatten)]
     issue: IssueData,
     /// Shadow work orders seen at claim time. Advisory, never a refusal.
@@ -1861,7 +1863,16 @@ fn cmd_claim(id: String) -> ! {
         .map(|config| check_workflow_sprawl_for_issue(Path::new("."), &issues, config, &claimed.id))
         .unwrap_or_default();
 
+    let coord_binding = manna_core::plan::bind_claim(Path::new("."), &claimed, Path::new("agent-do"))
+        .unwrap_or_else(|error| {
+            output_error(
+                &format!("Claim {} retained, but Coord footprint binding failed: {error}. Repair binding before editing.", claimed.id),
+                EXIT_SYSTEM_ERROR,
+            )
+        });
+
     output_success(ClaimData {
+        coord_binding,
         issue: IssueData::new(claimed),
         warnings,
     });
@@ -2377,6 +2388,7 @@ fn cmd_state(
     decision_markers: Vec<String>,
     cached_drift: bool,
     reports_only: bool,
+    linked: Vec<std::path::PathBuf>,
 ) -> ! {
     let root = match std::env::current_dir() {
         Ok(root) => root,
@@ -2429,7 +2441,7 @@ fn cmd_state(
     if cached_drift {
         options.live_drift = false;
     }
-    let state = match derive_board_state(&root, &options) {
+    let state = match manna_core::state::derive_linked_state(&root, &options, &linked) {
         Ok(state) => state,
         Err(error) if json => output_error_json(&error, EXIT_SYSTEM_ERROR),
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
@@ -4418,7 +4430,8 @@ fn main() {
             decision_markers,
             cached_drift,
             reports_only,
-        } => cmd_state(json, decision_markers, cached_drift, reports_only),
+            linked,
+        } => cmd_state(json, decision_markers, cached_drift, reports_only, linked),
         Commands::Create {
             title,
             description,

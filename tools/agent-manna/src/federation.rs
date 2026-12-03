@@ -1262,7 +1262,7 @@ fn validate_replica_root(root: &Path) -> std::result::Result<bool, String> {
 /// Only collapse a verified Git worktree layout; a submodule or separate
 /// clone is still an independent replica. Broken links must not fall back to
 /// a stale worker board.
-fn canonical_replica_root(root: &Path) -> std::result::Result<PathBuf, String> {
+pub(crate) fn canonical_replica_root(root: &Path) -> std::result::Result<PathBuf, String> {
     let canonical = |path: &Path| {
         fs::canonicalize(path)
             .map_err(|error| format!("cannot resolve {}: {}", path.display(), error))

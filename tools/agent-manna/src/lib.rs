@@ -10,6 +10,7 @@ pub mod issue;
 pub mod liveness;
 pub mod locate;
 pub mod managed;
+pub mod plan;
 pub mod reconcile;
 pub mod reports;
 pub mod responsibility;

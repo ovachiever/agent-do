@@ -207,7 +207,7 @@ pub fn direct_coord_program(agent_do: &Path) -> Option<PathBuf> {
     executable_file(&candidate).then_some(candidate)
 }
 
-fn coord_json_command(
+pub(crate) fn coord_json_command(
     root: &Path,
     agent_do: &Path,
     args: &[&str],
@@ -486,22 +486,24 @@ fn attention_rank(peer: &Value) -> &'static str {
     }
 }
 
-fn collect_peers(root: &Path, agent_do: Option<&Path>) -> Vec<Value> {
+fn collect_peers(root: &Path, agent_do: Option<&Path>) -> Result<Vec<Value>, String> {
     let Some(agent_do) = agent_do else {
-        return Vec::new();
+        return Err("coord observation unavailable".into());
     };
-    let Ok(payload) = coord_json_command(
+    let payload = coord_json_command(
         root,
         agent_do,
-        &["peers", "--json"],
+        &["peers", "--all", "--json", "--observe"],
         Duration::from_secs(10),
-    ) else {
-        return Vec::new();
-    };
+    )?;
+    if payload["success"] != true || payload["observed"] != true {
+        return Err("coord did not confirm observation".into());
+    }
     let Some(raw) = payload.get("peers").and_then(Value::as_array) else {
-        return Vec::new();
+        return Err("coord observation unavailable".into());
     };
-    raw.iter()
+    Ok(raw
+        .iter()
         .filter_map(Value::as_object)
         .map(|peer| {
             let focus = peer.get("focus").and_then(Value::as_object);
@@ -531,17 +533,26 @@ fn collect_peers(root: &Path, agent_do: Option<&Path>) -> Vec<Value> {
                 .insert("attention".to_string(), Value::String(rank.to_string()));
             slim
         })
-        .collect()
+        .collect())
 }
 
-fn coord_rows(root: &Path, agent_do: &Path, args: &[&str], key: &str) -> Vec<Value> {
-    coord_json_command(root, agent_do, args, Duration::from_secs(10))
-        .ok()
-        .and_then(|payload| payload.get(key).and_then(Value::as_array).cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(Value::is_object)
-        .collect()
+fn coord_rows(
+    root: &Path,
+    agent_do: &Path,
+    args: &[&str],
+    key: &str,
+) -> Result<Vec<Value>, String> {
+    let mut args = args.to_vec();
+    args.push("--observe");
+    let payload = coord_json_command(root, agent_do, &args, Duration::from_secs(10))?;
+    if payload["success"] != true || payload["observed"] != true {
+        return Err("coord did not confirm observation".into());
+    }
+    payload
+        .get(key)
+        .and_then(Value::as_array)
+        .cloned()
+        .ok_or_else(|| "invalid coord observation".into())
 }
 
 fn overlaps(left: &str, right: &str) -> bool {
@@ -562,8 +573,8 @@ fn empty_coord() -> Value {
     json!({"claims": [], "contention": [], "drops": [], "needs": []})
 }
 
-fn collect_coord(root: &Path, agent_do: Option<&Path>, peers: &[Value]) -> Value {
-    let Some(agent_do) = agent_do.filter(|_| !peers.is_empty()) else {
+fn collect_coord(root: &Path, agent_do: Option<&Path>, _peers: &[Value]) -> Value {
+    let Some(agent_do) = agent_do else {
         return empty_coord();
     };
     let (claim_rows, drop_rows, need_rows) = thread::scope(|scope| {
@@ -578,11 +589,21 @@ fn collect_coord(root: &Path, agent_do: Option<&Path>, peers: &[Value]) -> Value
             )
         });
         (
-            claims.join().unwrap_or_default(),
-            drops.join().unwrap_or_default(),
-            needs.join().unwrap_or_default(),
+            claims
+                .join()
+                .unwrap_or_else(|_| Err("coord claims worker failed".into())),
+            drops
+                .join()
+                .unwrap_or_else(|_| Err("coord drops worker failed".into())),
+            needs
+                .join()
+                .unwrap_or_else(|_| Err("coord needs worker failed".into())),
         )
     });
+    let observed = claim_rows.is_ok();
+    let claim_rows = claim_rows.unwrap_or_default();
+    let drop_rows = drop_rows.unwrap_or_default();
+    let need_rows = need_rows.unwrap_or_default();
     let mut claims: Vec<Value> = claim_rows
     .into_iter()
     .map(|claim| {
@@ -703,7 +724,7 @@ fn collect_coord(root: &Path, agent_do: Option<&Path>, peers: &[Value]) -> Value
         })
     })
     .collect();
-    json!({"claims": claims, "contention": contention, "drops": drops, "needs": needs})
+    json!({"claims": claims, "contention": contention, "drops": drops, "needs": needs, "observed": observed})
 }
 
 /// Read a caller-supplied coord snapshot. Peer rows are taken as given (they
@@ -1489,7 +1510,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             ),
         );
     }
-    Ok(json!({
+    let mut state = json!({
         "generated_at": iso_now(),
         "root": root.to_string_lossy(),
         "name": root.file_name().and_then(|value| value.to_str()).unwrap_or(""),
@@ -1524,7 +1545,46 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "staffing": staffing.snapshot_value(),
         "steward": steward_snapshot.to_value(),
         "all": all,
-    }))
+    });
+    state["dispatch_plan"] = crate::plan::derive(std::slice::from_ref(&state));
+    Ok(state)
+}
+
+/// Linked boards share the same engine; a missing board fails the whole read.
+pub fn derive_linked_state(
+    root: &Path,
+    options: &StateOptions,
+    linked: &[PathBuf],
+) -> Result<Value, String> {
+    let root = federation::canonical_replica_root(root)?;
+    let mut states = vec![derive_board_state(&root, options)?];
+    for root in linked {
+        let canonical = federation::canonical_replica_root(root)?;
+        if states
+            .iter()
+            .any(|s| s["root"].as_str() == canonical.to_str())
+        {
+            continue;
+        }
+        let mut linked_options = options.clone();
+        linked_options.coord_file = None; // a local observation never describes another board
+        let state = derive_board_state(&canonical, &linked_options)?;
+        if state["board"]["board_id"].is_string()
+            && states
+                .iter()
+                .any(|s| s["board"]["board_id"] == state["board"]["board_id"])
+        {
+            return Err(format!(
+                "ambiguous linked board identity at {}",
+                canonical.display()
+            ));
+        }
+        states.push(state);
+    }
+    let plan = crate::plan::derive(&states);
+    let mut state = states.remove(0);
+    state["dispatch_plan"] = plan;
+    Ok(state)
 }
 
 pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, String> {
@@ -1566,7 +1626,12 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
                     return overlay;
                 }
                 let peers = collect_peers(&root, options.agent_do.as_deref());
-                let coord = collect_coord(&root, options.agent_do.as_deref(), &peers);
+                let observed = peers.is_ok();
+                let peers = peers.unwrap_or_default();
+                let mut coord = collect_coord(&root, options.agent_do.as_deref(), &peers);
+                if !observed {
+                    coord["observed"] = false.into();
+                }
                 (peers, coord)
             });
             let drift_job = scope.spawn(|| drift_state(&root, &board_dir, options));

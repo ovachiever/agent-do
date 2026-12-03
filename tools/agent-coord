@@ -304,12 +304,12 @@ Commands:
   bell ring --for <agent>                Ring a live named peer (routing only, no content)
   bell check --from-hook                 Consume a pending ring at UserPromptSubmit or Stop
                                          (stdin hook JSON); errors/unsupported events stay silent
-  claims                                 List advisory claims
+  claims [--observe]                     List advisory claims without renewing presence when observing
   claim <path> [--reason <text>]         Claim a path
   release <path>                         Release a claimed path
   need add <key> --why <text> [--from <agent>]
                                          Declare a dependency; --for is an alias for --from
-  need list [--all]                      List dependencies
+  need list [--all] [--observe]          List dependencies
   need clear <key>                       Clear a dependency you own
   publishes                              List published artifacts
   publish add <key> --status <s> --summary <text> [--ref <ref> ...] [--file <path>]
@@ -384,7 +384,7 @@ Commands:
                                          failed; released steps back from a reservation and is refused
                                          after dispatch started; the delivery stage never moves on a
                                          receipt
-  drops [--for-me] [--all]               List open drops (or just the ones addressed to you);
+  drops [--for-me] [--all] [--observe]   List open drops (or just the ones addressed to you);
                                          --all includes resolved ones, each with its delivery stage
                                          (recorded, recipient resolved, bell queued, acknowledged,
                                          completed) and its host-notification state. A note is a
@@ -2281,7 +2281,9 @@ class CoordStore:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
     def _read_json(self, path: Path, default: Any) -> Any:
-        if self.storage == "git-canonical":
+        # Scheduling observations must never turn corrupt legacy state into
+        # an empty, apparently uncontended project.
+        if self.storage == "git-canonical" or self.observe:
             value = strict_json(path, default)
             if not isinstance(value, dict) or ("version" in value and value["version"] != PROJECT_VERSION):
                 raise CoordinationRefused("unsupported_schema", f"Unknown canonical Coord schema at {path}")
@@ -6608,7 +6610,7 @@ def parser() -> argparse.ArgumentParser:
     bell_check = bell_sub.add_parser("check")
     bell_check.add_argument("--from-hook", required=True, action="store_true")
 
-    sub.add_parser("claims")
+    sub.add_parser("claims").add_argument("--observe", action="store_true")
     claim_p = sub.add_parser("claim")
     claim_p.add_argument("path")
     claim_p.add_argument("--reason")
@@ -6625,6 +6627,7 @@ def parser() -> argparse.ArgumentParser:
     need_add.add_argument("--from", "--for", dest="from_target")
     need_list = need_sub.add_parser("list")
     need_list.add_argument("--all", action="store_true")
+    need_list.add_argument("--observe", action="store_true")
     need_clear = need_sub.add_parser("clear")
     need_clear.add_argument("key")
 
@@ -6672,6 +6675,7 @@ def parser() -> argparse.ArgumentParser:
     drop_wake.add_argument("--evidence", default=None)
 
     drops_p = sub.add_parser("drops")
+    drops_p.add_argument("--observe", action="store_true")
     drops_p.add_argument("--for-me", action="store_true", dest="for_me")
     drops_p.add_argument("--all", action="store_true", dest="include_resolved")
     drops_p.add_argument("--wake", action="store_true", dest="wake")
@@ -6911,7 +6915,7 @@ def main(argv: list[str]) -> int:
     # session it had just retired reading present (mn-1d4f4b). The observing
     # store derives no identity and takes no lock, so it writes nothing and a
     # project with no coord store keeps none.
-    observing = args.command == "peers" and args.observe
+    observing = getattr(args, "observe", False)
     try:
         if observing:
             store = CoordStore(Path.cwd(), identify=False, observe=True)
@@ -7143,7 +7147,7 @@ def main(argv: list[str]) -> int:
 
     if args.command == "claims":
         claims = store.claims()
-        return print_payload({"success": True, "tool": "coord", "claims": claims}, args.json)
+        return print_payload({"success": True, "tool": "coord", "claims": claims, "observed": observing}, args.json)
 
     if args.command == "claim":
         ok, claim, message = store.claim(args.path, args.reason, args.strength)
@@ -7164,7 +7168,7 @@ def main(argv: list[str]) -> int:
             return print_payload({"success": True, "tool": "coord", "need": payload}, args.json)
         if args.need_command == "list":
             payload = store.needs(include_all=args.all)
-            return print_payload({"success": True, "tool": "coord", "needs": payload}, args.json)
+            return print_payload({"success": True, "tool": "coord", "needs": payload, "observed": observing}, args.json)
         if args.need_command == "clear":
             ok, payload = store.clear_need(args.key)
             if not ok:
@@ -7313,7 +7317,7 @@ def main(argv: list[str]) -> int:
     if args.command == "drops":
         payload = store.drops(for_me=args.for_me, include_resolved=args.include_resolved)
         if args.json:
-            return print_payload({"success": True, "tool": "coord", "drops": payload}, True)
+            return print_payload({"success": True, "tool": "coord", "drops": payload, "observed": observing}, True)
         if not payload:
             print("No drops." if args.include_resolved else "No open drops (--all includes resolved).")
             return 0

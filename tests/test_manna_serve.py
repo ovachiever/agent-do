@@ -49,6 +49,7 @@ ISSUES = [
 
 STUB_PEERS = {
     "success": True,
+    "observed": True,
     "peers": [
         {"agent_id": "session-deadbeefdead", "status": "active", "age": "3s ago", "age_seconds": 3, "runtime": "claude", "focus": {"goal": "building the thing"},
          "pulse": {"status": "needs-user", "activity": "Bash", "latest_prompt": "please fix it", "updated_at": "2026-08-24T00:00:00Z", "turns": 4, "todo": {"done": 1, "total": 3, "current": "fix unicode"}}},
@@ -58,13 +59,13 @@ STUB_PEERS = {
         {"agent_id": "session-dead00000000", "status": "dead", "age": "3h ago", "age_seconds": 10800, "runtime": "claude", "focus": {}},
     ],
 }
-STUB_CLAIMS = {"success": True, "claims": [
+STUB_CLAIMS = {"success": True, "observed": True, "claims": [
     {"path": "tools/x", "owner": "session-deadbeefdead", "owner_status": "active", "reason": "building", "strength": "soft", "updated_at": "2026-08-24T00:00:00Z"},
     {"path": "tools/x/sub.py", "owner": "session-0000aaaa1111", "owner_status": "active", "reason": "also here", "strength": "soft", "updated_at": "2026-08-24T00:00:00Z"},
     {"path": "docs", "owner": "session-dead00000000", "owner_status": "dead", "reason": "old", "strength": "soft", "updated_at": "2026-08-01T00:00:00Z"},
     {"path": "README.md", "owner": "codex-feedfacefeedface", "owner_status": "idle", "reason": "docs", "strength": "soft", "updated_at": "2026-08-24T00:00:00Z"},
 ]}
-STUB_DROPS = {"success": True, "drops": [
+STUB_DROPS = {"success": True, "observed": True, "drops": [
     {"for": "session-deadbeefdead", "path": "notes.md", "note": "read this", "owner_label": "session-0000aaaa1111", "created_at": "2026-08-24T00:00:00Z"},
 ]}
 STUB_RECONCILE = {"success": True, "findings": [
@@ -89,10 +90,10 @@ def make_stub_agent_do(directory: Path) -> Path:
         "#!/usr/bin/env python3\nimport json, os, sys\n"
         f"PEERS = {STUB_PEERS!r}\nRECON = {STUB_RECONCILE!r}\nCLAIMS = {STUB_CLAIMS!r}\nDROPS = {STUB_DROPS!r}\n"
         "a = sys.argv[1:]\n"
-        "if a[:3] == ['coord', 'peers', '--json']: print(json.dumps(PEERS)); sys.exit(0)\n"
+        "if a[:2] == ['coord', 'peers']: print(json.dumps(PEERS)); sys.exit(0)\n"
         "if a[:3] == ['coord', 'claims', '--json']: print(json.dumps(CLAIMS)); sys.exit(0)\n"
         "if a[:3] == ['coord', 'drops', '--json']: print(json.dumps(DROPS)); sys.exit(0)\n"
-        "if a[:2] == ['coord', 'need']: print(json.dumps({'success': True, 'needs': []})); sys.exit(0)\n"
+        "if a[:2] == ['coord', 'need']: print(json.dumps({'success': True, 'observed': True, 'needs': []})); sys.exit(0)\n"
 
         "if a[:3] == ['manna', 'reconcile', '--json']: print(json.dumps(RECON)); sys.exit(1)\n"
         "if a[:1] == ['manna'] and os.environ.get('STUB_LOG'):\n"
@@ -1280,6 +1281,142 @@ class TrackDispatchTests(unittest.TestCase):
         self.assertEqual(summary["status_counts"].get("active", 0), counts.get("active", 0))
         self.assertEqual(summary["status_counts"].get("ready", 0), 3, "two items and one dispatchable track")
         self.assertEqual(summary["total"], len(DISPATCH_ISSUES))
+
+
+class DispatchPlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from unittest.mock import patch
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / "board"
+        self.root.mkdir()
+        git(self.root, "init", "-q")
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        self.env = dict(os.environ, AGENT_DO_HOME=str(self.home), AGENT_DO_AI="0",
+                        MANNA_SESSION_ID="dispatch-test", MANNA_SESSION_TOKEN="dispatch-test-token-for-isolated-fixtures-only",
+                        CODEX_THREAD_ID="dispatch-test", MANNA_STATE_AGENT_DO=str(REPO / "agent-do"))
+        self.env.pop("AGENT_DO_COORD_SESSION", None)
+        self.patch = patch.dict(os.environ, self.env, clear=True)
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.core = board_lib._state_binary()
+        self.run_core("init")
+        created = self.run_core("create", "Dispatch fixture", "--json")
+        self.item = created["issue"]
+        self.paths = ["src/feature.rs", "tests/feature.rs"]
+        self.shared = ["project/index"]
+        self.catalog()
+
+    def run_core(self, *args: str, root: Path | None = None) -> dict:
+        import yaml
+        result = subprocess.run([str(self.core), *args], cwd=root or self.root,
+                                env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return yaml.safe_load(result.stdout)
+
+    def catalog(self, stale: bool = False) -> None:
+        import steward
+        entry = dict(content_hash="stale" if stale else steward.item_content_hash(self.item),
+                     work_kind="build", display_title=self.item["title"], summary="Fixture",
+                     priority="p1", circuit="dispatch", readiness="ready",
+                     footprint=dict(paths=self.paths, shared_surfaces=self.shared))
+        (self.root / ".manna/steward.json").write_text(json.dumps(dict(
+            schema="steward-catalog/2", board={}, items={self.item["id"]:entry})))
+
+    def coord(self, *args: str) -> dict:
+        result = subprocess.run([str(REPO / "tools/agent-coord"), *args, "--json"],
+                                cwd=self.root, env=self.env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_claim_binds_fresh_paths_and_shared_surfaces(self) -> None:
+        claimed = self.run_core("claim", self.item["id"])
+        self.assertEqual(claimed["coord_binding"]["status"], "bound")
+        self.assertEqual(set(self.coord("focus", "show")["focus"]["paths"]), set(self.paths+self.shared))
+        claims = self.coord("claims", "--observe")["claims"]
+        self.assertEqual({c["path"] for c in claims}, set(self.paths+self.shared))
+        self.assertEqual({c["owner"] for c in claims}, {self.coord("whoami")["agent_id"]})
+        state = self.run_core("state", "--json", "--cached-drift")
+        self.assertEqual(state["dispatch_plan"]["waves"][0]["active"][0]["id"], self.item["id"])
+        self.assertEqual(state["dispatch_plan"]["waves"][0]["launchable_builders"], [])
+
+    def test_binding_refusal_retains_claim_and_never_steals_peer_path(self) -> None:
+        import yaml
+        peer_env = dict(self.env, MANNA_SESSION_ID="other-fixture", CODEX_THREAD_ID="other-fixture",
+                        MANNA_SESSION_TOKEN="other-fixture-token-for-isolated-tests-only")
+        peer = subprocess.run([str(REPO / "tools/agent-coord"), "claim", self.paths[0], "--json"],
+                              cwd=self.root, env=peer_env, text=True, capture_output=True)
+        self.assertEqual(peer.returncode, 0, peer.stdout+peer.stderr)
+        owner = json.loads(peer.stdout)["claim"]["owner"]
+        result = subprocess.run([str(self.core), "claim", self.item["id"]], cwd=self.root,
+                                env=self.env, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("retained", yaml.safe_load(result.stdout)["error"])
+        row = self.run_core("show", self.item["id"], "--json")["issue"]
+        self.assertEqual(row["status"], "in_progress")
+        self.assertEqual(row["claimed_by"], self.env["MANNA_SESSION_ID"])
+        claims = self.coord("claims", "--observe")["claims"]
+        self.assertEqual(next(c for c in claims if c["path"] == self.paths[0])["owner"], owner)
+
+    def test_stale_claim_does_not_bind_guessed_paths(self) -> None:
+        self.catalog(stale=True)
+        claimed = self.run_core("claim", self.item["id"])
+        self.assertEqual(claimed["coord_binding"]["reason"], "uncataloged_or_stale")
+        self.assertEqual(self.coord("claims", "--observe")["claims"], [])
+
+    def test_observation_and_web_adapter_preserve_plan_without_writes(self) -> None:
+        self.coord("focus", "set", "Fixture reader", "--path", "unrelated")
+        def snapshot():
+            return {str(p): (p.read_bytes(), p.stat().st_mtime_ns) for base in (self.root/".git", self.home)
+                    for p in base.rglob("*") if p.is_file()}
+        before = snapshot()
+        direct = self.run_core("state", "--json", "--cached-drift")["dispatch_plan"]
+        adapted = board_lib.derive(self.root, REPO / "agent-do")["dispatch_plan"]
+        self.assertEqual(direct, adapted)
+        self.assertEqual(len(direct["waves"][0]["launchable_builders"]), 1)
+        self.assertEqual(snapshot(), before)
+        for args in [("peers", "--all"), ("claims",), ("drops",), ("need", "list", "--all")]:
+            self.assertTrue(self.coord(*args, "--observe")["observed"])
+        self.assertEqual(snapshot(), before)
+
+    def test_cold_web_state_and_failed_coord_are_not_launchable(self) -> None:
+        state = board_lib.derive(self.root, None)
+        self.assertEqual(state["dispatch_plan"]["waves"][0]["launchable_builders"], [])
+        self.assertEqual(state["dispatch_plan"]["waves"][0]["waiting"][0]["dispatch_reason"], "observation_unavailable")
+
+    def test_linked_dependency_uses_live_target_status(self) -> None:
+        import yaml
+        other = Path(self.tmp.name) / "other"
+        other.mkdir()
+        git(other, "init", "-q")
+        self.run_core("init", root=other)
+        target = self.run_core("create", "Target fixture", "--json", root=other)["issue"]
+        board_id = yaml.safe_load((other / ".manna/federation.yaml").read_text())["board_id"]
+        self.run_core("relate", self.item["id"], "--kind", "depends_on", "--to", f"manna://{board_id}/{target['id']}")
+        def plan():
+            return self.run_core("state", "--json", "--cached-drift", "--linked", str(other))["dispatch_plan"]
+        self.assertEqual(plan()["waves"][0]["launchable_builders"], [])
+        self.run_core("claim", target["id"], root=other)
+        self.run_core("done", target["id"], root=other)
+        self.assertEqual([r["id"] for r in plan()["waves"][0]["launchable_builders"]], [self.item["id"]])
+
+    def test_corrupt_coord_observation_does_not_become_empty_safe_state(self) -> None:
+        identity = self.coord("whoami")
+        claims = Path(identity["coord_root"]) / "claims.json"
+        claims.write_text("{broken")
+        state = self.run_core("state", "--json", "--cached-drift")
+        self.assertFalse(state["coord"]["observed"])
+        self.assertEqual(state["dispatch_plan"]["waves"][0]["launchable_builders"], [])
+        self.assertEqual(claims.read_text(), "{broken")
+
+    def test_linked_missing_board_fails_and_repeated_board_is_deduplicated(self) -> None:
+        state = self.run_core("state", "--json", "--cached-drift", "--linked", str(self.root))
+        self.assertEqual(len(state["dispatch_plan"]["boards"]), 1)
+        result = subprocess.run([str(self.core), "state", "--json", "--cached-drift", "--linked", str(self.root / "missing")],
+                                cwd=self.root, env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(json.loads(result.stdout)["success"])
 
 
 if __name__ == "__main__":

@@ -317,17 +317,19 @@ def coord_cmd(agent_do: Path) -> list[str]:
 
 def coord_peers(root: Path, agent_do: Path | None) -> list[dict[str, Any]]:
     if agent_do is None or not agent_do.is_file():
-        return []
-    out = run([*coord_cmd(agent_do), "peers", "--json"], root, timeout=10)
+        raise RuntimeError("Coord peers observation unavailable")
+    out = run([*coord_cmd(agent_do), "peers", "--all", "--json", "--observe"], root, timeout=10)
     if not out:
-        return []
+        raise RuntimeError("Coord peers observation unavailable")
     try:
         data = json.loads(out)
     except json.JSONDecodeError:
-        return []
+        raise RuntimeError("Coord peers observation unavailable")
+    if not isinstance(data, dict) or data.get("success") is not True or data.get("observed") is not True:
+        raise RuntimeError("Coord peers did not confirm observation")
     peers = data.get("peers") if isinstance(data, dict) else None
     if not isinstance(peers, list):
-        return []
+        raise RuntimeError("Coord peers observation unavailable")
     slim = []
     for peer in peers:
         if not isinstance(peer, dict):
@@ -401,16 +403,20 @@ def attention_key(peer: dict[str, Any]) -> tuple:
 
 def coord_json(root: Path, agent_do: Path | None, *verb: str, key: str) -> list[dict[str, Any]]:
     if agent_do is None or not agent_do.is_file():
-        return []
-    out = run([*coord_cmd(agent_do), *verb, "--json"], root, timeout=10)
+        raise RuntimeError("Coord observation unavailable")
+    out = run([*coord_cmd(agent_do), *verb, "--json", "--observe"], root, timeout=10)
     if not out:
-        return []
+        raise RuntimeError("Coord observation unavailable")
     try:
         data = json.loads(out)
     except json.JSONDecodeError:
-        return []
+        raise RuntimeError("Coord observation unavailable")
+    if not isinstance(data, dict) or data.get("success") is not True or data.get("observed") is not True:
+        raise RuntimeError("Coord did not confirm observation")
     rows = data.get(key) if isinstance(data, dict) else None
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    if not isinstance(rows, list):
+        raise RuntimeError("Invalid Coord observation")
+    return [r for r in rows if isinstance(r, dict)]
 
 
 LIVE_OWNER = frozenset({"active", "idle"})
@@ -470,7 +476,7 @@ def coord_snapshot(root: Path, agent_do: Path | None, peers: list[dict[str, Any]
         )
     drops.sort(key=lambda d: d.get("created_at") or "", reverse=True)
     needs = [{"key": n.get("key"), "why": n.get("why"), "owner": n.get("owner") or n.get("owner_label")} for n in coord_json(root, agent_do, "need", "list", "--all", key="needs")]
-    return {"claims": claims, "contention": contention, "drops": drops, "needs": needs}
+    return {"claims": claims, "contention": contention, "drops": drops, "needs": needs, "observed": True}
 
 
 def _identity_hex(value: str | None) -> str:
@@ -575,6 +581,7 @@ def derive(
     markers: tuple[str, ...] = DECISION_MARKERS,
     live: bool = False,
     coord: dict[str, Any] | None = None,
+    linked: tuple[Path, ...] = (),
     **_: Any,
 ) -> dict[str, Any]:
     """Read the canonical core model. Legacy keyword inputs are accepted so
@@ -586,6 +593,8 @@ def derive(
     caller's cache signature and this payload; the core still folds it (and
     re-ranks attention) itself."""
     command = [str(_state_binary()), "state", "--json"]
+    for board_root in linked:
+        command.extend(["--linked", str(board_root)])
     if not live:
         command.append("--cached-drift")
     for marker in markers:

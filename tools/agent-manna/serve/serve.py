@@ -506,6 +506,8 @@ def hydrate_buckets(state: dict[str, Any]) -> None:
     for key in ROW_BUCKETS:
         if isinstance(state.get(key), list):
             state[key] = swap(state[key])
+    # dispatch_plan is passed through intact: packing and exclusion reasons
+    # belong to Rust, including when coordination is unavailable.
     for wave in state.get("waves") or []:
         if isinstance(wave, dict) and isinstance(wave.get("items"), list):
             wave["items"] = swap(wave["items"])
@@ -603,12 +605,11 @@ class BoardCache:
         if self.gitdir(root) is None:
             peers, coord = [], board_lib.EMPTY_COORD
         else:
-            peers = board_lib.coord_peers(root, AGENT_DO)
-            coord = (
-                board_lib.coord_snapshot(root, AGENT_DO, peers)
-                if peers
-                else board_lib.EMPTY_COORD
-            )
+            try:
+                peers = board_lib.coord_peers(root, AGENT_DO)
+                coord = board_lib.coord_snapshot(root, AGENT_DO, peers)
+            except RuntimeError as error:
+                peers, coord = [], dict(board_lib.EMPTY_COORD, observed=False, error=str(error))
         value = {
             "fetched_at": now,
             "peers": peers,
