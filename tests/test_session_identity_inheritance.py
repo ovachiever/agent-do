@@ -738,6 +738,18 @@ def test_pulse_does_not_bind_an_inherited_proof(root: Path, base: dict[str, str]
     launcher.stop()
 
 
+def test_antigravity_marker_is_preserved(root: Path, base: dict[str, str]) -> None:
+    import runpy
+    helper = runpy.run_path(str(ROOT / "lib/hook_identity.py"))
+    for marker in (None, "", "invalid", new_id()):
+        env = dict(base)
+        env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+        if marker is not None:
+            env["ANTIGRAVITY_CONVERSATION_ID"] = marker
+        result = helper["session_environment"](new_id(), env, "antigravity")
+        check(f"Antigravity helper preserves marker {marker!r} for Manna to validate", result == env)
+
+
 def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -771,6 +783,7 @@ def main() -> None:
 
         print(f"hooks under test: {HOOKS_TREE}")
         scenarios = [
+            test_antigravity_marker_is_preserved,
             test_inherited_session_is_itself,
             test_thread_variables_and_half_pins,
             test_complete_pin_keeps_winning,

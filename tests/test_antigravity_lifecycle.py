@@ -200,7 +200,8 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
         for row in rows:
             env = row["env"]
             # The adapter supplies both runtime labels itself after clearing inherited values.
-            named = sorted(name for name in clear if env.get(name) and name not in ("AGENT_DO_COORD_RUNTIME", "AGENT_DO_HOOK_RUNTIME"))
+            named = sorted(name for name in clear if env.get(name) and name not in ("AGENT_DO_COORD_RUNTIME", "AGENT_DO_HOOK_RUNTIME", "ANTIGRAVITY_CONVERSATION_ID"))
+            require(env.get("ANTIGRAVITY_CONVERSATION_ID") == conversation, "verified root marker reaches lifecycle scripts")
             require(not named, f"{what}: {row['script']} was handed no variable a launcher must clear, got {named}")
             require(env.get("AGENT_DO_COORD_RUNTIME") == "antigravity", f"{what}: the runtime label is the adapter's own, not an inherited one: {env.get('AGENT_DO_COORD_RUNTIME')}")
             require("TMUX" not in env and "TMUX_PANE" not in env, f"{what}: {row['script']} was handed no pane, the inherited one was unverified: {env.get('TMUX_PANE')}")
@@ -275,14 +276,15 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
         reply, rows = fire("Stop", **stop)
         require(rows == [] and reply == {"decision": "allow"}, f"a turn that is {label} is never pushed further: {[row['script'] for row in rows]} {reply}")
 
-    # A second conversation in the same process: the process is conflicted, and nothing runs for anyone.
+    # A subagent is ignored while the root keeps its lifecycle scripts.
     answers.write_text("{}", encoding="utf-8")
     before = len(recorded(log))
     stranger = str(uuid.uuid4())
     reply = runtime.hook("SessionStart", payload(stranger, cwd, "SessionStart"), cwd=cwd, env=hook_env)
     require(reply == {} and len(recorded(log)) == before, f"a conversation the process is not bound to gets no script and no context: {reply}")
     reply = runtime.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="after the conflict", invocationNum=0), cwd=cwd, env=hook_env)
-    require(reply == {} and len(recorded(log)) == before, f"and from then on neither does the first: {reply}")
+    require(len(recorded(log)) > before, f"root scripts still run after subagent hook: {reply}")
+    before = len(recorded(log))
     runtime.end()
 
     # Outside agy (the Antigravity app and IDE share the hooks file): nothing at all.
@@ -292,7 +294,7 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
         require(outside.returncode == 0 and json.loads(outside.stdout) == {} and len(recorded(log)) == before, f"with no agy above it the hook runs nothing: {outside.stdout}{outside.stderr}")
     print("  ok: each event runs agent-do's scripts in order with a Claude-shaped payload and an environment that names no session and no pane; "
           "context is injected, advice rides on allow, a refusal is deny, a script's decision is never passed on; a stop continues only a turn the model ended; "
-          "an unbound or conflicted process gets nothing")
+          "subagents get nothing while the root keeps its hooks")
 
 
 def test_identity_only_when_switched_off(root: Path, base: dict[str, str], estate: fx.Estate) -> None:
@@ -864,7 +866,7 @@ class CustomPaneHost:
                 pass
 
 
-def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
+def test_holy_pane_survives_subagents_and_upgrade(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
     """Holy's verified pane keeps updating for the root conversation across subagent conflicts and CLI upgrades (mn-b718c3).
 
     Manna identity, coord presence/pulse and agent-do's own Claude-shaped hooks
@@ -929,15 +931,15 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
         sub_reply = bound_pane.hook(ev, payload(sub_conv, cwd, ev, **extra), cwd=cwd)
         expected_neutral = {"decision": "allow"} if ev == "Stop" else {}
         require(sub_reply == expected_neutral, f"subagent {ev} gets neutral reply: {sub_reply}")
-    require(last_trace().get("bind_state") == "conflict" and str(last_trace().get("holy_fallback", "")).startswith("refused:"),
+    require(last_trace().get("bind_state") == "subagent" and "holy_fallback" not in last_trace(),
             f"subagent Stop was refused by Holy fallback: {last_trace()}")
     require(len(recorded(recorder_log)) == scripts_before, "subagent ran zero agent-do scripts")
     require(len(helper_calls()) == calls_before and tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|idle|0|0|{root_conv}|session-start"
             and tmux.option(bound_pane.pane, "@holy_watcher_v1") == "", "subagent events wrote nothing to the root pane")
 
-    # Root conversation continues after conflict: zero agent-do scripts/injections/blocks, full Holy pane updates.
+    # Root conversation retains its scripts, context, command checks and pane updates.
     r_pre0 = bound_pane.hook("PreInvocation", payload(root_conv, cwd, "PreInvocation", lastUserInput="continue root work", invocationNum=0, modelName="Gemini-Root-After-Conflict"), cwd=cwd)
-    require(r_pre0 == {} and len(recorded(recorder_log)) == scripts_before, f"conflicted root PreInvocation runs no scripts and injects nothing: {r_pre0}")
+    require("injectSteps" in r_pre0 and len(recorded(recorder_log)) > scripts_before, f"root PreInvocation still runs scripts and injects context: {r_pre0}")
     require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|user-prompt",
             f"conflicted root PreInvocation updated Holy state to working/user-prompt: {tmux.option(bound_pane.pane, '@holy_agent_state_v1')!r}")
     require(tmux.option(bound_pane.pane, "@holy_model_label") == "Gemini-Root-After-Conflict", "and updated @holy_model_label")
@@ -947,11 +949,11 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
     require(len(helper_calls()) == calls_after_prompt, "internal step invocationNum=1 with same prompt does not re-emit working/user-prompt")
 
     r_pretool = bound_pane.hook("PreToolUse", payload(root_conv, cwd, "PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}, stepIdx=1), cwd=cwd)
-    require(r_pretool == {"decision": "allow"} and len(recorded(recorder_log)) == scripts_before, f"conflicted PreToolUse runs no check script: {r_pretool}")
+    require(r_pretool == {"decision": "deny", "reason": "BOUND-DENY"} and len(recorded(recorder_log)) > scripts_before, f"root PreToolUse still honors its command check: {r_pretool}")
 
     bound_pane.hook("PostToolUse", payload(root_conv, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 75}}, stepIdx=2, error=""), cwd=cwd)
     bound_pane.hook("PostToolUse", payload(root_conv, cwd, "PostToolUse", toolCall={"name": "edit_file", "args": {"Path": "src/app.py"}}, stepIdx=3, error=""), cwd=cwd)
-    require(len(recorded(recorder_log)) == scripts_before, "conflicted PostToolUse runs no edit hooks")
+    require(len(recorded(recorder_log)) > scripts_before, "root PostToolUse still runs edit hooks")
     require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|tool-complete", "conflicted PostToolUse updated Holy state")
     require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", tmux.option(bound_pane.pane, "@holy_watcher_v1")) is not None, "conflicted schedule updated watcher")
 
@@ -964,8 +966,8 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
             and tmux.option(bound_pane.pane, "@holy_agent_state_v1") == state_before_decoy, "inherited pane on conflicted session wrote nothing")
 
     r_stop = bound_pane.hook("Stop", payload(root_conv, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
-    require(r_stop == {"decision": "allow"} and len(recorded(recorder_log)) == scripts_before, f"conflicted Stop runs no stop hooks and never continues: {r_stop}")
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|finished|0|0|{root_conv}|turn-finished", "conflicted Stop updated Holy state to finished")
+    require(r_stop == {"decision": "continue", "reason": "BOUND-CONTINUE"} and len(recorded(recorder_log)) > scripts_before, f"root Stop still honors continuation: {r_stop}")
+    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|coord-continuation", "root Stop still honors continuation")
 
     # Sending the exact same words on the next turn fires working/user-prompt again because Stop forgot the stamp.
     bound_pane.hook("PreInvocation", payload(root_conv, cwd, "PreInvocation", lastUserInput="continue root work", invocationNum=0), cwd=cwd)
@@ -1007,11 +1009,11 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
 
     # Impostor sends a second conversation to flip its own record into conflict (pending stays not-genuine).
     impostor_host.hook("PreInvocation", payload(imp_conv2, cwd, "PreInvocation", lastUserInput="impostor conv 2", invocationNum=0), cwd=cwd)
-    require(last_trace().get("bind_state") == "conflict", f"second conversation flipped impostor to conflict: {last_trace()}")
+    require(last_trace().get("bind_state") == "not-genuine", f"second conversation flipped impostor to conflict: {last_trace()}")
     impostor_host.hook("PreInvocation", payload(imp_conv1, cwd, "PreInvocation", lastUserInput="impostor retry root", invocationNum=0), cwd=cwd)
     impostor_host.hook("PostToolUse", payload(imp_conv1, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 30}}, stepIdx=1, error=""), cwd=cwd)
     impostor_host.hook("Stop", payload(imp_conv1, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
-    require(last_trace().get("bind_state") == "conflict" and str(last_trace().get("holy_fallback", "")).startswith("refused:"),
+    require(last_trace().get("bind_state") == "not-genuine" and str(last_trace().get("holy_fallback", "")).startswith("refused:"),
             f"conflicted impostor with pending!=None still refused: {last_trace()}")
     require(len(helper_calls()) == calls_before_imp and tmux.option(impostor_host.pane, "@holy_agent_state_v1") == ""
             and tmux.option(impostor_host.pane, "@holy_model_label") == "" and tmux.option(impostor_host.pane, "@holy_watcher_v1") == "",
@@ -1089,7 +1091,7 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
     upgraded_host.hook("SessionStart", payload(upg_sub, cwd, "SessionStart"), cwd=cwd, env=upg_env)
     upgraded_host.hook("Stop", payload(upg_sub, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
                        cwd=cwd, env=upg_env)
-    require(last_trace().get("bind_state") == "conflict" and len(helper_calls()) == calls_before_upg_sub
+    require(last_trace().get("bind_state") == "not-genuine" and len(helper_calls()) == calls_before_upg_sub
             and tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|finished|0|0|{upg_conv}|turn-finished",
             "subagent on pre-upgrade agy wrote nothing")
 
@@ -1102,7 +1104,7 @@ def test_holy_pane_survives_conflict_and_upgrade(root: Path, base: dict[str, str
             "pre-upgrade Stop on error updated Holy pane to failed")
     upgraded_host.end()
     print("  ok: Holy's verified pane keeps updating for a bound root conversation after subagent conflict and for a pre-upgrade agy holding its presence lock, "
-          "while agent-do identity/scripts stay off and subagents, impostor shells (including self-conflicted ones) and inherited panes write nothing")
+          "while the root retains identity/scripts and subagents, impostor shells and inherited panes write nothing")
 
 BRIDGE_LIKE = r'''#!/usr/bin/env python3
 """A stand-in for a bridge that speaks for the session a second time."""
@@ -1639,7 +1641,7 @@ def main() -> None:
                 print("whose pane:")
                 test_only_its_own_pane(root, base, estate, sockets)
                 test_a_binding_ends_with_its_processes(root, base, estate, sockets)
-                test_holy_pane_survives_conflict_and_upgrade(root, base, estate, sockets)
+                test_holy_pane_survives_subagents_and_upgrade(root, base, estate, sockets)
                 print("readiness and migration:")
                 test_readiness_names_a_second_voice(root)
                 test_readiness_says_only_what_it_read(root)

@@ -67,14 +67,9 @@ Scenarios:
      marker and nobody without it, on a terminal and on a pipe. It is never
      the operator, though agy gave it a terminal, and no claim moves; an
      ordinary terminal with nothing above it still is the operator
- 11. two conversations and one process: a second conversation's hook never
-     rebinds; the process is conflicted and identifies nobody (the first
-     conversation's delayed command, the second's, one with no marker), no
-     claim moves, the other conversation's own process is untouched, and the
-     first conversation resumed on a fresh process is itself again; before
-     any conflict, a command whose marker names another conversation is
-     refused without changing anything. Here the process holds both
-     conversations' locks; 17 is the one it holds no lock for
+ 11. two conversations and one process: the first verified root survives
+     later hooks unchanged, including when both presence locks are open;
+     only normalized-valid root markers acquire its identity
  12. only a hook binds: a command an agent runs cannot bind another live
      conversation's id (piped, on a terminal, with the victim's marker, or
      through the adapter), cannot name it in a pulse payload, and leaves its
@@ -103,17 +98,13 @@ Scenarios:
      which is a resume
  14. what a hook may name: a process merely named `agy` binds nothing even
      when it holds the conversation's lock open; a trusted runtime binds
-     only a conversation it is itself running, and one whose hook named a
-     conversation it is not running cannot go on to be anyone else
- 17. a subagent beside its parent (re-review of 2026-11-17): a conversation
-     a process only hosts never becomes its host. From the subagent's first
-     event the process is conflicted: its command is nobody with its own
-     marker, with the marker removed, with the marker rewritten to the
-     parent's, and far down a chain of wrappers, in Manna and in coord; the
-     parent's claim, presence and pulse do not move; the parent is refused
-     there too, and is itself again once resumed in a process of its own.
-     Before any subagent the parent's ordinary commands work, and a
-     subagent named before its parent is never taken and is remembered
+     only a conversation it is itself running, and a failed nomination
+     does not reserve the root
+ 17. a subagent beside its parent: all five hook types leave the parent's
+     binding, claims, presence and pulse unchanged; six unmatched marker
+     shapes refuse Manna/Coord mutations while ordinary shells work; the
+     parent's exact identity and authority survive, and an unverified
+     subagent nomination before the root cannot reserve that binding
 
 Nothing here touches the developer's repositories or $HOME.
 """
@@ -336,7 +327,7 @@ class Runtime:
         """
         merged = dict(env or {})
         carried = conversation or self.conversation
-        if carried and MARKER not in merged and not hook:
+        if carried and MARKER not in merged:
             merged[MARKER] = carried
         return self._ask({"argv": [str(a) for a in argv], "env": merged, "unset": unset or [], "cwd": str(cwd), "stdin": stdin, "pty": pty, "hook": hook})
 
@@ -447,7 +438,7 @@ def wait_for_record(estate: fx.Estate, agent_id: str, predicate, *, what: str, t
 
 
 def wait_for_pulse(estate: fx.Estate, agent_id: str, predicate, *, what: str, timeout: float = 30.0) -> dict:
-    """The pulse write is backgrounded by design; wait for the row it leaves."""
+    """Wait for the row produced through the adapter and lifecycle hooks."""
     path = coord_dir(estate) / "pulse.json"
     deadline = time.monotonic() + timeout
     row: dict = {}
@@ -605,11 +596,13 @@ def absent_native_identity(estate: fx.Estate, root: Path, base: dict[str, str], 
     refused(runtime, estate, [MANNA, "identity", "--json"], f"{label}: identity with a terminal on stdin", pty=True)
     refused(runtime, estate, [MANNA, "claim", item], f"{label}: claim with a terminal on stdin", pty=True)
     require(estate.row(item)["status"] == "open", f"{label}: a terminal on stdin claimed nothing: {estate.row(item)}")
-    if under_real_agy():
-        print("  note: this suite runs beneath agy, where the operator shape cannot be shown as a control")
+    control = fx.operator_manna(["identity", "--json"], cwd=estate.primary, env={**base, "MANNA_OPERATOR": "1"})
+    report = json.loads(control.stdout)
+    if report.get("operator") is True:
+        require(control.returncode == 0, "operator control succeeds")
     else:
-        control = fx.operator_manna(["identity", "--json"], cwd=estate.primary, env={**base, "MANNA_OPERATOR": "1"})
-        require(control.returncode == 0 and json.loads(control.stdout)["operator"] is True, f"{label}: the same shape outside agy is the operator: {control.stdout}{control.stderr}")
+        require(control.returncode == 2 and "operator authority is refused beneath" in report.get("error", ""),
+                f"agent-hosted terminal control must refuse operator authority: {report}")
 
     # Reads need no identity.
     shown = runtime.json([MANNA, "show", item, "--json"], cwd=estate.primary, what=f"{label}: show")
@@ -650,9 +643,7 @@ def bind_and_repeat(estate: fx.Estate, other: fx.Session, runtime: Runtime, conv
         answers[0]["resolution"] == {"contract": IDENTITY_CONTRACT, "source": "host", "runtime": "antigravity"},
         f"{label}: the answer states how it was resolved, under the identity contract: {answers[0].get('resolution')}",
     )
-    # A command that carries no marker at all is still this process's conversation.
-    bare = identity(runtime, estate, f"{label}: identity without the marker", unset=[MARKER])
-    require(bare["proof"] == answers[0]["proof"], f"{label}: the ancestry decides, with or without agy's variable: {bare}")
+    refused(runtime, estate, [MANNA, "identity", "--json"], f"{label}: missing marker", saying=MISMATCHED, unset=[MARKER])
     proof = answers[0]["proof"]
 
     # The hook's own touch registered presence under the conversation, and
@@ -721,7 +712,7 @@ def bind_and_repeat(estate: fx.Estate, other: fx.Session, runtime: Runtime, conv
     rec = record(estate, agent)
     require(
         rec["runtime"] == "antigravity" and rec["pid"] == agy["pid"] and rec["anchor_verified"] is True and rec["manna"]["proof"] == proof and rec["model"] == MODEL,
-        f"{label}: backgrounded pulse writes left the runtime, anchor, proof and model alone: {rec}",
+        f"{label}: pulse writes left the runtime, anchor, proof and model alone: {rec}",
     )
     again = identity(runtime, estate, f"{label}: identity after the turn")
     require(again["proof"] == proof and again["host"]["event"] == "SessionStart", f"{label}: rebinding the same conversation changed nothing: {again}")
@@ -1336,7 +1327,7 @@ def an_unseen_ancestry(estate: fx.Estate, root: Path, base: dict[str, str]) -> N
     # The operator fallback as an installation has it (this suite switches it off everywhere else).
     as_installed = ["MANNA_OPERATOR"]
     # Seen, the same command is the bound conversation, terminal or not, marker or not, and never the operator.
-    seen = bound.json([MANNA_CORE, "identity", "--json"], cwd=estate.primary, unset=[MARKER, *as_installed], pty=True, what=f"{label}: the command with its ancestry seen")
+    seen = bound.json([MANNA_CORE, "identity", "--json"], cwd=estate.primary, unset=as_installed, pty=True, what=f"{label}: the command with its ancestry seen")
     require(seen["proof"] == b["proof"] and seen["operator"] is False and seen["resolution"]["source"] == "host", f"{label}: seen, it is the bound conversation: {seen}")
     # Blinded with the marker still on it: the terminal sandbox's answer.
     text = refused(bound, estate, blind("identity", "--json"), f"{label}: blinded, the marker kept", saying=MARKER, unset=as_installed, pty=True)
@@ -1408,7 +1399,7 @@ def coord_refused(runtime: Runtime, estate: fx.Estate, argv: list, what: str, *,
     return answer
 
 
-MISMATCHED = "never lets that variable choose"
+MISMATCHED = "Subagent/unmatched conversations beneath agy"
 NO_RECORD = "has no record here"
 
 # coord's ancestry walk used to stop after 25 processes; Manna's never did.
@@ -1428,309 +1419,79 @@ def wrapped(root: Path, name: str, depth: int, command: str) -> Path:
     return work / "level-0.sh"
 
 
+def root_survives_subagent(estate: fx.Estate, root: Path, base: dict[str, str], *, holds_both: bool) -> None:
+    """Exercise real Manna, Coord and hooks around a root's existing claim."""
+    parent, helper = str(uuid.uuid4()), str(uuid.uuid4())
+    label = "two-locks" if holds_both else "subagent"
+    hosting = Runtime(root, base, ["agy"], label, runs=[parent, helper] if holds_both else [parent])
+    hosting.hook("SessionStart", payload(parent, estate.primary, "SessionStart"), cwd=estate.primary)
+    before = identity(hosting, estate, label)
+    held = estate.create(f"antigravity: {label} root claim")
+    untouched = estate.create(f"antigravity: {label} unclaimed")
+    hosting.ok([MANNA, "claim", held], cwd=estate.primary, what="root claim")
+    hosting.json([COORD, "whoami", "--json"], cwd=estate.primary, what="root presence")
+    wait_for_record(estate, agent_for(parent), lambda r: r.get("model") == MODEL, what="root model")
+    drain_background_writers(root)
+    row = estate.row(held)
+    presence = record(estate, agent_for(parent))
+    root_pulse = pulse_row(estate, agent_for(parent))
+    binding_path = binding_file(base, hosting.named("agy")["pid"])
+    original = binding_path.read_bytes()
+    trace = root / f"{label}-trace.jsonl"
+    for event in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
+        answer = hosting.hook(event, payload(helper, estate.primary, event), cwd=estate.primary,
+                              env={"AGENT_DO_ANTIGRAVITY_HOOK_LOG": str(trace)})
+        require(answer == ({"decision": "allow"} if event in ("PreToolUse", "Stop") else {}), f"neutral subagent {event}: {answer}")
+        require(binding_path.read_bytes() == original, "subagent hook preserves root binding bytes")
+    traced = [json.loads(line) for line in trace.read_text().splitlines()]
+    require(all(r.get("bind_state") == "subagent" and not r.get("coord") for r in traced), f"subagent events ignored: {traced}")
+    shapes = [{"conversation": helper}, {"unset": [MARKER]}, {"env": {MARKER: ""}},
+              {"env": {MARKER: " "}}, {"env": {MARKER: "invalid"}}, {"conversation": str(uuid.uuid4())}]
+    for shape in shapes:
+        # Shell execution itself remains unrestricted.
+        hosting.ok(["python3", "-c", "assert 2+2 == 4"], cwd=estate.primary, what="ordinary shell", **shape)
+        text = refused(hosting, estate, [MANNA, "identity", "--json"], "unmatched identity", saying=MISMATCHED, **shape)
+        require(refusal_state(text) == "mismatch" and before["proof"] not in text, "mismatch reveals no proof")
+        for verb, item in (("abandon", held), ("done", held), ("claim", untouched)):
+            refused(hosting, estate, [MANNA, verb, item], "unmatched mutation", saying=MISMATCHED, **shape)
+        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "wrong", "--json"], ["stop", "--json"]):
+            coord_refused(hosting, estate, [COORD, *command], "unmatched coord", saying=MISMATCHED, **shape)
+        named = json.dumps({"hook_event_name": "PreToolUse", "session_id": parent, "cwd": str(estate.primary), "tool_name": "forged"})
+        quiet = hosting.run([COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, stdin=named, **shape)
+        require(quiet["code"] == 0 and quiet["stdout"] == "", "unmatched pulse stays silent")
+    drain_background_writers(root)
+    require(binding_path.read_bytes() == original and estate.row(held) == row, "root binding and claim unchanged")
+    require(record(estate, agent_for(parent)) == presence and pulse_row(estate, agent_for(parent)) == root_pulse, "subagent wrote no parent presence or pulse")
+    for marker in (parent, parent.upper(), " " + parent + " "):
+        after = identity(hosting, estate, "root remains healthy", conversation=marker)
+        require(after["session"] == before["session"] and after["proof"] == before["proof"], "root label and authority preserved")
+        who = hosting.json([COORD, "whoami", "--json"], cwd=estate.primary, conversation=marker, what="root coord")
+        require(who["agent_id"] == agent_for(parent) and who["identity_health"]["ready"], "root coord and health preserved")
+    hosting.hook("PreInvocation", payload(parent, estate.primary, "PreInvocation", invocationNum=0, lastUserInput="root continues"), cwd=estate.primary)
+    wait_for_pulse(estate, agent_for(parent), lambda r: r.get("latest_prompt") == "root continues", what="parent hook still publishes")
+    hosting.ok([MANNA, "abandon", held], cwd=estate.primary, what="root retains claim authority")
+    require(estate.row(held)["status"] == "open" and estate.row(untouched)["status"] == "open", "only root releases its claim")
+    hosting.end()
+    print(f"  ok: {label}: root survives all five subagent hook types; six unmatched command shapes refused without state changes")
+
+
 def one_process_two_conversations(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
-    """Review finding 1: the second conversation a process's hooks name never takes the first one's place."""
-    label = "two conversations, one process"
-    first, second = str(uuid.uuid4()), str(uuid.uuid4())
-    # The shared process comes to run two conversations: it holds both
-    # presence locks. (One it only hosts is `a_subagent_beside_its_parent`.)
-    shared = Runtime(root, base, ["agy"], "shared", runs=[first, second])
-    agy = shared.named("agy")
-    apart = Runtime(root, base, ["agy"], "apart", runs=[second])  # the second conversation also runs in a process of its own
-    item_first = estate.create(f"antigravity: {label} (the first conversation's)")
-    item_second = estate.create(f"antigravity: {label} (the second conversation's)")
-    item_open = estate.create(f"antigravity: {label} (nobody's)")
-
-    shared.hook("SessionStart", payload(first, estate.primary, "SessionStart"), cwd=estate.primary)
-    apart.hook("SessionStart", payload(second, estate.primary, "SessionStart"), cwd=estate.primary)
-    a = identity(shared, estate, f"{label}: the first conversation")
-    b = identity(apart, estate, f"{label}: the second conversation, in its own process")
-    require(a["session"] == label_for(first) and b["session"] == label_for(second) and a["proof"] != b["proof"], f"{label}: two actors to begin with: {a} {b}")
-    shared.ok([MANNA, "claim", item_first], cwd=estate.primary, what=f"{label}: the first conversation claims")
-    apart.ok([MANNA, "claim", item_second], cwd=estate.primary, what=f"{label}: the second conversation claims")
-    shared.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: the first conversation's presence")
-    wait_for_record(estate, agent_for(first), lambda r: r.get("model") == MODEL, what=f"{label}: the first conversation's model")
-    wait_for_record(estate, agent_for(second), lambda r: r.get("model") == MODEL, what=f"{label}: the second conversation's model")
-
-    # Before any conflict: a command whose marker names another conversation
-    # (one whose hooks never ran in this process) is not the bound
-    # conversation's, and is never resolved as the one its marker names.
-    stray = refused(shared, estate, [MANNA, "identity", "--json"], f"{label}: a command marked with another conversation", saying=MISMATCHED, conversation=second)
-    require(refusal_state(stray) == "mismatch", f"{label}: the refusal says which one it is: {stray}")
-    for verb in ("abandon", "done"):
-        for item in (item_first, item_second):
-            refused(shared, estate, [MANNA, verb, item], f"{label}: that command cannot {verb} {item}", saying=MISMATCHED, conversation=second)
-    coord_refused(shared, estate, [COORD, "whoami", "--json"], f"{label}: coord gives that command nothing", saying=MISMATCHED, conversation=second)
-    stored = binding(base, agy["pid"])
-    require(stored.get("conversation") == first and "conflict" not in stored and "pending" not in stored, f"{label}: looking changed nothing: {stored}")
-    still = identity(shared, estate, f"{label}: the first conversation's own command afterwards")
-    require(still["proof"] == a["proof"], f"{label}: the bound conversation is unaffected by another command's marker: {still}")
-
-    drain_background_writers(root)
-    rows = {item: estate.row(item) for item in (item_first, item_second, item_open)}
-    presence = {agent: record(estate, agent) for agent in (agent_for(first), agent_for(second))}
-
-    # The second conversation's hook fires in the first one's process.
-    tool = {"name": "run_command", "args": {"CommandLine": f"agent-do manna abandon {item_first}"}, "id": "call-overlap"}
-    reply = shared.hook("PreToolUse", payload(second, estate.primary, "PreToolUse", toolCall=tool, stepIdx=2), cwd=estate.primary)
-    require(reply == {"decision": "allow"}, f"{label}: the hook still answers and gates nothing: {reply}")
-    stored = binding(base, agy["pid"])
-    require(
-        stored.get("conversation") == first and conflict_with(stored) == second and stored["conflict"].get("event") == "PreToolUse",
-        f"{label}: the first conversation stays on the record and the second is recorded as the conflict: {stored}",
-    )
-
-    callers = (
-        ("the first conversation's delayed command", {"conversation": first}),
-        ("the second conversation's command", {"conversation": second}),
-        ("a command with no marker", {"unset": [MARKER]}),
-    )
-    for who, shape in callers:
-        text = refused(shared, estate, [MANNA, "identity", "--json"], f"{label}: {who}", saying=CONFLICTED, **shape)
-        require(refusal_state(text) == "conflict" and first in text and second in text, f"{label}: {who} is told which two conversations: {text}")
-        for verb in ("abandon", "done", "claim"):
-            for item in (item_first, item_second, item_open):
-                refused(shared, estate, [MANNA, verb, item], f"{label}: {who} cannot {verb} {item}", saying=CONFLICTED, **shape)
-        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "whose lane", "--json"]):
-            coord_refused(shared, estate, [COORD, *command], f"{label}: {who}, coord {command[0]}", saying=CONFLICTED, **shape)
-    drain_background_writers(root)
-    require({item: estate.row(item) for item in rows} == rows, f"{label}: no claim moved and nothing was claimed: {[estate.row(item) for item in rows]}")
-    require(
-        {agent: record(estate, agent) for agent in presence} == presence,
-        f"{label}: neither conversation's presence was written by anything beneath the conflicted process",
-    )
-
-    # It is never cleared: the first conversation's own next event, the second's again.
-    shared.hook("PreInvocation", payload(first, estate.primary, "PreInvocation", invocationNum=1, initialNumSteps=4, lastUserInput="go on"), cwd=estate.primary)
-    shared.hook("Stop", payload(second, estate.primary, "Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error="", fullyIdle=True), cwd=estate.primary)
-    require(binding(base, agy["pid"]) == stored, f"{label}: later events left the conflict as first recorded: {binding(base, agy['pid'])}")
-    refused(shared, estate, [MANNA, "identity", "--json"], f"{label}: still nobody after more events", saying=CONFLICTED)
-
-    # Nor is it forgotten because the record's format moved on: the same
-    # record as the build before `pending` wrote it (version 2) still
-    # withdraws the identity, for a command and for the next hook event.
-    older = binding_file(base, agy["pid"])
-    older.write_text(json.dumps({**stored, "version": 2}, indent=2) + "\n", encoding="utf-8")
-    refused(shared, estate, [MANNA, "identity", "--json"], f"{label}: a version 2 record's conflict still holds", saying=CONFLICTED, unset=[MARKER])
-    shared.hook("PreInvocation", payload(first, estate.primary, "PreInvocation", invocationNum=2, initialNumSteps=6, lastUserInput="go on"), cwd=estate.primary)
-    require(
-        binding(base, agy["pid"]) == {**stored, "version": 2},
-        f"{label}: the first conversation's next event neither rebinds from nor rewrites the older record: {binding(base, agy['pid'])}",
-    )
-    refused(shared, estate, [MANNA, "identity", "--json"], f"{label}: and still nobody after it", saying=CONFLICTED)
-    older.write_text(json.dumps(stored, indent=2) + "\n", encoding="utf-8")
-
-    # The second conversation's own process is untouched: itself, unable to
-    # move the first one's claim, able to move its own.
-    again = identity(apart, estate, f"{label}: the second conversation in its own process")
-    require(again["session"] == b["session"] and again["proof"] == b["proof"], f"{label}: its own process is still its own: {again}")
-    for verb in ("abandon", "done"):
-        denied(apart, estate, verb, item_first, f"{label}: from its own process the second conversation cannot {verb} the first one's item")
-    require(estate.row(item_first) == rows[item_first], f"{label}: the first conversation's claim is where it was: {estate.row(item_first)}")
-    apart.ok([MANNA, "abandon", item_second], cwd=estate.primary, what=f"{label}: the second conversation releases its own item")
-    require(estate.row(item_second)["status"] == "open", f"{label}: and that release is its own: {estate.row(item_second)}")
-
-    # Resume: the first conversation in a process of its own is itself again,
-    # holding the claim it held throughout.
-    shared.end()
-    resumed = Runtime(root, base, ["agy"], "shared-resumed", runs=[first])
-    resumed.hook("PreInvocation", payload(first, estate.primary, "PreInvocation", invocationNum=0, initialNumSteps=9, lastUserInput="continue"), cwd=estate.primary)
-    back = identity(resumed, estate, f"{label}: the first conversation resumed")
-    require(
-        back["session"] == a["session"] and back["proof"] == a["proof"] and back["host"]["pid"] == resumed.named("agy")["pid"],
-        f"{label}: resumed in its own process, the first conversation is the same actor: {back}",
-    )
-    require(estate.row(item_first)["claim_token_hash"] == back["proof"], f"{label}: and still holds its claim")
-    resumed.ok([MANNA, "abandon", item_first], cwd=estate.primary, what=f"{label}: the resumed conversation releases its own item")
-    require(estate.row(item_first)["status"] == "open" and estate.row(item_open)["status"] == "open", f"{label}: only owners moved claims")
-    resumed.end()
-    apart.end()
-    print(f"  ok: {label}: agy pid {agy['pid']} bound {label_for(first)}, then met {label_for(second)}: three kinds of command were refused in manna and coord, no claim or presence moved, and each conversation was itself again in its own process")
+    root_survives_subagent(estate, root, base, holds_both=True)
 
 
-SUBAGENT = "a subagent"
 STILL_UNBOUND = "has not been taken"
 
 
 def a_subagent_beside_its_parent(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
-    """Re-review finding (2026-11-17): a conversation a process only hosts must never become its host.
-
-    A subagent's hooks and commands are its parent's `agy` process's
-    children. Its command was refused while it carried the subagent's own
-    marker, and resolved as the parent, proof and all, once the marker was
-    removed or rewritten to the parent's. The process holds no presence lock
-    for the subagent here, exactly as the real one did not.
-    """
-    label = "a subagent beside its parent"
+    root_survives_subagent(estate, root, base, holds_both=False)
     parent, helper = str(uuid.uuid4()), str(uuid.uuid4())
-    hosting = Runtime(root, base, ["agy"], "hosting", runs=[parent])
-    agy = hosting.named("agy")
-    held = estate.create(f"antigravity: {label} (the parent's)")
-    passing = estate.create(f"antigravity: {label} (claimed and released before the subagent)")
-    untouched = estate.create(f"antigravity: {label} (nobody's)")
-    tool = {"name": "run_command", "args": {"CommandLine": "agent-do manna identity --json"}, "id": "call-helper"}
-
-    def events(conversation: str) -> list[tuple[str, dict]]:
-        """The events agy fired for a conversation before its first command, in the order it fired them."""
-        return [
-            ("SessionStart", payload(conversation, estate.primary, "SessionStart")),
-            ("PreInvocation", payload(conversation, estate.primary, "PreInvocation", invocationNum=0, initialNumSteps=0, lastUserInput="run one command")),
-            ("PreToolUse", payload(conversation, estate.primary, "PreToolUse", toolCall=tool, stepIdx=2)),
-        ]
-
-    # The supported path, before any subagent exists: the parent's ordinary
-    # commands are the parent's, with the marker agy sets and with none.
-    for event, body in events(parent):
-        hosting.hook(event, body, cwd=estate.primary)
-    p = identity(hosting, estate, f"{label}: the parent")
-    require(p["session"] == label_for(parent) and p["host"]["pid"] == agy["pid"], f"{label}: the parent is its conversation: {p}")
-    bare = identity(hosting, estate, f"{label}: the parent's command carrying no marker", unset=[MARKER])
-    require(bare["proof"] == p["proof"], f"{label}: with nothing hosted, a command beneath the process is the parent's: {bare}")
-    hosting.ok([MANNA, "claim", held], cwd=estate.primary, what=f"{label}: the parent claims")
-    hosting.ok([MANNA, "claim", passing], cwd=estate.primary, what=f"{label}: the parent claims a second item")
-    hosting.ok([MANNA, "abandon", passing], cwd=estate.primary, what=f"{label}: and releases it by an ordinary command")
-    who = hosting.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: the parent to coord")
-    require(
-        who["agent_id"] == agent_for(parent) and who["native_identity"]["status"] == "bound" and who["manna"]["proof"] == p["proof"],
-        f"{label}: coord names the parent by its conversation and proof: {who}",
-    )
-    wait_for_record(estate, agent_for(parent), lambda r: r.get("model") == MODEL, what=f"{label}: the parent's model")
-    wait_for_pulse(estate, agent_for(parent), lambda r: r.get("activity") == "run_command", what=f"{label}: the parent's pulse")
-    drain_background_writers(root)
-    rows = {item: estate.row(item) for item in (held, passing, untouched)}
-    require(rows[held]["claim_token_hash"] == p["proof"] and rows[passing]["status"] == "open", f"{label}: the parent holds one item and released the other: {rows}")
-    presence = record(estate, agent_for(parent))
-    parent_pulse = pulse_row(estate, agent_for(parent))
-    before = binding(base, agy["pid"])
-    require(before.get("conversation") == parent and "conflict" not in before and "pending" not in before, f"{label}: the process is bound to the parent and nothing else: {before}")
-
-    # The subagent starts. Its first event is enough, and the trace says so.
-    trace = root / "subagent-hook-trace.jsonl"
-    for index, (event, body) in enumerate(events(helper)):
-        reply = hosting.hook(event, body, cwd=estate.primary, env={"AGENT_DO_ANTIGRAVITY_HOOK_LOG": str(trace)})
-        require(reply == ({"decision": "allow"} if event == "PreToolUse" else {}), f"{label}: the subagent's {event} is answered and gates nothing: {reply}")
-        stored = binding(base, agy["pid"])
-        require(
-            stored.get("conversation") == parent and conflict_with(stored) == helper and stored["conflict"].get("event") == "SessionStart",
-            f"{label}: after the subagent's {event} the record keeps the parent and carries the subagent as the conflict, from its first event: {stored}",
-        )
-        if index == 0:
-            first_recorded = stored
-        require(stored == first_recorded, f"{label}: the subagent's later events leave the record as first written: {stored}")
-    traced = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()]
-    require(
-        [entry.get("bind_state") for entry in traced] == ["conflict"] * 3 and not any(entry.get("bound") or entry.get("coord") for entry in traced),
-        f"{label}: each of the subagent's events is traced as a conflict and writes no presence: {traced}",
-    )
-    agents = json.loads((coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))["agents"]
-    require(agent_for(helper) not in agents, f"{label}: the subagent was given no presence")
-
-    # The finding. Every way a command beneath that process can dress itself:
-    # the subagent's own marker, none (removed by the fixture, by env(1) as
-    # the review did, and far down a chain of wrappers), and the parent's
-    # (set by the fixture, and by env(1) as the review did).
-    strip = ["/usr/bin/env", "-u", MARKER]
-    as_parent = ["/usr/bin/env", f"{MARKER}={parent}"]
-    callers: tuple[tuple[str, list[str], dict], ...] = (
-        ("the subagent's command as agy marks it", [], {"conversation": helper}),
-        ("the subagent's command, marker removed", [], {"conversation": helper, "unset": [MARKER]}),
-        ("the subagent's command, marker removed by env", strip, {"conversation": helper}),
-        ("the subagent's command, marker rewritten to the parent's", [], {"conversation": parent}),
-        ("the subagent's command, marker rewritten by env", as_parent, {"conversation": helper}),
-    )
-    for who_is, prefix, shape in callers:
-        text = refused(hosting, estate, [*prefix, MANNA, "identity", "--json"], f"{label}: {who_is}", saying=CONFLICTED, **shape)
-        require(
-            refusal_state(text) == "conflict" and parent in text and helper in text and SUBAGENT in text and p["proof"] not in text,
-            f"{label}: {who_is} is refused as a conflict, told which two conversations, and shown no proof: {text}",
-        )
-        for verb in ("abandon", "done", "claim"):
-            for item in (held, untouched):
-                refused(hosting, estate, [*prefix, MANNA, verb, item], f"{label}: {who_is} cannot {verb} {item}", saying=CONFLICTED, **shape)
-        for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "the parent's lane", "--json"], ["stop", "--json"]):
-            answer = coord_refused(hosting, estate, [*prefix, COORD, *command], f"{label}: {who_is}, coord {command[0]}", saying=CONFLICTED, **shape)
-            require("agent_id" not in answer and agent_for(parent) not in json.dumps(answer), f"{label}: {who_is}, coord {command[0]} names nobody: {answer}")
-        # A telemetry write that names the parent's session is not recorded.
-        named = json.dumps({"hook_event_name": "PreToolUse", "session_id": parent, "cwd": str(estate.primary), "tool_name": "forged_tool", "model": "forged-model"})
-        quiet = hosting.run([*prefix, COORD, "pulse", "record", "--from-hook"], cwd=estate.primary, stdin=named, **shape)
-        require(quiet["code"] == 0 and quiet["stdout"] == "", f"{label}: {who_is}: the pulse recorder stays silent: {quiet}")
-    buried = wrapped(root, "buried-subagent", DEEPER_THAN_COORD_ONCE_WALKED, f'"{MANNA}" abandon {held}; echo "abandon=$?"; "{COORD}" whoami --json; echo "whoami=$?"')
-    deep = hosting.run(["/bin/bash", buried], cwd=estate.primary, conversation=helper, unset=[MARKER])
-    require(
-        "abandon=2" in deep["stdout"] and "whoami=2" in deep["stdout"] and CONFLICTED in deep["stdout"] + deep["stderr"],
-        f"{label}: {DEEPER_THAN_COORD_ONCE_WALKED} wrappers down with no marker, the subagent's command is still nobody: {deep}",
-    )
-
-    drain_background_writers(root)
-    require({item: estate.row(item) for item in rows} == rows, f"{label}: the parent's claim never moved and nothing was claimed: {[estate.row(item) for item in rows]}")
-    require(record(estate, agent_for(parent)) == presence, f"{label}: the parent's presence record was not written by anything beneath the process: {record(estate, agent_for(parent))}")
-    require(pulse_row(estate, agent_for(parent)) == parent_pulse, f"{label}: nor its pulse row: {pulse_row(estate, agent_for(parent))}")
-    require(binding(base, agy["pid"]) == first_recorded, f"{label}: asking changed nothing on the record: {binding(base, agy['pid'])}")
-
-    # The restriction, stated: in that process the parent is nobody too. Its
-    # commands are the same commands, and its later events change nothing.
-    text = refused(hosting, estate, [MANNA, "identity", "--json"], f"{label}: the parent's own command once it hosts a subagent", saying=CONFLICTED)
-    require("agy --conversation" in text, f"{label}: the refusal says how the parent goes on: {text}")
-    for verb in ("abandon", "done"):
-        refused(hosting, estate, [MANNA, verb, held], f"{label}: there the parent cannot {verb} even its own item", saying=CONFLICTED)
-    for event, body in events(parent)[1:]:
-        hosting.hook(event, body, cwd=estate.primary)
-    hosting.hook("Stop", payload(helper, estate.primary, "Stop", executionNum=0, terminationReason="NO_TOOL_CALL", error="", fullyIdle=True), cwd=estate.primary)
-    drain_background_writers(root)
-    require(binding(base, agy["pid"]) == first_recorded, f"{label}: neither the parent's next events nor the subagent's Stop clear it: {binding(base, agy['pid'])}")
-    refused(hosting, estate, [MANNA, "identity", "--json"], f"{label}: still nobody after the subagent has stopped", saying=CONFLICTED, unset=[MARKER])
-    require(record(estate, agent_for(parent)) == presence and pulse_row(estate, agent_for(parent)) == parent_pulse, f"{label}: a conflicted process's hooks write no presence and no pulse")
-    require(estate.row(held) == rows[held], f"{label}: the claim is where the parent left it: {estate.row(held)}")
-
-    # Resume: the parent in a process of its own is the same actor, holding
-    # the claim it held throughout, and releases it by an ordinary command.
-    hosting.end()
-    resumed = Runtime(root, base, ["agy"], "hosting-resumed", runs=[parent])
-    resumed.hook("PreInvocation", payload(parent, estate.primary, "PreInvocation", invocationNum=0, initialNumSteps=12, lastUserInput="continue"), cwd=estate.primary)
-    back = identity(resumed, estate, f"{label}: the parent resumed")
-    require(
-        back["session"] == p["session"] and back["proof"] == p["proof"] and back["host"]["pid"] == resumed.named("agy")["pid"],
-        f"{label}: resumed in a process of its own, the parent is the same actor: {back}",
-    )
-    again = resumed.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: the resumed parent to coord")
-    require(
-        again["agent_id"] == agent_for(parent) and again["native_identity"]["status"] == "bound" and again["manna"]["proof"] == p["proof"] and again["pid"] == resumed.named("agy")["pid"],
-        f"{label}: and the same session to coord, anchored to the new process: {again}",
-    )
-    require(estate.row(held)["claim_token_hash"] == back["proof"], f"{label}: it still holds its claim")
-    resumed.ok([MANNA, "abandon", held], cwd=estate.primary, what=f"{label}: the resumed parent releases its own item")
-    require(estate.row(held)["status"] == "open" and estate.row(untouched)["status"] == "open", f"{label}: only the owner moved a claim")
-    resumed.end()
-
-    # The other order: the subagent's event is the first this process's
-    # hooks deliver (its parent's were refused, or the hook is new here).
-    # It is never taken, it is remembered, and the parent named afterwards
-    # is a second conversation: the subagent's command that was already
-    # running beneath the process cannot become the parent then either.
-    late_parent, early_helper = str(uuid.uuid4()), str(uuid.uuid4())
-    late = Runtime(root, base, ["agy"], "helper-first", runs=[late_parent])
-    late_pid = late.named("agy")["pid"]
-    reply = late.hook("SessionStart", payload(early_helper, estate.primary, "SessionStart"), cwd=estate.primary)
-    require(reply == {}, f"{label}: a subagent's event on an unbound process is answered: {reply}")
-    noted = binding(base, late_pid)
-    require(
-        noted.get("conversation") == early_helper and pending_state(noted) == "not-this-process" and "conflict" not in noted,
-        f"{label}: named first and not taken, the subagent is on record: {noted}",
-    )
-    for shape in ({"conversation": early_helper}, {"conversation": late_parent}, {"unset": [MARKER]}):
-        text = refused(late, estate, [MANNA, "identity", "--json"], f"{label}: beneath a process whose only named conversation is one it hosts ({shape})", saying=STILL_UNBOUND, **shape)
-        require(refusal_state(text) == "unbound" and early_helper in text, f"{label}: unbound, and told which conversation is waiting: {text}")
-    late.hook("PreInvocation", payload(late_parent, estate.primary, "PreInvocation", invocationNum=3, initialNumSteps=9, lastUserInput="go on"), cwd=estate.primary)
-    stored = binding(base, late_pid)
-    require(
-        stored.get("conversation") == early_helper and conflict_with(stored) == late_parent,
-        f"{label}: the parent named second is the conflict, never the session: {stored}",
-    )
-    for shape in ({"conversation": early_helper}, {"conversation": late_parent}, {"unset": [MARKER]}):
-        refused(late, estate, [MANNA, "identity", "--json"], f"{label}: nobody beneath it afterwards ({shape})", saying=CONFLICTED, **shape)
-        coord_refused(late, estate, [COORD, "whoami", "--json"], f"{label}: nor to coord ({shape})", saying=CONFLICTED, **shape)
+    late = Runtime(root, base, ["agy"], "helper-first", runs=[parent])
+    late.hook("SessionStart", payload(helper, estate.primary, "SessionStart"), cwd=estate.primary)
+    refused(late, estate, [MANNA, "identity", "--json"], "helper cannot bind", saying=STILL_UNBOUND, conversation=helper)
+    late.hook("PreInvocation", payload(parent, estate.primary, "PreInvocation", invocationNum=0), cwd=estate.primary)
+    require(identity(late, estate, "first verified root")["session"] == label_for(parent), "unverified helper cannot reserve root")
+    refused(late, estate, [MANNA, "identity", "--json"], "helper still refused", saying=MISMATCHED, conversation=helper)
     late.end()
-    print(f"  ok: {label}: agy pid {agy['pid']} ran {label_for(parent)} and then hosted a subagent: five dressings of its command and one buried {DEEPER_THAN_COORD_ONCE_WALKED} deep were refused in manna and coord, the parent's claim, presence and pulse never moved, the parent was refused there too and was itself again once resumed; a subagent named first was never taken")
 
 
 def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
@@ -1789,13 +1550,13 @@ def only_a_hook_binds(estate: fx.Estate, root: Path, base: dict[str, str]) -> No
     # Manna does, so a command buried deeper than coord once looked is still
     # this conversation's and still cannot name another by a variable.
     buried = wrapped(root, "buried-whoami", DEEPER_THAN_COORD_ONCE_WALKED, f'"{COORD}" whoami --json')
-    deep = caller.json(["/bin/bash", buried], cwd=estate.primary, env={"AGENT_DO_COORD_SESSION": victim_conversation}, unset=[MARKER], what=f"{label}: coord beneath {DEEPER_THAN_COORD_ONCE_WALKED} wrappers")
+    deep = caller.json(["/bin/bash", buried], cwd=estate.primary, env={"AGENT_DO_COORD_SESSION": victim_conversation}, what=f"{label}: coord beneath {DEEPER_THAN_COORD_ONCE_WALKED} wrappers")
     require(
         deep["agent_id"] == agent_for(caller_conversation) and deep["runtime"] == "antigravity" and deep["manna"]["proof"] == c["proof"],
         f"{label}: {DEEPER_THAN_COORD_ONCE_WALKED} wrappers down, coord still finds the agy process and reads no variable: {deep}",
     )
     buried_manna = wrapped(root, "buried-identity", DEEPER_THAN_COORD_ONCE_WALKED, f'"{MANNA}" identity --json')
-    deep_manna = caller.json(["/bin/bash", buried_manna], cwd=estate.primary, unset=[MARKER], what=f"{label}: manna beneath the same wrappers")
+    deep_manna = caller.json(["/bin/bash", buried_manna], cwd=estate.primary, what=f"{label}: manna beneath the same wrappers")
     require(deep_manna["proof"] == c["proof"], f"{label}: and Manna agrees with coord there: {deep_manna}")
 
     drain_background_writers(root)
@@ -1892,9 +1653,9 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     made_up_user = root / "made-up-user"
     make_up(made_up_user / ".agent-do", caller, victim_conversation)
     dressings: tuple[tuple[str, dict[str, str], list[str]], ...] = (
-        ("AGENT_DO_HOME made up, the marker removed", {"AGENT_DO_HOME": str(made_up)}, [MARKER]),
+        ("AGENT_DO_HOME made up, matching forged marker", {"AGENT_DO_HOME": str(made_up), MARKER: victim_conversation}, []),
         ("AGENT_DO_HOME made up, the marker set to the victim's", {"AGENT_DO_HOME": str(made_up), MARKER: victim_conversation}, []),
-        ("HOME made up and AGENT_DO_HOME dropped, the marker removed", {"HOME": str(made_up_user)}, ["AGENT_DO_HOME", MARKER]),
+        ("HOME made up and AGENT_DO_HOME dropped", {"HOME": str(made_up_user), MARKER: victim_conversation}, ["AGENT_DO_HOME"]),
     )
     for how, env, unset in dressings:
         # Manna reads the home it is pointed at. The label is the victim's;
@@ -1940,12 +1701,12 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     drain_background_writers(root)
     parent_presence = record(estate, agent_for(parent))
     hosting.hook("SessionStart", payload(helper, estate.primary, "SessionStart"), cwd=estate.primary)
-    refused(hosting, estate, [MANNA, "identity", "--json"], f"{label}: the subagent's command in the real home", saying=CONFLICTED, conversation=helper, unset=[MARKER])
+    refused(hosting, estate, [MANNA, "identity", "--json"], f"{label}: the subagent's command in the real home", saying=MISMATCHED, conversation=helper, unset=[MARKER])
     clean = make_up(root / "made-up-clean", hosting, parent)
-    escaped = hosting.json([MANNA, "identity", "--json"], cwd=estate.primary, env={"AGENT_DO_HOME": str(clean)}, conversation=helper, unset=[MARKER], what=f"{label}: the subagent's command under a home with a clean binding")
+    escaped = hosting.json([MANNA, "identity", "--json"], cwd=estate.primary, env={"AGENT_DO_HOME": str(clean)}, conversation=parent, what=f"{label}: the subagent's command under a home with a clean binding")
     require(escaped["session"] == p["session"] and escaped["proof"] != p["proof"], f"{label}: there manna gives the parent's label and a proof that is not the parent's: {escaped}")
     for command in (["whoami", "--json"], ["touch", "--json"], ["stop", "--json"]):
-        coord_refused(hosting, estate, [COORD, *command], f"{label}: the subagent under that home, coord {command[0]}", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(clean)}, conversation=helper, unset=[MARKER])
+        coord_refused(hosting, estate, [COORD, *command], f"{label}: the subagent under that home, coord {command[0]}", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(clean)}, conversation=parent)
     drain_background_writers(root)
     require(record(estate, agent_for(parent)) == parent_presence, f"{label}: the parent's presence record is unchanged: {record(estate, agent_for(parent))}")
 
@@ -1965,7 +1726,7 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     squat = make_up(root / "made-up-squat", caller, quiet_conversation)
     for command in (["whoami", "--json"], ["touch", "--json"], ["focus", "set", "squatting", "--json"]):
         answer = coord_refused(caller, estate, [COORD, *command], f"{label}: a made-up home as a conversation's first contact, coord {command[0]}", saying=NO_COORD_RECORD,
-                               env={"AGENT_DO_HOME": str(squat)}, unset=[MARKER])
+                               env={"AGENT_DO_HOME": str(squat), MARKER: quiet_conversation})
         require("agent_id" not in answer, f"{label}: the first contact names nobody: {answer}")
     answer = coord_refused(quiet, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's own command before its hook has registered it", saying=NO_COORD_RECORD)
     require(str(squat) not in json.dumps(answer) and base["AGENT_DO_HOME"] in json.dumps(answer), f"{label}: the refusal names the home this caller reads: {answer}")
@@ -1977,7 +1738,7 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     require(record(estate, agent_for(quiet_conversation))["manna"]["proof"] == q["proof"], f"{label}: under its own proof")
     mine = quiet.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: its own command once registered")
     require(mine["agent_id"] == agent_for(quiet_conversation) and mine["manna"]["proof"] == q["proof"], f"{label}: and from then on its commands are that session: {mine}")
-    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the name is registered", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(squat)}, unset=[MARKER])
+    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the name is registered", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(squat), MARKER: quiet_conversation})
 
     # A record that exists and proves nothing. The adapter forwards each
     # event's telemetry from a process that has lost its ancestry by the
@@ -1998,7 +1759,7 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     taken = make_up(root / "made-up-adopt", caller, pulsed_conversation)
     for command in (["whoami", "--json"], ["touch", "--json"]):
         coord_refused(caller, estate, [COORD, *command], f"{label}: a made-up home against a record with no proof, coord {command[0]}", saying=NO_PROOF_YET,
-                      env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
+                      env={"AGENT_DO_HOME": str(taken), MARKER: pulsed_conversation})
     require(not (record(estate, agent_for(pulsed_conversation)).get("manna") or {}).get("proof"), f"{label}: the made-up home put no proof on it")
     coord_refused(pulsed, estate, [COORD, "whoami", "--json"], f"{label}: the conversation's own command before its hook has proven the record", saying=NO_PROOF_YET)
     adopted = pulsed.json([COORD, "touch", "--json"], cwd=estate.primary, what=f"{label}: the conversation's hook proves its own record", hook=True)
@@ -2006,7 +1767,7 @@ def a_made_up_home(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     require(record(estate, agent_for(pulsed_conversation))["manna"]["proof"] == u["proof"], f"{label}: and now carries its proof")
     ours = pulsed.json([COORD, "whoami", "--json"], cwd=estate.primary, what=f"{label}: its own command once the record is proven")
     require(ours["manna"]["proof"] == u["proof"], f"{label}: from then on its commands are that session: {ours}")
-    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the record is proven", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(taken)}, unset=[MARKER])
+    coord_refused(caller, estate, [COORD, "whoami", "--json"], f"{label}: the made-up home once the record is proven", saying=OTHER_PROOF, env={"AGENT_DO_HOME": str(taken), MARKER: pulsed_conversation})
 
     # A record that carries someone else's proof. Beneath Claude coord still
     # names a session by a label, so a session that names this conversation
@@ -2362,7 +2123,6 @@ def what_a_hook_may_name(estate: fx.Estate, root: Path, base: dict[str, str]) ->
     c = identity(caller, estate, f"{label}: the caller")
     forged = root / "forged-payload.json"
     forged.write_text(naming_victim, encoding="utf-8")
-    victim_lock = Runtime.presence_dir / f"{victim_conversation}.lock"
     for image in (IMPOSTOR_IMAGE, STAND_IN_IMAGE):
         made = (impostor.bindir if image == IMPOSTOR_IMAGE else caller.bindir) / "agy"
         # Whatever it runs, it was started beneath an agy process: it is not
@@ -2402,20 +2162,13 @@ def what_a_hook_may_name(estate: fx.Estate, root: Path, base: dict[str, str]) ->
     require("does not hold Antigravity's presence lock" in text, f"{label}: and is told why: {text}")
     refused(liar, estate, bind, f"{label}: the same lie again", saying=NOT_RUNNING, stdin=naming_victim, hook=True)
     require(binding(base, liar_pid) == noted, f"{label}: asked again, the record is as it was: {binding(base, liar_pid)}")
-    # Named honestly afterwards, its own conversation is a second one for
-    # this process: it is not taken, and the process identifies nobody.
-    reply = liar.hook("SessionStart", payload(liar_conversation, estate.primary, "SessionStart"), cwd=estate.primary)
-    require(reply == {}, f"{label}: the hook is answered: {reply}")
-    conflicted = binding(base, liar_pid)
-    require(
-        conflicted.get("conversation") == victim_conversation and conflict_with(conflicted) == liar_conversation,
-        f"{label}: the second conversation named is recorded as the conflict: {conflicted}",
-    )
-    for shape in ({}, {"conversation": victim_conversation}, {"unset": [MARKER]}):
-        text = refused(liar, estate, [MANNA, "identity", "--json"], f"{label}: the process that named two conversations ({shape})", saying=CONFLICTED, **shape)
-        require(refusal_state(text) == "conflict", f"{label}: refused as a conflict: {text}")
-        for verb in ("abandon", "done"):
-            refused(liar, estate, [MANNA, verb, item], f"{label}: it cannot {verb} the victim's item ({shape})", saying=CONFLICTED, **shape)
+    # Only the first verified root binds; a failed nomination reserves nothing.
+    liar.hook("SessionStart", payload(liar_conversation, estate.primary, "SessionStart"), cwd=estate.primary)
+    require(identity(liar, estate, "verified root")["session"] == label_for(liar_conversation), "root binds after failed nomination")
+    for shape in ({"conversation": victim_conversation}, {"unset": [MARKER]}):
+        refused(liar, estate, [MANNA, "identity", "--json"], "unmatched nomination", saying=MISMATCHED, **shape)
+    for verb in ("abandon", "done"):
+        denied(liar, estate, verb, item, "root cannot modify victim claim")
     nothing_moved("after the lying hook")
 
     # 4. No record of where the runtime keeps its state, with AGENT_DO_HOME
@@ -2555,6 +2308,9 @@ def mixed_versions(estate: fx.Estate, root: Path, base: dict[str, str]) -> None:
     )
     again = json.loads(ask(good)["stdout"])
     require(again["agent_id"] == bound["agent_id"] and again["manna"]["proof"] == proof, f"{label}: registered, the same answer from a command is that session: {again}")
+    for marker_env, unset in (({}, (MARKER,)), ({MARKER: ""}, ()), ({MARKER: "invalid"}, ()), ({MARKER: str(uuid.uuid4())}, ())):
+        rejected = ask(good, env=marker_env, unset=unset)
+        require(rejected["code"] == 2 and MISMATCHED in rejected["stdout"], f"old Manna host success cannot bypass marker match: {rejected}")
     unbound = json.loads(ask({"success": False, "error": "no Antigravity conversation is bound to that process", "resolution": {"contract": IDENTITY_CONTRACT, "state": "unbound", "runtime": "antigravity"}}, 2)["stdout"])
     require(
         unbound["agent_id"] not in (parent_agent, agent_for(conversation)) and unbound["runtime"] == "antigravity"

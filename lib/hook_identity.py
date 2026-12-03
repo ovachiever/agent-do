@@ -44,7 +44,9 @@ def session_updates(value: object, env: dict[str, str], runtime: str = "claude")
     """Only changed exports, including blanks that neutralize inherited names."""
     if runtime in {"codex", "antigravity"}:
         # Codex hooks cannot change command environments. Antigravity is
-        # process-bound. Neither may acquire a Claude identity here.
+        # process-bound with a mandatory root-matching conversation marker.
+        # Preserve that marker for verified adapter calls; neither runtime
+        # may acquire a Claude identity here.
         return {}
     own = session_id(value)
     pinned = complete_pin(env)
