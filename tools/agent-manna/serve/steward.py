@@ -51,17 +51,18 @@ if str(REPO_LIB) not in sys.path:
     sys.path.insert(0, str(REPO_LIB))
 
 FLAG_NAME = "AGENT_DO_MANNA_AI"
-CATALOG_SCHEMA = "steward-catalog/2"
+CATALOG_SCHEMA = "steward-catalog/3"
+LEGACY_CATALOG_SCHEMA = "steward-catalog/2"
 CATALOG_REL = ".manna/steward.json"
 BOARD_LOCK_REL = ".manna/board.lock"
-ITEM_HASH_PREFIX = "steward-item/2"
-BOARD_HASH_PREFIX = "steward-board/2"
+ITEM_HASH_PREFIX = "steward-item/3"
+BOARD_HASH_PREFIX = "steward-board/3"
 # Hex characters kept from a SHA-256 digest (64 bits). The width is a parity
 # contract, never a tuning knob: Rust `steward::short_digest` keeps the same
 # count, and a row's stored hash is compared byte for byte across the two.
 SHORT_DIGEST_HEX_CHARS = 16
 
-LLM_WORK_KINDS = ("build", "verify", "check", "maintenance", "serial_driver")
+LLM_WORK_KINDS = ("build", "live_run", "verify", "check", "maintenance", "serial_driver")
 WORK_KINDS = ("dream", "track") + LLM_WORK_KINDS
 PRIORITIES = ("p0", "p1", "p2", "p3")
 READINESS = ("ready", "needs_spec")
@@ -103,9 +104,16 @@ BROAD_ROOT_SEGMENTS = {
     "docs",
 }
 
+# Balanced route groups belong to the path; surrounding prose brackets do not.
+PATH_SEGMENT = r"(?:[A-Za-z0-9_.+@-]|\([^()/\s]*\)|\[(?:[^\[\]/\s]|\[[^\[\]/\s]*\])*\])+"
 PATH_TOKEN_RE = re.compile(
-    r"(?<![A-Za-z0-9_.-])([A-Za-z0-9_.+-]+(?:/[A-Za-z0-9_.+-]+)+|[A-Za-z0-9_+-]+\.(?:swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md))(?!\w)"
+    rf"(?<![A-Za-z0-9_./@-])({PATH_SEGMENT}(?:/{PATH_SEGMENT})+|[A-Za-z0-9_+-]+\.(?:swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md))(?![\w/@(\[])"
 )
+MULTI_INSTANCE_ENTRYPOINTS = {
+    "page.tsx", "page.ts", "layout.tsx", "loading.tsx", "error.tsx", "route.ts",
+    "index.ts", "index.tsx", "mod.rs", "lib.rs", "__init__.py", "README.md",
+}
+DB_TYPEFILE_NAMES = {"database.types.ts", "database.types.js", "db.types.ts", "supabase.types.ts"}
 
 # `[DRIVER]` anywhere in a title's bracket tags marks a ticket that sequences
 # other lanes instead of building one change.
@@ -296,12 +304,12 @@ def _short_digest(material: str) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:SHORT_DIGEST_HEX_CHARS]
 
 
-def item_content_hash(row: dict[str, Any]) -> str:
+def item_content_hash(row: dict[str, Any], *, prefix: str = ITEM_HASH_PREFIX) -> str:
     """Per-ticket content hash shared with Rust `steward::item_content_hash`."""
     return _short_digest(
         "\0".join(
             [
-                ITEM_HASH_PREFIX,
+                prefix,
                 str(row.get("id") or ""),
                 issue_type(row),
                 _trim(row.get("title")),
@@ -312,7 +320,10 @@ def item_content_hash(row: dict[str, Any]) -> str:
     )
 
 
-def board_state_hash(issues: list[dict[str, Any]]) -> str:
+def board_state_hash(
+    issues: list[dict[str, Any]], *, prefix: str = BOARD_HASH_PREFIX,
+    item_prefix: str = ITEM_HASH_PREFIX,
+) -> str:
     """Whole-board hash shared with Rust `steward::board_state_hash`.
 
     Every row that is not a dream, whatever its status, by id, type, track,
@@ -322,7 +333,7 @@ def board_state_hash(issues: list[dict[str, Any]]) -> str:
         (row for row in issues if issue_type(row) != "dream"),
         key=lambda row: str(row["id"]),
     )
-    parts = [BOARD_HASH_PREFIX]
+    parts = [prefix]
     for row in rows:
         parts.append(
             "\x1f".join(
@@ -330,7 +341,7 @@ def board_state_hash(issues: list[dict[str, Any]]) -> str:
                     str(row["id"]),
                     issue_type(row),
                     str(row.get("track") or ""),
-                    item_content_hash(row),
+                    item_content_hash(row, prefix=item_prefix),
                 ]
             )
         )
@@ -410,12 +421,13 @@ def load_catalog(root: Path) -> dict[str, Any]:
         raise CatalogError(
             f"{CATALOG_REL} is unreadable ({exc}); resolve or delete it, then run `agent-do manna sync`"
         ) from exc
-    if not isinstance(data, dict) or data.get("schema") != CATALOG_SCHEMA:
+    if not isinstance(data, dict) or data.get("schema") not in (CATALOG_SCHEMA, LEGACY_CATALOG_SCHEMA):
         found = data.get("schema") if isinstance(data, dict) else type(data).__name__
         raise CatalogError(
             f"{CATALOG_REL} carries schema {found!r}; this writer owns {CATALOG_SCHEMA}"
         )
     catalog = empty_catalog()
+    catalog["schema"] = data["schema"]
     board = data.get("board")
     if isinstance(board, dict):
         for key in catalog["board"]:
@@ -426,6 +438,10 @@ def load_catalog(root: Path) -> dict[str, Any]:
         catalog["items"] = {
             str(key): value for key, value in items.items() if isinstance(value, dict)
         }
+        for entry in catalog["items"].values():
+            footprint = entry.setdefault("footprint", {})
+            if isinstance(footprint, dict):
+                footprint.setdefault("live_surfaces", [])
     return catalog
 
 
@@ -480,6 +496,9 @@ def update_catalog(
         catalog["items"] = {
             key: value for key, value in catalog["items"].items() if key in open_ids
         }
+        # Partial upgrades keep legacy row hashes readable, but every write
+        # uses the v3 envelope and every newly classified row has a v3 hash.
+        catalog["schema"] = CATALOG_SCHEMA
         after = canonical_json(catalog)
         if after != before:
             _atomic_write(path, after)
@@ -538,19 +557,47 @@ class RepoIndex:
         return cls.from_files(raw_files)
 
 
-def normalize_path(raw: str, index: RepoIndex) -> str | None:
+def _clean_path_token(raw: str) -> str:
+    cleaned = raw.strip().strip("`'\"").rstrip(":;,").strip("`'\"")
+    if cleaned[:1] in ("(", "["):
+        opening = cleaned[0]
+        closing = ")" if opening == "(" else "]"
+        depth = 0
+        for i, char in enumerate(cleaned):
+            if char == opening:
+                depth += 1
+            elif char == closing:
+                depth -= 1
+                if depth == 0:
+                    if i == len(cleaned) - 1:
+                        cleaned = cleaned[1:-1]
+                    break
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.rstrip("/").split(":", 1)[0]
+
+
+def normalize_path(
+    raw: str, index: RepoIndex, *, explicit_text_paths: set[str] | None = None,
+) -> str | None:
     """A repo-relative path a builder could touch, or `None`.
 
     Resolves exact tracked files and directories, unique path suffixes, and
-    unique basenames. A path that is not tracked yet is kept when its parent
-    directory is tracked: that is a file the ticket will create.
+    unique basenames. For a new file in a tracked directory, prefer an existing
+    unique basename unless the text explicitly names the new path or the name
+    is a conventional repeated entrypoint.
     """
-    cleaned = raw.strip().strip("`'\"()[]{}:;,")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    cleaned = cleaned.rstrip("/")
-    if ":" in cleaned:  # `File.ext:455`
-        cleaned = cleaned.split(":", 1)[0]
+    cleaned = _clean_path_token(raw)
+    for segment in cleaned.split("/"):
+        stack: list[str] = []
+        for char in segment:
+            if char in "([":
+                stack.append(char)
+            elif char in ")]":
+                if not stack or stack.pop() != {")": "(", "]": "["}[char]:
+                    return None
+        if stack:
+            return None
     if not cleaned or ".." in cleaned.split("/") or cleaned.startswith("/"):
         return None
     if cleaned.startswith(".manna") or cleaned.startswith(".handoff"):
@@ -571,6 +618,11 @@ def normalize_path(raw: str, index: RepoIndex) -> str | None:
             return None  # ambiguous
         parent = os.path.dirname(cleaned)
         if parent in index.dirs or not index.files:
+            basename = os.path.basename(cleaned)
+            if cleaned not in (explicit_text_paths or set()) and basename not in MULTI_INSTANCE_ENTRYPOINTS:
+                base_hits = index.by_base.get(basename) or []
+                if len(base_hits) == 1:
+                    return base_hits[0]
             return cleaned
         return None
     base_hits = index.by_base.get(cleaned) or []
@@ -592,8 +644,9 @@ def _dedupe(values: list[str]) -> list[str]:
 def extract_mentioned_paths(text: str, index: RepoIndex) -> list[str]:
     """Every path the text names that resolves against the repository."""
     found: list[str] = []
+    explicit = {_clean_path_token(match.group(1)) for match in PATH_TOKEN_RE.finditer(text)}
     for match in PATH_TOKEN_RE.finditer(text):
-        norm = normalize_path(match.group(1), index)
+        norm = normalize_path(match.group(1), index, explicit_text_paths=explicit)
         if norm:
             found.append(norm)
     return _dedupe(found)
@@ -638,11 +691,18 @@ def infer_shared_surfaces(paths: list[str], index: RepoIndex) -> list[str]:
         d for d in index.dirs if os.path.basename(d) in MIGRATION_DIR_NAMES
     )
     surfaces: list[str] = []
+    generated_types = sorted(
+        f for f in index.files
+        if os.path.basename(f) in DB_TYPEFILE_NAMES or f.endswith("/types/database.ts")
+        or f == "types/database.ts"
+    )
     for path in paths:
         is_new = path not in index.files and path not in index.dirs
         if is_new and path.endswith(PROJECT_INDEXED_SOURCE_SUFFIX) and project_indexes:
             surfaces.extend(_nearest_project_indexes(path, project_indexes))
         segments = path.split("/")
+        if any(segment in MIGRATION_DIR_NAMES for segment in segments) or os.path.basename(path) in SCHEMA_FILE_NAMES:
+            surfaces.extend(generated_types)
         for position, segment in enumerate(segments):
             if segment in MIGRATION_DIR_NAMES:
                 surfaces.append("/".join(segments[: position + 1]))
@@ -738,7 +798,7 @@ def deterministic_entry(row: dict[str, Any]) -> dict[str, Any]:
         "summary": _first_sentence(str(row.get("description") or "")) or display,
         "priority": DREAM_PRIORITY if kind == "dream" else TRACK_PRIORITY,
         "circuit": "",
-        "footprint": {"paths": [], "shared_surfaces": []},
+        "footprint": {"paths": [], "shared_surfaces": [], "live_surfaces": []},
         "readiness": "needs_spec" if kind == "dream" else "ready",
         "staffing": None,
         "findings": [],
@@ -797,6 +857,7 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "3. `summary`: one plain-English sentence saying what will exist or be true when the ticket is done.\n"
         "4. `work_kind`:\n"
         "   - `build`: one agent changes product code, configuration, or documents to deliver this ticket.\n"
+        "   - `live_run`: execution that mutates shared staging/production databases, cloud storage, external APIs, or runs a paid corpus-wide model batch. A worktree cannot isolate these effects; record their targets in `live_surfaces`. Building the feature that enables such a run remains `build`; executing the run is `live_run`.\n"
         "   - `verify`: the work is primarily to review, audit, measure, reproduce, or verify something already built (including multi-machine recovery, concurrent-edit durability, or latency/behavior checks), even if it notes minor follow-up documentation or findings, rather than building a new product change.\n"
         "   - `check`: a human-only action or decision with no agent work.\n"
         "   - `maintenance`: upkeep or operational diagnostics with no new behavior for a user (test-suite repair, load-flake fixes, system/kernel/host watcher log correlation and guard upkeep, refactors, tooling or dependency housekeeping, cleanup).\n"
@@ -806,6 +867,7 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "7. `paths`: every repo-relative file or narrow module directory a builder will edit or create for this ticket. Choose from `# Tracked Files` and from the ticket's `mentioned_paths` (paths its text names that exist); a mentioned path that is only read, executed, or cited is not part of the footprint. Name files the ticket will create by their full intended path. Do not invent or guess a documentation file that the ticket never asks to edit. Use specific files or narrow subsystem directories, never a root-wide directory. Leave `paths` empty for `check` tickets and for work that edits nothing.\n"
         "8. `shared_surfaces`: tracked files or directories this ticket changes that many unrelated tickets also change without naming them: a project manifest or project index that lists every source file, a lockfile, a registry or routing table, a schema-migration directory. Leave empty when there are none.\n"
         "9. `circuit`: the `id` of the one existing circuit in `circuits` this ticket belongs to, or an empty string when none fits.\n"
+        "10. `live_surfaces`: named non-worktree execution targets, such as staging_db, cloud_storage, paid_llm_batch, or external_api. Use short snake_case tags, not local file paths. Leave empty when there are none.\n"
         "Plain English throughout, no em-dashes."
     )
 
@@ -829,6 +891,7 @@ def intake_schema(valid_intents: list[str]) -> dict[str, Any]:
         "priority": {"type": "string", "enum": list(PRIORITIES)},
         "paths": {"type": "array", "items": {"type": "string"}},
         "shared_surfaces": {"type": "array", "items": {"type": "string"}},
+        "live_surfaces": {"type": "array", "items": {"type": "string"}},
         "circuit": {"type": "string"},
     }
     return {
@@ -923,12 +986,16 @@ def build_entry(
     if directive:
         readiness = "needs_spec"
 
+    source_text = f"{title}\n{description}\n{read_handoff(ctx.root, row.get('prompt'))}"
+    explicit_text_paths = {
+        _clean_path_token(match.group(1)) for match in PATH_TOKEN_RE.finditer(source_text)
+    }
     paths: list[str] = []
     if work_kind != "check":
         paths.extend(extract_mentioned_paths(f"{title}\n{description}", ctx.index))
         for raw in answer.get("paths") or []:
             if isinstance(raw, str):
-                norm = normalize_path(raw, ctx.index)
+                norm = normalize_path(raw, ctx.index, explicit_text_paths=explicit_text_paths)
                 if norm:
                     paths.append(norm)
     paths = _dedupe(paths)
@@ -937,10 +1004,14 @@ def build_entry(
     if work_kind != "check":
         for raw in answer.get("shared_surfaces") or []:
             if isinstance(raw, str):
-                norm = normalize_path(raw, ctx.index)
+                norm = normalize_path(raw, ctx.index, explicit_text_paths=explicit_text_paths)
                 if norm and (norm in ctx.index.files or norm in ctx.index.dirs):
                     shared.append(norm)
     shared = _dedupe(shared)
+    live_surfaces = _dedupe([
+        re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
+        for raw in (answer.get("live_surfaces") or []) if isinstance(raw, str)
+    ])
 
     findings: list[dict[str, str]] = []
     if readiness == "needs_spec":
@@ -979,7 +1050,7 @@ def build_entry(
         or display,
         "priority": priority,
         "circuit": circuit,
-        "footprint": {"paths": paths, "shared_surfaces": shared},
+        "footprint": {"paths": paths, "shared_surfaces": shared, "live_surfaces": live_surfaces},
         "readiness": readiness,
         "staffing": staffing,
         "findings": findings,
@@ -1009,7 +1080,7 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
         ),
     }
     response = llm_call(
-        "fast",
+        "steward_intake",
         [
             {"role": "system", "content": ctx.system_prompt},
             {
@@ -1021,7 +1092,6 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
         ],
         json_schema=intake_schema(intent_names(ctx.intents)),
         max_tokens=ai_max_tokens(),
-        effort="low",
     )
     answer = _extract_json(response.text)
     if not isinstance(answer, dict):
@@ -1193,6 +1263,7 @@ def compact_record(
                 "work_kind": entry.get("work_kind"),
                 "readiness": entry.get("readiness"),
                 "priority": entry.get("priority"),
+                "live_surfaces": list(footprint.get("live_surfaces") or []),
                 "paths": _dedupe(
                     list(footprint.get("paths") or [])
                     + list(footprint.get("shared_surfaces") or [])
@@ -1246,7 +1317,7 @@ def review_board(
         c for c in catalog["board"].get("circuits") or [] if isinstance(c, dict)
     ]
     response = llm_call(
-        "fast",
+        "steward_board",
         [
             {"role": "system", "content": board_instructions()},
             {
@@ -1263,7 +1334,6 @@ def review_board(
         ],
         json_schema=board_schema(),
         max_tokens=ai_max_tokens(),
-        effort="low",
     )
     parsed = _extract_json(response.text)
     if not isinstance(parsed, dict):
@@ -1381,14 +1451,26 @@ def stale_rows(
 
 
 def catalog_is_fresh(issues: list[dict[str, Any]], catalog: dict[str, Any]) -> bool:
-    """Parity with Rust `StewardSnapshot.fresh`."""
+    """Read freshness, including unchanged legacy rows during a partial upgrade."""
     for row in cataloged_rows(issues):
         entry = catalog["items"].get(str(row["id"]))
-        if not isinstance(entry, dict) or entry.get(
-            "content_hash"
-        ) != item_content_hash(row):
+        if not isinstance(entry, dict) or entry.get("content_hash") not in (
+            item_content_hash(row), item_content_hash(row, prefix="steward-item/2"),
+        ):
             return False
-    return catalog["board"].get("hash") == board_state_hash(issues)
+    return catalog["board"].get("hash") in (
+        board_state_hash(issues),
+        board_state_hash(issues, prefix="steward-board/2", item_prefix="steward-item/2"),
+    )
+
+
+def catalog_needs_warm(issues: list[dict[str, Any]], catalog: dict[str, Any]) -> bool:
+    """A readable v2 or mixed catalog still needs v3 classification."""
+    return (
+        catalog.get("schema") != CATALOG_SCHEMA
+        or bool(stale_rows(cataloged_rows(issues), catalog))
+        or catalog["board"].get("hash") != board_state_hash(issues)
+    )
 
 
 def is_board_warm(root: Path) -> bool:
@@ -1396,7 +1478,7 @@ def is_board_warm(root: Path) -> bool:
     if not cataloged_rows(issues):
         return True
     try:
-        return catalog_is_fresh(issues, load_catalog(root))
+        return not catalog_needs_warm(issues, load_catalog(root))
     except CatalogError:
         return False
 
@@ -1558,9 +1640,9 @@ def run(
 
             # A run with nothing left to write still prunes closed tickets.
             update_catalog(root, lambda *_: None)
-            receipt["fresh"] = catalog_is_fresh(
-                load_board_issues(root), load_catalog(root)
-            )
+            final_issues, final_catalog = load_board_issues(root), load_catalog(root)
+            receipt["fresh"] = catalog_is_fresh(final_issues, final_catalog)
+            receipt["needs_warm"] = catalog_needs_warm(final_issues, final_catalog)
         except CatalogError as exc:
             receipt["error"] = str(exc)
         return receipt

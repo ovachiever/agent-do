@@ -1,0 +1,142 @@
+{
+  "board": {
+    "circuits": [
+      {
+        "id": "roster-ux",
+        "label": "Roster & Lead UX",
+        "summary": "Session roster grouping and worker cleanup."
+      }
+    ],
+    "findings": [
+      {
+        "ids": [
+          "mn-aaaaaa",
+          "mn-bbbbbb"
+        ],
+        "kind": "duplicate",
+        "severity": "warn",
+        "summary": "Both ask for the same sort order."
+      }
+    ],
+    "hash": "0123456789abcdef",
+    "missing_blockers": [
+      {
+        "blocked_by": "mn-aaaaaa",
+        "id": "mn-bbbbbb",
+        "rationale": "Sheet builds on the sorted view."
+      }
+    ],
+    "model": "openrouter/openai/gpt-6.1-terra",
+    "updated_at": "2026-12-03T05:00:00Z"
+  },
+  "items": {
+    "mn-aaaaaa": {
+      "circuit": "roster-ux",
+      "content_hash": "fedcba9876543210",
+      "display_title": "Add Lead view sorting",
+      "findings": [],
+      "footprint": {
+        "live_surfaces": [],
+        "paths": [
+          "src/roster/RosterView.swift",
+          "src/roster/LeadSort.swift"
+        ],
+        "shared_surfaces": [
+          "app/App.xcodeproj/project.pbxproj"
+        ]
+      },
+      "model": "openrouter/openai/gpt-6.1-terra",
+      "priority": "p1",
+      "readiness": "ready",
+      "staffing": {
+        "actor": "builder",
+        "intent": "engineering",
+        "level": "high",
+        "rationale": "Sorting logic over the roster model.",
+        "runtime": "codex",
+        "tier": "flagship"
+      },
+      "summary": "The roster sorts leads first; café ☕ \"quoted\" text survives.",
+      "updated_at": "2026-12-03T05:00:00Z",
+      "work_kind": "build"
+    },
+    "mn-bbbbbb": {
+      "circuit": "",
+      "content_hash": "00112233445566ff",
+      "display_title": "Confirm the sweep sheet on a real desk",
+      "findings": [
+        {
+          "kind": "park_as_dream",
+          "severity": "warn",
+          "summary": "Ticket text says \"design first\": design it before anyone builds it."
+        }
+      ],
+      "footprint": {
+        "live_surfaces": [],
+        "paths": [],
+        "shared_surfaces": []
+      },
+      "model": null,
+      "priority": "p2",
+      "readiness": "needs_spec",
+      "staffing": {
+        "actor": "operator",
+        "intent": "operator",
+        "level": null,
+        "rationale": null,
+        "runtime": null,
+        "tier": null
+      },
+      "summary": "A person confirms the sheet on hardware.",
+      "updated_at": null,
+      "work_kind": "check"
+    },
+    "mn-cccccc": {
+      "circuit": "",
+      "content_hash": "aabbccddeeff0011",
+      "display_title": "A spark",
+      "findings": [],
+      "footprint": {
+        "live_surfaces": [],
+        "paths": [],
+        "shared_surfaces": []
+      },
+      "model": null,
+      "priority": "p3",
+      "readiness": "needs_spec",
+      "staffing": null,
+      "summary": "A spark",
+      "updated_at": "2026-12-03T05:00:00Z",
+      "work_kind": "dream"
+    },
+    "mn-dddddd": {
+      "circuit": "roster-ux",
+      "content_hash": "fedcba9876543210",
+      "display_title": "Run staging extraction",
+      "findings": [],
+      "footprint": {
+        "live_surfaces": [
+          "staging_db",
+          "paid_llm_batch"
+        ],
+        "paths": [],
+        "shared_surfaces": []
+      },
+      "model": "openrouter/openai/gpt-6.1-terra",
+      "priority": "p1",
+      "readiness": "ready",
+      "staffing": {
+        "actor": "builder",
+        "intent": "engineering",
+        "level": "high",
+        "rationale": "Sorting logic over the roster model.",
+        "runtime": "codex",
+        "tier": "flagship"
+      },
+      "summary": "Process the corpus into staging.",
+      "updated_at": "2026-12-03T05:00:00Z",
+      "work_kind": "live_run"
+    }
+  },
+  "schema": "steward-catalog/3"
+}

@@ -1,4 +1,4 @@
-//! Git-tracked Manna steward catalog (`.manna/steward.json`, `steward-catalog/2`).
+//! Git-tracked Manna steward catalog (v3 writer, v2/v3 reader).
 //!
 //! The catalog is the one structured record of what each open board row is:
 //! its `work_kind`, a clean `display_title`, a one-sentence `summary`, a
@@ -29,9 +29,10 @@ use sha2::{Digest, Sha256};
 use crate::issue::{Issue, IssueStatus, IssueType};
 
 pub const STEWARD_CATALOG_FILE: &str = ".manna/steward.json";
-pub const STEWARD_CATALOG_SCHEMA: &str = "steward-catalog/2";
-const STEWARD_BOARD_PREFIX: &str = "steward-board/2";
-const STEWARD_ITEM_PREFIX: &str = "steward-item/2";
+pub const STEWARD_CATALOG_SCHEMA: &str = "steward-catalog/3";
+const LEGACY_CATALOG_SCHEMA: &str = "steward-catalog/2";
+const STEWARD_BOARD_PREFIX: &str = "steward-board/3";
+const STEWARD_ITEM_PREFIX: &str = "steward-item/3";
 const STEWARD_SCRIPT: &str = "steward.py";
 /// Hex characters kept from a SHA-256 digest (64 bits). A parity contract
 /// with `SHORT_DIGEST_HEX_CHARS` in `serve/steward.py`: stored hashes are
@@ -44,6 +45,7 @@ pub enum WorkKind {
     Dream,
     Track,
     Build,
+    LiveRun,
     Verify,
     Check,
     Maintenance,
@@ -76,6 +78,9 @@ pub struct Footprint {
     pub paths: Vec<String>,
     #[serde(default)]
     pub shared_surfaces: Vec<String>,
+    /// External targets are not filesystem paths and never enter wave packing.
+    #[serde(default)]
+    pub live_surfaces: Vec<String>,
 }
 
 impl Footprint {
@@ -222,7 +227,7 @@ impl StewardCatalog {
             .as_object()
             .ok_or_else(|| format!("{STEWARD_CATALOG_FILE} must be a JSON object"))?;
         let schema = object.get("schema").and_then(Value::as_str).unwrap_or("");
-        if schema != STEWARD_CATALOG_SCHEMA {
+        if schema != STEWARD_CATALOG_SCHEMA && schema != LEGACY_CATALOG_SCHEMA {
             return Err(format!(
                 "{STEWARD_CATALOG_FILE} carries schema {schema:?}; this binary reads {STEWARD_CATALOG_SCHEMA}"
             ));
@@ -325,11 +330,15 @@ fn short_digest(material: &str) -> String {
 /// type, its title, its description, and its handoff digest. A catalog row
 /// whose stored hash differs describes text that no longer exists.
 pub fn item_content_hash(issue: &Issue) -> String {
+    item_hash_with_prefix(issue, STEWARD_ITEM_PREFIX)
+}
+
+fn item_hash_with_prefix(issue: &Issue, prefix: &str) -> String {
     let title = issue.title.trim();
     let description = issue.description.as_deref().unwrap_or("").trim();
     let handoff = issue.handoff_digest.as_deref().unwrap_or("").trim();
     short_digest(&format!(
-        "{STEWARD_ITEM_PREFIX}\0{}\0{}\0{title}\0{description}\0{handoff}",
+        "{prefix}\0{}\0{}\0{title}\0{description}\0{handoff}",
         issue.id, issue.issue_type
     ))
 }
@@ -340,20 +349,24 @@ pub fn item_content_hash(issue: &Issue) -> String {
 /// pass reruns when tickets are added, removed, rewritten, or moved between
 /// tracks, and its blocker and finding output is filtered live at read time.
 pub fn board_state_hash(issues: &[Issue]) -> String {
+    board_hash_with_prefixes(issues, STEWARD_BOARD_PREFIX, STEWARD_ITEM_PREFIX)
+}
+
+fn board_hash_with_prefixes(issues: &[Issue], board_prefix: &str, item_prefix: &str) -> String {
     let mut rows: Vec<&Issue> = issues
         .iter()
         .filter(|issue| issue.issue_type != IssueType::Dream)
         .collect();
     rows.sort_by(|a, b| a.id.cmp(&b.id));
     let mut parts = Vec::with_capacity(rows.len() + 1);
-    parts.push(STEWARD_BOARD_PREFIX.to_string());
+    parts.push(board_prefix.to_string());
     for issue in rows {
         parts.push(format!(
             "{}\x1f{}\x1f{}\x1f{}",
             issue.id,
             issue.issue_type,
             issue.track.as_deref().unwrap_or(""),
-            item_content_hash(issue)
+            item_hash_with_prefix(issue, item_prefix)
         ));
     }
     short_digest(&parts.join("\0"))
@@ -410,6 +423,7 @@ impl StewardSnapshot {
             "summary": entry.summary,
             "priority": entry.priority,
             "footprint": entry.footprint,
+            "live_surfaces": entry.footprint.live_surfaces,
             "readiness": entry.readiness,
             "fresh": item.fresh,
         }))
@@ -421,6 +435,7 @@ impl StewardSnapshot {
             "catalog": STEWARD_CATALOG_FILE,
             "present": self.present,
             "fresh": self.fresh,
+            "needs_warm": self.needs_warm,
             "error": self.error,
             "updated_at": self.updated_at,
             "model": self.model,
@@ -511,7 +526,10 @@ pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> St
             stale_items += usize::from(counts);
             continue;
         };
-        let fresh = entry.content_hash == item_content_hash(issue);
+        // A partial v3 write retains untouched v2 rows. Read freshness means
+        // the source still matches; warming separately requires v3 hashes.
+        let fresh = entry.content_hash == item_content_hash(issue)
+            || entry.content_hash == item_hash_with_prefix(issue, "steward-item/2");
         if !fresh {
             stale_items += usize::from(counts);
         }
@@ -642,11 +660,27 @@ pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> St
         }
     }
 
-    let fresh = stale_items == 0 && catalog.board.hash == board_state_hash(issues);
+    let current_board = catalog.board.hash == board_state_hash(issues);
+    let fresh = stale_items == 0
+        && (current_board
+            || catalog.board.hash
+                == board_hash_with_prefixes(issues, "steward-board/2", "steward-item/2"));
+    let needs_warm = !fresh
+        || catalog.schema != STEWARD_CATALOG_SCHEMA
+        || !current_board
+        || open_rows
+            .iter()
+            .filter(|row| row.issue_type != IssueType::Dream)
+            .any(|row| {
+                catalog
+                    .items
+                    .get(&row.id)
+                    .is_none_or(|entry| entry.content_hash != item_content_hash(row))
+            });
     StewardSnapshot {
         present: true,
         fresh,
-        needs_warm: !fresh,
+        needs_warm,
         error: None,
         updated_at: catalog.board.updated_at.clone(),
         model: catalog.board.model.clone(),
@@ -746,7 +780,7 @@ pub fn spawn_item_intake(root: &Path, issue: &Issue) {
 /// is a receipt for the sync output and never a reason for sync to fail.
 pub fn run_board_intake(root: &Path, issues: &[Issue]) -> Value {
     let snapshot = resolve_steward_snapshot(root, issues);
-    if snapshot.fresh {
+    if !snapshot.needs_warm {
         return json!({"ran": false, "warm": true, "catalog": STEWARD_CATALOG_FILE});
     }
     let Some(mut command) = intake_command(root) else {
@@ -804,6 +838,7 @@ mod tests {
             footprint: Footprint {
                 paths: vec!["src/roster/RosterView.swift".to_string()],
                 shared_surfaces: vec!["app/App.xcodeproj/project.pbxproj".to_string()],
+                live_surfaces: Vec::new(),
             },
             readiness: Readiness::Ready,
             staffing: Some(CatalogStaffing {
@@ -873,17 +908,17 @@ mod tests {
         assert!(board_at < items_at && items_at < schema_at);
     }
 
-    /// `tests/fixtures/steward-catalog-v2.json` was written by the Python
+    /// `tests/fixtures/steward-catalog-v3.json` was written by the Python
     /// writer (`serve/steward.py::canonical_json`). Reading it and writing it
     /// back must reproduce it exactly: both sides emit one canonical form,
     /// non-ASCII text, explicit nulls, and empty containers included.
     /// `tests/test_manna_steward.py` holds the Python half of this proof.
     #[test]
     fn python_written_fixture_round_trips_to_identical_bytes() {
-        let fixture = include_str!("../tests/fixtures/steward-catalog-v2.json");
+        let fixture = include_str!("../tests/fixtures/steward-catalog-v3.json");
         let catalog = StewardCatalog::parse(fixture).unwrap();
         assert!(catalog.invalid_items.is_empty());
-        assert_eq!(catalog.items.len(), 3);
+        assert_eq!(catalog.items.len(), 4);
         assert_eq!(catalog.to_canonical_json().unwrap(), fixture);
 
         let lead = &catalog.items["mn-aaaaaa"];
@@ -901,8 +936,57 @@ mod tests {
         assert_eq!(check.staffing.as_ref().unwrap().runtime, None);
         assert_eq!(catalog.items["mn-cccccc"].work_kind, WorkKind::Dream);
         assert!(catalog.items["mn-cccccc"].staffing.is_none());
+        let live = &catalog.items["mn-dddddd"];
+        assert_eq!(live.work_kind, WorkKind::LiveRun);
+        assert_eq!(
+            live.footprint.live_surfaces,
+            ["staging_db", "paid_llm_batch"]
+        );
+        assert!(live.footprint.all_paths().is_empty());
         let driver: WorkKind = serde_json::from_str("\"serial_driver\"").unwrap();
         assert_eq!(driver, WorkKind::SerialDriver);
+    }
+
+    #[test]
+    fn legacy_catalogs_default_live_surfaces_and_remain_fresh_until_rewarmed() {
+        let fixture = include_str!("../tests/fixtures/steward-catalog-v2.json");
+        let mut legacy = StewardCatalog::parse(fixture).unwrap();
+        assert!(legacy.invalid_items.is_empty());
+        assert!(legacy
+            .items
+            .values()
+            .all(|entry| entry.footprint.live_surfaces.is_empty()));
+        let a = issue("mn-aaaaaa", "Legacy ticket");
+        let b = issue("mn-bbbbbb", "Another legacy ticket");
+        let issues = vec![a.clone(), b.clone()];
+        for row in &issues {
+            legacy.items.get_mut(&row.id).unwrap().content_hash =
+                item_hash_with_prefix(row, "steward-item/2");
+        }
+        legacy.board.hash = board_hash_with_prefixes(&issues, "steward-board/2", "steward-item/2");
+        for partial in [false, true] {
+            if partial {
+                legacy.schema = STEWARD_CATALOG_SCHEMA.to_string();
+                legacy.items.get_mut(&a.id).unwrap().content_hash = item_content_hash(&a);
+            }
+            let snapshot =
+                resolve_steward_snapshot_from(&CatalogLoad::Present(legacy.clone()), &issues);
+            assert!(snapshot.fresh && snapshot.needs_warm && snapshot.error.is_none());
+            assert_eq!(snapshot.stale_items, 0);
+            assert!(snapshot.items.values().all(|row| row.fresh));
+            let mut edited = b.clone();
+            edited.handoff_digest = Some("sha256:changed".into());
+            let changed = resolve_steward_snapshot_from(
+                &CatalogLoad::Present(legacy.clone()),
+                &[a.clone(), edited],
+            );
+            assert!(!changed.items[&b.id].fresh);
+            assert_eq!(changed.stale_items, 1);
+        }
+        legacy.items.get_mut(&b.id).unwrap().content_hash = item_content_hash(&b);
+        legacy.board.hash = board_state_hash(&issues);
+        let warmed = resolve_steward_snapshot_from(&CatalogLoad::Present(legacy), &issues);
+        assert!(warmed.fresh && !warmed.needs_warm);
     }
 
     #[test]
@@ -923,7 +1007,7 @@ mod tests {
         .unwrap();
         let old = resolve_steward_snapshot(board.path(), &issues);
         assert!(!old.present && !old.fresh);
-        assert!(old.error.as_deref().unwrap().contains("steward-catalog/2"));
+        assert!(old.error.as_deref().unwrap().contains("steward-catalog/3"));
 
         fs::write(catalog_path(board.path()), "<<<<<<< ours\n{}\n").unwrap();
         assert!(matches!(

@@ -35,7 +35,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SERVE_DIR = ROOT / "tools" / "agent-manna" / "serve"
 LIB_DIR = ROOT / "lib"
-FIXTURE = ROOT / "tools" / "agent-manna" / "tests" / "fixtures" / "steward-catalog-v2.json"
+FIXTURE = ROOT / "tools" / "agent-manna" / "tests" / "fixtures" / "steward-catalog-v3.json"
 for extra in (str(SERVE_DIR), str(LIB_DIR)):
     if extra not in sys.path:
         sys.path.insert(0, extra)
@@ -157,6 +157,87 @@ def test_shared_surfaces_inference() -> None:
         )
 
 
+def test_route_paths_preserve_balanced_internal_segments() -> None:
+    paths = [
+        "apps/web/app/(cockpit)", "apps/web/app/orders/[id]",
+        "apps/web/app/@modal/(.)peek", "apps/web/app/[[...slug]]",
+    ]
+    index = steward.RepoIndex.from_files([p + "/page.tsx" for p in paths])
+    for path in paths:
+        for token in (path, f"({path})", f"[{path}]", f"`{path}`:", f'"{path}",'):
+            require(steward.normalize_path(token, index) == path, f"corrupted {token}")
+        require(steward.extract_mentioned_paths(f"Edit ({path}), then stop.", index) == [path],
+                f"prose punctuation entered path: {path}")
+    for invalid in ("apps/web/app/(cockpit", "apps/web/app/orders/[id",
+                    "apps/web/app/bad)/x", "apps/web/app/([bad)]"):
+        require(steward.normalize_path(invalid, index) is None, f"accepted {invalid}")
+
+
+def test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives() -> None:
+    actual = "packages/recommendations/src/order-status.ts"
+    guessed = "apps/dashboard/lib/order-status.ts"
+    new_route = "apps/web/app/inventory/page.tsx"
+    index = steward.RepoIndex.from_files([
+        actual, "apps/dashboard/lib/helpers.ts", "apps/web/app/inventory/layout.tsx",
+        "apps/web/app/orders/page.tsx",
+    ])
+    require(steward.normalize_path(guessed, index) == actual, "guessed folder bypass")
+    require(steward.normalize_path(guessed, index, explicit_text_paths={guessed}) == guessed,
+            "explicit new file was redirected")
+    require(steward.normalize_path(new_route, index) == new_route, "route was redirected")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "order.md").write_text(f"Create `{guessed}`.")
+        ctx = steward.IntakeContext(root, index, [], {}, [], {}, "")
+        row = {"id": "mn-aaaaaa", "title": "Add status", "type": "item", "prompt": "order.md"}
+        answer = {"work_kind": "build", "paths": [guessed]}
+        result = steward.build_entry(row, answer, ctx, model=None)
+        require(result["footprint"]["paths"] == [guessed], "handoff explicit path lost")
+        row.pop("prompt")
+        result = steward.build_entry(row, answer, ctx, model=None)
+        require(result["footprint"]["paths"] == [actual], "model guess survived build_entry")
+
+
+def test_schema_work_reserves_generated_database_types() -> None:
+    generated = ["packages/database/types/database.ts", "database.types.ts",
+                 "src/database.types.js", "src/db.types.ts", "src/supabase.types.ts"]
+    index = steward.RepoIndex.from_files(
+        ["supabase/migrations/001.sql", "db/schema.prisma", "src/unrelated.ts"] + generated
+    )
+    for path in ("supabase/migrations/002.sql", "supabase/migrations",
+                 "db/schema.prisma", "db/schema.sql", "db/schema.rb", "db/structure.sql"):
+        actual = steward.infer_shared_surfaces([path], index)
+        require(set(actual) == set(generated + ["supabase/migrations"]),
+                f"schema footprint missing generated types: {path}: {actual}")
+    require(steward.infer_shared_surfaces(["src/unrelated.ts"], index) == [],
+            "ordinary work reserved database types")
+    no_migrations = steward.RepoIndex.from_files(generated)
+    require(set(steward.infer_shared_surfaces(["schema.sql"], no_migrations)) == set(generated),
+            "schema-only repo lost generated types")
+
+
+def test_steward_roles_support_configured_effort_and_structured_outputs() -> None:
+    import models
+    with mock.patch.dict(os.environ, {"AGENT_DO_MODELS_FILE": str(ROOT / "models.yaml")}):
+        config = models.load_config()
+        require(config["roles"]["fast"]["generation"]["effort"] == "none", "fast changed")
+        for role, effort in (("steward_intake", "medium"), ("steward_board", "high")):
+            require(role in models.VALID_ROLES, f"{role} not admitted")
+            require(config["roles"][role]["generation"]["effort"] == effort, role)
+            for ref in config["roles"][role]["chain"]:
+                provider, model = models.parse_model_ref(ref)
+                record = config["models"][ref]["capabilities"]
+                require(record["structured_outputs"]["supported"], f"{ref} lacks structured output")
+                params = models.generation_params(model, provider, role)
+                if provider == "anthropic":
+                    require(params["output_config"]["effort"] == effort
+                            and params["thinking"]["type"] == "adaptive", f"{ref}: {params}")
+                elif provider == "google":
+                    require(params["thinkingConfig"]["thinkingLevel"] == effort.upper(), f"{ref}: {params}")
+                else:
+                    require(params["reasoning"]["effort"] == effort, f"{ref}: {params}")
+
+
 def test_design_first_and_driver_signals() -> None:
     directives = [
         "Design first, do not build from this text.",
@@ -215,7 +296,7 @@ def test_deterministic_rows_and_staffing_records() -> None:
         and row["display_title"] == "Voice roster"
         and row["summary"] == "Speak a name to jump to it."
         and row["content_hash"] == steward.item_content_hash(dream)
-        and row["footprint"] == {"paths": [], "shared_surfaces": []},
+        and row["footprint"] == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
         f"dream row: {row}",
     )
     umbrella = {"id": "mn-t00001", "type": "track", "title": "Roster program"}
@@ -348,7 +429,7 @@ def test_canonical_bytes_match_rust_fixture() -> None:
         require(steward.canonical_json(loaded) == text, "load_catalog lost a field")
 
         # The writer never overwrites a catalog it cannot read.
-        for bad in ("<<<<<<< ours\n{}\n", '{"schema": "steward-catalog/3", "items": {}}'):
+        for bad in ("<<<<<<< ours\n{}\n", '{"schema": "steward-catalog/4", "items": {}}'):
             (root / steward.CATALOG_REL).write_text(bad, encoding="utf-8")
             try:
                 steward.update_catalog(root, lambda *_: None)
@@ -398,7 +479,7 @@ def test_prompts_are_project_agnostic() -> None:
     )
     require(
         schema["properties"]["work_kind"]["enum"]
-        == ["build", "verify", "check", "maintenance", "serial_driver"],
+        == ["build", "live_run", "verify", "check", "maintenance", "serial_driver"],
         f"unexpected work_kind enum: {schema['properties']['work_kind']}",
     )
 
@@ -489,6 +570,77 @@ class Board:
 
     def catalog(self) -> dict:
         return json.loads(self.catalog_text())
+
+
+def test_v2_and_partial_upgrade_stay_dispatchable_then_force_warms_v3() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        board = Board(Path(tmp))
+        ids = [board.create("Edit roster", "Edit app/Sources/Roster/RosterView.swift."),
+               board.create("Edit host", "Edit src/hostlink/agent.py.")]
+        issues = steward.load_board_issues(board.repo)
+        legacy = steward.empty_catalog()
+        legacy["schema"] = steward.LEGACY_CATALOG_SCHEMA
+        legacy["board"]["hash"] = steward.board_state_hash(
+            issues, prefix="steward-board/2", item_prefix="steward-item/2",
+        )
+        paths = ["app/Sources/Roster/RosterView.swift", "src/hostlink/agent.py"]
+        for row, path in zip(issues, paths):
+            entry = steward.deterministic_entry(row)
+            entry.update(work_kind="build", readiness="ready",
+                         content_hash=steward.item_content_hash(row, prefix="steward-item/2"))
+            entry["footprint"] = {"paths": [path], "shared_surfaces": []}
+            legacy["items"][row["id"]] = entry
+        steward.catalog_path(board.repo).write_text(steward.canonical_json(legacy))
+
+        def check_readable() -> None:
+            state = board.state()
+            require(state["steward"]["error"] is None
+                    and state["steward"]["fresh"] and state["steward"]["needs_warm"],
+                    f"legacy board went blind: {state['steward']}")
+            require(all(row["steward"]["fresh"] for row in state["all"]), "v2 row stale")
+            placed = [row for wave in state["dispatch_plan"]["waves"]
+                      for row in wave["launchable_builders"]]
+            require({row["id"] for row in placed} == set(ids), "legacy builders folded away")
+            loaded = steward.load_catalog(board.repo)
+            require(steward.catalog_is_fresh(issues, loaded), "Python read freshness disagrees")
+            require(steward.catalog_needs_warm(issues, loaded), "v2 did not request migration")
+
+        check_readable()
+        first = issues[0]
+        upgraded = dict(legacy["items"][first["id"]])
+        upgraded["content_hash"] = steward.item_content_hash(first)
+        upgraded["footprint"] = {**upgraded["footprint"], "live_surfaces": []}
+        require(steward._commit_entry(board.repo, first, upgraded), "partial upgrade refused")
+        require(board.catalog()["schema"] == steward.CATALOG_SCHEMA, "writer did not emit v3")
+        check_readable()
+
+        import ai_router
+        def answer(role, messages, **kwargs):
+            if role == "steward_intake":
+                payload = {"work_kind": "live_run", "readiness": "ready", "intent": "engineering",
+                           "paths": [], "live_surfaces": ["Staging DB", "paid-llm-batch", "Staging DB"]}
+            else:
+                payload = {"circuits": [], "missing_blockers": [], "findings": []}
+            return SimpleNamespace(provider="test", model="fixture", text=json.dumps(payload))
+
+        with mock.patch.dict(os.environ, board.ai_env, clear=True):
+            with mock.patch.object(ai_router, "llm_call", side_effect=answer):
+                receipt = steward.run(board.repo, force=True)
+        require(receipt["fresh"] and not receipt["needs_warm"], f"force failed: {receipt}")
+        state = board.state()
+        require(state["steward"]["fresh"] and not state["steward"]["needs_warm"], "Rust warming mismatch")
+        for row in state["all"]:
+            require(row["steward"]["work_kind"] == "live_run"
+                    and row["steward"]["live_surfaces"] == ["staging_db", "paid_llm_batch"],
+                    f"live surfaces lost: {row}")
+        require(all(not w["launchable_builders"] for w in state["dispatch_plan"]["waves"]),
+                "live run entered bulk builders")
+        for row in state["dispatch_plan"]["waves"][0]["folded_verify_and_specs"]:
+            require(row["dispatch_reason"] == "live_surface_serial", "live discriminator missing")
+        # A legacy digest never exempts changed source text from invalidation.
+        board.manna("update", ids[1], "--description", "Changed scope")
+        changed = {row["id"]: row for row in board.state()["all"]}
+        require(not changed[ids[1]]["steward"]["fresh"], "edited row stayed fresh")
 
 
 def test_pipeline_end_to_end() -> None:
@@ -681,11 +833,10 @@ def test_pipeline_end_to_end() -> None:
         on_intake: dict[str, object] = {}
 
         def fake_llm_call(role: str, messages: list[dict[str, str]], **kwargs):
-            require(
-                role == "fast" and kwargs.get("effort") == "low",
-                f"model must be the fast role at effort low: {role} {kwargs}",
-            )
             user = json.loads(messages[1]["content"])
+            expected = "steward_intake" if "ticket" in user else "steward_board"
+            require(role == expected and "effort" not in kwargs,
+                    f"configured reasoning role must govern: {role} {kwargs}")
             if "ticket" in user:
                 ticket = user["ticket"]
                 with call_lock:
@@ -798,7 +949,7 @@ def test_pipeline_end_to_end() -> None:
         text = board.catalog_text()
         catalog = json.loads(text)
         require(steward.canonical_json(catalog) == text, "catalog file is not canonical")
-        require(catalog["schema"] == "steward-catalog/2", f"schema: {catalog['schema']}")
+        require(catalog["schema"] == "steward-catalog/3", f"schema: {catalog['schema']}")
         rows = catalog["items"]
 
         # work_kind, readiness, and the structural overrides.
@@ -824,7 +975,7 @@ def test_pipeline_end_to_end() -> None:
             and rows[id_check]["staffing"]["intent"] == "operator"
             and rows[id_check]["staffing"]["actor"] == "operator"
             and rows[id_check]["staffing"]["runtime"] is None
-            and rows[id_check]["footprint"] == {"paths": [], "shared_surfaces": []},
+            and rows[id_check]["footprint"] == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
             f"field check must be a human check with no footprint: {rows[id_check]}",
         )
         require(
@@ -849,17 +1000,18 @@ def test_pipeline_end_to_end() -> None:
                 "paths": ["app/Sources/Roster/RosterView.swift",
                           "app/Sources/Roster/LeadSort.swift"],
                 "shared_surfaces": [PBXPROJ],
+                "live_surfaces": [],
             },
             f"new source file must add the project index: {rows[id_sort]['footprint']}",
         )
         require(
             rows[id_schema]["footprint"]
-            == {"paths": ["db/schema.sql"], "shared_surfaces": ["db/migrations"]},
+            == {"paths": ["db/schema.sql"], "shared_surfaces": ["db/migrations"], "live_surfaces": []},
             f"schema edit must add the migrations directory: {rows[id_schema]['footprint']}",
         )
         require(
             rows[id_sweep]["footprint"]
-            == {"paths": ["app/Sources/Roster"], "shared_surfaces": []},
+            == {"paths": ["app/Sources/Roster"], "shared_surfaces": [], "live_surfaces": []},
             f"{rows[id_sweep]['footprint']}",
         )
 
@@ -910,7 +1062,7 @@ def test_pipeline_end_to_end() -> None:
         top = state["steward"]
         require(
             top["present"] is True and top["fresh"] is True and top["stale_items"] == 0
-            and top["schema"] == "steward-catalog/2" and top["error"] is None,
+            and top["schema"] == "steward-catalog/3" and top["error"] is None,
             f"Rust did not recognize the catalog as fresh (hash parity): {top}",
         )
         require(
@@ -1029,7 +1181,7 @@ def test_pipeline_end_to_end() -> None:
         require(
             rows[id_sweep]["footprint"]
             == {"paths": ["app/Sources/Roster/SweepSheet.swift"],
-                "shared_surfaces": [PBXPROJ]},
+                "shared_surfaces": [PBXPROJ], "live_surfaces": []},
             f"re-read ticket footprint: {rows[id_sweep]['footprint']}",
         )
         require(
@@ -1181,12 +1333,17 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
 
 def main() -> None:
     test_shared_surfaces_inference()
+    test_route_paths_preserve_balanced_internal_segments()
+    test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives()
+    test_schema_work_reserves_generated_database_types()
+    test_steward_roles_support_configured_effort_and_structured_outputs()
     test_design_first_and_driver_signals()
     test_deterministic_rows_and_staffing_records()
     test_design_first_floor_reads_the_ticket_not_the_handoff()
     test_canonical_bytes_match_rust_fixture()
     test_prompts_are_project_agnostic()
     test_pipeline_end_to_end()
+    test_v2_and_partial_upgrade_stay_dispatchable_then_force_warms_v3()
     test_sync_allowlists_catalog_on_an_ignoring_board()
     print("manna steward catalog, intake, board steward & Rust parity tests passed")
 
