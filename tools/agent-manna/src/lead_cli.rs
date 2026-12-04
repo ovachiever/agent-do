@@ -96,7 +96,7 @@ fn coord_read(args: &[&str]) -> Result<Value, String> {
     let program = coord_program().ok_or("authority_unavailable: compatible Coord not found")?;
     // Reuse the bounded process reader used by state, with no shell/identity substitution.
     let value = manna_core::state::json_command(
-        Path::new("."),
+        &crate::board_root(),
         &program,
         args,
         std::time::Duration::from_secs(5),
@@ -156,7 +156,7 @@ pub(super) fn lock_recorded_authority(
     let Some(id) = store.load_grants()?.authority_id else {
         return Ok(None);
     };
-    let board_id = manna_core::federation::load_manifest(Path::new("."), None)?
+    let board_id = manna_core::federation::load_manifest(&crate::board_root(), None)?
         .ok_or("canonical board identity unavailable")?
         .board_id;
     lock_project(&board_id, &id).map(Some)
@@ -194,7 +194,7 @@ pub(super) fn lock_recovery_authority(
     let Some(id) = id else {
         return Ok(None);
     };
-    let board_id = manna_core::federation::load_manifest(Path::new("."), None)?
+    let board_id = manna_core::federation::load_manifest(&crate::board_root(), None)?
         .ok_or("canonical board identity unavailable")?
         .board_id;
     lock_project(&board_id, &id).map(Some)
@@ -244,7 +244,7 @@ pub fn cmd_lead(command: LeadCommands) -> ! {
                 if let Some(refusal) = store.incomplete_transaction(&id)? { return Err(refusal); }
                 let grants = store.load_grants()?;
                 let authority = Authority::for_capability(&session, issue, &grants, capability);
-                let view = lead::directory(Path::new("."), issues, None, None);
+                let view = lead::directory(&crate::board_root(), issues, None, None);
                 if view["source"] != "available" { return Err(view["reason"].to_string()); }
                 Ok(json!({"contract": lead::CONTRACT, "item": id, "capability": capability,
                     "authorized": authority.coordinates(), "principal": Principal::of(&session), "authority": authority,
@@ -262,7 +262,7 @@ pub fn cmd_lead(command: LeadCommands) -> ! {
             };
             let result = board.with_board_lock(|| {
                 let issues = board.load_issues()?;
-                let view = lead::directory(Path::new("."), &issues, None, None);
+                let view = lead::directory(&crate::board_root(), &issues, None, None);
                 if let Some(id) = id {
                     if !issues.iter().any(|i| i.id == id) { return Err(MannaError::IssueNotFound(id.into())); }
                     Ok(json!({"responsibility": view["work"][id], "contract": lead::CONTRACT,
@@ -344,7 +344,7 @@ where
                 return Err(refusal);
             }
             let issues = board.load_issues().map_err(|e| e.to_string())?;
-            let canonical = manna_core::federation::load_manifest(Path::new("."), None)?
+            let canonical = manna_core::federation::load_manifest(&crate::board_root(), None)?
                 .ok_or("canonical board identity unavailable")?;
             let mut grants = store.load_grants()?;
             let replay = grants.operations.contains_key(operation_id);

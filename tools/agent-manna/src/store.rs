@@ -27,6 +27,56 @@ const SESSIONS_FILE: &str = "sessions.jsonl";
 const BOARD_LOCK_FILE: &str = "board.lock";
 const BOARD_IDENTITY_FILE: &str = "board.yaml";
 
+/// Resolve only verified linked Git worktrees to their primary board.
+/// Primary checkouts and independent gitfiles retain cwd-local semantics,
+/// including the historical refusal in primary-checkout subdirectories.
+/// Never consult stale branch rows or require a branch-local handoff copy.
+pub fn resolve_board_root(cwd: &Path) -> Result<PathBuf> {
+    let start = cwd.canonicalize().map_err(|error| {
+        MannaError::MutationRejected(format!("cannot resolve {}: {}", cwd.display(), error))
+    })?;
+    for root in start.ancestors() {
+        let git = root.join(".git");
+        let metadata = match fs::symlink_metadata(&git) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(MannaError::MutationRejected(format!(
+                    "cannot inspect {}: {}",
+                    git.display(),
+                    error
+                )))
+            }
+        };
+        if metadata.is_dir() {
+            return Ok(start);
+        }
+        // The federation resolver checks regular gitfiles/commondir/backlinks,
+        // the exact .git/worktrees layout, and the primary board directory.
+        let primary = crate::federation::canonical_replica_root(root)
+            .map_err(MannaError::MutationRejected)?;
+        if primary == root {
+            return Ok(start);
+        }
+        MannaStore::new(&primary).validate_storage_root()?;
+        MannaStore::new(root).validate_storage_root()?;
+        let owner = crate::federation::load_manifest(&primary, None)
+            .map_err(MannaError::MutationRejected)?;
+        let local =
+            crate::federation::load_manifest(root, None).map_err(MannaError::MutationRejected)?;
+        if let (Some(owner), Some(local)) = (owner, local) {
+            if owner.board_id != local.board_id {
+                return Err(MannaError::MutationRejected(format!(
+                    "primary federation board_id disagrees with worktree: {}",
+                    primary.display()
+                )));
+            }
+        }
+        return Ok(primary);
+    }
+    Ok(start)
+}
+
 /// Manna storage backed by JSONL files.
 ///
 /// All writes acquire exclusive file locks to prevent corruption
@@ -1118,6 +1168,95 @@ mod tests {
         let store = MannaStore::new(temp_dir.path());
         store.init().unwrap();
         (temp_dir, store)
+    }
+
+    fn linked_layout() -> (TempDir, PathBuf, PathBuf, PathBuf) {
+        let temp = TempDir::new().unwrap();
+        let primary = temp.path().canonicalize().unwrap();
+        let worker = primary.join("worker");
+        let admin = primary.join(".git/worktrees/worker");
+        fs::create_dir_all(&admin).unwrap();
+        fs::create_dir_all(worker.join("src")).unwrap();
+        MannaStore::new(&primary).init().unwrap();
+        fs::write(worker.join(".git"), "gitdir: ../.git/worktrees/worker\n").unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        fs::write(admin.join("gitdir"), "../../../worker/.git\n").unwrap();
+        (temp, primary, worker, admin)
+    }
+
+    #[test]
+    fn board_root_resolves_relative_links_and_sparse_worker_subdirectories() {
+        let (_temp, primary, worker, _) = linked_layout();
+        assert_eq!(resolve_board_root(&worker).unwrap(), primary);
+        assert_eq!(resolve_board_root(&worker.join("src")).unwrap(), primary);
+        let subdir = primary.join("subdir");
+        fs::create_dir(&subdir).unwrap();
+        assert_eq!(resolve_board_root(&subdir).unwrap(), subdir);
+    }
+
+    #[test]
+    fn board_root_refuses_broken_links_without_falling_back_to_worker_rows() {
+        let (_temp, _, worker, admin) = linked_layout();
+        MannaStore::new(&worker).init().unwrap();
+        fs::write(admin.join("gitdir"), "../../../.git\n").unwrap();
+        assert!(resolve_board_root(&worker)
+            .unwrap_err()
+            .to_string()
+            .contains("backlink"));
+        fs::rename(admin.join("commondir"), admin.join("saved-commondir")).unwrap();
+        assert!(resolve_board_root(&worker)
+            .unwrap_err()
+            .to_string()
+            .contains("commondir"));
+    }
+
+    #[test]
+    fn board_root_refuses_federation_mismatch_and_invalid_local_manifest() {
+        let (_temp, primary, worker, _) = linked_layout();
+        crate::federation::initialize(&primary, &MannaStore::new(&primary)).unwrap();
+        MannaStore::new(&worker).init().unwrap();
+        crate::federation::initialize(&worker, &MannaStore::new(&worker)).unwrap();
+        assert!(resolve_board_root(&worker)
+            .unwrap_err()
+            .to_string()
+            .contains("board_id"));
+        fs::copy(
+            primary.join(".manna/federation.yaml"),
+            worker.join(".manna/federation.yaml"),
+        )
+        .unwrap();
+        assert_eq!(resolve_board_root(&worker).unwrap(), primary);
+        fs::write(worker.join(".manna/federation.yaml"), "board_id: bad\n").unwrap();
+        assert!(resolve_board_root(&worker).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn board_root_refuses_symlinked_git_links_and_primary_storage() {
+        use std::os::unix::fs::symlink;
+        for name in ["commondir", "gitdir"] {
+            let (_temp, _, worker, admin) = linked_layout();
+            fs::rename(admin.join(name), admin.join("saved")).unwrap();
+            symlink(admin.join("saved"), admin.join(name)).unwrap();
+            assert!(resolve_board_root(&worker).is_err());
+        }
+        let (_temp, _primary, worker, _) = linked_layout();
+        fs::rename(worker.join(".git"), worker.join("saved-git")).unwrap();
+        symlink(worker.join("saved-git"), worker.join(".git")).unwrap();
+        assert!(resolve_board_root(&worker).is_err());
+        let (_temp, primary, worker, _) = linked_layout();
+        fs::rename(primary.join(".manna"), primary.join("saved-manna")).unwrap();
+        symlink(primary.join("saved-manna"), primary.join(".manna")).unwrap();
+        assert!(resolve_board_root(&worker).is_err());
+    }
+
+    #[test]
+    fn board_root_keeps_independent_gitfiles_local() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        fs::create_dir(root.join("admin")).unwrap();
+        fs::write(root.join(".git"), "gitdir: admin\n").unwrap();
+        assert_eq!(resolve_board_root(&root).unwrap(), root);
     }
 
     #[test]

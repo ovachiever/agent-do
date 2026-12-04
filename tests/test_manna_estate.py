@@ -86,6 +86,7 @@ ISSUES = [
 
 PEERS = {
     "success": True,
+    "observed": True,
     "peers": [
         {"agent_id": "session-needs", "status": "active", "pulse": {"status": "needs-user"}},
         {"agent_id": "session-works", "status": "active", "pulse": {"status": "working"}},
@@ -121,9 +122,13 @@ def make_agent_do(path: Path) -> Path:
         "#!/usr/bin/env python3\n"
         "import json, sys\n"
         f"PEERS = {PEERS!r}\n"
-        "if sys.argv[1:] == ['coord', 'peers', '--json']:\n"
+        "if sys.argv[1:] == ['coord', 'peers', '--all', '--json', '--observe']:\n"
         "    print(json.dumps(PEERS))\n"
         "    raise SystemExit(0)\n"
+        "for args, key in ((['claims'], 'claims'), (['drops'], 'drops'), (['need', 'list', '--all'], 'needs')):\n"
+        "    if sys.argv[1:] == ['coord', *args, '--json', '--observe']:\n"
+        "        print(json.dumps({'success': True, 'observed': True, key: []}))\n"
+        "        raise SystemExit(0)\n"
         "raise SystemExit(2)\n",
         encoding="utf-8",
     )

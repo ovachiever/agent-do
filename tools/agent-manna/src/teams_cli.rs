@@ -264,7 +264,7 @@ pub(super) fn catch_up() -> Value {
     let Some(program) = coord_program() else {
         return json!({"source": "pending", "reason": "Coord unavailable"});
     };
-    match run_json(&program, &["work", "sync", "--json"], Path::new("."), None) {
+    match run_json(&program, &["work", "sync", "--json"], &crate::board_root(), None) {
         Ok(value) => value,
         Err(error) => {
             json!({"source": "pending", "reason": error, "recovery": "manna teams reconcile"})
@@ -551,9 +551,9 @@ fn start_work(req: &Request, session: &SessionIdentity) -> Result<Value, String>
             if binding.worker != Principal::of(session) {
                 return Err("missing_authority: only the bound worker may start".into());
             }
-            teams::verify_order(Path::new("."), root, issues)?;
+            teams::verify_order(&crate::board_root(), root, issues)?;
             teams::staffing_current(&a, root, &store.load_grants()?)?;
-            teams::verify_order(Path::new("."), before, issues)?;
+            teams::verify_order(&crate::board_root(), before, issues)?;
             teams::actionable(before, false)?;
             if required(&req.work_order, "work_order")? != &WorkOrder::of(before)? {
                 return Err("work_order_revised: start request is stale".into());
@@ -585,7 +585,7 @@ fn start_work(req: &Request, session: &SessionIdentity) -> Result<Value, String>
                     let next = manna_core::track::track_children(
                         issues,
                         root,
-                        &manna_core::workflow::handoff_order_ids(Path::new(".")),
+                        &manna_core::workflow::handoff_order_ids(&crate::board_root()),
                         &manna_core::state::DEFAULT_DECISION_MARKERS
                             .iter()
                             .map(|m| m.to_string())
@@ -769,7 +769,7 @@ fn start_work(req: &Request, session: &SessionIdentity) -> Result<Value, String>
             {
                 return Err("claim_changed: start lost its claim".into());
             }
-            teams::verify_order(Path::new("."), current, issues)?;
+            teams::verify_order(&crate::board_root(), current, issues)?;
             let (_coord_lock, reservation) =
                 current_reservation(&req.board_id, &req.authority_id, ad)?;
             state
@@ -849,9 +849,9 @@ fn final_effect(req: EffectRequest, session: &SessionIdentity) -> Result<Value, 
             let issues = board.load_issues().map_err(|e| e.to_string())?;
             teams::verify_final(&state, &managed, &issues, &req.fence)?;
             let issue = teams::item(&issues, &req.fence.claim.item)?;
-            teams::verify_order(Path::new("."), issue, &issues)?;
+            teams::verify_order(&crate::board_root(), issue, &issues)?;
             let root = teams::item(&issues, &state.assignments[&req.fence.assignment_id].selection.item)?;
-            teams::verify_order(Path::new("."), root, &issues)?;
+            teams::verify_order(&crate::board_root(), root, &issues)?;
             let grants = store.load_grants()?;
             teams::staffing_current(&state.assignments[&req.fence.assignment_id], root, &grants)?;
             let authority = Authority::for_capability(session, issue, &grants, Capability::Integrate);
@@ -949,7 +949,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                     }
                 }
                 let mut view = board
-                    .with_board_lock(|| Ok(teams::directory(Path::new("."), &board.load_issues()?)))
+                    .with_board_lock(|| Ok(teams::directory(&crate::board_root(), &board.load_issues()?)))
                     .map_err(|e| e.to_string())?;
                 if reconcile {
                     view["routing"] = catch_up();
@@ -971,7 +971,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                     |state, issues, grants| {
                         for selection in &req.selections {
                             teams::verify_order(
-                                Path::new("."),
+                                &crate::board_root(),
                                 teams::item(issues, &selection.item)?,
                                 issues,
                             )?;
@@ -1062,7 +1062,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                         let result = match action {
                             "dispatch" => {
                                 teams::authorize(&session, issue, grants, Capability::Staff)?;
-                                teams::verify_order(Path::new("."), issue, issues)?;
+                                teams::verify_order(&crate::board_root(), issue, issues)?;
                                 if state.paused(&a.id) {
                                     return Err("paused: no new launch admitted".into());
                                 }
@@ -1119,7 +1119,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                                     },
                                 )?;
                                 teams::authorize(&session, issue, grants, Capability::Staff)?;
-                                teams::verify_order(Path::new("."), issue, issues)?;
+                                teams::verify_order(&crate::board_root(), issue, issues)?;
                                 teams::actionable(issue, issue.issue_type == IssueType::Track)?;
                                 if req.reason.as_ref().is_none_or(|r| r.trim().is_empty()) {
                                     return Err(
@@ -1179,7 +1179,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                                         teams::actionable(child, false)?;
                                         unfinished = true;
                                     }
-                                    teams::verify_order(Path::new("."), child, issues)?;
+                                    teams::verify_order(&crate::board_root(), child, issues)?;
                                     prerequisites.insert(
                                         id.clone(),
                                         a.prerequisites.get(&id).cloned().unwrap_or_else(|| {

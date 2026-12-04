@@ -338,7 +338,7 @@ struct HistoryData {
 }
 
 fn managed_store() -> ManagedStore {
-    ManagedStore::new(Path::new("."))
+    ManagedStore::new(&crate::board_root())
 }
 
 fn emit<T: Serialize>(data: T, json: bool) -> ! {
@@ -451,7 +451,7 @@ fn load_grants_or_fail(store: &ManagedStore, json: bool) -> GrantFile {
 }
 
 fn open_board() -> MannaStore {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(crate::board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2778,7 +2778,7 @@ fn cmd_doctor(probe: bool, json: bool) -> ! {
     // Board: what this board holds.
     let store = managed_store();
     let board = serde_json::json!({
-        "initialized": Path::new(".manna").is_dir(),
+        "initialized": crate::board_root().join(".manna").is_dir(),
         "managed_items": store.load_managed().map(|file| file.items.len()).ok(),
         "live_grants": store.load_grants().map(|file| file.grants.iter().filter(|g| g.is_live()).count()).ok(),
         "sidecars_present": store.present_files().iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),

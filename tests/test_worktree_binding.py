@@ -19,10 +19,8 @@ misdirected writes on the way out, with no user action at all. Repository
 content is data; it is never authority over where memory lives. A clone cannot
 write $AGENT_DO_HOME, so a clone cannot bind anything.
 
-The board does not bind: manna reads `.manna` relative to the checkout with no
-override (tools/agent-manna/src/store.rs), so `worktree add` says so out loud
-instead. A fork the operator knows about is a decision; a silent one is a lost
-afternoon.
+Manna resolves verified Git worktree links to the primary board automatically.
+Worktree creation reports that primary root while keeping tracked files isolated.
 """
 
 from __future__ import annotations
@@ -240,7 +238,7 @@ def test_repo_content_cannot_move_memory(root: Path, env: dict[str, str]) -> Non
     )
 
 
-def test_board_divergence_is_named(root: Path, env: dict[str, str]) -> None:
+def test_primary_board_is_named(root: Path, env: dict[str, str]) -> None:
     repo = init_repo(root, "board-repo")
     store_with_lesson(repo, "board fixture")
     (repo / ".manna").mkdir()
@@ -252,19 +250,17 @@ def test_board_divergence_is_named(root: Path, env: dict[str, str]) -> None:
     added = run(repo, str(AGENT_GIT), "worktree", "add", "board-branch", "--path", str(destination), "--json", env=env)
     require(added.returncode == 0, f"worktree add failed: {added.stderr or added.stdout}")
     payload = json.loads(added.stdout)
-    require(len(payload["warnings"]) == 1, f"the board fork went unnamed: {payload}")
-    warning = payload["warnings"][0]
-    for fragment in ("manna board does not follow", str(destination / ".manna"), "manna claim"):
-        require(fragment in warning, f"warning missed {fragment!r}: {warning!r}")
-    require(warning in added.stderr, "the warning never reached a stream a human reads")
+    require(payload["warnings"] == [], f"obsolete divergence warning: {payload}")
+    require(payload["manna_board_root"] == str(repo), f"wrong primary board: {payload}")
     run(repo, str(AGENT_GIT), "worktree", "remove", str(destination), env=env)
 
-    # No board, no warning: the notice is about a real divergence, not a ritual.
+    # A boardless checkout must not advertise a canonical board.
     plain = init_repo(root, "boardless-repo")
     store_with_lesson(plain, "boardless fixture")
     other = root / "boardless-worktree"
     added = run(plain, str(AGENT_GIT), "worktree", "add", "quiet-branch", "--path", str(other), "--json", env=env)
     require(json.loads(added.stdout)["warnings"] == [], "warned about a board that does not exist")
+    require(json.loads(added.stdout)["manna_board_root"] is None, "advertised a missing board")
     run(plain, str(AGENT_GIT), "worktree", "remove", str(other), env=env)
 
 
@@ -348,7 +344,7 @@ def test_nested_creation_keeps_canonical_seed_and_memory(root: Path, env: dict[s
     require((child / ".env.local").read_text() == "FIXTURE_SOURCE=canonical\n", "seeding copied the worker's local state")
     require((child / ".manna/issues.jsonl").read_text() == "committed board\n", "creation copied a live board")
     require(board.read_text() == "canonical live board\n" and (worker / ".manna/issues.jsonl").read_text() == "worker private board\n", "creation mutated a board")
-    require(str(repo) in payload["warnings"][0], "board guidance did not name the primary checkout")
+    require(payload["manna_board_root"] == str(repo), "board guidance did not name the primary checkout")
     require(not (child / ".zpc").exists(), "the child grew its own memory store")
 
 
@@ -411,7 +407,7 @@ def main() -> None:
         env["AGENT_DO_HOME"] = str(root / "agent-do-home")
         test_memory_survives_removal(root, env)
         test_repo_content_cannot_move_memory(root, env)
-        test_board_divergence_is_named(root, env)
+        test_primary_board_is_named(root, env)
         test_binding_is_bounded(root, env)
         test_nested_creation_keeps_canonical_seed_and_memory(root, env)
         test_registry_trust(root, env)

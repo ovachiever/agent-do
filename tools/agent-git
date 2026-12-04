@@ -37,8 +37,8 @@ Commands:
     that file are owned by you; `worktree remove` prunes the entry.
     --no-seed  copy no gitignored files
     --no-bind  give the worktree its own throwaway store instead
-    The manna board does NOT bind: each checkout carries its own .manna, so
-    worktree add warns and tells you to run board commands from here.
+    Manna commands resolve verified Git worktree links to the primary board
+    automatically. Git commits and file edits stay isolated in the worktree.
   worktree list
   worktree remove <path>
   worktree relocate <source> [--path <destination>] --receipt <file> [--apply]
@@ -658,31 +658,17 @@ cmd_worktree_add() {
         bound_store="$(_git_bind_worktree_zpc "$repo_root" "$destination" || true)"
     fi
 
-    # The board does not bind. manna resolves .manna relative to the checkout
-    # (tools/agent-manna/src/store.rs) with no path override, so this worktree
-    # carries its own copy of the tracked board from the moment it exists, and
-    # claims made on either side never reach the other. That cannot be fixed
-    # from here, so it is said out loud instead: a fork the operator knows about
-    # is a decision, a fork nobody mentioned is a lost afternoon.
-    local board_warning=""
-    if [[ -d "$repo_root/.manna" ]]; then
-        board_warning="WARNING: the manna board does not follow this worktree.
-  $destination/.manna is a separate copy of the board at this branch's HEAD.
-  Claims, done, and block made from inside the worktree stay there, diverge
-  from the primary board, and collide when the branch merges.
-  Run board commands against the primary checkout instead:
-    (cd $repo_root && agent-do manna claim <id>)"
-    fi
+    # Manna verifies Git's gitdir -> commondir -> primary checkout links.
+    local board_root=""
+    [[ -d "$repo_root/.manna" ]] && board_root="$repo_root"
 
     if [[ "$JSON_MODE" == "1" ]]; then
-        [[ -n "$board_warning" ]] && printf '%s\n' "$board_warning" >&2
-        DESTINATION="$destination" BRANCH="$branch" SEED="$seed" BOUND="$bound_store" WARNING="$board_warning" \
+        DESTINATION="$destination" BRANCH="$branch" SEED="$seed" BOUND="$bound_store" BOARD_ROOT="$board_root" \
         SEEDED="$(printf '%s\n' "${seeded[@]}")" SKIPPED="$(printf '%s\n' "${skipped[@]}")" \
         python3 -c '
 import json
 import os
 lines = lambda name: [line for line in os.environ.get(name, "").splitlines() if line]
-warning = os.environ.get("WARNING", "")
 print(json.dumps({
     "ok": True,
     "branch": os.environ["BRANCH"],
@@ -691,7 +677,8 @@ print(json.dumps({
     "seeded": lines("SEEDED"),
     "skipped_existing": lines("SKIPPED"),
     "zpc_store": os.environ.get("BOUND") or None,
-    "warnings": [warning] if warning else [],
+    "manna_board_root": os.environ.get("BOARD_ROOT") or None,
+    "warnings": [],
 }))
 '
     else
@@ -700,7 +687,7 @@ print(json.dumps({
         [[ "$seed" == "true" ]] && echo "Seeded: ${seeded[*]:-(none)}"
         [[ ${#skipped[@]} -gt 0 ]] && echo "Skipped existing: ${skipped[*]}"
         [[ -n "$bound_store" ]] && echo "ZPC memory: bound to $bound_store"
-        [[ -n "$board_warning" ]] && printf '\n%s\n' "$board_warning"
+        [[ -n "$board_root" ]] && echo "Manna board: $board_root/.manna (resolved automatically; Git edits and commits stay isolated)"
     fi
     # An explicit success: every line above is a conditional, and under `set -e`
     # the last one to be false would otherwise become this command's exit code.
