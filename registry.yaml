@@ -5110,6 +5110,7 @@ tools:
       migrate: Atomically admit a legacy board into strict paired workflow state
       status: Show current session and claimed issues
       state: Emit the full derived board model as JSON or YAML, including canonical fail-closed dispatch_plan waves (--linked <board-root> repeatable for federated plans), including bounded report summaries, graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields; --reports-only returns the constant-size report overview used by estate without Git or Coord scans
+      plan: Read canonical dispatch waves with summary counts and Steward freshness; --linked <BOARD_ROOT> is repeatable, --circuit and --track filter without repacking, --all expands folded rows, --json emits manna-dispatch-plan/1
       estate: Emit every registered board as the /api/boards model without starting or contacting the serve daemon
       create: Create an issue; items and tracks generate a linked .handoff work order, with optional structured dispatch staffing metadata (--type track|item|dream, --track, --source, --dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json)
       claim: Claim an issue for the current session (fails closed on broken handoff pairs; refuses dreams until converted and tracks until `handoff attach` gives them a work order)
@@ -5151,6 +5152,8 @@ tools:
       command: agent-manna list
     - intent: read the complete derived board state
       command: agent-manna state --json
+    - intent: brief the canonical dispatch waves
+      command: agent-manna plan --all
     - intent: read every registered manna board
       command: agent-manna estate --json
     - intent: locate an item across registered boards
@@ -5199,6 +5202,7 @@ tools:
       - context
       - status
       - state
+      - plan
       - estate
       - federation
       - relations

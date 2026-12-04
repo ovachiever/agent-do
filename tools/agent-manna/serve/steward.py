@@ -1567,6 +1567,9 @@ def review_board(
         ],
         json_schema=board_schema(),
         max_tokens=ai_max_tokens(),
+        # Whole-board high-effort reasoning exceeds the router's 30s default.
+        # Keep board inference bounded without shortening the role's reasoning.
+        timeout_seconds=180.0,
     )
     parsed = _extract_json(response.text)
     if not isinstance(parsed, dict):

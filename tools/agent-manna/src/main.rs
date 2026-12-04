@@ -98,6 +98,25 @@ enum Commands {
         cached_drift: bool,
     },
 
+    /// Show the canonical dispatch waves without changing the board or Coord presence
+    Plan {
+        /// Include another canonical board (repeatable)
+        #[arg(long, value_name = "BOARD_ROOT")]
+        linked: Vec<std::path::PathBuf>,
+        /// Filter the derived plan by circuit, without repacking waves
+        #[arg(long)]
+        circuit: Option<String>,
+        /// Filter the derived plan by track, without repacking waves
+        #[arg(long)]
+        track: Option<String>,
+        /// Expand folded maintenance, verification/specification and check rows
+        #[arg(long)]
+        all: bool,
+        /// Emit the canonical plan with summary counts and Steward metadata
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Create a new issue
     Create {
         /// Issue title (1-500 characters)
@@ -2445,6 +2464,28 @@ fn cmd_list(
     output_success(IssueListData { issues: summaries });
 }
 
+fn cmd_plan(
+    linked: Vec<std::path::PathBuf>,
+    circuit: Option<String>,
+    track: Option<String>,
+    all: bool,
+    json: bool,
+) -> ! {
+    let root = board_root();
+    let state =
+        match manna_core::state::derive_linked_state(&root, &StateOptions::default(), &linked) {
+            Ok(state) => state,
+            Err(error) if json => output_error_json(&error, EXIT_SYSTEM_ERROR),
+            Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
+        };
+    let report = manna_core::plan::report(&state, circuit.as_deref(), track.as_deref());
+    if json {
+        output_success_json(report);
+    }
+    print!("{}", manna_core::plan::render_report(&report, all));
+    std::process::exit(EXIT_SUCCESS);
+}
+
 fn cmd_state(
     json: bool,
     decision_markers: Vec<String>,
@@ -4495,6 +4536,13 @@ fn main() {
             reports_only,
             linked,
         } => cmd_state(json, decision_markers, cached_drift, reports_only, linked),
+        Commands::Plan {
+            linked,
+            circuit,
+            track,
+            all,
+            json,
+        } => cmd_plan(linked, circuit, track, all, json),
         Commands::Create {
             title,
             description,
