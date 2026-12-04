@@ -403,7 +403,6 @@ pub fn derive(states: &[Value]) -> Value {
         }
         let mut done_ids: HashSet<&str> = HashSet::new();
         let mut in_progress_owners: Vec<&str> = Vec::new();
-        let mut done_owners: Vec<&str> = Vec::new();
         for row in rows(state, "all") {
             let id = text(row, "id");
             if !board_id.is_empty() {
@@ -413,13 +412,8 @@ pub fn derive(states: &[Value]) -> Value {
                     .push(row);
             }
             let claimed_by = text(row, "claimed_by");
-            if row["status"] == "done" {
-                if !id.is_empty() {
-                    done_ids.insert(id);
-                }
-                if !claimed_by.is_empty() && row["kind"] != "track" && row["kind"] != "dream" {
-                    done_owners.push(claimed_by);
-                }
+            if row["status"] == "done" && !id.is_empty() {
+                done_ids.insert(id);
             }
             if row["status"] == "in_progress" && !claimed_by.is_empty() {
                 in_progress_owners.push(claimed_by);
@@ -459,35 +453,18 @@ pub fn derive(states: &[Value]) -> Value {
                     .iter()
                     .any(|c| identities_match(agent, c))
         };
-        let owns_only_done = |agent: &str| -> bool {
-            !agent.is_empty()
-                && !owns_in_progress(agent)
-                && done_owners.iter().any(|c| identities_match(agent, c))
-        };
-        let peer_by_id: HashMap<&str, &Value> = rows(state, "peers")
-            .iter()
-            .filter_map(|p| {
-                let id = text(p, "agent_id");
-                (!id.is_empty()).then_some((id, p))
-            })
-            .collect();
 
         // Claims include exact proof-bound owners, and focus paths cover
         // working peers even when an older caller did not register claims.
-        // Claims or idle focus leftover from an already-done Manna item (where
-        // the session holds zero in-progress items) do not block new waves.
+        // Idle sessions with zero in-progress Manna items (or leftovers from
+        // already-done Manna items) are not live workers editing files.
         for claim in rows(&state["coord"], "claims") {
             let status = text(claim, "owner_status");
             if matches!(status, "active" | "idle" | "unknown") {
                 let owner = text(claim, "owner");
                 let reason_done = all_referenced_done(text(claim, "reason"));
-                let idle_done_worker = status == "idle"
-                    && !owns_in_progress(owner)
-                    && (owns_only_done(owner)
-                        || peer_by_id
-                            .get(owner)
-                            .is_some_and(|p| all_referenced_done(text(p, "goal"))));
-                if reason_done || idle_done_worker {
+                let idle_non_worker = status == "idle" && !owns_in_progress(owner);
+                if reason_done || idle_non_worker {
                     continue;
                 }
                 if let Some(p) = path(root, text(claim, "path")) {
@@ -502,8 +479,7 @@ pub fn derive(states: &[Value]) -> Value {
             if matches!(status, "active" | "idle") && peer["mode"] != "read-only" {
                 let agent_id = text(peer, "agent_id");
                 if !owns_in_progress(agent_id)
-                    && (all_referenced_done(text(peer, "goal"))
-                        || (status == "idle" && owns_only_done(agent_id)))
+                    && (status == "idle" || all_referenced_done(text(peer, "goal")))
                 {
                     continue;
                 }
@@ -602,11 +578,10 @@ pub fn derive(states: &[Value]) -> Value {
             ""
         };
         if !reason.is_empty() {
-            if reason == "live_coord_overlap" {
-                // This ready item's remaining paths must wait with it. A
-                // lower-priority builder cannot leapfrog the held footprint.
-                live_paths.extend(paths);
-            }
+            // Do not extend `live_paths` with an unclaimed item's untouched
+            // paths: `campaign()` already spaces overlapping unclaimed items
+            // across Waves 1..K, while `live_coord_overlap` must truthfully
+            // reflect only paths held by genuinely live workers.
             push(&mut waves[n], "waiting", row, reason);
             continue;
         }
@@ -1290,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_live_overlap_holds_remaining_paths_but_dependencies_do_not() {
+    fn dispatch_live_overlap_blocks_only_genuinely_live_paths_and_preserves_wave_spacing() {
         let mut state = board(vec![
             ordered("first", 0, &["busy", "remaining"]),
             ordered("second", 1, &["remaining", "third"]),
@@ -1299,15 +1274,25 @@ mod tests {
         ]);
         state["coord"]["claims"] = json!([{"path":"busy","owner_status":"active"}]);
         let plan = derive(&[state.clone()]);
-        assert_eq!(builders(&plan), ["disjoint"]);
+        // Wave 1 only launches `disjoint` (`campaign()` already placed `second`
+        // in Wave 2 and `third` in Wave 3), while `second` and `third` are NOT
+        // falsely marked `live_coord_overlap` when zero live worker touches
+        // `remaining` or `third`.
+        assert_eq!(
+            rows(&plan["waves"][0], "launchable_builders")
+                .iter()
+                .map(|r| text(r, "id"))
+                .collect::<Vec<_>>(),
+            ["disjoint"]
+        );
+        assert_eq!(builders(&plan), ["disjoint", "second", "third"]);
         let waiting: Vec<_> = rows(&plan, "waves")
             .iter()
             .flat_map(|w| rows(w, "waiting"))
             .collect();
-        assert_eq!(waiting.len(), 3);
-        assert!(waiting
-            .iter()
-            .all(|r| r["dispatch_reason"] == "live_coord_overlap"));
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0]["id"], "first");
+        assert_eq!(waiting[0]["dispatch_reason"], "live_coord_overlap");
         state["all"][0]["blocked_by"] = json!(["absent"]);
         assert_eq!(
             builders(&derive(&[state.clone()])),
