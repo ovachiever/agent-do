@@ -25,9 +25,19 @@ THREAD_ENV_KEYS = [
     "MANNA_SESSION_ID",
     "MANNA_SESSION_TOKEN",
     "CODEX_THREAD_ID",
+    "CODEX_SESSION_ID",
+    "CODEX_SANDBOX",
     "CLAUDE_THREAD_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "CLAUDECODE",
+    "CLAUDE_ENV_FILE",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "AGY_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE",
+    "OPENCODE_CLIENT",
+    "AGENT_DO_HOOK_RUNTIME",
     "CLAUDE_AGENT_ID",
     "CLAUDE_CODE_SESSION_ID",
     "AGENT_DO_COORD_SESSION",
@@ -2982,6 +2992,22 @@ def test_canonical_operator_release(tmp: Path, base: dict[str, str]) -> None:
         finally:
             os.close(slave); os.close(master)
     identity = terminal(['manna', 'identity', '--json'])
+    if identity.returncode != 0:
+        # A PTY and cleared environment cannot manufacture a human operator
+        # beneath a real agent. Keep the positive operator branch below for
+        # genuine operator-run suites; assert the required refusal here.
+        refused = json.loads(identity.stdout)
+        require(refused.get('error') in {
+            f'operator authority is refused beneath {runtime}'
+            for runtime in ('codex', 'claude', 'antigravity', 'opencode')
+        }, f'unexpected operator failure: {identity.stdout} {identity.stderr}')
+        before = coord_json(['guard', 'reservations'], cwd=project, env=a)['reservations']
+        rejected = terminal(['coord', 'guard', 'release', '--request', str(request_file), '--json'])
+        require(rejected.returncode == 2, 'agent ancestry cannot release as a forged operator')
+        after = coord_json(['guard', 'reservations'], cwd=project, env=a)['reservations']
+        require(before == after, 'operator refusal preserves the complete reservation')
+        print('  ok: agent-hosted operator escalation refused; reservations unchanged (positive operator branch requires a human-run suite)', flush=True)
+        return
     require(identity.returncode == 0 and json.loads(identity.stdout)['operator'], f'actual isolated Manna operator: {identity.stdout} {identity.stderr}')
     args = ['coord','guard','release','--request',str(request_file),'--json']
     live = terminal(args)
@@ -3112,6 +3138,164 @@ def test_canonical_board_guards(tmp: Path, base: dict[str,str]) -> None:
     print('  ok: non-item work refused; symlinked Manna board refused before lock creation',flush=True)
 
 
+def test_completed_worker_claim_lifecycle(tmp: Path, base: dict[str, str]) -> None:
+    """Execute A claim -> Lead B done -> C claim through the actual CLI.
+
+    Disposable boards and explicit fixture identities only. No installed app,
+    live coding session, model request, or production ledger is involved.
+    """
+    import time
+    project = make_project(tmp, "completed-worker")
+    env = clean_env(base)
+    env.update(PATH=str(ROOT) + os.pathsep + env.get("PATH", ""),
+               AGENT_DO_AI="0", AGENT_DO_HOOK_AI="off", MANNA_OPERATOR="0",
+               AGENT_DO_HOME=str(tmp / "completed-worker-home"))
+    env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+
+    def actor(label: str) -> dict[str, str]:
+        thread = hashlib.sha256(("completed-worker-" + label).encode()).hexdigest()[:32]
+        return {**env, "CODEX_THREAD_ID": thread, "MANNA_SESSION_ID": f"codex-{thread[:16]}",
+                "MANNA_SESSION_TOKEN": "isolated-lifecycle-fixture-token-" + label}
+
+    a, lead, c = (actor(label) for label in ("a", "lead", "c"))
+
+    def core(args: list[str], who: dict = a):
+        result = manna(args, cwd=project, env=who)
+        require(result.returncode == 0, f"manna {args}: {result.stdout} {result.stderr}")
+        return json.loads(result.stdout) if result.stdout.startswith("{") else result.stdout
+
+    def git(*args: str) -> None:
+        result = run(["git", *args], cwd=project, env=env)
+        require(result.returncode == 0, result.stderr)
+
+    git("config", "user.name", "fixture")
+    git("config", "user.email", "fixture@example.invalid")
+    core(["init"])
+    routes = ["apps/web/app/(cockpit)", "apps/web/app/orders/[id]/page.tsx"]
+    catalog = {"schema": "steward-catalog/2", "board": {}, "items": {}}
+
+    def create(title: str, paths: list[str]) -> str:
+        item = core(["create", title, "--json"])["issue"]
+        material = "\0".join(["steward-item/2", item["id"], item.get("type", "item"),
+                              item["title"].strip(), (item.get("description") or "").strip(),
+                              (item.get("handoff_digest") or "").strip()])
+        catalog["items"][item["id"]] = {
+            "content_hash": hashlib.sha256(material.encode()).hexdigest()[:16],
+            "work_kind": "build", "display_title": title, "summary": "Fixture",
+            "priority": "p1", "circuit": "lifecycle", "readiness": "ready",
+            "footprint": {"paths": paths, "shared_surfaces": []}}
+        (project / ".manna/steward.json").write_text(json.dumps(catalog))
+        return item["id"]
+
+    first = create("First worker", routes)
+    next_item = create("Next worker", routes)
+    busy = create("Worker holds another item", ["other.rs"])
+    old = create("Older close leaves a claim", ["legacy.rs"])
+    successor = create("Next wave repairs completed claim", ["legacy.rs"])
+
+    def evidence(item: str) -> None:
+        (project / "source.txt").write_text(item + "\n")
+        git("add", ".manna", ".handoff", "source.txt")
+        git("commit", "-qm", f"fix: fixture source\n\nManna: {item}")
+
+    def claims() -> list[dict]:
+        return coord_json(["claims", "--observe"], cwd=project, env=lead)["claims"]
+
+    def refuse(args: list[str], reason: str | None = None) -> None:
+        before = claims()
+        result = coord([*args, "--json"], cwd=project, env=lead)
+        require(result.returncode == (2 if reason else 1), f"expected refusal: {result.stdout} {result.stderr}")
+        if reason:
+            require(json.loads(result.stdout)["reason"] == reason, result.stdout)
+        require(claims() == before, "refusal preserved worker claims")
+
+    require("status: bound" in core(["claim", first]), "A binds literal route paths")
+    require({row["path"] for row in claims()} == set(routes), "real Coord accepts route literals")
+    owner = claims()[0]["owner"]
+    refuse(["release", routes[0]])
+    refuse(["release", routes[0], "--done-item", first], "work_not_done")
+    foreign_abandon = manna(["abandon", first], cwd=project, env=lead)
+    require(foreign_abandon.returncode != 0 and len(claims()) == 2, "Lead cannot abandon a foreign live claim")
+    coord_json(["focus", "set", "Lead review", "--path", "review.md"], cwd=project, env=lead)
+    evidence(first)
+    closed = core(["done", first], lead)
+    require("warnings:" not in closed or "warnings: []" in closed, f"clean Lead close: {closed}")
+    require(claims() == [], "Lead close releases A's claims")
+    require(coord_json(["focus", "show"], cwd=project, env=lead)["focus"]["goal"] == "Lead review", "Lead focus preserved")
+    require("status: bound" in core(["claim", next_item], c), "C claims overlap with exit 0")
+    require(all(row["owner"] != owner for row in claims()), "claims belong to C")
+    refuse(["release", routes[0]])
+    refuse(["release", routes[0], "--done-item", first], "owner_mismatch")
+    core(["abandon", next_item], c)
+    require(claims() == [], "ordinary owner abandon releases route claims")
+
+    # The worker still has live work: even a valid Lead close must retain its
+    # remaining claims. A later bind cleans up only after that work ends.
+    core(["claim", old])
+    core(["claim", busy])
+    evidence(old)
+    closed = core(["done", old], lead)
+    require("still holds in-progress" in closed, "busy cleanup reported, not hidden")
+    refuse(["release", "legacy.rs", "--done-item", old], "worker_busy")
+    core(["abandon", busy])
+    require([row["path"] for row in claims()] == ["legacy.rs"], "only older done claim remains")
+    # Refuse unknown/open reason references, even though the named item is done.
+    coord_json(["claim", "legacy.rs", "--reason", f"{old} {successor}"], cwd=project, env=a)
+    refuse(["release", "legacy.rs", "--done-item", old], "claim_not_done")
+    coord_json(["claim", "legacy.rs", "--reason", old], cwd=project, env=a)
+    require("status: bound" in core(["claim", successor], c), "next-wave bind reclaims older done footprint")
+    core(["abandon", successor], c)
+
+    # Observe the real lock order: while Coord is held, guarded release must
+    # already hold Manna. It cannot race a fresh board claim past its checks.
+    coord_json(["claim", "legacy.rs", "--reason", old], cwd=project, env=a)
+    coord_root = Path(coord_json(["whoami"], cwd=project, env=a)["coord_root"])
+    # Initialize the real store before taking the competing lock: identity
+    # initialization may independently take Coord's lock before the operation.
+    # The gate tests the release operation's nested locks, not startup timing.
+    ready, go = tmp / "release-ready", tmp / "release-go"
+    code = """import json, runpy, sys, time
+from pathlib import Path
+module = runpy.run_path(sys.argv[1])
+store = module['CoordStore'](Path.cwd())
+Path(sys.argv[3]).touch()
+deadline = time.monotonic() + 15
+while not Path(sys.argv[4]).exists():
+    if time.monotonic() >= deadline: raise RuntimeError('lock test gate timed out')
+    time.sleep(0.01)
+print(json.dumps(store.release_done_claim('legacy.rs', sys.argv[2])))
+"""
+    child = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "tools/agent-coord"), old, str(ready), str(go)],
+                             cwd=project, env=lead, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 10
+    while not ready.exists() and time.monotonic() < deadline and child.poll() is None:
+        time.sleep(0.02)
+    if not ready.exists():
+        child.kill()
+        out, err = child.communicate()
+        raise AssertionError(f"release fixture initialization: {out} {err}")
+    with (coord_root / ".lock").open("a+") as ledger, (project / ".manna/board.lock").open("a+") as board_lock:
+        fcntl.flock(ledger, fcntl.LOCK_EX)
+        go.touch()
+        held = False
+        deadline = time.monotonic() + 10
+        try:
+            while time.monotonic() < deadline and child.poll() is None:
+                try:
+                    fcntl.flock(board_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(board_lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held = True
+                    break
+                time.sleep(0.02)
+        finally:
+            fcntl.flock(ledger, fcntl.LOCK_UN)
+            out, err = child.communicate(timeout=15)
+        require(held and child.returncode == 0 and json.loads(out)[0], f"Manna-before-Coord lock order: {out} {err}")
+    require(claims() == [], "guarded cleanup completed under lock")
+    print("  ok: Lead close, next-wave binding, owner abandon, refusal guards, and Manna-to-Coord lock order", flush=True)
+
+
 def main() -> int:
     test_pulse_notifications()
     with tempfile.TemporaryDirectory() as tmp:
@@ -3120,6 +3304,8 @@ def main() -> int:
         fake_home.mkdir()
         env_base = dict(os.environ)
         env_base["AGENT_DO_HOME"] = str(fake_home)
+
+        test_completed_worker_claim_lifecycle(tmp_path, env_base)
 
         test_canonical_bell_consumption(tmp_path, env_base)
         test_canonical_release_authority(tmp_path, env_base)

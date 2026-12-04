@@ -18,20 +18,64 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 /// Normalize component boundaries (including existing symlink ancestors),
 /// so `src/../src/x` and `src/x` cannot be packed as independent edits.
 fn path(root: &str, raw: &str) -> Option<PathBuf> {
-    if raw.trim().is_empty() || raw.contains(['*', '?', '[', '\0']) {
+    if raw.trim().is_empty() || raw.contains(['*', '?', '\0']) {
         return None;
     }
-    let joined = Path::new(root).join(raw);
-    let mut out = PathBuf::new();
-    for component in joined.components() {
+    let root = Path::new(root);
+    let relative = if Path::new(raw).is_absolute() {
+        Path::new(raw).strip_prefix(root).ok()?
+    } else {
+        Path::new(raw)
+    };
+    let mut out = root.to_path_buf();
+    for component in relative.components() {
         match component {
             Component::ParentDir => {
-                out.pop();
+                if out == root || !out.pop() {
+                    return None;
+                }
             }
             Component::CurDir => (),
+            Component::Normal(part) => {
+                // Framework route brackets are literal, including nested
+                // optional catch-all segments. Never balance across a slash.
+                let mut depth = 0usize;
+                for ch in part.to_str()?.chars() {
+                    match ch {
+                        '[' => depth += 1,
+                        ']' => depth = depth.checked_sub(1)?,
+                        _ => (),
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                out.push(part);
+            }
             other => out.push(other),
         }
     }
+    let mut out = resolve_ancestor(out)?;
+    if !out.starts_with(resolve_ancestor(root.to_path_buf())?) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let git = root.join(".git");
+        if let (Ok(upper), Ok(lower)) = (
+            std::fs::metadata(git.join("HEAD")),
+            std::fs::metadata(git.join("head")),
+        ) {
+            if upper.dev() == lower.dev() && upper.ino() == lower.ino() {
+                out = PathBuf::from(out.to_string_lossy().to_lowercase());
+            }
+        }
+    }
+    Some(out)
+}
+
+fn resolve_ancestor(mut out: PathBuf) -> Option<PathBuf> {
     let mut ancestor = out.clone();
     let mut tail = Vec::new();
     while !ancestor.exists() {
@@ -44,19 +88,6 @@ fn path(root: &str, raw: &str) -> Option<PathBuf> {
         out = real;
         for part in tail.iter().rev() {
             out.push(part);
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let git = Path::new(root).join(".git");
-        if let (Ok(upper), Ok(lower)) = (
-            std::fs::metadata(git.join("HEAD")),
-            std::fs::metadata(git.join("head")),
-        ) {
-            if upper.dev() == lower.dev() && upper.ino() == lower.ino() {
-                out = PathBuf::from(out.to_string_lossy().to_lowercase());
-            }
         }
     }
     Some(out)
@@ -149,6 +180,26 @@ fn identities_match(left: &str, right: &str) -> bool {
     !a.is_empty() && !b.is_empty() && (a.starts_with(&b) || b.starts_with(&a))
 }
 
+fn priority_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    let order = |row: &Value| row.get("order").and_then(Value::as_u64);
+    let priority = |row: &Value| match text(&row["steward"], "priority") {
+        "p0" => 0,
+        "p1" => 1,
+        "p2" => 2,
+        "p3" => 3,
+        _ => 4,
+    };
+    // Option's natural order puts None first; the presence key reverses that.
+    order(a)
+        .is_none()
+        .cmp(&order(b).is_none())
+        .then_with(|| order(a).cmp(&order(b)))
+        .then_with(|| priority(a).cmp(&priority(b)))
+        .then_with(|| text(b, "updated_at").cmp(text(a, "updated_at")))
+        .then_with(|| text(a, "board_root").cmp(text(b, "board_root")))
+        .then_with(|| text(a, "id").cmp(text(b, "id")))
+}
+
 /// Later waves are alternate non-overlapping packs of *currently* ready
 /// builders. They never pretend a dependency has completed. Re-read before
 /// dispatching any wave; live claims are checked against every pack.
@@ -157,6 +208,7 @@ pub fn derive(states: &[Value]) -> Value {
     let mut targets: HashMap<String, Vec<&Value>> = HashMap::new();
     let mut live_paths = Vec::new();
     let mut unknown_roots = Vec::new();
+    let mut missing_blockers = HashSet::new();
     for state in states {
         let root = text(state, "root");
         let board_id = text(&state["board"], "board_id");
@@ -188,23 +240,36 @@ pub fn derive(states: &[Value]) -> Value {
                 }
                 continue;
             }
-            if row["kind"] == "track" || row["kind"] == "dream" {
-                continue;
-            }
             if row["status"] == "in_progress" && !claimed_by.is_empty() {
                 in_progress_owners.push(claimed_by);
             }
             let mut row = row.clone();
             row["board_root"] = root.into();
             row["board_id"] = state["board"]["board_id"].clone();
+            if row["status"] == "in_progress" {
+                if let Some(paths) = footprint(&row) {
+                    live_paths.extend(paths);
+                }
+            }
+            if row["kind"] == "track" || row["kind"] == "dream" {
+                continue;
+            }
             all.push(row);
+        }
+        for candidate in rows(&state["steward"], "missing_blockers") {
+            if !done_ids.contains(text(candidate, "blocked_by")) {
+                missing_blockers.insert((root.to_string(), text(candidate, "id").to_string()));
+            }
         }
         let all_referenced_done = |raw: &str| -> bool {
             let ids = manna_ids_in_text(raw);
             !ids.is_empty() && ids.iter().all(|id| done_ids.contains(id))
         };
         let owns_in_progress = |agent: &str| -> bool {
-            !agent.is_empty() && in_progress_owners.iter().any(|c| identities_match(agent, c))
+            !agent.is_empty()
+                && in_progress_owners
+                    .iter()
+                    .any(|c| identities_match(agent, c))
         };
         let owns_only_done = |agent: &str| -> bool {
             !agent.is_empty()
@@ -264,12 +329,7 @@ pub fn derive(states: &[Value]) -> Value {
             }
         }
     }
-    all.sort_by(|a, b| {
-        text(b, "updated_at")
-            .cmp(text(a, "updated_at"))
-            .then_with(|| text(a, "board_root").cmp(text(b, "board_root")))
-            .then_with(|| text(a, "id").cmp(text(b, "id")))
-    });
+    all.sort_by(priority_cmp);
     let mut waves = vec![wave(1)];
     let mut occupied: Vec<Vec<PathBuf>> = vec![Vec::new()];
     for row in all {
@@ -332,6 +392,11 @@ pub fn derive(states: &[Value]) -> Value {
             "observation_unavailable"
         } else if !local_done || !remote_done {
             "dependencies_not_done"
+        } else if missing_blockers.contains(&(
+            text(&row, "board_root").to_string(),
+            text(&row, "id").to_string(),
+        )) {
+            "suspected_missing_blocker"
         } else if paths
             .iter()
             .any(|p| live_paths.iter().any(|q| overlaps(p, q)))
@@ -341,6 +406,11 @@ pub fn derive(states: &[Value]) -> Value {
             ""
         };
         if !reason.is_empty() {
+            if reason == "live_coord_overlap" {
+                // This ready item's remaining paths must wait with it. A
+                // lower-priority builder cannot leapfrog the held footprint.
+                live_paths.extend(paths);
+            }
             push(&mut waves[0], "waiting", row, reason);
             continue;
         }
@@ -352,7 +422,9 @@ pub fn derive(states: &[Value]) -> Value {
             waves.push(wave(n + 1));
             occupied.push(Vec::new());
         }
-        occupied[n].extend(paths);
+        for taken in occupied.iter_mut().take(n + 1) {
+            taken.extend(paths.iter().cloned());
+        }
         push(&mut waves[n], "launchable_builders", row, "");
     }
     for wave in &mut waves {
@@ -375,12 +447,7 @@ pub fn derive(states: &[Value]) -> Value {
             "updated_at": items[0]["updated_at"], "items": items})
             })
             .collect();
-        groups.sort_by(|a, b| {
-            text(b, "updated_at")
-                .cmp(text(a, "updated_at"))
-                .then_with(|| text(a, "board_root").cmp(text(b, "board_root")))
-                .then_with(|| text(a, "circuit").cmp(text(b, "circuit")))
-        });
+        groups.sort_by(|a, b| priority_cmp(&a["items"][0], &b["items"][0]));
         wave["circuit_groups"] = json!(groups);
     }
     json!({"schema": "manna-dispatch-plan/1", "waves": waves,
@@ -422,6 +489,29 @@ pub fn bind_claim(
         }
         Ok(result)
     };
+    // Recover claims left by older Lead-close callers as well. Observation is
+    // only a candidate filter: the guarded release rechecks canonical Manna
+    // state and exact Coord ownership while holding both locks.
+    let claims = call(&["claims", "--json", "--observe"])?;
+    let issues = crate::store::MannaStore::new(root)
+        .load_issues_strict()
+        .map_err(|error| error.to_string())?;
+    let done: HashSet<&str> = issues
+        .iter()
+        .filter(|row| row.status == crate::issue::IssueStatus::Done)
+        .map(|row| row.id.as_str())
+        .collect();
+    let targets: Vec<_> = paths.iter().filter_map(|p| path(&root_string, p)).collect();
+    for claim in rows(&claims, "claims") {
+        let ids = manna_ids_in_text(text(claim, "reason"));
+        if ids.is_empty() || !ids.iter().all(|id| done.contains(id)) {
+            continue;
+        }
+        let raw = text(claim, "path");
+        if path(&root_string, raw).is_some_and(|p| targets.iter().any(|q| overlaps(&p, q))) {
+            call(&["--json", "release", raw, "--done-item", ids[0]])?;
+        }
+    }
     let goal = format!("{}: {}", issue.id, issue.title);
     let mut args = vec!["focus", "set", &goal, "--phase", "building", "--json"];
     for p in &paths {
@@ -432,6 +522,47 @@ pub fn bind_claim(
         call(&["claim", p, "--reason", &issue.id, "--json"])?;
     }
     Ok(json!({"status":"bound","paths": paths}))
+}
+
+/// A Lead may close another worker's item by evidence. Coord rechecks the
+/// terminal board row and exact worker binding under Manna -> Coord locks;
+/// changing this process's identity is neither necessary nor permitted.
+pub fn unbind_completed_claim(root: &Path, issue_id: &str, agent_do: &Path) -> Vec<String> {
+    let claims = match crate::state::coord_json_command(
+        root,
+        agent_do,
+        &["claims", "--json", "--observe"],
+        Duration::from_secs(5),
+    ) {
+        Ok(claims) => claims,
+        Err(error) => {
+            return vec![format!(
+                "Coord completed-claim cleanup unavailable: {error}"
+            )]
+        }
+    };
+    let mut warnings = Vec::new();
+    for claim in rows(&claims, "claims") {
+        if !manna_ids_in_text(text(claim, "reason")).contains(&issue_id) {
+            continue;
+        }
+        let path = text(claim, "path");
+        if path.is_empty() {
+            continue;
+        }
+        let result = crate::state::coord_json_command(
+            root,
+            agent_do,
+            &["--json", "release", path, "--done-item", issue_id],
+            Duration::from_secs(5),
+        );
+        match result {
+            Ok(value) if value["success"] == true => (),
+            Ok(value) => warnings.push(format!("Coord retained {path}: {}", value["error"])),
+            Err(error) => warnings.push(format!("Coord retained {path}: {error}")),
+        }
+    }
+    warnings
 }
 
 /// Best-effort cleanup of the caller's Coord footprint when `issue_id` closes
@@ -448,6 +579,24 @@ pub fn unbind_claim(
     if issue_id.is_empty() || caller_session_id.is_empty() {
         return;
     }
+    let peers = crate::state::coord_json_command(
+        root,
+        agent_do,
+        &["peers", "--all", "--json", "--observe"],
+        Duration::from_secs(5),
+    )
+    .ok();
+    let is_caller = |id: &str| {
+        let peer = peers.as_ref().and_then(|view| {
+            rows(view, "peers")
+                .iter()
+                .find(|peer| text(peer, "agent_id") == id)
+        });
+        match peer.and_then(|peer| peer["manna"]["session"].as_str()) {
+            Some(session) => session == caller_session_id,
+            None => identities_match(id, caller_session_id),
+        }
+    };
     if let Ok(claims) = crate::state::coord_json_command(
         root,
         agent_do,
@@ -456,9 +605,7 @@ pub fn unbind_claim(
     ) {
         for claim in rows(&claims, "claims") {
             let owner = text(claim, "owner");
-            if identities_match(owner, caller_session_id)
-                && manna_ids_in_text(text(claim, "reason")).contains(&issue_id)
-            {
+            if is_caller(owner) && manna_ids_in_text(text(claim, "reason")).contains(&issue_id) {
                 let p = text(claim, "path");
                 if !p.is_empty() {
                     let _ = crate::state::coord_json_command(
@@ -472,15 +619,10 @@ pub fn unbind_claim(
         }
     }
     if !has_other_in_progress {
-        if let Ok(peers) = crate::state::coord_json_command(
-            root,
-            agent_do,
-            &["peers", "--all", "--json", "--observe"],
-            Duration::from_secs(5),
-        ) {
+        if let Some(peers) = &peers {
             let should_clear = rows(&peers, "peers").iter().any(|peer| {
                 let id = text(peer, "agent_id");
-                if !identities_match(id, caller_session_id) {
+                if !is_caller(id) {
                     return false;
                 }
                 let goal = peer
@@ -519,6 +661,301 @@ mod tests {
             .flat_map(|w| rows(w, "launchable_builders"))
             .map(|r| text(r, "id").to_string())
             .collect()
+    }
+    fn ordered(id: &str, order: u64, paths: &[&str]) -> Value {
+        let mut row = item(id, paths);
+        row["order"] = order.into();
+        row
+    }
+
+    #[test]
+    fn dispatch_priority_and_circuit_groups_follow_handoff_then_steward_then_recency() {
+        let mut cases = vec![
+            ordered("ranked-p3", 0, &["a"]),
+            ordered("ranked-p0", 1, &["b"]),
+            item("p0", &["c"]),
+            item("p1-new", &["d"]),
+            item("p1-old-a", &["e"]),
+            item("p1-old-b", &["f"]),
+            item("p2", &["g"]),
+            item("p3", &["h"]),
+            item("unknown", &["i"]),
+        ];
+        for (row, priority) in cases
+            .iter_mut()
+            .zip(["p3", "p0", "p0", "p1", "p1", "p1", "p2", "p3", "other"])
+        {
+            row["steward"]["priority"] = priority.into();
+            row["steward"]["circuit"] = row["id"].clone();
+        }
+        cases[3]["updated_at"] = "2026-12-02T00:00:00Z".into();
+        cases[8]["updated_at"] = "2026-12-03T00:00:00Z".into();
+        cases[5]["steward"]["circuit"] = "p1-old-a".into();
+        cases.reverse();
+        let plan = derive(&[board(cases)]);
+        assert_eq!(
+            builders(&plan),
+            [
+                "ranked-p3",
+                "ranked-p0",
+                "p0",
+                "p1-new",
+                "p1-old-a",
+                "p1-old-b",
+                "p2",
+                "p3",
+                "unknown"
+            ]
+        );
+        let groups = rows(&plan["waves"][0], "circuit_groups");
+        assert_eq!(
+            groups
+                .iter()
+                .map(|g| text(g, "circuit"))
+                .collect::<Vec<_>>(),
+            [
+                "ranked-p3",
+                "ranked-p0",
+                "p0",
+                "p1-new",
+                "p1-old-a",
+                "p2",
+                "p3",
+                "unknown"
+            ]
+        );
+        assert_eq!(groups[4]["items"][0]["id"], "p1-old-a");
+        assert_eq!(groups[4]["items"][1]["id"], "p1-old-b");
+
+        // Equal order uses priority, then recency, board root, then ID.
+        let mut a = ordered("z", 0, &["z"]);
+        a["steward"]["priority"] = "p0".into();
+        let mut b = ordered("a", 0, &["a"]);
+        b["steward"]["priority"] = "p1".into();
+        let mut second = board(vec![a.clone()]);
+        second["root"] = "/board/b".into();
+        assert_eq!(
+            builders(&derive(&[second, board(vec![b, a])])),
+            ["z", "z", "a"]
+        );
+        assert_eq!(
+            derive(&[board(vec![
+                ordered("max", u64::MAX, &["a"]),
+                item("unranked", &["b"])
+            ])])["waves"][0]["launchable_builders"][0]["id"],
+            "max"
+        );
+    }
+
+    #[test]
+    fn dispatch_supply_bumped_footprints_reserve_every_earlier_wave() {
+        let plan = derive(&[board(vec![
+            ordered("slot35", 35, &["packages/directory"]),
+            ordered("slot36", 36, &["apps/web/foo.ts"]),
+            ordered("slot1", 1, &["supabase/migrations", "packages/directory"]),
+            ordered("slot0", 0, &["supabase/migrations"]),
+        ])]);
+        let packs = rows(&plan, "waves")
+            .iter()
+            .map(|wave| {
+                rows(wave, "launchable_builders")
+                    .iter()
+                    .map(|row| text(row, "id"))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            packs,
+            [vec!["slot0", "slot36"], vec!["slot1"], vec!["slot35"]]
+        );
+    }
+
+    #[test]
+    fn dispatch_live_overlap_holds_remaining_paths_but_dependencies_do_not() {
+        let mut state = board(vec![
+            ordered("first", 0, &["busy", "remaining"]),
+            ordered("second", 1, &["remaining", "third"]),
+            ordered("third", 2, &["third"]),
+            ordered("disjoint", 3, &["elsewhere"]),
+        ]);
+        state["coord"]["claims"] = json!([{"path":"busy","owner_status":"active"}]);
+        let plan = derive(&[state.clone()]);
+        assert_eq!(builders(&plan), ["disjoint"]);
+        assert_eq!(rows(&plan["waves"][0], "waiting").len(), 3);
+        assert!(rows(&plan["waves"][0], "waiting")
+            .iter()
+            .all(|r| r["dispatch_reason"] == "live_coord_overlap"));
+        state["all"][0]["blocked_by"] = json!(["absent"]);
+        assert_eq!(
+            builders(&derive(&[state.clone()])),
+            ["second", "disjoint", "third"]
+        );
+        state["all"][0]["blocked_by"] = json!([]);
+        state["steward"] = json!({"missing_blockers":[{"id":"first","blocked_by":"absent"}]});
+        assert_eq!(builders(&derive(&[state])), ["second", "disjoint", "third"]);
+    }
+
+    #[test]
+    fn dispatch_active_footprint_blocks_even_without_owner_coord_or_fresh_catalog() {
+        for fresh in [true, false] {
+            let mut active = item("active", &["packages/rag/src"]);
+            active["status"] = "in_progress".into();
+            active["steward"]["fresh"] = fresh.into();
+            active["steward"]["footprint"]["shared_surfaces"] = json!(["index"]);
+            let plan = derive(&[board(vec![
+                active,
+                item("overlap", &["packages/rag/src/a.rs"]),
+                item("shared", &["index"]),
+                item("free", &["packages/rag/other"]),
+            ])]);
+            assert_eq!(builders(&plan), ["free"]);
+            assert_eq!(rows(&plan["waves"][0], "active").len(), 1);
+            assert!(rows(&plan["waves"][0], "waiting")
+                .iter()
+                .all(|r| r["dispatch_reason"] == "live_coord_overlap"));
+            assert_eq!(rows(&plan["waves"][0], "waiting").len(), 2);
+        }
+    }
+
+    #[test]
+    fn dispatch_missing_blockers_are_board_scoped_and_require_every_target_done() {
+        let mut a = board(vec![
+            item("dependent", &["src/a"]),
+            item("blocker", &["src/b"]),
+        ]);
+        a["steward"] = json!({"missing_blockers":[{"id":"dependent","blocked_by":"blocker"},{"id":"dependent","blocked_by":"absent"}]});
+        let mut b = board(vec![item("dependent", &["src/a"])]);
+        b["root"] = "/board/b".into();
+        let plan = derive(&[a.clone(), b]);
+        assert_eq!(builders(&plan), ["blocker", "dependent"]);
+        assert_eq!(
+            plan["waves"][0]["waiting"][0]["dispatch_reason"],
+            "suspected_missing_blocker"
+        );
+        a["all"][1]["status"] = "done".into();
+        assert!(builders(&derive(&[a.clone()])).is_empty());
+        let mut absent = item("absent", &["other"]);
+        absent["status"] = "done".into();
+        a["all"].as_array_mut().unwrap().push(absent);
+        assert_eq!(builders(&derive(&[a])), ["dependent"]);
+    }
+
+    #[test]
+    fn framework_routes_are_literal_bounded_paths_and_conflict_by_component() {
+        for route in [
+            "apps/web/app/(cockpit)",
+            "apps/web/app/orders/[id]/page.tsx",
+            "apps/web/app/[[...slug]]/page.tsx",
+            "apps/web/app/@modal/(.)peek",
+        ] {
+            assert_eq!(
+                path("/board/a", route),
+                Some(Path::new("/board/a").join(route))
+            );
+        }
+        for invalid in [
+            "",
+            " ",
+            "a/*",
+            "a/?",
+            "a/\0",
+            "a/[id",
+            "a/id]",
+            "a/][",
+            "a/[id/]/b",
+            "../outside",
+            "a/../../outside",
+            "/board/b/outside",
+        ] {
+            assert!(path("/board/a", invalid).is_none(), "accepted {invalid:?}");
+        }
+        let plan = derive(&[board(vec![
+            ordered("group", 0, &["apps/web/app/(cockpit)"]),
+            ordered("dynamic", 1, &["apps/web/app/orders/[id]/page.tsx"]),
+            ordered(
+                "group-child",
+                2,
+                &["apps/web/app/(cockpit)/inventory/page.tsx"],
+            ),
+            ordered("dynamic-parent", 3, &["apps/web/app/orders/[id]"]),
+        ])]);
+        assert_eq!(
+            builders(&plan),
+            ["group", "dynamic", "group-child", "dynamic-parent"]
+        );
+        assert_eq!(rows(&plan["waves"][0], "launchable_builders").len(), 2);
+        assert_eq!(rows(&plan, "waves").len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paths_cannot_escape_through_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        std::os::unix::fs::symlink(tmp.path(), root.join("escape")).unwrap();
+        assert!(path(root.to_str().unwrap(), "escape/outside").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn binding_passes_literal_framework_routes_to_coord_and_refuses_invalid_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".manna")).unwrap();
+        std::fs::write(root.join(".manna/issues.jsonl"), "").unwrap();
+        let issue = crate::issue::Issue::new("mn-aaaaaa".into(), "Route fixture".into()).unwrap();
+        let routes = [
+            "apps/web/app/(cockpit)",
+            "apps/web/app/orders/[id]/page.tsx",
+            "apps/web/app/[[...slug]]/page.tsx",
+            "apps/web/app/@modal/(.)peek",
+        ];
+        let mut catalog = json!({"schema":"steward-catalog/2", "board":{}, "items":{
+            &issue.id: {
+                "content_hash":crate::steward::item_content_hash(&issue),
+                "work_kind":"build", "display_title":"Route fixture", "summary":"Fixture",
+                "priority":"p1", "circuit":"routes", "readiness":"ready",
+                "footprint":{"paths":routes,"shared_surfaces":[]}
+            }
+        }});
+        let catalog_path = root.join(".manna/steward.json");
+        std::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        // A recording adapter tests the argument boundary. Real Coord lifecycle
+        // behavior is tested separately; this fixture does not claim to run it.
+        let adapter = root.join("agent-do");
+        std::fs::write(&adapter, "#!/usr/bin/env python3\nimport json, sys\nwith open('calls.jsonl', 'a') as f: f.write(json.dumps(sys.argv[1:]) + '\\n')\nprint(json.dumps({'success': True}))\n").unwrap();
+        std::fs::set_permissions(&adapter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            bind_claim(root, &issue, &adapter).unwrap()["paths"],
+            json!(routes)
+        );
+        let calls = std::fs::read_to_string(root.join("calls.jsonl")).unwrap();
+        let calls: Vec<Value> = calls
+            .lines()
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(calls.len(), routes.len() + 2);
+        assert_eq!(calls[0], json!(["coord", "claims", "--json", "--observe"]));
+        for (call, route) in calls.iter().skip(2).zip(routes) {
+            assert_eq!(
+                *call,
+                json!(["coord", "claim", route, "--reason", issue.id, "--json"])
+            );
+        }
+        catalog["items"][&issue.id]["footprint"]["paths"] = json!(["apps/[broken"]);
+        std::fs::write(&catalog_path, serde_json::to_vec(&catalog).unwrap()).unwrap();
+        assert!(bind_claim(root, &issue, &adapter)
+            .unwrap_err()
+            .contains("invalid path"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("calls.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            calls.len()
+        );
     }
     #[test]
     fn dispatch_requires_fresh_build_ready_and_nonempty_valid_paths() {
@@ -657,7 +1094,10 @@ mod tests {
                 "paths": ["src/a", "src/b"]
             }
         ]);
-        assert_eq!(builders(&derive(&[state.clone()])), ["mn-0415e6", "mn-77b683"]);
+        assert_eq!(
+            builders(&derive(&[state.clone()])),
+            ["mn-0415e6", "mn-77b683"]
+        );
 
         // 2. If that same session also holds an in_progress item, its untagged claims and focus DO block!
         let mut active_item = item("mn-aaaaaa", &["src/c"]);

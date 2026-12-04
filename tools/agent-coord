@@ -306,7 +306,8 @@ Commands:
                                          (stdin hook JSON); errors/unsupported events stay silent
   claims [--observe]                     List advisory claims without renewing presence when observing
   claim <path> [--reason <text>]         Claim a path
-  release <path>                         Release a claimed path
+  release <path> [--done-item <mn-id>]    Release own claim; optional flag verifies a completed worker
+                                         binding and no in-progress work under Manna -> Coord locks
   need add <key> --why <text> [--from <agent>]
                                          Declare a dependency; --for is an alias for --from
   need list [--all] [--observe]          List dependencies
@@ -3529,6 +3530,59 @@ class CoordStore:
             )
             return True, claim, None
 
+    def release_done_claim(self, path: str, item: str) -> tuple[bool, dict[str, Any] | None, str | None]:
+        """Retire a completed worker's advisory claim, never impersonate it.
+
+        Completion is the authority, checked again under Manna -> project ->
+        Coord locks. No Manna subprocess or presence renewal runs under them.
+        Managed reservations keep their separate guarded release contract.
+        """
+        layout = project_layout(self.cwd)
+        normalized = normalize_path(self.project_root, self.cwd, path)
+        with file_lock(canonical_manna_board(layout) / "board.lock"), self.locked():
+            row, _ = self._manna_work_locked(layout, item)
+            if row.get("status") != "done" or not row.get("claimed_by") or not row.get("claim_token_hash"):
+                raise CoordinationRefused("work_not_done", "Cleanup requires a done item with its recorded worker binding")
+            claims = self._load_claims()
+            matching = [claim for claim in claims if claim.get("path") == normalized]
+            if len(matching) > 1:
+                raise CoordinationRefused("invalid_state", "Ambiguous duplicate path claims")
+            if not matching:
+                return True, None, None  # another cleanup already released it
+            existing = matching[0]
+            owner = existing.get("owner")
+            peer = self._load_agents().get(owner, {})
+            binding = peer.get("manna") or {}
+            if (binding.get("session") != row["claimed_by"]
+                    or binding.get("proof") != row["claim_token_hash"]):
+                raise CoordinationRefused("owner_mismatch", "Claim owner is not the completed item's exact worker")
+            board_path = canonical_manna_board(layout) / "issues.jsonl"
+            try:
+                issues = [json.loads(line) for line in board_path.read_text().splitlines() if line.strip()]
+                if any(not isinstance(issue, dict) or issue.get("status") not in {"open", "blocked", "in_progress", "done"} for issue in issues):
+                    raise ValueError("invalid issue status")
+                by_id = {issue["id"]: issue for issue in issues}
+                if len(by_id) != len(issues):
+                    raise ValueError("duplicate item ids")
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise CoordinationRefused("invalid_work", f"Cannot read canonical Manna rows: {exc}") from exc
+            if any(issue.get("status") == "in_progress"
+                   and (issue.get("claimed_by") == row["claimed_by"]
+                        or issue.get("claim_token_hash") == row["claim_token_hash"])
+                   for issue in issues):
+                raise CoordinationRefused("worker_busy", "Worker still holds in-progress Manna work")
+            reason_ids = re.findall(r"(?<![a-zA-Z0-9])mn-[0-9a-f]{6}(?![a-zA-Z0-9])", str(existing.get("reason") or ""))
+            if item not in reason_ids or any(by_id.get(ref, {}).get("status") != "done" for ref in reason_ids):
+                raise CoordinationRefused("claim_not_done", "Claim reason must reference only done items, including this item")
+            # Check pending transactions for every referenced item too.
+            for ref in set(reason_ids):
+                self._manna_work_locked(layout, ref)
+            claims.remove(existing)
+            self._save_claims(claims)
+            self._append_event(kind="release", paths=[normalized],
+                               summary=f"{self.agent_id} released {owner}'s completed {item} claim on {normalized}")
+            return True, existing, None
+
     def release(self, path: str) -> tuple[bool, dict[str, Any] | None, str | None]:
         self.register_self()
         normalized = normalize_path(self.project_root, self.cwd, path)
@@ -6631,6 +6685,7 @@ def parser() -> argparse.ArgumentParser:
 
     release_p = sub.add_parser("release")
     release_p.add_argument("path")
+    release_p.add_argument("--done-item", help="Release only an exactly bound done-item worker claim with no in-progress work")
 
     need_p = sub.add_parser("need")
     need_sub = need_p.add_subparsers(dest="need_command")
@@ -7170,7 +7225,8 @@ def main(argv: list[str]) -> int:
                               "warnings": store._managed_warnings([claim["path"]])}, args.json)
 
     if args.command == "release":
-        ok, payload, message = store.release(args.path)
+        ok, payload, message = (store.release_done_claim(args.path, args.done_item)
+                                if args.done_item else store.release(args.path))
         if not ok:
             return error(message or "Unable to release path", args.json)
         return print_payload({"success": True, "tool": "coord", "released": payload}, args.json)

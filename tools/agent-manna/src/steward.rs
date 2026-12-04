@@ -540,7 +540,10 @@ pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> St
         .iter()
         .enumerate()
         .filter_map(|(index, circuit)| {
-            let open = circuit_counts.get(circuit.id.as_str()).copied().unwrap_or(0);
+            let open = circuit_counts
+                .get(circuit.id.as_str())
+                .copied()
+                .unwrap_or(0);
             (open > 0).then(|| {
                 (
                     index,
@@ -833,7 +836,9 @@ mod tests {
             },
         ];
         for (issue, circuit) in rows {
-            catalog.items.insert(issue.id.clone(), entry(issue, circuit));
+            catalog
+                .items
+                .insert(issue.id.clone(), entry(issue, circuit));
         }
         catalog
     }
@@ -944,10 +949,8 @@ mod tests {
         let a = issue("mn-aaaaaa", "Add Lead view sorting");
         let b = issue("mn-bbbbbb", "Fix admission lane");
         let issues = vec![a.clone(), b.clone()];
-        let load = CatalogLoad::Present(catalog(
-            &issues,
-            vec![(&a, "roster-ux"), (&b, "host-link")],
-        ));
+        let load =
+            CatalogLoad::Present(catalog(&issues, vec![(&a, "roster-ux"), (&b, "host-link")]));
         let fresh = resolve_steward_snapshot_from(&load, &issues);
         assert!(fresh.present && fresh.fresh && fresh.stale_items == 0);
         assert!(fresh.items["mn-aaaaaa"].fresh && fresh.items["mn-bbbbbb"].fresh);
@@ -1081,5 +1084,59 @@ mod tests {
         assert!(applied.findings.iter().any(|f| f.kind == "bad_blocker"));
         // Blocker edits do not make the catalog stale.
         assert!(applied.fresh);
+    }
+
+    #[test]
+    fn missing_blocker_snapshot_holds_dispatch_until_the_blocker_is_done() {
+        let mut blocker = issue("mn-aaaaaa", "Build prerequisite");
+        let dependent = issue("mn-bbbbbb", "Build dependent");
+        let mut written = catalog(
+            &[blocker.clone(), dependent.clone()],
+            vec![(&blocker, "main"), (&dependent, "main")],
+        );
+        // Disjoint paths prove that the hold comes from the board-level edge.
+        for (id, entry) in &mut written.items {
+            entry.footprint.paths = vec![format!("src/{id}.rs")];
+            entry.footprint.shared_surfaces.clear();
+        }
+        written.board.missing_blockers.push(StewardMissingBlocker {
+            id: dependent.id.clone(),
+            blocked_by: blocker.id.clone(),
+            rationale: "Dependent consumes the prerequisite.".into(),
+        });
+        let load = CatalogLoad::Present(written);
+        for status in [
+            IssueStatus::Open,
+            IssueStatus::InProgress,
+            IssueStatus::Done,
+        ] {
+            blocker.status = status.clone();
+            let issues = [blocker.clone(), dependent.clone()];
+            let snapshot = resolve_steward_snapshot_from(&load, &issues);
+            let all: Vec<Value> = issues
+                .iter()
+                .map(|issue| {
+                    let mut row = serde_json::to_value(issue).unwrap();
+                    row["steward"] = snapshot.item_value(&issue.id).unwrap_or(Value::Null);
+                    row
+                })
+                .collect();
+            let state = json!({"root":"/board/a", "board":{"board_id":"mb-a"},
+                "all": all, "steward":snapshot.to_value(),
+                "coord":{"observed":true,"claims":[]},"peers":[]});
+            let plan = crate::plan::derive(&[state]);
+            let waiting = plan["waves"][0]["waiting"].as_array().unwrap();
+            if status == IssueStatus::Done {
+                assert!(waiting.is_empty());
+                assert_eq!(
+                    plan["waves"][0]["launchable_builders"][0]["id"],
+                    dependent.id
+                );
+            } else {
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0]["id"], dependent.id);
+                assert_eq!(waiting[0]["dispatch_reason"], "suspected_missing_blocker");
+            }
+        }
     }
 }

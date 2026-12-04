@@ -1971,6 +1971,11 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
         ));
     }
 
+    warnings.extend(manna_core::plan::unbind_completed_claim(
+        Path::new("."),
+        &completed.issue.id,
+        Path::new("agent-do"),
+    ));
     unbind_session_claim(&store, &completed.issue.id, &session);
 
     output_success(DoneData {
