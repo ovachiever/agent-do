@@ -489,6 +489,29 @@ pub fn bind_claim(
         }
         Ok(result)
     };
+    // Recover claims left by older Lead-close callers as well. Observation is
+    // only a candidate filter: the guarded release rechecks canonical Manna
+    // state and exact Coord ownership while holding both locks.
+    let claims = call(&["claims", "--json", "--observe"])?;
+    let issues = crate::store::MannaStore::new(root)
+        .load_issues_strict()
+        .map_err(|error| error.to_string())?;
+    let done: HashSet<&str> = issues
+        .iter()
+        .filter(|row| row.status == crate::issue::IssueStatus::Done)
+        .map(|row| row.id.as_str())
+        .collect();
+    let targets: Vec<_> = paths.iter().filter_map(|p| path(&root_string, p)).collect();
+    for claim in rows(&claims, "claims") {
+        let ids = manna_ids_in_text(text(claim, "reason"));
+        if ids.is_empty() || !ids.iter().all(|id| done.contains(id)) {
+            continue;
+        }
+        let raw = text(claim, "path");
+        if path(&root_string, raw).is_some_and(|p| targets.iter().any(|q| overlaps(&p, q))) {
+            call(&["--json", "release", raw, "--done-item", ids[0]])?;
+        }
+    }
     let goal = format!("{}: {}", issue.id, issue.title);
     let mut args = vec!["focus", "set", &goal, "--phase", "building", "--json"];
     for p in &paths {
@@ -499,6 +522,47 @@ pub fn bind_claim(
         call(&["claim", p, "--reason", &issue.id, "--json"])?;
     }
     Ok(json!({"status":"bound","paths": paths}))
+}
+
+/// A Lead may close another worker's item by evidence. Coord rechecks the
+/// terminal board row and exact worker binding under Manna -> Coord locks;
+/// changing this process's identity is neither necessary nor permitted.
+pub fn unbind_completed_claim(root: &Path, issue_id: &str, agent_do: &Path) -> Vec<String> {
+    let claims = match crate::state::coord_json_command(
+        root,
+        agent_do,
+        &["claims", "--json", "--observe"],
+        Duration::from_secs(5),
+    ) {
+        Ok(claims) => claims,
+        Err(error) => {
+            return vec![format!(
+                "Coord completed-claim cleanup unavailable: {error}"
+            )]
+        }
+    };
+    let mut warnings = Vec::new();
+    for claim in rows(&claims, "claims") {
+        if !manna_ids_in_text(text(claim, "reason")).contains(&issue_id) {
+            continue;
+        }
+        let path = text(claim, "path");
+        if path.is_empty() {
+            continue;
+        }
+        let result = crate::state::coord_json_command(
+            root,
+            agent_do,
+            &["--json", "release", path, "--done-item", issue_id],
+            Duration::from_secs(5),
+        );
+        match result {
+            Ok(value) if value["success"] == true => (),
+            Ok(value) => warnings.push(format!("Coord retained {path}: {}", value["error"])),
+            Err(error) => warnings.push(format!("Coord retained {path}: {error}")),
+        }
+    }
+    warnings
 }
 
 /// Best-effort cleanup of the caller's Coord footprint when `issue_id` closes
@@ -515,6 +579,24 @@ pub fn unbind_claim(
     if issue_id.is_empty() || caller_session_id.is_empty() {
         return;
     }
+    let peers = crate::state::coord_json_command(
+        root,
+        agent_do,
+        &["peers", "--all", "--json", "--observe"],
+        Duration::from_secs(5),
+    )
+    .ok();
+    let is_caller = |id: &str| {
+        let peer = peers.as_ref().and_then(|view| {
+            rows(view, "peers")
+                .iter()
+                .find(|peer| text(peer, "agent_id") == id)
+        });
+        match peer.and_then(|peer| peer["manna"]["session"].as_str()) {
+            Some(session) => session == caller_session_id,
+            None => identities_match(id, caller_session_id),
+        }
+    };
     if let Ok(claims) = crate::state::coord_json_command(
         root,
         agent_do,
@@ -523,9 +605,7 @@ pub fn unbind_claim(
     ) {
         for claim in rows(&claims, "claims") {
             let owner = text(claim, "owner");
-            if identities_match(owner, caller_session_id)
-                && manna_ids_in_text(text(claim, "reason")).contains(&issue_id)
-            {
+            if is_caller(owner) && manna_ids_in_text(text(claim, "reason")).contains(&issue_id) {
                 let p = text(claim, "path");
                 if !p.is_empty() {
                     let _ = crate::state::coord_json_command(
@@ -539,15 +619,10 @@ pub fn unbind_claim(
         }
     }
     if !has_other_in_progress {
-        if let Ok(peers) = crate::state::coord_json_command(
-            root,
-            agent_do,
-            &["peers", "--all", "--json", "--observe"],
-            Duration::from_secs(5),
-        ) {
+        if let Some(peers) = &peers {
             let should_clear = rows(&peers, "peers").iter().any(|peer| {
                 let id = text(peer, "agent_id");
-                if !identities_match(id, caller_session_id) {
+                if !is_caller(id) {
                     return false;
                 }
                 let goal = peer
@@ -829,6 +904,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         std::fs::create_dir(root.join(".manna")).unwrap();
+        std::fs::write(root.join(".manna/issues.jsonl"), "").unwrap();
         let issue = crate::issue::Issue::new("mn-aaaaaa".into(), "Route fixture".into()).unwrap();
         let routes = [
             "apps/web/app/(cockpit)",
@@ -860,8 +936,9 @@ mod tests {
             .lines()
             .map(|s| serde_json::from_str(s).unwrap())
             .collect();
-        assert_eq!(calls.len(), routes.len() + 1);
-        for (call, route) in calls.iter().skip(1).zip(routes) {
+        assert_eq!(calls.len(), routes.len() + 2);
+        assert_eq!(calls[0], json!(["coord", "claims", "--json", "--observe"]));
+        for (call, route) in calls.iter().skip(2).zip(routes) {
             assert_eq!(
                 *call,
                 json!(["coord", "claim", route, "--reason", issue.id, "--json"])
