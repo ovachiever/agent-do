@@ -1881,6 +1881,20 @@ fn render_document(frontmatter: &HandoffFrontmatter, body: &str) -> Result<Strin
     Ok(format!("---\n{}---\n{}", yaml, body))
 }
 
+/// New and adopted item work orders share the same explicit closing rule.
+fn item_completion(id: &str) -> String {
+    format!(
+        "## Completion\n\n\
+1. Produce the scoped deliverables and verification receipts.\n\
+2. Update this handoff only when continuation context changed.\n\
+3. Seal changes with `agent-do manna handoff seal {id}`.\n\
+4. Commit with `Manna: {id}`. Verified means this file's verification steps passed and the trailer commit exists.\n\
+5. Once verified, the claim-holder runs `agent-do manna done {id}`. `in_progress` means a live session is working, never waiting for human acceptance. Managed items follow their required submission and acceptance gates instead.\n\
+6. File any check requiring Erik's judgment as its own item (`field check: ...`, owner Erik); close this build item on its verification receipts and trailer commit.\n\
+7. Never reopen a closed item. A failed field check is a new item citing `{id}`.\n"
+    )
+}
+
 fn generated_body(issue: &Issue) -> String {
     if issue.issue_type == IssueType::Track {
         return generated_track_body(issue);
@@ -1897,15 +1911,13 @@ fn generated_body(issue: &Issue) -> String {
         "- None declared.".to_string()
     };
     format!(
-        "\n# Handoff: {}\n\nBoard state is canonical in `.manna/`. This file is the work order for one item only.\n\n## Claim\n\n```bash\nagent-do manna claim {}\n```\n\n## Scope\n\n{}\n\n## Inputs\n\n{}\n\n## Work order\n\n{}\n\n## Completion\n\n1. Produce the scoped deliverables and verification receipts.\n2. Update this handoff only when continuation context changed.\n3. Seal changes with `agent-do manna handoff seal {}`.\n4. Commit with `Manna: {}` and run `agent-do manna done {}` only after the work is verified.\n",
+        "\n# Handoff: {}\n\nBoard state is canonical in `.manna/`. This file is the work order for one item only.\n\n## Claim\n\n```bash\nagent-do manna claim {}\n```\n\n## Scope\n\n{}\n\n## Inputs\n\n{}\n\n## Work order\n\n{}\n\n{}",
         issue.title,
         issue.id,
         issue.title,
         inputs,
         work_order,
-        issue.id,
-        issue.id,
-        issue.id
+        item_completion(&issue.id)
     )
 }
 
@@ -1961,16 +1973,14 @@ fn adopted_body(issue: &Issue, legacy: &str, provenance: &str) -> String {
     let provenance = serde_json::to_string(provenance)
         .expect("serializing a legacy pointer as a JSON string cannot fail");
     format!(
-        "\n# Handoff: {}\n\nBoard state is canonical in `.manna/`. This file is the work order for one item only.\n\n## Claim\n\n```bash\nagent-do manna claim {}\n```\n\n## Scope\n\n{}\n\n## Inputs\n\n{}\n\n## Work order\n\n> Legacy migration source: {}\n\n{}\n\n## Completion\n\n1. Produce the scoped deliverables and verification receipts.\n2. Update this handoff only when continuation context changed.\n3. Seal changes with `agent-do manna handoff seal {}`.\n4. Commit with `Manna: {}` and run `agent-do manna done {}` only after the work is verified.\n",
+        "\n# Handoff: {}\n\nBoard state is canonical in `.manna/`. This file is the work order for one item only.\n\n## Claim\n\n```bash\nagent-do manna claim {}\n```\n\n## Scope\n\n{}\n\n## Inputs\n\n{}\n\n## Work order\n\n> Legacy migration source: {}\n\n{}\n\n{}",
         issue.title,
         issue.id,
         issue.title,
         inputs,
         provenance,
         legacy,
-        issue.id,
-        issue.id,
-        issue.id
+        item_completion(&issue.id)
     )
 }
 

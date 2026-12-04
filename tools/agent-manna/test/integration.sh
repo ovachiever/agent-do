@@ -90,6 +90,22 @@ check_exit() {
     fi
 }
 
+# Pin the closing rule on both newly created and adopted item handoffs.
+check_item_completion() {
+    local path="$1"
+    local id="$2"
+    local completion
+    completion=$(sed -n '/^## Completion$/,$p' "$path")
+    check_yaml "$completion" "Verified means this file's verification steps passed and the trailer commit exists." "item completion defines verified"
+    check_yaml "$completion" "Commit with \`Manna: $id\`" "item completion requires its own trailer commit"
+    check_yaml "$completion" "Once verified, the claim-holder runs \`agent-do manna done $id\`" "item completion names the claimant's close"
+    check_yaml "$completion" "never waiting for human acceptance" "item completion does not park live work for acceptance"
+    check_yaml "$completion" "Managed items follow their required submission and acceptance gates instead." "item completion preserves managed acceptance"
+    check_yaml "$completion" "own item (\`field check: ...\`, owner Erik)" "item completion separates human field checks"
+    check_yaml "$completion" "close this build item on its verification receipts and trailer commit" "field checks do not hold the build item open"
+    check_yaml "$completion" "Never reopen a closed item. A failed field check is a new item citing \`$id\`." "failed field checks create linked new work"
+}
+
 # Extract ID from YAML output (id: mn-xxxxxx)
 extract_id() {
     local output="$1"
@@ -1135,6 +1151,7 @@ claim_count=$(grep -c "agent-do manna claim $PAIR_ID" "$PROMPT_A" || true)
 check_exit 1 "$claim_count" "handoff carries exactly one claim command"
 check_yaml "$(sed -n '1,14p' "$PROMPT_A")" "base_commit:" "handoff binds its base commit"
 check_yaml "$(sed -n '1,14p' "$PROMPT_A")" "binding: sha256:" "handoff carries its content binding"
+check_item_completion "$PROMPT_A" "$PAIR_ID"
 
 output=$("$MANNA" sync 2>&1) || true
 check_yaml "$output" "renamed: 1" "sync derives the first numbered handoff"
@@ -1517,6 +1534,8 @@ grep -Fq 'Preserve beta work-order content exactly.' .handoff/02b01-mn-b20002-le
     && pass "mixed migration preserves blocked legacy work order" \
     || fail "mixed migration preserves blocked legacy work order" "legacy content missing"
 check_yaml "$(cat .manna/handoff-order.yaml)" "- mn-b20001" "unique handmade prefixes seed first-class priority"
+check_item_completion .handoff/01-mn-b20001-legacy-first-priority.md mn-b20001
+check_item_completion .handoff/02b01-mn-b20002-legacy-blocked-priority.md mn-b20002
 
 mixed_state_before=$({ git hash-object .manna/issues.jsonl .manna/board.yaml .manna/workflow.yaml .manna/handoff-order.yaml .manna/federation.yaml .handoff/README.md; find .handoff -type f -name '*.md' ! -name README.md | sort | while IFS= read -r file; do git hash-object "$file"; done; } | git hash-object --stdin)
 output=$("$MANNA" migrate 2>&1) || true
