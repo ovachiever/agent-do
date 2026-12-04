@@ -12,6 +12,24 @@ roles:
     env: AGENT_DO_MODEL_FAST
     generation:
       effort: none
+  steward_intake:
+    chain:
+      - openrouter/openai/gpt-6.1-terra
+      - google/gemini-4-carbon
+      - anthropic/claude-sonnet-5
+    env: AGENT_DO_MODEL_STEWARD_INTAKE
+    generation:
+      effort: medium
+      thinking: adaptive
+  steward_board:
+    chain:
+      - anthropic/claude-opus-4-8
+      - openai/gpt-5.6-sol
+      - google/gemini-4-carbon
+    env: AGENT_DO_MODEL_STEWARD_BOARD
+    generation:
+      effort: high
+      thinking: adaptive
   vision:
     chain:
       - google/gemini-4-neon

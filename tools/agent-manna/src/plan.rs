@@ -99,7 +99,7 @@ fn overlaps(a: &Path, b: &Path) -> bool {
 fn footprint(row: &Value) -> Option<Vec<PathBuf>> {
     let fp = &row["steward"]["footprint"];
     let own = rows(fp, "paths");
-    if own.is_empty() {
+    if own.is_empty() && row["steward"]["work_kind"] != "live_run" {
         return None;
     }
     let root = text(row, "board_root");
@@ -345,7 +345,9 @@ pub fn derive(states: &[Value]) -> Value {
             Some(("folded_checks", "operator_check"))
         } else if st["work_kind"] == "maintenance" {
             Some(("folded_maintenance", "maintenance"))
-        } else if st["work_kind"] != "build" || st["readiness"] != "ready" {
+        } else if (st["work_kind"] != "build" && st["work_kind"] != "live_run")
+            || st["readiness"] != "ready"
+        {
             Some(("folded_verify_and_specs", "needs_spec_or_non_build"))
         } else {
             None
@@ -412,6 +414,15 @@ pub fn derive(states: &[Value]) -> Value {
                 live_paths.extend(paths);
             }
             push(&mut waves[0], "waiting", row, reason);
+            continue;
+        }
+        if row["steward"]["work_kind"] == "live_run" {
+            push(
+                &mut waves[0],
+                "folded_verify_and_specs",
+                row,
+                "live_surface_serial",
+            );
             continue;
         }
         let n = occupied
@@ -957,6 +968,93 @@ mod tests {
             calls.len()
         );
     }
+    #[test]
+    fn live_runs_use_existing_sections_and_all_dependency_and_overlap_guards() {
+        let live = |id: &str, paths: &[&str]| {
+            let mut row = item(id, paths);
+            row["steward"]["work_kind"] = "live_run".into();
+            row["steward"]["live_surfaces"] = json!(["staging_db", "paid_llm_batch"]);
+            row
+        };
+        let mut dependency = live("dependency", &[]);
+        dependency["blocked_by"] = json!(["blocker"]);
+        let mut remote = live("remote", &[]);
+        remote["relations"] = json!([{"kind":"depends_on","to":"manna://mb-other/absent"}]);
+        let mut snapshot = board(vec![
+            live("ready", &[]),
+            live("local_ready", &["free"]),
+            live("overlap", &["busy/child"]),
+            dependency,
+            remote,
+            live("suspect", &[]),
+            item("blocker", &["other"]),
+            live("invalid", &["../outside"]),
+        ]);
+        snapshot["coord"]["claims"] =
+            json!([{"path":"busy","owner":"other-worker","owner_status":"active"}]);
+        snapshot["steward"]["missing_blockers"] = json!([{"id":"suspect","blocked_by":"blocker"}]);
+        let plan = derive(&[snapshot.clone()]);
+        assert_eq!(plan["schema"], "manna-dispatch-plan/1");
+        assert_eq!(builders(&plan), ["blocker"]);
+        let first = &plan["waves"][0];
+        for (id, reason) in [
+            ("dependency", "dependencies_not_done"),
+            ("remote", "dependencies_not_done"),
+            ("suspect", "suspected_missing_blocker"),
+            ("overlap", "live_coord_overlap"),
+        ] {
+            let row = rows(first, "waiting")
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_eq!(row["dispatch_reason"], reason);
+            assert_eq!(
+                row["steward"]["live_surfaces"],
+                json!(["staging_db", "paid_llm_batch"])
+            );
+        }
+        for id in ["ready", "local_ready"] {
+            let row = rows(first, "folded_verify_and_specs")
+                .iter()
+                .find(|r| r["id"] == id)
+                .unwrap();
+            assert_eq!(row["dispatch_reason"], "live_surface_serial");
+        }
+        assert_eq!(
+            rows(first, "folded_verify_and_specs")
+                .iter()
+                .find(|r| r["id"] == "invalid")
+                .unwrap()["dispatch_reason"],
+            "missing_or_invalid_footprint"
+        );
+        let sections = [
+            "active",
+            "launchable_builders",
+            "folded_maintenance",
+            "folded_verify_and_specs",
+            "folded_checks",
+            "waiting",
+        ];
+        let placed: Vec<&str> = rows(&plan, "waves")
+            .iter()
+            .flat_map(|wave| {
+                sections
+                    .iter()
+                    .flat_map(move |section| rows(wave, section).iter().map(|r| text(r, "id")))
+            })
+            .collect();
+        assert_eq!(placed.len(), 8);
+        assert_eq!(placed.iter().collect::<HashSet<_>>().len(), 8);
+        // Resolving declared and suspected blockers moves both into the serial band.
+        snapshot["all"][6]["status"] = "done".into();
+        let resolved = derive(&[snapshot]);
+        for id in ["dependency", "suspect"] {
+            assert!(rows(&resolved["waves"][0], "folded_verify_and_specs")
+                .iter()
+                .any(|r| r["id"] == id && r["dispatch_reason"] == "live_surface_serial"));
+        }
+    }
+
     #[test]
     fn dispatch_requires_fresh_build_ready_and_nonempty_valid_paths() {
         let mut cases = vec![
