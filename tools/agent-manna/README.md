@@ -1042,3 +1042,38 @@ board is a warning, so a no-match result with warnings is not proof of absence.
 Zero, one and multiple matches all exit 0. Invalid ids and unreadable or malformed
 registries exit nonzero, with a structured error under `--json`. Without the flag,
 the same data is YAML. The existing wrong-board `show` pointer uses this lookup.
+
+## Canonical dispatch briefing
+
+Run `agent-do manna sync` after creating, reordering, or unblocking tickets,
+then `agent-do manna plan`. The report uses the same read-only state and
+planner as Holy War Plan. It never renews Coord presence or changes the board.
+A stale catalog prints `stale_items` and asks for a sync; it cannot launch work.
+
+```bash
+agent-do manna plan
+agent-do manna plan --linked /path/to/another-board --all
+agent-do manna plan --circuit compiler --track mn-abc123
+agent-do manna plan --json
+```
+
+Wave 1 lists builders launchable now. Later waves pace currently ready builders
+behind earlier conflicting footprints. Rows are grouped in canonical circuit
+order and include their one-based handoff slot, priority, title, runtime, level
+and touch paths. Active rows show claimants. Waiting rows show dependency,
+suspected missing blocker (including Steward rationale), or live overlap reasons.
+`--all` expands the otherwise folded maintenance, verification/specification,
+and check sections. Filters apply after packing and never renumber waves.
+
+`live_run` work targets shared execution surfaces such as staging databases or
+paid model batches. Ready live runs appear under **Live Runs (launch individually)**,
+with `live_surfaces`, outside builder launch sets. Blocked live runs stay in
+Waiting. `suspected_missing_blocker` holds work until the proposed dependency is
+resolved. No-Leapfrog packing reserves bumped higher-priority footprints in
+earlier waves, so a conflicting lower-priority ticket cannot bypass them.
+Every in-progress footprint also reserves its paths, even without a Coord peer.
+
+JSON returns the canonical `manna-dispatch-plan/1` object with `summary` counts
+and per-board `steward` freshness metadata, using the normal `success` envelope.
+The summary's `live_runs` is a subset of `folded_verify_and_specs`, not an extra
+placement. A plan is an observation; reread it before dispatching any wave.

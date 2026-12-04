@@ -729,7 +729,7 @@ linked Git worktrees resolve to their canonical board. Missing boards and
 ambiguous board identities refuse the read.
 
 `waves[]` contains `number`, `active`, `launchable_builders`,
-`circuit_groups` (freshest item update first), `folded_maintenance`,
+`circuit_groups` (canonical priority order), `folded_maintenance`,
 `folded_verify_and_specs`, `folded_checks`, and `waiting`. Excluded rows
 carry `dispatch_reason`. Only fresh catalog `build` rows with `ready`
 readiness and nonempty, valid `footprint.paths` can enter a launch set.
@@ -754,6 +754,29 @@ to the claimant's Coord focus and advisory claims, returning `coord_binding`.
 Absent/stale or empty footprints explicitly report `skipped`. A binding
 failure returns nonzero and names the retained Manna claim; editing must wait
 for repair, and another worker's claim is never taken or released.
+
+`manna plan [--linked <BOARD_ROOT> ...] [--circuit <ID>] [--track <ID>]
+[--all] [--json]` projects this same plan. Filters run after packing and retain
+wave numbers and circuit order. JSON has the normal `success` envelope and the
+canonical plan fields plus `summary` (counts by section, `waves`, `live_runs`)
+and `steward` (an array of board identity and catalog freshness records).
+Each canonical `boards[]` record also includes its `steward` metadata, preserving
+linked-board freshness and suspected-blocker rationale. `live_runs` counts the
+`live_surface_serial` subset of `folded_verify_and_specs`; do not double-count it.
+Human output extracts that subset into Live Runs and folds other non-build rows
+unless `--all` is supplied. Waiting live runs remain in Waiting.
+
+`work_kind: live_run` declares shared execution targets in `live_surfaces`.
+Such work never enters `launchable_builders`; dependency and live-overlap guards
+apply before `live_surface_serial` placement. `suspected_missing_blocker` holds
+otherwise ready work when Steward names an unresolved prerequisite, with the
+proposed `blocked_by` and `rationale` retained in per-board metadata.
+
+Priority is handoff-order slot, then Steward priority, then newest update, then
+board root and ID. No-Leapfrog packing reserves a bumped builder's footprint in
+every earlier wave it was denied, including a builder held by live overlap.
+In-progress footprints reserve paths even without a live Coord owner or fresh
+catalog. Later waves never assume that a dependency will finish.
 
 ## drift.yaml
 

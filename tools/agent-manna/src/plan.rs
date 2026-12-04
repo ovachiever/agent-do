@@ -462,7 +462,228 @@ pub fn derive(states: &[Value]) -> Value {
         wave["circuit_groups"] = json!(groups);
     }
     json!({"schema": "manna-dispatch-plan/1", "waves": waves,
-        "boards": states.iter().map(|s| json!({"root":s["root"],"board_id":s["board"]["board_id"]})).collect::<Vec<_>>()})
+        "boards": states.iter().map(|s| json!({"root":s["root"],"board_id":s["board"]["board_id"],"steward":s["steward"]})).collect::<Vec<_>>()})
+}
+
+const SECTIONS: [&str; 6] = [
+    "active",
+    "launchable_builders",
+    "folded_maintenance",
+    "folded_verify_and_specs",
+    "folded_checks",
+    "waiting",
+];
+
+/// Project the canonical plan after packing. Filters never promote a later
+/// wave, discard a reservation during packing, or turn waiting work into builds.
+pub fn report(state: &Value, circuit: Option<&str>, track: Option<&str>) -> Value {
+    let mut plan = state["dispatch_plan"].clone();
+    let matches = |row: &Value| {
+        circuit.is_none_or(|id| text(&row["steward"], "circuit") == id)
+            && track.is_none_or(|id| text(row, "track") == id)
+    };
+    for wave in plan["waves"].as_array_mut().into_iter().flatten() {
+        for section in SECTIONS {
+            if let Some(items) = wave[section].as_array_mut() {
+                items.retain(&matches);
+            }
+        }
+        if let Some(groups) = wave["circuit_groups"].as_array_mut() {
+            for group in groups.iter_mut() {
+                if let Some(items) = group["items"].as_array_mut() {
+                    items.retain(&matches);
+                }
+            }
+            groups.retain(|g| !rows(g, "items").is_empty());
+        }
+    }
+    let mut summary = serde_json::Map::new();
+    for section in SECTIONS {
+        let count: usize = rows(&plan, "waves")
+            .iter()
+            .map(|w| rows(w, section).len())
+            .sum();
+        summary.insert(section.into(), count.into());
+    }
+    let live_runs = rows(&plan, "waves")
+        .iter()
+        .flat_map(|w| rows(w, "folded_verify_and_specs"))
+        .filter(|row| text(row, "dispatch_reason") == "live_surface_serial")
+        .count();
+    summary.insert("live_runs".into(), live_runs.into());
+    summary.insert("waves".into(), rows(&plan, "waves").len().into());
+    plan["summary"] = summary.into();
+    plan["steward"] = json!(rows(&plan, "boards")
+        .iter()
+        .map(|b| json!({
+            "board_root": b["root"], "board_id": b["board_id"], "catalog": b["steward"]
+        }))
+        .collect::<Vec<_>>());
+    plan
+}
+
+fn joined(values: &[Value]) -> String {
+    values
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_row(out: &mut String, row: &Value, report: &Value) {
+    use std::fmt::Write;
+    let st = &row["steward"];
+    let slot = row["order"]
+        .as_u64()
+        .map(|n| format!(" [slot {}]", n + 1))
+        .unwrap_or_default();
+    let priority = text(st, "priority").to_uppercase();
+    let title = [
+        text(st, "display_title"),
+        text(row, "display_title"),
+        text(row, "title"),
+    ]
+    .into_iter()
+    .find(|s| !s.is_empty())
+    .unwrap_or("(untitled)");
+    let dispatch = &row["dispatch_resolved"];
+    let _ = writeln!(
+        out,
+        "  {}{} [{}] {} | {} · {}",
+        text(row, "id"),
+        slot,
+        if priority.is_empty() {
+            "unrated"
+        } else {
+            &priority
+        },
+        title,
+        text(dispatch, "runtime"),
+        text(dispatch, "level")
+    );
+    if rows(report, "boards").len() > 1 {
+        let _ = writeln!(out, "    board: {}", text(row, "board_root"));
+    }
+    let paths = rows(&st["footprint"], "paths")
+        .iter()
+        .chain(rows(&st["footprint"], "shared_surfaces"))
+        .cloned()
+        .collect::<Vec<_>>();
+    let _ = writeln!(out, "    touch_paths: {}", joined(&paths));
+    if row["status"] == "in_progress" {
+        let _ = writeln!(out, "    claimant: {}", text(row, "claimed_by"));
+    }
+    if st["work_kind"] == "live_run" {
+        let _ = writeln!(
+            out,
+            "    live_surfaces: {}",
+            joined(rows(st, "live_surfaces"))
+        );
+    }
+    let reason = text(row, "dispatch_reason");
+    if !reason.is_empty() {
+        let _ = writeln!(out, "    reason: {reason}");
+    }
+    if !rows(row, "blocked_by").is_empty() {
+        let _ = writeln!(out, "    blocked_by: {}", joined(rows(row, "blocked_by")));
+    }
+    if reason == "suspected_missing_blocker" {
+        for board in rows(report, "boards")
+            .iter()
+            .filter(|b| b["root"] == row["board_root"])
+        {
+            for blocker in rows(&board["steward"], "missing_blockers")
+                .iter()
+                .filter(|b| b["id"] == row["id"])
+            {
+                let _ = writeln!(
+                    out,
+                    "    suspected blocked_by: {} | {}",
+                    text(blocker, "blocked_by"),
+                    text(blocker, "rationale")
+                );
+            }
+        }
+    }
+}
+
+/// Render only canonical sections and circuit order, with no scheduling rules.
+pub fn render_report(report: &Value, all: bool) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for board in rows(report, "boards") {
+        let st = &board["steward"];
+        let _ = writeln!(out, "Board: {}", text(board, "root"));
+        if st["fresh"] == true {
+            let _ = writeln!(out, "Steward: fresh");
+        } else {
+            let _ = writeln!(
+                out,
+                "Steward: stale_items={} invalid_items={} | run agent-do manna sync",
+                st["stale_items"], st["invalid_items"]
+            );
+            if let Some(error) = st["error"].as_str() {
+                let _ = writeln!(out, "  {error}");
+            }
+        }
+    }
+    for wave in rows(report, "waves") {
+        let number = wave["number"].as_u64().unwrap_or(0);
+        let n = rows(wave, "launchable_builders").len();
+        let pace = if number == 1 {
+            "launchable now"
+        } else {
+            "paced after earlier waves"
+        };
+        let _ = writeln!(out, "\nWave {number} ({n} builders {pace})");
+        for group in rows(wave, "circuit_groups") {
+            let _ = writeln!(out, "  Circuit: {}", text(group, "circuit"));
+            for row in rows(group, "items") {
+                render_row(&mut out, row, report);
+            }
+        }
+        for (section, label) in [
+            ("active", "Active"),
+            ("folded_verify_and_specs", "Live Runs (launch individually)"),
+            ("waiting", "Waiting"),
+        ] {
+            let items: Vec<_> = rows(wave, section)
+                .iter()
+                .filter(|r| {
+                    section != "folded_verify_and_specs"
+                        || r["dispatch_reason"] == "live_surface_serial"
+                })
+                .collect();
+            if !items.is_empty() {
+                let _ = writeln!(out, "\n{label} ({})", items.len());
+                for row in items {
+                    render_row(&mut out, row, report);
+                }
+            }
+        }
+        for section in [
+            "folded_maintenance",
+            "folded_verify_and_specs",
+            "folded_checks",
+        ] {
+            let items: Vec<_> = rows(wave, section)
+                .iter()
+                .filter(|r| r["dispatch_reason"] != "live_surface_serial")
+                .collect();
+            let _ = writeln!(
+                out,
+                "{section}: {}{}",
+                items.len(),
+                if all { "" } else { " (expand with --all)" }
+            );
+            if all {
+                for row in items {
+                    render_row(&mut out, row, report);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Register exactly the fresh catalog footprint, through Coord's supported
@@ -804,6 +1025,69 @@ mod tests {
         state["all"][0]["blocked_by"] = json!([]);
         state["steward"] = json!({"missing_blockers":[{"id":"first","blocked_by":"absent"}]});
         assert_eq!(builders(&derive(&[state])), ["second", "disjoint", "third"]);
+    }
+
+    #[test]
+    fn report_filters_after_packing_preserving_canonical_waves() {
+        let first = ordered("first", 0, &["shared"]);
+        let mut second = ordered("second", 1, &["shared/child"]);
+        second["track"] = "track-b".into();
+        second["steward"]["circuit"] = "selected".into();
+        let mut state = board(vec![first, second]);
+        state["steward"] = json!({"fresh":true,"stale_items":0});
+        state["dispatch_plan"] = derive(&[state.clone()]);
+        let full = report(&state, None, None);
+        assert_eq!(full["waves"], state["dispatch_plan"]["waves"]);
+        assert_eq!(full["boards"], state["dispatch_plan"]["boards"]);
+        assert_eq!(full["summary"]["launchable_builders"], 2);
+        let filtered = report(&state, Some("selected"), Some("track-b"));
+        assert!(rows(&filtered["waves"][0], "launchable_builders").is_empty());
+        assert_eq!(filtered["waves"][1]["number"], 2);
+        assert_eq!(
+            filtered["waves"][1]["circuit_groups"][0]["items"][0]["id"],
+            "second"
+        );
+        assert_eq!(filtered["summary"]["launchable_builders"], 1);
+        assert_eq!(filtered["steward"][0]["catalog"]["fresh"], true);
+        let output = render_report(&filtered, false);
+        assert!(output.contains("Wave 2 (1 builders paced after earlier waves)"));
+        assert!(output.contains("second [slot 2]"));
+        assert!(!output.contains("first [slot"));
+        assert_eq!(
+            report(&state, Some("absent"), None)["summary"]["launchable_builders"],
+            0
+        );
+    }
+
+    #[test]
+    fn report_keeps_blocked_live_runs_waiting_and_linked_rationale() {
+        let live = |id: &str| {
+            let mut r = item(id, &[]);
+            r["steward"]["work_kind"] = "live_run".into();
+            r["steward"]["live_surfaces"] = json!(["staging_db"]);
+            r
+        };
+        let mut primary = board(vec![live("serial")]);
+        primary["steward"] = json!({"fresh":true});
+        let mut linked = board(vec![live("held"), item("maintenance", &["docs"])]);
+        linked["root"] = "/board/linked".into();
+        linked["board"]["board_id"] = "mb-linked".into();
+        linked["all"][1]["steward"]["work_kind"] = "maintenance".into();
+        linked["steward"] = json!({"fresh":false,"stale_items":3,"invalid_items":0,
+            "missing_blockers":[{"id":"held","blocked_by":"prerequisite","rationale":"Finish prerequisite first"}]});
+        primary["dispatch_plan"] = derive(&[primary.clone(), linked]);
+        let projected = report(&primary, None, None);
+        assert_eq!(projected["summary"]["live_runs"], 1);
+        assert_eq!(projected["summary"]["waiting"], 1);
+        assert_eq!(projected["steward"][1]["catalog"]["stale_items"], 3);
+        let compact = render_report(&projected, false);
+        assert!(compact.contains("Live Runs (launch individually) (1)"));
+        assert!(compact.contains("Waiting (1)"));
+        assert!(compact.contains("stale_items=3"));
+        assert!(compact.contains("suspected blocked_by: prerequisite | Finish prerequisite first"));
+        assert!(compact.contains("live_surfaces: staging_db"));
+        assert!(!compact.contains("  maintenance ["));
+        assert!(render_report(&projected, true).contains("  maintenance ["));
     }
 
     #[test]

@@ -1467,6 +1467,10 @@ def test_project_reality_reaches_intake_and_board_payloads() -> None:
         calls = []
 
         def llm(role, messages, **kwargs):
+            if role == "steward_board":
+                require(kwargs.get("timeout_seconds") == 180.0, "whole-board review needs its bounded high-effort deadline")
+            else:
+                require("timeout_seconds" not in kwargs, "intake retains the router default")
             calls.append((role, json.loads(messages[1]["content"])))
             return SimpleNamespace(text=json.dumps({"work_kind": "build", "readiness": "ready"}), provider="test", model="test")
 
