@@ -35,7 +35,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 SERVE_DIR = ROOT / "tools" / "agent-manna" / "serve"
 LIB_DIR = ROOT / "lib"
-FIXTURE = ROOT / "tools" / "agent-manna" / "tests" / "fixtures" / "steward-catalog-v3.json"
+FIXTURE = (
+    ROOT / "tools" / "agent-manna" / "tests" / "fixtures" / "steward-catalog-v3.json"
+)
 for extra in (str(SERVE_DIR), str(LIB_DIR)):
     if extra not in sys.path:
         sys.path.insert(0, extra)
@@ -87,7 +89,9 @@ def test_shared_surfaces_inference() -> None:
             ".handoff/README.md",
         ]
     )
-    require(".manna/issues.jsonl" not in index.files, "board paperwork leaked into index")
+    require(
+        ".manna/issues.jsonl" not in index.files, "board paperwork leaked into index"
+    )
 
     # A new source file edits the project index of the project that contains it.
     require(
@@ -149,8 +153,14 @@ def test_shared_surfaces_inference() -> None:
         == "app/Sources/Roster/SweepSheet.swift",
         "new file in a tracked directory must be kept",
     )
-    for refused in ("nowhere/Ghost.swift", "tools", "../etc/passwd", "/abs/path.py",
-                    ".manna/issues.jsonl", ".handoff/README.md"):
+    for refused in (
+        "nowhere/Ghost.swift",
+        "tools",
+        "../etc/passwd",
+        "/abs/path.py",
+        ".manna/issues.jsonl",
+        ".handoff/README.md",
+    ):
         require(
             steward.normalize_path(refused, index) is None,
             f"{refused!r} must not become a footprint path",
@@ -159,81 +169,142 @@ def test_shared_surfaces_inference() -> None:
 
 def test_route_paths_preserve_balanced_internal_segments() -> None:
     paths = [
-        "apps/web/app/(cockpit)", "apps/web/app/orders/[id]",
-        "apps/web/app/@modal/(.)peek", "apps/web/app/[[...slug]]",
+        "apps/web/app/(cockpit)",
+        "apps/web/app/orders/[id]",
+        "apps/web/app/@modal/(.)peek",
+        "apps/web/app/[[...slug]]",
     ]
     index = steward.RepoIndex.from_files([p + "/page.tsx" for p in paths])
     for path in paths:
         for token in (path, f"({path})", f"[{path}]", f"`{path}`:", f'"{path}",'):
             require(steward.normalize_path(token, index) == path, f"corrupted {token}")
-        require(steward.extract_mentioned_paths(f"Edit ({path}), then stop.", index) == [path],
-                f"prose punctuation entered path: {path}")
-    for invalid in ("apps/web/app/(cockpit", "apps/web/app/orders/[id",
-                    "apps/web/app/bad)/x", "apps/web/app/([bad)]"):
+        require(
+            steward.extract_mentioned_paths(f"Edit ({path}), then stop.", index)
+            == [path],
+            f"prose punctuation entered path: {path}",
+        )
+    for invalid in (
+        "apps/web/app/(cockpit",
+        "apps/web/app/orders/[id",
+        "apps/web/app/bad)/x",
+        "apps/web/app/([bad)]",
+    ):
         require(steward.normalize_path(invalid, index) is None, f"accepted {invalid}")
 
 
-def test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives() -> None:
+def test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives() -> (
+    None
+):
     actual = "packages/recommendations/src/order-status.ts"
     guessed = "apps/dashboard/lib/order-status.ts"
     new_route = "apps/web/app/inventory/page.tsx"
-    index = steward.RepoIndex.from_files([
-        actual, "apps/dashboard/lib/helpers.ts", "apps/web/app/inventory/layout.tsx",
-        "apps/web/app/orders/page.tsx",
-    ])
+    index = steward.RepoIndex.from_files(
+        [
+            actual,
+            "apps/dashboard/lib/helpers.ts",
+            "apps/web/app/inventory/layout.tsx",
+            "apps/web/app/orders/page.tsx",
+        ]
+    )
     require(steward.normalize_path(guessed, index) == actual, "guessed folder bypass")
-    require(steward.normalize_path(guessed, index, explicit_text_paths={guessed}) == guessed,
-            "explicit new file was redirected")
-    require(steward.normalize_path(new_route, index) == new_route, "route was redirected")
+    require(
+        steward.normalize_path(guessed, index, explicit_text_paths={guessed})
+        == guessed,
+        "explicit new file was redirected",
+    )
+    require(
+        steward.normalize_path(new_route, index) == new_route, "route was redirected"
+    )
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / "order.md").write_text(f"Create `{guessed}`.")
         ctx = steward.IntakeContext(root, index, [], {}, [], {}, "")
-        row = {"id": "mn-aaaaaa", "title": "Add status", "type": "item", "prompt": "order.md"}
+        row = {
+            "id": "mn-aaaaaa",
+            "title": "Add status",
+            "type": "item",
+            "prompt": "order.md",
+        }
         answer = {"work_kind": "build", "paths": [guessed]}
         result = steward.build_entry(row, answer, ctx, model=None)
         require(result["footprint"]["paths"] == [guessed], "handoff explicit path lost")
         row.pop("prompt")
         result = steward.build_entry(row, answer, ctx, model=None)
-        require(result["footprint"]["paths"] == [actual], "model guess survived build_entry")
+        require(
+            result["footprint"]["paths"] == [actual], "model guess survived build_entry"
+        )
 
 
 def test_schema_work_reserves_generated_database_types() -> None:
-    generated = ["packages/database/types/database.ts", "database.types.ts",
-                 "src/database.types.js", "src/db.types.ts", "src/supabase.types.ts"]
+    generated = [
+        "packages/database/types/database.ts",
+        "database.types.ts",
+        "src/database.types.js",
+        "src/db.types.ts",
+        "src/supabase.types.ts",
+    ]
     index = steward.RepoIndex.from_files(
-        ["supabase/migrations/001.sql", "db/schema.prisma", "src/unrelated.ts"] + generated
+        ["supabase/migrations/001.sql", "db/schema.prisma", "src/unrelated.ts"]
+        + generated
     )
-    for path in ("supabase/migrations/002.sql", "supabase/migrations",
-                 "db/schema.prisma", "db/schema.sql", "db/schema.rb", "db/structure.sql"):
+    for path in (
+        "supabase/migrations/002.sql",
+        "supabase/migrations",
+        "db/schema.prisma",
+        "db/schema.sql",
+        "db/schema.rb",
+        "db/structure.sql",
+    ):
         actual = steward.infer_shared_surfaces([path], index)
-        require(set(actual) == set(generated + ["supabase/migrations"]),
-                f"schema footprint missing generated types: {path}: {actual}")
-    require(steward.infer_shared_surfaces(["src/unrelated.ts"], index) == [],
-            "ordinary work reserved database types")
+        require(
+            set(actual) == set(generated + ["supabase/migrations"]),
+            f"schema footprint missing generated types: {path}: {actual}",
+        )
+    require(
+        steward.infer_shared_surfaces(["src/unrelated.ts"], index) == [],
+        "ordinary work reserved database types",
+    )
     no_migrations = steward.RepoIndex.from_files(generated)
-    require(set(steward.infer_shared_surfaces(["schema.sql"], no_migrations)) == set(generated),
-            "schema-only repo lost generated types")
+    require(
+        set(steward.infer_shared_surfaces(["schema.sql"], no_migrations))
+        == set(generated),
+        "schema-only repo lost generated types",
+    )
 
 
 def test_steward_roles_support_configured_effort_and_structured_outputs() -> None:
     import models
-    with mock.patch.dict(os.environ, {"AGENT_DO_MODELS_FILE": str(ROOT / "models.yaml")}):
+
+    with mock.patch.dict(
+        os.environ, {"AGENT_DO_MODELS_FILE": str(ROOT / "models.yaml")}
+    ):
         config = models.load_config()
-        require(config["roles"]["fast"]["generation"]["effort"] == "none", "fast changed")
-        for role, effort in (("steward_intake", "medium"), ("steward_board", "high")):
+        for role, effort in (
+            ("fast", "low"),
+            ("steward_intake", "medium"),
+            ("steward_board", "high"),
+        ):
             require(role in models.VALID_ROLES, f"{role} not admitted")
             require(config["roles"][role]["generation"]["effort"] == effort, role)
             for ref in config["roles"][role]["chain"]:
                 provider, model = models.parse_model_ref(ref)
                 record = config["models"][ref]["capabilities"]
-                require(record["structured_outputs"]["supported"], f"{ref} lacks structured output")
+                require(
+                    record["structured_outputs"]["supported"],
+                    f"{ref} lacks structured output",
+                )
                 params = models.generation_params(model, provider, role)
                 if provider == "anthropic":
-                    require(params["output_config"]["effort"] == effort
-                            and params["thinking"]["type"] == "adaptive", f"{ref}: {params}")
+                    require(
+                        params["output_config"]["effort"] == effort
+                        and params["thinking"]["type"] == "adaptive",
+                        f"{ref}: {params}",
+                    )
                 elif provider == "google":
-                    require(params["thinkingConfig"]["thinkingLevel"] == effort.upper(), f"{ref}: {params}")
+                    require(
+                        params["thinkingConfig"]["thinkingLevel"] == effort.upper(),
+                        f"{ref}: {params}",
+                    )
                 else:
                     require(params["reasoning"]["effort"] == effort, f"{ref}: {params}")
 
@@ -274,12 +345,21 @@ def test_design_first_and_driver_signals() -> None:
             f"false positive on: {text!r} -> {steward.detect_design_first(text)!r}",
         )
 
-    require(steward.has_driver_marker("[ACCOUNTS][L0][DRIVER] Roll out accounts"), "driver tag")
-    require(steward.has_driver_marker("[lane driver] Release train"), "driver tag words")
+    require(
+        steward.has_driver_marker("[ACCOUNTS][L0][DRIVER] Roll out accounts"),
+        "driver tag",
+    )
+    require(
+        steward.has_driver_marker("[lane driver] Release train"), "driver tag words"
+    )
     require(not steward.has_driver_marker("Update the GPU driver shim"), "prose driver")
     require(not steward.has_driver_marker("[DRIVERS] Printer drivers"), "plural tag")
-    require(steward.is_structural_operator("Field check: reboot the studio"), "field check")
-    require(steward.is_structural_operator("[DECISION] Pick the vendor"), "decision marker")
+    require(
+        steward.is_structural_operator("Field check: reboot the studio"), "field check"
+    )
+    require(
+        steward.is_structural_operator("[DECISION] Pick the vendor"), "decision marker"
+    )
     require(
         steward.strip_markers("[HOLY][BOARD] War plan waves") == "War plan waves",
         "strip_markers",
@@ -289,75 +369,130 @@ def test_design_first_and_driver_signals() -> None:
 def test_deterministic_rows_and_staffing_records() -> None:
     """Dreams and umbrella tracks get the row their type implies, with no
     model call; staffing records what `staffing.yaml` says an intent means."""
-    dream = {"id": "mn-d00001", "type": "dream", "title": "  [IDEA] Voice roster ",
-             "description": "Speak a name to jump to it. Maybe later."}
+    dream = {
+        "id": "mn-d00001",
+        "type": "dream",
+        "title": "  [IDEA] Voice roster ",
+        "description": "Speak a name to jump to it. Maybe later.",
+    }
     row = steward.deterministic_entry(dream)
     require(
-        (row["work_kind"], row["readiness"], row["priority"], row["staffing"], row["model"])
+        (
+            row["work_kind"],
+            row["readiness"],
+            row["priority"],
+            row["staffing"],
+            row["model"],
+        )
         == ("dream", "needs_spec", "p3", None, None)
         and row["display_title"] == "Voice roster"
         and row["summary"] == "Speak a name to jump to it."
         and row["content_hash"] == steward.item_content_hash(dream)
-        and row["footprint"] == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
+        and row["footprint"]
+        == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
         f"dream row: {row}",
     )
     umbrella = {"id": "mn-t00001", "type": "track", "title": "Roster program"}
     row = steward.deterministic_entry(umbrella)
     require(
-        (row["work_kind"], row["readiness"], row["priority"]) == ("track", "ready", "p2")
+        (row["work_kind"], row["readiness"], row["priority"])
+        == ("track", "ready", "p2")
         and row["summary"] == "Roster program",
         f"umbrella track row: {row}",
     )
-    require(not steward.needs_model(dream) and not steward.needs_model(umbrella),
-            "dreams and umbrella tracks must not cost a model call")
     require(
-        steward.needs_model({**umbrella, "prompt": ".handoff/x.md", "handoff_digest": "sha256:1"})
+        not steward.needs_model(dream) and not steward.needs_model(umbrella),
+        "dreams and umbrella tracks must not cost a model call",
+    )
+    require(
+        steward.needs_model(
+            {**umbrella, "prompt": ".handoff/x.md", "handoff_digest": "sha256:1"}
+        )
         and steward.needs_model({"id": "mn-i00001", "title": "An item"}),
         "items and dispatchable tracks are read by the model",
     )
     # Dreams never count toward freshness; done rows never count at all.
     rows = [dream, umbrella, {"id": "mn-i00002", "title": "Closed", "status": "done"}]
-    require([r["id"] for r in steward.cataloged_rows(rows)] == ["mn-t00001"],
-            "cataloged_rows must be open non-dream rows")
+    require(
+        [r["id"] for r in steward.cataloged_rows(rows)] == ["mn-t00001"],
+        "cataloged_rows must be open non-dream rows",
+    )
 
     config = {
         "defaults": {"intent": "engineering"},
-        "runtimes": {"codex": {"model": "gpt-6-astra", "level": "high"},
-                     "antigravity": {"model": "gemini-4-neon", "level": "high", "tier": "fast"}},
-        "intents": {"engineering": {"runtime": "codex", "level": "high"},
-                    "corpus_synthesis": {"runtime": "antigravity", "level": "med"}},
+        "runtimes": {
+            "codex": {"model": "gpt-6-astra", "level": "high"},
+            "antigravity": {"model": "gemini-4-neon", "level": "high", "tier": "fast"},
+        },
+        "intents": {
+            "engineering": {"runtime": "codex", "level": "high"},
+            "corpus_synthesis": {"runtime": "antigravity", "level": "med"},
+        },
     }
     require(
         steward.resolve_staffing("engineering", "build", "Core logic.", config)
-        == {"intent": "engineering", "actor": "builder", "runtime": "codex",
-            "tier": "flagship", "level": "high", "rationale": "Core logic."},
+        == {
+            "intent": "engineering",
+            "actor": "builder",
+            "runtime": "codex",
+            "tier": "flagship",
+            "level": "high",
+            "rationale": "Core logic.",
+        },
         "builder staffing record",
     )
     require(
         steward.resolve_staffing("corpus_synthesis", "verify", "", config)
-        == {"intent": "corpus_synthesis", "actor": "reviewer", "runtime": "antigravity",
-            "tier": "fast", "level": "med", "rationale": None},
+        == {
+            "intent": "corpus_synthesis",
+            "actor": "reviewer",
+            "runtime": "antigravity",
+            "tier": "fast",
+            "level": "med",
+            "rationale": None,
+        },
         "reviewer staffing record must take the runtime's declared tier",
     )
     require(
         steward.resolve_staffing("operator", "check", "A person decides.", config)
-        == {"intent": "operator", "actor": "operator", "runtime": None, "tier": None,
-            "level": None, "rationale": "A person decides."},
+        == {
+            "intent": "operator",
+            "actor": "operator",
+            "runtime": None,
+            "tier": None,
+            "level": None,
+            "rationale": "A person decides.",
+        },
         "operator staffing record",
     )
     # Hash inputs: id, type, title, description, handoff digest; nothing else.
     base = {"id": "mn-i00003", "title": "Sort leads", "description": "Sort them."}
     digest = steward.item_content_hash(base)
     require(
-        steward.item_content_hash({**base, "status": "in_progress", "claimed_by": "x",
-                                   "blocked_by": ["mn-i00001"], "track": "mn-t00001",
-                                   "title": "  Sort leads\n"}) == digest,
+        steward.item_content_hash(
+            {
+                **base,
+                "status": "in_progress",
+                "claimed_by": "x",
+                "blocked_by": ["mn-i00001"],
+                "track": "mn-t00001",
+                "title": "  Sort leads\n",
+            }
+        )
+        == digest,
         "status, claims, blockers, track and outer whitespace must not change the content hash",
     )
-    for change in ({"title": "Sort leads first"}, {"description": "Sort them all."},
-                   {"handoff_digest": "sha256:feed"}, {"type": "dream"}, {"id": "mn-i00004"}):
-        require(steward.item_content_hash({**base, **change}) != digest,
-                f"{change} must change the content hash")
+    for change in (
+        {"title": "Sort leads first"},
+        {"description": "Sort them all."},
+        {"handoff_digest": "sha256:feed"},
+        {"type": "dream"},
+        {"id": "mn-i00004"},
+    ):
+        require(
+            steward.item_content_hash({**base, **change}) != digest,
+            f"{change} must change the content hash",
+        )
 
 
 def test_design_first_floor_reads_the_ticket_not_the_handoff() -> None:
@@ -394,9 +529,16 @@ def test_design_first_floor_reads_the_ticket_not_the_handoff() -> None:
         }
 
     # The handoff is not an argument at all: nothing in it can reach the floor.
-    plain = {"id": "mn-f00001", "title": "Sort the roster", "description": "Sort it by lead."}
+    plain = {
+        "id": "mn-f00001",
+        "title": "Sort the roster",
+        "description": "Sort it by lead.",
+    }
     row = steward.build_entry(plain, answer("ready"), ctx, model="p/m")
-    require(row["readiness"] == "ready" and row["findings"] == [], f"model's ready must stand: {row}")
+    require(
+        row["readiness"] == "ready" and row["findings"] == [],
+        f"model's ready must stand: {row}",
+    )
     # The model's own needs_spec (its reading of the handoff) is kept, with its reason.
     row = steward.build_entry(plain, answer("needs_spec"), ctx, model="p/m")
     require(
@@ -409,7 +551,8 @@ def test_design_first_floor_reads_the_ticket_not_the_handoff() -> None:
     told = {**plain, "description": "Design first, do not build from this text."}
     row = steward.build_entry(told, answer("ready"), ctx, model="p/m")
     require(
-        row["readiness"] == "needs_spec" and "Design first" in row["findings"][0]["summary"],
+        row["readiness"] == "needs_spec"
+        and "Design first" in row["findings"][0]["summary"],
         f"a description that says design first must hold the ticket: {row}",
     )
 
@@ -431,7 +574,10 @@ def test_canonical_bytes_match_rust_fixture() -> None:
         require(steward.canonical_json(loaded) == text, "load_catalog lost a field")
 
         # The writer never overwrites a catalog it cannot read.
-        for bad in ("<<<<<<< ours\n{}\n", '{"schema": "steward-catalog/4", "items": {}}'):
+        for bad in (
+            "<<<<<<< ours\n{}\n",
+            '{"schema": "steward-catalog/4", "items": {}}',
+        ):
             (root / steward.CATALOG_REL).write_text(bad, encoding="utf-8")
             try:
                 steward.update_catalog(root, lambda *_: None)
@@ -472,14 +618,38 @@ def test_prompts_are_project_agnostic() -> None:
     for prompt in (steward.intake_instructions(intents), steward.board_instructions()):
         lower = prompt.lower()
         for phrase in (
-            "agent-do", "Holy Ghostty", "[Launch Wave 1]", "up to N",
-            "Git worktrees", "local tracked source files ONLY", "Supabase, Postgres",
-            "cloud storage", "webhooks/queues", "rate-limited APIs", "LLM/vision",
-            "work_kind: live_run", "live_surfaces", "paid_llm_batch", ".dev/",
-            "read-only data", "readiness: ready", "park_as_dream", "human",
-            "1-hop", "# Tracked Files", "packages/*/src/index.ts", "mod.rs", "lib.rs",
-            "workspaces.ts", "routes.ts", "nav.ts", "Project Reality Header",
-            "handoff_slot", "recent_commits", "recent_closed", "project_memory",
+            "agent-do",
+            "Holy Ghostty",
+            "[Launch Wave 1]",
+            "up to N",
+            "Git worktrees",
+            "local tracked source files ONLY",
+            "Supabase, Postgres",
+            "cloud storage",
+            "webhooks/queues",
+            "rate-limited APIs",
+            "LLM/vision",
+            "work_kind: live_run",
+            "live_surfaces",
+            "paid_llm_batch",
+            ".dev/",
+            "read-only data",
+            "readiness: ready",
+            "park_as_dream",
+            "human",
+            "1-hop",
+            "# Tracked Files",
+            "packages/*/src/index.ts",
+            "mod.rs",
+            "lib.rs",
+            "workspaces.ts",
+            "routes.ts",
+            "nav.ts",
+            "Project Reality Header",
+            "handoff_slot",
+            "recent_commits",
+            "recent_closed",
+            "project_memory",
         ):
             require(phrase in prompt, f"missing execution/context law: {phrase}")
         require("\u2014" not in prompt, "prompt must contain zero em-dashes")
@@ -571,7 +741,9 @@ class Board:
             text=True,
         )
         # Commands without a --json flag answer in YAML.
-        return json.loads(proc.stdout) if "--json" in args else yaml.safe_load(proc.stdout)
+        return (
+            json.loads(proc.stdout) if "--json" in args else yaml.safe_load(proc.stdout)
+        )
 
     def create(self, title: str, desc: str, *extra: str) -> str:
         return self.manna("create", title, desc, *extra, "--json")["issue"]["id"]
@@ -589,68 +761,117 @@ class Board:
 def test_v2_and_partial_upgrade_stay_dispatchable_then_force_warms_v3() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         board = Board(Path(tmp))
-        ids = [board.create("Edit roster", "Edit app/Sources/Roster/RosterView.swift."),
-               board.create("Edit host", "Edit src/hostlink/agent.py.")]
+        ids = [
+            board.create("Edit roster", "Edit app/Sources/Roster/RosterView.swift."),
+            board.create("Edit host", "Edit src/hostlink/agent.py."),
+        ]
         issues = steward.load_board_issues(board.repo)
         legacy = steward.empty_catalog()
         legacy["schema"] = steward.LEGACY_CATALOG_SCHEMA
         legacy["board"]["hash"] = steward.board_state_hash(
-            issues, prefix="steward-board/2", item_prefix="steward-item/2",
+            issues,
+            prefix="steward-board/2",
+            item_prefix="steward-item/2",
         )
         paths = ["app/Sources/Roster/RosterView.swift", "src/hostlink/agent.py"]
         for row, path in zip(issues, paths):
             entry = steward.deterministic_entry(row)
-            entry.update(work_kind="build", readiness="ready",
-                         content_hash=steward.item_content_hash(row, prefix="steward-item/2"))
+            entry.update(
+                work_kind="build",
+                readiness="ready",
+                content_hash=steward.item_content_hash(row, prefix="steward-item/2"),
+            )
             entry["footprint"] = {"paths": [path], "shared_surfaces": []}
             legacy["items"][row["id"]] = entry
         steward.catalog_path(board.repo).write_text(steward.canonical_json(legacy))
 
         def check_readable() -> None:
             state = board.state()
-            require(state["steward"]["error"] is None
-                    and state["steward"]["fresh"] and state["steward"]["needs_warm"],
-                    f"legacy board went blind: {state['steward']}")
-            require(all(row["steward"]["fresh"] for row in state["all"]), "v2 row stale")
-            placed = [row for wave in state["dispatch_plan"]["waves"]
-                      for row in wave["launchable_builders"]]
-            require({row["id"] for row in placed} == set(ids), "legacy builders folded away")
+            require(
+                state["steward"]["error"] is None
+                and state["steward"]["fresh"]
+                and state["steward"]["needs_warm"],
+                f"legacy board went blind: {state['steward']}",
+            )
+            require(
+                all(row["steward"]["fresh"] for row in state["all"]), "v2 row stale"
+            )
+            placed = [
+                row
+                for wave in state["dispatch_plan"]["waves"]
+                for row in wave["launchable_builders"]
+            ]
+            require(
+                {row["id"] for row in placed} == set(ids), "legacy builders folded away"
+            )
             loaded = steward.load_catalog(board.repo)
-            require(steward.catalog_is_fresh(issues, loaded), "Python read freshness disagrees")
-            require(steward.catalog_needs_warm(issues, loaded), "v2 did not request migration")
+            require(
+                steward.catalog_is_fresh(issues, loaded),
+                "Python read freshness disagrees",
+            )
+            require(
+                steward.catalog_needs_warm(issues, loaded),
+                "v2 did not request migration",
+            )
 
         check_readable()
         first = issues[0]
         upgraded = dict(legacy["items"][first["id"]])
         upgraded["content_hash"] = steward.item_content_hash(first)
         upgraded["footprint"] = {**upgraded["footprint"], "live_surfaces": []}
-        require(steward._commit_entry(board.repo, first, upgraded), "partial upgrade refused")
-        require(board.catalog()["schema"] == steward.CATALOG_SCHEMA, "writer did not emit v3")
+        require(
+            steward._commit_entry(board.repo, first, upgraded),
+            "partial upgrade refused",
+        )
+        require(
+            board.catalog()["schema"] == steward.CATALOG_SCHEMA,
+            "writer did not emit v3",
+        )
         check_readable()
 
         import ai_router
+
         def answer(role, messages, **kwargs):
             if role == "steward_intake":
-                payload = {"work_kind": "live_run", "readiness": "ready", "intent": "engineering",
-                           "paths": [], "live_surfaces": ["Staging DB", "paid-llm-batch", "Staging DB"]}
+                payload = {
+                    "work_kind": "live_run",
+                    "readiness": "ready",
+                    "intent": "engineering",
+                    "paths": [],
+                    "live_surfaces": ["Staging DB", "paid-llm-batch", "Staging DB"],
+                }
             else:
                 payload = {"circuits": [], "missing_blockers": [], "findings": []}
-            return SimpleNamespace(provider="test", model="fixture", text=json.dumps(payload))
+            return SimpleNamespace(
+                provider="test", model="fixture", text=json.dumps(payload)
+            )
 
         with mock.patch.dict(os.environ, board.ai_env, clear=True):
             with mock.patch.object(ai_router, "llm_call", side_effect=answer):
                 receipt = steward.run(board.repo, force=True)
-        require(receipt["fresh"] and not receipt["needs_warm"], f"force failed: {receipt}")
+        require(
+            receipt["fresh"] and not receipt["needs_warm"], f"force failed: {receipt}"
+        )
         state = board.state()
-        require(state["steward"]["fresh"] and not state["steward"]["needs_warm"], "Rust warming mismatch")
+        require(
+            state["steward"]["fresh"] and not state["steward"]["needs_warm"],
+            "Rust warming mismatch",
+        )
         for row in state["all"]:
-            require(row["steward"]["work_kind"] == "live_run"
-                    and row["steward"]["live_surfaces"] == ["staging_db", "paid_llm_batch"],
-                    f"live surfaces lost: {row}")
-        require(all(not w["launchable_builders"] for w in state["dispatch_plan"]["waves"]),
-                "live run entered bulk builders")
+            require(
+                row["steward"]["work_kind"] == "live_run"
+                and row["steward"]["live_surfaces"] == ["staging_db", "paid_llm_batch"],
+                f"live surfaces lost: {row}",
+            )
+        require(
+            all(not w["launchable_builders"] for w in state["dispatch_plan"]["waves"]),
+            "live run entered bulk builders",
+        )
         for row in state["dispatch_plan"]["waves"][0]["folded_verify_and_specs"]:
-            require(row["dispatch_reason"] == "live_surface_serial", "live discriminator missing")
+            require(
+                row["dispatch_reason"] == "live_surface_serial",
+                "live discriminator missing",
+            )
         # A legacy digest never exempts changed source text from invalidation.
         board.manna("update", ids[1], "--description", "Changed scope")
         changed = {row["id"]: row for row in board.state()["all"]}
@@ -694,7 +915,15 @@ def test_pipeline_end_to_end() -> None:
             "Roster program", "Umbrella for roster work.", "--type", "track"
         )
         id_dream = board.manna("dream", "Voice-driven roster")["issue"]["id"]
-        all_ids = [id_sort, id_sweep, id_driver, id_design, id_check, id_schema, id_tests]
+        all_ids = [
+            id_sort,
+            id_sweep,
+            id_driver,
+            id_design,
+            id_check,
+            id_schema,
+            id_tests,
+        ]
 
         # `issues.jsonl` must be byte-identical before and after the pipeline.
         issues_file = repo / ".manna" / "issues.jsonl"
@@ -815,10 +1044,16 @@ def test_pipeline_end_to_end() -> None:
         }
         board_answer = {
             "circuits": [
-                {"id": "roster-ux", "label": "Roster & Lead UX",
-                 "summary": "Session roster grouping and worker cleanup."},
-                {"id": "Platform Core", "label": "Platform Core",
-                 "summary": "Transport, accounts, and schema."},
+                {
+                    "id": "roster-ux",
+                    "label": "Roster & Lead UX",
+                    "summary": "Session roster grouping and worker cleanup.",
+                },
+                {
+                    "id": "Platform Core",
+                    "label": "Platform Core",
+                    "summary": "Transport, accounts, and schema.",
+                },
             ],
             "items": [
                 {"id": id_sort, "circuit": "roster-ux"},
@@ -830,16 +1065,31 @@ def test_pipeline_end_to_end() -> None:
                 # id_check omitted: must be backfilled.
             ],
             "missing_blockers": [
-                {"id": id_sweep, "blocked_by": id_sort,
-                 "rationale": "Sweep sheet builds on the new Lead view section model."},
+                {
+                    "id": id_sweep,
+                    "blocked_by": id_sort,
+                    "rationale": "Sweep sheet builds on the new Lead view section model.",
+                },
                 # Reverse edge would form a cycle; the validator must drop it.
-                {"id": id_sort, "blocked_by": id_sweep, "rationale": "Bogus reverse edge."},
+                {
+                    "id": id_sort,
+                    "blocked_by": id_sweep,
+                    "rationale": "Bogus reverse edge.",
+                },
             ],
             "findings": [
-                {"kind": "stale_or_shipped", "severity": "info", "ids": [id_schema],
-                 "summary": "Verify whether the leads table already landed."},
-                {"kind": "duplicate", "severity": "warn", "ids": [id_sort, "mn-gone00"],
-                 "summary": "Dropped at read time: only one live id."},
+                {
+                    "kind": "stale_or_shipped",
+                    "severity": "info",
+                    "ids": [id_schema],
+                    "summary": "Verify whether the leads table already landed.",
+                },
+                {
+                    "kind": "duplicate",
+                    "severity": "warn",
+                    "ids": [id_sort, "mn-gone00"],
+                    "summary": "Dropped at read time: only one live id.",
+                },
             ],
         }
         calls: list[dict] = []
@@ -849,13 +1099,21 @@ def test_pipeline_end_to_end() -> None:
         def fake_llm_call(role: str, messages: list[dict[str, str]], **kwargs):
             user = json.loads(messages[1]["content"])
             expected = "steward_intake" if "ticket" in user else "steward_board"
-            require(role == expected and "effort" not in kwargs,
-                    f"configured reasoning role must govern: {role} {kwargs}")
+            require(
+                role == expected and "effort" not in kwargs,
+                f"configured reasoning role must govern: {role} {kwargs}",
+            )
             if "ticket" in user:
                 ticket = user["ticket"]
                 with call_lock:
-                    calls.append({"kind": "intake", "id": ticket["id"], "user": user,
-                                  "system": messages[0]["content"]})
+                    calls.append(
+                        {
+                            "kind": "intake",
+                            "id": ticket["id"],
+                            "user": user,
+                            "system": messages[0]["content"],
+                        }
+                    )
                 hook = on_intake.get(ticket["id"])
                 if callable(hook):
                     hook()
@@ -865,24 +1123,33 @@ def test_pipeline_end_to_end() -> None:
                     calls.append({"kind": "board", "user": user})
                 payload = board_answer
             return SimpleNamespace(
-                provider="openrouter", model="openai/gpt-6.1-terra", text=json.dumps(payload)
+                provider="openrouter",
+                model="openai/gpt-6.1-terra",
+                text=json.dumps(payload),
             )
 
         def run(**kwargs) -> dict:
             with mock.patch.dict(os.environ, board.ai_env, clear=True):
                 import ai_router
 
-                with mock.patch.object(ai_router, "llm_call", side_effect=fake_llm_call):
+                with mock.patch.object(
+                    ai_router, "llm_call", side_effect=fake_llm_call
+                ):
                     return steward.run(repo, **kwargs)
 
         # --- AI off: nothing runs, nothing is written -----------------------
         with mock.patch.dict(os.environ, board.env, clear=True):
             off = steward.run(repo)
-        require(off == {"ran": False, "skipped": "ai_disabled_or_unconfigured"}, f"{off}")
-        require(not (repo / steward.CATALOG_REL).exists(), "catalog written with AI off")
+        require(
+            off == {"ran": False, "skipped": "ai_disabled_or_unconfigured"}, f"{off}"
+        )
+        require(
+            not (repo / steward.CATALOG_REL).exists(), "catalog written with AI off"
+        )
         cold = board.state()["steward"]
         require(
-            cold["present"] is False and cold["fresh"] is False
+            cold["present"] is False
+            and cold["fresh"] is False
             and cold["stale_items"] == len(all_ids) + 1,
             f"cold board must report every cataloged row stale: {cold}",
         )
@@ -890,9 +1157,15 @@ def test_pipeline_end_to_end() -> None:
         # --- Scoped write-time intake (create / update / handoff seal) ------
         scoped = run(items=[id_sort])
         require(
-            scoped["intake"] == {"targets": 1, "written": 1, "deterministic": 0,
-                                 "superseded": 0, "errors": [],
-                                 "model": "openrouter/openai/gpt-6.1-terra"},
+            scoped["intake"]
+            == {
+                "targets": 1,
+                "written": 1,
+                "deterministic": 0,
+                "superseded": 0,
+                "errors": [],
+                "model": "openrouter/openai/gpt-6.1-terra",
+            },
             f"unexpected scoped receipt: {scoped}",
         )
         require(
@@ -903,17 +1176,22 @@ def test_pipeline_end_to_end() -> None:
             [c["kind"] for c in calls] == ["intake"] and calls[0]["id"] == id_sort,
             f"scoped run must read exactly its ticket: {calls}",
         )
-        require(list(board.catalog()["items"]) == [id_sort], "scoped run wrote other rows")
+        require(
+            list(board.catalog()["items"]) == [id_sort], "scoped run wrote other rows"
+        )
         intake_call = calls[0]
         # The full handoff and the full file listing reach the model, untruncated.
         handoff_rel = board.manna("show", id_sort, "--json")["issue"]["prompt"]
         handoff_body = steward.read_handoff(repo, handoff_rel)
         require(
-            intake_call["user"]["ticket"]["work_order"] == handoff_body and handoff_body,
+            intake_call["user"]["ticket"]["work_order"] == handoff_body
+            and handoff_body,
             "intake did not receive the whole work order",
         )
         for tracked in (PBXPROJ, "db/migrations/001_init.sql", "src/hostlink/agent.py"):
-            require(tracked in intake_call["system"], f"{tracked} missing from file listing")
+            require(
+                tracked in intake_call["system"], f"{tracked} missing from file listing"
+            )
         require(
             "app/Sources/Roster/RosterView.swift"
             in intake_call["user"]["ticket"]["mentioned_paths"],
@@ -944,7 +1222,9 @@ def test_pipeline_end_to_end() -> None:
             f"unexpected board receipt: {full}",
         )
         board_calls = [c for c in calls if c["kind"] == "board"]
-        require(len(board_calls) == 1, f"expected one whole-board pass: {len(board_calls)}")
+        require(
+            len(board_calls) == 1, f"expected one whole-board pass: {len(board_calls)}"
+        )
         records = {r["id"]: r for r in board_calls[0]["user"]["tickets"]}
         require(
             set(records) == set(all_ids),
@@ -959,11 +1239,17 @@ def test_pipeline_end_to_end() -> None:
             f"board pass must read compact structured records: {records[id_sort]}",
         )
 
-        require(issues_file.read_bytes() == issues_before, "pipeline changed issues.jsonl")
+        require(
+            issues_file.read_bytes() == issues_before, "pipeline changed issues.jsonl"
+        )
         text = board.catalog_text()
         catalog = json.loads(text)
-        require(steward.canonical_json(catalog) == text, "catalog file is not canonical")
-        require(catalog["schema"] == "steward-catalog/3", f"schema: {catalog['schema']}")
+        require(
+            steward.canonical_json(catalog) == text, "catalog file is not canonical"
+        )
+        require(
+            catalog["schema"] == "steward-catalog/3", f"schema: {catalog['schema']}"
+        )
         rows = catalog["items"]
 
         # work_kind, readiness, and the structural overrides.
@@ -980,8 +1266,11 @@ def test_pipeline_end_to_end() -> None:
             f"design-first ticket must be needs_spec with a park_as_dream finding: {rows[id_design]}",
         )
         require(
-            all(rows[i]["readiness"] == "ready" and rows[i]["findings"] == []
-                for i in all_ids if i != id_design),
+            all(
+                rows[i]["readiness"] == "ready" and rows[i]["findings"] == []
+                for i in all_ids
+                if i != id_design
+            ),
             "only the design-first ticket may be needs_spec",
         )
         require(
@@ -989,7 +1278,8 @@ def test_pipeline_end_to_end() -> None:
             and rows[id_check]["staffing"]["intent"] == "operator"
             and rows[id_check]["staffing"]["actor"] == "operator"
             and rows[id_check]["staffing"]["runtime"] is None
-            and rows[id_check]["footprint"] == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
+            and rows[id_check]["footprint"]
+            == {"paths": [], "shared_surfaces": [], "live_surfaces": []},
             f"field check must be a human check with no footprint: {rows[id_check]}",
         )
         require(
@@ -1011,8 +1301,10 @@ def test_pipeline_end_to_end() -> None:
         require(
             rows[id_sort]["footprint"]
             == {
-                "paths": ["app/Sources/Roster/RosterView.swift",
-                          "app/Sources/Roster/LeadSort.swift"],
+                "paths": [
+                    "app/Sources/Roster/RosterView.swift",
+                    "app/Sources/Roster/LeadSort.swift",
+                ],
                 "shared_surfaces": [PBXPROJ],
                 "live_surfaces": [],
             },
@@ -1020,22 +1312,37 @@ def test_pipeline_end_to_end() -> None:
         )
         require(
             rows[id_schema]["footprint"]
-            == {"paths": ["db/schema.sql"], "shared_surfaces": ["db/migrations"], "live_surfaces": []},
+            == {
+                "paths": ["db/schema.sql"],
+                "shared_surfaces": ["db/migrations"],
+                "live_surfaces": [],
+            },
             f"schema edit must add the migrations directory: {rows[id_schema]['footprint']}",
         )
         require(
             rows[id_sweep]["footprint"]
-            == {"paths": ["app/Sources/Roster"], "shared_surfaces": [], "live_surfaces": []},
+            == {
+                "paths": ["app/Sources/Roster"],
+                "shared_surfaces": [],
+                "live_surfaces": [],
+            },
             f"{rows[id_sweep]['footprint']}",
         )
 
         # Display titles, staffing, circuits.
-        require(rows[id_sort]["display_title"] == "Add Lead view sorting", "display_title")
+        require(
+            rows[id_sort]["display_title"] == "Add Lead view sorting", "display_title"
+        )
         require(
             rows[id_sort]["staffing"]
-            == {"intent": "engineering", "actor": "builder", "runtime": "codex",
-                "tier": "flagship", "level": "high",
-                "rationale": "Sorting logic over the roster model."},
+            == {
+                "intent": "engineering",
+                "actor": "builder",
+                "runtime": "codex",
+                "tier": "flagship",
+                "level": "high",
+                "rationale": "Sorting logic over the roster model.",
+            },
             f"unified staffing: {rows[id_sort]['staffing']}",
         )
         require(
@@ -1047,7 +1354,8 @@ def test_pipeline_end_to_end() -> None:
             f"circuit assignment: { {k: v['circuit'] for k, v in rows.items()} }",
         )
         require(
-            [c["id"] for c in catalog["board"]["circuits"]] == ["roster-ux", "platform-core"],
+            [c["id"] for c in catalog["board"]["circuits"]]
+            == ["roster-ux", "platform-core"],
             f"circuit ids must be slugs: {catalog['board']['circuits']}",
         )
         for row_id, row in rows.items():
@@ -1075,8 +1383,11 @@ def test_pipeline_end_to_end() -> None:
         state = board.state()
         top = state["steward"]
         require(
-            top["present"] is True and top["fresh"] is True and top["stale_items"] == 0
-            and top["schema"] == "steward-catalog/3" and top["error"] is None,
+            top["present"] is True
+            and top["fresh"] is True
+            and top["stale_items"] == 0
+            and top["schema"] == "steward-catalog/3"
+            and top["error"] is None,
             f"Rust did not recognize the catalog as fresh (hash parity): {top}",
         )
         require(
@@ -1092,14 +1403,17 @@ def test_pipeline_end_to_end() -> None:
         )
         kinds = sorted((f["kind"], tuple(f["ids"])) for f in top["findings"])
         require(
-            kinds == [("park_as_dream", (id_design,)), ("stale_or_shipped", (id_schema,))],
+            kinds
+            == [("park_as_dream", (id_design,)), ("stale_or_shipped", (id_schema,))],
             f"findings must merge board and per-ticket findings and drop dead ones: {kinds}",
         )
         by_id = {row["id"]: row for row in state["all"]}
         sort_row = by_id[id_sort]["steward"]
         require(
-            sort_row["work_kind"] == "build" and sort_row["readiness"] == "ready"
-            and sort_row["priority"] == "p1" and sort_row["fresh"] is True
+            sort_row["work_kind"] == "build"
+            and sort_row["readiness"] == "ready"
+            and sort_row["priority"] == "p1"
+            and sort_row["fresh"] is True
             and sort_row["circuit_label"] == "Roster & Lead UX"
             and sort_row["display_title"] == "Add Lead view sorting"
             and sort_row["footprint"] == rows[id_sort]["footprint"]
@@ -1113,8 +1427,11 @@ def test_pipeline_end_to_end() -> None:
             and by_id[id_dream]["steward"]["work_kind"] == "dream",
             "Rust rows lost readiness or work_kind",
         )
-        require('"actor"' not in json.dumps(state["steward"]) and "staffing" not in sort_row,
-                "steward state must not carry staffing or actor")
+        require(
+            '"actor"' not in json.dumps(state["steward"])
+            and "staffing" not in sort_row,
+            "steward state must not carry staffing or actor",
+        )
         expected_staffing = {
             id_sort: ("engineering", "codex", "gpt-6-astra", "high"),
             id_sweep: ("product_ux", "claude", "claude-opus-5-5", "high"),
@@ -1125,7 +1442,12 @@ def test_pipeline_end_to_end() -> None:
         for issue_id, (intent, runtime, model, level) in expected_staffing.items():
             resolved = by_id[issue_id]["dispatch_resolved"]
             require(
-                (resolved["intent"], resolved["runtime"], resolved["model"], resolved["level"])
+                (
+                    resolved["intent"],
+                    resolved["runtime"],
+                    resolved["model"],
+                    resolved["level"],
+                )
                 == (intent, runtime, model, level)
                 and resolved["intent_source"] == "inferred",
                 f"{issue_id}: Rust did not resolve catalog staffing: {resolved}",
@@ -1140,8 +1462,10 @@ def test_pipeline_end_to_end() -> None:
         calls.clear()
         warm = run()
         require(
-            calls == [] and warm["intake"]["targets"] == 0
-            and warm["board"] == {"reviewed": False, "reason": "warm"} and warm["fresh"],
+            calls == []
+            and warm["intake"]["targets"] == 0
+            and warm["board"] == {"reviewed": False, "reason": "warm"}
+            and warm["fresh"],
             f"warm run must make no model call: {warm} {calls}",
         )
         require(board.catalog_text() == text, "warm run rewrote the catalog")
@@ -1155,11 +1479,17 @@ def test_pipeline_end_to_end() -> None:
             f"applied blocker must vanish at once and keep the catalog fresh: {after_block}",
         )
         board.manna("claim", id_tests)
-        require(board.state()["steward"]["fresh"] is True, "a claim made the catalog stale")
+        require(
+            board.state()["steward"]["fresh"] is True, "a claim made the catalog stale"
+        )
 
         # --- Content-hash invalidation: one edited ticket, one read ---------
-        board.manna("update", id_sweep, "--description",
-                    "Requires Lead view sorting. Adds a new SweepSheet source file.")
+        board.manna(
+            "update",
+            id_sweep,
+            "--description",
+            "Requires Lead view sorting. Adds a new SweepSheet source file.",
+        )
         stale_state = board.state()
         require(
             stale_state["steward"]["fresh"] is False
@@ -1177,8 +1507,10 @@ def test_pipeline_end_to_end() -> None:
             stale_by_id[id_sweep]["dispatch_resolved"].get("rationale") is None,
             f"stale catalog staffing leaked: {stale_by_id[id_sweep]['dispatch_resolved']}",
         )
-        answers[id_sweep] = {**answers[id_sweep],
-                             "paths": ["app/Sources/Roster/SweepSheet.swift"]}
+        answers[id_sweep] = {
+            **answers[id_sweep],
+            "paths": ["app/Sources/Roster/SweepSheet.swift"],
+        }
         untouched_before = {i: rows[i]["updated_at"] for i in all_ids if i != id_sweep}
         calls.clear()
         reread = run(items=[id_sweep])
@@ -1187,29 +1519,41 @@ def test_pipeline_end_to_end() -> None:
             f"only the edited ticket may be read again: {calls}",
         )
         require(
-            reread["intake"]["written"] == 1 and reread["board"]["reviewed"] is True
+            reread["intake"]["written"] == 1
+            and reread["board"]["reviewed"] is True
             and reread["fresh"] is True,
             f"an intake that leaves every ticket current runs the board pass: {reread}",
         )
         rows = board.catalog()["items"]
         require(
             rows[id_sweep]["footprint"]
-            == {"paths": ["app/Sources/Roster/SweepSheet.swift"],
-                "shared_surfaces": [PBXPROJ], "live_surfaces": []},
+            == {
+                "paths": ["app/Sources/Roster/SweepSheet.swift"],
+                "shared_surfaces": [PBXPROJ],
+                "live_surfaces": [],
+            },
             f"re-read ticket footprint: {rows[id_sweep]['footprint']}",
         )
         require(
-            all(rows[i]["updated_at"] == stamp for i, stamp in untouched_before.items()),
+            all(
+                rows[i]["updated_at"] == stamp for i, stamp in untouched_before.items()
+            ),
             "unchanged tickets were rewritten",
         )
-        require(board.state()["steward"]["fresh"] is True, "Rust disagrees after re-read")
+        require(
+            board.state()["steward"]["fresh"] is True, "Rust disagrees after re-read"
+        )
 
         # --- Superseded: the ticket changes while the model is thinking -----
         board.manna("update", id_schema, "--description", "Edits db/schema.sql only.")
 
         def edit_mid_flight() -> None:
-            board.manna("update", id_schema, "--description",
-                        "Edits db/schema.sql; a later rewrite of this ticket.")
+            board.manna(
+                "update",
+                id_schema,
+                "--description",
+                "Edits db/schema.sql; a later rewrite of this ticket.",
+            )
 
         on_intake[id_schema] = edit_mid_flight
         calls.clear()
@@ -1219,14 +1563,18 @@ def test_pipeline_end_to_end() -> None:
             raced["intake"]["superseded"] == 1 and raced["intake"]["written"] == 0,
             f"an answer about replaced text must be dropped: {raced}",
         )
-        current = next(r for r in steward.load_board_issues(repo) if r["id"] == id_schema)
+        current = next(
+            r for r in steward.load_board_issues(repo) if r["id"] == id_schema
+        )
         require(
             board.catalog()["items"][id_schema]["content_hash"]
             != steward.item_content_hash(current),
             "superseded answer landed under the new text's hash",
         )
         settled = run()
-        require(settled["fresh"] is True, f"follow-up run must settle the board: {settled}")
+        require(
+            settled["fresh"] is True, f"follow-up run must settle the board: {settled}"
+        )
 
         # --- The board lock is the one manna-core takes ----------------------
         # While the writer is inside its read-modify-write, a second handle
@@ -1247,8 +1595,10 @@ def test_pipeline_end_to_end() -> None:
                 os.close(fd)
 
         steward.update_catalog(repo, probe)
-        require(held_during_write == [True],
-                "catalog writer must hold .manna/board.lock while it writes")
+        require(
+            held_during_write == [True],
+            "catalog writer must hold .manna/board.lock while it writes",
+        )
         fd = os.open(repo / ".manna" / "board.lock", os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # released after the write
         fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1270,12 +1620,18 @@ def test_pipeline_end_to_end() -> None:
         # --- `manna sync` receipt (Rust gate) ---------------------------------
         sync = board.manna("sync")
         require(
-            sync["steward"] == {"ran": False, "warm": True,
-                                "catalog": ".manna/steward.json",
-                                "gitignore_updated": False},
+            sync["steward"]
+            == {
+                "ran": False,
+                "warm": True,
+                "catalog": ".manna/steward.json",
+                "gitignore_updated": False,
+            },
             f"warm sync receipt: {sync.get('steward')}",
         )
-        board.manna("update", id_driver, "--description", "Sequences accounts, lane by lane.")
+        board.manna(
+            "update", id_driver, "--description", "Sequences accounts, lane by lane."
+        )
         sync = board.manna("sync")
         require(
             sync["steward"]["ran"] is False
@@ -1301,10 +1657,13 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
         )
 
         def ignored() -> bool:
-            return subprocess.run(
-                ["git", "check-ignore", "--no-index", "-q", steward.CATALOG_REL],
-                cwd=board.repo,
-            ).returncode == 0
+            return (
+                subprocess.run(
+                    ["git", "check-ignore", "--no-index", "-q", steward.CATALOG_REL],
+                    cwd=board.repo,
+                ).returncode
+                == 0
+            )
 
         require(ignored(), "fixture board must start out ignoring the catalog")
         board.create("Add a thing", "Does a thing.")
@@ -1314,11 +1673,15 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
             f"sync must report the allowlist write: {sync['steward']}",
         )
         require(
-            "!.manna/steward.json" in gitignore.read_text().splitlines() and not ignored(),
+            "!.manna/steward.json" in gitignore.read_text().splitlines()
+            and not ignored(),
             "sync did not allowlist .manna/steward.json",
         )
         again = board.manna("sync")
-        require(again["steward"].get("gitignore_updated") is False, "allowlist not idempotent")
+        require(
+            again["steward"].get("gitignore_updated") is False,
+            "allowlist not idempotent",
+        )
 
     # A freshly scaffolded ignore block carries the rule from the start.
     with tempfile.TemporaryDirectory() as tmp_raw:
@@ -1327,18 +1690,31 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
         (root / ".gitignore").write_text(".manna/\n")
         manna_bin = ROOT / "tools" / "agent-manna" / "agent-manna"
         base = os.environ.copy()
-        base.update({
-            "AGENT_DO_HOME": str(root / "home"),
-            "AGENT_DO_MANNA_AI": "0",
-            "MANNA_SESSION_ID": "ses_steward_scaffold",
-            "MANNA_SESSION_TOKEN": "steward-scaffold-token-0123456789abcdef0123456789",
-        })
-        for var in ("CODEX_THREAD_ID", "CLAUDE_THREAD_ID", "CLAUDE_SESSION_ID",
-                    "CLAUDE_AGENT_ID", "CLAUDE_CODE_SESSION_ID",
-                    "ANTIGRAVITY_CONVERSATION_ID"):
+        base.update(
+            {
+                "AGENT_DO_HOME": str(root / "home"),
+                "AGENT_DO_MANNA_AI": "0",
+                "MANNA_SESSION_ID": "ses_steward_scaffold",
+                "MANNA_SESSION_TOKEN": "steward-scaffold-token-0123456789abcdef0123456789",
+            }
+        )
+        for var in (
+            "CODEX_THREAD_ID",
+            "CLAUDE_THREAD_ID",
+            "CLAUDE_SESSION_ID",
+            "CLAUDE_AGENT_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+        ):
             base.pop(var, None)
-        subprocess.run([str(manna_bin), "init"], cwd=root, env=base, check=True,
-                       capture_output=True, text=True)
+        subprocess.run(
+            [str(manna_bin), "init"],
+            cwd=root,
+            env=base,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         require(
             "!.manna/steward.json" in (root / ".gitignore").read_text().splitlines(),
             "scaffolded .gitignore block is missing the steward allowlist rule",
@@ -1347,31 +1723,59 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
 
 def test_ripple_surfaces_stay_in_the_named_feature_slice() -> None:
     files = [
-        "packages/domain/src/index.ts", "packages/domain/src/existing.ts",
-        "packages/other/src/index.ts", "packages/core/src/lib.rs",
-        "packages/core/src/orders/mod.rs", "packages/core/src/orders/existing.rs",
-        "apps/web/src/workspaces.ts", "apps/web/src/routes.ts", "apps/web/src/nav.ts",
-        "apps/web/src/orders/page.tsx", "apps/admin/src/workspaces.ts",
+        "packages/domain/src/index.ts",
+        "packages/domain/src/existing.ts",
+        "packages/other/src/index.ts",
+        "packages/core/src/lib.rs",
+        "packages/core/src/orders/mod.rs",
+        "packages/core/src/orders/existing.rs",
+        "apps/web/src/workspaces.ts",
+        "apps/web/src/routes.ts",
+        "apps/web/src/nav.ts",
+        "apps/web/src/orders/page.tsx",
+        "apps/admin/src/workspaces.ts",
     ]
     index = steward.RepoIndex.from_files(files)
-    require(steward.infer_shared_surfaces(
-        ["packages/domain/src/orders.ts"], index, "Add a new exported domain module"
-    ) == ["packages/domain/src/index.ts"], "new export must reserve its own barrel")
-    require(steward.infer_shared_surfaces(
-        ["packages/core/src/orders/new.rs"], index, "Add a new exported domain module"
-    ) == ["packages/core/src/lib.rs", "packages/core/src/orders/mod.rs"],
-        "Rust module must reserve the containing module indexes")
-    require(set(steward.infer_shared_surfaces(
-        ["apps/web/src/orders/page.tsx"], index, "Register the top-level orders workspace"
-    )) == {"apps/web/src/workspaces.ts", "apps/web/src/routes.ts", "apps/web/src/nav.ts"},
-        "workspace registration must reserve only this app's registries")
+    require(
+        steward.infer_shared_surfaces(
+            ["packages/domain/src/orders.ts"], index, "Add a new exported domain module"
+        )
+        == ["packages/domain/src/index.ts"],
+        "new export must reserve its own barrel",
+    )
+    require(
+        steward.infer_shared_surfaces(
+            ["packages/core/src/orders/new.rs"],
+            index,
+            "Add a new exported domain module",
+        )
+        == ["packages/core/src/lib.rs", "packages/core/src/orders/mod.rs"],
+        "Rust module must reserve the containing module indexes",
+    )
+    require(
+        set(
+            steward.infer_shared_surfaces(
+                ["apps/web/src/orders/page.tsx"],
+                index,
+                "Register the top-level orders workspace",
+            )
+        )
+        == {
+            "apps/web/src/workspaces.ts",
+            "apps/web/src/routes.ts",
+            "apps/web/src/nav.ts",
+        },
+        "workspace registration must reserve only this app's registries",
+    )
     for path, text in (
         ("packages/domain/src/existing.ts", "Fix the exported domain module"),
         ("packages/domain/src/internal.ts", "Add a private helper"),
         ("apps/web/src/orders/page.tsx", "Fix a label in the existing workspace"),
     ):
-        require(steward.infer_shared_surfaces([path], index, text) == [],
-                "ordinary edits must not contend on unrelated registries")
+        require(
+            steward.infer_shared_surfaces([path], index, text) == [],
+            "ordinary edits must not contend on unrelated registries",
+        )
 
 
 def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
@@ -1379,112 +1783,248 @@ def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
         root = Path(raw)
         (root / ".manna").mkdir()
         (root / ".zpc/memory").mkdir(parents=True)
-        (root / "AGENTS.md").write_text("\n".join("Architecture " + "x" * 90 for _ in range(100)))
+        (root / "AGENTS.md").write_text(
+            "\n".join("Architecture " + "x" * 90 for _ in range(100))
+        )
         (root / "CLAUDE.md").write_text("fallback architecture")
         order = [f"mn-{i:06d}" for i in range(35)]
-        (root / ".manna/handoff-order.yaml").write_text(yaml.safe_dump({"version": 1, "items": order}))
-        decisions = [{"id": f"dec-{i:06d}", "date": f"2026-11-{i + 1:02d}",
-                      "decision": "Architecture", "chosen": "x" * 900} for i in range(25)]
-        decisions += [{"retracts": "dec-000024", "takeaway": "withdrawn"},
-                      {"id": "inactive", "active": False}, {"id": "superseded", "status": "superseded"}]
-        positions = [{"id": "pos-active", "ts": "2026-11-30T00:00:00Z", "verdict": "keep", "falsifier": "proof"},
-                     {"id": "pos-withdrawn", "verdict": "withdrawn"}]
+        (root / ".manna/handoff-order.yaml").write_text(
+            yaml.safe_dump({"version": 1, "items": order})
+        )
+        decisions = [
+            {
+                "id": f"dec-{i:06d}",
+                "date": f"2026-11-{i + 1:02d}",
+                "decision": "Architecture",
+                "chosen": "x" * 900,
+            }
+            for i in range(25)
+        ]
+        decisions += [
+            {"retracts": "dec-000024", "takeaway": "withdrawn"},
+            {"id": "inactive", "active": False},
+            {"id": "superseded", "status": "superseded"},
+        ]
+        positions = [
+            {
+                "id": "pos-active",
+                "ts": "2026-11-30T00:00:00Z",
+                "verdict": "keep",
+                "falsifier": "proof",
+            },
+            {"id": "pos-withdrawn", "verdict": "withdrawn"},
+        ]
         for name, rows in (("decisions", decisions), ("positions", positions)):
             (root / f".zpc/memory/{name}.jsonl").write_text(
                 "\n".join(json.dumps(row) for row in rows) + "\nnot json\n[]\n"
             )
-        for args in (("init", "-q"), ("add", "AGENTS.md"),
-                     ("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "Shipped prefix rule")):
+        for args in (
+            ("init", "-q"),
+            ("add", "AGENTS.md"),
+            (
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "Shipped prefix rule",
+            ),
+        ):
             subprocess.run(["git", *args], cwd=root, capture_output=True, check=True)
-        closed = [{"id": f"closed-{i:02d}", "title": "Shipped", "status": "done",
-                   "type": "track" if i % 2 else "item", "updated_at": f"2026-11-{i + 1:02d}T00:00:00Z"}
-                  for i in range(25)]
-        row = {"id": order[32], "title": "Prefix fix", "created_at": "2026-11-29T00:00:00Z",
-               "updated_at": "2026-11-30T01:00:00+01:00", "live_surfaces": ["staging_db"]}
+        closed = [
+            {
+                "id": f"closed-{i:02d}",
+                "title": "Shipped",
+                "status": "done",
+                "type": "track" if i % 2 else "item",
+                "updated_at": f"2026-11-{i + 1:02d}T00:00:00Z",
+            }
+            for i in range(25)
+        ]
+        row = {
+            "id": order[32],
+            "title": "Prefix fix",
+            "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-30T01:00:00+01:00",
+            "live_surfaces": ["staging_db"],
+        }
         issues = closed + [row]
-        before_hashes = (steward.board_state_hash(issues), steward.item_content_hash(row))
-        sources = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and ".git" not in p.parts}
-        reality = steward.ProjectRealityContext.build(root, issues, now="2026-12-01T00:00:00Z")
+        before_hashes = (
+            steward.board_state_hash(issues),
+            steward.item_content_hash(row),
+        )
+        sources = {
+            p: p.read_bytes()
+            for p in root.rglob("*")
+            if p.is_file() and ".git" not in p.parts
+        }
+        reality = steward.ProjectRealityContext.build(
+            root, issues, now="2026-12-01T00:00:00Z"
+        )
         header = reality.header
         brief = header["repo_brief"]
-        require(brief["source"] == "AGENTS.md" and brief["truncated"]
-                and len(brief["excerpt"]) <= 3000 and len(brief["excerpt"].splitlines()) <= 80,
-                "architecture excerpt must respect both bounds")
-        require(header["handoff_order"]["total"] == 35
-                and len(header["handoff_order"]["slots"]) == 30, "bounded Lead priority excerpt")
+        require(
+            brief["source"] == "AGENTS.md"
+            and brief["truncated"]
+            and len(brief["excerpt"]) <= 3000
+            and len(brief["excerpt"].splitlines()) <= 80,
+            "architecture excerpt must respect both bounds",
+        )
+        require(
+            header["handoff_order"]["total"] == 35
+            and len(header["handoff_order"]["slots"]) == 30,
+            "bounded Lead priority excerpt",
+        )
         record = steward.compact_record(row, None, {}, reality)
-        require(record["handoff_slot"] == 33 and record["created_at"] == row["created_at"]
-                and record["updated_at"] == row["updated_at"]
-                and record["created_age_seconds"] == 172800 and record["updated_age_seconds"] == 86400
-                and record["live_surfaces"] == ["staging_db"], "complete per-ticket temporal signals")
-        require("Shipped prefix rule" in header["recent_commits"][0], "actual recent git history")
-        require(header["recent_closed"]["total"] == 25
-                and len(header["recent_closed"]["items"]) == 20
-                and header["recent_closed"]["items"][0]["id"] == "closed-24", "recent closures sorted and bounded")
+        require(
+            record["handoff_slot"] == 33
+            and record["created_at"] == row["created_at"]
+            and record["updated_at"] == row["updated_at"]
+            and record["created_age_seconds"] == 172800
+            and record["updated_age_seconds"] == 86400
+            and record["live_surfaces"] == ["staging_db"],
+            "complete per-ticket temporal signals",
+        )
+        require(
+            "Shipped prefix rule" in header["recent_commits"][0],
+            "actual recent git history",
+        )
+        require(
+            header["recent_closed"]["total"] == 25
+            and len(header["recent_closed"]["items"]) == 20
+            and header["recent_closed"]["items"][0]["id"] == "closed-24",
+            "recent closures sorted and bounded",
+        )
         memory = header["project_memory"]
-        require(memory["decisions"]["active_total"] == 24
-                and len(memory["decisions"]["items"]) == 20
-                and memory["decisions"]["items"][0]["id"] == "dec-000023"
-                and "truncated" in memory["decisions"]["items"][0]["chosen"], "active recent decisions bounded")
-        require([r["id"] for r in memory["positions"]["items"]] == ["pos-active"], "withdrawn positions excluded")
-        require(before_hashes == (steward.board_state_hash(issues), steward.item_content_hash(row)), "context must not change hash contracts")
-        require(all(p.read_bytes() == body for p, body in sources.items()), "context must not mutate sources")
-        require(reality == steward.ProjectRealityContext.build(root, issues, now=header["as_of"]), "fixed snapshot is deterministic")
+        require(
+            memory["decisions"]["active_total"] == 24
+            and len(memory["decisions"]["items"]) == 20
+            and memory["decisions"]["items"][0]["id"] == "dec-000023"
+            and "truncated" in memory["decisions"]["items"][0]["chosen"],
+            "active recent decisions bounded",
+        )
+        require(
+            [r["id"] for r in memory["positions"]["items"]] == ["pos-active"],
+            "withdrawn positions excluded",
+        )
+        require(
+            before_hashes
+            == (steward.board_state_hash(issues), steward.item_content_hash(row)),
+            "context must not change hash contracts",
+        )
+        require(
+            all(p.read_bytes() == body for p, body in sources.items()),
+            "context must not mutate sources",
+        )
+        require(
+            reality
+            == steward.ProjectRealityContext.build(root, issues, now=header["as_of"]),
+            "fixed snapshot is deterministic",
+        )
 
 
 def test_project_reality_context_degrades_without_optional_sources() -> None:
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
-        reality = steward.ProjectRealityContext.build(root, [], now="2026-12-01T00:00:00Z")
-        require(reality.handoff_slots == {} and reality.header["repo_brief"] == {}
-                and reality.header["recent_commits"] == [] and list(root.iterdir()) == [],
-                "bare directory must stay empty and degrade cleanly")
+        reality = steward.ProjectRealityContext.build(
+            root, [], now="2026-12-01T00:00:00Z"
+        )
+        require(
+            reality.handoff_slots == {}
+            and reality.header["repo_brief"] == {}
+            and reality.header["recent_commits"] == []
+            and list(root.iterdir()) == [],
+            "bare directory must stay empty and degrade cleanly",
+        )
         signals = reality.ticket_signals({"id": "unknown", "created_at": "bad"})
-        require(signals["handoff_slot"] is None and signals["created_age_seconds"] is None
-                and signals["updated_at"] is None, "missing/invalid temporal data remains unknown")
+        require(
+            signals["handoff_slot"] is None
+            and signals["created_age_seconds"] is None
+            and signals["updated_at"] is None,
+            "missing/invalid temporal data remains unknown",
+        )
         (root / "CLAUDE.md").write_text("Architecture fallback")
         (root / ".manna").mkdir()
         (root / ".manna/handoff-order.yaml").write_text("items: [broken")
         (root / ".zpc").mkdir()
         (root / ".zpc/positions.jsonl").write_text('{"id":"direct","verdict":"keep"}\n')
-        with mock.patch.object(steward.subprocess, "run", side_effect=FileNotFoundError):
+        with mock.patch.object(
+            steward.subprocess, "run", side_effect=FileNotFoundError
+        ):
             fallback = steward.ProjectRealityContext.build(root, [])
-        require(fallback.header["repo_brief"]["source"] == "CLAUDE.md"
-                and fallback.handoff_slots == {} and fallback.header["recent_commits"] == []
-                and fallback.header["project_memory"]["positions"]["items"][0]["id"] == "direct",
-                "malformed optional files and absent git must not prevent remaining context")
+        require(
+            fallback.header["repo_brief"]["source"] == "CLAUDE.md"
+            and fallback.handoff_slots == {}
+            and fallback.header["recent_commits"] == []
+            and fallback.header["project_memory"]["positions"]["items"][0]["id"]
+            == "direct",
+            "malformed optional files and absent git must not prevent remaining context",
+        )
 
 
 def test_project_reality_reaches_intake_and_board_payloads() -> None:
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
-        row = {"id": "mn-000001", "title": "Prefix fix", "description": "Measure VAX/VAC rows first, then implement prefix rule",
-               "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-30T00:00:00Z"}
+        row = {
+            "id": "mn-000001",
+            "title": "Prefix fix",
+            "description": "Measure VAX/VAC rows first, then implement prefix rule",
+            "created_at": "2026-11-29T00:00:00Z",
+            "updated_at": "2026-11-30T00:00:00Z",
+        }
         catalog = steward.empty_catalog()
-        catalog["items"][row["id"]] = {"content_hash": steward.item_content_hash(row),
-                                      "footprint": {"live_surfaces": ["staging_db"]}}
+        catalog["items"][row["id"]] = {
+            "content_hash": steward.item_content_hash(row),
+            "footprint": {"live_surfaces": ["staging_db"]},
+        }
         ctx = steward.IntakeContext.build(root, [row], catalog)
         calls = []
 
         def llm(role, messages, **kwargs):
             if role == "steward_board":
-                require(kwargs.get("timeout_seconds") == 180.0, "whole-board review needs its bounded high-effort deadline")
+                require(
+                    kwargs.get("timeout_seconds") == 180.0,
+                    "whole-board review needs its bounded high-effort deadline",
+                )
             else:
-                require("timeout_seconds" not in kwargs, "intake retains the router default")
+                require(
+                    "timeout_seconds" not in kwargs, "intake retains the router default"
+                )
             calls.append((role, json.loads(messages[1]["content"])))
-            return SimpleNamespace(text=json.dumps({"work_kind": "build", "readiness": "ready"}), provider="test", model="test")
+            return SimpleNamespace(
+                text=json.dumps({"work_kind": "build", "readiness": "ready"}),
+                provider="test",
+                model="test",
+            )
 
-        with mock.patch("ai_router.llm_call", side_effect=llm), mock.patch("ai_router.ai_max_tokens", return_value=1000):
+        with (
+            mock.patch("ai_router.llm_call", side_effect=llm),
+            mock.patch("ai_router.ai_max_tokens", return_value=1000),
+        ):
             entry = steward.intake_item(row, ctx)
             steward.review_board(root, [row], catalog, ctx.reality)
-        require(entry["readiness"] == "ready" and entry["work_kind"] == "build"
-                and entry["findings"] == [], "empirical precheck must not force needs_spec")
+        require(
+            entry["readiness"] == "ready"
+            and entry["work_kind"] == "build"
+            and entry["findings"] == [],
+            "empirical precheck must not force needs_spec",
+        )
         for role, payload in calls:
-            require(payload["project_reality"] == ctx.reality.header, "both calls need the Project Reality Header")
-            ticket = payload["ticket"] if role == "steward_intake" else payload["tickets"][0]
-            require(ticket["created_at"] == row["created_at"] and ticket["updated_at"] == row["updated_at"]
-                    and ticket["handoff_slot"] is None and ticket["live_surfaces"] == ["staging_db"],
-                    "timestamps, slot and fresh live surfaces must reach both prompts")
+            require(
+                payload["project_reality"] == ctx.reality.header,
+                "both calls need the Project Reality Header",
+            )
+            ticket = (
+                payload["ticket"] if role == "steward_intake" else payload["tickets"][0]
+            )
+            require(
+                ticket["created_at"] == row["created_at"]
+                and ticket["updated_at"] == row["updated_at"]
+                and ticket["handoff_slot"] is None
+                and ticket["live_surfaces"] == ["staging_db"],
+                "timestamps, slot and fresh live surfaces must reach both prompts",
+            )
 
 
 def main() -> None:

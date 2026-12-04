@@ -11,7 +11,8 @@ roles:
       - anthropic/claude-haiku-5-5
     env: AGENT_DO_MODEL_FAST
     generation:
-      effort: none
+      effort: low
+      thinking: adaptive
   steward_intake:
     chain:
       - openrouter/openai/gpt-6.1-terra
@@ -527,6 +528,9 @@ models:
       structured_outputs: {supported: true}
       image_input: {supported: true}
       pdf_input: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high]
 
 # Published ceilings that are not per-model: API page limits, quotas, caps.
 # Read them with `agent-do harness quantity lookup <provider>.<subject>.<name>`
