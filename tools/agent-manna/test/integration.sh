@@ -1858,6 +1858,121 @@ rm -rf "$GATE_DIR"
 
 # ============================================================================
 # Managed lifecycle: coordinator-owned handoff and closure (mn-59f1e4)
+# Linked worktrees must operate on the primary board, never their copied rows.
+echo ""
+echo "Test W1: canonical board resolution across real linked Git worktrees"
+if python3 - "$MANNA" "$SCRIPT_DIR/../../agent-git" "$TEST_DIR" <<'PY_WORKTREE'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+manna, agent_git, temporary = map(Path, sys.argv[1:])
+primary = temporary / "canonical-worktree-primary"
+primary.mkdir()
+env = os.environ.copy()
+env["GIT_AUTHOR_NAME"] = env["GIT_COMMITTER_NAME"] = "Manna test"
+env["GIT_AUTHOR_EMAIL"] = env["GIT_COMMITTER_EMAIL"] = "manna@test"
+
+def run(root, *args, code=0):
+    result = subprocess.run([str(a) for a in args], cwd=root, env=env,
+                            text=True, capture_output=True)
+    assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+    return result.stdout
+
+def command(root, *args, code=0):
+    return run(root, manna, *args, code=code)
+
+def board_snapshot(root):
+    return {str(p.relative_to(root)): p.read_bytes()
+            for directory in (".manna", ".handoff")
+            for p in (root / directory).rglob("*") if p.is_file()}
+
+run(primary, "git", "init", "-q")
+command(primary, "init")
+track = json.loads(command(primary, "create", "Worktree track", "test", "--type", "track", "--json"))["issue"]["id"]
+stale = json.loads(command(primary, "create", "Older item", "test", "--track", track, "--json"))["issue"]
+run(primary, "git", "add", ".")
+run(primary, "git", "commit", "-qm", "fixture board")
+run(primary, agent_git, "worktree", "add", "feat/mn-test", "--no-seed")
+worker = primary / ".dev/worktrees/feat-mn-test"
+(worker / "nested").mkdir()
+initial = board_snapshot(worker)
+# The worker keeps its older sealed copy while the primary is edited and resealed.
+handoff = primary / stale["prompt"]
+handoff.write_text(handoff.read_text() + "\nCanonical work order updated after branching.\n")
+command(primary, "handoff", "seal", stale["id"])
+command(worker, "claim", stale["id"])
+command(worker, "done", stale["id"])
+# This item and its handoff did not exist when the worker branched.
+item = json.loads(command(primary, "create", "New primary item", "test", "--track", track, "--json"))["issue"]["id"]
+assert json.loads(command(worker, "show", item, "--json"))["issue"]["id"] == item
+command(worker, "claim", item)
+assert json.loads(command(primary, "show", item, "--json"))["issue"]["status"] == "in_progress"
+assert item in command(primary, "state", "--json")
+command(worker / "nested", "handoff", "seal", item)
+command(worker, "abandon", item)
+command(worker, "claim", item)
+# Relative report input remains relative to the worker, not the primary.
+report = worker / "report.md"
+report.write_text("Executed worktree regression receipt\n")
+command(worker, "submit", item, "--report", "report.md")
+report.unlink()
+command(worker, "done", item)
+assert json.loads(command(primary, "show", item, "--json"))["issue"]["status"] == "done"
+command(worker, "sync")
+command(worker, "lead", "directory", "--json")
+command(worker, "teams", "directory", "--json")
+command(worker, "reconcile", "--write-drift", "--json")
+assert board_snapshot(worker) == initial, "worker board or handoff changed"
+assert not run(worker, "git", "status", "--porcelain").strip()
+# Init refuses the canonical board, and standalone primary subdirectories stay local.
+assert "primary checkout" in command(worker, "init", code=2)
+(primary / "subdir").mkdir()
+command(primary / "subdir", "show", item, code=1)
+# An independent clone still sees its own original board snapshot.
+clone = temporary / "independent-clone"
+run(primary, "git", "clone", "-q", str(primary), str(clone))
+command(clone, "show", item, code=1)
+# Refusals are exit 2 and leave both boards byte-for-byte unchanged.
+admin = (worker / ".git").read_text().strip().split("gitdir: ", 1)[1]
+admin = (worker / admin).resolve()
+def refused():
+    before = (board_snapshot(primary), board_snapshot(worker))
+    command(worker, "create", "Must refuse", "test", "--track", track, code=2)
+    assert before == (board_snapshot(primary), board_snapshot(worker))
+for name, invalid in (("commondir", "../../not-the-common-dir"), ("gitdir", str(primary / ".git"))):
+    path = admin / name
+    original = path.read_bytes()
+    path.write_text(invalid)
+    refused()
+    path.write_bytes(original)
+common = admin / "commondir"
+common.rename(admin / "saved-commondir")
+refused()
+(admin / "saved-commondir").rename(common)
+manifest = worker / ".manna/federation.yaml"
+original = manifest.read_bytes()
+# A real independent identity is valid YAML but belongs to another board.
+other = temporary / "other-board"
+other.mkdir()
+command(other, "init")
+manifest.write_bytes((other / ".manna/federation.yaml").read_bytes())
+refused()
+manifest.write_bytes(original)
+# Sparse/unborn branch copies may lack both board and handoff entirely.
+(worker / ".manna").rename(worker / "saved-manna")
+(worker / ".handoff").rename(worker / "saved-handoff")
+assert item in command(worker, "show", item, "--json")
+print("worktree canonical lifecycle, handoff, managed report, clean branch, refusal and clone checks passed")
+PY_WORKTREE
+then
+    pass "linked worktrees use the primary board and refuse corrupt links without mutation"
+else
+    fail "canonical linked worktree lifecycle" "see Python assertion above"
+fi
+
 # ============================================================================
 
 echo ""

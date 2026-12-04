@@ -800,7 +800,7 @@ fn execute(req: Request, session: &SessionIdentity) -> Result<Value, String> {
                 }
                 let issues = board.load_issues().map_err(|e| e.to_string())?;
                 let issue = teams::item(&issues, &req.item)?;
-                teams::verify_order(Path::new("."), issue, &issues)?;
+                teams::verify_order(&crate::board_root(), issue, &issues)?;
                 let managed = store.load_managed()?;
                 let grants = store.load_grants()?;
                 let authority =

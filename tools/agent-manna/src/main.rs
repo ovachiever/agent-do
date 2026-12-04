@@ -1358,7 +1358,7 @@ fn issue_not_found_message(id: &str) -> String {
 
 /// The human pointer and machine lookup share the same direct row scan.
 fn locate_issue_on_registered_boards(id: &str) -> Option<(String, String)> {
-    let here = Path::new(".").canonicalize().ok();
+    let here = board_root().canonicalize().ok();
     manna_core::locate::locate(id)
         .ok()?
         .matches
@@ -1393,7 +1393,7 @@ fn load_board_workflow(store: &MannaStore) -> (Vec<Issue>, Option<WorkflowConfig
     if let Err(error) = store.validate_storage_root() {
         handle_manna_error(error);
     }
-    if let Err(error) = recover_legacy_migration(Path::new("."), store) {
+    if let Err(error) = recover_legacy_migration(&board_root(), store) {
         output_error(
             &format!("Cannot recover Manna legacy migration: {}", error),
             EXIT_SYSTEM_ERROR,
@@ -1403,15 +1403,15 @@ fn load_board_workflow(store: &MannaStore) -> (Vec<Issue>, Option<WorkflowConfig
         Ok(issues) => issues,
         Err(error) => handle_manna_error(error),
     };
-    let workflow = match load_workflow_for_board(Path::new("."), &issues) {
+    let workflow = match load_workflow_for_board(&board_root(), &issues) {
         Ok(config) => config,
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     };
     if let Some(config) = workflow.as_ref() {
-        if let Err(error) = validate_scaffold(Path::new("."), config) {
+        if let Err(error) = validate_scaffold(&board_root(), config) {
             output_error(&error, EXIT_SYSTEM_ERROR);
         }
-        if let Err(error) = recover_pair_transactions(Path::new("."), store, config) {
+        if let Err(error) = recover_pair_transactions(&board_root(), store, config) {
             output_error(
                 &format!("Cannot recover Manna workflow transaction: {}", error),
                 EXIT_SYSTEM_ERROR,
@@ -1422,7 +1422,7 @@ fn load_board_workflow(store: &MannaStore) -> (Vec<Issue>, Option<WorkflowConfig
             Err(error) => handle_manna_error(error),
         };
     }
-    if let Err(error) = federation::recover_transaction(Path::new("."), store) {
+    if let Err(error) = federation::recover_transaction(&board_root(), store) {
         output_error(
             &format!("Cannot recover Manna federation transaction: {}", error),
             EXIT_SYSTEM_ERROR,
@@ -1448,7 +1448,39 @@ fn pause_init_before_federation_for_test() {
     std::thread::sleep(std::time::Duration::from_millis(milliseconds.min(60_000)));
 }
 
+/// Resolve board paths without changing cwd: caller-supplied report paths
+/// and other non-board inputs must still refer to the worker checkout.
+fn board_root() -> PathBuf {
+    let local = Path::new(".")
+        .canonicalize()
+        .unwrap_or_else(|error| output_error(&error.to_string(), EXIT_SYSTEM_ERROR));
+    let root = manna_core::store::resolve_board_root(&local)
+        .unwrap_or_else(|error| output_error(&error.to_string(), EXIT_SYSTEM_ERROR));
+    // Keep existing primary-checkout diagnostics and relative path receipts.
+    // Only a linked worktree needs an absolute path outside the caller's cwd.
+    if root == local {
+        PathBuf::from(".")
+    } else {
+        root
+    }
+}
+
 fn cmd_init() -> ! {
+    let root = board_root()
+        .canonicalize()
+        .unwrap_or_else(|error| handle_manna_error(error.into()));
+    let local = Path::new(".")
+        .canonicalize()
+        .unwrap_or_else(|error| handle_manna_error(error.into()));
+    if root != local {
+        output_error(
+            &format!(
+                "Cannot init a linked worktree: the primary checkout owns the Manna board at {}",
+                root.display()
+            ),
+            EXIT_SYSTEM_ERROR,
+        );
+    }
     let store = MannaStore::new(Path::new("."));
     let workflow = match initialize_workflow(Path::new("."), &store) {
         Ok(initialized) => initialized,
@@ -1512,7 +1544,7 @@ fn cmd_migrate() -> ! {
 }
 
 fn cmd_status() -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -1551,7 +1583,7 @@ fn parse_manna_uri(value: &str) -> MannaUri {
 }
 
 fn cmd_federation_init() -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1559,14 +1591,14 @@ fn cmd_federation_init() -> ! {
         );
     }
     let _ = load_board_workflow(&store);
-    match federation::initialize(Path::new("."), &store) {
+    match federation::initialize(&board_root(), &store) {
         Ok(result) => output_success(result),
         Err(error) => handle_manna_error(error),
     }
 }
 
 fn cmd_federation_status(json: bool) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1574,7 +1606,7 @@ fn cmd_federation_status(json: bool) -> ! {
         );
     }
     let (issues, _) = load_board_workflow(&store);
-    match federation::status(Path::new("."), &issues) {
+    match federation::status(&board_root(), &issues) {
         Ok(result) if json => output_success_json(result),
         Ok(result) => output_success(result),
         Err(error) => output_error(&error, EXIT_USER_ERROR),
@@ -1582,7 +1614,7 @@ fn cmd_federation_status(json: bool) -> ! {
 }
 
 fn cmd_federation_fork(reason: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1591,14 +1623,14 @@ fn cmd_federation_fork(reason: String) -> ! {
     }
     let _ = load_board_workflow(&store);
     let session = require_session_identity();
-    match federation::fork(Path::new("."), &store, &session, &reason) {
+    match federation::fork(&board_root(), &store, &session, &reason) {
         Ok(result) => output_success(result),
         Err(error) => handle_manna_error(error),
     }
 }
 
 fn cmd_relate(local_id: String, kind: String, to: String, hint: Option<String>) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1615,14 +1647,14 @@ fn cmd_relate(local_id: String, kind: String, to: String, hint: Option<String>) 
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
     };
-    match federation::relate(Path::new("."), &store, &session, relation) {
+    match federation::relate(&board_root(), &store, &session, relation) {
         Ok(result) => output_success(result),
         Err(error) => handle_manna_error(error),
     }
 }
 
 fn cmd_unrelate(local_id: String, kind: String, to: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1633,14 +1665,14 @@ fn cmd_unrelate(local_id: String, kind: String, to: String) -> ! {
     let session = require_session_identity();
     let kind = parse_relation_kind(&kind);
     let to = parse_manna_uri(&to);
-    match federation::unrelate(Path::new("."), &store, &session, &local_id, kind, &to) {
+    match federation::unrelate(&board_root(), &store, &session, &local_id, kind, &to) {
         Ok(result) => output_success(result),
         Err(error) => handle_manna_error(error),
     }
 }
 
 fn cmd_relations(local_id: Option<String>, resolve: bool, check: bool, json: bool) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -1649,7 +1681,7 @@ fn cmd_relations(local_id: Option<String>, resolve: bool, check: bool, json: boo
     }
     let (issues, _) = load_board_workflow(&store);
     let resolve = resolve || check;
-    let result = federation::relations(Path::new("."), &issues, local_id.as_deref(), resolve)
+    let result = federation::relations(&board_root(), &issues, local_id.as_deref(), resolve)
         .unwrap_or_else(|error| output_error(&error, EXIT_USER_ERROR));
     let exit_code = if check && result.check_failed() {
         EXIT_USER_ERROR
@@ -1677,7 +1709,7 @@ fn cmd_create(request: CreateRequest) -> ! {
         dispatch,
         json,
     } = request;
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         fail_with_format(
@@ -1759,11 +1791,11 @@ fn cmd_create(request: CreateRequest) -> ! {
     // dispatch order that lets one agent work the whole track. Dreams never.
     if let Some(config) = workflow.as_ref().filter(|_| pairable(parsed_type)) {
         if let Err(error) =
-            canonical_handoff_path(Path::new("."), config, &issue, prompt.as_deref())
+            canonical_handoff_path(&board_root(), config, &issue, prompt.as_deref())
         {
             fail_with_format(&error, json, EXIT_USER_ERROR);
         }
-        issue = match create_paired_issue(Path::new("."), &store, config, &issue, prompt.as_deref())
+        issue = match create_paired_issue(&board_root(), &store, config, &issue, prompt.as_deref())
         {
             Ok(issue) => issue,
             Err(error) => fail_with_format(&error, json, EXIT_SYSTEM_ERROR),
@@ -1782,7 +1814,7 @@ fn cmd_create(request: CreateRequest) -> ! {
         }
     }
 
-    steward::spawn_item_intake(Path::new("."), &issue);
+    steward::spawn_item_intake(&board_root(), &issue);
     output_with_exit(CreateData::new(issue), json, EXIT_SUCCESS);
 }
 
@@ -1795,7 +1827,7 @@ fn track_unpaired_claim_refusal(id: &str) -> String {
 }
 
 fn cmd_claim(id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -1831,7 +1863,7 @@ fn cmd_claim(id: String) -> ! {
         if current.issue_type == IssueType::Dream {
             return Err(dream_claim_refusal(&current.id));
         }
-        let current_workflow = load_workflow_for_board(Path::new("."), current_board)?;
+        let current_workflow = load_workflow_for_board(&board_root(), current_board)?;
         if let Some(config) = current_workflow.as_ref() {
             if current.issue_type == IssueType::Track && !is_paired(current) {
                 return Err(track_unpaired_claim_refusal(&current.id));
@@ -1840,7 +1872,7 @@ fn cmd_claim(id: String) -> ! {
             // dispatchable track's) must resolve inside the canonical root.
             // Shadow-workflow detection is a text heuristic and reports
             // below as a warning, never a refusal.
-            validate_handoff(Path::new("."), config, current)?;
+            validate_handoff(&board_root(), config, current)?;
         }
         Ok(())
     }) {
@@ -1860,10 +1892,10 @@ fn cmd_claim(id: String) -> ! {
     let warnings = workflow
         .as_ref()
         .filter(|_| pairable(claimed.issue_type))
-        .map(|config| check_workflow_sprawl_for_issue(Path::new("."), &issues, config, &claimed.id))
+        .map(|config| check_workflow_sprawl_for_issue(&board_root(), &issues, config, &claimed.id))
         .unwrap_or_default();
 
-    let coord_binding = manna_core::plan::bind_claim(Path::new("."), &claimed, Path::new("agent-do"))
+    let coord_binding = manna_core::plan::bind_claim(&board_root(), &claimed, Path::new("agent-do"))
         .unwrap_or_else(|error| {
             output_error(
                 &format!("Claim {} retained, but Coord footprint binding failed: {error}. Repair binding before editing.", claimed.id),
@@ -1879,7 +1911,7 @@ fn cmd_claim(id: String) -> ! {
 }
 
 fn cmd_done(id: String, assessment: Option<String>) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -1960,11 +1992,11 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
         .as_ref()
         .filter(|_| pairable(completed.issue.issue_type) && is_paired(&completed.issue))
     {
-        if let Err(error) = validate_handoff(Path::new("."), config, &completed.issue) {
+        if let Err(error) = validate_handoff(&board_root(), config, &completed.issue) {
             warnings.push(format!("handoff pairing: {}", error));
         }
         warnings.extend(check_workflow_sprawl_for_issue(
-            Path::new("."),
+            &board_root(),
             &issues,
             config,
             &completed.issue.id,
@@ -1972,7 +2004,7 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
     }
 
     warnings.extend(manna_core::plan::unbind_completed_claim(
-        Path::new("."),
+        &board_root(),
         &completed.issue.id,
         Path::new("agent-do"),
     ));
@@ -2006,6 +2038,7 @@ fn landed_evidence_for(id: &str) -> Vec<String> {
 
 fn commit_touches_source(sha: &str) -> bool {
     let Ok(out) = std::process::Command::new("git")
+        .current_dir(board_root())
         .args([
             "diff-tree",
             "--no-commit-id",
@@ -2039,7 +2072,7 @@ fn board_owned_path(path: &str) -> bool {
 }
 
 fn cmd_order(id: String, position: usize) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2054,7 +2087,7 @@ fn cmd_order(id: String, position: usize) -> ! {
             EXIT_USER_ERROR,
         )
     });
-    let result = match set_handoff_priority(Path::new("."), &store, config, &id, position) {
+    let result = match set_handoff_priority(&board_root(), &store, config, &id, position) {
         Ok(result) => result,
         Err(error) => output_error(&error, EXIT_USER_ERROR),
     };
@@ -2062,7 +2095,7 @@ fn cmd_order(id: String, position: usize) -> ! {
 }
 
 fn cmd_sync() -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2077,7 +2110,7 @@ fn cmd_sync() -> ! {
             EXIT_USER_ERROR,
         )
     });
-    let result = match sync_handoff_presentation(Path::new("."), &store, config) {
+    let result = match sync_handoff_presentation(&board_root(), &store, config) {
         Ok(result) => result,
         Err(error) => output_error(&error, EXIT_USER_ERROR),
     };
@@ -2087,9 +2120,9 @@ fn cmd_sync() -> ! {
     // catalog pass that cannot run is reported in the receipt and never fails
     // the presentation sync that already landed.
     let mut data = HandoffSyncData::from(result);
-    let visibility = ensure_steward_catalog_visible(Path::new("."));
+    let visibility = ensure_steward_catalog_visible(&board_root());
     let mut receipt = match store.load_issues() {
-        Ok(issues) => steward::run_board_intake(Path::new("."), &issues),
+        Ok(issues) => steward::run_board_intake(&board_root(), &issues),
         Err(error) => serde_json::json!({"ran": false, "error": error.to_string()}),
     };
     if let Some(fields) = receipt.as_object_mut() {
@@ -2107,7 +2140,7 @@ fn cmd_sync() -> ! {
 }
 
 fn cmd_abandon(id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -2144,7 +2177,7 @@ fn unbind_session_claim(store: &MannaStore, issue_id: &str, session: &SessionIde
         })
         .unwrap_or(true);
     manna_core::plan::unbind_claim(
-        Path::new("."),
+        &board_root(),
         issue_id,
         session.id(),
         has_other_in_progress,
@@ -2153,7 +2186,7 @@ fn unbind_session_claim(store: &MannaStore, issue_id: &str, session: &SessionIde
 }
 
 fn cmd_handoff_seal(id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2187,12 +2220,12 @@ fn cmd_handoff_seal(id: String) -> ! {
     if let Err(error) = issue.require_owner(&session) {
         output_error(&error, EXIT_USER_ERROR);
     }
-    let sealed = match seal_handoff(Path::new("."), &store, config, &issue) {
+    let sealed = match seal_handoff(&board_root(), &store, config, &issue) {
         Ok(issue) => issue,
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     };
     // A new seal is new work-order text: the row's catalog entry is stale.
-    steward::spawn_item_intake(Path::new("."), &sealed);
+    steward::spawn_item_intake(&board_root(), &sealed);
     output_success(IssueData::new(sealed));
 }
 
@@ -2205,7 +2238,7 @@ fn cmd_handoff_seal(id: String) -> ! {
 /// carries the lifecycle unchanged, and only the owner may run it on a
 /// claimed track.
 fn cmd_handoff_attach(id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2251,7 +2284,7 @@ fn cmd_handoff_attach(id: String) -> ! {
         output_error(&error, EXIT_USER_ERROR);
     }
     if is_paired(&issue) {
-        match validate_handoff(Path::new("."), config, &issue) {
+        match validate_handoff(&board_root(), config, &issue) {
             Ok(_) => output_success(HandoffAttachData {
                 changed: false,
                 adopted: false,
@@ -2270,19 +2303,19 @@ fn cmd_handoff_attach(id: String) -> ! {
             ),
         }
     }
-    let relative = match canonical_handoff_path(Path::new("."), config, &issue, None) {
+    let relative = match canonical_handoff_path(&board_root(), config, &issue, None) {
         Ok(path) => path,
         Err(error) => output_error(&error, EXIT_USER_ERROR),
     };
-    let adopted = Path::new(".").join(&relative).is_file();
+    let adopted = board_root().join(&relative).is_file();
     let attached = if adopted {
-        adopt_handoff(Path::new("."), &store, config, &issue)
+        adopt_handoff(&board_root(), &store, config, &issue)
     } else {
-        attach_handoff(Path::new("."), &store, config, &issue, &issue, None)
+        attach_handoff(&board_root(), &store, config, &issue, &issue, None)
     };
     match attached {
         Ok(attached) => {
-            steward::spawn_item_intake(Path::new("."), &attached);
+            steward::spawn_item_intake(&board_root(), &attached);
             output_success(HandoffAttachData {
                 changed: true,
                 adopted,
@@ -2295,7 +2328,7 @@ fn cmd_handoff_attach(id: String) -> ! {
 }
 
 fn cmd_block(id: String, blocker_id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -2315,7 +2348,7 @@ fn cmd_block(id: String, blocker_id: String) -> ! {
 }
 
 fn cmd_unblock(id: String, blocker_id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -2340,7 +2373,7 @@ fn cmd_list(
     track_filter: Option<String>,
     json: bool,
 ) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -2377,7 +2410,7 @@ fn cmd_list(
         .iter()
         .map(|marker| marker.to_string())
         .collect::<Vec<_>>();
-    let staffing_cache = load_classification_cache(Path::new("."));
+    let staffing_cache = load_classification_cache(&board_root());
     let summaries: Vec<IssueSummary> = issues
         .iter()
         .filter(|i| filter.as_ref().is_none_or(|f| &i.status == f))
@@ -2419,17 +2452,9 @@ fn cmd_state(
     reports_only: bool,
     linked: Vec<std::path::PathBuf>,
 ) -> ! {
-    let root = match std::env::current_dir() {
-        Ok(root) => root,
-        Err(error) if json => output_error_json(
-            &format!("Cannot resolve current directory: {error}"),
-            EXIT_SYSTEM_ERROR,
-        ),
-        Err(error) => output_error(
-            &format!("Cannot resolve current directory: {error}"),
-            EXIT_SYSTEM_ERROR,
-        ),
-    };
+    let root = board_root()
+        .canonicalize()
+        .unwrap_or_else(|error| handle_manna_error(error.into()));
     if reports_only {
         let issues = MannaStore::new(&root)
             .load_issues()
@@ -2482,7 +2507,7 @@ fn cmd_state(
 }
 
 fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -2507,14 +2532,14 @@ fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) ->
         track_children(
             &issues,
             &issue,
-            &handoff_order_ids(Path::new(".")),
+            &handoff_order_ids(&board_root()),
             &DEFAULT_DECISION_MARKERS
                 .iter()
                 .map(|marker| marker.to_string())
                 .collect::<Vec<_>>(),
         )
     });
-    let staffing_cache = load_classification_cache(Path::new("."));
+    let staffing_cache = load_classification_cache(&board_root());
     let staffing_policy = load_staffing_policy();
     let dispatch_resolved = staffing_policy.resolve_on_board_cached(
         &issue,
@@ -2525,7 +2550,7 @@ fn cmd_show(id: String, report: bool, submission: Option<String>, json: bool) ->
             .collect::<Vec<_>>(),
         Some(&staffing_cache),
     );
-    let snapshot = manna_core::reports::ReportSnapshot::load(Path::new("."));
+    let snapshot = manna_core::reports::ReportSnapshot::load(&board_root());
     let reports = manna_core::reports::summary(&snapshot, &issue);
     let report_detail = if report {
         let detail = match &snapshot {
@@ -2568,7 +2593,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
         dispatch,
         json,
     } = request;
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         fail_with_format(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2717,11 +2742,11 @@ fn cmd_update(request: UpdateRequest) -> ! {
                 }
                 issue.prompt = prompt_before.clone();
                 let rebound = if type_before == issue.issue_type {
-                    rebind_handoff_metadata(Path::new("."), &store, config, &before, &issue)
+                    rebind_handoff_metadata(&board_root(), &store, config, &before, &issue)
                 } else {
                     // Item <-> track: the body's protocol differs by kind, so
                     // the document is regenerated under the same pointer.
-                    regenerate_handoff(Path::new("."), &store, config, &before, &issue)
+                    regenerate_handoff(&board_root(), &store, config, &before, &issue)
                 };
                 match rebound {
                     Ok(issue) => issue,
@@ -2747,7 +2772,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
                     replace_metadata_atomically(&store, &before, &issue, &session)
                 } else {
                     match attach_handoff(
-                        Path::new("."),
+                        &board_root(),
                         &store,
                         config,
                         &before,
@@ -2767,7 +2792,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
                         EXIT_USER_ERROR,
                     );
                 }
-                match detach_handoff(Path::new("."), &store, config, &before, &issue) {
+                match detach_handoff(&board_root(), &store, config, &before, &issue) {
                     Ok(issue) => issue,
                     Err(error) => fail_with_format(&error, json, EXIT_SYSTEM_ERROR),
                 }
@@ -2796,7 +2821,7 @@ fn cmd_update(request: UpdateRequest) -> ! {
         .dispatch
         .as_ref()
         .map(|spec| load_staffing_policy().resolve(spec));
-    steward::spawn_item_intake(Path::new("."), &updated);
+    steward::spawn_item_intake(&board_root(), &updated);
     output_with_exit(
         UpdateData {
             issue: updated,
@@ -2854,7 +2879,7 @@ fn conversion_authorization(id: &str, before: IssueType, after: IssueType) -> Op
 }
 
 fn cmd_delete(id: String) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
             "Storage not initialized. Run 'manna-core init' first.",
@@ -2871,7 +2896,7 @@ fn cmd_delete(id: String) -> ! {
         .as_ref()
         .filter(|_| pairable(issue.issue_type) && is_paired(&issue))
     {
-        if let Err(error) = delete_paired_issue(Path::new("."), &store, config, &issue) {
+        if let Err(error) = delete_paired_issue(&board_root(), &store, config, &issue) {
             output_error(&error, EXIT_SYSTEM_ERROR);
         }
     } else if let Err(error) = store.delete_issue_owned(&issue.id, &session) {
@@ -3033,7 +3058,7 @@ fn build_context(issues: &[Issue]) -> String {
 }
 
 fn cmd_context(max_tokens: usize, json: bool) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -3072,7 +3097,10 @@ fn cmd_context(max_tokens: usize, json: bool) -> ! {
 ///
 /// Returns (board directory, is_global_inbox).
 fn resolve_dream_board() -> (PathBuf, bool) {
-    if let Ok(cwd) = std::env::current_dir() {
+    {
+        let cwd = board_root()
+            .canonicalize()
+            .unwrap_or_else(|error| handle_manna_error(error.into()));
         let mut dir = cwd.as_path();
         loop {
             if dir.join(".manna").is_dir() {
@@ -3173,7 +3201,7 @@ fn cmd_dream(
 }
 
 fn cmd_lint(json: bool) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -3186,7 +3214,7 @@ fn cmd_lint(json: bool) -> ! {
     let mut findings = lint_board(&issues);
     findings.extend(lint_prompt_files(&issues));
     findings.extend(
-        federation::lint(Path::new("."), &issues)
+        federation::lint(&board_root(), &issues)
             .into_iter()
             .map(|finding| LintFinding {
                 issue_id: finding.issue_id,
@@ -3194,7 +3222,7 @@ fn cmd_lint(json: bool) -> ! {
                 detail: finding.detail,
             }),
     );
-    match untracked_durable_paths(Path::new(".")) {
+    match untracked_durable_paths(&board_root()) {
         Ok(paths) => findings.extend(paths.into_iter().map(|path| LintFinding {
             issue_id: "board".to_string(),
             rule: "workflow_tracking".to_string(),
@@ -3211,7 +3239,7 @@ fn cmd_lint(json: bool) -> ! {
     }
     if let Some(config) = workflow.as_ref() {
         findings.extend(lint_strict_workflow(&issues, config));
-        match handoff_presentation_drift(Path::new("."), &issues) {
+        match handoff_presentation_drift(&board_root(), &issues) {
             Ok(drift) => findings.extend(drift.into_iter().map(|finding| LintFinding {
                 issue_id: finding.issue_id.unwrap_or_else(|| "board".to_string()),
                 rule: finding.rule.to_string(),
@@ -3224,7 +3252,7 @@ fn cmd_lint(json: bool) -> ! {
             }),
         }
         findings.extend(
-            check_workflow_sprawl(Path::new("."), &issues, config)
+            check_workflow_sprawl(&board_root(), &issues, config)
                 .into_iter()
                 .map(|finding| LintFinding {
                     issue_id: finding.issue_id.unwrap_or_else(|| "board".to_string()),
@@ -3233,7 +3261,7 @@ fn cmd_lint(json: bool) -> ! {
                 }),
         );
         findings.extend(
-            find_orphan_handoffs(Path::new("."), &issues)
+            find_orphan_handoffs(&board_root(), &issues)
                 .into_iter()
                 .map(|(path, detail)| LintFinding {
                     issue_id: "board".to_string(),
@@ -3249,7 +3277,7 @@ fn cmd_lint(json: bool) -> ! {
 
 fn lint_strict_workflow(issues: &[Issue], config: &WorkflowConfig) -> Vec<LintFinding> {
     let mut findings = Vec::new();
-    if let Err(error) = validate_scaffold(Path::new("."), config) {
+    if let Err(error) = validate_scaffold(&board_root(), config) {
         findings.push(LintFinding {
             issue_id: "board".to_string(),
             rule: "workflow_scaffold".to_string(),
@@ -3280,7 +3308,7 @@ fn lint_strict_workflow(issues: &[Issue], config: &WorkflowConfig) -> Vec<LintFi
             continue;
         }
         let relative =
-            match canonical_handoff_path(Path::new("."), config, issue, issue.prompt.as_deref()) {
+            match canonical_handoff_path(&board_root(), config, issue, issue.prompt.as_deref()) {
                 Ok(path) => path,
                 Err(error) => {
                     findings.push(LintFinding {
@@ -3291,10 +3319,10 @@ fn lint_strict_workflow(issues: &[Issue], config: &WorkflowConfig) -> Vec<LintFi
                     continue;
                 }
             };
-        if !Path::new(".").join(&relative).is_file() {
+        if !board_root().join(&relative).is_file() {
             continue;
         }
-        if let Err(error) = validate_handoff(Path::new("."), config, issue) {
+        if let Err(error) = validate_handoff(&board_root(), config, issue) {
             findings.push(LintFinding {
                 issue_id: issue.id.clone(),
                 rule: "handoff_contract".to_string(),
@@ -3315,7 +3343,7 @@ fn lint_prompt_files(issues: &[Issue]) -> Vec<LintFinding> {
             continue;
         }
         if let Some(pointer) = prompt_pointer(issue) {
-            if !Path::new(&pointer).is_file() {
+            if !board_root().join(&pointer).is_file() {
                 findings.push(LintFinding {
                     issue_id: issue.id.clone(),
                     rule: "prompt_file".to_string(),
@@ -3333,6 +3361,7 @@ fn lint_prompt_files(issues: &[Issue]) -> Vec<LintFinding> {
 /// and the bound keeps reconcile fast on deep histories.
 fn collect_landed_trailers() -> Result<HashMap<String, Vec<String>>, String> {
     let out = std::process::Command::new("git")
+        .current_dir(board_root())
         .args(["log", "-z", "-n", "500", "--format=%H%n%B"])
         .stderr(std::process::Stdio::null())
         .output()
@@ -3551,11 +3580,14 @@ fn dead_claim_findings(rows: &[&Issue], peers: &[CoordPeer]) -> Vec<Finding> {
 /// the Claude memory directory derived from cwd (`/` -> `-`).
 fn doc_reference_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
-        PathBuf::from(".handoff"),
-        PathBuf::from(".dev"),
-        PathBuf::from(".zpc"),
+        board_root().join(".handoff"),
+        board_root().join(".dev"),
+        board_root().join(".zpc"),
     ];
-    if let (Ok(cwd), Ok(home)) = (std::env::current_dir(), std::env::var("HOME")) {
+    if let Ok(home) = std::env::var("HOME") {
+        let cwd = board_root()
+            .canonicalize()
+            .unwrap_or_else(|error| handle_manna_error(error.into()));
         let flat = cwd.to_string_lossy().replace('/', "-");
         dirs.push(
             Path::new(&home)
@@ -3683,9 +3715,9 @@ fn check_doc_references(issues: &[Issue]) -> Vec<Finding> {
 /// True when two paths name the same file: canonicalize both sides, falling
 /// back to a plain path compare when canonicalization fails.
 fn same_file(pointer: &str, file: &Path) -> bool {
-    match (Path::new(pointer).canonicalize(), file.canonicalize()) {
+    match (board_root().join(pointer).canonicalize(), file.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
-        _ => Path::new(pointer) == file,
+        _ => board_root().join(pointer) == file,
     }
 }
 
@@ -3704,7 +3736,7 @@ fn check_prompt_pairing_forward(issues: &[Issue]) -> Vec<Finding> {
             Some(p) => p,
             None => continue,
         };
-        let path = Path::new(&pointer);
+        let path = board_root().join(&pointer);
         if !path.is_file() {
             continue;
         }
@@ -4111,11 +4143,11 @@ fn write_drift_file(findings: &[Finding]) -> Result<String, String> {
         &format!("generated_at: \"{}\"", report.generated_at),
         1,
     );
-    let path = Path::new(".manna").join("drift.yaml");
+    let path = board_root().join(".manna").join("drift.yaml");
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("refusing symlinked .manna/drift.yaml".to_string());
     }
-    let temp_path = Path::new(".manna").join(format!(
+    let temp_path = board_root().join(".manna").join(format!(
         ".drift.yaml.{}.{}.tmp",
         std::process::id(),
         Utc::now().timestamp_nanos_opt().unwrap_or_default()
@@ -4137,10 +4169,10 @@ fn write_drift_file(findings: &[Finding]) -> Result<String, String> {
         let _ = std::fs::remove_file(&temp_path);
         return Err(error.to_string());
     }
-    std::fs::File::open(".manna")
+    std::fs::File::open(board_root().join(".manna"))
         .and_then(|directory| directory.sync_all())
         .map_err(|error| error.to_string())?;
-    Ok(path.display().to_string())
+    Ok(".manna/drift.yaml".to_string())
 }
 
 /// Apply --fix for dead_claim and blocker_desync findings through the
@@ -4301,7 +4333,7 @@ fn cmd_reconcile(
     json: bool,
     only: &[String],
 ) -> ! {
-    let store = MannaStore::new(Path::new("."));
+    let store = MannaStore::new(&board_root());
 
     if !store.is_initialized() {
         output_error(
@@ -4334,7 +4366,7 @@ fn cmd_reconcile(
 
     // 6. federation integrity (strictly local; never resolves remote state)
     findings.extend(
-        federation::lint(Path::new("."), &issues)
+        federation::lint(&board_root(), &issues)
             .into_iter()
             .map(|finding| Finding {
                 kind: FindingKind::FederationIntegrity,
@@ -4353,9 +4385,9 @@ fn cmd_reconcile(
     if let Some(config) = workflow.as_ref() {
         findings.extend(check_prompt_pairing_reverse(
             &issues,
-            Path::new(&config.handoff_dir),
+            &board_root().join(&config.handoff_dir),
         ));
-        match handoff_presentation_drift(Path::new("."), &issues) {
+        match handoff_presentation_drift(&board_root(), &issues) {
             Ok(drift) => findings.extend(drift.into_iter().map(|finding| Finding {
                 kind: FindingKind::HandoffPresentation,
                 issue_id: finding.issue_id,
@@ -4373,9 +4405,9 @@ fn cmd_reconcile(
                 ),
             }),
         }
-        findings.extend(check_workflow_sprawl(Path::new("."), &issues, config));
+        findings.extend(check_workflow_sprawl(&board_root(), &issues, config));
         findings.extend(
-            find_orphan_handoffs(Path::new("."), &issues)
+            find_orphan_handoffs(&board_root(), &issues)
                 .into_iter()
                 .map(|(path, detail)| Finding {
                     kind: FindingKind::OrphanHandoff,
@@ -4390,7 +4422,7 @@ fn cmd_reconcile(
     } else {
         findings.extend(check_prompt_pairing_reverse(
             &issues,
-            &Path::new(".dev").join("session-prompts"),
+            &board_root().join(".dev/session-prompts"),
         ));
     }
 
