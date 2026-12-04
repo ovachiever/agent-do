@@ -78,7 +78,7 @@ from typing import Any
 from anthropic import Anthropic
 
 
-DEFAULT_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-opus-4-8")
+DEFAULT_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-opus-5-5")
 DEFAULT_MAX_TOKENS = int(os.environ.get("ANTHROPIC_MAX_TOKENS", "64000"))
 
 _client: Anthropic | None = None
@@ -154,7 +154,7 @@ manifest = {
     "description": "Canonical Python client for the Anthropic Messages API",
     "language": "python",
     "template_file": "template.py",
-    "default_model": "claude-opus-4-8",
+    "default_model": "claude-opus-5-5",
     "default_max_tokens": 64000,
     "features": [
         "Anthropic Python SDK",
@@ -164,7 +164,7 @@ manifest = {
     ],
     "source": "https://docs.claude.com/llms-full.txt",
     "context_source_id": "docs-claude-com-llms",
-    "context_query": "Anthropic API Opus 4.8 model docs",
+    "context_query": "Anthropic API Opus 5.5 model docs",
     "revision": 1,
     "created_at": now,
     "updated_at": now,

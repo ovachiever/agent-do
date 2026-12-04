@@ -14,14 +14,14 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
-from models import (
+from models import (  # noqa: E402
     apply_doctor_fixes,
     doctor_report,
     generation_params,
     load_config,
     parse_model_ref,
     resolve,
-)  # noqa: E402
+)
 
 
 def require(condition: bool, message: str) -> None:
@@ -199,7 +199,7 @@ def check_openrouter_and_google_generation(tmp: Path) -> None:
                         "chain": ["google/gemini-4-carbon"],
                         "generation": {"effort": "medium"},
                     },
-                    "deep": {"chain": ["anthropic/claude-opus-4-8"]},
+                    "deep": {"chain": ["anthropic/claude-opus-5-5"]},
                 },
                 "models": {
                     "openrouter/openai/gpt-6.1-terra": {

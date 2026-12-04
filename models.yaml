@@ -16,15 +16,15 @@ roles:
     chain:
       - openrouter/openai/gpt-6.1-terra
       - google/gemini-4-carbon
-      - anthropic/claude-sonnet-5
+      - anthropic/claude-sonnet-5-5
     env: AGENT_DO_MODEL_STEWARD_INTAKE
     generation:
       effort: medium
       thinking: adaptive
   steward_board:
     chain:
-      - anthropic/claude-opus-4-8
-      - openai/gpt-5.6-sol
+      - anthropic/claude-opus-5-5
+      - openrouter/openai/gpt-6.2-sol
       - google/gemini-4-carbon
     env: AGENT_DO_MODEL_STEWARD_BOARD
     generation:
@@ -33,17 +33,18 @@ roles:
   vision:
     chain:
       - google/gemini-4-neon
-      - anthropic/claude-sonnet-5
-      - openai/gpt-5.6-terra
+      - anthropic/claude-sonnet-5-5
+      - openrouter/openai/gpt-6.1-terra
+      - openai/gpt-6.1-terra
     env: AGENT_DO_MODEL_VISION
     generation:
       effort: high
       thinking: adaptive
   deep:
     chain:
-      - anthropic/claude-opus-4-8
-      - openai/gpt-5.6-sol
-      - anthropic/claude-sonnet-5
+      - anthropic/claude-opus-5-5
+      - openrouter/openai/gpt-6.2-sol
+      - anthropic/claude-sonnet-5-5
     env: AGENT_DO_MODEL_DEEP
     generation:
       effort: max
@@ -51,13 +52,201 @@ roles:
   corpus_audit:
     chain:
       - google/gemini-4-carbon
+      - anthropic/claude-sonnet-5-5
     env: AGENT_DO_MODEL_CORPUS_AUDIT
     generation:
       effort: medium
+      thinking: adaptive
 
-# Capability records below were read from Anthropic's complete /v1/models
-# response on 2026-07-20. `agent-do models doctor` refreshes and verifies them.
+# Capability records below were verified against Anthropic /v1/models,
+# OpenRouter /api/v1/models, and Google /v1beta/models on 2026-12-03.
+# `agent-do models doctor` refreshes and verifies them.
 models:
+  anthropic/claude-opus-5-5:
+    # Read from GET https://api.anthropic.com/v1/models/claude-opus-5-5 on 2026-12-03.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      batch: {supported: true}
+      citations: {supported: true}
+      code_execution: {supported: true}
+      context_management:
+        supported: true
+        clear_tool_uses_20250919: {supported: true}
+        clear_thinking_20251015: {supported: true}
+        compact_20260112: {supported: true}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: true}
+        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      server_tools:
+        supported: true
+        code_execution: {supported: true}
+        web_search: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          enabled: {supported: false}
+          adaptive: {supported: true}
+          disabled: {supported: false}
+          between_tools: {supported: false}
+  anthropic/claude-sonnet-5-5:
+    # Read from GET https://api.anthropic.com/v1/models/claude-sonnet-5-5 on 2026-12-03.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      batch: {supported: true}
+      citations: {supported: true}
+      code_execution: {supported: true}
+      context_management:
+        supported: true
+        clear_tool_uses_20250919: {supported: true}
+        clear_thinking_20251015: {supported: true}
+        compact_20260112: {supported: true}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: true}
+        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      server_tools:
+        supported: true
+        code_execution: {supported: true}
+        web_search: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          enabled: {supported: false}
+          adaptive: {supported: true}
+          disabled: {supported: false}
+          between_tools: {supported: true}
+  anthropic/claude-fable-5-2:
+    # Read from GET https://api.anthropic.com/v1/models/claude-fable-5-2 on 2026-12-03.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      batch: {supported: true}
+      citations: {supported: true}
+      code_execution: {supported: true}
+      context_management:
+        supported: true
+        clear_tool_uses_20250919: {supported: true}
+        clear_thinking_20251015: {supported: true}
+        compact_20260112: {supported: true}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: true}
+        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      server_tools:
+        supported: true
+        code_execution: {supported: true}
+        web_search: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          enabled: {supported: false}
+          adaptive: {supported: true}
+          disabled: {supported: false}
+          between_tools: {supported: false}
+  anthropic/claude-haiku-5-5:
+    # Read from GET https://api.anthropic.com/v1/models/claude-haiku-5-5 on 2026-12-03.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      batch: {supported: true}
+      citations: {supported: true}
+      code_execution: {supported: true}
+      context_management:
+        supported: true
+        clear_tool_uses_20250919: {supported: true}
+        clear_thinking_20251015: {supported: true}
+        compact_20260112: {supported: true}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: true}
+        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      server_tools:
+        supported: true
+        code_execution: {supported: true}
+        web_search: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          enabled: {supported: false}
+          adaptive: {supported: true}
+          disabled: {supported: true}
+          between_tools: {supported: true}
+  anthropic/claude-opus-4-6:
+    # Read from GET https://api.anthropic.com/v1/models/claude-opus-4-6 on 2026-12-03.
+    provider: anthropic
+    endpoint: messages
+    modalities: [text, image, pdf]
+    max_input_tokens: 1000000
+    max_tokens: 128000
+    capabilities:
+      batch: {supported: true}
+      citations: {supported: true}
+      code_execution: {supported: true}
+      context_management:
+        supported: true
+        clear_tool_uses_20250919: {supported: true}
+        clear_thinking_20251015: {supported: true}
+        compact_20260112: {supported: true}
+      effort:
+        supported: true
+        low: {supported: true}
+        medium: {supported: true}
+        high: {supported: true}
+        xhigh: {supported: false}
+        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      server_tools:
+        supported: true
+        code_execution: {supported: true}
+        web_search: {supported: true}
+      structured_outputs: {supported: true}
+      thinking:
+        supported: true
+        types:
+          enabled: {supported: true}
+          adaptive: {supported: true}
+          disabled: {supported: true}
+          between_tools: {supported: false}
   anthropic/claude-fable-5-1:
     # Read from GET /v1/models/claude-fable-5-1 on 2026-09-24.
     provider: anthropic
@@ -141,6 +330,97 @@ models:
           adaptive: {supported: false}
           enabled: {supported: true}
       effort: {supported: false}
+  openrouter/openai/gpt-6.2-astra:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  openrouter/openai/gpt-6.2-sol:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  openrouter/openai/gpt-6.1-sol:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  openrouter/openai/gpt-6.1-terra:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  openrouter/openai/gpt-6-astra:
+    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
+    provider: openrouter
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+  openai/gpt-6.2-sol:
+    provider: openai
+    endpoint: responses
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+    docs: https://developers.openai.com/api/docs/models/gpt-6.2-sol
+  openai/gpt-6.1-terra:
+    provider: openai
+    endpoint: responses
+    modalities: [text, image]
+    max_input_tokens: 1050000
+    max_tokens: 128000
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort:
+        supported: true
+        values: [none, low, medium, high, xhigh, max]
+    docs: https://developers.openai.com/api/docs/models/gpt-6.1-terra
   openai/gpt-5.6-sol:
     provider: openai
     endpoint: responses
@@ -180,35 +460,8 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
     docs: https://developers.openai.com/api/docs/models/gpt-5.6-luna
-  openrouter/openai/gpt-6.1-terra:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-11-30.
-    provider: openrouter
-    endpoint: chat.completions
-    modalities: [text, image]
-    max_input_tokens: 1050000
-    max_tokens: 128000
-    capabilities:
-      structured_outputs: {supported: true}
-      image_input: {supported: true}
-      reasoning_effort:
-        supported: true
-        values: [none, low, medium, high, xhigh, max]
-  google/gemini-4-carbon:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon on 2026-12-01.
-    provider: google
-    endpoint: generateContent
-    modalities: [text, image, pdf]
-    max_input_tokens: 1048576
-    max_tokens: 65536
-    capabilities:
-      structured_outputs: {supported: true}
-      image_input: {supported: true}
-      pdf_input: {supported: true}
-      thinking_level:
-        supported: true
-        values: [low, medium, high, xhigh]
   google/gemini-4-neon:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon on 2026-11-30.
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon on 2026-12-03.
     provider: google
     endpoint: generateContent
     modalities: [text, image, pdf]
@@ -221,8 +474,22 @@ models:
       thinking_level:
         supported: true
         values: [low, medium, high, xhigh]
-  google/gemini-3.5-flash-lite:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite on 2026-11-30.
+  google/gemini-4-carbon:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon on 2026-12-03.
+    provider: google
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 32768
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high, xhigh]
+  google/gemini-4-hydrogen:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen on 2026-12-03.
     provider: google
     endpoint: generateContent
     modalities: [text, image, pdf]
@@ -232,30 +499,34 @@ models:
       structured_outputs: {supported: true}
       image_input: {supported: true}
       pdf_input: {supported: true}
-  anthropic/claude-haiku-5-5:
-    # Read from GET /v1/models/claude-haiku-5-5 on 2026-11-30.
-    provider: anthropic
-    endpoint: messages
+      thinking_level:
+        supported: true
+        values: [low, medium, high, xhigh]
+  google/gemini-3.8-flash:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash on 2026-12-03.
+    provider: google
+    endpoint: generateContent
     modalities: [text, image, pdf]
-    max_input_tokens: 1000000
-    max_tokens: 128000
+    max_input_tokens: 1048576
+    max_tokens: 65536
     capabilities:
+      structured_outputs: {supported: true}
       image_input: {supported: true}
       pdf_input: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high]
+  google/gemini-3.5-flash-lite:
+    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite on 2026-12-03.
+    provider: google
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    capabilities:
       structured_outputs: {supported: true}
-      thinking:
-        supported: true
-        types:
-          adaptive: {supported: true}
-          disabled: {supported: true}
-          enabled: {supported: false}
-      effort:
-        supported: true
-        low: {supported: true}
-        medium: {supported: true}
-        high: {supported: true}
-        xhigh: {supported: true}
-        max: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
 
 # Published ceilings that are not per-model: API page limits, quotas, caps.
 # Read them with `agent-do harness quantity lookup <provider>.<subject>.<name>`
