@@ -254,6 +254,8 @@ def test_design_first_and_driver_signals() -> None:
             f"directive not detected: {text!r}",
         )
     not_directives = [
+        "Measure VAX/VAC rows first, then implement prefix rule",
+        "Step 1: query read-only VAX/VAC rows; Step 2: implement the prefix rule in order-status.ts and catalog-categories.ts.",
         # A ticket describing the rule, in quotes or code, is not giving it.
         'Tickets whose text says "design first / do not build yet" get `readiness: needs_spec`.',
         "Mark such rows `needs_spec` and raise a finding.",
@@ -469,6 +471,18 @@ def test_prompts_are_project_agnostic() -> None:
     )
     for prompt in (steward.intake_instructions(intents), steward.board_instructions()):
         lower = prompt.lower()
+        for phrase in (
+            "agent-do", "Holy Ghostty", "[Launch Wave 1]", "up to N",
+            "Git worktrees", "local tracked source files ONLY", "Supabase, Postgres",
+            "cloud storage", "webhooks/queues", "rate-limited APIs", "LLM/vision",
+            "work_kind: live_run", "live_surfaces", "paid_llm_batch", ".dev/",
+            "read-only data", "readiness: ready", "park_as_dream", "human",
+            "1-hop", "# Tracked Files", "packages/*/src/index.ts", "mod.rs", "lib.rs",
+            "workspaces.ts", "routes.ts", "nav.ts", "Project Reality Header",
+            "handoff_slot", "recent_commits", "recent_closed", "project_memory",
+        ):
+            require(phrase in prompt, f"missing execution/context law: {phrase}")
+        require("\u2014" not in prompt, "prompt must contain zero em-dashes")
         for term in BANNED_PROJECT_JARGON:
             require(term not in lower, f"jargon {term!r} leaked into a system prompt")
     schema = steward.intake_schema(steward.intent_names(intents))
@@ -1331,7 +1345,149 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
         )
 
 
+def test_ripple_surfaces_stay_in_the_named_feature_slice() -> None:
+    files = [
+        "packages/domain/src/index.ts", "packages/domain/src/existing.ts",
+        "packages/other/src/index.ts", "packages/core/src/lib.rs",
+        "packages/core/src/orders/mod.rs", "packages/core/src/orders/existing.rs",
+        "apps/web/src/workspaces.ts", "apps/web/src/routes.ts", "apps/web/src/nav.ts",
+        "apps/web/src/orders/page.tsx", "apps/admin/src/workspaces.ts",
+    ]
+    index = steward.RepoIndex.from_files(files)
+    require(steward.infer_shared_surfaces(
+        ["packages/domain/src/orders.ts"], index, "Add a new exported domain module"
+    ) == ["packages/domain/src/index.ts"], "new export must reserve its own barrel")
+    require(steward.infer_shared_surfaces(
+        ["packages/core/src/orders/new.rs"], index, "Add a new exported domain module"
+    ) == ["packages/core/src/lib.rs", "packages/core/src/orders/mod.rs"],
+        "Rust module must reserve the containing module indexes")
+    require(set(steward.infer_shared_surfaces(
+        ["apps/web/src/orders/page.tsx"], index, "Register the top-level orders workspace"
+    )) == {"apps/web/src/workspaces.ts", "apps/web/src/routes.ts", "apps/web/src/nav.ts"},
+        "workspace registration must reserve only this app's registries")
+    for path, text in (
+        ("packages/domain/src/existing.ts", "Fix the exported domain module"),
+        ("packages/domain/src/internal.ts", "Add a private helper"),
+        ("apps/web/src/orders/page.tsx", "Fix a label in the existing workspace"),
+    ):
+        require(steward.infer_shared_surfaces([path], index, text) == [],
+                "ordinary edits must not contend on unrelated registries")
+
+
+def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        (root / ".manna").mkdir()
+        (root / ".zpc/memory").mkdir(parents=True)
+        (root / "AGENTS.md").write_text("\n".join("Architecture " + "x" * 90 for _ in range(100)))
+        (root / "CLAUDE.md").write_text("fallback architecture")
+        order = [f"mn-{i:06d}" for i in range(35)]
+        (root / ".manna/handoff-order.yaml").write_text(yaml.safe_dump({"version": 1, "items": order}))
+        decisions = [{"id": f"dec-{i:06d}", "date": f"2026-11-{i + 1:02d}",
+                      "decision": "Architecture", "chosen": "x" * 900} for i in range(25)]
+        decisions += [{"retracts": "dec-000024", "takeaway": "withdrawn"},
+                      {"id": "inactive", "active": False}, {"id": "superseded", "status": "superseded"}]
+        positions = [{"id": "pos-active", "ts": "2026-11-30T00:00:00Z", "verdict": "keep", "falsifier": "proof"},
+                     {"id": "pos-withdrawn", "verdict": "withdrawn"}]
+        for name, rows in (("decisions", decisions), ("positions", positions)):
+            (root / f".zpc/memory/{name}.jsonl").write_text(
+                "\n".join(json.dumps(row) for row in rows) + "\nnot json\n[]\n"
+            )
+        for args in (("init", "-q"), ("add", "AGENTS.md"),
+                     ("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "Shipped prefix rule")):
+            subprocess.run(["git", *args], cwd=root, capture_output=True, check=True)
+        closed = [{"id": f"closed-{i:02d}", "title": "Shipped", "status": "done",
+                   "type": "track" if i % 2 else "item", "updated_at": f"2026-11-{i + 1:02d}T00:00:00Z"}
+                  for i in range(25)]
+        row = {"id": order[32], "title": "Prefix fix", "created_at": "2026-11-29T00:00:00Z",
+               "updated_at": "2026-11-30T01:00:00+01:00", "live_surfaces": ["staging_db"]}
+        issues = closed + [row]
+        before_hashes = (steward.board_state_hash(issues), steward.item_content_hash(row))
+        sources = {p: p.read_bytes() for p in root.rglob("*") if p.is_file() and ".git" not in p.parts}
+        reality = steward.ProjectRealityContext.build(root, issues, now="2026-12-01T00:00:00Z")
+        header = reality.header
+        brief = header["repo_brief"]
+        require(brief["source"] == "AGENTS.md" and brief["truncated"]
+                and len(brief["excerpt"]) <= 3000 and len(brief["excerpt"].splitlines()) <= 80,
+                "architecture excerpt must respect both bounds")
+        require(header["handoff_order"]["total"] == 35
+                and len(header["handoff_order"]["slots"]) == 30, "bounded Lead priority excerpt")
+        record = steward.compact_record(row, None, {}, reality)
+        require(record["handoff_slot"] == 33 and record["created_at"] == row["created_at"]
+                and record["updated_at"] == row["updated_at"]
+                and record["created_age_seconds"] == 172800 and record["updated_age_seconds"] == 86400
+                and record["live_surfaces"] == ["staging_db"], "complete per-ticket temporal signals")
+        require("Shipped prefix rule" in header["recent_commits"][0], "actual recent git history")
+        require(header["recent_closed"]["total"] == 25
+                and len(header["recent_closed"]["items"]) == 20
+                and header["recent_closed"]["items"][0]["id"] == "closed-24", "recent closures sorted and bounded")
+        memory = header["project_memory"]
+        require(memory["decisions"]["active_total"] == 24
+                and len(memory["decisions"]["items"]) == 20
+                and memory["decisions"]["items"][0]["id"] == "dec-000023"
+                and "truncated" in memory["decisions"]["items"][0]["chosen"], "active recent decisions bounded")
+        require([r["id"] for r in memory["positions"]["items"]] == ["pos-active"], "withdrawn positions excluded")
+        require(before_hashes == (steward.board_state_hash(issues), steward.item_content_hash(row)), "context must not change hash contracts")
+        require(all(p.read_bytes() == body for p, body in sources.items()), "context must not mutate sources")
+        require(reality == steward.ProjectRealityContext.build(root, issues, now=header["as_of"]), "fixed snapshot is deterministic")
+
+
+def test_project_reality_context_degrades_without_optional_sources() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        reality = steward.ProjectRealityContext.build(root, [], now="2026-12-01T00:00:00Z")
+        require(reality.handoff_slots == {} and reality.header["repo_brief"] == {}
+                and reality.header["recent_commits"] == [] and list(root.iterdir()) == [],
+                "bare directory must stay empty and degrade cleanly")
+        signals = reality.ticket_signals({"id": "unknown", "created_at": "bad"})
+        require(signals["handoff_slot"] is None and signals["created_age_seconds"] is None
+                and signals["updated_at"] is None, "missing/invalid temporal data remains unknown")
+        (root / "CLAUDE.md").write_text("Architecture fallback")
+        (root / ".manna").mkdir()
+        (root / ".manna/handoff-order.yaml").write_text("items: [broken")
+        (root / ".zpc").mkdir()
+        (root / ".zpc/positions.jsonl").write_text('{"id":"direct","verdict":"keep"}\n')
+        with mock.patch.object(steward.subprocess, "run", side_effect=FileNotFoundError):
+            fallback = steward.ProjectRealityContext.build(root, [])
+        require(fallback.header["repo_brief"]["source"] == "CLAUDE.md"
+                and fallback.handoff_slots == {} and fallback.header["recent_commits"] == []
+                and fallback.header["project_memory"]["positions"]["items"][0]["id"] == "direct",
+                "malformed optional files and absent git must not prevent remaining context")
+
+
+def test_project_reality_reaches_intake_and_board_payloads() -> None:
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        row = {"id": "mn-000001", "title": "Prefix fix", "description": "Measure VAX/VAC rows first, then implement prefix rule",
+               "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-30T00:00:00Z"}
+        catalog = steward.empty_catalog()
+        catalog["items"][row["id"]] = {"content_hash": steward.item_content_hash(row),
+                                      "footprint": {"live_surfaces": ["staging_db"]}}
+        ctx = steward.IntakeContext.build(root, [row], catalog)
+        calls = []
+
+        def llm(role, messages, **kwargs):
+            calls.append((role, json.loads(messages[1]["content"])))
+            return SimpleNamespace(text=json.dumps({"work_kind": "build", "readiness": "ready"}), provider="test", model="test")
+
+        with mock.patch("ai_router.llm_call", side_effect=llm), mock.patch("ai_router.ai_max_tokens", return_value=1000):
+            entry = steward.intake_item(row, ctx)
+            steward.review_board(root, [row], catalog, ctx.reality)
+        require(entry["readiness"] == "ready" and entry["work_kind"] == "build"
+                and entry["findings"] == [], "empirical precheck must not force needs_spec")
+        for role, payload in calls:
+            require(payload["project_reality"] == ctx.reality.header, "both calls need the Project Reality Header")
+            ticket = payload["ticket"] if role == "steward_intake" else payload["tickets"][0]
+            require(ticket["created_at"] == row["created_at"] and ticket["updated_at"] == row["updated_at"]
+                    and ticket["handoff_slot"] is None and ticket["live_surfaces"] == ["staging_db"],
+                    "timestamps, slot and fresh live surfaces must reach both prompts")
+
+
 def main() -> None:
+    test_ripple_surfaces_stay_in_the_named_feature_slice()
+    test_project_reality_context_extracts_bounded_read_only_evidence()
+    test_project_reality_context_degrades_without_optional_sources()
+    test_project_reality_reaches_intake_and_board_payloads()
     test_shared_surfaces_inference()
     test_route_paths_preserve_balanced_internal_segments()
     test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives()
