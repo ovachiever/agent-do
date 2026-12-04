@@ -77,6 +77,92 @@ pub fn resolve_board_root(cwd: &Path) -> Result<PathBuf> {
     Ok(start)
 }
 
+/// Durable floors for one board campaign. The assignments cover the planned
+/// cohort, not just its first claimant, so completion may safely clear blockers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaveStamp {
+    pub wave: usize,
+    pub campaign_epoch: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaveHistory {
+    pub campaign_epoch: u64,
+    pub closed: bool,
+    pub assignments: std::collections::BTreeMap<String, WaveStamp>,
+}
+
+impl Default for WaveHistory {
+    fn default() -> Self {
+        Self {
+            campaign_epoch: 1,
+            closed: false,
+            assignments: Default::default(),
+        }
+    }
+}
+
+impl WaveHistory {
+    pub fn load(root: &Path) -> Result<Self> {
+        let path = root.join(".manna/waves.json");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(MannaError::MutationRejected(
+                    "waves.json must be a regular file".into(),
+                ));
+            }
+        }
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let history: Self = serde_json::from_slice(&data)?;
+        if history.campaign_epoch == 0
+            || history.assignments.values().any(|s| {
+                s.wave == 0 || s.campaign_epoch == 0 || s.campaign_epoch > history.campaign_epoch
+            })
+        {
+            return Err(MannaError::MutationRejected("invalid wave history".into()));
+        }
+        Ok(history)
+    }
+
+    /// A close marker is written before its row transaction. If interrupted,
+    /// a still-open stamped member keeps that epoch alive on replay.
+    pub fn for_issues(mut self, issues: &[Issue]) -> Self {
+        let open: Vec<_> = issues
+            .iter()
+            .filter(|i| {
+                i.issue_type == crate::issue::IssueType::Item && i.status != IssueStatus::Done
+            })
+            .collect();
+        if self.closed
+            && !open.is_empty()
+            && !open.iter().any(|i| {
+                self.assignments
+                    .get(&i.id)
+                    .is_some_and(|s| s.campaign_epoch == self.campaign_epoch)
+            })
+        {
+            self.campaign_epoch += 1;
+            self.closed = false;
+        }
+        self
+    }
+
+    fn save(&self, root: &Path) -> Result<()> {
+        crate::workflow::atomic_write(
+            &root.join(".manna/waves.json"),
+            &serde_json::to_vec_pretty(self)?,
+            true,
+        )
+        .map_err(MannaError::MutationRejected)
+    }
+}
+
 /// Manna storage backed by JSONL files.
 ///
 /// All writes acquire exclusive file locks to prevent corruption
@@ -409,6 +495,15 @@ impl MannaStore {
     }
 
     fn write_issues_locked(&self, issues: &[Issue]) -> Result<()> {
+        let mut history = WaveHistory::load(&self.base_dir)?;
+        if !history.assignments.is_empty()
+            && !issues.iter().any(|i| {
+                i.issue_type == crate::issue::IssueType::Item && i.status != IssueStatus::Done
+            })
+        {
+            history.closed = true;
+            history.save(&self.base_dir)?;
+        }
         let path = self.issues_path();
         let mut nonce = [0_u8; 16];
         OsRng.fill_bytes(&mut nonce);
@@ -494,8 +589,53 @@ impl MannaStore {
         if self.board_is_strict()? {
             Self::validate_strict_row_shapes(&issues)?;
         }
+        if updated.status == IssueStatus::InProgress
+            && snapshot
+                .iter()
+                .any(|i| i.id == updated.id && i.status != IssueStatus::InProgress)
+        {
+            self.stamp_campaign_locked(&snapshot)?;
+        }
         self.write_issues_locked(&issues)?;
         Ok(updated)
+    }
+
+    /// Uses the same planner as state/plan, under the lifecycle lock, before
+    /// any claimant's live footprint changes availability. Sidecar-first is
+    /// conservative on interruption: a retry retains the same wave floors.
+    fn stamp_campaign_locked(&self, issues: &[Issue]) -> Result<()> {
+        let mut history = WaveHistory::load(&self.base_dir)?.for_issues(issues);
+        let root = self.base_dir.canonicalize()?;
+        let plan = crate::state::wave_assignment_plan(&root, issues)
+            .map_err(MannaError::MutationRejected)?;
+        for wave in plan["waves"].as_array().into_iter().flatten() {
+            let number = wave["number"].as_u64().unwrap() as usize;
+            for section in crate::plan::SECTIONS {
+                for row in wave[section].as_array().into_iter().flatten() {
+                    if row["board_root"].as_str() != root.to_str() {
+                        continue;
+                    }
+                    let id = row["id"].as_str().unwrap();
+                    let stamp = history
+                        .assignments
+                        .entry(id.to_string())
+                        .or_insert(WaveStamp {
+                            wave: number,
+                            campaign_epoch: history.campaign_epoch,
+                        });
+                    if stamp.campaign_epoch != history.campaign_epoch {
+                        *stamp = WaveStamp {
+                            wave: number,
+                            campaign_epoch: history.campaign_epoch,
+                        };
+                    } else {
+                        stamp.wave = stamp.wave.max(number);
+                    }
+                }
+            }
+        }
+        history.closed = false;
+        history.save(&self.base_dir)
     }
 
     /// Claim an issue under one board lock. The row is reloaded only after
@@ -506,17 +646,26 @@ impl MannaStore {
 
     /// Persist the exact prospective claim before publishing its board row.
     /// The callback compares a recovery claim; it never releases another owner.
-    pub fn claim_issue_prepared<F>(&self, id: &str, session: &SessionIdentity, prepare: F) -> Result<Issue>
-    where F: FnOnce(&Issue, &Issue, &[Issue]) -> std::result::Result<(), String> {
+    pub fn claim_issue_prepared<F>(
+        &self,
+        id: &str,
+        session: &SessionIdentity,
+        prepare: F,
+    ) -> Result<Issue>
+    where
+        F: FnOnce(&Issue, &Issue, &[Issue]) -> std::result::Result<(), String>,
+    {
         self.mutate_issue_locked(id, |issue, issues| {
             let before = issue.clone();
-            if issue.status == IssueStatus::Open { issue.claim(session)?; }
-            else if issue.status == IssueStatus::Blocked {
+            if issue.status == IssueStatus::Open {
+                issue.claim(session)?;
+            } else if issue.status == IssueStatus::Blocked {
                 return Err("work_waiting: prerequisites keep this item blocked".into());
-            }
-            else {
+            } else {
                 issue.require_owner(session)?;
-                if issue.status != IssueStatus::InProgress { return Err("claim is not in progress".into()); }
+                if issue.status != IssueStatus::InProgress {
+                    return Err("claim is not in progress".into());
+                }
             }
             prepare(&before, issue, issues)
         })
@@ -742,6 +891,7 @@ impl MannaStore {
         }
         transition(&mut issue).map_err(MannaError::MutationRejected)?;
         issue.validate().map_err(MannaError::MutationRejected)?;
+        self.stamp_campaign_locked(&issues)?;
         issues[index] = issue.clone();
 
         let mut released = Vec::new();

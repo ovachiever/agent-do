@@ -664,6 +664,7 @@ def signature_paths(root: Path, gitdir: Path | None, include_coord: bool = True)
         board_dir / "managed.json",
         board_dir / "lifecycle.jsonl",
         board_dir / "managed-intent.json",
+        board_dir / "waves.json",
     ]
     if gitdir:
         paths.extend([gitdir / "HEAD", gitdir / "index", gitdir / "logs" / "HEAD"])

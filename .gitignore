@@ -67,3 +67,4 @@ tools/agent-manna/.manna/
 !.manna/handoff-order.yaml
 !.manna/federation.yaml
 !.manna/steward.json
+!.manna/waves.json

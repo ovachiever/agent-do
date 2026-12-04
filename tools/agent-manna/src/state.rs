@@ -1181,9 +1181,16 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
     let steward_catalog = crate::steward::load_catalog(root);
     let staffing_cache =
         crate::staffing::StaffingClassificationCache::from_catalog(steward_catalog.catalog());
-    let steward_snapshot =
-        crate::steward::resolve_steward_snapshot_from(&steward_catalog, issues);
-    let responsibility = crate::responsibility::directory(root, issues, if peers.is_empty() { None } else { Some(&peers) }, coord.get("drops").and_then(Value::as_array).map(Vec::as_slice));
+    let steward_snapshot = crate::steward::resolve_steward_snapshot_from(&steward_catalog, issues);
+    let responsibility = crate::responsibility::directory(
+        root,
+        issues,
+        if peers.is_empty() { None } else { Some(&peers) },
+        coord
+            .get("drops")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+    );
     let mut rows = Vec::new();
     for issue in issues {
         let blockers: Vec<Value> = issue
@@ -1237,12 +1244,9 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         });
         let mut row = public_issue(issue)?;
         let claimable_track = is_paired(issue) && !dispatch_waits && blockers.is_empty();
-        if let Some(dispatch) = staffing.resolve_issue_cached(
-            issue,
-            decision,
-            claimable_track,
-            Some(&staffing_cache),
-        ) {
+        if let Some(dispatch) =
+            staffing.resolve_issue_cached(issue, decision, claimable_track, Some(&staffing_cache))
+        {
             row.insert(
                 "dispatch_resolved".to_string(),
                 serde_json::to_value(dispatch)
@@ -1250,8 +1254,15 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
             );
         }
         row.insert("reports".into(), crate::reports::summary(&reports, issue));
-        row.insert("responsibility".into(), responsibility["work"][&issue.id].as_object()
-            .map(|v| Value::Object(v.clone())).unwrap_or_else(|| json!({"status": "unavailable", "reason": responsibility["reason"]})));
+        row.insert(
+            "responsibility".into(),
+            responsibility["work"][&issue.id]
+                .as_object()
+                .map(|v| Value::Object(v.clone()))
+                .unwrap_or_else(
+                    || json!({"status": "unavailable", "reason": responsibility["reason"]}),
+                ),
+        );
         row.insert(
             "managed".to_string(),
             managed_rows
@@ -1546,6 +1557,12 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
         "steward": steward_snapshot.to_value(),
         "all": all,
     });
+    state["wave_history"] = serde_json::to_value(
+        crate::store::WaveHistory::load(root)
+            .map_err(|e| e.to_string())?
+            .for_issues(issues),
+    )
+    .map_err(|e| e.to_string())?;
     state["dispatch_plan"] = crate::plan::derive(std::slice::from_ref(&state));
     Ok(state)
 }
@@ -1581,10 +1598,125 @@ pub fn derive_linked_state(
         }
         states.push(state);
     }
+    // Resolved dependency boards are graph inputs even when a caller did not
+    // explicitly request an additional linked board. Never resolve by bare ID.
+    while let Some(root) = next_dependency_root(&states) {
+        let mut linked_options = options.clone();
+        linked_options.coord_file = None;
+        let linked = derive_board_state(&root, &linked_options)?;
+        check_dependency_identity(&states, &linked)?;
+        states.push(linked);
+    }
     let plan = crate::plan::derive(&states);
     let mut state = states.remove(0);
     state["dispatch_plan"] = plan;
     Ok(state)
+}
+
+/// The lifecycle writer owns the board lock. Only read scheduling inputs here:
+/// reports and other full-state consumers acquire that lock independently.
+pub(crate) fn wave_assignment_plan(root: &Path, issues: &[Issue]) -> Result<Value, String> {
+    let mut states = vec![wave_assignment_state(root, issues)?];
+    while let Some(root) = next_dependency_root(&states) {
+        let issues = MannaStore::new(&root)
+            .load_issues_strict()
+            .map_err(|e| e.to_string())?;
+        let linked = wave_assignment_state(&root, &issues)?;
+        check_dependency_identity(&states, &linked)?;
+        states.push(linked);
+    }
+    Ok(crate::plan::derive(&states))
+}
+
+fn next_dependency_root(states: &[Value]) -> Option<PathBuf> {
+    states
+        .iter()
+        .flat_map(|s| {
+            s["federation"]["relations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+        })
+        .filter(|r| r["kind"] == "depends_on" && r["resolution"]["state"] == "resolved")
+        .filter_map(|r| r["resolution"]["board_root"].as_str())
+        .find(|root| !states.iter().any(|s| s["root"].as_str() == Some(root)))
+        .map(PathBuf::from)
+}
+
+fn check_dependency_identity(states: &[Value], linked: &Value) -> Result<(), String> {
+    if !linked["board"]["board_id"].is_string()
+        || states
+            .iter()
+            .any(|s| s["board"]["board_id"] == linked["board"]["board_id"])
+    {
+        return Err("ambiguous or missing dependency board identity".into());
+    }
+    for relation in states.iter().flat_map(|s| {
+        s["federation"]["relations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+    }) {
+        if relation["resolution"]["board_root"] == linked["root"]
+            && relation["kind"] == "depends_on"
+        {
+            let prefix = format!("manna://{}/", linked["board"]["board_id"].as_str().unwrap());
+            if !relation["to"]
+                .as_str()
+                .is_some_and(|uri| uri.starts_with(&prefix))
+            {
+                return Err("dependency board identity changed during planning".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wave_assignment_state(root: &Path, issues: &[Issue]) -> Result<Value, String> {
+    let order = yaml_object(&root.join(".manna/handoff-order.yaml"));
+    let order = order
+        .get("items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (federation, relations) = federation_state(root, issues);
+    let catalog = crate::steward::load_catalog(root);
+    let steward = crate::steward::resolve_steward_snapshot_from(&catalog, issues);
+    let staffing_cache =
+        crate::staffing::StaffingClassificationCache::from_catalog(catalog.catalog());
+    let staffing = load_staffing_policy();
+    let markers: Vec<String> = DEFAULT_DECISION_MARKERS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut all = Vec::new();
+    for issue in issues {
+        let mut row = Value::Object(public_issue(issue)?);
+        row["kind"] = issue.issue_type.to_string().into();
+        row["order"] = order
+            .iter()
+            .position(|id| id == &issue.id)
+            .map(Value::from)
+            .unwrap_or(Value::Null);
+        let decision = issue.status != IssueStatus::Done && is_decision(&issue.title, &markers);
+        row["decision"] = decision.into();
+        if let Some(dispatch) =
+            staffing.resolve_issue_cached(issue, decision, false, Some(&staffing_cache))
+        {
+            row["dispatch_resolved"] = serde_json::to_value(dispatch).map_err(|e| e.to_string())?;
+        }
+        row["relations"] = json!(relations.get(&issue.id).cloned().unwrap_or_default());
+        if let Some(item) = steward.item_value(&issue.id) {
+            row["steward"] = item;
+        }
+        all.push(row);
+    }
+    Ok(
+        json!({"root": root, "board": {"board_id": federation["board_id"]},
+        "all": all, "steward": steward.to_value(), "federation": federation,
+        "coord": {"observed": true, "claims": []}, "peers": [],
+        "wave_history": crate::store::WaveHistory::load(root).map_err(|e| e.to_string())?.for_issues(issues)}),
+    )
 }
 
 pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, String> {
@@ -1618,8 +1750,8 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
         .get("is_repo")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let (trailers, peers, coord, drift, federation, relations, presentation, staffing) = thread::scope(
-        |scope| {
+    let (trailers, peers, coord, drift, federation, relations, presentation, staffing) =
+        thread::scope(|scope| {
             let trailer_job = scope.spawn(|| git_trailers(&root, is_repo));
             let presence_job = scope.spawn(|| {
                 if let Some(overlay) = coord_overlay(options) {
@@ -1663,8 +1795,7 @@ pub fn derive_board_state(root: &Path, options: &StateOptions) -> Result<Value, 
                 presentation,
                 staffing,
             )
-        },
-    );
+        });
     derive(DeriveInputs {
         root: &root,
         issues: &issues,

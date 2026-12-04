@@ -168,6 +168,182 @@ class DirectAdapterTests(unittest.TestCase):
             estate_lib.serve_lib.boards_index = original
 
 
+class DurableCampaignTests(unittest.TestCase):
+    """Execute the real core lifecycle and read its plan through the serve adapter."""
+
+    def setUp(self) -> None:
+        import steward
+
+        self.steward = steward
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "campaign"
+        make_board(self.root)
+        (self.root / ".manna/sessions.jsonl").write_text("")
+        (self.root / ".manna/board.yaml").write_text("version: 1\nworkflow: legacy\n")
+        self.core = REPO / "tools/agent-manna/target/release/manna-core"
+        self.assertTrue(self.core.is_file(), "build the release core before this suite")
+        self.overlay = Path(self.tmp.name) / "coord.json"
+        self.overlay.write_text(json.dumps({"peers": [], "coord": {"observed": True, "claims": []}}))
+        # Isolated transport fixture: no live Coord presence or app/session launch.
+        bindir = Path(self.tmp.name) / "bin"
+        bindir.mkdir()
+        adapter = bindir / "agent-do"
+        adapter.write_text("#!/bin/sh\nprintf '{\"success\":true}\\n'\n")
+        adapter.chmod(0o755)
+        self.env = {
+            **os.environ,
+            "PATH": str(bindir) + os.pathsep + os.environ["PATH"],
+            "MANNA_SESSION_ID": "wave-test-owner",
+            "MANNA_SESSION_TOKEN": "wave-test-proof-0123456789abcdef0123456789abcdef",
+            "AGENT_DO_HOME": str(Path(self.tmp.name) / "agent-home"),
+            "AGENT_DO_AI": "0",
+            "MANNA_STATE_COORD_FILE": str(self.overlay),
+            "MANNA_STATE_LIVE_DRIFT": "0",
+        }
+        self.items: list[dict] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def seed(self, specs: list[tuple[str, list[str], str, str]]) -> None:
+        fixture = json.loads((REPO / "tools/agent-manna/tests/fixtures/steward-catalog-v3.json").read_text())
+        template = fixture["items"]["mn-aaaaaa"]
+        self.items = []
+        catalog = {"schema": "steward-catalog/3", "items": {}}
+        for name, blockers, path, status in specs:
+            row = {
+                "id": name, "title": "Build " + name, "status": status,
+                "blocked_by": blockers, "type": "item",
+                "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+            }
+            self.items.append(row)
+            entry = json.loads(json.dumps(template))
+            entry.update(content_hash=self.steward.item_content_hash(row), display_title=row["title"])
+            entry["footprint"] = {"paths": [path], "shared_surfaces": [], "live_surfaces": []}
+            catalog["items"][name] = entry
+        (self.root / ".manna/issues.jsonl").write_text("".join(json.dumps(r) + "\n" for r in self.items))
+        (self.root / ".manna/steward.json").write_text(json.dumps(catalog))
+        (self.root / ".manna/handoff-order.yaml").write_text(yaml.safe_dump({"items": [r["id"] for r in self.items]}))
+
+    def command(self, *args: str) -> dict:
+        result = subprocess.run([str(self.core), *args], cwd=self.root, env=self.env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return yaml.safe_load(result.stdout)
+
+    def plan(self) -> dict:
+        result = self.command("state", "--json")
+        return result["dispatch_plan"]
+
+    def finish(self, issue: str) -> None:
+        self.command("claim", issue)
+        self.command("done", issue)
+
+    def test_dependency_chain_survives_real_completion_clearing_blockers(self) -> None:
+        self.seed([("mn-aaaaaa", [], "a", "open"),
+                   ("mn-bbbbbb", ["mn-aaaaaa"], "b", "blocked"),
+                   ("mn-cccccc", ["mn-bbbbbb"], "c", "blocked")])
+        self.assertEqual(self.plan()["summary"]["current_wave"], 1)
+        self.finish("mn-aaaaaa")
+        plan = self.plan()
+        self.assertEqual(plan["waves"][0]["completed"][0]["id"], "mn-aaaaaa")
+        self.assertEqual(plan["waves"][1]["launchable_builders"][0]["id"], "mn-bbbbbb")
+        self.assertEqual(plan["summary"]["current_wave"], 2)
+        self.assertEqual(plan["waves"][1]["launchable_builders"][0]["blocked_by"], [])
+        self.finish("mn-bbbbbb")
+        self.assertEqual(self.plan()["summary"]["current_wave"], 3)
+
+    def test_footprint_cohort_keeps_second_wave_after_first_closes(self) -> None:
+        self.seed([("mn-aaaaaa", [], "shared.rs", "open"),
+                   ("mn-bbbbbb", [], "shared.rs", "open")])
+        self.assertEqual(self.plan()["waves"][1]["launchable_builders"][0]["id"], "mn-bbbbbb")
+        self.finish("mn-aaaaaa")
+        plan = self.plan()
+        self.assertEqual(plan["waves"][0]["completed"][0]["id"], "mn-aaaaaa")
+        self.assertEqual(plan["waves"][1]["launchable_builders"][0]["id"], "mn-bbbbbb")
+        self.assertEqual(plan["summary"]["current_wave"], 2)
+        history = json.loads((self.root / ".manna/waves.json").read_text())
+        self.assertEqual(history["assignments"]["mn-bbbbbb"]["wave"], 2)
+        from unittest import mock
+        with mock.patch.dict(os.environ, self.env):
+            served = estate_lib.serve_lib.board_lib.derive(
+                self.root, coord=json.loads(self.overlay.read_text()))["dispatch_plan"]
+        self.assertEqual(served["waves"], plan["waves"])
+        self.assertEqual(served["summary"]["current_wave"], 2)
+
+    def test_ancient_done_history_does_not_inflate_waves(self) -> None:
+        self.seed([("mn-aaaaaa", [], "shared", "done"),
+                   ("mn-bbbbbb", [], "shared", "open")])
+        plan = self.plan()
+        self.assertEqual(plan["summary"]["current_wave"], 1)
+        self.assertEqual(len(plan["waves"]), 1)
+        self.assertEqual(plan["done_earlier"][0]["id"], "mn-aaaaaa")
+
+    def test_entire_campaign_closes_then_new_cohort_starts_at_one(self) -> None:
+        self.seed([("mn-aaaaaa", [], "shared", "open"),
+                   ("mn-bbbbbb", [], "shared", "open")])
+        self.finish("mn-aaaaaa")
+        self.finish("mn-bbbbbb")
+        self.assertIsNone(self.plan()["summary"]["current_wave"])
+        new_id = self.command("create", "Build the next campaign")["issue"]["id"]
+        plan = self.plan()
+        self.assertEqual(plan["summary"]["current_wave"], 1)
+        self.assertEqual(plan["waves"][0]["folded_verify_and_specs"][0]["id"], new_id)
+        self.assertEqual(len(plan["done_earlier"]), 2)
+        self.command("claim", new_id)
+        history = json.loads((self.root / ".manna/waves.json").read_text())
+        self.assertEqual(history["campaign_epoch"], 2)
+        self.assertEqual(history["assignments"][new_id], {"wave": 1, "campaign_epoch": 2})
+
+    def test_resolved_cross_board_ancestor_sets_claim_floor(self) -> None:
+        self.seed([("mn-aaaaaa", [], "a", "open")])
+        remote = Path(self.tmp.name) / "remote"
+        make_board(remote)
+        remote_id = "mb-" + "2" * 32
+        local_id = "mb-" + "1" * 32
+        remote_row = {**self.items[0], "id": "mn-bbbbbb", "status": "done"}
+        (remote / ".manna/issues.jsonl").write_text(json.dumps(remote_row) + "\n")
+        (remote / ".manna/sessions.jsonl").write_text("")
+        (remote / ".manna/federation.yaml").write_text(yaml.safe_dump({
+            "version": 1, "board_id": remote_id, "relations": []}, sort_keys=False))
+        (remote / ".manna/waves.json").write_text(json.dumps({
+            "campaign_epoch": 1, "closed": True,
+            "assignments": {"mn-bbbbbb": {"wave": 4, "campaign_epoch": 1}}}))
+        (self.root / ".manna/federation.yaml").write_text(yaml.safe_dump({
+            "version": 1, "board_id": local_id, "relations": [{
+                "from": "mn-aaaaaa", "kind": "depends_on", "to": f"manna://{remote_id}/mn-bbbbbb"}]}, sort_keys=False))
+        registry = Path(self.env["AGENT_DO_HOME"]) / "manna/serve/boards.json"
+        registry.parent.mkdir(parents=True)
+        registry.write_text(json.dumps({"version": 1, "boards": {
+            "remote": {"path": str(remote), "board_id": remote_id}}}))
+        plan = self.plan()
+        self.assertGreater(len(plan["waves"]), 4, json.dumps(self.command("state", "--json")))
+        self.assertEqual(plan["waves"][3]["completed"][0]["id"], "mn-bbbbbb")
+        self.assertEqual(plan["waves"][4]["launchable_builders"][0]["id"], "mn-aaaaaa")
+        self.assertEqual(plan["summary"]["current_wave"], 5)
+        self.command("claim", "mn-aaaaaa")
+        history = json.loads((self.root / ".manna/waves.json").read_text())
+        self.assertEqual(history["assignments"], {"mn-aaaaaa": {"wave": 5, "campaign_epoch": 1}})
+
+    def test_invalid_history_blocks_claim_and_state_without_rewriting(self) -> None:
+        self.seed([("mn-aaaaaa", [], "a", "open")])
+        path = self.root / ".manna/waves.json"
+        path.write_text("{broken")
+        before = (self.root / ".manna/issues.jsonl").read_bytes()
+        for args in [("claim", "mn-aaaaaa"), ("state", "--json")]:
+            result = subprocess.run([str(self.core), *args], cwd=self.root, env=self.env,
+                                    capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(path.read_text(), "{broken")
+        self.assertEqual((self.root / ".manna/issues.jsonl").read_bytes(), before)
+
+    def test_wave_sidecar_invalidates_serve_cache(self) -> None:
+        board = estate_lib.serve_lib.board_lib
+        before = board.base_signature(self.root, self.root / ".git")
+        (self.root / ".manna/waves.json").write_text("{}")
+        self.assertNotEqual(before, board.base_signature(self.root, self.root / ".git"))
+
+
 class WrapperContractTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

@@ -130,7 +130,7 @@ fn footprint(row: &Value) -> Option<Vec<PathBuf>> {
 fn wave(number: usize) -> Value {
     json!({"number": number, "active": [], "launchable_builders": [],
         "circuit_groups": [], "folded_maintenance": [], "folded_verify_and_specs": [],
-        "folded_checks": [], "waiting": []})
+        "folded_checks": [], "waiting": [], "completed": []})
 }
 fn push(wave: &mut Value, section: &str, mut row: Value, reason: &str) {
     if !reason.is_empty() {
@@ -200,9 +200,191 @@ fn priority_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         .then_with(|| text(a, "id").cmp(text(b, "id")))
 }
 
-/// Later waves are alternate non-overlapping packs of *currently* ready
-/// builders. They never pretend a dependency has completed. Re-read before
-/// dispatching any wave; live claims are checked against every pack.
+/// Schedule the active campaign before classifying availability. Dependencies
+/// set a floor even while they are unfinished; completion never erases a stage.
+fn campaign(
+    mut all: Vec<Value>,
+    missing_blockers: &HashSet<(String, String)>,
+) -> (Vec<(usize, Value)>, Vec<Value>) {
+    all.sort_by(priority_cmp);
+    let by_key: HashMap<_, _> = all
+        .iter()
+        .enumerate()
+        .map(|(i, r)| ((text(r, "board_root"), text(r, "id")), i))
+        .collect();
+    let mut by_uri: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, r) in all.iter().enumerate() {
+        by_uri
+            .entry(format!("manna://{}/{}", text(r, "board_id"), text(r, "id")))
+            .or_default()
+            .push(i);
+    }
+    let mut deps = vec![Vec::new(); all.len()];
+    for (i, row) in all.iter().enumerate() {
+        for id in rows(row, "blocked_by").iter().filter_map(Value::as_str) {
+            if let Some(&j) = by_key.get(&(text(row, "board_root"), id)) {
+                deps[i].push(j);
+            }
+            // A dependency on a container track includes its member stages.
+            for (j, member) in all.iter().enumerate() {
+                if member["board_root"] == row["board_root"] && text(member, "track") == id {
+                    deps[i].push(j);
+                }
+            }
+        }
+        for relation in rows(row, "relations")
+            .iter()
+            .filter(|r| r["kind"] == "depends_on")
+        {
+            if let Some(found) = by_uri.get(text(relation, "to")) {
+                if found.len() == 1 {
+                    deps[i].push(found[0]);
+                }
+            }
+            for (j, member) in all.iter().enumerate() {
+                if !text(member, "track").is_empty()
+                    && text(relation, "to")
+                        == format!(
+                            "manna://{}/{}",
+                            text(member, "board_id"),
+                            text(member, "track")
+                        )
+                {
+                    deps[i].push(j);
+                }
+            }
+        }
+        deps[i].sort_unstable();
+        deps[i].dedup();
+    }
+    let open: HashSet<usize> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["status"] != "done")
+        .map(|(i, _)| i)
+        .collect();
+    let mut included = open.clone();
+    for (i, row) in all.iter().enumerate() {
+        if row["wave_epoch_active"] == true
+            && open.iter().any(|&j| {
+                let other = &all[j];
+                other["board_root"] == row["board_root"]
+                    && (text(row, "track").is_empty() || row["track"] == other["track"])
+            })
+        {
+            included.insert(i);
+        }
+    }
+    let mut pending: Vec<_> = included.iter().copied().collect();
+    while let Some(i) = pending.pop() {
+        for &j in &deps[i] {
+            if included.insert(j) {
+                pending.push(j);
+            }
+        }
+    }
+    let mut assigned = HashMap::<usize, usize>::new();
+    let mut occupied: Vec<Vec<PathBuf>> = Vec::new();
+    let mut scheduled = Vec::new();
+    while assigned.len() < included.len() {
+        let ready = (0..all.len())
+            .filter(|i| {
+                included.contains(i)
+                    && !assigned.contains_key(i)
+                    && deps[*i].iter().all(|j| assigned.contains_key(j))
+            })
+            .min_by_key(|i| {
+                (
+                    deps[*i]
+                        .iter()
+                        .map(|j| assigned[j] + 1)
+                        .max()
+                        .unwrap_or(0)
+                        .max(all[*i]["persisted_wave"].as_u64().unwrap_or(1) as usize - 1),
+                    all[*i]["persisted_wave"].is_null(),
+                    *i,
+                )
+            });
+        let Some(i) = ready else {
+            // Cycles and their downstream rows cannot launch. Do not attempt
+            // unbounded floor relaxation on a graph with no topological order.
+            for i in 0..all.len() {
+                if included.contains(&i) && !assigned.contains_key(&i) {
+                    let mut row = all[i].clone();
+                    row["wave_cycle"] = true.into();
+                    let n = row["persisted_wave"].as_u64().unwrap_or(1) as usize - 1;
+                    assigned.insert(i, n);
+                    scheduled.push((n, row));
+                }
+            }
+            break;
+        };
+        let row = &all[i];
+        let floor = deps[i]
+            .iter()
+            .map(|j| assigned[j] + 1)
+            .max()
+            .unwrap_or(0)
+            .max(row["persisted_wave"].as_u64().unwrap_or(1) as usize - 1);
+        let pack = row["status"] == "done"
+            || row["status"] == "in_progress"
+            || (row["steward"]["fresh"] == true
+                && row["steward"]["work_kind"] == "build"
+                && row["steward"]["readiness"] == "ready");
+        let unknown_dependency = rows(row, "blocked_by")
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|id| {
+                !by_key.contains_key(&(text(row, "board_root"), id))
+                    && !all
+                        .iter()
+                        .any(|r| r["board_root"] == row["board_root"] && text(r, "track") == id)
+            });
+        let suspect = missing_blockers.contains(&(
+            text(row, "board_root").to_string(),
+            text(row, "id").to_string(),
+        ));
+        let paths = if pack && !unknown_dependency && !suspect {
+            footprint(row).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let mut n = floor;
+        while occupied
+            .get(n)
+            .is_some_and(|taken| paths.iter().any(|p| taken.iter().any(|q| overlaps(p, q))))
+        {
+            n += 1;
+        }
+        occupied.resize_with(occupied.len().max(n + 1), Vec::new);
+        for taken in occupied.iter_mut().take(n + 1) {
+            taken.extend(paths.iter().cloned());
+        }
+        assigned.insert(i, n);
+        scheduled.push((n, row.clone()));
+    }
+    let historical = all
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| !included.contains(i))
+        .map(|(_, r)| r)
+        .collect();
+    (scheduled, historical)
+}
+
+fn current_wave(waves: &[Value]) -> Value {
+    waves
+        .iter()
+        .find(|w| {
+            SECTIONS
+                .iter()
+                .any(|s| *s != "completed" && !rows(w, s).is_empty())
+        })
+        .map(|w| w["number"].clone())
+        .unwrap_or(Value::Null)
+}
+
+/// Re-read before dispatching: wave placement is durable, availability is live.
 pub fn derive(states: &[Value]) -> Value {
     let mut all = Vec::new();
     let mut targets: HashMap<String, Vec<&Value>> = HashMap::new();
@@ -238,7 +420,6 @@ pub fn derive(states: &[Value]) -> Value {
                 if !claimed_by.is_empty() && row["kind"] != "track" && row["kind"] != "dream" {
                     done_owners.push(claimed_by);
                 }
-                continue;
             }
             if row["status"] == "in_progress" && !claimed_by.is_empty() {
                 in_progress_owners.push(claimed_by);
@@ -246,6 +427,13 @@ pub fn derive(states: &[Value]) -> Value {
             let mut row = row.clone();
             row["board_root"] = root.into();
             row["board_id"] = state["board"]["board_id"].clone();
+            let history = &state["wave_history"];
+            let stamp = &history["assignments"][id];
+            if let Some(n) = stamp["wave"].as_u64().filter(|n| *n > 0) {
+                row["persisted_wave"] = n.into();
+                row["wave_epoch_active"] =
+                    (stamp["campaign_epoch"] == history["campaign_epoch"]).into();
+            }
             if row["status"] == "in_progress" {
                 if let Some(paths) = footprint(&row) {
                     live_paths.extend(paths);
@@ -329,12 +517,18 @@ pub fn derive(states: &[Value]) -> Value {
             }
         }
     }
-    all.sort_by(priority_cmp);
+    let (scheduled, done_earlier) = campaign(all, &missing_blockers);
     let mut waves = vec![wave(1)];
-    let mut occupied: Vec<Vec<PathBuf>> = vec![Vec::new()];
-    for row in all {
+    for (n, row) in scheduled {
+        while waves.len() <= n {
+            waves.push(wave(waves.len() + 1));
+        }
         let st = &row["steward"];
-        let section = if row["status"] == "in_progress" {
+        let section = if row["status"] == "done" {
+            Some(("completed", ""))
+        } else if row["wave_cycle"] == true {
+            Some(("waiting", "dependency_cycle"))
+        } else if row["status"] == "in_progress" {
             Some(("active", ""))
         } else if st["fresh"] != true {
             Some(("folded_verify_and_specs", "uncataloged_or_stale"))
@@ -353,12 +547,12 @@ pub fn derive(states: &[Value]) -> Value {
             None
         };
         if let Some((section, reason)) = section {
-            push(&mut waves[0], section, row, reason);
+            push(&mut waves[n], section, row, reason);
             continue;
         }
         let Some(paths) = footprint(&row) else {
             push(
-                &mut waves[0],
+                &mut waves[n],
                 "folded_verify_and_specs",
                 row,
                 "missing_or_invalid_footprint",
@@ -413,28 +607,17 @@ pub fn derive(states: &[Value]) -> Value {
                 // lower-priority builder cannot leapfrog the held footprint.
                 live_paths.extend(paths);
             }
-            push(&mut waves[0], "waiting", row, reason);
+            push(&mut waves[n], "waiting", row, reason);
             continue;
         }
         if row["steward"]["work_kind"] == "live_run" {
             push(
-                &mut waves[0],
+                &mut waves[n],
                 "folded_verify_and_specs",
                 row,
                 "live_surface_serial",
             );
             continue;
-        }
-        let n = occupied
-            .iter()
-            .position(|taken| !paths.iter().any(|p| taken.iter().any(|q| overlaps(p, q))))
-            .unwrap_or(occupied.len());
-        if n == waves.len() {
-            waves.push(wave(n + 1));
-            occupied.push(Vec::new());
-        }
-        for taken in occupied.iter_mut().take(n + 1) {
-            taken.extend(paths.iter().cloned());
         }
         push(&mut waves[n], "launchable_builders", row, "");
     }
@@ -461,17 +644,19 @@ pub fn derive(states: &[Value]) -> Value {
         groups.sort_by(|a, b| priority_cmp(&a["items"][0], &b["items"][0]));
         wave["circuit_groups"] = json!(groups);
     }
-    json!({"schema": "manna-dispatch-plan/1", "waves": waves,
+    json!({"schema": "manna-dispatch-plan/1", "summary": {"current_wave": current_wave(&waves)},
+        "waves": waves, "done_earlier": done_earlier,
         "boards": states.iter().map(|s| json!({"root":s["root"],"board_id":s["board"]["board_id"],"steward":s["steward"]})).collect::<Vec<_>>()})
 }
 
-const SECTIONS: [&str; 6] = [
+pub(crate) const SECTIONS: [&str; 7] = [
     "active",
     "launchable_builders",
     "folded_maintenance",
     "folded_verify_and_specs",
     "folded_checks",
     "waiting",
+    "completed",
 ];
 
 /// Project the canonical plan after packing. Filters never promote a later
@@ -497,7 +682,14 @@ pub fn report(state: &Value, circuit: Option<&str>, track: Option<&str>) -> Valu
             groups.retain(|g| !rows(g, "items").is_empty());
         }
     }
+    if let Some(items) = plan["done_earlier"].as_array_mut() {
+        items.retain(&matches);
+    }
     let mut summary = serde_json::Map::new();
+    summary.insert(
+        "current_wave".into(),
+        plan["summary"]["current_wave"].clone(),
+    );
     for section in SECTIONS {
         let count: usize = rows(&plan, "waves")
             .iter()
@@ -630,7 +822,7 @@ pub fn render_report(report: &Value, all: bool) -> String {
     for wave in rows(report, "waves") {
         let number = wave["number"].as_u64().unwrap_or(0);
         let n = rows(wave, "launchable_builders").len();
-        let pace = if number == 1 {
+        let pace = if report["summary"]["current_wave"] == number {
             "launchable now"
         } else {
             "paced after earlier waves"
@@ -643,6 +835,7 @@ pub fn render_report(report: &Value, all: bool) -> String {
             }
         }
         for (section, label) in [
+            ("completed", "Completed"),
             ("active", "Active"),
             ("folded_verify_and_specs", "Live Runs (launch individually)"),
             ("waiting", "Waiting"),
@@ -901,6 +1094,100 @@ mod tests {
     }
 
     #[test]
+    fn campaign_dependency_stages_survive_completion() {
+        let a = ordered("a", 0, &["a"]);
+        let mut b = ordered("b", 1, &["b"]);
+        b["blocked_by"] = json!(["a"]);
+        let mut c = ordered("c", 2, &["c"]);
+        c["blocked_by"] = json!(["b"]);
+        let mut snapshot = board(vec![a, b, c]);
+        let before = derive(&[snapshot.clone()]);
+        assert_eq!(before["summary"]["current_wave"], 1);
+        assert_eq!(before["waves"][1]["waiting"][0]["id"], "b");
+        assert_eq!(before["waves"][2]["waiting"][0]["id"], "c");
+        snapshot["all"][0]["status"] = "done".into();
+        let after = derive(&[snapshot.clone()]);
+        assert_eq!(after["waves"][0]["completed"][0]["id"], "a");
+        assert_eq!(after["waves"][1]["launchable_builders"][0]["id"], "b");
+        assert_eq!(after["summary"]["current_wave"], 2);
+        snapshot["all"][1]["status"] = "done".into();
+        let after = derive(&[snapshot]);
+        assert_eq!(after["summary"]["current_wave"], 3);
+    }
+
+    #[test]
+    fn campaign_stamps_preserve_footprint_cohort_and_reset_next_epoch() {
+        let mut a = ordered("a", 0, &["shared"]);
+        a["status"] = "done".into();
+        // Done rows can lose their catalog footprint; the frozen cohort is sufficient.
+        a["steward"] = Value::Null;
+        let b = ordered("b", 1, &["shared"]);
+        let mut ancient = ordered("ancient", 2, &["shared"]);
+        ancient["status"] = "done".into();
+        let mut snapshot = board(vec![a, b, ancient]);
+        snapshot["wave_history"] = json!({"campaign_epoch":1,"assignments":{
+            "a":{"wave":1,"campaign_epoch":1},"b":{"wave":2,"campaign_epoch":1},
+            "ancient":{"wave":40,"campaign_epoch":0}}});
+        let plan = derive(&[snapshot.clone()]);
+        assert_eq!(plan["summary"]["current_wave"], 2);
+        assert_eq!(plan["waves"][0]["completed"][0]["id"], "a");
+        assert_eq!(plan["waves"][1]["launchable_builders"][0]["id"], "b");
+        assert_eq!(plan["done_earlier"][0]["id"], "ancient");
+        snapshot["all"][1]["status"] = "done".into();
+        assert!(derive(&[snapshot.clone()])["summary"]["current_wave"].is_null());
+        snapshot["wave_history"]["campaign_epoch"] = 2.into();
+        snapshot["all"]
+            .as_array_mut()
+            .unwrap()
+            .push(ordered("new", 3, &["shared"]));
+        let plan = derive(&[snapshot]);
+        assert_eq!(plan["summary"]["current_wave"], 1);
+        assert_eq!(plan["waves"][0]["launchable_builders"][0]["id"], "new");
+        assert_eq!(rows(&plan, "done_earlier").len(), 3);
+    }
+
+    #[test]
+    fn campaign_closed_track_history_excluded_but_cross_board_ancestors_retained() {
+        let mut old = ordered("old", 0, &["old"]);
+        old["status"] = "done".into();
+        old["track"] = "old-track".into();
+        let mut current = ordered("new", 1, &["new"]);
+        current["track"] = "new-track".into();
+        let mut a = board(vec![old, current]);
+        a["wave_history"] = json!({"campaign_epoch":1,"assignments":{
+            "old":{"wave":30,"campaign_epoch":1}}});
+        assert_eq!(rows(&derive(&[a.clone()]), "waves").len(), 1);
+        let mut b = board(vec![item("downstream", &["elsewhere"])]);
+        b["root"] = "/board/b".into();
+        b["board"]["board_id"] = "mb-b".into();
+        b["all"][0]["relations"] = json!([{"kind":"depends_on","to":"manna://mb-a/old"}]);
+        // Starting a new epoch on the upstream board cannot renumber an
+        // older stage still referenced by an unfinished cross-board item.
+        a["wave_history"]["campaign_epoch"] = 2.into();
+        let plan = derive(&[a, b]);
+        assert_eq!(plan["waves"][29]["completed"][0]["id"], "old");
+        assert_eq!(
+            plan["waves"][30]["launchable_builders"][0]["id"],
+            "downstream"
+        );
+    }
+
+    #[test]
+    fn campaign_cycles_fail_closed_without_unbounded_wave_growth() {
+        let mut a = item("a", &["a"]);
+        let mut b = item("b", &["b"]);
+        a["blocked_by"] = json!(["b"]);
+        b["blocked_by"] = json!(["a"]);
+        let plan = derive(&[board(vec![a, b])]);
+        assert!(builders(&plan).is_empty());
+        assert_eq!(rows(&plan["waves"][0], "waiting").len(), 2);
+        assert_eq!(
+            plan["waves"][0]["waiting"][0]["dispatch_reason"],
+            "dependency_cycle"
+        );
+    }
+
+    #[test]
     fn dispatch_priority_and_circuit_groups_follow_handoff_then_steward_then_recency() {
         let mut cases = vec![
             ordered("ranked-p3", 0, &["a"]),
@@ -1013,8 +1300,12 @@ mod tests {
         state["coord"]["claims"] = json!([{"path":"busy","owner_status":"active"}]);
         let plan = derive(&[state.clone()]);
         assert_eq!(builders(&plan), ["disjoint"]);
-        assert_eq!(rows(&plan["waves"][0], "waiting").len(), 3);
-        assert!(rows(&plan["waves"][0], "waiting")
+        let waiting: Vec<_> = rows(&plan, "waves")
+            .iter()
+            .flat_map(|w| rows(w, "waiting"))
+            .collect();
+        assert_eq!(waiting.len(), 3);
+        assert!(waiting
             .iter()
             .all(|r| r["dispatch_reason"] == "live_coord_overlap"));
         state["all"][0]["blocked_by"] = json!(["absent"]);
@@ -1105,10 +1396,17 @@ mod tests {
             ])]);
             assert_eq!(builders(&plan), ["free"]);
             assert_eq!(rows(&plan["waves"][0], "active").len(), 1);
-            assert!(rows(&plan["waves"][0], "waiting")
+            assert!(rows(&plan, "waves")
                 .iter()
+                .flat_map(|w| rows(w, "waiting"))
                 .all(|r| r["dispatch_reason"] == "live_coord_overlap"));
-            assert_eq!(rows(&plan["waves"][0], "waiting").len(), 2);
+            assert_eq!(
+                rows(&plan, "waves")
+                    .iter()
+                    .map(|w| rows(w, "waiting").len())
+                    .sum::<usize>(),
+                2
+            );
         }
     }
 
@@ -1287,8 +1585,9 @@ mod tests {
             ("suspect", "suspected_missing_blocker"),
             ("overlap", "live_coord_overlap"),
         ] {
-            let row = rows(first, "waiting")
+            let row = rows(&plan, "waves")
                 .iter()
+                .flat_map(|w| rows(w, "waiting"))
                 .find(|r| r["id"] == id)
                 .unwrap();
             assert_eq!(row["dispatch_reason"], reason);
@@ -1333,8 +1632,9 @@ mod tests {
         snapshot["all"][6]["status"] = "done".into();
         let resolved = derive(&[snapshot]);
         for id in ["dependency", "suspect"] {
-            assert!(rows(&resolved["waves"][0], "folded_verify_and_specs")
+            assert!(rows(&resolved, "waves")
                 .iter()
+                .flat_map(|w| rows(w, "folded_verify_and_specs"))
                 .any(|r| r["id"] == id && r["dispatch_reason"] == "live_surface_serial"));
         }
     }
