@@ -1451,12 +1451,24 @@ fn pause_init_before_federation_for_test() {
 /// Resolve board paths without changing cwd: caller-supplied report paths
 /// and other non-board inputs must still refer to the worker checkout.
 fn board_root() -> PathBuf {
-    manna_core::store::resolve_board_root(Path::new("."))
-        .unwrap_or_else(|error| output_error(&error.to_string(), EXIT_SYSTEM_ERROR))
+    let local = Path::new(".")
+        .canonicalize()
+        .unwrap_or_else(|error| output_error(&error.to_string(), EXIT_SYSTEM_ERROR));
+    let root = manna_core::store::resolve_board_root(&local)
+        .unwrap_or_else(|error| output_error(&error.to_string(), EXIT_SYSTEM_ERROR));
+    // Keep existing primary-checkout diagnostics and relative path receipts.
+    // Only a linked worktree needs an absolute path outside the caller's cwd.
+    if root == local {
+        PathBuf::from(".")
+    } else {
+        root
+    }
 }
 
 fn cmd_init() -> ! {
-    let root = board_root();
+    let root = board_root()
+        .canonicalize()
+        .unwrap_or_else(|error| handle_manna_error(error.into()));
     let local = Path::new(".")
         .canonicalize()
         .unwrap_or_else(|error| handle_manna_error(error.into()));
@@ -2440,7 +2452,9 @@ fn cmd_state(
     reports_only: bool,
     linked: Vec<std::path::PathBuf>,
 ) -> ! {
-    let root = board_root();
+    let root = board_root()
+        .canonicalize()
+        .unwrap_or_else(|error| handle_manna_error(error.into()));
     if reports_only {
         let issues = MannaStore::new(&root)
             .load_issues()
@@ -3084,7 +3098,9 @@ fn cmd_context(max_tokens: usize, json: bool) -> ! {
 /// Returns (board directory, is_global_inbox).
 fn resolve_dream_board() -> (PathBuf, bool) {
     {
-        let cwd = board_root();
+        let cwd = board_root()
+            .canonicalize()
+            .unwrap_or_else(|error| handle_manna_error(error.into()));
         let mut dir = cwd.as_path();
         loop {
             if dir.join(".manna").is_dir() {
@@ -3569,7 +3585,9 @@ fn doc_reference_dirs() -> Vec<PathBuf> {
         board_root().join(".zpc"),
     ];
     if let Ok(home) = std::env::var("HOME") {
-        let cwd = board_root();
+        let cwd = board_root()
+            .canonicalize()
+            .unwrap_or_else(|error| handle_manna_error(error.into()));
         let flat = cwd.to_string_lossy().replace('/', "-");
         dirs.push(
             Path::new(&home)
