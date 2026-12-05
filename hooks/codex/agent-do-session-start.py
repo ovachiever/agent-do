@@ -353,6 +353,9 @@ def coord(agent_do: str, cwd: str | None) -> str:
     if not touch:
         return ""
 
+    guidance = touch.get("watch_guidance")
+    guidance = guidance + "\n\n" if isinstance(guidance, str) and guidance else ""
+
     interrupts = interrupts_payload.get("interrupts") or []
     if interrupts:
         lines = [
@@ -360,7 +363,7 @@ def coord(agent_do: str, cwd: str | None) -> str:
             for item in interrupts
         ]
         return (
-            "## Coord Interrupts\n\n"
+            guidance + "## Coord Interrupts\n\n"
             "Relevant coordination interrupts are active in this repo:\n"
             + "\n".join(lines)
             + "\n\nUse `agent-do coord status`, `agent-do coord interrupts`, or `agent-do coord focus show`.\n"
@@ -375,13 +378,13 @@ def coord(agent_do: str, cwd: str | None) -> str:
             goal = ((peer.get("focus") or {}).get("goal")) or ""
             lines.append(f"- {label}{f' goal: {goal}' if goal else ''}")
         return (
-            "## Coord Focus Reminder\n\n"
+            guidance + "## Coord Focus Reminder\n\n"
             "Other active peers exist in this repo, and you have not declared focus yet.\n"
             + "\n".join(lines)
             + "\n\nSet focus before overlapping work starts:\n"
             '`agent-do coord focus set "<goal>" --path <path> [--path <path> ...]`\n'
         )
-    return ""
+    return guidance
 
 
 def git_toplevel(cwd: str | None) -> Path | None:

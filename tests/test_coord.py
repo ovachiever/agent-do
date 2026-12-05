@@ -86,6 +86,14 @@ def main() -> int:
         touch_b_payload = json.loads(touch_b.stdout)
         require(len(touch_b_payload["active_peers"]) == 1, f"expected one active peer: {touch_b_payload}")
 
+        watch_args = [str(AGENT_DO), "coord", "watch", "--state-dir", str(tmp_path / "watch"), "--json"]
+        watch_init = run([*watch_args, "--init-baseline"], cwd=project, env=env_a)
+        require(watch_init.returncode == 0 and json.loads(watch_init.stdout)["initialized"], f"watch init: {watch_init.stdout} {watch_init.stderr}")
+        watch_quiet = run([*watch_args, "--once"], cwd=project, env=env_a)
+        require(watch_quiet.returncode == 1 and not json.loads(watch_quiet.stdout)["changed"], f"watch quiet: {watch_quiet.stdout} {watch_quiet.stderr}")
+        bad_mode = run([*watch_args, "--init-baseline", "--once"], cwd=project, env=env_a)
+        require(bad_mode.returncode == 2, "watch modes are mutually exclusive")
+
         aliases = run([str(AGENT_DO), "coord", "aliases", "--json"], cwd=project, env=env_a)
         require(aliases.returncode == 0, f"coord aliases failed: {aliases.stderr}")
         alias_names = sorted(item["alias"] for item in json.loads(aliases.stdout)["aliases"])

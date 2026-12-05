@@ -298,6 +298,14 @@ append_coord_context() {
 
     [ -n "$touch_json" ] || return 0
 
+    local watch_guidance
+    watch_guidance=$(echo "$touch_json" | jq -r '.watch_guidance? | select(type == "string")' 2>/dev/null || true)
+    if [ -n "$watch_guidance" ]; then
+        CONTEXT="$CONTEXT
+
+$watch_guidance"
+    fi
+
     # jq rather than python3 for every parse below: the same answer for ~10ms
     # instead of ~190ms, which is what an interpreter costs to start here. The
     # counters keep a numeric guard because a parse failure now yields an empty

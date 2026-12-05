@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import fcntl
 import hashlib
+import io
 import os
 import pty
 import re
@@ -14,8 +15,11 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -3296,7 +3300,287 @@ print(json.dumps(store.release_done_claim('legacy.rs', sys.argv[2])))
     print("  ok: Lead close, next-wave binding, owner abandon, refusal guards, and Manna-to-Coord lock order", flush=True)
 
 
+def test_watch() -> None:
+    """Deterministic clock/wait boundaries over real Git refs and Coord files."""
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    Store, Watch = module["CoordStore"], module["CoordWatch"]
+    globals_ = Watch.snapshot.__globals__
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {key: "" for key in THREAD_ENV_KEYS}):
+        root = Path(tmp).resolve()
+        os.environ.update(AGENT_DO_COORD_SESSION="watch-self", AGENT_DO_HOME=str(root / "home"))
+        project = root / "project"
+        project.mkdir()
+
+        def git(*args: str) -> str:
+            return subprocess.check_output(["git", "-c", "user.name=Watch Test", "-c", "user.email=watch@test.invalid",
+                                            "-c", "commit.gpgsign=false", *args], cwd=project, text=True).strip()
+
+        git("init", "-q", "--initial-branch=main")
+        git("commit", "-q", "--allow-empty", "-m", "baseline")
+        (project / ".manna").mkdir()
+        item = {"id": "mn-aaaaaa", "status": "in_progress", "claimed_by": "worker-manna",
+                "claim_token_hash": "sha256:worker", "claimed_at": "2026-12-01T00:00:00Z"}
+        foreign = {"id": "mn-bbbbbb", "status": "in_progress", "claimed_by": "foreign-manna"}
+
+        def save_board() -> None:
+            (project / ".manna/issues.jsonl").write_text(json.dumps(item) + "\n" + json.dumps(foreign) + "\n")
+
+        save_board()
+        anchor = {"pid": os.getpid(), "pid_start": None, "anchor": "shell", "anchor_verified": False, "host": "watch-test"}
+        with patch.dict(globals_, process_anchor=lambda: anchor):
+            store = Store(project)
+        own_binding = {"session": "self-manna", "proof": "sha256:self"}
+        old_stamp = "2020-01-01T00:00:00Z"
+        agents = {
+            store.agent_id: {"agent_id": store.agent_id, "last_seen": old_stamp, "manna": own_binding},
+            "worker": {"agent_id": "worker", "host": "another-host", "last_seen": module["now_iso"](),
+                       "lease_expires_at": "2999-01-01T00:00:00Z", "manna": {"session": "worker-manna", "proof": "sha256:worker"}},
+            "foreign": {"agent_id": "foreign", "last_seen": old_stamp, "stopped": True,
+                        "manna": {"session": "foreign-manna", "proof": "sha256:foreign"}},
+            # The ordinary register_self path would prune this old record.
+            "ancient": {"agent_id": "ancient", "last_seen": old_stamp, "dead": True},
+        }
+        drops: list[dict] = []
+
+        def save_agents() -> None:
+            module["durable_json"](store.agents_path, {"agents": agents})
+
+        def save_drops() -> None:
+            module["durable_json"](store.drops_path, {"drops": drops})
+
+        save_agents()
+        save_drops()
+        module["durable_json"](store.claims_path, {"claims": [{"owner": "ancient", "path": "foreign.txt"}]})
+        claim_bytes = store.claims_path.read_bytes()
+        reports = {"availability": "available", "count": 0, "latest": None}
+        detail = {"availability": "available", "history": [], "events": [], "selected": None}
+        reads: list[tuple[list[str], Path]] = []
+
+        def manna(args: list[str], *, cwd: Path) -> tuple[dict, None]:
+            require(cwd == project, "watch reads only canonical board root")
+            require(args == ["show", item["id"], "--report", "--json"], "watch selects only requested item")
+            reads.append((args, cwd))
+            return {"issue": dict(item), "reports": dict(reports), "report_detail": dict(detail)}, None
+
+        def watcher(*flags: str) -> object:
+            args = module["parser"]().parse_args(["watch", "--items", item["id"], "--state-dir", str(root / "baseline"), *flags])
+            return Watch(store, args)
+
+        def execute(watch: object) -> tuple[int, str]:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = watch.run()
+            return result, output.getvalue()
+
+        with patch.dict(globals_, manna_json=manna):
+            try:
+                execute(watcher("--once"))
+                raise AssertionError("uninitialized watcher must refuse")
+            except module["CoordinationRefused"] as exc:
+                require(exc.reason == "watch_uninitialized", str(exc))
+            initialized = watcher("--init-baseline")
+            require(execute(initialized)[0] == 0, "baseline initialized")
+            baseline = json.loads(initialized.path.read_text())
+            require(baseline["lines"] == sorted(baseline["lines"]), "baseline sorted")
+            require(any(line.startswith("presence ") and "worker" in line for line in baseline["lines"]), "current worker included")
+            actual = json.loads(store.agents_path.read_text())["agents"]
+            require(actual[store.agent_id]["last_seen"] != old_stamp, "SELF renewed")
+            for key in ("worker", "foreign", "ancient"):
+                require(actual[key] == agents[key], "foreign records preserved exactly")
+            require(store.claims_path.read_bytes() == claim_bytes, "no foreign claim pruning")
+            agents[store.agent_id] = actual[store.agent_id]
+            own_bytes = store.agents_path.read_bytes()
+            baseline_bytes = initialized.path.read_bytes()
+            require(execute(watcher("--once")) == (1, ""), "quiet once returns 1 without text")
+            require(initialized.path.read_bytes() == baseline_bytes, "quiet sample does not rewrite baseline")
+            require(store.agents_path.read_bytes() == own_bytes, "SELF renewal throttled across runs")
+
+            # The default mode must actually wait, with no output, until the
+            # injected scheduler delivers the next real observation.
+            waited: list[float] = []
+            output = io.StringIO()
+
+            def wait(cadence: float) -> None:
+                require(output.getvalue() == "", "quiet wait emits no heartbeat")
+                waited.append(cadence)
+                require(len(waited) == 1, "first real change returns immediately")
+                drops.append({"id": "drp-worker", "owner": "worker", "for_agent_id": "other", "revision": 1, "status": "open"})
+                save_drops()
+
+            with patch.dict(globals_, time=SimpleNamespace(sleep=wait)), redirect_stdout(output):
+                require(watcher().run() == 0, "default mode exits 0 on worker drop")
+            require(waited == [8], "default cadence used once")
+            require("--- baseline\n+++ current\n" in output.getvalue() and "+drop " in output.getvalue(), "unified worker-drop diff")
+
+            def changed(kind: str) -> None:
+                with patch.dict(globals_, time=SimpleNamespace(sleep=Mock(side_effect=AssertionError("must exit immediately")))):
+                    code, diff = execute(watcher())
+                require(code == 0 and f"+{kind} " in diff, f"immediate {kind} diff: {diff}")
+                require(execute(watcher("--once")) == (1, ""), "diff persisted for clean re-arm")
+
+            drops[0]["revision"] = 2
+            save_drops()
+            changed("drop")
+            item["status"] = "done"
+            save_board()
+            changed("item")
+            reports.update(count=1, latest={"id": "submission-1", "decision_status": "awaiting_review"})
+            detail["selected"] = {"text": "worker report", "revision": "abc"}
+            changed("report")
+            # A report text change also wakes even with an unchanged summary.
+            detail["selected"]["text"] = "corrected report"
+            changed("report")
+            git("commit", "-q", "--allow-empty", "-m", "branch moved")
+            changed("branch")
+            agents["worker"]["lease_expires_at"] = old_stamp
+            agents["worker"]["last_seen"] = module["now_iso"]()
+            save_agents()
+            changed("presence")
+            for transition in ("dead", "stopped"):
+                agents["worker"].pop("dead", None)
+                agents["worker"][transition] = True
+                save_agents()
+                changed("presence")
+
+            # Unselected workers cannot wake this Lead just by changing a
+            # shared board or a peer record.
+            foreign["status"] = "done"
+            save_board()
+            agents["foreign"]["last_seen"] = module["now_iso"]()
+            agents["foreign"]["stopped"] = False
+            save_agents()
+            drops.append({"id": "drp-foreign", "owner": "foreign", "for_agent_id": "other", "revision": 1})
+            save_drops()
+            require(execute(watcher("--once")) == (1, ""), "foreign activity excluded")
+            drops[-1]["for_agent_id"] = store.agent_id
+            save_drops()
+            changed("drop")
+
+            item.update(claimed_by="replacement-manna", claim_token_hash="sha256:replacement")
+            agents["replacement"] = {"agent_id": "replacement", "last_seen": module["now_iso"](),
+                                     "lease_expires_at": "2999-01-01T00:00:00Z",
+                                     "manna": {"session": "replacement-manna", "proof": "sha256:replacement"}}
+            save_board()
+            save_agents()
+            changed("presence")
+            drops[0]["revision"] = 3
+            save_drops()
+            require(execute(watcher("--once")) == (1, ""), "old claimant no longer watched")
+            drops.append({"id": "drp-replacement", "owner": "replacement", "revision": 1})
+            save_drops()
+            args = watcher("--once").args
+            args.json = True
+            code, out = execute(Watch(store, args))
+            require(code == 0 and json.loads(out)["changed"], "JSON diff mode")
+
+            # The renewal interval is enforced under the store lock, even
+            # when another watch scope starts between two cycles.
+            tick = module["parse_iso"](json.loads(store.agents_path.read_text())["agents"][store.agent_id]["last_seen"])
+            with patch.dict(globals_, now=lambda: tick + timedelta(seconds=179)):
+                before = store.agents_path.read_bytes()
+                store.register_self(watch=True)
+                require(store.agents_path.read_bytes() == before, "no renewal before 180 seconds")
+            with patch.dict(globals_, now=lambda: tick + timedelta(seconds=181)):
+                store.register_self(watch=True)
+                require(store.agents_path.read_bytes() != before, "renewal after 180 seconds")
+                after = json.loads(store.agents_path.read_text())["agents"]
+                require(all(after[key] == value for key, value in agents.items() if key != store.agent_id), "renewal leaves every foreign row intact")
+
+            baseline_bytes = initialized.path.read_bytes()
+            with patch.dict(globals_, manna_json=lambda *a, **k: (None, "board read failed")):
+                try:
+                    execute(watcher("--once"))
+                    raise AssertionError("failed report reads must refuse")
+                except module["CoordinationRefused"] as exc:
+                    require(exc.reason == "watch_unavailable", str(exc))
+            require(initialized.path.read_bytes() == baseline_bytes, "failed read preserves baseline")
+            with module["file_lock"](initialized.path.with_suffix(".lock")):
+                try:
+                    execute(watcher("--once"))
+                    raise AssertionError("duplicate watcher must refuse")
+                except module["CoordinationRefused"] as exc:
+                    require(exc.reason == "watch_busy", str(exc))
+            agents[store.agent_id]["stopped"] = True
+            save_agents()
+            before = store.agents_path.read_bytes()
+            try:
+                execute(watcher("--once"))
+                raise AssertionError("departed SELF must refuse")
+            except module["IdentityRefused"]:
+                pass
+            require(store.agents_path.read_bytes() == before, "watch never revives departed SELF")
+        require(len(reads) > 10, "every sample refreshed canonical item reports")
+        require(store.watch_guidance({"role": "overseer"}) == module["WATCH_GUIDANCE"], "overseer gets law")
+        item["status"] = "in_progress"
+        save_board()
+        require(store.watch_guidance({}) == module["WATCH_GUIDANCE"], "active claims surface law")
+        item["status"] = "done"
+        save_board()
+        require(store.watch_guidance({}) is None, "quiet builder needs no Lead law")
+
+        # The watch-only identity gate refuses before minting a fallback.
+        with patch.dict(os.environ, {key: "" for key in THREAD_ENV_KEYS}):
+            identity_dir = root / "no-identity"
+            try:
+                module["derive_identity"](identity_dir, anchor, require_session=True)
+                raise AssertionError("watch must not invent SELF")
+            except module["IdentityRefused"]:
+                pass
+            require(not identity_dir.exists(), "refused identity never mints a session")
+
+        # Legacy worker metadata is observed without ever invoking git in
+        # the linked checkout. Explicit board paths cannot name that checkout.
+        worker_checkout = root / "linked-worker"
+        git("worktree", "add", "-q", "--detach", str(worker_checkout))
+        metadata = Path((worker_checkout / ".git").read_text().strip().removeprefix("gitdir: "))
+        module["durable_json"](metadata / "agent-do/coord/drops.json", {"drops": [
+            {"id": "drp-linked", "owner": "unknown", "for_agent_id": store.agent_id, "revision": 1}]})
+        original_git = globals_["git_output"]
+        original_branch = globals_["watch_branch_sha"]
+        called: list[Path] = []
+
+        def checked_git(cwd: Path, *args: str) -> str | None:
+            require(cwd != worker_checkout, "no command in worker checkout")
+            called.append(cwd)
+            return original_git(cwd, *args)
+
+        def checked_branch(cwd: Path, branch: str) -> str | None:
+            require(cwd != worker_checkout, "no branch read in worker checkout")
+            called.append(cwd)
+            return original_branch(cwd, branch)
+
+        with patch.dict(globals_, git_output=checked_git, watch_branch_sha=checked_branch):
+            args = module["parser"]().parse_args(["watch", "--boards", str(project)])
+            no_items = Watch(store, args)
+            require(any("drp-linked" in line for line in no_items.snapshot()), "legacy linked metadata observed")
+            try:
+                args.boards = str(worker_checkout)
+                Watch(store, args)
+                raise AssertionError("worker checkout is not a canonical board root")
+            except module["CoordinationRefused"] as exc:
+                require(exc.reason == "invalid_watch", str(exc))
+            nested = worker_checkout / "nested"
+            nested.mkdir()
+            try:
+                args.boards = str(nested)
+                Watch(store, args)
+                raise AssertionError("worker subdirectory is not a canonical board root")
+            except module["CoordinationRefused"] as exc:
+                require(exc.reason == "invalid_watch", str(exc))
+        require(called and all(path == project for path in called), "all watcher git commands stay at canonical root")
+
+        other = root / "other-board"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q", str(other)], check=True)
+        args = module["parser"]().parse_args(["watch", "--boards", f"{project},{other}"])
+        multi = Watch(store, args)
+        require(len(multi.boards) == 2 and multi.path != no_items.path, "multiple boards have a distinct baseline scope")
+        require(any(str(other) in line for line in multi.snapshot()), "both board branch sets observed")
+    print("  ok: watcher baseline, quiet wait, four signal classes, reassignment, foreign isolation, SELF lease and fail-closed reads", flush=True)
+
+
 def main() -> int:
+    test_watch()
     test_pulse_notifications()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp).resolve()

@@ -44,7 +44,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [coderabbit](#coderabbit) | Local AI diff review via CodeRabbit CLI — review uncommitted changes, staged diffs, or branch diffs before opening a PR | mixed | 6 |
 | [colab](#colab) | Google Colab notebook management | mixed | 4 |
 | [context](#context) | Knowledge library — fetch, index, and serve external reference docs. Complementary to zpc (experience journal). | mixed | 27 |
-| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 27 |
+| [coord](#coord) | Project-local agent state and interrupt broker | mixed | 29 |
 | [creds](#creds) | Secure credential storage and resolution for agent-do tools | mixed | 8 |
 | [cronitor](#cronitor) | Cronitor scheduled job and uptime monitoring | mixed | 11 |
 | [db](#db) | Control database clients | mixed | 5 |
@@ -61,7 +61,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [gcp](#gcp) | Google Cloud Platform management — REST API for projects, APIs, secrets, service accounts + Console automation for OAuth credentials | mixed | 19 |
 | [gh](#gh) | GitHub issues, pull requests, reviews, and merges | mixed | 32 |
 | [ghidra](#ghidra) | Ghidra reverse engineering automation | read | 4 |
-| [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 29 |
+| [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 31 |
 | [handbrake](#handbrake) | Convert ripped video (MKV) to Plex-ready MP4 via HandBrakeCLI — probe a file's titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs | mixed | 7 |
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
@@ -77,7 +77,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [linear](#linear) | Control Linear | mixed | 3 |
 | [logs](#logs) | Control log aggregation | read | 3 |
 | [macos](#macos) | Control native macOS desktop applications via accessibility APIs | mixed | 6 |
-| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 35 |
+| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 37 |
 | [meet](#meet) | Google Meet control | mixed | 4 |
 | [meetings](#meetings) | Unified enterprise meeting orchestration across Zoom, Google Meet, and Microsoft Teams | mixed | 14 |
 | [memory](#memory) | Persistent memory and context | mixed | 4 |
@@ -1220,7 +1220,9 @@ Concurrency: `mixed`
 
 **Commands**
 
+- `watch`: One-shot signal-diff watcher: watch [--items mn-a,mn-b] [--boards path1,path2] [--branches main,staging] [--cadence 8] [--init-baseline | --once] [--state-dir \<dir>] [--json]; initialize before arming in the background, exits 0 on change (--once exits 1 when quiet); watches assigned worker drops, reports, presence and branch refs, renewing only SELF at most every three minutes
 - `lead`: Responsibility routing: lead directory | sync | route \<item> \<path> --operation \<id> [--note \<text>] [--action]; resolves canonical Manna responsibility, records deduplicated catch-up drops, preserves dispatched recipients, and leaves unavailable leads pending
+- `work`: Durable work exchanges: work sync materializes Manna submissions/corrections and transfers as coord-wake/1 obligations; work ask \<item> --operation \<id> --note \<text> [--reply-to \<drop>] preserves authorship and reply relations; acknowledgment is not resolution
 - `project`: Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation \<id>; migrate is explicit and project-local, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses Holy authenticated host execution at the recorded authority
 - `touch`: Renew current agent presence lease and report active peers
 - `whoami`: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
@@ -1299,11 +1301,13 @@ agent-do coord stop --note "lane 14 shipped"
 
 **Safety (from contracts)**
 
-- Read-only (snapshot/verify; safe to parallelize): `aliases`, `claims`, `drops`, `history`, `need list`, `peers`, `publishes`, `status`, `territory`, `whoami`, `worker`
-- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `lead`, `need add`, `need clear`, `project`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`
+- Read-only (snapshot/verify; safe to parallelize): `aliases`, `claims`, `drops`, `history`, `need list`, `peers`, `publishes`, `status`, `territory`, `watch`, `whoami`, `worker`
+- Write (connect/interact/save): `alias`, `bell`, `bye`, `claim soft`, `claim strong`, `drop`, `focus`, `guard`, `interrupts`, `lead`, `need add`, `need clear`, `project`, `publish add`, `publish clear`, `pulse`, `release`, `role`, `stop`, `touch`, `work`
 - destructive (irreversible data loss; confirm before auto-running): `bye`, `need clear`, `publish clear`
-- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `lead`, `project`, `pulse`
-- composite (one call performs several beats internally): `lead`, `touch`
+- long_running (daemon/stream/session; may never return): `watch`
+- polymorphic (beat decided by payload or flag at call time): `guard`, `interrupts`, `lead`, `project`, `pulse`, `work`
+- composite (one call performs several beats internally): `lead`, `touch`, `work`
+- own_state (writes only its own cache/state; parallel-safe): `watch`
 
 ### creds
 
@@ -2104,13 +2108,15 @@ Concurrency: `mixed`
 - `conflicts`: List unmerged files with conflict-marker counts
 - `recover`: Read-only reflog and unreachable-commit report
 - `sweep`: Preview safe local branch deletion; mutate only with --apply
-- `integration enable`: Opt this repository into Managed Integration (target, checks, authority) in the common git dir's config
+- `integration enable`: Opt this repository into Managed Integration (target, checks-first or review-and-checks policy, checks, authority) in the common git dir's config
 - `integration disable`: Stop new dispatch and automatic landing; keep status, recovery, pending submissions and worktrees
 - `integration config`: Show the integration policy and whether it is off, enabled, disabled or invalid
 - `integration workspace add`: Register one worktree and branch for the current assignment attempt, bound to the claimant
 - `integration workspace list`: List registered assignment workspaces with their latest submission state
 - `integration submit`: Queue the workspace branch tip for integration, pinning commit, submission id, attempt and evidence
-- `integration run`: Build, validate and land queued submissions against the unchanged tested base; one integrator per repository
+- `integration review`: Record independent approval for an exact submission and attempt, reviewed blob transitions, target and policy in existing Manna decisions
+- `integration revoke-review`: Revoke a recorded pre-landing approval; final Manna acceptance stays separate
+- `integration run`: Review, validate and land queued submissions against the unchanged tested base; one integrator per repository
 - `integration recover`: Finish or void a landing interrupted before or after the ref update, never landing twice
 - `integration status`: Report building, queued, integrating, landed or blocked per item with reason, receipts and next action
 
@@ -2138,9 +2144,9 @@ agent-do git sweep
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `conflicts`, `diff`, `integration config`, `integration status`, `integration workspace list`, `log`, `recover`, `snap diff`, `snap list`, `snapshot`, `status`, `worktree list`
-- Write (connect/interact/save): `branch`, `commit`, `integration disable`, `integration enable`, `integration recover`, `integration run`, `integration submit`, `integration workspace add`, `pull`, `push`, `snap restore`, `stash`, `sweep`, `sync`, `worktree add`, `worktree relocate`, `worktree remove`
+- Write (connect/interact/save): `branch`, `commit`, `integration disable`, `integration enable`, `integration recover`, `integration review`, `integration revoke-review`, `integration run`, `integration submit`, `integration workspace add`, `pull`, `push`, `snap restore`, `stash`, `sweep`, `sync`, `worktree add`, `worktree relocate`, `worktree remove`
 - destructive (irreversible data loss; confirm before auto-running): `snap restore`, `sweep`, `worktree remove`
-- sensitive (emits or persists secret material; guard output): `integration disable`, `integration enable`
+- sensitive (emits or persists secret material; guard output): `integration disable`, `integration enable`, `integration review`, `integration revoke-review`
 - long_running (daemon/stream/session; may never return): `integration run`, `worktree relocate`
 - polymorphic (beat decided by payload or flag at call time): `branch`, `sweep`, `worktree relocate`
 - composite (one call performs several beats internally): `integration recover`, `integration run`, `worktree relocate`
@@ -2745,22 +2751,24 @@ Concurrency: `write`
 **Commands**
 
 - `lead`: Responsibility operations (manna-responsibility/1): lead apply|delegate --request \<file|-> | directory | show \<id> | check \<id> --capability \<power>; apply consumes explicit scopes, principal, expected generations, board/authority and operation IDs; no hiring or implicit authority
+- `teams`: Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request \<file|->; directory and reconcile expose canonical waiting/listening/host intents; observe \<assignment> reads trusted Holy receipts. No harness launch or model polling. Gate consumes manna-integration/1 approval and exact-candidate receipts under final authority/assignment/pause/reservation/policy locks; MI owns candidate validation
 - `init`: Initialize .manna plus the tracked .handoff workflow scaffold
 - `migrate`: Atomically admit a legacy board into strict paired workflow state
 - `status`: Show current session and claimed issues
-- `state`: Emit the full derived board model as JSON or YAML, including graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields
+- `state`: Emit the full derived board model as JSON or YAML, including canonical fail-closed dispatch_plan waves (--linked \<board-root> repeatable for federated plans), including bounded report summaries, graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields; --reports-only returns the constant-size report overview used by estate without Git or Coord scans
+- `plan`: Read canonical dispatch waves with summary counts and Steward freshness; --linked \<BOARD_ROOT> is repeatable, --circuit and --track filter without repacking, --all expands folded rows, --json emits manna-dispatch-plan/1
 - `estate`: Emit every registered board as the /api/boards model without starting or contacting the serve daemon
 - `create`: Create an issue; items and tracks generate a linked .handoff work order, with optional structured dispatch staffing metadata (--type track|item|dream, --track, --source, --dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json)
 - `claim`: Claim an issue for the current session (fails closed on broken handoff pairs; refuses dreams until converted and tracks until `handoff attach` gives them a work order)
 - `done`: Mark a claimed issue as done; a managed item closes only on recorded acceptance by an authorized coordinator, and a track only when every item in it is done: done \<id> [--assessment \<digest>]
 - `identity`: Print this session's public label and ownership proof (the token never prints) with resolution (manna-identity/1) and identity_health (session-identity-health/1, mismatches are not healthy); identity --preflight [--json] checks the launch environment against the canonical clear-list without resolving identity or accessing state, reports names/readers/consequences but no values, permits a complete valid deliberate Manna pin and exits 2 on any leak (launch-preflight/1); under the Antigravity CLI the session is the conversation its hook bound to the agy process, reported in a host block: identity [--json] | identity --bind-hook antigravity (hook-only: nominates the conversationId on stdin for the agy process above the hook; taken only from a hook of the signed Antigravity CLI process that holds that conversation's presence lock, one conversation per process; a command is refused before its input is read)
 - `coordinator`: Scoped coordinator authority, operator-granted and proof-bound: coordinator grant --session \<id> --proof \<sha256> [--item \<id>] [--track \<id>] [--project] [--capability \<power>] [--delegable \<power>] --reason \<text> | revoke \<grant-id> --reason \<text> | list
-- `managed`: Coordinator-owned closure: managed require \<id> --check \<name>... | correct \<id> --reason \<text> | release \<id> --reason \<text> [--isolated-checkout \<path>] (needs coord to have verified the worker dead or stopped, or a validated separate working tree; also completes an interrupted release) | history \<id> | recover \<id|board> (finish an incomplete state-plus-audit transaction: an item id for the operator, a granted coordinator, or the session that started it; board for a grant or revocation, operator only) | doctor [--probe] (commands, hook registration, and with --probe an end-to-end run through the real binaries and hooks)
-- `submit`: Claim-holder records its result for the current attempt (not acceptance): submit \<id> --report \<file|-> [--revision \<ref>]
+- `managed`: integration --request \<file|-> (manna-integration/1 exact-submission review, revoke, inspect and guarded landing; schema-3 decisions remain separate from final acceptance) | Coordinator-owned closure: managed require \<id> --check \<name>... | correct \<id> --reason \<text> | release \<id> --reason \<text> [--isolated-checkout \<path>] (needs coord to have verified the worker dead or stopped, or a validated separate working tree; also completes an interrupted release) | history \<id> | recover \<id|board> (finish an incomplete state-plus-audit transaction: an item id for the operator, a granted coordinator, or the session that started it; board for a grant or revocation, operator only) | doctor [--probe] (commands, hook registration, and with --probe an end-to-end run through the real binaries and hooks)
+- `submit`: Claim-holder records a managed submission or an optional ordinary report without changing completion rules (not acceptance): submit \<id> --report \<file|-> [--revision \<ref>] [--evidence \<receipt>]...
 - `accept`: Coordinator records one required check for the submission it reviewed at an explicitly pinned integration target; a submission or attempt that moved since the look is refused under the lock: accept \<id> --check \<name> --target \<ref> --evidence \<text> --submission \<sub-id> --attempt \<n> [--repin]
 - `assess`: Read-only closure assessment: target revision and kind, trailer evidence by relation, outstanding acceptance, incomplete transactions, authority, exact next action, and an assessment token (assess:v2 when closable, blocked:v2 otherwise) that done recomputes under the lock: assess \<id> [--target \<ref>] [--deployed \<sha>]
 - `order`: Move a paired item to a dense one-based handoff priority and synchronize generated presentation
-- `sync`: Derive numbered handoff filenames, blocker launch gates, and the README index from board state
+- `sync`: Derive numbered handoff filenames, blocker launch gates, and the README index from board state, then bring the git-tracked steward catalog (.manna/steward.json) current and wait for it (per-ticket intake of every stale ticket, then the whole-board Steward); the receipt is the steward field
 - `abandon`: Release a claimed issue back to open
 - `handoff`: Seal and bind an intentional canonical handoff edit (handoff seal \<id>); give an existing track its dispatch work order idempotently, adopting a document already at the canonical path (handoff attach \<track-id>)
 - `federation`: Initialize, inspect, or explicitly fork a portable Manna federation identity
@@ -2771,7 +2779,7 @@ Concurrency: `write`
 - `unblock`: Remove a blocker dependency
 - `list`: List issues (--status, --type, --track filters)
 - `locate`: Locate an id across registered boards from issue rows; returns matches, unreadable boards, absent roots and examined count (--json), without deriving state or writing files
-- `show`: Show issue details; exposes dispatch plus staffing.yaml-resolved dispatch_resolved when present, and for a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
+- `show`: Show issue details and bounded report references (manna-reports/1); --report loads full text and review/event history, --submission \<key> selects an exact historical report; exposes dispatch plus staffing.yaml-resolved dispatch_resolved when present, and for a track also reports its children (what is done, the next eligible item in dispatch order, what is held or waiting and why)
 - `update`: Update issue metadata including structured dispatch staffing (--dispatch, --clear-dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json); lifecycle state changes require claim, done, abandon, block, or unblock
 - `delete`: Delete issue
 - `context`: Get session context
@@ -2793,6 +2801,8 @@ agent-do manna create 'Fix login bug'
 agent-do manna list
 # read the complete derived board state
 agent-do manna state --json
+# brief the canonical dispatch waves
+agent-do manna plan --all
 # read every registered manna board
 agent-do manna estate --json
 # locate an item across registered boards
@@ -2833,17 +2843,17 @@ agent-do manna relations --resolve --check
 
 **Credentials**
 
-- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`
 
 **Safety (from contracts)**
 
-- Read-only (snapshot/verify; safe to parallelize): `assess`, `context`, `estate`, `identity`, `lint`, `list`, `locate`, `relations`, `show`, `state`, `status`
-- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `done`, `dream`, `federation`, `handoff`, `init`, `lead`, `managed`, `migrate`, `order`, `reconcile`, `relate`, `submit`, `sync`, `unblock`, `unrelate`, `update`
+- Read-only (snapshot/verify; safe to parallelize): `assess`, `context`, `estate`, `identity`, `lint`, `list`, `locate`, `plan`, `relations`, `show`, `state`, `status`
+- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `done`, `dream`, `federation`, `handoff`, `init`, `lead`, `managed`, `migrate`, `order`, `reconcile`, `relate`, `submit`, `sync`, `teams`, `unblock`, `unrelate`, `update`
 - destructive (irreversible data loss; confirm before auto-running): `delete`, `federation`, `migrate`, `unrelate`
-- sensitive (emits or persists secret material; guard output): `coordinator`, `lead`
-- long_running (daemon/stream/session; may never return): `serve`
-- polymorphic (beat decided by payload or flag at call time): `coordinator`, `federation`, `lead`, `managed`, `reconcile`, `relations`
-- composite (one call performs several beats internally): `assess`, `federation`, `lead`, `managed`, `migrate`, `order`, `sync`
+- sensitive (emits or persists secret material; guard output): `coordinator`, `lead`, `teams`
+- long_running (daemon/stream/session; may never return): `serve`, `sync`
+- polymorphic (beat decided by payload or flag at call time): `coordinator`, `federation`, `lead`, `managed`, `reconcile`, `relations`, `teams`
+- composite (one call performs several beats internally): `assess`, `federation`, `lead`, `managed`, `migrate`, `order`, `sync`, `teams`
 
 ### meet
 
@@ -3033,7 +3043,7 @@ Concurrency: `mixed`
 
 **Capabilities**
 
-- resolve fast, vision, and deep internal model roles
+- resolve fast, vision, deep, and corpus_audit internal model roles
 - expose provider, endpoint, modality, and generation capability records
 - preserve explicit user-selected models outside agent-do internals
 
@@ -3054,9 +3064,11 @@ agent-do models resolve vision --json
 
 **Credentials**
 
-- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`
 - `ANTHROPIC_API_KEY`: Anthropic internal model calls and live capability verification [recommended]
 - `OPENAI_API_KEY`: OpenAI Responses API fallback and live model verification
+- `OPENROUTER_API_KEY`: OpenRouter internal fast-model routing and live catalog verification [recommended]
+- `GOOGLE_API_KEY`: Google Gemini internal vision/fast calls and live model verification [recommended]
 - Note: Provider keys are optional individually; doctor warns and skips an unconfigured provider.
 
 **Safety (from contracts)**
@@ -4951,7 +4963,7 @@ agent-do vision snapshot --faces
 
 **Credentials**
 
-- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
+- Optional: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`
 
 **Safety (from contracts)**
 

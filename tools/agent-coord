@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import fcntl
 import hashlib
 import hmac
@@ -16,6 +17,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
@@ -25,6 +27,14 @@ from typing import Any
 PROJECT_CONTRACT = "coord-project/1"
 RESERVATION_CONTRACT = "coord-reservation/1"
 PROJECT_VERSION = 1
+
+WATCH_GUIDANCE = """# How to watch your workers
+Lead/overseer: rely on Holy Host Controller native `coord-wake/1` push when managed by Holy.
+Otherwise initialize `agent-do coord watch --items <ids> --init-baseline`, then run
+`agent-do coord watch --items <ids>` in the background. It exits on the first signal
+change; act on the diff, then re-arm. Never start schedule/cron timers or foreground
+sleep loops to poll workers. Never execute git/build/test commands inside a worker's checkout.
+"""
 
 
 class CoordinationRefused(Exception):
@@ -231,6 +241,14 @@ def project_write_gate(cwd: Path, expected_root: Path, *, wait: bool = True, lay
 HELP = """agent-coord - Project-local state and interrupt broker
 
 Commands:
+  watch [--items mn-a,mn-b] [--boards path1,path2] [--branches main,staging]
+        [--cadence 8] [--init-baseline | --once] [--state-dir <dir>] [--json]
+                                         Initialize before arming in the background; exit 0 with a
+                                         unified diff on the first change, then re-arm after acting.
+                                         --once samples once (exit 1 when quiet). Without --items,
+                                         watch only SELF-addressed drops and branches. Default refs:
+                                         main, staging, manna/<watched-id>. Only SELF's lease is renewed,
+                                         at most once per three minutes. No worker checkout commands.
   project inspect                        Read coord-project/1 identity, migration and capabilities
   lead directory                         Current responsibility, presence and pending obligations
   work sync                              Reconcile Manna mutations and unresolved exchanges into coord-wake/1
@@ -1513,6 +1531,7 @@ def derive_identity(
     anchor: dict[str, Any],
     *,
     payload_session: str | None = None,
+    require_session: bool = False,
 ) -> dict[str, Any]:
     host_runtime = anchor.get("host_runtime")
     if host_runtime in HOST_BOUND_RUNTIMES:
@@ -1550,6 +1569,8 @@ def derive_identity(
         # still this process and no other: mint a session keyed to it, the
         # same way a plain shell gets one, and never fall through to a
         # variable a launching session left behind.
+        if require_session:
+            raise IdentityRefused("coord watch requires a bound native session; no fallback identity was minted")
         return minted_identity(coord_root, anchor) | {"native": native}
 
     pinned = anchor.get("pinned")
@@ -1621,6 +1642,8 @@ def derive_identity(
         if short:
             return {"agent_id": f"{prefix}-{short}", "source": env_key, "raw": value, "session": None}
 
+    if require_session:
+        raise IdentityRefused("coord watch requires the caller's own AGENT_DO_COORD_SESSION or native runtime identity")
     return minted_identity(coord_root, anchor)
 
 
@@ -2167,7 +2190,8 @@ def readdress_command(project_root: Path, drop: dict[str, Any], for_item: dict[s
 
 
 class CoordStore:
-    def __init__(self, cwd: Path, *, identify: bool = True, payload_session: str | None = None, observe: bool = False) -> None:
+    def __init__(self, cwd: Path, *, identify: bool = True, payload_session: str | None = None, observe: bool = False,
+                 require_session: bool = False) -> None:
         paths = resolve_project_paths(cwd)
         self.cwd = cwd.resolve()
         self.project_root = Path(paths["project_root"])
@@ -2205,7 +2229,7 @@ class CoordStore:
         if identify:
             self.anchor = process_anchor()
             with project_write_gate(self.cwd, self.coord_root, layout=self.layout):
-                ident = derive_identity(self.coord_root, self.anchor, payload_session=payload_session)
+                ident = derive_identity(self.coord_root, self.anchor, payload_session=payload_session, require_session=require_session)
             self._manna_identity = self.anchor.get("manna")
             self.agent_id = str(ident["agent_id"])
             self.identity_source = str(ident["source"])
@@ -2719,11 +2743,11 @@ class CoordStore:
             return dict(previous, identity_health=unavailable_identity_health("Manna did not resolve this invocation"))
         return None
 
-    def register_self(self, *, bind: bool = False) -> dict[str, Any]:
+    def register_self(self, *, bind: bool = False, watch: bool = False) -> dict[str, Any]:
         # The manna read happens outside the lock (manna takes its own board
         # lock and the hooks bound every coord call). First contact binds;
         # `touch` and `whoami` refresh.
-        existing = self._load_agents().get(self.agent_id)
+        existing = (self._agents_strictly() if watch else self._load_agents()).get(self.agent_id)
         if self.observe:
             return existing or {"agent_id": self.agent_id}
         binding: dict[str, Any] | None = None
@@ -2746,8 +2770,19 @@ class CoordStore:
         if bind_now:
             binding = self._bind_manna_identity(existing)
         with self.locked():
-            agents = self._load_agents()
+            agents = self._agents_strictly() if watch else self._load_agents()
             current = agents.get(self.agent_id, {})
+            if watch:
+                # A watcher is not a lifecycle sweep or a new session. Keep
+                # this check under the lock so overlapping invocations cannot
+                # renew SELF more than once in three minutes.
+                if current.get("identity_raw") and current["identity_raw"] != self.identity_raw:
+                    raise IdentityRefused("The watcher identity collides with a different session; no lease was renewed")
+                if current.get("stopped") or current.get("dead") or process_liveness(current) is False:
+                    raise IdentityRefused("The watcher caller has departed; refusing to revive its lease")
+                elapsed = age_seconds(current.get("last_seen"))
+                if elapsed is not None and elapsed < 180:
+                    return current
             anchor_fields: dict[str, Any] = {
                 "pid": self.anchor.get("pid"),
                 "pid_start": self.anchor.get("pid_start"),
@@ -2802,10 +2837,12 @@ class CoordStore:
             for revived_key in ("dead", "superseded_by", "tombstoned_at", "stopped", "stopped_at", "stop_note"):
                 current.pop(revived_key, None)
             agents[self.agent_id] = current
-            self._tombstone_superseded(agents)
-            pruned = self._prune(agents)
+            if not watch:
+                self._tombstone_superseded(agents)
+                pruned = self._prune(agents)
             self._save_agents(agents)
-            self._cascade_prune(pruned)
+            if not watch:
+                self._cascade_prune(pruned)
             return current
 
     def self_record(self, refresh: bool = True) -> dict[str, Any]:
@@ -6536,7 +6573,21 @@ class CoordStore:
             "peer_counts": peer_counts,
             "active_window_seconds": ACTIVE_WINDOW_SECONDS,
             "idle_window_seconds": IDLE_WINDOW_SECONDS,
+            "watch_guidance": self.watch_guidance(agent),
         }
+
+    def watch_guidance(self, agent: dict[str, Any]) -> str | None:
+        if agent.get("role") in {"overseer", "lead"}:
+            return WATCH_GUIDANCE
+        root = self.layout.canonical_root if self.layout else self.project_root
+        try:
+            if any(row.get("claimed_by") and row.get("status") == "in_progress"
+                   for row in watch_board_rows(root).values()):
+                return WATCH_GUIDANCE
+        except CoordinationRefused:
+            # A missing/broken board must not break the SessionStart hook.
+            pass
+        return None
 
     def status(self) -> dict[str, Any]:
         record = self.self_record()
@@ -6561,10 +6612,211 @@ class CoordStore:
         }
 
 
+def watch_board_rows(root: Path) -> dict[str, dict[str, Any]]:
+    path = root / ".manna" / "issues.jsonl"
+    try:
+        if path.is_symlink() or path.parent.is_symlink():
+            raise ValueError("symlinked board")
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str) for row in rows):
+            raise ValueError("invalid board rows")
+        result = {row["id"]: row for row in rows}
+        if len(result) != len(rows):
+            raise ValueError("duplicate item ids")
+        return result
+    except (OSError, ValueError) as exc:
+        raise CoordinationRefused("watch_unavailable", f"Cannot read canonical board {path}: {exc}") from exc
+
+
+def watch_csv(value: str | None) -> list[str]:
+    return sorted({part.strip() for part in (value or "").split(",") if part.strip()})
+
+
+def watch_branch_sha(root: Path, branch: str) -> str | None:
+    try:
+        result = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}^{{commit}}"],
+                                cwd=root, capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CoordinationRefused("watch_unavailable", f"Cannot read branch {branch} at {root}: {exc}") from exc
+    if result.returncode == 1:
+        return None  # A missing branch is a stable observation, including creation/deletion.
+    sha = result.stdout.strip()
+    if result.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+        raise CoordinationRefused("watch_unavailable", f"Cannot read branch {branch} at {root}")
+    return sha
+
+
+class CoordWatch:
+    """One invocation waits for one diff. Only SELF's lease and its baseline are written."""
+
+    def __init__(self, store: CoordStore, args: argparse.Namespace) -> None:
+        self.store = store
+        if store.identity_source in {"host+process", "TMUX_PANE+process"}:
+            raise IdentityRefused("coord watch requires the caller's own AGENT_DO_COORD_SESSION or native runtime identity")
+        if not 0 < args.cadence < float("inf"):
+            raise CoordinationRefused("invalid_watch", "--cadence must be finite and greater than zero")
+        self.items = watch_csv(args.items)
+        if any(not re.fullmatch(r"mn-[0-9a-f]{6,}", item) for item in self.items):
+            raise CoordinationRefused("invalid_watch", "--items requires comma-separated Manna item ids")
+        self.branches = watch_csv(args.branches) if args.branches is not None else ["main", "staging", *[f"manna/{item}" for item in self.items]]
+        if any(not branch or branch.startswith("-") or any(c in branch for c in "\n\r\0 ~^:?*[\\")
+               or ".." in branch or "@{" in branch for branch in self.branches):
+            raise CoordinationRefused("invalid_watch", "--branches requires local branch names")
+        default_root = store.layout.canonical_root if store.layout else store.project_root
+        roots = watch_csv(args.boards) or [str(default_root)]
+        self.boards: list[CoordStore] = []
+        for value in roots:
+            root = Path(value).expanduser().resolve()
+            if root.name == ".manna":
+                root = root.parent
+            # Board paths name primary checkouts. Never enter a worker's
+            # checkout to run commands, even to discover its branch.
+            for ancestor in (root, *root.parents):
+                marker = ancestor / ".git"
+                if marker.exists():
+                    if ancestor != root or not marker.is_dir():
+                        raise CoordinationRefused("invalid_watch", "--boards must name canonical board roots, not worker worktrees or subdirectories")
+                    break
+            if not root.is_dir():
+                raise CoordinationRefused("watch_unavailable", f"Board root is missing: {root}")
+            observer = CoordStore(root, identify=False, observe=True)
+            if str(observer.project_root) not in {str(board.project_root) for board in self.boards}:
+                self.boards.append(observer)
+        self.boards.sort(key=lambda board: str(board.project_root))
+        self.scope = {"self": store.agent_id, "identity": store.identity_raw,
+                      "boards": [str(board.project_root) for board in self.boards],
+                      "items": self.items, "branches": sorted(self.branches)}
+        key = hashlib.sha256(json.dumps(self.scope, sort_keys=True).encode()).hexdigest()
+        directory = Path(args.state_dir).expanduser() if args.state_dir else store.coord_root / "watch"
+        self.path = directory / f"{key}.json"
+        self.args = args
+
+    def snapshot(self) -> list[str]:
+        lines: list[str] = []
+        found: set[str] = set()
+
+        def signal(kind: str, board: CoordStore, key: str, value: Any) -> None:
+            lines.append(f"{kind} {board.project_root} {key} " + json.dumps(value, sort_keys=True, separators=(",", ":")))
+
+        for board in self.boards:
+            root = board.project_root
+            if board.layout and not (root / ".git").is_dir():
+                raise CoordinationRefused("watch_unavailable", f"Canonical Git checkout is unavailable: {root}")
+            rows = watch_board_rows(root) if self.items else {}
+            selected = [rows[item] for item in self.items if item in rows]
+            found.update(row["id"] for row in selected)
+            # Legacy Coord stores live under Git metadata, including linked
+            # worktrees. Reading those files never executes in their checkouts.
+            stores = legacy_stores(board.layout) if board.layout and board.storage == "git-local" else [board.coord_root]
+            observations: list[tuple[Path, dict[str, Any], list[dict[str, Any]]]] = []
+            for path in stores:
+                agents = strict_json(path / "agents.json", {"agents": {}})
+                drops = strict_json(path / "drops.json", {"drops": []})
+                if (not isinstance(agents, dict) or not isinstance(agents.get("agents"), dict)
+                        or not isinstance(drops, dict) or not isinstance(drops.get("drops"), list)
+                        or agents.get("version", 1) != PROJECT_VERSION or drops.get("version", 1) != PROJECT_VERSION
+                        or any(not isinstance(row, dict) for row in agents["agents"].values())
+                        or any(not isinstance(row, dict) for row in drops["drops"])):
+                    raise CoordinationRefused("watch_unavailable", f"Invalid Coord observations at {path}")
+                observations.append((path, agents["agents"], drops["drops"]))
+            workers: set[str] = set()
+            for row in selected:
+                payload, message = manna_json(["show", row["id"], "--report", "--json"], cwd=root)
+                if not payload or not isinstance(payload.get("issue"), dict) or not isinstance(payload.get("reports"), dict):
+                    raise CoordinationRefused("watch_unavailable", message or f"Missing item/report read for {row['id']}")
+                issue = payload["issue"]
+                if issue.get("id") != row["id"] or payload["reports"].get("availability") != "available":
+                    raise CoordinationRefused("watch_unavailable", f"Incomplete item/report read for {row['id']}")
+                signal("item", board, row["id"], {key: issue.get(key) for key in
+                       ("status", "claimed_by", "claimed_at", "handoff_digest", "updated_at")})
+                detail = payload.get("report_detail")
+                if not isinstance(detail, dict) or detail.get("availability") != "available":
+                    raise CoordinationRefused("watch_unavailable", f"Missing report detail for {row['id']}")
+                signal("report", board, row["id"], {"summary": payload["reports"],
+                       "detail_sha256": hashlib.sha256(json.dumps(detail, sort_keys=True).encode()).hexdigest()})
+                # Match the current assignment, never fuzzy labels, aliases,
+                # or every peer on the shared board. Retain dead/stopped rows
+                # so the transition itself remains observable.
+                for _, agents, _ in observations:
+                    for agent_id, record in agents.items():
+                        binding = record.get("manna") or {}
+                        if (issue.get("claimed_by") and issue.get("claim_token_hash")
+                                and isinstance(binding, dict)
+                                and binding.get("session") == issue["claimed_by"]
+                                and binding.get("proof") == issue["claim_token_hash"]):
+                            workers.add(agent_id)
+            for path, agents, drops in observations:
+                for agent_id in sorted(workers & agents.keys()):
+                    if agent_id != self.store.agent_id:
+                        signal("presence", board, f"{path}:{agent_id}", classify_presence(agents[agent_id]))
+                for drop in drops:
+                    if drop.get("status") == "resolved":
+                        continue
+                    if drop.get("owner") in workers or drop.get("for_agent_id") == self.store.agent_id:
+                        signal("drop", board, f"{path}:{drop.get('id')}", drop)
+            for branch in self.branches:
+                sha = watch_branch_sha(root, branch)
+                signal("branch", board, branch, sha)
+        missing = set(self.items) - found
+        if missing:
+            raise CoordinationRefused("watch_unavailable", "Watched items are absent: " + ", ".join(sorted(missing)))
+        return sorted(lines)
+
+    def run(self) -> int:
+        # A second arming of this exact scope must not consume the first one's
+        # baseline. Other scopes/Leads have their own lock and state file.
+        try:
+            with file_lock(self.path.with_suffix(".lock"), wait=False):
+                return self._run_locked()
+        except BlockingIOError as exc:
+            raise CoordinationRefused("watch_busy", "A watcher for this caller and scope is already armed") from exc
+        except OSError as exc:
+            raise CoordinationRefused("watch_unavailable", f"Watcher state is unavailable: {exc}") from exc
+
+    def _run_locked(self) -> int:
+        baseline = strict_json(self.path)
+        if baseline is not None and (not isinstance(baseline, dict) or baseline.get("contract") != "coord-watch/1"
+                or baseline.get("scope") != self.scope or not isinstance(baseline.get("lines"), list)
+                or any(not isinstance(line, str) for line in baseline["lines"])):
+            raise CoordinationRefused("invalid_watch", "Invalid watcher baseline; no baseline was changed")
+        if baseline is None and not self.args.init_baseline:
+            raise CoordinationRefused("watch_uninitialized", "Run the same watch command with --init-baseline before arming")
+        while True:
+            self.store.register_self(watch=True)
+            lines = self.snapshot()
+            if self.args.init_baseline:
+                durable_json(self.path, {"contract": "coord-watch/1", "scope": self.scope, "lines": lines})
+                return print_payload({"success": True, "tool": "coord", "initialized": True,
+                                      "baseline": str(self.path), "signals": len(lines)}, self.args.json)
+            if lines != baseline["lines"]:
+                diff = "\n".join(difflib.unified_diff(baseline["lines"], lines, fromfile="baseline", tofile="current", lineterm="")) + "\n"
+                durable_json(self.path, {"contract": "coord-watch/1", "scope": self.scope, "lines": lines})
+                if self.args.json:
+                    return print_payload({"success": True, "tool": "coord", "changed": True, "diff": diff,
+                                          "baseline": str(self.path)}, True)
+                print(diff, end="")
+                return 0
+            if self.args.once:
+                if self.args.json:
+                    print_payload({"success": True, "tool": "coord", "changed": False, "baseline": str(self.path)}, True)
+                return 1
+            time.sleep(self.args.cadence)
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--json", action="store_true")
     sub = p.add_subparsers(dest="command")
+
+    watch_p = sub.add_parser("watch", description="Wait for one signal diff; exit 0 on change, --once exits 1 when quiet.")
+    watch_p.add_argument("--items", help="Comma-separated item ids; omitted watches only SELF-addressed drops and branches")
+    watch_p.add_argument("--boards", help="Comma-separated canonical board roots; default is this project's primary checkout")
+    watch_p.add_argument("--branches", help="Comma-separated local branches; default main,staging,manna/<watched-id>")
+    watch_p.add_argument("--cadence", type=float, default=8)
+    watch_p.add_argument("--state-dir")
+    watch_mode = watch_p.add_mutually_exclusive_group()
+    watch_mode.add_argument("--init-baseline", action="store_true")
+    watch_mode.add_argument("--once", action="store_true")
 
     project_p = sub.add_parser("project")
     project_sub = project_p.add_subparsers(dest="project_command", required=True)
@@ -6988,7 +7240,7 @@ def main(argv: list[str]) -> int:
         if observing:
             store = CoordStore(Path.cwd(), identify=False, observe=True)
         else:
-            store = CoordStore(Path.cwd(), payload_session=payload_session)
+            store = CoordStore(Path.cwd(), payload_session=payload_session, require_session=args.command == "watch")
     except IdentityRefused as refusal:
         return error(str(refusal), args.json, code=2, **({"identity_health": refusal.health} if refusal.health else {}))
 
@@ -7005,6 +7257,9 @@ def main(argv: list[str]) -> int:
             }
         )
         return print_payload(payload, args.json)
+
+    if args.command == "watch":
+        return CoordWatch(store, args).run()
 
     if args.command == "whoami":
         record = store.register_self(bind=True)
@@ -7155,10 +7410,14 @@ def main(argv: list[str]) -> int:
     if args.command == "role":
         if args.role_command == "set":
             payload, overlaps = store.set_role(args.role, args.mode, args.territory)
-            return print_payload(
-                {"success": True, "tool": "coord", "role": payload, "overlaps": overlaps},
+            result = print_payload(
+                {"success": True, "tool": "coord", "role": payload, "overlaps": overlaps,
+                 **({"watch_guidance": WATCH_GUIDANCE} if args.role == "overseer" and args.json else {})},
                 args.json,
             )
+            if args.role == "overseer" and not args.json:
+                print(WATCH_GUIDANCE)
+            return result
         return error("role requires set", args.json, code=2)
 
     if args.command == "territory":

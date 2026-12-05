@@ -21,9 +21,12 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parent.parent
 CLAUDE_HOOK = REPO / "hooks" / "claude" / "agent-do-session-start.sh"
@@ -146,6 +149,10 @@ def build_stub(root: Path, *, direct_coord: bool, interrupts: dict) -> tuple[Pat
     dispatcher = bindir / "agent-do"
     dispatcher.write_text(STUB, encoding="utf-8")
     dispatcher.chmod(0o755)
+    # The real hook resolves its identity helper beside the dispatcher.
+    # Keep that prerequisite real even when service reads use fixtures.
+    (bindir / "lib").mkdir(exist_ok=True)
+    (bindir / "lib/hook_identity.py").write_text((REPO / "lib/hook_identity.py").read_text(), encoding="utf-8")
 
     if direct_coord:
         tools = bindir / "tools"
@@ -221,9 +228,11 @@ def test_session_identity_exports_are_complete_and_private() -> None:
 
         check("identity hook exits 0", proc.returncode == 0, proc.stderr)
         exports = env_file.read_text(encoding="utf-8")
+        assignments = {parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
+                       for line in exports.splitlines() if (parts := shlex.split(line)) and parts[0] == "export"}
         check(
             "coord identity is pinned",
-            'export AGENT_DO_COORD_SESSION="stub-session"' in exports,
+            assignments.get("AGENT_DO_COORD_SESSION") == "stub-session",
             exports,
         )
         claude_lines = [
@@ -231,7 +240,7 @@ def test_session_identity_exports_are_complete_and_private() -> None:
         ]
         check(
             "Manna rides the derived identity, pinned exactly once",
-            len(claude_lines) == 1 and 'export CLAUDE_SESSION_ID="stub-session"' in exports,
+            len(claude_lines) == 1 and assignments.get("CLAUDE_SESSION_ID") == "stub-session",
             exports,
         )
         check(
@@ -252,10 +261,12 @@ def test_session_identity_exports_are_complete_and_private() -> None:
             {"MANNA_SESSION_ID": "stale-partial-owner"},
         )
         partial_exports = partial_file.read_text(encoding="utf-8")
+        partial_assignments = {parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
+                               for line in partial_exports.splitlines() if (parts := shlex.split(line)) and parts[0] == "export"}
         check(
             "incomplete inherited identity is neutralized for derivation",
-            'export MANNA_SESSION_ID=""' in partial_exports
-            and 'export CLAUDE_SESSION_ID="stub-session"' in partial_exports
+            partial_assignments.get("MANNA_SESSION_ID") == ""
+            and partial_assignments.get("CLAUDE_SESSION_ID") == "stub-session"
             and "stale-partial-owner" not in partial_exports,
             partial_exports,
         )
@@ -669,7 +680,30 @@ def test_unreadable_answers_degrade_quietly() -> None:
                 check(f"{label}: no {section} section", section not in context, context)
 
 
+def test_watch_guidance_survives_hook_branches() -> None:
+    guidance = runpy.run_path(str(REPO / "tools/agent-coord"))["WATCH_GUIDANCE"]
+    print("Lead watch guardrail:")
+    for interrupts in (INTERRUPTS_NONE, INTERRUPTS_SOME):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=interrupts)
+            (fixtures / "coord-touch.json").write_text(json.dumps({**TOUCH, "watch_guidance": guidance}))
+            proc = run_hook(root, bindir, fixtures, log, "valid")
+            check("Claude keeps the law with or without interrupts", guidance.strip() in context_of(proc), proc.stderr)
+    codex = runpy.run_path(str(REPO / "hooks/codex/agent-do-session-start.py"))
+    for touch, interrupts in ((TOUCH, INTERRUPTS_NONE), (TOUCH, INTERRUPTS_SOME), ({}, INTERRUPTS_NONE)):
+        with patch.dict(codex["coord"].__globals__, coord_reads=lambda *a: ({**touch, "watch_guidance": guidance}, interrupts)):
+            check("Codex keeps the law in every render branch", guidance.strip() in codex["coord"]("agent-do", "/project"))
+    cursor = CURSOR_HOOK.read_text()
+    antigravity = (REPO / "hooks/antigravity/agent_do_antigravity_lifecycle.py").read_text()
+    check("Cursor delegates to the shared SessionStart", 'run_canonical_hook(repo, "hooks/claude/agent-do-session-start.sh", payload)' in cursor)
+    check("Antigravity delegates to the shared SessionStart", 'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in antigravity)
+    check("law names native push and one-shot fallback", "coord-wake/1" in guidance and "--init-baseline" in guidance and "re-arm" in guidance)
+    check("law forbids timers and worker checkout commands", "Never start schedule/cron timers or foreground" in guidance and "Never execute git/build/test" in guidance)
+
+
 def main() -> int:
+    test_watch_guidance_survives_hook_branches()
     test_wellformed_reads_render_identically()
     test_interrupts_take_precedence()
     test_unreadable_answers_degrade_quietly()

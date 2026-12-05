@@ -4204,6 +4204,7 @@ tools:
     - merge harness hook observations and timestamped external supervisor verdicts into shared six-state pulse telemetry without renewing target liveness, then rank live peers attention-first
     - expose the wake demands open action drops raise to a host adapter (contract coord-wake/1), let one live consumer reserve a demand under its own coord identity, fence the transport with a durable dispatch-started mark, and record transport receipts (waiting, dispatching, submitted, unknown, failed, released) that never count as the recipient's acknowledgment; a holder that dies after dispatch-started leaves the outcome unknown until transport evidence establishes it
     commands:
+      watch: 'One-shot signal-diff watcher: watch [--items mn-a,mn-b] [--boards path1,path2] [--branches main,staging] [--cadence 8] [--init-baseline | --once] [--state-dir <dir>] [--json]; initialize before arming in the background, exits 0 on change (--once exits 1 when quiet); watches assigned worker drops, reports, presence and branch refs, renewing only SELF at most every three minutes'
       lead: "Responsibility routing: lead directory | sync | route <item> <path> --operation <id> [--note <text>] [--action]; resolves canonical Manna responsibility, records deduplicated catch-up drops, preserves dispatched recipients, and leaves unavailable leads pending"
       work: "Durable work exchanges: work sync materializes Manna submissions/corrections and transfers as coord-wake/1 obligations; work ask <item> --operation <id> --note <text> [--reply-to <drop>] preserves authorship and reply relations; acknowledgment is not resolution"
       project: 'Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation <id>; migrate is explicit and project-local, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses Holy authenticated host execution at the recorded authority'
@@ -4303,6 +4304,7 @@ tools:
       default_command: status
     contracts:
       snapshot:
+      - watch
       - lead
       - project
       - whoami
@@ -4342,6 +4344,9 @@ tools:
       - drop
       - bell
       attributes:
+        watch:
+        - long_running
+        - own_state
         lead:
         - polymorphic
         - composite
