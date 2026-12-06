@@ -472,6 +472,214 @@ fn has_path(adj: &HashMap<String, HashSet<String>>, start: &str, target: &str) -
     false
 }
 
+fn strip_leading_markers(title: &str) -> &str {
+    let original = title.trim_start();
+    let mut rest = original;
+    while rest.starts_with('[') {
+        let Some(close) = rest[1..].find(']').map(|idx| idx + 1) else {
+            break;
+        };
+        rest = rest[close + 1..].trim_start();
+    }
+    let stripped = rest.trim();
+    if stripped.is_empty() {
+        original
+    } else {
+        stripped
+    }
+}
+
+pub(crate) fn is_structural_operator_title(title: &str) -> bool {
+    let stripped_lower = strip_leading_markers(title).to_ascii_lowercase();
+    let full_lower = title.to_ascii_lowercase();
+    if stripped_lower.starts_with("field check:") || full_lower.contains("[field check]") {
+        return true;
+    }
+    let upper = title.to_ascii_uppercase();
+    [
+        "[DECISION]",
+        "[OWNER]",
+        "[HUMAN]",
+        "[APPROVAL]",
+        "[GATE]",
+        "[POLICY]",
+    ]
+    .iter()
+    .any(|marker| upper.contains(marker))
+}
+
+fn preserve_feature_prefix_title(raw_title: &str, display_title: &str) -> String {
+    let cleaned = display_title.trim();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let stripped = strip_leading_markers(raw_title).trim();
+    let Some(colon) = stripped.find(':') else {
+        return cleaned.to_string();
+    };
+    if colon == 0 || colon > 28 {
+        return cleaned.to_string();
+    }
+    let head = stripped[..colon].trim();
+    let rest = stripped[colon + 1..].trim();
+    if head.is_empty()
+        || rest.is_empty()
+        || head.contains('/')
+        || head.to_ascii_lowercase().starts_with("mn-")
+        || head.split_whitespace().count() > 4
+        || !head.chars().next().is_some_and(char::is_alphabetic)
+    {
+        return cleaned.to_string();
+    }
+    let head_lower = head.to_ascii_lowercase();
+    if matches!(
+        head_lower.as_str(),
+        "field check"
+            | "track"
+            | "dream"
+            | "fix"
+            | "bug"
+            | "feat"
+            | "feature"
+            | "chore"
+            | "refactor"
+            | "test"
+            | "tests"
+            | "docs"
+            | "doc"
+            | "wip"
+            | "todo"
+            | "follow-up"
+            | "followup"
+            | "note"
+            | "issue"
+            | "spike"
+    ) {
+        return cleaned.to_string();
+    }
+    let cleaned_lower = cleaned.to_ascii_lowercase();
+    if cleaned_lower.starts_with(&format!("{head_lower}:")) || contains_phrase_word_bounded(&cleaned_lower, &head_lower) {
+        return cleaned.to_string();
+    }
+    format!("{head}: {cleaned}")
+}
+
+fn contains_phrase_word_bounded(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    let bytes = haystack_lower.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + rel;
+        let end = idx + needle_lower.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn is_prerequisite_only_summary(issue: &Issue, summary: &str) -> bool {
+    let paired = issue
+        .prompt
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty())
+        && issue
+            .handoff_digest
+            .as_deref()
+            .is_some_and(|d| !d.trim().is_empty());
+    if !paired {
+        return false;
+    }
+    let issue_text = format!(
+        "{}\n{}",
+        issue.title,
+        issue.description.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    if [
+        "design first",
+        "design-first",
+        "spec first",
+        "spec-first",
+        "not ready to build",
+        "not yet ready to build",
+    ]
+    .iter()
+    .any(|kw| issue_text.contains(kw))
+    {
+        return false;
+    }
+    let lower = summary.to_ascii_lowercase();
+    let has_prereq = [
+        "prerequisite",
+        "counterpart",
+        "cross-board",
+        "depends_on",
+        "blocked_by",
+        "independent acceptance",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let has_spec_gap = [
+        "undecided",
+        "no buildable scope",
+        "vague wish",
+        "need a spec",
+        "needs a spec",
+        "design first",
+        "design-first",
+        "spec first",
+        "spec-first",
+        "unapproved design",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    has_prereq && !has_spec_gap
+}
+
+fn normalize_resolved_entry(issue: &Issue, raw: &CatalogItem) -> CatalogItem {
+    let mut entry = raw.clone();
+    if issue.issue_type != IssueType::Item {
+        return entry;
+    }
+    if is_structural_operator_title(&issue.title) && entry.work_kind != WorkKind::Check {
+        entry.work_kind = WorkKind::Check;
+        entry.footprint = Footprint::default();
+        entry.staffing = Some(CatalogStaffing {
+            intent: "operator".to_string(),
+            actor: Some("operator".to_string()),
+            runtime: None,
+            tier: None,
+            level: None,
+            rationale: entry.staffing.as_ref().and_then(|s| s.rationale.clone()),
+        });
+    }
+    if entry.readiness == Readiness::NeedsSpec {
+        let prereq_findings: Vec<&ItemFinding> = entry
+            .findings
+            .iter()
+            .filter(|f| f.kind == "park_as_dream")
+            .collect();
+        if !prereq_findings.is_empty()
+            && prereq_findings
+                .iter()
+                .all(|f| is_prerequisite_only_summary(issue, &f.summary))
+        {
+            entry.readiness = Readiness::Ready;
+            entry.findings.retain(|f| f.kind != "park_as_dream");
+        }
+    }
+    if entry.work_kind != WorkKind::Check {
+        entry.display_title = preserve_feature_prefix_title(&issue.title, &entry.display_title);
+    }
+    entry
+}
+
 pub fn resolve_steward_snapshot(root: &Path, issues: &[Issue]) -> StewardSnapshot {
     resolve_steward_snapshot_from(&load_catalog(root), issues)
 }
@@ -545,7 +753,7 @@ pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> St
         items.insert(
             issue.id.clone(),
             ResolvedStewardItem {
-                entry: entry.clone(),
+                entry: normalize_resolved_entry(issue, entry),
                 circuit_label: circuit_label.to_string(),
                 fresh,
             },
@@ -632,6 +840,13 @@ pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> St
                     valid[index + 1..].iter().any(|b| edge_between(a, b))
                         || (valid.len() == 1
                             && direct_edges.get(*a).is_some_and(|set| !set.is_empty()))
+                }),
+                // Drop a board-level `park_as_dream` finding once none of its
+                // open tickets remain `needs_spec`.
+                "park_as_dream" => valid.iter().any(|id| {
+                    items
+                        .get(*id)
+                        .is_none_or(|resolved| resolved.entry.readiness != Readiness::Ready)
                 }),
                 _ => !valid.is_empty(),
             }

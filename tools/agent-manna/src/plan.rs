@@ -493,11 +493,53 @@ pub fn derive(states: &[Value]) -> Value {
             }
         }
     }
+    let open_blockers: HashSet<(String, String)> = all
+        .iter()
+        .filter(|r| r["status"] != "done")
+        .flat_map(|row| {
+            let root = text(row, "board_root").to_string();
+            let mut pairs: Vec<(String, String)> = rows(row, "blocked_by")
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|id| (root.clone(), id.to_string()))
+                .collect();
+            for relation in rows(row, "relations")
+                .iter()
+                .filter(|rel| rel["kind"] == "depends_on")
+            {
+                if let Some(found) = targets.get(text(relation, "to")) {
+                    for target in found {
+                        pairs.push((
+                            text(target, "board_root").to_string(),
+                            text(target, "id").to_string(),
+                        ));
+                    }
+                }
+            }
+            pairs
+        })
+        .collect();
     let (scheduled, done_earlier) = campaign(all, &missing_blockers);
     let mut waves = vec![wave(1)];
-    for (n, row) in scheduled {
+    for (n, mut row) in scheduled {
         while waves.len() <= n {
             waves.push(wave(waves.len() + 1));
+        }
+        let st = &row["steward"];
+        let is_operator_check = st["fresh"] == true
+            && (st["work_kind"] == "check"
+                || row["decision"] == true
+                || row["dispatch_resolved"]["actor"] == "operator");
+        if is_operator_check {
+            let key = (
+                text(&row, "board_root").to_string(),
+                text(&row, "id").to_string(),
+            );
+            row["check_role"] = if open_blockers.contains(&key) {
+                "gate".into()
+            } else {
+                "leaf".into()
+            };
         }
         let st = &row["steward"];
         let section = if row["status"] == "done" {
@@ -508,10 +550,7 @@ pub fn derive(states: &[Value]) -> Value {
             Some(("active", ""))
         } else if st["fresh"] != true {
             Some(("folded_verify_and_specs", "uncataloged_or_stale"))
-        } else if st["work_kind"] == "check"
-            || row["decision"] == true
-            || row["dispatch_resolved"]["actor"] == "operator"
-        {
+        } else if is_operator_check {
             Some(("folded_checks", "operator_check"))
         } else if st["work_kind"] == "maintenance" {
             Some(("folded_maintenance", "maintenance"))
@@ -829,6 +868,16 @@ pub fn render_report(report: &Value, all: bool) -> String {
                 }
             }
         }
+        let gating_checks: Vec<_> = rows(wave, "folded_checks")
+            .iter()
+            .filter(|r| r["check_role"] == "gate")
+            .collect();
+        if !gating_checks.is_empty() {
+            let _ = writeln!(out, "\nHuman Gates ({})", gating_checks.len());
+            for row in &gating_checks {
+                render_row(&mut out, row, report);
+            }
+        }
         for section in [
             "folded_maintenance",
             "folded_verify_and_specs",
@@ -838,10 +887,18 @@ pub fn render_report(report: &Value, all: bool) -> String {
                 .iter()
                 .filter(|r| r["dispatch_reason"] != "live_surface_serial")
                 .collect();
+            let role_note = if section == "folded_checks" && !items.is_empty() {
+                let gates = items.iter().filter(|r| r["check_role"] == "gate").count();
+                let leaves = items.len().saturating_sub(gates);
+                format!(" ({gates} gates, {leaves} leaf checks)")
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
-                "{section}: {}{}",
+                "{section}: {}{}{}",
                 items.len(),
+                role_note,
                 if all { "" } else { " (expand with --all)" }
             );
             if all {
@@ -1782,5 +1839,27 @@ mod tests {
         ]);
         adhoc["peers"] = json!([]);
         assert_eq!(builders(&derive(&[adhoc])), ["mn-0415e6"]);
+    }
+
+    #[test]
+    fn check_role_distinguishes_gating_human_checks_from_leaf_field_checks() {
+        let mut gate_check = item("mn-c00001", &[]);
+        gate_check["steward"]["work_kind"] = "check".into();
+        let mut leaf_check = item("mn-c00002", &[]);
+        leaf_check["steward"]["work_kind"] = "check".into();
+        let mut downstream = item("mn-b00001", &["src/feature.rs"]);
+        downstream["blocked_by"] = json!(["mn-c00001"]);
+
+        let plan = derive(&[board(vec![gate_check, leaf_check, downstream])]);
+        let wave1_checks = rows(&plan["waves"][0], "folded_checks");
+        let gate = wave1_checks.iter().find(|r| r["id"] == "mn-c00001").unwrap();
+        let leaf = wave1_checks.iter().find(|r| r["id"] == "mn-c00002").unwrap();
+        assert_eq!(gate["check_role"], "gate");
+        assert_eq!(leaf["check_role"], "leaf");
+
+        let rendered = render_report(&report(&json!({"dispatch_plan": plan}), None, None), false);
+        assert!(rendered.contains("Human Gates (1)"));
+        assert!(rendered.contains("mn-c00001"));
+        assert!(rendered.contains("folded_checks: 2 (1 gates, 1 leaf checks)"));
     }
 }

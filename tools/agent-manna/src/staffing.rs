@@ -1244,7 +1244,7 @@ impl StaffingPolicy {
             return None;
         }
         let title = issue.title.trim().to_ascii_lowercase();
-        if decision || title.starts_with("field check:") || title.contains("[field check]") {
+        if decision || crate::steward::is_structural_operator_title(&issue.title) {
             return Some(Self::operator(
                 None,
                 IntentSource::Inferred,

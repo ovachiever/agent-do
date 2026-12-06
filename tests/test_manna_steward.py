@@ -2027,7 +2027,184 @@ def test_project_reality_reaches_intake_and_board_payloads() -> None:
             )
 
 
+def test_prerequisite_hold_bracketed_field_checks_and_feature_prefixes() -> None:
+    require(
+        steward.is_structural_operator("[P2][WAR PLAN] field check: verify Wave Runner")
+        and steward.is_structural_operator("Field check: confirm roster"),
+        "bracket-prefixed field checks must be recognized as structural operator checks",
+    )
+    require(
+        steward.preserve_feature_prefix(
+            "Holy Ghost: native right-panel conversation, project contexts and Holy of Holies",
+            "Native Ghost conversations and project contexts",
+        )
+        == "Holy Ghost: Native Ghost conversations and project contexts",
+        "feature prefix dropped by LLM must be restored",
+    )
+    require(
+        steward.preserve_feature_prefix(
+            "Fresh Lead: deliver Rounds 2-3 through native channels",
+            "Deliver Fresh Lead follow-ups through native channels",
+        )
+        == "Deliver Fresh Lead follow-ups through native channels",
+        "feature prefix already present in display_title must not stutter",
+    )
+    require(
+        steward.preserve_feature_prefix(
+            "Field check: reboot the studio",
+            "Reboot the studio",
+        )
+        == "Reboot the studio",
+        "generic Field check prefix must not be forced onto display_title",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp_raw:
+        board = Board(Path(tmp_raw))
+        repo = board.repo
+        id_ghost = board.create(
+            "Holy Ghost: direct lead controls and canonical report presentation",
+            "Users can appoint or transfer leads without opening Ghost.",
+        )
+        id_tagged_check = board.create(
+            "[P2][WAR PLAN] field check: verify Wave Runner campaign in installed app",
+            "Operator runs installed app and verifies human gate pause.",
+        )
+        (repo / ".manna" / "federation.yaml").write_text(
+            "version: 1\n"
+            "board_id: mb-11111111111111111111111111111111\n"
+            "relations:\n"
+            f"- from: {id_ghost}\n"
+            "  kind: depends_on\n"
+            "  to: manna://mb-22222222222222222222222222222222/mn-8af047\n"
+            "  hint: Accepted lead foundation\n",
+            encoding="utf-8",
+        )
+        issues = steward.load_board_issues(repo)
+        catalog = steward.empty_catalog()
+        ctx = steward.IntakeContext.build(repo, issues, catalog)
+        require(
+            ctx.federation_relations_by_id.get(id_ghost)
+            == [
+                {
+                    "kind": "depends_on",
+                    "to": "manna://mb-22222222222222222222222222222222/mn-8af047",
+                    "hint": "Accepted lead foundation",
+                }
+            ],
+            f"federation relations did not load: {ctx.federation_relations_by_id}",
+        )
+        row_ghost = next(r for r in issues if r["id"] == id_ghost)
+        row_tagged = next(r for r in issues if r["id"] == id_tagged_check)
+
+        prereq_answer = {
+            "rationale": "Implement canonical lead controls on Board and roster.",
+            "intent": "engineering",
+            "display_title": "Add direct lead controls and team responsibility views",
+            "summary": "Users can appoint or transfer leads without opening Ghost.",
+            "work_kind": "build",
+            "readiness": "needs_spec",
+            "readiness_reason": 'The order requires independent acceptance of two cross-board interfaces before dependent implementation and says an "open, unaccepted prerequisite stops dependent work".',
+            "priority": "p2",
+            "paths": ["app/Sources/Roster/RosterView.swift"],
+            "shared_surfaces": [],
+            "live_surfaces": [],
+            "circuit": "",
+        }
+        built_ghost = steward.build_entry(row_ghost, prereq_answer, ctx, model="p/m")
+        require(
+            built_ghost["readiness"] == "ready"
+            and built_ghost["findings"] == []
+            and built_ghost["display_title"]
+            == "Holy Ghost: Add direct lead controls and team responsibility views",
+            f"paired ticket held only over prerequisite acceptance must normalize to ready: {built_ghost}",
+        )
+
+        wrong_verify_answer = {
+            "rationale": "Verify installed Wave Runner.",
+            "intent": "verification",
+            "display_title": "Verify Wave Runner campaign in installed app",
+            "summary": "Installed Wave Runner verified.",
+            "work_kind": "verify",
+            "readiness": "ready",
+            "readiness_reason": "Clear check.",
+            "priority": "p2",
+            "paths": ["app/Sources/Roster/RosterView.swift"],
+            "shared_surfaces": [],
+            "live_surfaces": [],
+            "circuit": "",
+        }
+        built_tagged = steward.build_entry(
+            row_tagged, wrong_verify_answer, ctx, model="p/m"
+        )
+        require(
+            built_tagged["work_kind"] == "check"
+            and built_tagged["staffing"]["intent"] == "operator"
+            and built_tagged["footprint"]["paths"] == [],
+            f"bracketed field check must override verify to operator check: {built_tagged}",
+        )
+
+        # Verify Rust read-time normalization + stale_rows drift detection on pre-existing drifted catalog entries.
+        drifted_catalog = steward.empty_catalog()
+        drifted_catalog["board"]["hash"] = steward.board_state_hash(issues)
+        drifted_catalog["board"]["findings"] = [
+            {
+                "kind": "park_as_dream",
+                "severity": "warn",
+                "ids": [id_ghost],
+                "summary": "Blocked on cross-board prerequisite acceptance.",
+            }
+        ]
+        drifted_catalog["items"][id_ghost] = {
+            **built_ghost,
+            "readiness": "needs_spec",
+            "display_title": "Add direct lead controls and team responsibility views",
+            "findings": [
+                {
+                    "kind": "park_as_dream",
+                    "severity": "warn",
+                    "summary": "Requires independent acceptance of cross-board counterpart first.",
+                }
+            ],
+        }
+        drifted_catalog["items"][id_tagged_check] = {
+            **built_tagged,
+            "work_kind": "verify",
+            "staffing": {
+                "intent": "verification",
+                "actor": "reviewer",
+                "runtime": "codex",
+                "tier": "flagship",
+                "level": "high",
+                "rationale": "Verify installed Wave Runner.",
+            },
+        }
+        (repo / steward.CATALOG_REL).write_text(
+            steward.canonical_json(drifted_catalog), encoding="utf-8"
+        )
+        drifted_ids = {r["id"] for r in steward.stale_rows(issues, drifted_catalog)}
+        require(
+            drifted_ids == {id_ghost, id_tagged_check},
+            f"stale_rows must detect contract drift for targeted repair: {drifted_ids}",
+        )
+        state = board.state()
+        by_id = {r["id"]: r for r in state["all"]}
+        require(
+            by_id[id_ghost]["steward"]["readiness"] == "ready"
+            and by_id[id_ghost]["steward"]["display_title"]
+            == "Holy Ghost: Add direct lead controls and team responsibility views"
+            and state["steward"]["findings"] == [],
+            f"Rust StewardSnapshot must normalize prerequisite-only hold and drop stale park_as_dream finding: {state['steward']}",
+        )
+        require(
+            by_id[id_tagged_check]["steward"]["work_kind"] == "check"
+            and by_id[id_tagged_check]["dispatch_resolved"]["intent"] == "operator"
+            and by_id[id_tagged_check]["dispatch_resolved"]["runtime"] is None,
+            f"Rust StewardSnapshot and StaffingPolicy must normalize bracketed field check: {by_id[id_tagged_check]}",
+        )
+
+
 def main() -> None:
+    test_prerequisite_hold_bracketed_field_checks_and_feature_prefixes()
     test_ripple_surfaces_stay_in_the_named_feature_slice()
     test_project_reality_context_extracts_bounded_read_only_evidence()
     test_project_reality_context_degrades_without_optional_sources()

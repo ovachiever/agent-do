@@ -62,7 +62,14 @@ BOARD_HASH_PREFIX = "steward-board/3"
 # count, and a row's stored hash is compared byte for byte across the two.
 SHORT_DIGEST_HEX_CHARS = 16
 
-LLM_WORK_KINDS = ("build", "live_run", "verify", "check", "maintenance", "serial_driver")
+LLM_WORK_KINDS = (
+    "build",
+    "live_run",
+    "verify",
+    "check",
+    "maintenance",
+    "serial_driver",
+)
 WORK_KINDS = ("dream", "track") + LLM_WORK_KINDS
 PRIORITIES = ("p0", "p1", "p2", "p3")
 READINESS = ("ready", "needs_spec")
@@ -105,15 +112,32 @@ BROAD_ROOT_SEGMENTS = {
 }
 
 # Balanced route groups belong to the path; surrounding prose brackets do not.
-PATH_SEGMENT = r"(?:[A-Za-z0-9_.+@-]|\([^()/\s]*\)|\[(?:[^\[\]/\s]|\[[^\[\]/\s]*\])*\])+"
+PATH_SEGMENT = (
+    r"(?:[A-Za-z0-9_.+@-]|\([^()/\s]*\)|\[(?:[^\[\]/\s]|\[[^\[\]/\s]*\])*\])+"
+)
 PATH_TOKEN_RE = re.compile(
     rf"(?<![A-Za-z0-9_./@-])({PATH_SEGMENT}(?:/{PATH_SEGMENT})+|[A-Za-z0-9_+-]+\.(?:swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md))(?![\w/@(\[])"
 )
 MULTI_INSTANCE_ENTRYPOINTS = {
-    "page.tsx", "page.ts", "layout.tsx", "loading.tsx", "error.tsx", "route.ts",
-    "index.ts", "index.tsx", "mod.rs", "lib.rs", "__init__.py", "README.md",
+    "page.tsx",
+    "page.ts",
+    "layout.tsx",
+    "loading.tsx",
+    "error.tsx",
+    "route.ts",
+    "index.ts",
+    "index.tsx",
+    "mod.rs",
+    "lib.rs",
+    "__init__.py",
+    "README.md",
 }
-DB_TYPEFILE_NAMES = {"database.types.ts", "database.types.js", "db.types.ts", "supabase.types.ts"}
+DB_TYPEFILE_NAMES = {
+    "database.types.ts",
+    "database.types.js",
+    "db.types.ts",
+    "supabase.types.ts",
+}
 
 # `[DRIVER]` anywhere in a title's bracket tags marks a ticket that sequences
 # other lanes instead of building one change.
@@ -321,7 +345,9 @@ def item_content_hash(row: dict[str, Any], *, prefix: str = ITEM_HASH_PREFIX) ->
 
 
 def board_state_hash(
-    issues: list[dict[str, Any]], *, prefix: str = BOARD_HASH_PREFIX,
+    issues: list[dict[str, Any]],
+    *,
+    prefix: str = BOARD_HASH_PREFIX,
     item_prefix: str = ITEM_HASH_PREFIX,
 ) -> str:
     """Whole-board hash shared with Rust `steward::board_state_hash`.
@@ -421,7 +447,10 @@ def load_catalog(root: Path) -> dict[str, Any]:
         raise CatalogError(
             f"{CATALOG_REL} is unreadable ({exc}); resolve or delete it, then run `agent-do manna sync`"
         ) from exc
-    if not isinstance(data, dict) or data.get("schema") not in (CATALOG_SCHEMA, LEGACY_CATALOG_SCHEMA):
+    if not isinstance(data, dict) or data.get("schema") not in (
+        CATALOG_SCHEMA,
+        LEGACY_CATALOG_SCHEMA,
+    ):
         found = data.get("schema") if isinstance(data, dict) else type(data).__name__
         raise CatalogError(
             f"{CATALOG_REL} carries schema {found!r}; this writer owns {CATALOG_SCHEMA}"
@@ -578,7 +607,10 @@ def _clean_path_token(raw: str) -> str:
 
 
 def normalize_path(
-    raw: str, index: RepoIndex, *, explicit_text_paths: set[str] | None = None,
+    raw: str,
+    index: RepoIndex,
+    *,
+    explicit_text_paths: set[str] | None = None,
 ) -> str | None:
     """A repo-relative path a builder could touch, or `None`.
 
@@ -619,7 +651,10 @@ def normalize_path(
         parent = os.path.dirname(cleaned)
         if parent in index.dirs or not index.files:
             basename = os.path.basename(cleaned)
-            if cleaned not in (explicit_text_paths or set()) and basename not in MULTI_INSTANCE_ENTRYPOINTS:
+            if (
+                cleaned not in (explicit_text_paths or set())
+                and basename not in MULTI_INSTANCE_ENTRYPOINTS
+            ):
                 base_hits = index.by_base.get(basename) or []
                 if len(base_hits) == 1:
                     return base_hits[0]
@@ -644,7 +679,9 @@ def _dedupe(values: list[str]) -> list[str]:
 def extract_mentioned_paths(text: str, index: RepoIndex) -> list[str]:
     """Every path the text names that resolves against the repository."""
     found: list[str] = []
-    explicit = {_clean_path_token(match.group(1)) for match in PATH_TOKEN_RE.finditer(text)}
+    explicit = {
+        _clean_path_token(match.group(1)) for match in PATH_TOKEN_RE.finditer(text)
+    }
     for match in PATH_TOKEN_RE.finditer(text):
         norm = normalize_path(match.group(1), index, explicit_text_paths=explicit)
         if norm:
@@ -694,24 +731,38 @@ def infer_shared_surfaces(
     )
     surfaces: list[str] = []
     generated_types = sorted(
-        f for f in index.files
-        if os.path.basename(f) in DB_TYPEFILE_NAMES or f.endswith("/types/database.ts")
+        f
+        for f in index.files
+        if os.path.basename(f) in DB_TYPEFILE_NAMES
+        or f.endswith("/types/database.ts")
         or f == "types/database.ts"
     )
-    exports_module = bool(re.search(
-        r"\b(?:add|create|introduce|export)\w*\b[^.\n]*\b(?:export\w*|module)\b",
-        source_text, re.IGNORECASE,
-    ))
-    registers_route = bool(re.search(
-        r"\b(?:enable|register|add|wire)\w*\b[^.\n]*\b(?:workspace|route)\b",
-        source_text, re.IGNORECASE,
-    ))
+    exports_module = bool(
+        re.search(
+            r"\b(?:add|create|introduce|export)\w*\b[^.\n]*\b(?:export\w*|module)\b",
+            source_text,
+            re.IGNORECASE,
+        )
+    )
+    registers_route = bool(
+        re.search(
+            r"\b(?:enable|register|add|wire)\w*\b[^.\n]*\b(?:workspace|route)\b",
+            source_text,
+            re.IGNORECASE,
+        )
+    )
     for path in paths:
         is_new = path not in index.files and path not in index.dirs
         # Only infer within the named package/app. A similarly named registry
         # elsewhere in a monorepo is not evidence of a direct coupling.
         parts = path.split("/")
-        if exports_module and is_new and len(parts) > 3 and parts[0] == "packages" and parts[2] == "src":
+        if (
+            exports_module
+            and is_new
+            and len(parts) > 3
+            and parts[0] == "packages"
+            and parts[2] == "src"
+        ):
             package_src = "/".join(parts[:3])
             barrels = (f"{package_src}/index.ts", f"{package_src}/lib.rs")
             surfaces.extend(f for f in barrels if f in index.files and f != path)
@@ -726,13 +777,18 @@ def infer_shared_surfaces(
         if registers_route and len(parts) > 2 and parts[0] == "apps":
             app_prefix = "/".join(parts[:2]) + "/"
             surfaces.extend(
-                f for f in index.listing if f.startswith(app_prefix)
+                f
+                for f in index.listing
+                if f.startswith(app_prefix)
                 and os.path.basename(f) in {"workspaces.ts", "routes.ts", "nav.ts"}
             )
         if is_new and path.endswith(PROJECT_INDEXED_SOURCE_SUFFIX) and project_indexes:
             surfaces.extend(_nearest_project_indexes(path, project_indexes))
         segments = path.split("/")
-        if any(segment in MIGRATION_DIR_NAMES for segment in segments) or os.path.basename(path) in SCHEMA_FILE_NAMES:
+        if (
+            any(segment in MIGRATION_DIR_NAMES for segment in segments)
+            or os.path.basename(path) in SCHEMA_FILE_NAMES
+        ):
             surfaces.extend(generated_types)
         for position, segment in enumerate(segments):
             if segment in MIGRATION_DIR_NAMES:
@@ -754,10 +810,115 @@ def infer_shared_surfaces(
 
 def is_structural_operator(title: str) -> bool:
     upper = title.upper()
-    lower = title.strip().lower()
-    if lower.startswith("field check:") or "[field check]" in lower:
+    lower = strip_markers(title).strip().lower()
+    if lower.startswith("field check:") or "[field check]" in title.lower():
         return True
     return any(marker in upper for marker in DECISION_MARKERS)
+
+
+GENERIC_TITLE_PREFIXES = frozenset(
+    {
+        "field check",
+        "track",
+        "dream",
+        "fix",
+        "bug",
+        "feat",
+        "feature",
+        "chore",
+        "refactor",
+        "test",
+        "tests",
+        "docs",
+        "doc",
+        "wip",
+        "todo",
+        "follow-up",
+        "followup",
+        "note",
+        "issue",
+        "spike",
+    }
+)
+
+PREREQ_HOLD_RE = re.compile(
+    r"\b(?:prerequisite|prerequisites|counterpart|counterparts|cross-board|depends_on|blocked_by|independent\s+acceptance)\b",
+    re.IGNORECASE,
+)
+TRUE_SPEC_GAP_RE = re.compile(
+    r"\b(?:undecided|no\s+buildable\s+scope|vague\s+wish|needs?\s+a\s+spec|design[ -]first|spec[ -]first|unapproved\s+design)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_feature_prefix(raw_title: str) -> str | None:
+    stripped = strip_markers(raw_title).strip()
+    colon = stripped.find(":")
+    if colon <= 0 or colon > 28:
+        return None
+    head = stripped[:colon].strip()
+    rest = stripped[colon + 1 :].strip()
+    if not head or not rest or "/" in head or head.lower().startswith("mn-"):
+        return None
+    if len(head.split()) > 4 or head.lower() in GENERIC_TITLE_PREFIXES:
+        return None
+    if not head[0].isalpha():
+        return None
+    return head
+
+
+def preserve_feature_prefix(raw_title: str, display_title: str) -> str:
+    cleaned = _clean(display_title)
+    prefix = extract_feature_prefix(raw_title)
+    if not prefix or not cleaned:
+        return cleaned
+    low = cleaned.lower()
+    pref_low = prefix.lower()
+    if low.startswith(pref_low + ":") or re.search(rf"\b{re.escape(pref_low)}\b", low):
+        return cleaned
+    return f"{prefix}: {cleaned}"
+
+
+def is_prerequisite_only_hold(
+    row: dict[str, Any], reason_text: str, directive: str | None
+) -> bool:
+    """True when a paired ticket was marked `needs_spec` only because another
+    prerequisite ticket or cross-board counterpart must be accepted first."""
+    if directive or not is_paired(row):
+        return False
+    cleaned = _clean(reason_text)
+    if not cleaned:
+        return False
+    return bool(PREREQ_HOLD_RE.search(cleaned)) and not bool(
+        TRUE_SPEC_GAP_RE.search(cleaned)
+    )
+
+
+def load_federation_relations(root: Path) -> dict[str, list[dict[str, str]]]:
+    fed_path = root / ".manna" / "federation.yaml"
+    if not fed_path.is_file() or fed_path.is_symlink():
+        return {}
+    try:
+        raw = yaml.safe_load(fed_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, dict) or not isinstance(raw.get("relations"), list):
+        return {}
+    by_from: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for rel in raw["relations"]:
+        if not isinstance(rel, dict):
+            continue
+        from_id = str(rel.get("from") or "").strip()
+        kind = str(rel.get("kind") or "").strip()
+        to_uri = str(rel.get("to") or "").strip()
+        if not from_id or not kind or not to_uri:
+            continue
+        item: dict[str, str] = {"kind": kind, "to": to_uri}
+        hint = str(rel.get("hint") or "").strip()
+        if hint:
+            item["hint"] = hint
+        by_from[from_id].append(item)
+    return dict(by_from)
 
 
 def has_driver_marker(title: str) -> bool:
@@ -868,7 +1029,9 @@ def _context_read(path: Path) -> str:
 def _timestamp(value: Any) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        return (
+            parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        )
     except (TypeError, ValueError):
         return None
 
@@ -895,10 +1058,14 @@ class ProjectRealityContext:
             lines = [line for line in text.splitlines() if line.strip()]
             if lines:
                 excerpt = "\n".join(lines[:REALITY_BRIEF_LINES])[:REALITY_BRIEF_CHARS]
-                brief = {"source": name, "excerpt": excerpt,
-                         "total_chars": len(text), "total_meaningful_lines": len(lines),
-                         "truncated": len(lines) > REALITY_BRIEF_LINES
-                         or len("\n".join(lines)) > REALITY_BRIEF_CHARS}
+                brief = {
+                    "source": name,
+                    "excerpt": excerpt,
+                    "total_chars": len(text),
+                    "total_meaningful_lines": len(lines),
+                    "truncated": len(lines) > REALITY_BRIEF_LINES
+                    or len("\n".join(lines)) > REALITY_BRIEF_CHARS,
+                }
                 break
         try:
             order = yaml.safe_load(_context_read(root / ".manna/handoff-order.yaml"))
@@ -913,20 +1080,28 @@ class ProjectRealityContext:
         try:
             proc = subprocess.run(
                 ["git", "log", "-n", str(REALITY_HISTORY_COUNT), "--oneline"],
-                cwd=root, capture_output=True, text=True, check=False, timeout=5,
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
             )
             commits = proc.stdout.splitlines() if proc.returncode == 0 else []
         except (OSError, subprocess.SubprocessError, UnicodeError):
             commits = []
         closed = sorted(
             (row for row in issues if row.get("status") == "done"),
-            key=_recent_key, reverse=True,
+            key=_recent_key,
+            reverse=True,
         )
         memory: dict[str, Any] = {}
         for name in ("decisions", "positions"):
             # ZPC's canonical store is .zpc/memory; also support the direct
             # .zpc ledger layout used by other projects. Never run zpc here.
-            candidates = (root / f".zpc/memory/{name}.jsonl", root / f".zpc/{name}.jsonl")
+            candidates = (
+                root / f".zpc/memory/{name}.jsonl",
+                root / f".zpc/{name}.jsonl",
+            )
             path = next((p for p in candidates if p.is_file()), candidates[0])
             rows = []
             for line in _context_read(path).splitlines():
@@ -937,38 +1112,77 @@ class ProjectRealityContext:
                 if isinstance(row, dict):
                     rows.append(row)
             retracted = {str(row["retracts"]) for row in rows if row.get("retracts")}
-            active = [row for row in rows if not (
-                "retracts" in row or "challenges" in row
-                or str(row.get("id")) in retracted
-                or row.get("retracted") or row.get("retracted_at")
-                or row.get("active") is False
-                or str(row.get("status")) in {"retracted", "superseded", "withdrawn", "inactive"}
-                or row.get("verdict") == "withdrawn"
-            )]
+            active = [
+                row
+                for row in rows
+                if not (
+                    "retracts" in row
+                    or "challenges" in row
+                    or str(row.get("id")) in retracted
+                    or row.get("retracted")
+                    or row.get("retracted_at")
+                    or row.get("active") is False
+                    or str(row.get("status"))
+                    in {"retracted", "superseded", "withdrawn", "inactive"}
+                    or row.get("verdict") == "withdrawn"
+                )
+            ]
             active.sort(key=_recent_key, reverse=True)
-            fields = ("id", "date", "ts", "updated_at", "decision", "chosen", "rationale",
-                      "takeaway", "claim", "verdict", "confidence", "falsifier")
+            fields = (
+                "id",
+                "date",
+                "ts",
+                "updated_at",
+                "decision",
+                "chosen",
+                "rationale",
+                "takeaway",
+                "claim",
+                "verdict",
+                "confidence",
+                "falsifier",
+            )
             memory[name] = {
-                "source": str(path.relative_to(root)), "active_total": len(active),
-                "items": [{k: _context_text(row[k]) for k in fields if k in row}
-                          for row in active[:REALITY_RECENT_COUNT]],
+                "source": str(path.relative_to(root)),
+                "active_total": len(active),
+                "items": [
+                    {k: _context_text(row[k]) for k in fields if k in row}
+                    for row in active[:REALITY_RECENT_COUNT]
+                ],
             }
-        return cls(slots, {
-            "as_of": now or _now_iso(), "repo_brief": brief,
-            "handoff_order": {"total": len(slots), "slots": [
-                {"id": _context_text(item_id), "handoff_slot": slot}
-                for item_id, slot in list(slots.items())[:REALITY_HISTORY_COUNT]
-            ]},
-            "recent_commits": [_context_text(line) for line in commits[:REALITY_HISTORY_COUNT]],
-            "recent_closed": {"total": len(closed), "items": [
-                {k: _context_text(row.get(k)) for k in ("id", "title", "updated_at")}
-                for row in closed[:REALITY_RECENT_COUNT]
-            ]},
-            "project_memory": memory,
-        })
+        return cls(
+            slots,
+            {
+                "as_of": now or _now_iso(),
+                "repo_brief": brief,
+                "handoff_order": {
+                    "total": len(slots),
+                    "slots": [
+                        {"id": _context_text(item_id), "handoff_slot": slot}
+                        for item_id, slot in list(slots.items())[:REALITY_HISTORY_COUNT]
+                    ],
+                },
+                "recent_commits": [
+                    _context_text(line) for line in commits[:REALITY_HISTORY_COUNT]
+                ],
+                "recent_closed": {
+                    "total": len(closed),
+                    "items": [
+                        {
+                            k: _context_text(row.get(k))
+                            for k in ("id", "title", "updated_at")
+                        }
+                        for row in closed[:REALITY_RECENT_COUNT]
+                    ],
+                },
+                "project_memory": memory,
+            },
+        )
 
     def ticket_signals(self, row: dict[str, Any]) -> dict[str, Any]:
-        signals: dict[str, Any] = {"handoff_slot": self.handoff_slots.get(str(row["id"]))}
+        signals: dict[str, Any] = {
+            "handoff_slot": self.handoff_slots.get(str(row["id"]))
+        }
         now = _timestamp(self.header["as_of"])
         for field in ("created_at", "updated_at"):
             signals[field] = row.get(field)
@@ -997,8 +1211,13 @@ def operational_instructions() -> str:
         "Step 1 inspect/query/measure existing code or read-only data, then Step 2 implement "
         "a concrete rule/fix is work_kind: build and readiness: ready. Never mark that "
         "sequence needs_spec or park_as_dream just because measurement comes first. "
+        "Dependencies on other tickets or cross-board counterparts (blocked_by, "
+        "federation_relations depends_on, or work-order clauses saying an open or unaccepted "
+        "prerequisite/counterpart stops dependent work) are runtime dispatch gates enforced "
+        "live by manna-core, NEVER readiness: needs_spec or park_as_dream. Judge readiness "
+        "solely on whether THIS ticket has concrete, buildable scope once its prerequisites land. "
         "Reserve needs_spec for an explicit gate forbidding implementation until a human "
-        "approves a design/decision, or a vague wish with no buildable scope.\n\n"
+        "approves a design/decision for THIS ticket, or a vague wish with no buildable scope.\n\n"
         "# 1-hop ripple-file law\n"
         "For a changed component, route, schema, type, or shared helper, scan # Tracked Files "
         "for directly coupled resolver/type/test/index files in the same feature slice. "
@@ -1060,7 +1279,7 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "   - Route adversarial code/spec reviews, security/boundary checks, invariant proofs, and end-to-end test/release-gate verification to `verification`.\n"
         "   - Agents have CLI access to cloud, database, hosting, browser, and identity tools. Use `operator` ONLY when a ticket has zero coding, CLI provisioning, or automated verification work for an agent to perform.\n"
         "   - Choose only from the roles listed above.\n"
-        "2. `display_title`: the title a person scans on a board. Plain words, no leading `[BRACKET]` tags, no ticket ids, no trailing punctuation.\n"
+        "2. `display_title`: the title a person scans on a board. Plain words, no leading `[BRACKET]` tags, no ticket ids, no trailing punctuation. Preserve any crisp named product or feature prefix before a colon (such as `Holy Ghost: ...`, `Library: ...`, or `Fresh Lead: ...`) so the ticket keeps the same anchor across every view.\n"
         "3. `summary`: one plain-English sentence saying what will exist or be true when the ticket is done.\n"
         "4. `work_kind`:\n"
         "   - `build`: one agent changes product code, configuration, or documents to deliver this ticket.\n"
@@ -1120,6 +1339,9 @@ class IntakeContext:
     system_prompt: str
     reality: ProjectRealityContext | None = None
     live_surfaces_by_id: dict[str, list[str]] = field(default_factory=dict)
+    federation_relations_by_id: dict[str, list[dict[str, str]]] = field(
+        default_factory=dict
+    )
 
     @classmethod
     def build(
@@ -1143,11 +1365,14 @@ class IntakeContext:
             system_prompt=intake_system_prompt(intents, index),
             reality=ProjectRealityContext.build(root, issues),
             live_surfaces_by_id={
-                str(row["id"]): list((entry.get("footprint") or {}).get("live_surfaces") or [])
+                str(row["id"]): list(
+                    (entry.get("footprint") or {}).get("live_surfaces") or []
+                )
                 for row in issues
                 if (entry := catalog["items"].get(str(row["id"])))
                 and entry.get("content_hash") == item_content_hash(row)
             },
+            federation_relations_by_id=load_federation_relations(root),
         )
 
 
@@ -1204,14 +1429,17 @@ def build_entry(
 
     source_text = f"{title}\n{description}\n{read_handoff(ctx.root, row.get('prompt'))}"
     explicit_text_paths = {
-        _clean_path_token(match.group(1)) for match in PATH_TOKEN_RE.finditer(source_text)
+        _clean_path_token(match.group(1))
+        for match in PATH_TOKEN_RE.finditer(source_text)
     }
     paths: list[str] = []
     if work_kind != "check":
         paths.extend(extract_mentioned_paths(f"{title}\n{description}", ctx.index))
         for raw in answer.get("paths") or []:
             if isinstance(raw, str):
-                norm = normalize_path(raw, ctx.index, explicit_text_paths=explicit_text_paths)
+                norm = normalize_path(
+                    raw, ctx.index, explicit_text_paths=explicit_text_paths
+                )
                 if norm:
                     paths.append(norm)
     paths = _dedupe(paths)
@@ -1220,18 +1448,25 @@ def build_entry(
     if work_kind != "check":
         for raw in answer.get("shared_surfaces") or []:
             if isinstance(raw, str):
-                norm = normalize_path(raw, ctx.index, explicit_text_paths=explicit_text_paths)
+                norm = normalize_path(
+                    raw, ctx.index, explicit_text_paths=explicit_text_paths
+                )
                 if norm and (norm in ctx.index.files or norm in ctx.index.dirs):
                     shared.append(norm)
     shared = _dedupe(shared)
-    live_surfaces = _dedupe([
-        re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
-        for raw in (answer.get("live_surfaces") or []) if isinstance(raw, str)
-    ])
+    live_surfaces = _dedupe(
+        [
+            re.sub(r"[^a-z0-9]+", "_", raw.strip().lower()).strip("_")
+            for raw in (answer.get("live_surfaces") or [])
+            if isinstance(raw, str)
+        ]
+    )
 
     findings: list[dict[str, str]] = []
+    reason = _clean(answer.get("readiness_reason"))
+    if readiness == "needs_spec" and is_prerequisite_only_hold(row, reason, directive):
+        readiness = "ready"
     if readiness == "needs_spec":
-        reason = _clean(answer.get("readiness_reason"))
         if directive:
             reason = (
                 f'Ticket text says "{directive}": design it before anyone builds it.'
@@ -1256,7 +1491,12 @@ def build_entry(
         if intent and intent != "agent"
         else None
     )
-    display = _clean(answer.get("display_title")) or strip_markers(title)
+    raw_display = _clean(answer.get("display_title")) or strip_markers(title)
+    display = (
+        preserve_feature_prefix(title, raw_display)
+        if kind == "item" and work_kind != "check"
+        else raw_display
+    )
     return {
         "content_hash": item_content_hash(row),
         "work_kind": work_kind,
@@ -1266,7 +1506,11 @@ def build_entry(
         or display,
         "priority": priority,
         "circuit": circuit,
-        "footprint": {"paths": paths, "shared_surfaces": shared, "live_surfaces": live_surfaces},
+        "footprint": {
+            "paths": paths,
+            "shared_surfaces": shared,
+            "live_surfaces": live_surfaces,
+        },
         "readiness": readiness,
         "staffing": staffing,
         "findings": findings,
@@ -1291,6 +1535,8 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
         ),
         "title": title,
         "description": description,
+        "blocked_by": [str(b) for b in (row.get("blocked_by") or []) if b],
+        "federation_relations": ctx.federation_relations_by_id.get(str(row["id"]), []),
         **reality.ticket_signals(row),
         "live_surfaces": ctx.live_surfaces_by_id.get(
             str(row["id"]), list(row.get("live_surfaces") or [])
@@ -1307,8 +1553,12 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
             {
                 "role": "user",
                 "content": json.dumps(
-                    {"project_reality": reality.header, "ticket": ticket,
-                     "circuits": ctx.circuits}, ensure_ascii=False
+                    {
+                        "project_reality": reality.header,
+                        "ticket": ticket,
+                        "circuits": ctx.circuits,
+                    },
+                    ensure_ascii=False,
                 ),
             },
         ],
@@ -1462,7 +1712,9 @@ def board_schema() -> dict[str, Any]:
 
 
 def compact_record(
-    row: dict[str, Any], entry: dict[str, Any] | None, tracks_by_id: dict[str, str],
+    row: dict[str, Any],
+    entry: dict[str, Any] | None,
+    tracks_by_id: dict[str, str],
     reality: ProjectRealityContext | None = None,
 ) -> dict[str, Any]:
     """One ticket as the whole-board Steward reads it: the intake's structured
@@ -1511,7 +1763,9 @@ def compact_record(
 
 
 def review_board(
-    root: Path, issues: list[dict[str, Any]], catalog: dict[str, Any],
+    root: Path,
+    issues: list[dict[str, Any]],
+    catalog: dict[str, Any],
     reality: ProjectRealityContext | None = None,
 ) -> dict[str, Any]:
     """Run the whole-board Steward over the catalog and return the new
@@ -1657,6 +1911,36 @@ def review_board(
 # --------------------------------------------------------------------------
 
 
+def entry_has_contract_drift(row: dict[str, Any], entry: dict[str, Any]) -> bool:
+    """True when a stored catalog entry violates a deterministic Steward law
+    (e.g. a bracketed `field check:` classified as non-check, a paired ticket
+    held as `needs_spec` over prerequisite acceptance, or a dropped feature prefix)."""
+    title = _trim(row.get("title"))
+    description = str(row.get("description") or "")
+    kind = issue_type(row)
+    if kind != "item":
+        return False
+    work_kind = str(entry.get("work_kind") or "")
+    if is_structural_operator(title) and work_kind != "check":
+        return True
+    directive = detect_design_first(f"{title}\n{description}")
+    if entry.get("readiness") == "needs_spec":
+        summaries = [
+            str(f.get("summary") or "")
+            for f in (entry.get("findings") or [])
+            if isinstance(f, dict) and f.get("kind") == "park_as_dream"
+        ]
+        if summaries and all(
+            is_prerequisite_only_hold(row, s, directive) for s in summaries
+        ):
+            return True
+    if work_kind != "check":
+        current_display = str(entry.get("display_title") or "")
+        if preserve_feature_prefix(title, current_display) != current_display:
+            return True
+    return False
+
+
 def stale_rows(
     issues: list[dict[str, Any]],
     catalog: dict[str, Any],
@@ -1664,7 +1948,8 @@ def stale_rows(
     only: set[str] | None = None,
     force: bool = False,
 ) -> list[dict[str, Any]]:
-    """Open rows whose catalog entry is missing or describes older text.
+    """Open rows whose catalog entry is missing, describes older text, or has
+    deterministic contract drift.
 
     A full run also gives dreams their rows; a run scoped to named tickets
     reads exactly those.
@@ -1681,6 +1966,7 @@ def stale_rows(
             force
             or not isinstance(entry, dict)
             or entry.get("content_hash") != item_content_hash(row)
+            or entry_has_contract_drift(row, entry)
         ):
             rows.append(row)
     return rows
@@ -1691,12 +1977,15 @@ def catalog_is_fresh(issues: list[dict[str, Any]], catalog: dict[str, Any]) -> b
     for row in cataloged_rows(issues):
         entry = catalog["items"].get(str(row["id"]))
         if not isinstance(entry, dict) or entry.get("content_hash") not in (
-            item_content_hash(row), item_content_hash(row, prefix="steward-item/2"),
+            item_content_hash(row),
+            item_content_hash(row, prefix="steward-item/2"),
         ):
             return False
     return catalog["board"].get("hash") in (
         board_state_hash(issues),
-        board_state_hash(issues, prefix="steward-board/2", item_prefix="steward-item/2"),
+        board_state_hash(
+            issues, prefix="steward-board/2", item_prefix="steward-item/2"
+        ),
     )
 
 
