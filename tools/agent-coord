@@ -480,6 +480,7 @@ THREAD_CANDIDATES: list[tuple[str, str]] = [
 
 ACTIVE_WINDOW_SECONDS = int(os.environ.get("AGENT_DO_COORD_ACTIVE_SECONDS", "900"))
 IDLE_WINDOW_SECONDS = int(os.environ.get("AGENT_DO_COORD_IDLE_SECONDS", str(2 * 24 * 60 * 60)))
+STALE_AFTER_SECONDS = IDLE_WINDOW_SECONDS
 TOMBSTONE_SECONDS = int(os.environ.get("AGENT_DO_COORD_TOMBSTONE_SECONDS", str(24 * 60 * 60)))
 PRUNE_SECONDS = int(os.environ.get("AGENT_DO_COORD_PRUNE_SECONDS", str(7 * 24 * 60 * 60)))
 
@@ -828,8 +829,82 @@ def store_fingerprint(path: Path) -> dict[str, str]:
 
 def migration_record_order(record: dict[str, Any]) -> tuple[datetime, str]:
     stamps = [parse_iso(record.get(key)) for key in ("updated_at", "last_seen", "stopped_at", "created_at")]
-    return (max((stamp for stamp in stamps if stamp is not None), default=datetime.min.replace(tzinfo=timezone.utc)),
+    aware = [stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=timezone.utc)
+             for stamp in stamps if stamp is not None]
+    return (max(aware, default=datetime.min.replace(tzinfo=timezone.utc)),
             json.dumps(record, sort_keys=True))
+
+
+def migration_list_identity(name: str, value: dict[str, Any]) -> Any:
+    if value.get("id"):
+        return ("id", value["id"])
+    if name == "claims.json":
+        return ("claim", value.get("owner"), value.get("path"))
+    if name == "drops.json" and not value.get("key"):
+        return (
+            "legacy_drop",
+            value.get("owner"),
+            value.get("for") or value.get("for_agent_id"),
+            value.get("path"),
+            value.get("created_at"),
+            value.get("note"),
+        )
+    return ("key", value.get("owner"), value.get("key"))
+
+
+def migration_ack_order(ack: Any) -> tuple[int, datetime, str]:
+    if not isinstance(ack, dict):
+        return (-1, datetime.min.replace(tzinfo=timezone.utc), json.dumps(ack, sort_keys=True))
+    try:
+        revision = int(ack.get("revision", 0))
+    except (TypeError, ValueError):
+        revision = 0
+    stamp = parse_iso(ack.get("at") or ack.get("updated_at") or ack.get("created_at"))
+    if stamp is not None and stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (
+        revision,
+        stamp or datetime.min.replace(tzinfo=timezone.utc),
+        json.dumps(ack, sort_keys=True),
+    )
+
+
+def reconcile_migration_list_record(name: str, existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    winner = max((existing, incoming), key=migration_record_order)
+    if name == "drops.json" and isinstance(existing.get("acks"), dict) and isinstance(incoming.get("acks"), dict):
+        loser = incoming if winner is existing else existing
+        if loser["acks"]:
+            merged_acks = dict(winner["acks"])
+            for reader, ack in loser["acks"].items():
+                if reader not in merged_acks:
+                    merged_acks[reader] = ack
+                else:
+                    merged_acks[reader] = max((merged_acks[reader], ack), key=migration_ack_order)
+            if merged_acks != winner["acks"]:
+                winner = {**winner, "acks": merged_acks}
+    return winner
+
+
+def is_retired_legacy_soft_claim(claim: dict[str, Any], agents: dict[str, dict[str, Any]]) -> bool:
+    strength = claim.get("strength") if claim.get("strength") is not None else "soft"
+    if (
+        strength != "soft"
+        or claim.get("contract") == RESERVATION_CONTRACT
+        or "reservation" in claim
+        or "assignment" in claim
+    ):
+        return False
+    owner = claim.get("owner")
+    if not isinstance(owner, str) or not owner:
+        return False
+    if owner in agents:
+        return classify_presence(agents[owner]) in {"dead", "stopped", "stale"}
+    stamp = parse_iso(claim.get("updated_at") or claim.get("created_at"))
+    if stamp is None:
+        return False
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return (now() - stamp).total_seconds() > STALE_AFTER_SECONDS
 
 
 def migration_identity(record: dict[str, Any]) -> dict[str, str]:
@@ -932,21 +1007,35 @@ def migration_snapshot(sources: list[Path]) -> dict[str, Any]:
                 for value in incoming:
                     if not isinstance(value, dict):
                         raise CoordinationRefused("invalid_state", f"Invalid record at {path}")
-                    identity = value.get("id") or (value.get("owner"), value.get("path") if name == "claims.json" else value.get("key"))
-                    duplicates = [row for row in target if (row.get("id") or (row.get("owner"), row.get("path") if name == "claims.json" else row.get("key"))) == identity]
-                    if duplicates and duplicates[0] != value:
-                        raise CoordinationRefused("ownership_conflict", f"Conflicting {name} record {identity}", source=str(source))
-                    if not duplicates:
+                    identity = migration_list_identity(name, value)
+                    match_index = next(
+                        (idx for idx, row in enumerate(target) if migration_list_identity(name, row) == identity),
+                        None,
+                    )
+                    if match_index is None:
                         target.append(value)
+                        continue
+                    existing = target[match_index]
+                    if existing == value:
+                        continue
+                    owner = existing.get("owner")
+                    if isinstance(owner, str) and owner and owner == value.get("owner"):
+                        target[match_index] = reconcile_migration_list_record(name, existing, value)
+                    else:
+                        raise CoordinationRefused("ownership_conflict", f"Conflicting {name} record {identity}", source=str(source))
     agents = merged["agents.json"]["agents"]
     incompatible = [key for key, row in agents.items() if incompatible_migration_writer(row)]
     if incompatible:
         raise CoordinationRefused("incompatible_writer", "Upgrade known CLI/hook writers and let their owning sessions touch, or retire verified execution before cutover. Unknown liveness is not retirement.", agents=incompatible)
-    claims = merged["claims.json"]["claims"]
-    for i, claim in enumerate(claims):
+    raw_claims = merged["claims.json"]["claims"]
+    for claim in raw_claims:
         path = claim.get("path")
         if not isinstance(path, str) or not path or Path(path).is_absolute() or ".." in Path(path).parts:
             raise CoordinationRefused("ambiguous_path", "Legacy claim is not project-relative", claim=claim)
+    claims = [claim for claim in raw_claims if not is_retired_legacy_soft_claim(claim, agents)]
+    merged["claims.json"]["claims"] = claims
+    for i, claim in enumerate(claims):
+        path = claim["path"]
         for other in claims[i + 1:]:
             if other.get("owner") != claim.get("owner") and path_overlaps(path, str(other.get("path", ""))):
                 raise CoordinationRefused("ownership_conflict", "Overlapping legacy claims prevent cutover", claims=[claim, other])
