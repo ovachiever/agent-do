@@ -3634,6 +3634,119 @@ def test_watch() -> None:
     print("  ok: watcher baseline, quiet wait, four signal classes, reassignment, foreign isolation, SELF lease and fail-closed reads", flush=True)
 
 
+def test_legacy_watch_cache_migration(tmp: Path, base: dict[str, str]) -> None:
+    project = make_project(tmp, "watch-cache-migration")
+    env = live_env(clean_env(base))
+    env["HOME"] = str(tmp / "watch-cache-home")
+    env["AGENT_DO_HOME"] = str(Path(env["HOME"]) / ".agent-do")
+    env["MANNA_OPERATOR"] = "0"
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp)
+    thread = hashlib.sha256(b"watch-cache-migration").hexdigest()[:32]
+    env["CODEX_THREAD_ID"] = thread
+    env["MANNA_SESSION_ID"] = f"codex-{thread[:16]}"
+    env["MANNA_SESSION_TOKEN"] = "isolated-watch-cache-migration-fixture-token-0001"
+    Path(env["HOME"]).mkdir()
+
+    run(["git", "config", "user.email", "fixture@example.invalid"], cwd=project, env=env)
+    run(["git", "config", "user.name", "fixture"], cwd=project, env=env)
+    run(["git", "commit", "--allow-empty", "-qm", "base"], cwd=project, env=env)
+
+    # Populate genuine legacy .git/agent-do/coord/ including watch/<sha256>.json
+    # and watch/<sha256>.lock before initializing the Manna board.
+    touched = coord_json(["touch"], cwd=project, env=env)
+    legacy_root = Path(touched["coord_root"])
+    require(legacy_root == (project / ".git/agent-do/coord").resolve(), f"expected legacy coord root: {legacy_root}")
+    watch_init = coord_json(["watch", "--init-baseline"], cwd=project, env=env)
+    baseline_path = Path(watch_init["baseline"])
+    lock_path = baseline_path.with_suffix(".lock")
+    require(baseline_path.parent == legacy_root / "watch", f"expected watch cache dir: {baseline_path}")
+    require(baseline_path.is_file() and lock_path.is_file(), "expected watch .json and .lock files")
+    baseline_bytes = baseline_path.read_bytes()
+
+    # Add a linked worktree with an empty legacy watch/ directory to cover both
+    # populated and empty watch caches during preflight and cutover.
+    linked = tmp / "watch-cache-linked"
+    require(run(["git", "worktree", "add", "-q", "-b", "linked", str(linked)], cwd=project, env=env).returncode == 0, "add linked worktree")
+    linked_git = Path((linked / ".git").read_text().strip().removeprefix("gitdir: "))
+    if not linked_git.is_absolute():
+        linked_git = (linked / linked_git).resolve()
+    linked_watch = linked_git / "agent-do/coord/watch"
+    linked_watch.mkdir(parents=True)
+
+    require(manna(["init"], cwd=project, env=env).returncode == 0, "init board after legacy watch run")
+
+    def assert_watch_refused(label: str, expected_files: list[str] = ["watch"]) -> None:
+        inspected = coord_json(["project", "inspect"], cwd=project, env=env)
+        preflight = inspected["preflight"]
+        require(
+            preflight["ready"] is False
+            and preflight.get("reason") == "unsupported_schema"
+            and preflight.get("files") == expected_files,
+            f"{label}: expected unsupported_schema preflight for {expected_files}, got {preflight}",
+        )
+        refused = coord(["project", "migrate", "--operation", f"refuse-{label}", "--json"], cwd=project, env=env)
+        require(refused.returncode == 2, f"{label}: expected migrate exit 2, got {refused.returncode}: {refused.stdout}")
+        payload = json.loads(refused.stdout)
+        require(
+            payload.get("reason") == "unsupported_schema" and payload.get("files") == expected_files,
+            f"{label}: expected unsupported_schema files={expected_files}, got {payload}",
+        )
+        require(not (project / ".git/agent-do/coord-project.json").exists(), f"{label}: refused cutover must leave no manifest")
+
+    # 1. Unexpected non-.json/.lock file inside watch/ refuses.
+    bad_file = legacy_root / "watch/unexpected.bin"
+    bad_file.write_bytes(b"\x00\x01")
+    assert_watch_refused("unexpected-file")
+    bad_file.unlink()
+
+    # 2. Subdirectory inside watch/ refuses.
+    bad_subdir = legacy_root / "watch/subdir"
+    bad_subdir.mkdir()
+    assert_watch_refused("watch-subdir")
+    bad_subdir.rmdir()
+
+    # 3. Symlink inside watch/ refuses even if named *.json.
+    outside_json = tmp / "outside.json"
+    outside_json.write_text("{}")
+    bad_symlink = legacy_root / "watch/symlink.json"
+    bad_symlink.symlink_to(outside_json)
+    assert_watch_refused("watch-child-symlink")
+    bad_symlink.unlink()
+
+    # 4. Symlinked top-level watch directory refuses.
+    moved_watch = tmp / "watch-moved"
+    (legacy_root / "watch").rename(moved_watch)
+    (legacy_root / "watch").symlink_to(moved_watch, target_is_directory=True)
+    assert_watch_refused("watch-dir-symlink")
+    (legacy_root / "watch").unlink()
+    moved_watch.rename(legacy_root / "watch")
+
+    # 5. Any other top-level directory still refuses even if it holds only .json files.
+    other_dir = legacy_root / "other"
+    other_dir.mkdir()
+    (other_dir / "state.json").write_text("{}")
+    assert_watch_refused("other-top-dir", ["other"])
+    (other_dir / "state.json").unlink()
+    other_dir.rmdir()
+
+    # 6. Clean watch/ cache passes preflight and migrates cleanly with intact backup.
+    ready = coord_json(["project", "inspect"], cwd=project, env=env)
+    require(ready["preflight"] == {"ready": True}, f"expected preflight ready with watch cache: {ready}")
+
+    migrated = coord_json(["project", "migrate", "--operation", "test-watch-cutover"], cwd=project, env=env)
+    require(migrated["migration"]["phase"] == "active", f"expected active migration phase: {migrated}")
+    authority_id = migrated["project"]["authority_id"]
+    require(isinstance(authority_id, str) and authority_id.startswith("authority-"), f"expected authority_id: {migrated}")
+
+    sources_by_path = {Path(row["path"]).resolve(): Path(row["backup"]) for row in migrated["migration"]["sources"]}
+    primary_backup = sources_by_path[legacy_root]
+    require((primary_backup / "watch" / baseline_path.name).read_bytes() == baseline_bytes, "watch baseline json preserved in backup")
+    require((primary_backup / "watch" / lock_path.name).is_file(), "watch lock file preserved in backup")
+    linked_backup = sources_by_path[linked_watch.parent.resolve()]
+    require((linked_backup / "watch").is_dir(), "empty watch directory preserved in linked backup")
+    print("  ok: legacy coord/watch baseline cache passes inspect/migrate and archives intact; unexpected watch entries fail closed", flush=True)
+
+
 def main() -> int:
     test_watch()
     test_pulse_notifications()
@@ -3644,6 +3757,7 @@ def main() -> int:
         env_base = dict(os.environ)
         env_base["AGENT_DO_HOME"] = str(fake_home)
 
+        test_legacy_watch_cache_migration(tmp_path, env_base)
         test_automatic_shared_storage(tmp_path, env_base)
         test_completed_worker_claim_lifecycle(tmp_path, env_base)
 

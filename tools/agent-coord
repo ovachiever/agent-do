@@ -850,6 +850,15 @@ def incompatible_migration_writer(row: dict[str, Any]) -> bool:
     return recorded_process is not False
 
 
+def is_legacy_watch_cache_dir(entry: Path) -> bool:
+    if entry.name != "watch" or entry.is_symlink() or not entry.is_dir():
+        return False
+    return all(
+        child.is_file() and not child.is_symlink() and child.name.endswith((".json", ".lock"))
+        for child in entry.iterdir()
+    )
+
+
 def migration_snapshot(sources: list[Path]) -> dict[str, Any]:
     merged: dict[str, Any] = {name: (kind() if key is None else {key: kind()})
                               for name, (key, kind) in COORD_FILES.items()}
@@ -862,7 +871,13 @@ def migration_snapshot(sources: list[Path]) -> dict[str, Any]:
             continue
         if not source.is_dir() or source.is_symlink():
             raise CoordinationRefused("invalid_state", f"Not a legacy Coord directory: {source}")
-        unknown = [p.name for p in source.iterdir() if p.name != ".lock" and (p.name not in COORD_FILES or p.is_symlink() or not p.is_file())]
+        unknown = sorted(
+            p.name
+            for p in source.iterdir()
+            if p.name != ".lock"
+            and not is_legacy_watch_cache_dir(p)
+            and (p.name not in COORD_FILES or p.is_symlink() or not p.is_file())
+        )
         if unknown:
             raise CoordinationRefused("unsupported_schema", f"Unknown legacy files in {source}", files=unknown)
         for name, (key, kind) in COORD_FILES.items():
