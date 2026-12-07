@@ -2630,7 +2630,7 @@ def canonical_fixture(tmp: Path, base: dict[str, str], name: str) -> tuple[Path,
     left, right = tmp / (name + "-left"), tmp / (name + "-right")
     git("worktree", "add", "-q", "-b", "left", str(left))
     git("worktree", "add", "-q", "-b", "right", str(right))
-    if name in {"canonical", "canonical-migration", "review-reconcile"}:
+    if name in {"canonical", "canonical-migration", "review-reconcile", "multi-wt-cutover"}:
         # Produce genuine pre-auto-promotion stores for the explicit migration
         # regression probes. Only this disposable legacy writer disables the
         # new automatic path; project migrate still runs the real CLI.
@@ -3133,6 +3133,351 @@ def test_canonical_migration_reconciliation(tmp: Path, base: dict[str, str]) -> 
     seen = coord_json(['interrupts'], cwd=right, env=a)['interrupts']
     require(any(row.get('event_id') == 'new-event' for row in seen), 'unseen interleaved event is delivered')
     print('  ok: multi-worktree telemetry and session-mint reconciliation; stale shells and interleaved unread cursor', flush=True)
+
+
+def test_multi_worktree_list_and_retired_claim_migration(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, _, _ = canonical_fixture(tmp, base, "multi-wt-cutover")
+    left_touch = coord_json(["touch"], cwd=left, env=a)
+    right_touch_a = coord_json(["touch"], cwd=right, env=a)
+    right_touch_b = coord_json(["touch"], cwd=right, env=b)
+    agent_a = left_touch["agent_id"]
+    agent_b = right_touch_b["agent_id"]
+    require(agent_a == right_touch_a["agent_id"], "same principal across legacy worktrees")
+    left_store = Path(left_touch["coord_root"])
+    right_store = Path(right_touch_b["coord_root"])
+
+    old_ts = "2020-01-02T00:00:00Z"
+    new_ts = "2020-01-03T00:00:00Z"
+
+    # 1. Same-owner updates across legacy worktrees for claims, needs, publishes, and drops,
+    #    plus distinct pre-drp- keyless/id-less drops by the same author.
+    (left_store / "claims.json").write_text(json.dumps({
+        "claims": [
+            {
+                "path": "src/same_owner.py",
+                "owner": agent_a,
+                "reason": "older claim",
+                "strength": "soft",
+                "created_at": "2020-01-01T00:00:00Z",
+                "updated_at": old_ts,
+            },
+        ],
+    }))
+    (right_store / "claims.json").write_text(json.dumps({
+        "claims": [
+            {
+                "path": "src/same_owner.py",
+                "owner": agent_a,
+                "reason": "newer claim",
+                "strength": "soft",
+                "created_at": "2020-01-01T00:00:00Z",
+                "updated_at": new_ts,
+            },
+        ],
+    }))
+
+    (left_store / "needs.json").write_text(json.dumps({
+        "needs": [
+            {"key": "sdk@1.0", "owner": agent_a, "why": "old why", "created_at": old_ts, "updated_at": old_ts},
+        ],
+    }))
+    (right_store / "needs.json").write_text(json.dumps({
+        "needs": [
+            {"key": "sdk@1.0", "owner": agent_a, "why": "new why", "created_at": old_ts, "updated_at": new_ts},
+        ],
+    }))
+
+    (left_store / "publishes.json").write_text(json.dumps({
+        "publishes": [
+            {"key": "sdk@1.0", "owner": agent_a, "status": "draft", "summary": "old summary", "updated_at": old_ts},
+        ],
+    }))
+    (right_store / "publishes.json").write_text(json.dumps({
+        "publishes": [
+            {"key": "sdk@1.0", "owner": agent_a, "status": "ready", "summary": "new summary", "updated_at": new_ts},
+        ],
+    }))
+
+    (left_store / "drops.json").write_text(json.dumps({
+        "drops": [
+            {
+                "id": "drp-same-owner01",
+                "revision": 1,
+                "status": "open",
+                "kind": "info",
+                "path": ".dev/report.md",
+                "owner": agent_a,
+                "for": agent_b,
+                "for_agent_id": agent_b,
+                "note": "draft v1",
+                "key": None,
+                "created_at": "2020-01-01T00:00:00Z",
+                "updated_at": old_ts,
+                "acks": {
+                    "reader-left": {"revision": 1, "at": "2020-01-02T01:00:00Z"},
+                    agent_b: {"revision": 1, "at": "2020-01-02T01:00:00Z"},
+                },
+            },
+            # Pre-drp- keyless/id-less drops by the same author with distinct path/note:
+            {
+                "owner": agent_a,
+                "for": "any",
+                "path": ".dev/legacy-one.md",
+                "note": "first keyless note",
+                "key": None,
+                "created_at": "2020-01-01T10:00:00Z",
+                "updated_at": old_ts,
+            },
+            {
+                "owner": agent_a,
+                "for": "any",
+                "path": ".dev/legacy-one.md",
+                "note": "second keyless note on same path",
+                "key": None,
+                "created_at": "2020-01-01T10:00:00Z",
+                "updated_at": old_ts,
+            },
+        ],
+    }))
+    (right_store / "drops.json").write_text(json.dumps({
+        "drops": [
+            {
+                "id": "drp-same-owner01",
+                "revision": 2,
+                "status": "open",
+                "kind": "action",
+                "path": ".dev/report.md",
+                "owner": agent_a,
+                "for": agent_b,
+                "for_agent_id": agent_b,
+                "note": "final v2",
+                "key": None,
+                "created_at": "2020-01-01T00:00:00Z",
+                "updated_at": new_ts,
+                "acks": {
+                    agent_b: {"revision": 2, "at": "2020-01-03T01:00:00Z"},
+                },
+            },
+            # Same keyless drop updated in right worktree + another distinct keyless path:
+            {
+                "owner": agent_a,
+                "for": "any",
+                "path": ".dev/legacy-one.md",
+                "note": "first keyless note",
+                "key": None,
+                "created_at": "2020-01-01T10:00:00Z",
+                "updated_at": new_ts,
+                "acks": {agent_b: {"revision": 1, "at": "2020-01-03T02:00:00Z"}},
+            },
+            {
+                "owner": agent_a,
+                "for": "any",
+                "path": ".dev/legacy-two.md",
+                "note": "first keyless note",
+                "key": None,
+                "created_at": "2020-01-01T10:00:00Z",
+                "updated_at": old_ts,
+            },
+        ],
+    }))
+
+    def expect_migrate_refused(label: str, expected_reason: str) -> None:
+        inspected = coord_json(["project", "inspect"], cwd=project, env=a)
+        require(
+            inspected["preflight"]["ready"] is False and inspected["preflight"]["reason"] == expected_reason,
+            f"{label}: expected preflight refusal {expected_reason}, got {inspected['preflight']}",
+        )
+        refused = coord(["project", "migrate", "--operation", f"refuse-{label}", "--json"], cwd=project, env=a)
+        require(refused.returncode == 2, f"{label}: expected exit 2, got {refused.returncode}: {refused.stdout}")
+        payload = json.loads(refused.stdout)
+        require(payload.get("reason") == expected_reason, f"{label}: expected {expected_reason}, got {payload}")
+        require(not (project / ".git/agent-do/coord-project.json").exists(), f"{label}: refused cutover must leave no manifest")
+
+    # 2. Cross-owner collision on the same drop ID MUST still refuse with ownership_conflict.
+    saved_right_drops = (right_store / "drops.json").read_bytes()
+    cross_owner_drops = json.loads(saved_right_drops)
+    cross_owner_drops["drops"].append({
+        "id": "drp-same-owner01",
+        "revision": 3,
+        "status": "open",
+        "kind": "info",
+        "path": ".dev/hijack.md",
+        "owner": agent_b,
+        "for": "any",
+        "created_at": "2020-01-04T00:00:00Z",
+        "updated_at": "2020-01-04T00:00:00Z",
+    })
+    (right_store / "drops.json").write_text(json.dumps(cross_owner_drops))
+    expect_migrate_refused("cross-owner-drop-id", "ownership_conflict")
+    (right_store / "drops.json").write_bytes(saved_right_drops)
+
+    # 3. Retired vs live/non-soft/malformed overlapping legacy claims across worktrees.
+    exited = subprocess.Popen(["sleep", "60"])
+    exited_start = lstart(exited.pid)
+    exited.terminate()
+    exited.wait()
+
+    left_agents = json.loads((left_store / "agents.json").read_text())
+    left_agents["agents"]["retired-stopped"] = {
+        "agent_id": "retired-stopped",
+        "writer_contract": "coord-project/1",
+        "stopped": True,
+        "stopped_at": iso_ago(30),
+        "last_seen": iso_ago(30),
+        "lease_expires_at": iso_ago(-600),
+    }
+    left_agents["agents"]["retired-dead"] = {
+        "agent_id": "retired-dead",
+        "writer_contract": "coord-project/1",
+        "pid": exited.pid,
+        "pid_start": exited_start,
+        "last_seen": iso_ago(10),
+        "lease_expires_at": iso_ago(-600),
+    }
+    left_agents["agents"]["retired-stale"] = {
+        "agent_id": "retired-stale",
+        "writer_contract": "coord-project/1",
+        "last_seen": iso_ago(3 * 24 * 60 * 60),
+        "lease_expires_at": iso_ago(3 * 24 * 60 * 60),
+    }
+    left_agents["agents"]["idle-peer"] = {
+        "agent_id": "idle-peer",
+        "writer_contract": "coord-project/1",
+        "last_seen": iso_ago(1800),
+        "lease_expires_at": iso_ago(900),
+    }
+    (left_store / "agents.json").write_text(json.dumps(left_agents))
+
+    # Active owner agent_b holds shared/area/live.py in right worktree.
+    base_right_claims = [
+        {
+            "path": "src/same_owner.py",
+            "owner": agent_a,
+            "reason": "newer claim",
+            "strength": "soft",
+            "created_at": "2020-01-01T00:00:00Z",
+            "updated_at": new_ts,
+        },
+        {
+            "path": "shared/area/live.py",
+            "owner": agent_b,
+            "reason": "active work",
+            "strength": "soft",
+            "created_at": iso_ago(10),
+            "updated_at": iso_ago(5),
+        },
+    ]
+    (right_store / "claims.json").write_text(json.dumps({"claims": base_right_claims}))
+
+    base_left_retired_claims = [
+        {
+            "path": "src/same_owner.py",
+            "owner": agent_a,
+            "reason": "older claim",
+            "strength": "soft",
+            "created_at": "2020-01-01T00:00:00Z",
+            "updated_at": old_ts,
+        },
+        {
+            "path": "shared/area",
+            "owner": "retired-stopped",
+            "reason": "old stopped lane",
+            "strength": "soft",
+            "created_at": iso_ago(60),
+            "updated_at": iso_ago(60),
+        },
+        {
+            "path": "shared/area/live.py",
+            "owner": "retired-dead",
+            "reason": "crashed pid lane",
+            "strength": "soft",
+            "created_at": iso_ago(60),
+            "updated_at": iso_ago(60),
+        },
+        {
+            "path": "shared",
+            "owner": "retired-stale",
+            "reason": "3-day stale lane",
+            "strength": "soft",
+            "created_at": iso_ago(3 * 24 * 60 * 60),
+            "updated_at": iso_ago(3 * 24 * 60 * 60),
+        },
+        {
+            "path": "shared/area",
+            "owner": "orphaned-gone-agent",
+            "reason": "pruned weeks ago",
+            "strength": "soft",
+            "created_at": iso_ago(10 * 24 * 60 * 60),
+            "updated_at": iso_ago(10 * 24 * 60 * 60),
+        },
+    ]
+
+    # Negative guards: malformed retired path, active+active, active+idle, non-soft retired,
+    # reservation/assignment-marked retired, fresh unknown owner, and timestamp-less unknown owner MUST refuse.
+    negative_cases = [
+        ("malformed-retired-path", {"path": "../escape", "owner": "retired-stopped", "strength": "soft", "updated_at": old_ts}, "ambiguous_path"),
+        ("active-vs-active", {"path": "shared/area", "owner": agent_a, "strength": "soft", "updated_at": iso_ago(5)}, "ownership_conflict"),
+        ("idle-vs-active", {"path": "shared/area", "owner": "idle-peer", "strength": "soft", "updated_at": iso_ago(1800)}, "ownership_conflict"),
+        ("strong-retired", {"path": "shared", "owner": "retired-stopped", "strength": "strong", "updated_at": old_ts}, "ownership_conflict"),
+        ("reservation-contract", {"path": "shared", "owner": "retired-stopped", "strength": "soft", "contract": "coord-reservation/1", "updated_at": old_ts}, "ownership_conflict"),
+        ("reservation-field", {"path": "shared", "owner": "retired-stopped", "strength": "soft", "reservation": "rsv-1", "updated_at": old_ts}, "ownership_conflict"),
+        ("assignment-field", {"path": "shared", "owner": "retired-stopped", "strength": "soft", "assignment": {"id": "mn-111111"}, "updated_at": old_ts}, "ownership_conflict"),
+        ("fresh-unknown-owner", {"path": "shared/area", "owner": "unknown-fresh", "strength": "soft", "updated_at": iso_ago(60)}, "ownership_conflict"),
+        ("untimestamped-unknown-owner", {"path": "shared/area", "owner": "unknown-nostamp", "strength": "soft"}, "ownership_conflict"),
+    ]
+    for label, extra_claim, expected_reason in negative_cases:
+        (left_store / "claims.json").write_text(json.dumps({"claims": [*base_left_retired_claims, extra_claim]}))
+        expect_migrate_refused(label, expected_reason)
+
+    # Now leave only same-owner + retired soft overlapping claims alongside agent_b's active claim.
+    (left_store / "claims.json").write_text(json.dumps({"claims": base_left_retired_claims}))
+    ready = coord_json(["project", "inspect"], cwd=project, env=a)
+    require(ready["preflight"] == {"ready": True}, f"expected preflight ready after pruning retired soft claims: {ready}")
+
+    migrated = coord_json(["project", "migrate", "--operation", "multi-wt-reconcile"], cwd=project, env=b)
+    require(migrated["migration"]["phase"] == "active", f"expected active migration: {migrated}")
+    canonical = project / ".git/agent-do/coord-canonical"
+
+    canonical_claims = json.loads((canonical / "claims.json").read_text())["claims"]
+    require(
+        {(row["owner"], row["path"], row["reason"]) for row in canonical_claims}
+        == {(agent_a, "src/same_owner.py", "newer claim"), (agent_b, "shared/area/live.py", "active work")},
+        f"retired soft claims pruned while active and newest same-owner claims survive: {canonical_claims}",
+    )
+
+    canonical_needs = json.loads((canonical / "needs.json").read_text())["needs"]
+    require(len(canonical_needs) == 1 and canonical_needs[0]["why"] == "new why", f"newest same-owner need wins: {canonical_needs}")
+
+    canonical_publishes = json.loads((canonical / "publishes.json").read_text())["publishes"]
+    require(
+        len(canonical_publishes) == 1 and canonical_publishes[0]["status"] == "ready" and canonical_publishes[0]["summary"] == "new summary",
+        f"newest same-owner publish wins: {canonical_publishes}",
+    )
+
+    canonical_drops = json.loads((canonical / "drops.json").read_text())["drops"]
+    require(len(canonical_drops) == 4, f"expected 1 id-ed drop + 3 distinct keyless drops, got {len(canonical_drops)}: {canonical_drops}")
+    by_id = next(row for row in canonical_drops if row.get("id") == "drp-same-owner01")
+    require(by_id["revision"] == 2 and by_id["note"] == "final v2" and by_id["kind"] == "action", f"newest same-owner drop wins: {by_id}")
+    require(
+        by_id["acks"] == {
+            "reader-left": {"revision": 1, "at": "2020-01-02T01:00:00Z"},
+            agent_b: {"revision": 2, "at": "2020-01-03T01:00:00Z"},
+        },
+        f"same-owner drop reconciliation merges acks union keeping newer revision: {by_id['acks']}",
+    )
+    keyless = [row for row in canonical_drops if not row.get("id")]
+    require(
+        {(row["path"], row["note"], row["updated_at"]) for row in keyless}
+        == {
+            (".dev/legacy-one.md", "first keyless note", new_ts),
+            (".dev/legacy-one.md", "second keyless note on same path", old_ts),
+            (".dev/legacy-two.md", "first keyless note", old_ts),
+        },
+        f"distinct keyless pre-drp- drops survive and identical keyless tuple reconciles to newest: {keyless}",
+    )
+    updated_keyless = next(row for row in keyless if row["path"] == ".dev/legacy-one.md" and row["note"] == "first keyless note")
+    require(updated_keyless.get("acks") == {agent_b: {"revision": 1, "at": "2020-01-03T02:00:00Z"}}, "updated keyless drop preserves newer acks")
+    print("  ok: multi-worktree same-owner list reconciliation, keyless pre-drp- drops, and retired soft advisory claim pruning", flush=True)
 
 
 def test_canonical_path_and_advisory_edges(tmp: Path, base: dict[str, str]) -> None:
@@ -3765,6 +4110,7 @@ def main() -> int:
         test_canonical_release_authority(tmp_path, env_base)
         test_canonical_operator_release(tmp_path, env_base)
         test_canonical_migration_reconciliation(tmp_path, env_base)
+        test_multi_worktree_list_and_retired_claim_migration(tmp_path, env_base)
         test_canonical_path_and_advisory_edges(tmp_path, env_base)
         test_canonical_board_guards(tmp_path, env_base)
 
