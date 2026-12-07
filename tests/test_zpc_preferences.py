@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from zpc_fixtures import seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -207,7 +208,7 @@ def main() -> None:
         project = tmp / "project"
         project.mkdir()
         checked(project, env, "init", "--platform", "generic")
-        checked(project, env, "learn", "local", "local problem", "local fix",
+        seed_legacy(project, env,  "local", "local problem", "local fix",
                 "a project claim that is not a preference", "--tags", "local")
 
         in_store = checked(project, env, "inject", "--preferences").stdout

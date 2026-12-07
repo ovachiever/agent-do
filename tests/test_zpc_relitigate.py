@@ -19,6 +19,7 @@ import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zpc_fixtures import seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -194,13 +195,16 @@ def main() -> None:
 
         # ── the trigger, the lock, and the log, without spending a model ──
         planning = env | {"AGENT_DO_ZPC_RELITIGATE": "plan"}
-        started = time.time()
         checked(project, planning, "inject")
+        time.sleep(1.0)
+        require(not relit_log.exists(), "plain inject must never start an unattended writer")
+        started = time.time()
+        checked(project, planning, "inject", "--relitigate")
         elapsed = time.time() - started
         require(elapsed < 10, f"inject returns while the pass runs behind it: {elapsed:.1f}s")
 
         require(wait_for(lambda: relit_log.exists() and log_rows(relit_log)),
-                "an overdue pass fires on inject")
+                "only an explicit operator request starts a pass")
         rows = log_rows(relit_log)
         passes = [row for row in rows if row.get("event") == "pass"]
         require(len(passes) == 1, f"exactly one pass row: {rows}")
@@ -228,7 +232,7 @@ def main() -> None:
         small = tmp / "small"
         small.mkdir()
         checked(small, env, "init", "--platform", "generic")
-        checked(small, env, "learn", "c", "p", "s", "the store is small", "--tags", "x")
+        seed_legacy(small, env,  "c", "p", "s", "the store is small", "--tags", "x")
         checked(small, planning, "inject")
         time.sleep(1.0)
         require(

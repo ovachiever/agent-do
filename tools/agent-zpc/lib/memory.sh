@@ -3,124 +3,20 @@
 # Sourced by agent-zpc. Do not run directly.
 
 cmd_learn() {
-    # Legacy manual diary syntax remains queryable; only explicit v2 tripwires
-    # can enter sensor delivery. The daily archival pass preserves old diaries.
-    local v2=false arg
+    # Refuse before resolving or creating any store.
+    local has_rule=false arg
     for arg in "$@"; do
-        case "$arg" in
-            --rule|--why|--when|--category|--lease-days|--verified-at|--expires-at|--code-anchor) v2=true ;;
-        esac
+        case "$arg" in --rule|--rule=*|--help|-h) has_rule=true ;; esac
     done
-    if [[ "$v2" == false && $# -gt 0 && "$1" != --* ]]; then
-        _learn_legacy_diary "$@"
-        return $?
+    if [[ "$has_rule" == false || ( $# -gt 0 && "$1" != --* ) ]]; then
+        echo "ZPC accepts only operator-approved when: sensor tripwires; positional diary writes are retired." >&2
+        return 2
     fi
     ensure_zpc
 
     local project_root
     project_root="$(git rev-parse --show-toplevel 2>/dev/null)" || project_root="$(dirname "$ZPC_DIR")"
     python3 "$ZPC_LIB_DIR/tripwire_cli.py" "$ZPC_MEMORY_DIR/lessons.jsonl" "$project_root" "$@"
-}
-
-_learn_legacy_diary() {
-    ensure_zpc
-
-    local context="" problem="" solution="" takeaway="" tags=""
-    local positionals=()
-
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --tags|-t) tags="$2"; shift 2 ;;
-            --help|-h)
-                echo "Usage: agent-zpc learn <context> <problem> <solution> <takeaway> --tags \"tag1,tag2\""
-                return 0
-                ;;
-            *) positionals+=("$1"); shift ;;
-        esac
-    done
-
-    # Assign positional args
-    context="${positionals[0]:-}"
-    problem="${positionals[1]:-}"
-    solution="${positionals[2]:-}"
-    takeaway="${positionals[3]:-}"
-
-    # Validate required fields
-    if [[ -z "$context" || -z "$problem" || -z "$solution" || -z "$takeaway" ]]; then
-        die "Usage: agent-zpc learn <context> <problem> <solution> <takeaway> --tags \"tag1,tag2\""
-    fi
-    if [[ -z "$tags" ]]; then
-        die "Tags required. Use --tags \"tag1,tag2\""
-    fi
-
-    local date_str
-    date_str="$(today)"
-
-    # Build JSON via python3
-    local json_line
-    json_line=$(python3 << 'PYTHON' - "$date_str" "$context" "$problem" "$solution" "$takeaway" "$tags"
-import json, sys
-entry = {
-    "date": sys.argv[1],
-    "context": sys.argv[2],
-    "problem": sys.argv[3],
-    "solution": sys.argv[4],
-    "takeaway": sys.argv[5],
-    "tags": [t.strip() for t in sys.argv[6].split(",") if t.strip()]
-}
-print(json.dumps(entry, ensure_ascii=False))
-PYTHON
-    )
-
-    append_jsonl "$ZPC_MEMORY_DIR/lessons.jsonl" "$json_line" || return 1
-
-    # A write is where identity gets cheap: the row just appended, and every
-    # id-less row written before this existed, take the ids readers already
-    # derive for them. The stored line replaces the one built above so callers
-    # see the id they will need to retract it by.
-    _zpc_backfill "$ZPC_MEMORY_DIR/lessons.jsonl" "les-" >/dev/null
-    local stored
-    stored="$(tail -n 1 "$ZPC_MEMORY_DIR/lessons.jsonl" 2>/dev/null)"
-    [[ -n "$stored" ]] && json_line="$stored"
-    local lesson_id
-    lesson_id="$(printf '%s' "$json_line" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)" || lesson_id=""
-
-    # Update global project index
-    ensure_global
-    local project_path
-    project_path="$(dirname "$ZPC_DIR")"
-    python3 << 'PYTHON' - "$ZPC_GLOBAL_DIR/project-index.jsonl" "$project_path" "$date_str"
-import json, sys, os
-index_file, project_path, date = sys.argv[1], sys.argv[2], sys.argv[3]
-entry = {"project": project_path, "last_activity": date}
-# Dedup: remove existing entry for this project, append fresh
-lines = []
-if os.path.exists(index_file):
-    with open(index_file) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-                if obj.get("project") != project_path:
-                    lines.append(line)
-            except:
-                lines.append(line)
-lines.append(json.dumps(entry))
-with open(index_file, "w") as f:
-    f.write("\n".join(lines) + "\n")
-PYTHON
-
-    if [[ "${OUTPUT_FORMAT:-text}" == "json" ]]; then
-        json_success "$json_line"
-    else
-        if [[ -n "$lesson_id" ]]; then
-            echo "Lesson captured [$lesson_id]: $takeaway (tags: $tags)"
-        else
-            echo "Lesson captured: $takeaway (tags: $tags)"
-        fi
-    fi
 }
 
 cmd_decide() {

@@ -19,6 +19,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from zpc_fixtures import seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,12 +63,12 @@ def claims(path: Path) -> list:
 
 
 def learn(project: Path, env: dict, takeaway: str, tags: str = "api") -> str:
-    result = checked(
-        project, env, "learn",
+    result = seed_legacy(
+        project, env,
         f"context for {takeaway}", f"problem for {takeaway}", f"solution for {takeaway}",
         takeaway, "--tags", tags,
     )
-    require("[les-" in result.stdout, f"learn must report the id it wrote: {result.stdout}")
+    require("[les-" in result.stdout, f"fixture must report its id: {result.stdout}")
     return result.stdout.split("[", 1)[1].split("]", 1)[0]
 
 
@@ -233,24 +234,24 @@ def main() -> None:
             f"access rows keep their schema: {retract_rows}",
         )
 
-        # ── harvest consolidates the living corpus, and rebuilds what it wrote ──
+        # Manual harvest drafts reflect retractions, but never write patterns.
         harvest_project = tmp / "harvest"
         harvest_project.mkdir()
         checked(harvest_project, env, "init", "--platform", "generic")
         doomed = learn(harvest_project, env, "the cache never expires", "cache")
         for n in range(4):
             learn(harvest_project, env, f"cache claim {n}", "cache")
-        checked(harvest_project, env, "harvest", "--auto")
         patterns = harvest_project / ".zpc" / "memory" / "patterns.md"
-        require("the cache never expires" in patterns.read_text(), "harvest consolidates the tag")
+        before = patterns.read_bytes()
+        drafted = checked(harvest_project, env, "harvest", "--json").stdout
+        require("the cache never expires" in drafted, "manual harvest drafts living claims")
+        require(patterns.read_bytes() == before, "manual harvest must not write active patterns")
 
         checked(harvest_project, env, "retract", doomed, "--evidence", "src/cache.ts:9 sets a 60s TTL")
-        checked(harvest_project, env, "harvest", "--auto")
-        require(
-            "the cache never expires" not in patterns.read_text(),
-            f"a retracted claim must wash out of its pattern: {patterns.read_text()}",
-        )
-        require("cache claim 0" in patterns.read_text(), "the surviving claims stay consolidated")
+        drafted = checked(harvest_project, env, "harvest", "--json").stdout
+        require("the cache never expires" not in drafted, "retracted claims must leave drafts")
+        require("cache claim 0" in drafted, "surviving claims stay in drafts")
+        require(patterns.read_bytes() == before, "drafting never changes the stored patterns")
 
     print("zpc epistemics: ids derive from content, corrections append, retractions never delete")
 

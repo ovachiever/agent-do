@@ -5,25 +5,22 @@
 cmd_harvest() {
     local arg
     for arg in "$@"; do
-        if [[ "$arg" == "--daily" || "$arg" == "--archive-legacy" || "$arg" == "--install-schedule" ]]; then
-            python3 "$ZPC_LIB_DIR/curator.py" "$@"
-            return $?
-        fi
+        case "$arg" in
+            --propose|--pending|--approve|--approve=*|--reject|--reject=*|--archive-legacy|--daily|--install-schedule|--auto|--help|-h)
+                python3 "$ZPC_LIB_DIR/curator.py" "$@"
+                return $?
+                ;;
+        esac
     done
     ensure_zpc
     mkdir -p "$ZPC_STATE_DIR"
 
-    local auto=false dry_run=false since=""
+    local dry_run=false since=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --auto) auto=true; shift ;;
             --dry-run) dry_run=true; shift ;;
             --since) since="$2"; shift 2 ;;
-            --help|-h)
-                echo "Usage: agent-zpc harvest [--daily] [--archive-legacy] [--dry-run] [--since 24h]"
-                return 0
-                ;;
             *) shift ;;
         esac
     done
@@ -60,7 +57,7 @@ PYTHON
 
     # Run harvest via python
     local result
-    result=$(python3 << 'PYTHON' - "$lessons_file" "$decisions_file" "$patterns_file" "$since_line" "$auto" "$dry_run" "$ZPC_LIB_DIR"
+    result=$(python3 << 'PYTHON' - "$lessons_file" "$decisions_file" "$patterns_file" "$since_line" "$dry_run" "$ZPC_LIB_DIR"
 import json, sys, os, re
 from collections import Counter
 
@@ -68,10 +65,9 @@ lessons_file = sys.argv[1]
 decisions_file = sys.argv[2]
 patterns_file = sys.argv[3]
 since_line = int(sys.argv[4])
-auto_mode = sys.argv[5] == "true"
-dry_run = sys.argv[6] == "true"
+dry_run = sys.argv[5] == "true"
 
-sys.path.insert(0, sys.argv[7])
+sys.path.insert(0, sys.argv[6])
 import epistemics
 
 # Read lessons. Retracted claims are dropped here rather than filtered later:
@@ -167,70 +163,8 @@ for gap in gaps:
         drafts.append({"tag": gap["tag"], "count": gap["count"], "section": section})
 
 
-def refresh_auto_sections(path):
-    """Rebuild machine-written sections from the corpus as it stands today.
-
-    Retraction is only half a correction while the retracted takeaway survives
-    inside a consolidated pattern that every inject repeats. A section whose
-    every claim has been retracted is not emptied to a stub — it is removed,
-    because there is nothing left that it was consolidating.
-    """
-    try:
-        with open(path) as handle:
-            lines = handle.read().split("\n")
-    except OSError:
-        return [], []
-
-    blocks = []
-    current = None
-    for line in lines:
-        heading = re.match(r"^## (.+)$", line.strip())
-        if heading:
-            current = {"tag": heading.group(1).strip(), "lines": [line]}
-            blocks.append(current)
-        elif current is not None:
-            current["lines"].append(line)
-        else:
-            blocks.append({"tag": None, "lines": [line]})
-
-    refreshed, dropped = [], []
-    out = []
-    for block in blocks:
-        tag = block["tag"]
-        body = block["lines"]
-        is_auto = tag is not None and any(line.strip() == AUTO_MARK for line in body[:2])
-        if not is_auto:
-            out.extend(body)
-            continue
-        bullets = live_bullets(tag)
-        if not bullets:
-            dropped.append(tag)
-            continue
-        rebuilt = [f"## {tag}", AUTO_MARK] + [f"- {b}" for b in bullets]
-        trailing = [line for line in body[::-1] if not line.strip()]
-        rebuilt.extend(trailing)
-        if rebuilt != body:
-            refreshed.append(tag)
-        out.extend(rebuilt)
-
-    rebuilt_text = "\n".join(out)
-    if rebuilt_text != "\n".join(lines):
-        with open(path, "w") as handle:
-            handle.write(rebuilt_text)
-    return refreshed, dropped
-
-
-# Auto-write patterns with 5+ lessons
-auto_written = []
-auto_refreshed, auto_dropped = [], []
-if auto_mode and not dry_run:
-    auto_refreshed, auto_dropped = refresh_auto_sections(patterns_file)
-    if drafts:
-        with open(patterns_file, "a") as f:
-            for draft in drafts:
-                if draft["count"] >= 5:
-                    f.write(draft["section"])
-                    auto_written.append(draft["tag"])
+# Legacy harvest remains a manual read/draft surface. It never writes patterns.
+auto_written, auto_refreshed, auto_dropped = [], [], []
 
 output = {
     "lesson_count": len(lessons),

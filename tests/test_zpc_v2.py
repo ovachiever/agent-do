@@ -184,24 +184,20 @@ class V2(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('"_scope": "archive"', result.stdout)
 
-    def test_curator_commits_pruning_before_extraction_and_renews_only_verified(self):
+    def test_curator_does_not_prune_or_renew_expired_rows(self):
         expired = dict(self.row, verified_at=(date.today() - timedelta(days=61)).isoformat(),
                        expires_at=(date.today() - timedelta(days=1)).isoformat())
         self.write(expired)
+        before = self.store.read_bytes()
         stages = []
         def model(stage, evidence):
             stages.append(stage)
-            if stage == "pruning":
-                return {"renew": [{"id": self.row["id"], "evidence": "trap = True"}]}
-            self.assertEqual(curator.read_rows(self.store)[0]["verified_at"], date.today().isoformat())
             return {"tripwires": []}
-        receipt = curator.curate_repo(self.root, [{"session": "s", "turns": []}], "24 hours ago", call=model)
-        self.assertEqual(stages, ["pruning", "extraction"])
-        self.assertEqual(receipt["renewed"], [self.row["id"]])
-        self.write(expired)
-        receipt = curator.curate_repo(self.root, [], "24 hours ago", call=lambda *_: {})
-        self.assertIn(self.row["id"], receipt["retired"])
-        self.assertEqual(triggers._load_live(str(self.store)), [])
+        receipt = curator.curate_repo(self.root, [{"session": "s", "turns": []}], "24 hours ago", call=model,
+                                      state=Path(self.env["AGENT_DO_HOME"]) / "zpc")
+        self.assertEqual(stages, ["extraction"])
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(receipt["new"], 0)
 
     def test_curator_dry_run_never_calls_model_or_changes_rows(self):
         self.write()
@@ -223,24 +219,23 @@ class V2(unittest.TestCase):
             self.assertEqual(stage, "verification")
             self.assertIn("trap = True", evidence["live_anchor"])
             return {"verified_trap": True, "covered_by_tests": False, "evidence": "trap = True"}
-        receipt = curator.curate_repo(self.root, sessions, "24 hours ago", call=model)
+        receipt = curator.curate_repo(self.root, sessions, "24 hours ago", call=model,
+                                      state=Path(self.env["AGENT_DO_HOME"]) / "zpc")
         self.assertEqual(stages, ["extraction", "verification"])
         self.assertEqual(receipt["new"], 1)
-        self.assertEqual(self.trigger("path", "code.py")["fired"], [self.row["id"]])
+        self.assertEqual(self.trigger("path", "code.py")["fired"], [])
+        self.assertTrue(receipt["proposed"])
 
-    def test_commit_sweep_retires_before_extraction(self):
+    def test_commit_sweep_leaves_active_rows_untouched(self):
         self.write()
-        stages = []
+        before = self.store.read_bytes()
         def model(stage, evidence):
-            stages.append(stage)
-            if stage == "pruning":
-                self.assertIn("trap = True", evidence["patch"])
-                return {"retire": [{"id": self.row["id"], "evidence": "trap = True"}]}
-            self.assertEqual(triggers._load_live(str(self.store)), [])
+            self.assertEqual(stage, "extraction")
+            self.assertIn("trap = True", evidence["patch"])
             return {"tripwires": []}
-        receipt = curator.curate_repo(self.root, [{"session": "s", "turns": []}], "24 hours ago", call=model)
-        self.assertEqual(stages, ["pruning", "extraction"])
-        self.assertIn(self.row["id"], receipt["retired"])
+        curator.curate_repo(self.root, [{"session": "s", "turns": []}], "24 hours ago", call=model,
+                            state=Path(self.env["AGENT_DO_HOME"]) / "zpc")
+        self.assertEqual(self.store.read_bytes(), before)
 
     def test_three_transcript_formats_filter_window_and_group(self):
         home = Path(self.tmp.name) / "home"
@@ -361,12 +356,13 @@ class V2(unittest.TestCase):
         result = curator.curate_repo(repo, [], "24 hours ago", call=lambda *_: self.fail("model called"))
         self.assertEqual(result["status"], "unborn_repository")
 
-    def test_schedule_is_opt_in_and_does_not_run_at_install(self):
-        import plistlib
-        config = plistlib.loads((ROOT / "tools/agent-zpc/templates/com.agent-do.zpc-daily-curator.plist").read_bytes())
-        self.assertEqual(config["StartCalendarInterval"], {"Hour": 3, "Minute": 0})
-        self.assertFalse(config["RunAtLoad"])
-        self.assertEqual(config["ProgramArguments"][1:], ["zpc", "harvest", "--daily", "--since", "24h"])
+    def test_schedule_retired_without_creating_state(self):
+        self.assertFalse((ROOT / "tools/agent-zpc/templates/com.agent-do.zpc-daily-curator.plist").exists())
+        for args in (("--daily",), ("--daily", "--install-schedule"), ("--auto",)):
+            result = self.cli("harvest", *args)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("retired", result.stderr)
+        self.assertFalse((Path(self.env["AGENT_DO_HOME"]) / "zpc/proposals.jsonl").exists())
 
     def test_model_call_refuses_high_before_credentials_or_network(self):
         import models
@@ -375,10 +371,10 @@ class V2(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "never high"):
                 curator.model_call("extraction", {})
 
-    def test_missing_model_role_blocks_daily_before_discovery_or_store_changes(self):
+    def test_missing_model_role_blocks_proposals_before_discovery_or_store_changes(self):
         self.write()
         before = self.store.read_bytes()
-        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["curator", "--daily"]), \
+        with patch.dict(os.environ, self.env), patch.object(sys, "argv", ["curator", "--propose"]), \
                 patch.object(curator, "model_spec", side_effect=ValueError("missing role")), \
                 patch.object(curator, "discover", side_effect=AssertionError("must not start")), \
                 patch.object(sys, "stdout", io.StringIO()), patch.object(sys, "stderr", io.StringIO()):
@@ -386,8 +382,10 @@ class V2(unittest.TestCase):
         self.assertEqual(before, self.store.read_bytes())
         receipt = curator.read_rows(Path(self.env["AGENT_DO_HOME"]) / "zpc/curator-log.jsonl")[-1]
         self.assertEqual(receipt["status"], "failed")
-        self.assertFalse(receipt["model"]["ready"])
+        self.assertEqual(receipt["error_type"], "ValueError")
 
 
 if __name__ == "__main__":
+    # Keep Cut 1.5 in the existing root/CI ZPC gate without changing test.sh.
+    from test_zpc_cut15 import Cut15
     unittest.main()
