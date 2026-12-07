@@ -32,15 +32,18 @@ Commands:
     Required: --category codebase|workflow|model_vendor --lease-days 60|30
               --verified-at YYYY-MM-DD --expires-at YYYY-MM-DD
     Codebase: --code-anchor '{"file":"...","contains":"...","verified_commit":"..."}'
-    Legacy positional learn syntax remains a manual diary, never sensor-delivered.
+    Positional diary writes are refused (exit 2).
   decide <problem> --options "a,b" --chosen a ...       Log a decision
   decide-batch [--file F] [--tags "t1,t2"]             Batch-log decisions (stdin)
   retract <id> --evidence "<receipt>"                   Correct a wrong claim (append-only)
   retract --candidate <id> --evidence "<what you saw>"  File cheap doubt: a challenge
   position add|flip|list|show                           Verdict + falsifier ledger
   counsel --brief <file> | --auto-brief                 Clean-context second opinion
-  harvest [--daily] [--archive-legacy] [--dry-run]       Daily curator or archival
-    --daily --install-schedule [--hour 3] [--minute 0]  Explicit paid-job opt-in (launchd)
+  harvest --propose [--since 24h] [--library DIR]      Mine pending proposals on demand
+    --pending                                         Review pending candidates
+    --approve ID | --reject ID --reason TAG [--note N] Record an operator ruling
+    --archive-legacy [--archive-root DIR] [--dry-run] Archive pre-v2 diaries
+    Nightly schedules and automatic harvesting are retired.
   query [--global] [--archive] [--tag X] [--since DATE] [--text "..."] Search project and optional global memory
   patterns [--score]                                    View/score patterns
   review [--since DATE] [--auto] [--dry-run]             Post-sprint lesson extraction
@@ -58,7 +61,7 @@ Global flags:
 
 Examples:
   agent-zpc init
-  agent-zpc learn "testing" "assertion failed" "added null check" "validate inputs" --tags "testing,validation"
+  agent-zpc harvest --propose --since 7d
   agent-zpc decide "Which ORM?" --options "prisma,drizzle,raw" --chosen prisma --rationale "team knows it"
   echo "Color | oklch dark | perceptual" | agent-zpc decide-batch --tags "design"
   agent-zpc status

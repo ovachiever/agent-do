@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from zpc_fixtures import seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -479,8 +480,8 @@ def main() -> None:
 
         newest_lesson = 11
         for index in range(newest_lesson + 1):
-            checked(
-                project, env, "learn",
+            seed_legacy(
+                project, env,
                 f"context {index}", f"problem {index}", f"solution {index}",
                 f"takeaway number {index} " + "padding " * 12,
                 "--tags", "compact,test",

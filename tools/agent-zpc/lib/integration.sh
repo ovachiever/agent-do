@@ -2,113 +2,6 @@
 # lib/integration.sh — Inject, Init, Status, Profile commands
 # Sourced by agent-zpc. Do not run directly.
 
-ZPC_HARVEST_MAX_AGE_DAYS=7
-ZPC_HARVEST_MIN_NEW_LESSONS=5
-
-# True when consolidation is overdue: no harvest for ZPC_HARVEST_MAX_AGE_DAYS
-# and at least ZPC_HARVEST_MIN_NEW_LESSONS lessons added since the last one.
-# Anything unreadable answers "not stale" — inject never surprises its caller.
-_harvest_is_stale() {
-    local harvest_log="$ZPC_STATE_DIR/harvest-log.jsonl"
-    local lessons_file="$ZPC_MEMORY_DIR/lessons.jsonl"
-
-    [[ -f "$lessons_file" && -s "$lessons_file" ]] || return 1
-
-    local verdict
-    verdict=$(python3 << 'PYTHON' - "$harvest_log" "$lessons_file" "$ZPC_HARVEST_MAX_AGE_DAYS" "$ZPC_HARVEST_MIN_NEW_LESSONS" 2>/dev/null
-import json, os, sys
-from datetime import datetime, timedelta
-
-harvest_log, lessons_file = sys.argv[1], sys.argv[2]
-max_age_days, min_new_lessons = int(sys.argv[3]), int(sys.argv[4])
-
-# Corrections share the file with the claims they correct, and a store where
-# five lessons were retracted has not gained five lessons to consolidate.
-lesson_count = 0
-with open(lessons_file) as f:
-    for line in f:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if "retracts" in row or "challenges" in row:
-            continue
-        lesson_count += 1
-
-last = None
-if os.path.exists(harvest_log):
-    with open(harvest_log) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                last = json.loads(line)
-            except json.JSONDecodeError:
-                pass
-
-# Never harvested: every lesson on disk is unconsolidated.
-if last is None:
-    print("stale" if lesson_count >= min_new_lessons else "fresh")
-    sys.exit(0)
-
-stamp = last.get("timestamp") or last.get("date") or ""
-try:
-    when = datetime.fromisoformat(stamp)
-except (TypeError, ValueError):
-    print("fresh")
-    sys.exit(0)
-if when.tzinfo is not None:
-    when = when.astimezone().replace(tzinfo=None)
-
-try:
-    new_lessons = lesson_count - int(last.get("lesson_count", 0))
-except (TypeError, ValueError):
-    new_lessons = lesson_count
-
-aged = datetime.now() - when >= timedelta(days=max_age_days)
-print("stale" if aged and new_lessons >= min_new_lessons else "fresh")
-PYTHON
-    ) || return 1
-
-    [[ "$verdict" == "stale" ]]
-}
-
-# Fire the overdue harvest without putting it on inject's critical path.
-# The session-start hook runs inject under a 3s process-group SIGKILL, so a
-# harvest running inside inject would be killed mid-write, leave the harvest
-# log un-advanced, and be retried and killed again at every session start.
-# Detached, the harvest outlives that kill and inject's wall time stays flat.
-_maybe_auto_harvest() {
-    _harvest_is_stale || return 0
-
-    local lock="$ZPC_STATE_DIR/harvest.lock"
-
-    # SIGKILL takes no traps, so a killed harvest cannot release its own lock.
-    # Anything this old is abandoned, not running.
-    if [[ -d "$lock" && -n "$(find "$lock" -maxdepth 0 -mmin +10 2>/dev/null)" ]]; then
-        rmdir "$lock" 2>/dev/null || true
-    fi
-
-    # mkdir is the atomic test-and-set. Parallel session starts in one project
-    # yield to a single harvest instead of racing to append the same patterns.
-    mkdir "$lock" 2>/dev/null || return 0
-
-    # set -m gives the job its own process group, so a kill aimed at inject
-    # does not reach it. The redirections are load-bearing too: an inherited
-    # stdout would hold the caller's command substitution open until harvest
-    # finished, which is the very wait this detachment exists to avoid.
-    (
-        set -m
-        { cmd_harvest --auto; rmdir "$lock"; } >/dev/null 2>&1 &
-    ) >/dev/null 2>&1 || true
-
-    return 0
-}
-
 # The tie-breaker, verbatim in every blob that carries memory. Delivery is the
 # whole fight: a claim rendered as law gets obeyed, and an agent that obeys a
 # stale lesson while the code says otherwise has been anchored by its own birth
@@ -375,7 +268,7 @@ cmd_inject() {
 
     # The triggered slice and the preference slice answer before a project
     # store exists, so they run before the check that would demand one.
-    # Everything below — ensure_zpc, the overdue harvest, re-litigation — is
+    # Everything below — ensure_zpc and explicit re-litigation — is
     # project work.
     if [[ -n "$trigger_kind" ]]; then
         ensure_global 2>/dev/null || true
@@ -399,13 +292,14 @@ cmd_inject() {
 
     ensure_zpc
     log_access "inject"
-    _maybe_auto_harvest
 
-    # Both of these are detached and both are allowed to fail: what inject owes
+    # Explicit re-litigation may detach and fail: what inject owes
     # its caller is the blob, on time. Re-litigation rides here because inject is
     # the moment exposure is measurable — these are the claims about to be
     # repeated into somebody's context again.
-    _maybe_relitigate "$relitigate" 2>/dev/null || true
+    if [[ "$relitigate" == true ]]; then
+        _maybe_relitigate true 2>/dev/null || true
+    fi
 
     if [[ "$compact" == true ]]; then
         _inject_compact "$max_tokens"

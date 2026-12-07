@@ -17,6 +17,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from zpc_fixtures import seed_legacy as _seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,16 +37,13 @@ def run(project: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+def seed_legacy(*args):
+    return _seed_legacy(*args, leased=True)
+
+
 def checked(project: Path, env: dict, *args: str) -> subprocess.CompletedProcess:
     result = run(project, env, *args)
     require(result.returncode == 0, f"zpc {' '.join(args)} failed: {result.stderr or result.stdout}")
-    if args and args[0] == "learn":
-        # Legacy source fixture: add the v2 lease promotion now requires.
-        path = project / ".zpc/memory/lessons.jsonl"
-        entries = [json.loads(line) for line in path.read_text().splitlines()]
-        entries[-1].update(category="workflow", lease_days=60, verified_at=date.today().isoformat(),
-                           expires_at=(date.today() + timedelta(days=60)).isoformat())
-        path.write_text("".join(json.dumps(row) + "\n" for row in entries))
     return result
 
 
@@ -102,12 +100,12 @@ def main() -> None:
         checked(source, env, "init", "--platform", "generic")
 
         # line 1: a real lesson; line 2: a machine-written row; line 3: an always-rule
-        checked(source, env, "learn", "writing shell tests", "a test faked its own premise",
+        seed_legacy(source, env,  "writing shell tests", "a test faked its own premise",
                 "assert the premise inside the test", "Prove a test's premise before asserting behavior.",
                 "--tags", "testing,premise")
-        checked(source, env, "learn", "auto", "something", "something",
+        seed_legacy(source, env,  "auto", "something", "something",
                 "Correction from Erik: \"try again\"", "--tags", "preference,mined")
-        checked(source, env, "learn", "how Erik reads", "padded replies go unread",
+        seed_legacy(source, env,  "how Erik reads", "padded replies go unread",
                 "say the thing", "State the point plainly at its natural length.",
                 "--tags", "preference,communication")
 
@@ -262,7 +260,7 @@ def main() -> None:
                 "--when", "prompt:write (a|the) test", "--scope", "user")
         # The retraction stands on the old id; the re-promotion updated that
         # same row, which stays retracted. A fresh row is the honest fixture.
-        checked(source, env, "learn", "writing shell tests", "a second premise",
+        seed_legacy(source, env,  "writing shell tests", "a second premise",
                 "assert it", "Second: prove the premise.", "--tags", "testing")
         fresh = json_result(checked(
             source, env, "promote", "4", "--to", "global", "--json",

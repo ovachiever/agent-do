@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from zpc_fixtures import seed_legacy
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -83,10 +84,10 @@ def main() -> None:
                 "harness-seed,browse,daemon",
             ),
         ):
-            checked(
+            seed_legacy(
                 source,
                 env,
-                "learn",
+
                 "harness upgrade",
                 problem,
                 solution,
@@ -104,10 +105,10 @@ def main() -> None:
         global_store.write_text(source_rows)
 
         consumer = init_project(tmp, "consumer", env)
-        checked(
+        seed_legacy(
             consumer,
             env,
-            "learn",
+
             "consumer project",
             "local issue",
             "local fix",

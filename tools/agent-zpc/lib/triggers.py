@@ -41,6 +41,7 @@ from contextlib import contextmanager
 import fcntl
 import hashlib
 import subprocess
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import epistemics  # noqa: E402
@@ -186,7 +187,7 @@ def anchor_error(row: dict, root: Path) -> str:
         if not isinstance(contains, str) or not contains:
             return "invalid code_anchor.contains"
         try:
-            body = path.read_text()
+            body = path.read_text(encoding="utf-8", errors="replace")
             if contains not in body and not re.search(contains, body):
                 return "code_anchor.contains no longer matches"
         except (OSError, UnicodeError, re.error):
@@ -253,7 +254,39 @@ def store_lock(store: Path):
         yield
 
 
-def append_tripwire(store: Path, row: dict, root: Path) -> dict:
+def atomic_bytes(path: Path, content: bytes):
+    """Durably replace a store; a killed writer leaves old or complete new bytes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def append_tripwire(store: Path, row: dict, root: Path, *, idempotent=False) -> dict:
+    # Approval retries use a stable identity and must survive a crash after the
+    # active-store commit, even if HEAD/lease has changed before the retry.
+    if idempotent:
+        with store_lock(store):
+            expected = dict(row, date=row.get("date", row.get("verified_at")),
+                            takeaway=row.get("takeaway", row.get("rule")))
+            for line in store.read_text(encoding="utf-8").split("\n") if store.exists() else []:
+                prior = json.loads(line) if line.strip() else {}
+                if prior.get("id") == row.get("id"):
+                    if prior != expected:
+                        raise TriggerError("approval identity collision")
+                    return prior
     errors = tripwire_errors(row, root)
     if errors:
         raise TriggerError("; ".join(errors))
@@ -277,8 +310,9 @@ def append_tripwire(store: Path, row: dict, root: Path) -> dict:
         if sum(not delivery_error(r["row"], root) for r in live) >= TRIPWIRE_CAP:
             raise TriggerError("25-tripwire cap: retire or merge before adding")
         store.parent.mkdir(parents=True, exist_ok=True)
-        with store.open("a") as stream:
-            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        original = store.read_bytes() if store.exists() else b""
+        separator = b"\n" if original and not original.endswith(b"\n") else b""
+        atomic_bytes(store, original + separator + (json.dumps(row, ensure_ascii=False) + "\n").encode())
     return row
 
 
