@@ -117,8 +117,9 @@ fn operator_environment_from(present: impl Fn(&str) -> bool) -> Result<(), Strin
 }
 
 /// A Holy credential alone cannot elevate a shell. The origin must also be
-/// the running GUI or an authenticated SSH account carrying its host-local
-/// Holy credential. Code is checked against the kernel, not argv or PATH.
+/// the running GUI, signed Host Controller supervisor, or an authenticated
+/// SSH account carrying its host-local Holy credential. Code is checked
+/// against the kernel, not argv or PATH.
 pub fn verify_gui_operator_origin(session: &HostSession) -> Result<(), String> {
     operator_environment_guard()?;
     let pid = std::process::id();
@@ -162,6 +163,7 @@ fn gui_operator_origin_from(
             // credential is required independently; a bundle identifier is
             // not a credential and never suffices on its own.
             "holy-ghostty" => Some("identifier \"org.holyghostty.app\" or identifier \"org.holyghostty.app.debug\""),
+            "holy-host-controller-link" => Some("identifier \"org.holyghostty.host-controller\""),
             "sshd" | "sshd-session" => Some("anchor apple and (identifier \"com.apple.sshd\" or identifier \"com.apple.sshd-session\")"),
             _ => None,
         };
@@ -172,7 +174,7 @@ fn gui_operator_origin_from(
         cursor = row.ppid;
     }
     Err(
-        "GUI operator authority requires a verified Holy GUI or authenticated Host Link SSH origin"
+        "GUI operator authority requires a verified Holy GUI, signed Host Controller supervisor, or authenticated Host Link SSH origin"
             .into(),
     )
 }
@@ -1749,6 +1751,51 @@ mod tests {
             );
         }
         assert!(gui_operator_origin_from(&gui_table("zsh", "launchd"), 30, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn gui_operator_accepts_only_a_verified_launchd_parented_host_controller() {
+        let table = table("20 1 Thu Nov 12 22:42:56 2026 holy-host-controller-link\n30 20 Thu Nov 12 22:42:56 2026 manna-core\n");
+        assert_eq!(table.get(20).unwrap().ppid, 1);
+        assert!(gui_operator_origin_from(&table, 30, |pid, requirement| {
+            assert_eq!(pid, 20);
+            assert_eq!(
+                requirement,
+                "identifier \"org.holyghostty.host-controller\""
+            );
+            Ok(())
+        })
+        .is_ok());
+        for refusal in ["unsigned binary", "wrong identifier"] {
+            assert_eq!(
+                gui_operator_origin_from(&table, 30, |_, _| Err(refusal.into())),
+                Err(refusal.into())
+            );
+        }
+    }
+
+    #[test]
+    fn gui_operator_rejects_agents_anywhere_beneath_or_above_host_controller() {
+        for runtime in ["codex", "claude", "agy", "opencode"] {
+            for names in [
+                ["holy-host-controller-link", runtime, "zsh"],
+                ["holy-host-controller-link", "zsh", runtime],
+                [runtime, "holy-host-controller-link", "zsh"],
+            ] {
+                let table = table(&format!(
+                    "10 1 Thu Nov 12 22:42:56 2026 {}\n20 10 Thu Nov 12 22:42:56 2026 {}\n30 20 Thu Nov 12 22:42:56 2026 {}\n40 30 Thu Nov 12 22:42:56 2026 manna-core\n",
+                    names[0], names[1], names[2]
+                ));
+                let refusal = operator_ancestry_guard(&table, 40).unwrap_err();
+                assert!(refusal.contains(runtime_for_executable(runtime).unwrap()));
+                assert_eq!(
+                    gui_operator_origin_from(&table, 40, |_, _| panic!(
+                        "must refuse agent ancestry before code verification"
+                    )),
+                    Err(refusal)
+                );
+            }
+        }
     }
 
     #[test]
