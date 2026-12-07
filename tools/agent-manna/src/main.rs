@@ -2464,6 +2464,13 @@ fn cmd_list(
     output_success(IssueListData { issues: summaries });
 }
 
+fn plan_state_options() -> StateOptions {
+    StateOptions {
+        live_drift: false,
+        ..StateOptions::default()
+    }
+}
+
 fn cmd_plan(
     linked: Vec<std::path::PathBuf>,
     circuit: Option<String>,
@@ -2473,7 +2480,7 @@ fn cmd_plan(
 ) -> ! {
     let root = board_root();
     let state =
-        match manna_core::state::derive_linked_state(&root, &StateOptions::default(), &linked) {
+        match manna_core::state::derive_linked_state(&root, &plan_state_options(), &linked) {
             Ok(state) => state,
             Err(error) if json => output_error_json(&error, EXIT_SYSTEM_ERROR),
             Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
@@ -6166,5 +6173,56 @@ mod tests {
             .unwrap();
         let closed = store.complete_issue("mn-trk004", &closer).unwrap();
         assert_eq!(closed.status, IssueStatus::Done);
+    }
+
+    #[test]
+    fn plan_state_options_disables_live_drift_while_preserving_coord_agent_do() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let prev_agent_do = std::env::var_os("MANNA_STATE_AGENT_DO");
+        let prev_live_drift = std::env::var_os("MANNA_STATE_LIVE_DRIFT");
+        let prev_coord_file = std::env::var_os("MANNA_STATE_COORD_FILE");
+
+        std::env::remove_var("MANNA_STATE_AGENT_DO");
+        std::env::remove_var("MANNA_STATE_LIVE_DRIFT");
+        std::env::remove_var("MANNA_STATE_COORD_FILE");
+
+        let defaults = StateOptions::default();
+        assert!(defaults.live_drift);
+        assert_eq!(defaults.agent_do, Some(PathBuf::from("agent-do")));
+
+        let plan_opts = plan_state_options();
+        assert!(
+            !plan_opts.live_drift,
+            "cmd_plan must skip unused live drift scan"
+        );
+        assert_eq!(
+            plan_opts.agent_do,
+            Some(PathBuf::from("agent-do")),
+            "cmd_plan must keep Coord observation active by default"
+        );
+        assert_eq!(plan_opts.decision_markers, defaults.decision_markers);
+        assert_eq!(plan_opts.coord_file, defaults.coord_file);
+
+        std::env::set_var("MANNA_STATE_LIVE_DRIFT", "1");
+        std::env::set_var("MANNA_STATE_AGENT_DO", "/custom/agent-do");
+        let custom_plan_opts = plan_state_options();
+        assert!(!custom_plan_opts.live_drift);
+        assert_eq!(
+            custom_plan_opts.agent_do,
+            Some(PathBuf::from("/custom/agent-do"))
+        );
+
+        match prev_agent_do {
+            Some(v) => std::env::set_var("MANNA_STATE_AGENT_DO", v),
+            None => std::env::remove_var("MANNA_STATE_AGENT_DO"),
+        }
+        match prev_live_drift {
+            Some(v) => std::env::set_var("MANNA_STATE_LIVE_DRIFT", v),
+            None => std::env::remove_var("MANNA_STATE_LIVE_DRIFT"),
+        }
+        match prev_coord_file {
+            Some(v) => std::env::set_var("MANNA_STATE_COORD_FILE", v),
+            None => std::env::remove_var("MANNA_STATE_COORD_FILE"),
+        }
     }
 }
