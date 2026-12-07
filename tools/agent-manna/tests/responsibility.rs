@@ -730,10 +730,10 @@ fn partial_board_transaction_recovers_once_and_catchup_is_replayable() {
         "needs the operator",
     );
     f.run("allocator", &["managed", "recover", "board", "--json"]);
-    let events = f.coord("allocator", &["lead", "sync", "--json"])["events"].clone();
+    let events = f.coord("allocator", &["work", "sync", "--json"])["events"].clone();
     assert!(events.as_array().unwrap().len() > 0);
     assert_eq!(
-        f.coord("allocator", &["lead", "sync", "--json"])["events"],
+        f.coord("allocator", &["work", "sync", "--json"])["events"],
         events
     );
     f.apply(&request); // Same request is its recorded result, not a second appointment.
@@ -769,13 +769,13 @@ fn routed_exchange_keeps_dispatched_recipient_and_successor_gets_pending_work() 
     let pending = f.coord(
         "builder",
         &[
-            "lead",
-            "route",
+            "work",
+            "ask",
             &f.item,
+            "--note",
             ".handoff/early-question.md",
             "--operation",
             "early-question",
-            "--action",
             "--json",
         ],
     );
@@ -787,13 +787,13 @@ fn routed_exchange_keeps_dispatched_recipient_and_successor_gets_pending_work() 
     let old = f.coord(
         "builder",
         &[
-            "lead",
-            "route",
+            "work",
+            "ask",
             &f.item,
+            "--note",
             ".handoff/question.md",
             "--operation",
             "question",
-            "--action",
             "--json",
         ],
     )["drop"]
@@ -845,13 +845,13 @@ fn routed_exchange_keeps_dispatched_recipient_and_successor_gets_pending_work() 
     let new = f.coord(
         "builder",
         &[
-            "lead",
-            "route",
+            "work",
+            "ask",
             &f.item,
+            "--note",
             ".handoff/next.md",
             "--operation",
             "next-question",
-            "--action",
             "--json",
         ],
     )["drop"]
@@ -873,13 +873,13 @@ fn routed_exchange_keeps_dispatched_recipient_and_successor_gets_pending_work() 
     let replay = f.coord(
         "builder",
         &[
-            "lead",
-            "route",
+            "work",
+            "ask",
             &f.item,
+            "--note",
             ".handoff/question.md",
             "--operation",
             "question",
-            "--action",
             "--json",
         ],
     );
@@ -1083,7 +1083,7 @@ fn failure_after_commit_recovers_notification_without_repeating_appointment() {
     let events = recovered["catch_up"]["events"].clone();
     assert!(!events.as_array().unwrap().is_empty());
     assert_eq!(
-        f.coord("builder", &["lead", "sync", "--json"])["events"],
+        f.coord("builder", &["work", "sync", "--json"])["events"],
         events
     );
     assert_eq!(

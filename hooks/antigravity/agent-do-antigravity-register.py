@@ -26,7 +26,7 @@ The narrower one is the registration: this hook is registered once and is on,
 its file is in place, and no other enabled entry that was read is a second
 voice for the same session (another registration of this hook, or a hook whose
 command or script runs agent-do's own hooks, names a session in its
-environment, or writes Holy's pane state). That is `REGISTRATION_OK`, and
+environment). That is `REGISTRATION_OK`, and
 `registration.ok` under `--json`.
 
 The wider one is the gate a launcher reads, `READY` and `ready`: the
@@ -46,16 +46,15 @@ voice nor called clear; a `plugins.json`, whose paths are not followed; a
 no folder read here; and no project named at all. One gap and the session is
 not ready, with the gap named. Ready never follows from a source left out.
 
-The legacy bridge's registration is a conflict even when its script is not
-there to read. `--json` prints the same facts as one object, the form a
+Uninspectable bridge scripts remain unverified and hold the readiness gate. `--json` prints the same facts as one object, the form a
 readiness reader takes. The reading is of the disk, by the documentation: it
 never runs `agy` or any hook, and what the installed CLI itself lists under
 `/hooks` is outside it.
 
 `retire-legacy` is the one migration step: it switches off (`"enabled": false`)
-an entry `status` reports as a conflict, by default the bridge named
-`holy-and-agent-do`, and prints what that entry also did that agent-do does not
-take over. It deletes nothing and touches no script; setting `enabled` back to
+an entry `status` reports as a conflict, selected with `--entry` when
+more than one conflicts, and prints what that entry also did that agent-do
+does not take over. It deletes nothing and touches no script; setting `enabled` back to
 true undoes it. `apply` never retires anything.
 
 `trust` writes into agent-do's own home, never Antigravity's: the one fact
@@ -96,16 +95,10 @@ CONTRACT = Path(__file__).resolve().parents[2] / "lib" / "launch-identity.json"
 # tool events. PreToolUse is scoped to `run_command`, the one tool that starts
 # the shells agent-do commands run in, so no other tool call pays for the hook
 # before it runs. PostToolUse takes every tool: a finished tool call is the
-# activity Holy's pane state and coord's pulse are fed from, and an edit is
+# activity coord's pulse is fed from, and an edit is
 # what the touch ledger records.
 PLAIN_EVENTS = ("SessionStart", "PreInvocation", "Stop")
 TOOL_EVENTS = {"PreToolUse": "run_command", "PostToolUse": "*"}
-
-# The bridge this bundle replaces, as it was installed on 2026-11-17: the
-# entry's name and its script. `status` recognizes a conflict by what an
-# entry's script does, and names this one when it is it.
-LEGACY_ENTRY = "holy-and-agent-do"
-LEGACY_SCRIPT = "gemini-hook-bridge.py"
 
 # Where a hook can be loaded from, by the documentation bundled with the CLI
 # (`builtin/skills/agy-customizations/`: SKILL.md "Discovery Locations",
@@ -415,7 +408,6 @@ CONFLICT_SIGNS = (
     ("names the session in its environment (CLAUDE_SESSION_ID)", ("CLAUDE_SESSION_ID",)),
     ("names the session to coord (AGENT_DO_COORD_SESSION)", ("AGENT_DO_COORD_SESSION",)),
     ("runs agent-do's own hooks", ("agent-do-session-start", "agent-do-prompt-router", "agent-do-pulse-record", "agent-do-coord-doorbell")),
-    ("writes Holy's pane state", ("agent-state-hook.sh", "@holy_")),
 )
 # Personal hooks a legacy bridge ran that this bundle does not take over.
 PERSONAL_HOOK = "/.claude/hooks/"
@@ -448,9 +440,7 @@ def inspect_entries(target: Path, command: str | None, *, managed: bool = True, 
 
       duplicate   it registers this same hook a second time;
       conflict    its command, or a script that command names, does what only
-                  this bundle may do for a session; or it is the legacy bridge
-                  registration (by its name or its script's) and what it runs
-                  could not be read;
+                  this bundle may do for a session;
       unverified  nothing above was found, and what it runs could not be
                   established: a script it names is missing or unreadable, or
                   it runs a program that is not a script. Said, never guessed
@@ -476,7 +466,7 @@ def inspect_entries(target: Path, command: str | None, *, managed: bool = True, 
             continue
         if not isinstance(entry, dict):
             report.append({
-                "entry": name, "file": str(target), "enabled": True, "events": [], "kind": "unverified", "legacy_bridge": name == LEGACY_ENTRY,
+                "entry": name, "file": str(target), "enabled": True, "events": [], "kind": "unverified", "legacy_bridge": False,
                 "reasons": ["it is not an object, and what Antigravity makes of that is not established"], "also_ran": [],
             })
             continue
@@ -503,7 +493,7 @@ def inspect_entries(target: Path, command: str | None, *, managed: bool = True, 
                             if word.endswith(".sh") and word not in personal and not word.startswith("agent-do-"):
                                 personal.append(word)
         enabled = entry.get("enabled") is not False
-        legacy = name == LEGACY_ENTRY or any(LEGACY_SCRIPT in text for _event, text in commands)
+        legacy = bool(reasons)
         if duplicate:
             # A fact about the configuration. Which of two registrations the
             # CLI runs is not claimed: on agy 1.5.14 a workspace entry carrying
@@ -511,10 +501,6 @@ def inspect_entries(target: Path, command: str | None, *, managed: bool = True, 
             kind, said = "duplicate", ["registers this same hook in a second place; a configuration conflict, whichever of the two the CLI runs"]
         elif reasons:
             kind, said = "conflict", reasons
-        elif legacy and unestablished:
-            # The bridge this bundle replaces, known by its name or its script's.
-            # Its script not being there to read does not make it something else.
-            kind, said = "conflict", [f"is registered as the legacy bridge ({LEGACY_ENTRY}, {LEGACY_SCRIPT}), and what it runs could not be read: " + "; ".join(unestablished)]
         elif unestablished and enabled:
             kind, said = "unverified", unestablished
         else:
@@ -664,6 +650,9 @@ def retire_legacy(target: Path, entry_name: str | None) -> int:
     if not wanted:
         print(f"NOCHANGE|no {'entry named ' + entry_name if entry_name else 'legacy bridge entry'} conflicts with agent-do in {target}")
         return 0
+    if entry_name is None and sum(item["enabled"] for item in wanted) > 1:
+        print("ERROR|multiple conflicting bridges; select one with --entry", file=sys.stderr)
+        return 2
     merged = dict(data)
     changed = False
     for item in wanted:
@@ -690,7 +679,7 @@ def main() -> int:
     parser.add_argument("mode", choices=["print", "apply", "remove", "status", "retire-legacy", "trust", "trust-status"])
     parser.add_argument("--project", help="the directory a session works in; its hook sources, and those of every directory above it, are read (status)")
     parser.add_argument("--json", action="store_true", help="status as one JSON object")
-    parser.add_argument("--entry", help="the entry to switch off (retire-legacy; default: the legacy bridge)")
+    parser.add_argument("--entry", help="the entry to switch off (retire-legacy; default: the single conflicting bridge)")
     parser.add_argument("--command", help="path of the installed agent-do Antigravity hook")
     parser.add_argument("--hooks-json", default=os.environ.get("AGENT_DO_ANTIGRAVITY_HOOKS_JSON") or DEFAULT_HOOKS_JSON)
     parser.add_argument("--agent-do-home", help="agent-do's own home, where the trust record lives")

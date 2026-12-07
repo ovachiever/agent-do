@@ -29,7 +29,7 @@ RESERVATION_CONTRACT = "coord-reservation/1"
 PROJECT_VERSION = 1
 
 WATCH_GUIDANCE = """# How to watch your workers
-Lead/overseer: rely on Holy Host Controller native `coord-wake/1` push when managed by Holy.
+Lead/overseer: use the live wake mode reported by `agent-do coord status`.
 Otherwise initialize `agent-do coord watch --items <ids> --init-baseline`, then run
 `agent-do coord watch --items <ids>` in the background. It exits on the first signal
 change; act on the diff, then re-arm. Never start schedule/cron timers or foreground
@@ -144,7 +144,7 @@ def board_identity(root: Path) -> str | None:
 def local_authority(layout: GitLayout) -> dict[str, Any]:
     # The path and inode bind this authority to one local Git store. A clone,
     # copied manifest, origin URL or hostname alone never selects it. Remote
-    # callers must arrive through Holy's authenticated host execution route.
+    # callers must arrive through the authenticated host execution route.
     stat = layout.common_dir.stat()
     return {"host": socket.gethostname(), "uid": os.getuid(),
             "common_dir": str(layout.common_dir), "device": stat.st_dev, "inode": stat.st_ino}
@@ -254,9 +254,6 @@ Commands:
   work sync                              Reconcile Manna mutations and unresolved exchanges into coord-wake/1
   work ask <item> --operation <id> --note <text> [--reply-to <drop>]
                                          Durable question/reply, routed from current work responsibility
-  lead sync                              Reconcile durable Manna catch-up events into existing drops
-  lead route <item> <path> --operation <id> [--note <text>] [--action]
-                                         Address current lead; preserve the original recipient thereafter
   project migrate --operation <id>       Opt this project into the common-Git Coord store;
                                          preserve originals and refuse incompatible writers/conflicts
   project recover --operation <id>       Finish the recorded interrupted cutover (same originals)
@@ -369,7 +366,7 @@ Commands:
                                          The record and its audit trail are kept, never deleted
   drop history <drop-id>                 Read one drop's lifecycle (added/updated/acked/resolved)
   drop wake <drop-id> [--revision <n>] [--after <request-id> --evidence <text>]
-                                         Host adapter (Holy or any other): claim the wake demand an
+                                         Host adapter (any compatible host): claim the wake demand an
                                          open action drop raises for its exact live recipient, under
                                          this session's own coord identity (one live consumer per
                                          demand). Refused when another live session holds it, when the
@@ -601,7 +598,7 @@ FOCUS_PHASES = ("building", "gating", "watching", "quiet", "blocked", "stopped")
 # is read through coord. A ring confers no authority over a claim or its seal.
 DOORBELL_NUDGE = "The ledger has entries concerning you; read coord."
 
-# Host-driven wakeups (mn-88d1ac). A host such as Holy may read the wake
+# Host-driven wakeups (mn-88d1ac). A compatible host may read the wake
 # demands open action drops raise, claim one for its exact live recipient
 # under its own coord identity, submit a fixed content-free instruction
 # through whatever transport it owns, and record what that transport did.
@@ -968,7 +965,7 @@ def project_view(cwd: Path) -> dict[str, Any]:
             "checkout": {"id": str(layout.git_dir), "root": str(layout.toplevel)},
             "migration": record or {"phase": "legacy"},
             "mutation_route": {"transport": "local-cli", "entrypoint": "agent-do coord",
-                               "remote": "Holy authenticated host execution at the recorded authority; no replica fallback"},
+                               "remote": "Authenticated host execution at the recorded authority; no replica fallback"},
             "capabilities": [PROJECT_CONTRACT, RESERVATION_CONTRACT, "manna-responsibility/1"]}
     if record is None:
         try:
@@ -979,7 +976,7 @@ def project_view(cwd: Path) -> dict[str, Any]:
     return view
 
 
-def migrate_project(cwd: Path, action: str, operation: str) -> dict[str, Any]:
+def migrate_project(cwd: Path, action: str, operation: str, *, automatic: bool = False) -> dict[str, Any]:
     layout = project_layout(cwd)
     control = layout.common_dir / "agent-do"
     manifest_path = control / "coord-project.json"
@@ -1019,6 +1016,12 @@ def migrate_project(cwd: Path, action: str, operation: str) -> dict[str, Any]:
                 if source.is_dir():
                     stack.enter_context(file_lock(source / ".lock"))
             merged = migration_snapshot(sources)
+            if automatic:
+                live_sources = [source for source in sources if any(
+                    classify_presence(row) in {"active", "idle"}
+                    for row in (strict_json(source / "agents.json", {"agents": {}}).get("agents") or {}).values())]
+                if len(live_sources) > 1:
+                    raise CoordinationRefused("migration_required", "Active writers span legacy checkouts; use explicit project migrate", sources=[str(p) for p in live_sources])
             migration_id = uuid.uuid4().hex
             archive = control / "coord-migrations" / migration_id
             record = {"contract": PROJECT_CONTRACT, "version": PROJECT_VERSION, "phase": "migrating",
@@ -2193,6 +2196,14 @@ class CoordStore:
     def __init__(self, cwd: Path, *, identify: bool = True, payload_session: str | None = None, observe: bool = False,
                  require_session: bool = False) -> None:
         paths = resolve_project_paths(cwd)
+        layout = paths.get("layout")
+        if not observe and layout and paths["storage"] == "git-local" and board_identity(layout.canonical_root):
+            try:
+                migrate_project(cwd, "migrate", "automatic-shared-storage", automatic=True)
+            except CoordinationRefused as exc:
+                if exc.reason not in {"incompatible_writer", "ownership_conflict", "migration_required"}:
+                    raise
+            paths = resolve_project_paths(cwd)
         self.cwd = cwd.resolve()
         self.project_root = Path(paths["project_root"])
         self.coord_root = Path(paths["coord_root"])
@@ -4060,75 +4071,63 @@ class CoordStore:
         view["coord_source"] = "observed"
         return {**view, "success": True, "tool": "coord"}
 
-    def lead_route(self, item: str, path: str, operation: str, note: str | None, action: bool) -> dict[str, Any]:
-        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation):
-            raise CoordinationRefused("invalid_request", "A stable operation id is required")
-        self.register_self()
-        principal = self._manna_identity or manna_identity()
-        if not principal:
-            raise CoordinationRefused("missing_authority", "Cannot establish the author identity")
-        root, view = self._lead_snapshot()
-        row = view["work"].get(item)
-        if not row:
-            raise CoordinationRefused("invalid_work", f"No item {item} on this board")
-        normalized = normalize_path(self.project_root, self.cwd, path)
-        request_digest = hashlib.sha256(json.dumps([item, normalized, note, action, principal["proof"]]).encode()).hexdigest()
-        appointment = row.get("appointment") or {}
-        pin = {"board_id": view["board_id"], "item": item, "scope": appointment.get("scope"),
-               "generation": appointment.get("generation"), "principal": appointment.get("principal"),
-               "author": {"session": principal["session"], "proof": principal["proof"]}}
-        with self._lead_locked(root, view):
-            drops = self._load_drops()
-            drop = self._lead_drop_locked(drops, event="route:" + operation, pin=pin, owner=self.agent_id,
-                      path=normalized, note=note or "Read the work reference", kind="action" if action else "info", request_digest=request_digest)
-            self._save_drops(drops)
-            return {"success": True, "tool": "coord", "contract": "manna-responsibility/1", "drop": self._drop_view(drop, self._load_agents())}
-
-    def lead_sync(self) -> dict[str, Any]:
-        root, view = self._lead_snapshot()
-        with self._lead_locked(root, view):
-            drops = self._load_drops()
-            events = []
-            for operation_id, operation in view["operations"].items():
-                for changed in operation["appointments"]:
-                    scope = changed["scope"]
-                    # Superseded changes remain in Manna's audit. Catch up to
-                    # current work, never wake a succession of obsolete leads.
-                    if view["appointments"][scope][-1] != changed:
+    def _sync_responsibility(self, drops: list[dict[str, Any]], view: dict[str, Any]) -> list[str]:
+        events: list[str] = []
+        for drop in drops:
+            pin = drop.get("for_lead") or {}
+            history = view["appointments"].get(pin.get("source_scope"), [])
+            if (str(drop.get("key", "")).startswith("catch-up:") and history
+                    and history[-1].get("operation_id") != pin.get("source_operation")
+                    and drop.get("status") != "resolved"):
+                # Old catch-up attention is replaced by the current directory
+                # and the outgoing lead's stand-down. Preserve transport history.
+                drop["status"] = "resolved"
+                drop["resolved"] = {"by": "manna", "at": now_iso(), "reason": "Responsibility superseded",
+                                    "revision": drop["revision"], "evidence": ".manna/coordinators.json"}
+                drop["history"].append({"event": "resolved", **drop["resolved"]})
+        for operation_id, operation in view["operations"].items():
+            for changed in operation["appointments"]:
+                scope = changed["scope"]
+                history = view["appointments"][scope]
+                position = history.index(changed)
+                previous = history[position - 1] if position else None
+                if previous and previous.get("principal") and previous.get("principal") != changed.get("principal"):
+                    pin = {"board_id": view["board_id"], "scope": scope,
+                           "generation": previous.get("generation"), "principal": previous["principal"],
+                           "source_operation": operation_id, "source_scope": scope, "stand_down": True}
+                    drop = self._lead_drop_locked(drops, event="stand-down:" + operation_id + ":" + scope,
+                        pin=pin, owner="manna:" + operation["actor"]["session"], path=".manna/coordinators.json",
+                        note="Responsibility transferred for " + scope + "; stand down and read coord lead directory for current ownership.",
+                        kind="info", request_digest=operation["request_digest"])
+                    events.append(drop["id"])
+                # Every outgoing lead gets its stand-down even if multiple
+                # transfers committed before reconciliation; only the current
+                # lead gets a catch-up.
+                if history[-1] != changed:
+                    continue
+                groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
+                for item, row in view["work"].items():
+                    affected = scope == "project" or scope == "item:" + item or scope == "track:" + str(row.get("track")) or scope == "track:" + item
+                    if not affected:
                         continue
-                    groups: dict[str, tuple[dict[str, Any], list[str]]] = {}
-                    for item, row in view["work"].items():
-                        affected = scope == "project" or scope == "item:" + item or scope == "track:" + str(row.get("track")) or scope == "track:" + item
-                        if not affected:
-                            continue
-                        target = row.get("appointment") or {}
-                        group = json.dumps([target.get("scope"), target.get("generation"), target.get("principal")], sort_keys=True)
-                        groups.setdefault(group, (target, []))[1].append(item)
-                    if scope == "coordinator":
-                        groups["coordinator"] = (changed, list(view["work"]))
-                    for group, (target, work) in sorted(groups.items()):
-                        pin = {"board_id": view["board_id"], "scope": target.get("scope") or scope,
-                               "generation": target.get("generation"), "principal": target.get("principal"),
-                               "work": sorted(work), "source_operation": operation_id, "source_scope": scope}
-                        event = "catch-up:" + operation_id + ":" + scope + ":" + hashlib.sha256(group.encode()).hexdigest()[:16]
-                        # Request identity excludes a derived work list: items
-                        # may be added later; the drop points to the current directory.
-                        drop = self._lead_drop_locked(drops, event=event, pin=pin,
-                            owner="manna:" + operation["actor"]["session"], path=".manna/coordinators.json",
-                            note="Responsibility changed. Read coord lead directory for current scope, briefs, reports and pending obligations.",
-                            kind="action" if target.get("principal") else "info", request_digest=operation["request_digest"])
-                        events.append(drop["id"])
-            # Pin only unresolved identities, never replace a recorded recipient
-            # or touch an existing transport attempt after transfer.
-            for drop in drops:
-                if isinstance(drop.get("for_lead"), dict) and not drop.get("for_agent_id"):
-                    recipient = self._lead_recipient(drop, self._load_agents())
-                    if recipient.get("agent_id"):
-                        drop["for_agent_id"] = recipient["agent_id"]
-                        if self._ring_locked(recipient["agent_id"]):
-                            drop["bell_queued_at"] = now_iso()
-            self._save_drops(drops)
-            return {"success": True, "tool": "coord", "contract": "manna-responsibility/1", "events": events}
+                    target = row.get("appointment") or {}
+                    group = json.dumps([target.get("scope"), target.get("generation"), target.get("principal")], sort_keys=True)
+                    groups.setdefault(group, (target, []))[1].append(item)
+                if scope == "coordinator":
+                    groups["coordinator"] = (changed, list(view["work"]))
+                for group, (target, work) in sorted(groups.items()):
+                    pin = {"board_id": view["board_id"], "scope": target.get("scope") or scope,
+                           "generation": target.get("generation"), "principal": target.get("principal"),
+                           "work": sorted(work), "source_operation": operation_id, "source_scope": scope}
+                    event = "catch-up:" + operation_id + ":" + scope + ":" + hashlib.sha256(group.encode()).hexdigest()[:16]
+                    # Request identity excludes a derived work list: items
+                    # may be added later; the drop points to the current directory.
+                    drop = self._lead_drop_locked(drops, event=event, pin=pin,
+                        owner="manna:" + operation["actor"]["session"], path=".manna/coordinators.json",
+                        note="Responsibility changed. Read coord lead directory for current scope, briefs, reports and pending obligations.",
+                        kind="action" if target.get("principal") else "info", request_digest=operation["request_digest"])
+                    events.append(drop["id"])
+        return events
 
     def _drop_targets_me(self, drop: dict[str, Any], agents: dict[str, dict[str, Any]] | None = None) -> bool:
         if isinstance(drop.get("for_lead"), dict) or isinstance(drop.get("for_work"), dict):
@@ -4194,7 +4193,7 @@ class CoordStore:
         root, view, leads = self._work_snapshot()
         with self._work_locked(root, view, leads):
             drops = self._load_drops()
-            events: list[str] = []
+            events = self._sync_responsibility(drops, leads)
             # Durable lifecycle journal is the outbox. A crash after its write
             # and before this operation is repaired by the same semantic id.
             for obligation in view.get("obligations", []):
@@ -4239,7 +4238,7 @@ class CoordStore:
                 routed = self._work_drop(drops, view, clean, principal, original["owner"], original["note"])
                 events.append(routed["id"])
             for drop in drops:
-                if isinstance(drop.get("for_work"), dict) and not drop.get("for_agent_id"):
+                if (isinstance(drop.get("for_work"), dict) or isinstance(drop.get("for_lead"), dict)) and not drop.get("for_agent_id"):
                     recipient = self._lead_recipient(drop, self._load_agents())
                     if recipient.get("agent_id"):
                         drop["for_agent_id"] = recipient["agent_id"]
@@ -4928,9 +4927,29 @@ class CoordStore:
             "next": next_step,
         }
 
+    def _register_wake_consumer(self) -> dict[str, Any]:
+        record = self.register_self()
+        with self.locked():
+            agents = self._load_agents()
+            record = agents.get(self.agent_id, record)
+            record["wake_consumer"] = {"contract": WAKE_CONTRACT, "lease_expires_at": record.get("lease_expires_at")}
+            agents[self.agent_id] = record
+            self._save_agents(agents)
+        return record
+
+    def wake_wiring(self) -> dict[str, Any]:
+        consumers = []
+        for agent_id, record in self._load_agents().items():
+            lease = record.get("wake_consumer") or {}
+            expires = parse_iso(lease.get("lease_expires_at"))
+            if lease.get("contract") == WAKE_CONTRACT and expires and expires.tzinfo and expires > now() and classify_presence(record) == "active":
+                consumers.append({"agent_id": agent_id, "lease_expires_at": lease["lease_expires_at"]})
+        return {"contract": WAKE_CONTRACT, "mode": "host-pushed" if consumers else "standalone",
+                "consumer_lease": "active" if consumers else "absent", "consumers": sorted(consumers, key=lambda r: r["agent_id"])}
+
     def wake_list(self) -> dict[str, Any]:
         """Every open action drop as a wake demand: the actionable ones first, the held ones with their reasons."""
-        record = self.register_self()
+        record = self._register_wake_consumer()
         agents = self._load_agents()
         pulse_map = self.pulse_map()
         demands: list[dict[str, Any]] = []
@@ -4970,7 +4989,7 @@ class CoordStore:
         evidence: str | None,
     ) -> tuple[bool, dict[str, Any]]:
         """Claim the wake demand a drop raises, for this session as the host consumer. Targeting is re-read, never assumed."""
-        self.register_self()
+        self._register_wake_consumer()
         with self.locked():
             drops = self._load_drops()
             drop = self._find_drop(drops, drop_id)
@@ -6576,18 +6595,86 @@ class CoordStore:
             "watch_guidance": self.watch_guidance(agent),
         }
 
-    def watch_guidance(self, agent: dict[str, Any]) -> str | None:
-        if agent.get("role") in {"overseer", "lead"}:
-            return WATCH_GUIDANCE
+    def watch_guidance(self, agent: dict[str, Any]) -> str:
+        wiring = self.wake_wiring()
+        if wiring["mode"] == "host-pushed":
+            return ("Wake mode: host-pushed (wakes arrive automatically when idle with zero background tasks; "
+                    "polling timers hold your idle receiver shut; reserve wall-clock timers for external deploys, cooldowns, or explicit reminders).\n"
+                    "Supervised builders: never block on interactive terminal user-question prompts when no human watches your lane. "
+                    "Ask spec/scope rulings via `agent-do coord work ask <item> --operation <op> --note <text>` while continuing unblocked work; "
+                    "submit verified completion reports via `agent-do manna submit <item> --report <path>`.")
+        return "Wake mode: standalone (turn-boundary hooks; use 'agent-do coord watch' when waiting on peers)."
+
+    def supervision(self) -> dict[str, Any]:
+        wiring = self.wake_wiring()
+        result: dict[str, Any] = {"wake_wiring": wiring, "role": "Standalone", "owned_scopes": [],
+                                 "sibling_leads": [], "assignments": [], "bound_workers": [], "source": "available"}
         root = self.layout.canonical_root if self.layout else self.project_root
+        if not (root / ".manna").is_dir():
+            return result
         try:
-            if any(row.get("claimed_by") and row.get("status") == "in_progress"
-                   for row in watch_board_rows(root).values()):
-                return WATCH_GUIDANCE
-        except CoordinationRefused:
-            # A missing/broken board must not break the SessionStart hook.
-            pass
-        return None
+            _, leads = self._lead_snapshot()
+        except CoordinationRefused as exc:
+            return {**result, "source": "unavailable", "reason": str(exc)}
+        agents = self._load_agents()
+        mine = agents.get(self.agent_id, {}).get("manna") or {}
+        def is_me(principal):
+            return bool(principal and mine.get("proof") and all(principal.get(k) == mine.get(k) for k in ("session", "proof")))
+        for scope, history in leads.get("appointments", {}).items():
+            if not history:
+                continue
+            appointment = history[-1]
+            principal = appointment.get("principal")
+            if not principal:
+                continue
+            recipient = self._lead_recipient({"for_lead": appointment}, agents)
+            if is_me(principal):
+                result["owned_scopes"].append(scope)
+            elif recipient.get("presence") == "active":
+                result["sibling_leads"].append({"scope": scope, "agent_id": recipient.get("agent_id")})
+        teams, reason = manna_json(["teams", "directory", "--json"], cwd=root)
+        if not teams or teams.get("contract") != "manna-teams/1" or teams.get("source") != "available":
+            result.update(source="partial", reason=reason or "Teams source unavailable")
+        else:
+            for assignment_id, row in (teams.get("assignments") or {}).items():
+                assignment = row.get("assignment") or {}
+                binding = (assignment.get("launch") or {}).get("binding") or {}
+                worker = binding.get("worker")
+                if not worker or row.get("phase") == "done":
+                    continue
+                item = (assignment.get("selection") or {}).get("item")
+                lead = (leads.get("work", {}).get(item, {}).get("appointment") or {})
+                recipient = self._lead_recipient({"for_work": {"principal": worker, "item": item}}, agents)
+                worker_view = {"assignment_id": assignment_id, "item": item, "phase": row.get("phase"),
+                               "agent_id": recipient.get("agent_id"), "presence": recipient.get("presence") or recipient.get("state"),
+                               "wake_eligible": recipient.get("state") == "resolved" and recipient.get("presence") in {"active", "idle"},
+                               "transport_readiness": "host must verify idle with zero background tasks"}
+                if is_me(worker):
+                    result["assignments"].append({**worker_view, "responsible_lead": lead.get("principal"), "scope": lead.get("scope")})
+                if is_me(lead.get("principal")) and worker_view["presence"] in {"active", "idle"}:
+                    result["bound_workers"].append(worker_view)
+        # Ordinary claimed builders need no Teams launch to be supervised.
+        # The responsibility contract includes the proof-bound claim under
+        # the same source revision as the resolved lead.
+        represented = {r["item"] for r in result["assignments"] + result["bound_workers"]}
+        for item, row in leads.get("work", {}).items():
+            claim = row.get("claim") or {}
+            if item in represented or not claim.get("session") or not claim.get("proof") or claim.get("status") == "done":
+                continue
+            appointment = row.get("appointment") or {}
+            recipient = self._lead_recipient({"for_work": {"principal": claim, "item": item}}, agents)
+            worker_view = {"item": item, "assignment_id": None, "phase": "awaiting_review" if row.get("review") else claim.get("status"),
+                           "agent_id": recipient.get("agent_id"), "presence": recipient.get("presence") or recipient.get("state"),
+                           "wake_eligible": recipient.get("state") == "resolved" and recipient.get("presence") in {"active", "idle"},
+                           "transport_readiness": "host must verify idle with zero background tasks"}
+            if is_me(claim) and appointment.get("principal"):
+                result["assignments"].append({**worker_view, "responsible_lead": appointment["principal"], "scope": appointment.get("scope")})
+            if is_me(appointment.get("principal")) and worker_view["presence"] in {"active", "idle"}:
+                result["bound_workers"].append(worker_view)
+        result["owned_scopes"].sort()
+        result["sibling_lead_count"] = len({r["agent_id"] for r in result["sibling_leads"]})
+        result["role"] = "Responsible Lead" if result["owned_scopes"] else "Builder" if result["assignments"] else "Standalone"
+        return result
 
     def status(self) -> dict[str, Any]:
         record = self.self_record()
@@ -6596,6 +6683,7 @@ class CoordStore:
         my_publishes = [item for item in self.publishes() if item.get("owner") == self.agent_id]
         interrupt_state = self.interrupts(mark_seen=False, limit=20)
         return {
+            "supervision": self.supervision(),
             "agent": {
                 "agent_id": self.agent_id,
                 "alias": record.get("alias"),
@@ -6828,13 +6916,6 @@ def parser() -> argparse.ArgumentParser:
     lead_p = sub.add_parser("lead")
     lead_sub = lead_p.add_subparsers(dest="lead_command", required=True)
     lead_sub.add_parser("directory")
-    lead_sub.add_parser("sync")
-    route_p = lead_sub.add_parser("route")
-    route_p.add_argument("item")
-    route_p.add_argument("path")
-    route_p.add_argument("--operation", required=True)
-    route_p.add_argument("--note")
-    route_p.add_argument("--action", action="store_true")
 
     work_p = sub.add_parser("work")
     work_sub = work_p.add_subparsers(dest="work_command", required=True)
@@ -7131,14 +7212,8 @@ def main(argv: list[str]) -> int:
         return print_payload(result, args.json)
 
     if args.command == "lead":
-        reading = args.lead_command == "directory"
-        store = CoordStore(Path.cwd(), identify=args.lead_command == "route", observe=reading)
-        if reading:
-            result = store.lead_directory()
-        elif args.lead_command == "sync":
-            result = store.lead_sync()
-        else:
-            result = store.lead_route(args.item, args.path, args.operation, args.note, args.action)
+        store = CoordStore(Path.cwd(), identify=False, observe=True)
+        result = store.lead_directory()
         return print_payload(result, args.json)
 
     if args.command == "guard" and args.guard_command in {"assignment", "reservations", "reserve", "expand", "release", "verify"}:
@@ -7345,6 +7420,17 @@ def main(argv: list[str]) -> int:
         payload = store.status()
         if args.json:
             return print_payload({"success": True, "tool": "coord", **payload}, True)
+        supervision = payload["supervision"]
+        wiring = supervision["wake_wiring"]
+        print(f'Wake mode: {wiring["mode"]} (consumer lease: {wiring["consumer_lease"]})')
+        print(f'Role: {supervision["role"]}')
+        if supervision["role"] == "Builder":
+            print("Assignment: " + "; ".join(f'{a["item"]} (Responsible Lead: {(a.get("responsible_lead") or {}).get("session", "unassigned")})' for a in supervision["assignments"]))
+        else:
+            print("Owned Scopes: " + (", ".join(supervision["owned_scopes"]) or "none") +
+                  f'; active sibling Leads: {supervision.get("sibling_lead_count", 0)} ' +
+                  ", ".join(r["scope"] for r in supervision["sibling_leads"]))
+        print("Bound Workers: " + ("; ".join(f'{w["item"]} {w["phase"]} wake={"eligible" if w["wake_eligible"] else "held"}' for w in supervision["bound_workers"]) or "none"))
         agent = payload["agent"]
         print(f'Agent: {agent["alias"] or agent["agent_id"]} status:{agent["status"]}')
         if payload["focus"]:

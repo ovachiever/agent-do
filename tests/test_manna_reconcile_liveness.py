@@ -47,6 +47,7 @@ Nothing here touches the developer's repositories or $HOME.
 
 from __future__ import annotations
 
+import atexit
 import importlib
 import importlib.util
 import json
@@ -96,7 +97,8 @@ class Owner:
         token: str | None = None,
         coord_session: str | None = None,
     ) -> None:
-        self.anchor = subprocess.Popen(["sleep", "600"])
+        self.anchor = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atexit.register(self.kill)
         env = dict(base)
         if hook_pairing:
             # What the Claude SessionStart hook leaves in the shell: the coord
@@ -123,7 +125,8 @@ class Owner:
         return self.anchor.poll() is None
 
     def kill(self) -> None:
-        self.anchor.kill()
+        if self.anchor.poll() is None:
+            self.anchor.kill()
         self.anchor.wait()
 
 
@@ -163,7 +166,10 @@ def coord_store(estate: fx.Estate) -> Path:
     git_dir = subprocess.run(
         ["git", "rev-parse", "--git-dir"], cwd=str(estate.primary), text=True, capture_output=True, check=True
     ).stdout.strip()
-    return (estate.primary / git_dir).resolve() / "agent-do" / "coord" / "agents.json"
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=estate.primary, text=True).strip()
+    control = (estate.primary / common).resolve() / "agent-do"
+    directory = control / "coord-canonical" if (control / "coord-project.json").exists() else (estate.primary / git_dir).resolve() / "agent-do" / "coord"
+    return directory / "agents.json"
 
 
 def age_record(estate: fx.Estate, agent_id: str, *, days: int) -> str:

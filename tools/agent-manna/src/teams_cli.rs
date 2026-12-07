@@ -44,20 +44,20 @@ pub enum TeamCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Bind this exact caller for a standalone assignment (Holy runs refuse this path)
+    /// Bind this exact caller for a standalone assignment (host runs refuse this path)
     Bind {
         #[arg(long)]
         request: PathBuf,
         #[arg(long)]
         json: bool,
     },
-    /// Read an established result from the operator-pinned Holy host journal reader
+    /// Read an established result from the operator-pinned host journal reader
     Observe {
         assignment: String,
         #[arg(long)]
         json: bool,
     },
-    /// Register the trusted Holy receipt reader, operator only
+    /// Register the trusted host receipt reader, operator only
     Reader {
         #[arg(long)]
         request: PathBuf,
@@ -400,13 +400,13 @@ fn observe_host(id: &str) -> Result<Value, String> {
         .assignments
         .get(id)
         .ok_or("invalid_work: assignment not found")?;
-    if a.surface != Surface::Holy {
-        return Err("invalid_request: observe is the Holy host receipt path".into());
+    if a.surface != Surface::Host {
+        return Err("invalid_request: observe is the host receipt path".into());
     }
     let reader = original
         .readers
         .get(&a.selection.host)
-        .ok_or("host_unavailable: no trusted Holy journal reader registered")?;
+        .ok_or("host_unavailable: no trusted host journal reader registered")?;
     let pin = digest_file(&reader.program)?;
     if pin != reader.sha256 {
         return Err("untrusted_host_reader: executable revision changed".into());
@@ -517,7 +517,7 @@ fn start_work(req: &Request, session: &SessionIdentity) -> Result<Value, String>
     let board = open_board();
     let store = managed_store();
     let initial = state(&store, &req.board_id, &req.authority_id)?;
-    if assignment(&initial, req)?.surface == Surface::Holy {
+    if assignment(&initial, req)?.surface == Surface::Host {
         observe_host(required(&req.assignment, "assignment")?)?;
     }
     // Control generation is a fresh admission fence, not a different work
@@ -1081,7 +1081,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                             }
                             "bind" => {
                                 if a.surface != Surface::Standalone {
-                                    return Err("holy_binding_missing: Holy assignment requires trusted host observation".into());
+                                    return Err("host_binding_missing: host assignment requires trusted host observation".into());
                                 }
                                 if a.launch.binding.is_some() {
                                     return Err(
@@ -1222,7 +1222,7 @@ pub fn cmd_teams(command: TeamCommands) -> ! {
                                         binding: None,
                                         observations: Vec::new(),
                                     };
-                                } else if record.surface == Surface::Holy {
+                                } else if record.surface == Surface::Host {
                                     record.launch.state = LaunchState::Unknown;
                                 }
                                 json!({"assignment": record})

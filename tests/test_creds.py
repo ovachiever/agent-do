@@ -387,7 +387,8 @@ def main() -> int:
     models_info = get_tool_info(registry, "models")
     models_creds = get_tool_credentials(models_info or {})
     require(
-        models_creds["optional"] == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"],
+        models_creds["required"] == []
+        and models_creds["optional"] == ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "GOOGLE_API_KEY"],
         f"internal model credentials must remain optional: {models_creds}",
     )
 

@@ -24,8 +24,8 @@ What it does, in order:
 
 4. Hands the event to the lifecycle module beside this file
    (`agent_do_antigravity_lifecycle.py`), which runs agent-do's own session,
-   prompt, tool and stop hooks for the conversation and publishes Holy's pane
-   state to a pane verified to be the session's (mn-b62013).
+   prompt, tool and stop hooks for the conversation. It reads host-neutral wake
+   guidance and only passes on verified terminal identity.
 
 Steps 2 to 4 happen only after a successful bind. `~/.gemini/config/hooks.json`
 is shared with the Antigravity app and IDE, where no `agy` process is above
@@ -180,7 +180,7 @@ def uses_coord(cwd: Path) -> bool:
     """Only projects that already run coord get presence and pulse rows; this hook never creates a board."""
     try:
         done = subprocess.run(
-            ["git", "rev-parse", "--git-dir"],
+            ["git", "rev-parse", "--git-dir", "--git-common-dir"],
             cwd=str(cwd),
             text=True,
             capture_output=True,
@@ -189,13 +189,13 @@ def uses_coord(cwd: Path) -> bool:
         )
     except (subprocess.TimeoutExpired, OSError):
         return False
-    git_dir = done.stdout.strip()
-    if done.returncode != 0 or not git_dir:
+    directories = done.stdout.splitlines()
+    if done.returncode != 0 or len(directories) != 2:
         return False
-    path = Path(git_dir)
-    if not path.is_absolute():
-        path = cwd / path
-    return (path / "agent-do" / "coord").is_dir()
+    local, common = (Path(value) if Path(value).is_absolute() else cwd / value for value in directories)
+    return ((local / "agent-do/coord").is_dir() or
+            ((common / "agent-do/coord-project.json").is_file() and
+             (common / "agent-do/coord-canonical").is_dir()))
 
 
 def child_env(root: Path, pane: object = None, *, conversation: str = "") -> dict[str, str]:
@@ -378,23 +378,6 @@ def main() -> int:
                     record["coord"] = True
                 if life is not None:
                     reply = life.run(root, event, payload, conversation, cwd if cwd is not None else Path.cwd(), env, pane, record)
-            elif record.get("bind_state") in {"conflict", "not-genuine"}:
-                # Holy's pane indicator is not an agent-do identity: keep Manna,
-                # coord and agent-do's own hooks strictly bound-only while
-                # letting a verified pane show its root conversation's state
-                # across legacy lockouts and in-place CLI upgrades (mn-b718c3).
-                if lifecycle_is_off():
-                    record["lifecycle"] = "off"
-                else:
-                    life = lifecycle()
-                    if life is None:
-                        record["lifecycle"] = "unavailable"
-                    elif life.PANE_WRITES.get(event):
-                        pane, why = life.verify_pane(dict(os.environ), os.getpid())
-                        record["pane"] = pane.pane_id if pane is not None else None
-                        record["pane_check"] = why
-                        if pane is not None:
-                            life.run_holy_fallback(event, payload, conversation, dict(os.environ), pane, str(record["bind_state"]), record)
     except Exception as exc:  # the session must never pay for this hook
         record["error"] = f"{type(exc).__name__}: {exc}"
         reply = None

@@ -42,8 +42,8 @@ class _Messages:
         prompt = kwargs["messages"][0]["content"]
         assert kwargs["model"] == "claude-haiku-5-5"
         assert kwargs["max_tokens"] == 64000
-        assert "thinking" not in kwargs
-        assert "output_config" not in kwargs
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "omitted"}
+        assert kwargs["output_config"] == {"effort": "low"}
         assert "deploy this on vercel and check logs" in prompt
         return _Response({
             "tool": "vercel",

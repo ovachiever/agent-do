@@ -1,46 +1,8 @@
 #!/usr/bin/env python3
-"""One Antigravity conversation, one identity, and only its own pane (mn-b62013).
+"""Isolated Antigravity identity, lifecycle, wake guidance and registration tests.
 
-The agent-do Antigravity hook binds a conversation to its `agy` process. This
-suite is about everything it does after that, which used to be done by a
-separately installed bridge: running agent-do's session, prompt, tool and stop
-hooks, and publishing Holy's pane state. The bridge gave those hooks the
-conversation as `CLAUDE_SESSION_ID` and wrote to whatever pane `TMUX_PANE`
-named. Measured on 2026-11-18: its detached pulse writers recorded Claude
-labels for Antigravity conversations, and an `agy` started from an agent's pane
-rewrote that agent's pane options.
-
-Every probe runs the real adapter beneath a stand-in `agy` (a shell reached
-through a symlink of that name, as tests/test_antigravity_identity.py does),
-with the real manna and coord.
-
-Three groups:
-
-  the scripts it runs
-    Recorders stand where agent-do's own hook scripts are, so what each is
-    handed can be read exactly: which run for which event and in what order,
-    the payload, and an environment that names no session and no pane. What
-    comes back is what Antigravity's contract takes: injected context, `allow`
-    or `deny` and no other decision, `continue` at a stop.
-    Nothing runs for a conversation the process is not bound to.
-
-  the real hooks
-    The same events through agent-do's real scripts, with a launcher's
-    identity and pane left in the environment: one coord record, the
-    conversation's, with the Antigravity proof; no Claude label anywhere; no
-    record for the launcher; nothing for a child that has lost its ancestry.
-
-  whose pane
-    A private tmux server, created by this run on a socket of its own. The
-    adapter writes Holy's state only to the pane the `agy` process runs in:
-    not to an inherited pane, a missing one, one on an earlier or another
-    server, or the pane of a session `agy` was started beneath.
-
-No test reaches a tmux server it did not start: every tmux command goes
-through one helper that refuses a socket outside the fixture, and the adapter
-only ever uses the socket named by the `TMUX` it is given. HOME is a directory
-of this run's own, because a stand-in for Holy's helper is installed in it.
-No native runtime is started.
+All runtime stand-ins, homes and project state belong to this run. No native
+runtime, operator session, clipboard or application is controlled.
 """
 
 from __future__ import annotations
@@ -226,7 +188,7 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     reply, rows = fire("PreInvocation", lastUserInput="first prompt", invocationNum=0, initialNumSteps=0)
     require([row["script"] for row in rows] == [name for name, _s in life.PROMPT_HOOKS], f"a new prompt runs the prompt hooks in order: {[row['script'] for row in rows]}")
     require(all(row["payload"]["hook_event_name"] == "UserPromptSubmit" and row["payload"]["prompt"] == "first prompt" for row in rows), f"as a prompt submission: {rows[0]['payload']}")
-    require(reply == {"injectSteps": [{"systemMessage": {"systemMessage": "FROM-ROUTER\n\n---\n\nFROM-ZPC"}}]}, f"their contexts are joined and injected: {reply}")
+    require(reply["injectSteps"][0]["systemMessage"]["systemMessage"].startswith("FROM-ROUTER\n\n---\n\nFROM-ZPC\n\n---\n\nWake mode: standalone"), f"their contexts and wake physics are joined and injected: {reply}")
     clean(rows, "PreInvocation")
     reply, rows = fire("PreInvocation", lastUserInput="first prompt", invocationNum=1, initialNumSteps=3)
     require(rows == [] and reply == {}, f"the same turn's next model call runs nothing again: {[row['script'] for row in rows]} {reply}")
@@ -387,731 +349,11 @@ def test_the_real_hooks_make_one_identity(root: Path, base: dict[str, str], esta
           "with its Antigravity proof and no pane; no Claude label; nothing for the launcher; a detached child is nobody")
 
 
-# --- a private tmux server ---------------------------------------------------
-
-
-class PrivateTmux:
-    """A tmux server this run started, on a socket of its own. Every command names that socket and no other."""
-
-    made: list["PrivateTmux"] = []
-
-    def __init__(self, directory: Path, name: str, env: dict[str, str]) -> None:
-        self.directory = directory
-        self.socket = directory / f"{name}.sock"
-        self.env = {key: value for key, value in env.items() if key not in ("TMUX", "TMUX_PANE")}
-        self.started = False
-        PrivateTmux.made.append(self)
-
-    def __call__(self, *args: str, check: bool = True) -> str:
-        require(self.socket.parent == self.directory and str(self.socket).startswith(str(self.directory)), f"tmux is only ever given this run's socket: {self.socket}")
-        done = subprocess.run(["tmux", "-S", str(self.socket), "-f", "/dev/null", *args], text=True, capture_output=True, env=self.env,
-                              timeout=ANSWER_SECONDS, check=False, stdin=subprocess.DEVNULL)
-        if check:
-            require(done.returncode == 0, f"tmux {' '.join(args)} on {self.socket}: {done.stderr or done.stdout}")
-        return done.stdout.strip()
-
-    def start(self, command: str) -> str:
-        """Start the server with one session whose pane runs `command`; the pane's id."""
-        pane = self("new-session", "-d", "-s", "fixture", "-x", "200", "-y", "50", "-P", "-F", "#{pane_id}", command)
-        self.started = True
-        return pane
-
-    def pane(self, command: str) -> str:
-        return self("new-window", "-d", "-P", "-F", "#{pane_id}", command)
-
-    def option(self, pane: str, name: str) -> str:
-        return self("show-options", "-pqv", "-t", pane, name, check=False)
-
-    def fact(self, pane: str, field: str) -> str:
-        return self("display-message", "-p", "-t", pane, "#{" + field + "}")
-
-    def value(self) -> str:
-        """What tmux puts in TMUX for a pane of this server."""
-        return f"{self.socket},{self('display-message', '-p', '#{pid}')},0"
-
-    def kill(self) -> None:
-        if self.started:
-            self("kill-server", check=False)
-            self.started = False
-
-
-PANE_LOOP = r'''
-import json, os, subprocess, sys
-requests = open(os.environ["PANE_REQUESTS"], encoding="utf-8")
-answers = open(os.environ["PANE_ANSWERS"], "w", encoding="utf-8")
-answers.write(json.dumps({"hello": True, "pid": os.getpid()}) + "\n")
-answers.flush()
-for line in requests:
-    line = line.strip()
-    if not line:
-        continue
-    request = json.loads(line)
-    if request.get("exit"):
-        break
-    env = dict(os.environ)
-    env.update(request.get("env") or {})
-    for name in request.get("unset") or []:
-        env.pop(name, None)
-    done = subprocess.run(request["argv"], env=env, cwd=request.get("cwd"), input=request.get("stdin", ""), capture_output=True, text=True)
-    answers.write(json.dumps({"code": done.returncode, "stdout": done.stdout, "stderr": done.stderr}) + "\n")
-    answers.flush()
-'''
-
-
-class PaneRuntime:
-    """A stand-in runtime tree that is a tmux pane's own command, outermost name first, reached over two FIFOs."""
-
-    started: list["PaneRuntime"] = []
-
-    def __init__(self, root: Path, tmux: PrivateTmux, chain: list[str], label: str, conversation: str, *, first: bool) -> None:
-        PaneRuntime.started.append(self)
-        bindir = root / "runtime-bin"
-        bindir.mkdir(exist_ok=True)
-        for name in chain:
-            link = bindir / name
-            if not link.exists():
-                link.symlink_to(ident.STAND_IN_IMAGE)
-        work = root / f"pane-runtime-{label}"
-        work.mkdir()
-        script = work / "loop.py"
-        script.write_text(PANE_LOOP, encoding="utf-8")
-        self.requests_path = work / "requests"
-        self.answers_path = work / "answers"
-        os.mkfifo(self.requests_path)
-        os.mkfifo(self.answers_path)
-        lock = Runtime.presence_dir / f"{conversation}.lock"
-        lock.touch()
-        inner = f'PANE_REQUESTS="{self.requests_path}" PANE_ANSWERS="{self.answers_path}" "{sys.executable}" "{script}"'
-        for depth in range(len(chain) - 1, -1, -1):
-            level = work / f"level-{depth}.sh"
-            if chain[depth] == "agy":
-                level.write_text(f'exec 3<"{lock}"\n{inner} 3<&-; exit $?\n', encoding="utf-8")
-            else:
-                level.write_text(f"{inner}; exit $?\n", encoding="utf-8")
-            inner = f'"{bindir / chain[depth]}" "{level}"'
-        self.conversation = conversation
-        self.tmux = tmux
-        self.pane = tmux.start(inner) if first else tmux.pane(inner)
-        self.requests = self._open_writer()
-        self.answers = os.open(self.answers_path, os.O_RDONLY | os.O_NONBLOCK)
-        self._buffer = b""
-        hello = self._read()
-        self.loop_pid: int = hello["pid"]
-
-    def _open_writer(self) -> int:
-        deadline = time.monotonic() + ANSWER_SECONDS
-        while True:
-            try:
-                return os.open(self.requests_path, os.O_WRONLY | os.O_NONBLOCK)
-            except OSError as error:
-                if error.errno != errno.ENXIO:
-                    raise
-                require(time.monotonic() < deadline, f"the pane's command never opened its requests: pane {self.pane}")
-                time.sleep(0.05)
-
-    def _read(self) -> dict:
-        deadline = time.monotonic() + ANSWER_SECONDS
-        while b"\n" not in self._buffer:
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, f"the pane's command did not answer within {ANSWER_SECONDS}s")
-            readable, _w, _x = select.select([self.answers], [], [], remaining)
-            if readable:
-                chunk = os.read(self.answers, 65536)
-                if chunk:
-                    self._buffer += chunk
-                else:
-                    time.sleep(0.05)
-        line, self._buffer = self._buffer.split(b"\n", 1)
-        return json.loads(line)
-
-    def run(self, argv: list[str], *, cwd: Path) -> dict:
-        """Run a command beneath the pane's stand-in runtime; its exit code and output."""
-        os.write(self.requests, (json.dumps({"argv": argv, "cwd": str(cwd)}) + "\n").encode("utf-8"))
-        return self._read()
-
-    def hook(self, event: str, body: dict, *, cwd: Path, env: dict[str, str] | None = None, unset: list[str] | None = None) -> dict:
-        merged = dict(env or {})
-        merged.setdefault(ident.MARKER, body.get("conversationId", ""))
-        request = {"argv": [sys.executable, str(ident.HOOK), event], "env": merged, "unset": unset or [], "cwd": str(cwd), "stdin": json.dumps(body)}
-        os.write(self.requests, (json.dumps(request) + "\n").encode("utf-8"))
-        result = self._read()
-        require(result["code"] == 0, f"the hook never fails the session ({event}): {result}")
-        return json.loads(result["stdout"])
-
-    def end(self) -> None:
-        try:
-            os.write(self.requests, (json.dumps({"exit": True}) + "\n").encode("utf-8"))
-        except OSError:
-            pass
-        for fd in (self.requests, self.answers):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-HOLY_STAND_IN = r'''#!/bin/bash
-# Stand-in for Holy's agent-state helper: says what it was asked and with what, and writes the pane it was pointed at.
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${TMUX:-}" "${TMUX_PANE:-}" >> "$HOME/holy-helper.log"
-[ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ] || exit 0
-tmux -S "${TMUX%%,*}" set-option -p -t "$TMUX_PANE" @holy_agent_state_v1 "v1|$1|$2|0|0|$4|$3"
-'''
-
-
-def install_holy_stand_in(home: Path) -> Path:
-    helper = home / "Library" / "Application Support" / "Holy Ghostty" / "agent-state-hook.sh"
-    helper.parent.mkdir(parents=True, exist_ok=True)
-    helper.write_text(HOLY_STAND_IN, encoding="utf-8")
-    helper.chmod(0o755)
-    return home / "holy-helper.log"
-
-
-def test_only_its_own_pane(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
-    home = Path(base["HOME"])
-    helper_log = install_holy_stand_in(home)
-    cwd = estate.primary
-    trace = root / "pane-hook.log"
-    server_env = dict(base, AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace))
-    tmux = PrivateTmux(sockets, "one", server_env)
-    other_server = PrivateTmux(sockets, "two", server_env)
-
-    conversation = str(uuid.uuid4())
-    own = PaneRuntime(root, tmux, ["agy"], "own", conversation, first=True)
-    decoy = tmux.pane(f"sleep {STAND_IN_SECONDS}")
-    other_pane = other_server.start(f"sleep {STAND_IN_SECONDS}")
-    require(own.pane != decoy, f"two panes on the first server: {own.pane} {decoy}")
-
-    def helper_calls() -> list[list[str]]:
-        return [line.split("\t") for line in helper_log.read_text(encoding="utf-8").splitlines()] if helper_log.exists() else []
-
-    def last_check() -> str:
-        lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines()]
-        return str(lines[-1].get("pane_check"))
-
-    # Its own pane: tmux itself put TMUX and TMUX_PANE in the pane's environment.
-    reply = own.hook("SessionStart", payload(conversation, cwd, "SessionStart"), cwd=cwd)
-    require("injectSteps" in reply, f"the session in its own pane gets its context: {reply}")
-    state = tmux.option(own.pane, "@holy_agent_state_v1")
-    require(state == f"v1|gemini|idle|0|0|{conversation}|session-start", f"Holy's helper wrote the session's own pane: {state!r} ({last_check()})")
-    require(tmux.option(own.pane, "@holy_model_label") == ident.MODEL and tmux.option(own.pane, "@holy_model_source") == "gemini",
-            f"with the model it reports: {tmux.option(own.pane, '@holy_model_label')!r}")
-    require(tmux.option(decoy, "@holy_agent_state_v1") == "" and tmux.option(decoy, "@holy_model_label") == "", "and no other pane")
-    call = helper_calls()[-1]
-    require(call[:4] == ["gemini", "idle", "session-start", conversation] and call[4].startswith(str(tmux.socket)) and call[5] == own.pane,
-            f"the helper was handed the verified server and pane and nothing else: {call}")
-    own.hook("PostToolUse", payload(conversation, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 90}}, stepIdx=2, error=""), cwd=cwd)
-    require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", tmux.option(own.pane, "@holy_watcher_v1")) is not None,
-            f"a scheduled wake-up is written to its own pane: {tmux.option(own.pane, '@holy_watcher_v1')!r}")
-    require(tmux.option(own.pane, "@holy_agent_state_v1").endswith("|tool-complete"), "and a finished tool is the pane's state")
-    record = json.loads((ident.coord_dir(estate) / "agents.json").read_text(encoding="utf-8"))
-    record = record.get("agents", record).get(ident.agent_for(conversation)) or {}
-    require(record.get("pane") == own.pane, f"coord records the pane too, now that it is shown to be the session's: {record.get('pane')}")
-
-    # The user switched model labels off for the pane: the field is left alone.
-    tmux("set-option", "-p", "-t", own.pane, "@holy_claude_model_enabled", "off")
-    tmux("set-option", "-p", "-t", own.pane, "@holy_model_label", "left-as-it-was")
-    own.hook("PreInvocation", payload(conversation, cwd, "PreInvocation", lastUserInput="a prompt", invocationNum=0, initialNumSteps=0), cwd=cwd)
-    require(tmux.option(own.pane, "@holy_model_label") == "left-as-it-was", f"a switched-off model label is not rewritten: {tmux.option(own.pane, '@holy_model_label')!r}")
-
-    def refused(label: str, env: dict[str, str], unset: list[str], expect: str, watched: list[tuple[PrivateTmux, str]]) -> None:
-        before_calls = len(helper_calls())
-        before = [(server, pane, server.option(pane, "@holy_agent_state_v1"), server.option(pane, "@holy_watcher_v1"), server.option(pane, "@holy_model_label")) for server, pane in watched]
-        own.hook("PostToolUse", payload(conversation, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 30}}, stepIdx=3, error=""), cwd=cwd, env=env, unset=unset)
-        own.hook("Stop", payload(conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd, env=env, unset=unset)
-        require(expect in last_check(), f"{label}: the trace says why no pane was taken, expected {expect!r}: {last_check()}")
-        require(len(helper_calls()) == before_calls, f"{label}: Holy's helper was not run: {helper_calls()[before_calls:]}")
-        after = [(server, pane, server.option(pane, "@holy_agent_state_v1"), server.option(pane, "@holy_watcher_v1"), server.option(pane, "@holy_model_label")) for server, pane in watched]
-        require(after == before, f"{label}: no pane option changed anywhere: {before} -> {after}")
-
-    everywhere = [(tmux, own.pane), (tmux, decoy), (other_server, other_pane)]
-    refused("an inherited pane on the same server", {"TMUX_PANE": decoy}, [], "runs on terminal", everywhere)
-    refused("a pane that does not exist", {"TMUX_PANE": "%999"}, [], "does not know pane", everywhere)
-    refused("a pane id that is not one", {"TMUX_PANE": "0; kill-server"}, [], "is not a pane id", everywhere)
-    refused("an earlier server on the same socket", {"TMUX": f"{tmux.socket},1,0"}, [], "an earlier server", everywhere)
-    refused("another server, where the same pane id is somebody else's", {"TMUX": other_server.value(), "TMUX_PANE": other_pane}, [], "runs on terminal", everywhere)
-    refused("a socket that is not there", {"TMUX": f"{sockets / 'gone.sock'},1,0"}, [], "does not exist", everywhere)
-    refused("TMUX without TMUX_PANE", {}, ["TMUX_PANE"], "do not come as a pair", everywhere)
-    refused("no tmux at all", {}, ["TMUX", "TMUX_PANE"], "not in tmux", everywhere)
-    require(tmux.fact(own.pane, "pane_id") == own.pane and other_server.fact(other_pane, "pane_id") == other_pane, "both servers and every pane are still there")
-
-    # A headless agy started from somewhere else, carrying this pane in its environment.
-    headless_conversation = str(uuid.uuid4())
-    headless = Runtime(root, dict(base, AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace)), ["agy"], "headless", runs=[headless_conversation])
-    before = (tmux.option(own.pane, "@holy_agent_state_v1"), len(helper_calls()))
-    headless.hook("SessionStart", payload(headless_conversation, cwd, "SessionStart"), cwd=cwd, env={"TMUX": tmux.value(), "TMUX_PANE": own.pane})
-    headless.hook("Stop", payload(headless_conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
-                  cwd=cwd, env={"TMUX": tmux.value(), "TMUX_PANE": own.pane})
-    require((tmux.option(own.pane, "@holy_agent_state_v1"), len(helper_calls())) == before, f"a headless agy that inherited a pane writes nothing to it: {last_check()}")
-    require("runs on terminal" in last_check() or "is not above agy" in last_check(), f"and the trace says the pane is not its own: {last_check()}")
-    headless.end()
-
-    # agy started beneath another agent in that agent's pane: the pane is that agent's.
-    nested_conversation = str(uuid.uuid4())
-    nested = PaneRuntime(root, tmux, ["claude", "agy"], "nested", nested_conversation, first=False)
-    before_calls = len(helper_calls())
-    nested.hook("SessionStart", payload(nested_conversation, cwd, "SessionStart"), cwd=cwd)
-    nested.hook("Stop", payload(nested_conversation, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
-    require("started beneath claude" in last_check(), f"an agy beneath Claude in Claude's pane does not own the pane: {last_check()}")
-    require(tmux.option(nested.pane, "@holy_agent_state_v1") == "" and len(helper_calls()) == before_calls, "and nothing was written to it")
-    nested.end()
-    own.end()
-    print("  ok: on a private tmux server the session's state, model and watcher go to the pane its agy runs in and to no other; "
-          "an inherited pane, a missing one, an earlier or another server, a pane-less or headless agy and an agy beneath another agent write nothing, and the trace says why")
-
-
-VERIFY_IN_PANE = r'''
-import json, os, sys
-sys.path.insert(0, sys.argv[1])
-import agent_do_antigravity_lifecycle as life
-pane, why = life.verify_pane(dict(os.environ), os.getpid())
-print(json.dumps({"pane": vars(pane) if pane is not None else None, "why": why}))
-'''
-
-HOLY_REGISTERS = ("@holy_agent_state_v1", "@holy_model_label", "@holy_model_source", "@holy_watcher_v1")
-
-
-def test_a_binding_ends_with_its_processes(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
-    """A verified pane is the session's only while the processes that made it so are the ones there.
-
-    The 2026-11-21 source review (R2) verified a pane, replaced the pane's
-    process, and wrote the replacement's model label through the earlier
-    binding: the binding was a pane number, and tmux gives the number to
-    whatever runs there next. Here the binding is verified in a pane of this
-    run's own server and then used from outside it, as a late write would be.
-    """
-    home = Path(base["HOME"])
-    helper_log = install_holy_stand_in(home)
-    cwd = estate.primary
-    tmux = PrivateTmux(sockets, "kept", base)
-    conversation = str(uuid.uuid4())
-    runtime = PaneRuntime(root, tmux, ["agy"], "kept", conversation, first=True)
-    pane_id = runtime.pane
-    proof = root / "verify-in-pane.py"
-    proof.write_text(VERIFY_IN_PANE, encoding="utf-8")
-    answer = runtime.run([sys.executable, str(proof), str(ADAPTER_DIR)], cwd=root)
-    require(answer["code"] == 0, f"the pane verifies itself: {answer}")
-    verified = json.loads(answer["stdout"])
-    require(verified["pane"] is not None, f"its own pane is taken: {verified['why']}")
-    facts = verified["pane"]
-    require(facts["pane_id"] == pane_id and facts["pane_pid"] == tmux.fact(pane_id, "pane_pid") and facts["server_pid"] == tmux.fact(pane_id, "pid")
-            and facts["pane_tty"] == tmux.fact(pane_id, "pane_tty") and facts["agy_pid"] > 0 and facts["agy_started"] and not facts["lost"],
-            f"the binding keeps the server, the pane's process and terminal, and the agy process with its start time: {facts}")
-
-    def helper_calls() -> int:
-        return len(helper_log.read_text(encoding="utf-8").splitlines()) if helper_log.exists() else 0
-
-    def registers() -> dict[str, str]:
-        return {name: tmux.option(pane_id, name) for name in HOLY_REGISTERS}
-
-    writers = (
-        ("state", lambda binding, mark: life.holy_state(base, binding, "working", "tool-complete", conversation)),
-        ("model", lambda binding, mark: life.holy_model(binding, f"model-{mark}")),
-        ("watcher", lambda binding, mark: life.holy_watcher(binding, {"DurationSeconds": 30 + mark})),
-    )
-
-    # Still the session's: each of the three is written, through a binding of its own.
-    before_calls = helper_calls()
-    for mark, (name, write) in enumerate(writers):
-        binding = life.Pane(**facts)
-        require(write(binding, mark) is True and not binding.lost, f"a binding whose processes are still there writes the {name}: {binding.lost!r}")
-    written = registers()
-    require(written["@holy_agent_state_v1"] == f"v1|gemini|working|0|0|{conversation}|tool-complete" and helper_calls() == before_calls + 1, f"the state, through Holy's helper: {written}")
-    require(written["@holy_model_label"] == "model-1" and written["@holy_model_source"] == "gemini", f"the model label: {written}")
-    require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", written["@holy_watcher_v1"]) is not None, f"and the watcher: {written}")
-
-    def withheld(label: str, changed: dict, expect: str) -> None:
-        before = (registers(), helper_calls())
-        for mark, (name, write) in enumerate(writers):
-            binding = life.Pane(**{**facts, **changed}) if changed is not None else life.Pane(facts["tmux"], facts["socket"], facts["pane_id"])
-            require(write(binding, mark + len(writers)) is False, f"{label}: the {name} is not written")
-            require(expect in binding.lost, f"{label}: the binding says why the {name} was withheld, expected {expect!r}: {binding.lost!r}")
-            require(write(binding, mark + len(writers)) is False and expect in binding.lost, f"{label}: and it is not tried again through that binding")
-        require((registers(), helper_calls()) == before, f"{label}: the pane is exactly as it was and Holy's helper was not run: {before} -> {(registers(), helper_calls())}")
-
-    # The same pane number, with anything about who was verified in it different. The agy
-    # process is alive throughout, so the first two are refused by what tmux says of the pane
-    # (for a field, by the comparison tmux makes in the command that would have written it).
-    withheld("verified with another process in the pane", {"pane_pid": str(int(facts["pane_pid"]) + 1)}, "now runs pid")
-    withheld("verified on an earlier server", {"server_pid": "1"}, "not the server")
-    withheld("verified on another terminal", {"pane_tty": "/dev/ttys999999"}, "no longer on the terminal")
-    withheld("a pid that is now another process", {"agy_started": "Thu Jan  1 00:00:00 1970"}, "no longer the agy process that was verified")
-    withheld("a pane number and nothing else", None, "does not say which processes were verified")
-
-    # agy exits and the pane stays: a pane kept open after its command ended.
-    tmux("set-option", "-p", "-t", pane_id, "remain-on-exit", "on")
-    runtime.end()
-    deadline = time.monotonic() + ANSWER_SECONDS
-    while tmux.fact(pane_id, "pane_dead") != "1":
-        require(time.monotonic() < deadline, f"the pane's command ended: {tmux.fact(pane_id, 'pane_dead')!r}")
-        time.sleep(0.05)
-    withheld("agy has exited and the pane is still there", {}, "is no longer running")
-
-    # The pane is given to somebody else: the review's own probe.
-    tmux("respawn-pane", "-k", "-t", pane_id, f"sleep {STAND_IN_SECONDS}")
-    require(tmux.fact(pane_id, "pane_pid") != facts["pane_pid"] and tmux.fact(pane_id, "pane_dead") == "0", "the same pane number now runs another process")
-    theirs = {"@holy_agent_state_v1": "v1|codex|working|1|1|someone-else|user-prompt", "@holy_model_label": "replacement-model",
-              "@holy_model_source": "codex", "@holy_watcher_v1": "v1|codex|watching|1|loop-wakeup"}
-    for name, value in theirs.items():
-        tmux("set-option", "-p", "-t", pane_id, name, value)
-    withheld("another session's process runs in the pane", {}, "is no longer running")
-    require(registers() == theirs, f"the replacement's state, model and watcher are its own: {registers()}")
-
-    # Through the events themselves: nothing is written, and the trace says why.
-    nothing_to_run = root / "no-scripts"
-    nothing_to_run.mkdir()
-    for event, extra, expected in (
-        ("SessionStart", {}, ["idle/session-start", "model"]),
-        ("PostToolUse", {"toolCall": {"name": "schedule", "args": {"DurationSeconds": 45}}, "stepIdx": 4, "error": ""}, ["working/tool-complete", "watcher"]),
-        ("Stop", {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}, ["finished/turn-finished"]),
-    ):
-        stale = life.Pane(**facts)
-        record: dict = {}
-        life.run(nothing_to_run, event, payload(conversation, cwd, event, **extra), conversation, cwd, dict(base), stale, record)
-        require(record.get("holy") == [f"{what} withheld: {stale.lost}" for what in expected] and "is no longer running" in stale.lost,
-                f"{event} through a binding that no longer holds leaves a line for each write it did not make: {record}")
-    require(registers() == theirs and helper_calls() == before_calls + 1, f"and the pane is still the replacement's, with Holy's helper never run for it: {registers()}")
-    print("  ok: a binding is the server, the pane's process and terminal, and the agy process with its start time; while they are there the state, model and watcher are written, "
-          "and with another pane process, server, terminal or agy, an agy that exited, or the pane respawned for somebody else, none of the three is, the pane is left as it was, and the trace says why")
-
-
-
-UPGRADABLE_HOST_C = r"""
-#include <fcntl.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-int main(int argc, char **argv) {
-    if (argc < 3) return 2;
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) return 3;
-    pid_t child = fork();
-    if (child < 0) return 4;
-    if (child == 0) {
-        close(fd);
-        execv(argv[2], argv + 2);
-        _exit(127);
-    }
-    int status = 0;
-    if (waitpid(child, &status, 0) < 0) return 5;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-}
-"""
-
-
-class CustomPaneHost:
-    """A tmux pane command driven over FIFOs for upgraded-binary and impostor-shell probes."""
-
-    started: list["CustomPaneHost"] = []
-
-    def __init__(self, root: Path, tmux: PrivateTmux, label: str, command: str) -> None:
-        CustomPaneHost.started.append(self)
-        self.work = root / f"custom-pane-{label}"
-        self.work.mkdir()
-        self.script = self.work / "loop.py"
-        self.script.write_text(PANE_LOOP, encoding="utf-8")
-        self.requests_path = self.work / "requests"
-        self.answers_path = self.work / "answers"
-        os.mkfifo(self.requests_path)
-        os.mkfifo(self.answers_path)
-        full = command.format(requests=self.requests_path, answers=self.answers_path, python=sys.executable, script=self.script)
-        self.pane = tmux.pane(full)
-        deadline = time.monotonic() + ANSWER_SECONDS
-        while True:
-            try:
-                self.requests = os.open(self.requests_path, os.O_WRONLY | os.O_NONBLOCK)
-                break
-            except OSError as error:
-                if error.errno != errno.ENXIO:
-                    raise
-                require(time.monotonic() < deadline, f"custom pane {label} never opened requests")
-                time.sleep(0.05)
-        self.answers = os.open(self.answers_path, os.O_RDONLY | os.O_NONBLOCK)
-        self._buffer = b""
-        hello = self._read()
-        self.loop_pid: int = hello["pid"]
-
-    def _read(self) -> dict:
-        deadline = time.monotonic() + ANSWER_SECONDS
-        while b"\n" not in self._buffer:
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, f"custom pane did not answer within {ANSWER_SECONDS}s")
-            readable, _w, _x = select.select([self.answers], [], [], remaining)
-            if readable:
-                chunk = os.read(self.answers, 65536)
-                if chunk:
-                    self._buffer += chunk
-                else:
-                    time.sleep(0.05)
-        line, self._buffer = self._buffer.split(b"\n", 1)
-        return json.loads(line)
-
-    def hook(self, event: str, body: dict, *, cwd: Path, env: dict[str, str] | None = None, unset: list[str] | None = None) -> dict:
-        merged = dict(env or {})
-        merged.setdefault(ident.MARKER, body.get("conversationId", ""))
-        request = {"argv": [sys.executable, str(ident.HOOK), event], "env": merged, "unset": unset or [], "cwd": str(cwd), "stdin": json.dumps(body)}
-        os.write(self.requests, (json.dumps(request) + "\n").encode("utf-8"))
-        result = self._read()
-        require(result["code"] == 0, f"the hook never fails the session ({event}): {result}")
-        return json.loads(result["stdout"])
-
-    def end(self) -> None:
-        try:
-            os.write(self.requests, (json.dumps({"exit": True}) + "\n").encode("utf-8"))
-        except OSError:
-            pass
-        for fd in (self.requests, self.answers):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
-def test_holy_pane_survives_subagents_and_upgrade(root: Path, base: dict[str, str], estate: fx.Estate, sockets: Path) -> None:
-    """Holy's verified pane keeps updating for the root conversation across subagent conflicts and CLI upgrades (mn-b718c3).
-
-    Manna identity, coord presence/pulse and agent-do's own Claude-shaped hooks
-    remain strictly bound-only; subagent conversations, impostor shells and
-    unverified panes write nothing at all.
-    """
-    work = root / "holy-fallback"
-    work.mkdir()
-    shadow = recorder_root(work)
-    recorder_log = work / "recorder.jsonl"
-    answers = work / "answers.json"
-    answers.write_text(json.dumps({
-        "agent-do-session-start.sh": {"hookSpecificOutput": {"additionalContext": "BOUND-START"}},
-        "agent-do-prompt-router.py": {"hookSpecificOutput": {"additionalContext": "BOUND-PROMPT"}},
-        "agent-do-pretooluse-check.py": {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "BOUND-DENY"}},
-        "agent-do-coord-doorbell.py@Stop": {"decision": "block", "reason": "BOUND-CONTINUE"},
-    }), encoding="utf-8")
-
-    home = Path(base["HOME"])
-    helper_log = install_holy_stand_in(home)
-    helper_log.write_text("", encoding="utf-8")
-    trace = work / "fallback-trace.jsonl"
-    cwd = estate.primary
-    server_env = dict(
-        base,
-        AGENT_DO_REPO=str(shadow),
-        AGENT_DO_ANTIGRAVITY_HOOK_LOG=str(trace),
-        RECORDER_LOG=str(recorder_log),
-        RECORDER_ANSWERS=str(answers),
-    )
-    tmux = PrivateTmux(sockets, "fallback", server_env)
-
-    def helper_calls() -> list[list[str]]:
-        return [line.split("\t") for line in helper_log.read_text(encoding="utf-8").splitlines() if line.strip()] if helper_log.exists() else []
-
-    def last_trace() -> dict:
-        lines = [json.loads(line) for line in trace.read_text(encoding="utf-8").splitlines() if line.strip()]
-        return lines[-1]
-
-    # (a) A genuinely bound root conversation spawns a subagent (conflict, pending is None):
-    #     agent-do scripts stop for everyone, subagent events touch nothing on the pane,
-    #     and the root conversation keeps updating its verified Holy pane with prompt dedup.
-    root_conv = str(uuid.uuid4())
-    sub_conv = str(uuid.uuid4())
-    bound_pane = PaneRuntime(work, tmux, ["agy"], "conflicted-root", root_conv, first=True)
-    decoy_pane = tmux.pane(f"sleep {STAND_IN_SECONDS}")
-
-    reply = bound_pane.hook("SessionStart", payload(root_conv, cwd, "SessionStart"), cwd=cwd)
-    require("injectSteps" in reply and len(recorded(recorder_log)) == 1, f"bound SessionStart ran scripts and injected context: {reply}")
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|idle|0|0|{root_conv}|session-start",
-            f"bound SessionStart wrote idle to Holy pane: {tmux.option(bound_pane.pane, '@holy_agent_state_v1')!r}")
-
-    # Subagent arrives on the same agy process -> conflict; subagent events write nothing.
-    scripts_before = len(recorded(recorder_log))
-    calls_before = len(helper_calls())
-    for ev, extra in (
-        ("SessionStart", {}),
-        ("PreInvocation", {"lastUserInput": "subagent task", "invocationNum": 0}),
-        ("PostToolUse", {"toolCall": {"name": "schedule", "args": {"DurationSeconds": 120}}, "stepIdx": 1, "error": ""}),
-        ("Stop", {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}),
-    ):
-        sub_reply = bound_pane.hook(ev, payload(sub_conv, cwd, ev, **extra), cwd=cwd)
-        expected_neutral = {"decision": "allow"} if ev == "Stop" else {}
-        require(sub_reply == expected_neutral, f"subagent {ev} gets neutral reply: {sub_reply}")
-    require(last_trace().get("bind_state") == "subagent" and "holy_fallback" not in last_trace(),
-            f"subagent Stop was refused by Holy fallback: {last_trace()}")
-    require(len(recorded(recorder_log)) == scripts_before, "subagent ran zero agent-do scripts")
-    require(len(helper_calls()) == calls_before and tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|idle|0|0|{root_conv}|session-start"
-            and tmux.option(bound_pane.pane, "@holy_watcher_v1") == "", "subagent events wrote nothing to the root pane")
-
-    # Root conversation retains its scripts, context, command checks and pane updates.
-    r_pre0 = bound_pane.hook("PreInvocation", payload(root_conv, cwd, "PreInvocation", lastUserInput="continue root work", invocationNum=0, modelName="Gemini-Root-After-Conflict"), cwd=cwd)
-    require("injectSteps" in r_pre0 and len(recorded(recorder_log)) > scripts_before, f"root PreInvocation still runs scripts and injects context: {r_pre0}")
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|user-prompt",
-            f"conflicted root PreInvocation updated Holy state to working/user-prompt: {tmux.option(bound_pane.pane, '@holy_agent_state_v1')!r}")
-    require(tmux.option(bound_pane.pane, "@holy_model_label") == "Gemini-Root-After-Conflict", "and updated @holy_model_label")
-
-    calls_after_prompt = len(helper_calls())
-    bound_pane.hook("PreInvocation", payload(root_conv, cwd, "PreInvocation", lastUserInput="continue root work", invocationNum=1), cwd=cwd)
-    require(len(helper_calls()) == calls_after_prompt, "internal step invocationNum=1 with same prompt does not re-emit working/user-prompt")
-
-    r_pretool = bound_pane.hook("PreToolUse", payload(root_conv, cwd, "PreToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "ls"}}, stepIdx=1), cwd=cwd)
-    require(r_pretool == {"decision": "deny", "reason": "BOUND-DENY"} and len(recorded(recorder_log)) > scripts_before, f"root PreToolUse still honors its command check: {r_pretool}")
-
-    bound_pane.hook("PostToolUse", payload(root_conv, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 75}}, stepIdx=2, error=""), cwd=cwd)
-    bound_pane.hook("PostToolUse", payload(root_conv, cwd, "PostToolUse", toolCall={"name": "edit_file", "args": {"Path": "src/app.py"}}, stepIdx=3, error=""), cwd=cwd)
-    require(len(recorded(recorder_log)) > scripts_before, "root PostToolUse still runs edit hooks")
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|tool-complete", "conflicted PostToolUse updated Holy state")
-    require(re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", tmux.option(bound_pane.pane, "@holy_watcher_v1")) is not None, "conflicted schedule updated watcher")
-
-    # Inherited / wrong pane on a conflicted root conversation still writes nothing anywhere.
-    calls_before_decoy = len(helper_calls())
-    state_before_decoy = tmux.option(bound_pane.pane, "@holy_agent_state_v1")
-    bound_pane.hook("PostToolUse", payload(root_conv, cwd, "PostToolUse", toolCall={"name": "run_command", "args": {"CommandLine": "pwd"}}, stepIdx=4, error=""),
-                    cwd=cwd, env={"TMUX_PANE": decoy_pane})
-    require(len(helper_calls()) == calls_before_decoy and tmux.option(decoy_pane, "@holy_agent_state_v1") == ""
-            and tmux.option(bound_pane.pane, "@holy_agent_state_v1") == state_before_decoy, "inherited pane on conflicted session wrote nothing")
-
-    r_stop = bound_pane.hook("Stop", payload(root_conv, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
-    require(r_stop == {"decision": "continue", "reason": "BOUND-CONTINUE"} and len(recorded(recorder_log)) > scripts_before, f"root Stop still honors continuation: {r_stop}")
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|coord-continuation", "root Stop still honors continuation")
-
-    # Sending the exact same words on the next turn fires working/user-prompt again because Stop forgot the stamp.
-    bound_pane.hook("PreInvocation", payload(root_conv, cwd, "PreInvocation", lastUserInput="continue root work", invocationNum=0), cwd=cwd)
-    require(tmux.option(bound_pane.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{root_conv}|user-prompt", "forget_prompt allowed identical next-turn prompt")
-
-    # AGENT_DO_ANTIGRAVITY_LIFECYCLE=off suppresses the fallback too.
-    calls_before_off = len(helper_calls())
-    bound_pane.hook("Stop", payload(root_conv, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
-                    cwd=cwd, env={"AGENT_DO_ANTIGRAVITY_LIFECYCLE": "off"})
-    require(len(helper_calls()) == calls_before_off and last_trace().get("lifecycle") == "off", "AGENT_DO_ANTIGRAVITY_LIFECYCLE=off disables Holy fallback")
-    bound_pane.end()
-
-    # (b) & (d): An impostor shell (/bin/zsh symlinked as agy) holding a real presence lock
-    #            writes nothing on not-genuine AND writes nothing even after self-triggering conflict!
-    impostor_bin = work / "impostor-bin"
-    impostor_bin.mkdir()
-    (impostor_bin / "agy").symlink_to(ident.IMPOSTOR_IMAGE)
-    imp_conv1 = str(uuid.uuid4())
-    imp_conv2 = str(uuid.uuid4())
-    imp_lock1 = Runtime.presence_dir / f"{imp_conv1}.lock"
-    imp_lock1.touch()
-    imp_script = work / "impostor-entry.zsh"
-    imp_script.write_text(
-        f'exec 3<"{imp_lock1}"\n"$@" 3<&-; exit $?\n',
-        encoding="utf-8",
-    )
-    impostor_host = CustomPaneHost(
-        work,
-        tmux,
-        "impostor",
-        f'env PANE_REQUESTS="{{requests}}" PANE_ANSWERS="{{answers}}" "{impostor_bin / "agy"}" "{imp_script}" "{{python}}" "{{script}}"',
-    )
-    calls_before_imp = len(helper_calls())
-    impostor_host.hook("PreInvocation", payload(imp_conv1, cwd, "PreInvocation", lastUserInput="impostor turn 1", invocationNum=0), cwd=cwd)
-    require(last_trace().get("bind_state") == "not-genuine" and str(last_trace().get("holy_fallback", "")).startswith("refused:"),
-            f"impostor not-genuine refused by Holy fallback: {last_trace()}")
-    require(len(helper_calls()) == calls_before_imp and tmux.option(impostor_host.pane, "@holy_agent_state_v1") == "",
-            "impostor shell wrote nothing on not-genuine")
-
-    # Impostor sends a second conversation to flip its own record into conflict (pending stays not-genuine).
-    impostor_host.hook("PreInvocation", payload(imp_conv2, cwd, "PreInvocation", lastUserInput="impostor conv 2", invocationNum=0), cwd=cwd)
-    require(last_trace().get("bind_state") == "not-genuine", f"second conversation flipped impostor to conflict: {last_trace()}")
-    impostor_host.hook("PreInvocation", payload(imp_conv1, cwd, "PreInvocation", lastUserInput="impostor retry root", invocationNum=0), cwd=cwd)
-    impostor_host.hook("PostToolUse", payload(imp_conv1, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 30}}, stepIdx=1, error=""), cwd=cwd)
-    impostor_host.hook("Stop", payload(imp_conv1, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False), cwd=cwd)
-    require(last_trace().get("bind_state") == "not-genuine" and str(last_trace().get("holy_fallback", "")).startswith("refused:"),
-            f"conflicted impostor with pending!=None still refused: {last_trace()}")
-    require(len(helper_calls()) == calls_before_imp and tmux.option(impostor_host.pane, "@holy_agent_state_v1") == ""
-            and tmux.option(impostor_host.pane, "@holy_model_label") == "" and tmux.option(impostor_host.pane, "@holy_watcher_v1") == "",
-            "conflicted impostor wrote nothing at all")
-    impostor_host.end()
-
-    # (c) Pre-upgrade agy (started from `agy`, then upgraded via `agy.<digits>.old` + unlink beside a signed live `agy`):
-    #     Manna bind returns not-genuine (+pid unlinked), zero agent-do scripts run, and Holy's verified pane updates
-    #     for the open-lock conversation both before and after a subagent conflict while subagent events write nothing.
-    upg_ad_home = work / "upgraded-agent-do-home"
-    upg_app_data = work / "upgraded-antigravity-state"
-    (upg_app_data / "presence").mkdir(parents=True)
-    upg_trust = upg_ad_home / "manna" / "host-runtimes.json"
-    upg_trust.parent.mkdir(parents=True)
-    upg_req = 'identifier "fixture.holy.agy"'
-    upg_trust.write_text(json.dumps({"antigravity": {"code_requirement": upg_req, "app_data_dir": str(upg_app_data)}}, indent=2) + "\n", encoding="utf-8")
-    upg_trust.chmod(0o600)
-
-    upg_bin = work / "upgraded-bin"
-    upg_bin.mkdir()
-    c_src = work / "upgradable_agy.c"
-    c_src.write_text(UPGRADABLE_HOST_C, encoding="utf-8")
-    live_agy = upg_bin / "agy"
-    old_agy = upg_bin / "agy.1795550000000000000.old"
-    subprocess.run(["/usr/bin/cc", "-O2", str(c_src), "-o", str(live_agy)], check=True)
-    subprocess.run(["/usr/bin/codesign", "-s", "-", "-i", "fixture.holy.agy", "-f", str(live_agy)], check=True, capture_output=True)
-
-    upg_conv = str(uuid.uuid4())
-    upg_sub = str(uuid.uuid4())
-    upg_lock = upg_app_data / "presence" / f"{upg_conv}.lock"
-    upg_lock.touch()
-
-    upgraded_host = CustomPaneHost(
-        work,
-        tmux,
-        "upgraded",
-        f'env PANE_REQUESTS="{{requests}}" PANE_ANSWERS="{{answers}}" "{live_agy}" "{upg_lock}" "{{python}}" "{{script}}"',
-    )
-    # Simulate an in-place `agy` upgrade while the session remains open in its tmux pane:
-    # rename running binary to `agy.<ns>.old`, install fresh signed `agy`, and unlink `.old`.
-    os.rename(live_agy, old_agy)
-    subprocess.run(["/usr/bin/cc", "-O2", "-DUPGRADED_BUILD=1", str(c_src), "-o", str(live_agy)], check=True)
-    subprocess.run(["/usr/bin/codesign", "-s", "-", "-i", "fixture.holy.agy", "-f", str(live_agy)], check=True, capture_output=True)
-    os.unlink(old_agy)
-
-    upg_env = {"AGENT_DO_HOME": str(upg_ad_home)}
-    scripts_before_upg = len(recorded(recorder_log))
-    upgraded_host.hook("PreInvocation", payload(upg_conv, cwd, "PreInvocation", lastUserInput="work in pre-upgrade pane", invocationNum=0, modelName="Gemini-Pre-Upgrade"),
-                       cwd=cwd, env=upg_env)
-    require(last_trace().get("bind_state") == "not-genuine" and "holds presence lock beside verified" in str(last_trace().get("holy_fallback", "")),
-            f"pre-upgrade agy authorized for Holy fallback while Manna stayed unbound: {last_trace()}")
-    require(len(recorded(recorder_log)) == scripts_before_upg, "pre-upgrade agy ran zero agent-do scripts")
-    require(tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{upg_conv}|user-prompt"
-            and tmux.option(upgraded_host.pane, "@holy_model_label") == "Gemini-Pre-Upgrade",
-            f"pre-upgrade agy updated Holy state and model: {tmux.option(upgraded_host.pane, '@holy_agent_state_v1')!r}")
-
-    calls_after_upg_prompt = len(helper_calls())
-    upgraded_host.hook("PreInvocation", payload(upg_conv, cwd, "PreInvocation", lastUserInput="work in pre-upgrade pane", invocationNum=1), cwd=cwd, env=upg_env)
-    require(len(helper_calls()) == calls_after_upg_prompt, "pre-upgrade PreInvocation deduped internal step invocationNum=1")
-
-    upgraded_host.hook("PostToolUse", payload(upg_conv, cwd, "PostToolUse", toolCall={"name": "schedule", "args": {"DurationSeconds": 45}}, stepIdx=1, error=""),
-                       cwd=cwd, env=upg_env)
-    require(tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{upg_conv}|tool-complete"
-            and re.fullmatch(r"v1\|gemini\|watching\|[0-9]+\|loop-wakeup", tmux.option(upgraded_host.pane, "@holy_watcher_v1")) is not None,
-            "pre-upgrade PostToolUse updated state and watcher")
-
-    upgraded_host.hook("Stop", payload(upg_conv, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
-                       cwd=cwd, env=upg_env)
-    require(tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|finished|0|0|{upg_conv}|turn-finished",
-            "pre-upgrade Stop updated state to finished")
-
-    # Subagent on the pre-upgrade agy process flips it to conflict (with pending.state == "not-genuine"):
-    # subagent writes nothing, and the pre-upgrade root conversation STILL updates its pane!
-    calls_before_upg_sub = len(helper_calls())
-    upgraded_host.hook("SessionStart", payload(upg_sub, cwd, "SessionStart"), cwd=cwd, env=upg_env)
-    upgraded_host.hook("Stop", payload(upg_sub, cwd, "Stop", terminationReason="NO_TOOL_CALL", error="", fullyIdle=True, executionNum=0, continuationActive=False),
-                       cwd=cwd, env=upg_env)
-    require(last_trace().get("bind_state") == "not-genuine" and len(helper_calls()) == calls_before_upg_sub
-            and tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|finished|0|0|{upg_conv}|turn-finished",
-            "subagent on pre-upgrade agy wrote nothing")
-
-    upgraded_host.hook("PreInvocation", payload(upg_conv, cwd, "PreInvocation", lastUserInput="second turn after subagent", invocationNum=0), cwd=cwd, env=upg_env)
-    require(tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|working|0|0|{upg_conv}|user-prompt",
-            "pre-upgrade root conversation still updates Holy pane after subagent conflict")
-    upgraded_host.hook("Stop", payload(upg_conv, cwd, "Stop", terminationReason="ERROR", error="boom", fullyIdle=True, executionNum=0, continuationActive=False),
-                       cwd=cwd, env=upg_env)
-    require(tmux.option(upgraded_host.pane, "@holy_agent_state_v1") == f"v1|gemini|failed|0|0|{upg_conv}|turn-failed",
-            "pre-upgrade Stop on error updated Holy pane to failed")
-    upgraded_host.end()
-    print("  ok: Holy's verified pane keeps updating for a bound root conversation after subagent conflict and for a pre-upgrade agy holding its presence lock, "
-          "while the root retains identity/scripts and subagents, impostor shells and inherited panes write nothing")
-
 BRIDGE_LIKE = r'''#!/usr/bin/env python3
 """A stand-in for a bridge that speaks for the session a second time."""
 import os, subprocess, sys
 from pathlib import Path
 HOME = Path.home()
-HOLY_STATE_HOOK = HOME / "Library" / "Application Support" / "Holy Ghostty" / "agent-state-hook.sh"
 CLAUDE_HOOKS_DIR = HOME / ".claude" / "hooks"
 env = dict(os.environ)
 env["CLAUDE_SESSION_ID"] = "the conversation"
@@ -1134,7 +376,7 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
     legacy = {"SessionStart": [{"type": "command", "command": f"/usr/bin/python3 {bridge} SessionStart", "timeout": 15}],
               "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"/usr/bin/python3 {bridge} PreToolUse"}]}]}
     unrelated = {"my-linter-hook": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]}}
-    target.write_text(json.dumps({"holy-and-agent-do": legacy, **unrelated}, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps({"legacy-session-bridge": legacy, **unrelated}, indent=2) + "\n", encoding="utf-8")
     env = {**os.environ, "HOME": str(root / "readiness-home"), "PATH": "/usr/bin:/bin"}
 
     def register(mode: str, *args: str) -> subprocess.CompletedProcess:
@@ -1152,11 +394,11 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
     report = status()
     require(report["contract"] == "antigravity-hooks-status/1" and report["registered"] is True and report["ready"] is False, f"registered, and not ready beside a second voice: {report}")
     others = report["others"]
-    require([item["entry"] for item in others] == ["holy-and-agent-do"], f"the bridge is named and the unrelated hook is not: {[item['entry'] for item in others]}")
+    require([item["entry"] for item in others] == ["legacy-session-bridge"], f"the bridge is named and the unrelated hook is not: {[item['entry'] for item in others]}")
     found = others[0]
     require(found["kind"] == "conflict" and found["legacy_bridge"] is True and found["enabled"] is True, f"as an enabled legacy conflict: {found}")
     require(any("CLAUDE_SESSION_ID" in reason for reason in found["reasons"]) and any("agent-do's own hooks" in reason for reason in found["reasons"])
-            and any("Holy's pane state" in reason for reason in found["reasons"]), f"with what it does: {found['reasons']}")
+, f"with what it does: {found['reasons']}")
     require("auto-snapshot.sh" in found["also_ran"] and "post-edit.sh" in found["also_ran"], f"and the personal hooks it also ran: {found['also_ran']}")
     lines = register("status", "--command", str(installed), "--hooks-json", str(target))
     require(kinds(lines)[-3:] == ["REGISTERED", "CONFLICT", "NOTREADY"] or {"REGISTERED", "CONFLICT", "NOTREADY"} <= set(kinds(lines)), f"the line form says the same: {lines.stdout}")
@@ -1172,9 +414,9 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
     before = json.loads(target.read_text(encoding="utf-8"))
     proc = register("retire-legacy", "--hooks-json", str(target))
     require(proc.returncode == 0 and "RETIRED" in kinds(proc) and "WROTE" in kinds(proc) and "BACKUP" in kinds(proc), f"retire-legacy switches it off and backs the file up first: {proc.stdout}{proc.stderr}")
-    require(any(line.startswith("NOTCARRIED|holy-and-agent-do|auto-snapshot.sh") for line in proc.stdout.splitlines()), f"and says which personal hooks it does not take over: {proc.stdout}")
+    require(any(line.startswith("NOTCARRIED|legacy-session-bridge|auto-snapshot.sh") for line in proc.stdout.splitlines()), f"and says which personal hooks it does not take over: {proc.stdout}")
     after = json.loads(target.read_text(encoding="utf-8"))
-    require(after["holy-and-agent-do"] == {"enabled": False, **legacy}, f"the bridge's entry is kept whole and switched off: {after['holy-and-agent-do']}")
+    require(after["legacy-session-bridge"] == {"enabled": False, **legacy}, f"the bridge's entry is kept whole and switched off: {after['legacy-session-bridge']}")
     require(after["my-linter-hook"] == before["my-linter-hook"] and after["agent-do"] == before["agent-do"], "every other entry is exactly as it was")
     require(bridge.read_text(encoding="utf-8") == BRIDGE_LIKE, "and its script is untouched")
     plain = root / "project-without-hooks"
@@ -1185,7 +427,7 @@ def test_readiness_names_a_second_voice(root: Path) -> None:
     (config / "scripts").mkdir()
     (config / "scripts" / "lint.sh").write_text("#!/bin/sh\necho linted\n", encoding="utf-8")
     report = status("--project", str(plain))
-    require(report["ready"] is True and [(item["entry"], item["enabled"]) for item in report["others"]] == [("holy-and-agent-do", False)], f"ready, with the bridge reported as retired: {report}")
+    require(report["ready"] is True and [(item["entry"], item["enabled"]) for item in report["others"]] == [("legacy-session-bridge", False)], f"ready, with the bridge reported as retired: {report}")
     report = status()
     require(report["ready"] is False and report["registration"]["ok"] is True, f"with no project named the registration is in order and no session is called ready: {report}")
     again = register("retire-legacy", "--hooks-json", str(target))
@@ -1305,18 +547,19 @@ def test_readiness_says_only_what_it_read(root: Path) -> None:
     quiet = scripts / "format.sh"
     quiet.write_text("#!/bin/sh\necho formatted\n", encoding="utf-8")
     writer = scripts / "state-writer"
-    writer.write_text("#!/bin/sh\ntmux set-option -p @holy_agent_state_v1 somebody\n", encoding="utf-8")
+    writer.write_text("#!/bin/sh\nexport AGENT_DO_COORD_SESSION=fixture\n", encoding="utf-8")
     (project / "scripts").mkdir()
     (project / "scripts" / "voice.sh").write_text('export CLAUDE_SESSION_ID="$1"\n', encoding="utf-8")
-    conflict("the legacy entry naming the session in its command", {"holy-and-agent-do": entry("CLAUDE_SESSION_ID=fixture agent-do coord touch")}, "holy-and-agent-do", "CLAUDE_SESSION_ID", legacy=True)
-    conflict("any entry naming the session to coord in its command", {"mine": entry("env AGENT_DO_COORD_SESSION=fixture agent-do coord touch")}, "mine", "AGENT_DO_COORD_SESSION", legacy=False)
-    conflict("a command that writes Holy's pane state itself", {"mine": entry("tmux set-option -p @holy_model_label mine")}, "mine", "Holy's pane state", legacy=False)
-    conflict("the legacy entry whose script is not there", {"holy-and-agent-do": entry(str(missing))}, "holy-and-agent-do", str(missing), legacy=True)
-    conflict("the legacy script under another entry's name, not there", {"renamed": entry(f"/usr/bin/python3 {missing} SessionStart")}, "renamed", str(missing), legacy=True)
-    conflict("the legacy entry running a program that is not a script", {"holy-and-agent-do": entry("/bin/echo hello")}, "holy-and-agent-do", "/bin/echo", legacy=True)
-    conflict("a script run by its path, with no extension", {"mine": entry(str(writer))}, "mine", "Holy's pane state", legacy=False)
-    conflict("a script named relative to the project", {"mine": entry("./scripts/voice.sh")}, "mine", "CLAUDE_SESSION_ID", legacy=False)
-    conflict("the second script a command names", {"mine": entry(f"{quiet} {project / 'scripts' / 'voice.sh'}")}, "mine", "CLAUDE_SESSION_ID", legacy=False)
+    conflict("the legacy entry naming the session in its command", {"legacy-session-bridge": entry("CLAUDE_SESSION_ID=fixture agent-do coord touch")}, "legacy-session-bridge", "CLAUDE_SESSION_ID", legacy=True)
+    conflict("any entry naming the session to coord in its command", {"mine": entry("env AGENT_DO_COORD_SESSION=fixture agent-do coord touch")}, "mine", "AGENT_DO_COORD_SESSION", legacy=True)
+    for label, command in (("legacy-session-bridge", str(missing)), ("renamed", f"/usr/bin/python3 {missing} SessionStart"), ("a-program", "/bin/echo hello")):
+        local.write_text(json.dumps({label: entry(command)}))
+        report = status()
+        require(not report["ready"] and report["others"] == [] and [r["entry"] for r in report["unverified"]] == [label],
+                "unknown bridge behavior stays unverified regardless of its name")
+    conflict("a script run by its path, with no extension", {"mine": entry(str(writer))}, "mine", "AGENT_DO_COORD_SESSION", legacy=True)
+    conflict("a script named relative to the project", {"mine": entry("./scripts/voice.sh")}, "mine", "CLAUDE_SESSION_ID", legacy=True)
+    conflict("the second script a command names", {"mine": entry(f"{quiet} {project / 'scripts' / 'voice.sh'}")}, "mine", "CLAUDE_SESSION_ID", legacy=True)
 
     # Not established is said, and is neither a second voice nor a clean bill.
     local.write_text(json.dumps({
@@ -1344,21 +587,21 @@ def test_readiness_says_only_what_it_read(root: Path) -> None:
     require(sorted(detail.split("|", 1)[0] for kind, detail in lines() if kind == "UNVERIFIED") == sorted(unverified), f"and the line form has an UNVERIFIED line for each: {lines()}")
 
     # The bridge switched off is retired, whether or not its script is still there.
-    local.write_text(json.dumps({"holy-and-agent-do": {"enabled": False, **entry(str(missing))}}), encoding="utf-8")
+    local.write_text(json.dumps({"legacy-session-bridge": {"enabled": False, **entry(str(missing))}}), encoding="utf-8")
     report = status()
-    require(report["ready"] is True and [(item["entry"], item["enabled"], item["kind"]) for item in report["others"]] == [("holy-and-agent-do", False, "conflict")] and report["unverified"] == [],
+    require(report["ready"] is True and report["others"] == [] and report["unverified"] == [],
             f"a switched-off bridge is reported as retired and does not hold the session back: {report}")
 
     # The migration finds the bridge without its script, touches that entry alone, and is idempotent.
     gone = config / "legacy-gone.json"
-    bridge = entry(f"/usr/bin/python3 {missing} SessionStart")
+    bridge = entry(f"CLAUDE_SESSION_ID=fixture /usr/bin/python3 {missing} SessionStart")
     linter = {"my-linter-hook": {"PostToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "./scripts/lint.sh", "timeout": 10}]}]}}
-    gone.write_text(json.dumps({"holy-and-agent-do": bridge, **linter}, indent=2) + "\n", encoding="utf-8")
+    gone.write_text(json.dumps({"legacy-session-bridge": bridge, **linter}, indent=2) + "\n", encoding="utf-8")
     proc = register("retire-legacy", "--hooks-json", str(gone))
     said = [line.split("|", 1)[0] for line in proc.stdout.splitlines() if line.strip()]
     require(proc.returncode == 0 and {"RETIRED", "WAS", "BACKUP", "WROTE"} <= set(said), f"retire-legacy switches off a bridge whose script is gone: {proc.stdout}{proc.stderr}")
     after = json.loads(gone.read_text(encoding="utf-8"))
-    require(after == {"holy-and-agent-do": {"enabled": False, **bridge}, **linter} and list(after) == ["holy-and-agent-do", "my-linter-hook"], f"the bridge is kept whole and switched off, and the unrelated entry is exactly as it was: {after}")
+    require(after == {"legacy-session-bridge": {"enabled": False, **bridge}, **linter} and list(after) == ["legacy-session-bridge", "my-linter-hook"], f"the bridge is kept whole and switched off, and the unrelated entry is exactly as it was: {after}")
     again = register("retire-legacy", "--hooks-json", str(gone))
     require("NOCHANGE" in again.stdout and "WROTE" not in again.stdout and json.loads(gone.read_text(encoding="utf-8")) == after, f"a second run changes nothing: {again.stdout}")
     unreadable = broken.read_bytes()
@@ -1366,7 +609,7 @@ def test_readiness_says_only_what_it_read(root: Path) -> None:
     refusal_code = 3
     require(refused.returncode == refusal_code and broken.read_bytes() == unreadable, f"and a file that is not JSON is refused untouched: {refused.returncode} {refused.stdout}{refused.stderr}")
     print("  ok: status is ready only on files it read: a project hooks file that is not JSON, not an object, unreadable, a directory or a dangling link is named and the session is not ready; "
-          "a second voice is found in a command's own text, in every script it names and in a script run by path, and the legacy bridge is one even when its script is gone; "
+          "a second voice is found in a command's own text, in every script it names and in a script run by path, and unreadable bridge behavior stays unverified regardless of its name; "
           "an entry whose behaviour was not established is named UNVERIFIED, is not called a conflict, and holds the session not ready while the registration is in order; "
           "retire-legacy still touches one entry and is idempotent")
 
@@ -1435,7 +678,7 @@ def test_readiness_covers_every_documented_source(root: Path) -> None:
         return {"SessionStart": [{"type": "command", "command": command}], **more}
 
     missing = work / "missing" / "gemini-hook-bridge.py"
-    legacy = {"holy-and-agent-do": entry(f"/usr/bin/python3 {missing} SessionStart")}
+    legacy = {"legacy-session-bridge": entry(f"CLAUDE_SESSION_ID=fixture /usr/bin/python3 {missing} SessionStart")}
     register("apply", "--command", str(installed), "--hooks-json", str(target))
 
     # The control: every documented source read or absent, and the result says which.
@@ -1592,6 +835,29 @@ def test_readiness_covers_every_documented_source(root: Path) -> None:
           "status wrote nothing")
 
 
+def test_host_neutral_wake_context(root: Path) -> None:
+    from unittest.mock import patch
+    project = root / "wake-project"
+    project.mkdir()
+    (project / ".manna").mkdir()
+    env = {"HOME": str(root / "wake-home"), "AGENT_DO_HOME": str(root / "wake-home/.agent-do")}
+    for mode in ("standalone", "host-pushed"):
+        payload = {"lastUserInput": "continue", "invocationNum": 1}
+        guidance = "Wake mode: " + mode
+        with patch.object(life, "run_script", return_value={}), patch.object(life, "wake_context", return_value=guidance) as wake, \
+             patch.object(life.subprocess, "run", side_effect=AssertionError("lifecycle must not invoke host presentation")):
+            reply = life.run(ROOT, "PreInvocation", payload, mode, project, env, None, {})
+            require(guidance in json.dumps(reply), f"first prompt renders {mode}: {reply}")
+            require(life.run(ROOT, "PreInvocation", payload, mode, project, env, None, {}) is None, "same invocation is deduplicated")
+            require(wake.call_count == 1, "only one wake read per prompt")
+            life.run(ROOT, "Stop", {"terminationReason": "user_canceled"}, mode, project, env, None, {})
+            life.run(ROOT, "PreInvocation", payload, mode, project, env, None, {})
+            require(wake.call_count == 2, "a resumed turn refreshes wake physics")
+            for event in ("SessionStart", "PostToolUse", "Stop"):
+                life.run(ROOT, event, {"toolCall": {"name": "schedule", "args": {"DurationSeconds": 30}}}, mode, project, env, None, {})
+    print("  ok: first-turn wake guidance is host-neutral, deduplicated, refreshed on resume; lifecycle never writes host presentation")
+
+
 def main() -> None:
     sockets = Path(tempfile.mkdtemp(prefix="agl-"))
     if len(str(sockets)) > 60:
@@ -1639,21 +905,13 @@ def main() -> None:
                 print("the real hooks:")
                 test_the_real_hooks_make_one_identity(root, base, estate)
                 print("whose pane:")
-                test_only_its_own_pane(root, base, estate, sockets)
-                test_a_binding_ends_with_its_processes(root, base, estate, sockets)
-                test_holy_pane_survives_subagents_and_upgrade(root, base, estate, sockets)
+                test_host_neutral_wake_context(root)
                 print("readiness and migration:")
                 test_readiness_names_a_second_voice(root)
                 test_readiness_says_only_what_it_read(root)
                 test_readiness_covers_every_documented_source(root)
             finally:
                 other.kill()
-                for stand_in in PaneRuntime.started:
-                    stand_in.end()
-                for custom in CustomPaneHost.started:
-                    custom.end()
-                for server in PrivateTmux.made:
-                    server.kill()
                 for stand_in in Runtime.started:
                     stand_in.end()
                 ident.drain_background_writers(root)

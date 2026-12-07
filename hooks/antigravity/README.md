@@ -1,8 +1,8 @@
 # Antigravity CLI hook bundle for agent-do
 
-One hook, registered for five events, gives an Antigravity CLI (`agy`) session its agent-do identity and, once it has one, everything else agent-do does for a session: its context, its prompt and tool hooks, and Holy's pane state. Without it the session has none: `agent-do manna` refuses with exit 2 and `agent-do coord whoami` reports `native_identity.status: "unbound"`.
+One hook, registered for five events, gives an Antigravity CLI (`agy`) session its agent-do identity and, once it has one, everything else agent-do does for a session: its context and its prompt and tool hooks. Without it the session has none: `agent-do manna` refuses with exit 2 and `agent-do coord whoami` reports `native_identity.status: "unbound"`.
 
-It is the only entry that may speak for an Antigravity session. An older bridge (`holy-and-agent-do`) did the second half by handing agent-do's Claude hooks the conversation as a Claude session id and writing to whatever pane its environment named; see [One voice per session](#one-voice-per-session).
+It is the only entry that may speak for an Antigravity session. Older bridges have done the second half by handing agent-do's Claude hooks the conversation as a Claude session id and writing to whatever pane its environment named; see [One voice per session](#one-voice-per-session).
 
 ## Why Antigravity needs a hook for this
 
@@ -22,7 +22,7 @@ A failed nomination may retain pending diagnostics but does not reserve the root
 
 ## Subagents preserve the root session
 
-The parent keeps its root PID binding, Manna proof, claims, Coord presence and Holy pane state when subagent hooks fire. Different conversation hooks return `subagent` and write none of that state.
+The parent keeps its root PID binding, Manna proof, claims, Coord presence and terminal identity when subagent hooks fire. Different conversation hooks return `subagent` and write none of that state.
 
 Every command must carry `ANTIGRAVITY_CONVERSATION_ID` matching the verified root UUID after trimming whitespace and normalizing letter case. Unset, empty, malformed or different values give no root Manna/Coord identity and refuse with exit 2. Ordinary shell commands remain unrestricted. The verified adapter supplies the root marker to its foreground hooks; new runtime launches still scrub inherited markers.
 
@@ -52,25 +52,25 @@ Inside `agy`, `/hooks` lists what is loaded. A session that was already running 
 | File | Role |
 |---|---|
 | `agent-do-antigravity-hook.py` | The adapter. Binds the conversation, registers coord presence the first time a process is bound, forwards pulse telemetry, then hands a bound event to the lifecycle module. Exits 0 whatever happens. |
-| `agent_do_antigravity_lifecycle.py` | What a bound session gets besides its identity: agent-do's own hook scripts, and Holy's pane state for a pane verified to be the session's. Loaded by the adapter; if it cannot load, identity is unaffected. |
+| `agent_do_antigravity_lifecycle.py` | What a bound session gets besides its identity: agent-do's own hook scripts and host-neutral wake guidance. Loaded by the adapter; if it cannot load, identity is unaffected. |
 | `agent-do-antigravity-register.py` | `print`, `apply`, `remove`, `status` for the `agent-do` entry in `hooks.json`; `retire-legacy` to switch off the older bridge entry; `trust` and `trust-status` for the trust record in agent-do's home. `install.sh` calls it. |
 | `hooks.json.example` | The entry as `print` emits it, with a placeholder path. |
 
 ## Events
 
-Every event binds first (the same conversation again changes nothing and checks nothing). Everything after the bind happens only when it succeeded: presence, pulse, scripts and pane state are all for a conversation bound to the `agy` process above the hook. `hooks.json` is shared with the Antigravity app and IDE; there no `agy` process is above the hook, the bind is refused, and the hook does nothing.
+Every event binds first (the same conversation again changes nothing and checks nothing). Everything after the bind happens only when it succeeded: presence, pulse and scripts are all for a conversation bound to the `agy` process above the hook. `hooks.json` is shared with the Antigravity app and IDE; there no `agy` process is above the hook, the bind is refused, and the hook does nothing.
 
 | Event | After the bind |
 |---|---|
-| `SessionStart` | `coord touch`; agent-do's session-start context, injected; Holy state `idle`, and the model `agy` reports. Fires for a new conversation only |
-| `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the coord doorbell, the prompt router and the zpc trigger, their context injected; Holy state `working` |
+| `SessionStart` | `coord touch`; agent-do's session-start context, injected. Fires for a new conversation only |
+| `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the coord doorbell, the prompt router and the zpc trigger, their context injected; current wake mode and builder question/return grammar |
 | `PreToolUse` (`run_command`) | pulse activity; agent-do's command check and zpc trigger. Advice rides on `allow`; a refusal is `deny` |
-| `PostToolUse` (every tool) | pulse activity; Holy state `working`; for an edit, the touch ledger and the zpc trigger; for a scheduled wake-up, Holy's watcher |
-| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop; Holy state `finished`, `failed` or `idle` |
+| `PostToolUse` (every tool) | pulse activity; current wake mode and builder question/return grammar; for an edit, the touch ledger and the zpc trigger |
+| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop |
 
 The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 
-`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. A handler sets a timeout of its own only where the hook may need longer than Antigravity's default: the prompt, which runs three scripts, and the session start and a finished tool, which each write a state and a field to the pane behind a fresh look at who owns it. The gate before a command and the stop take the default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
+`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. A handler sets a timeout of its own only where the hook may need longer than Antigravity's default: prompt entry, which runs three scripts and a bounded Coord wake-context read. The other events take the default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
 
 Antigravity has no session-end, prompt-submit or notification event. So there is no `coord stop` when a session exits (coord verifies the `agy` process gone instead), and this hook never sets coord's `needs-user` pulse state.
 
@@ -88,29 +88,17 @@ The Antigravity sources read before that comparison disagreed about `allow`:
 | The public hooks reference (https://antigravity.google/docs/hooks/, read 2026-11-20) | "Allows the tool call to proceed, delegating to the next hook or default policy." It names a separate `auto_approve` for approving a call that would otherwise prompt |
 | The CLI's changelog | mentions a `PreToolUse` hook "returning `auto_approve`" |
 
-The [permission comparison, revision 4](../../.handoff/ANTIGRAVITY-ALLOW-COMPARISON-2026-11-20.md) recorded the installed `holy-and-agent-do` bridge answering exactly `allow` on CLI 1.5.15. Under the session's `request-review` policy, the headless `run_command` attempt was refused for lack of permission. With the same bridge reply and a separate fixture hook answering `auto_approve`, the command ran. Thus `allow` did not approve that command; the native policy remained in force, and the positive control showed that `auto_approve` could approve it.
+The [permission comparison, revision 4](../../.handoff/ANTIGRAVITY-ALLOW-COMPARISON-2026-11-20.md) recorded the previously installed bridge answering exactly `allow` on CLI 1.5.15. Under the session's `request-review` policy, the headless `run_command` attempt was refused for lack of permission. With the same bridge reply and a separate fixture hook answering `auto_approve`, the command ran. Thus `allow` did not approve that command; the native policy remained in force, and the positive control showed that `auto_approve` could approve it.
 
 That result is limited to the measured command, tool, policy and CLI build in headless mode. It does not show how an interactive session treats the reply, or establish other tools, policies or builds. Interactive policy preservation remains the installed field check's to show (`mn-bd79e4`).
 
-### Holy's pane
+### Wake mode and terminal identity
 
-Holy shows a session's state from options on its tmux pane, written by Holy's own helper (`~/Library/Application Support/Holy Ghostty/agent-state-hook.sh`). The helper writes to the pane `TMUX_PANE` names, on the server `TMUX` names, and does not ask whose pane that is. An `agy` started from an agent's pane inherits that agent's `TMUX_PANE`.
+The lifecycle hook reads the host-neutral `coord-wake/1` consumer lease through `coord touch`. With no active consumer it reports standalone turn-boundary delivery and names `agent-do coord watch` for peer waits. An active consumer switches the guidance to host-pushed delivery: the receiver must be idle with zero background tasks. Supervised builders ask scope questions with `coord work ask` and return verified reports with `manna submit`.
 
-So the hook runs the helper, and writes the model label and watcher, only for a pane shown to be the session's own:
+`PreInvocation` refreshes this guidance once per prompt, including resumed conversations. Duplicate invocations in the same prompt do not inject it again. `coord status` shows the live mode, Manna responsibility, assignments and bound workers.
 
-1. `TMUX` and `TMUX_PANE` both name something, and the socket exists and is the user's.
-2. The server on that socket is the one `TMUX` names (the same server pid) and knows the pane.
-3. The `agy` process above the hook runs on that pane's terminal.
-4. The pane's own process is `agy` or is above it, and no other agent runtime (`claude`, `codex`, another `agy`) is the pane's process or stands between them.
-
-Anything else writes nothing, and the trace says which check failed. The same verified pane, or none, is what the hook's children and coord's record are given. Every tmux command names the socket; the default server is never asked.
-
-**A pane number is not the binding.** tmux gives the same number to whatever runs in the pane next. So what was verified is kept with it (the server's pid, the pane's own process and terminal, the `agy` process by pid and start time) and looked at again at each write, however long the hook's scripts took in between:
-
-- before Holy's helper runs, the `agy` process must still be that process on that terminal, and tmux must still report that server, pane process and terminal;
-- the model label and the watcher are set by one tmux command that compares the server, pane process and terminal with the ones verified and writes only if all three hold, so the comparison and the write are a single step on the server.
-
-A pane whose process was replaced, or whose `agy` has exited, is left exactly as it is; the trace line carries `withheld:` and the reason, and nothing more is written through that binding. One gap is Holy's to close: the helper writes by pane number, so between this hook's look and the helper's own write there is the time the helper takes to start.
+The adapter may verify an inherited tmux pane before passing its identity to child hooks. It never writes terminal presentation options or calls an external host's helper. Presentation and wake transport are the host's responsibility.
 
 ## One voice per session
 
@@ -131,7 +119,7 @@ The places read are the ones the CLI's bundled documentation names (`builtin/ski
 In what it reads, `status` reports:
 
 - `DUPLICATE`: this same hook registered in a second place. That is a fact about the configuration. Which of the two the CLI runs is not claimed: on 1.5.14 a workspace entry carrying a global entry's name was listed as not loaded;
-- `CONFLICT`: an entry whose command, or a script that command names, names the session in its environment, runs agent-do's own hooks, or writes Holy's pane state. The `holy-and-agent-do` registration is one by its name or its script's even when the script is not there to read;
+- `CONFLICT`: an entry whose command, or a script that command names, names the session in its environment or runs agent-do's own hooks. Detection follows the command and script content, independent of entry names or terminal applications;
 - `INVALID`: a hooks file that applies to the session and could not be inspected (unreadable, not JSON, not an object, not a regular file);
 - `UNVERIFIED`: an enabled entry that showed none of the above and whose behaviour could not be established: a script it names is missing or unreadable, or it runs a program that is not a script. It is named, and is neither called a second voice nor called clear;
 - `UNCOVERED`: a source that exists and is not read here. A `plugins.json`, which names plugins kept elsewhere and is not followed; a `hooks.json` deeper inside a plugin than its root; a plugin that `~/.gemini/config/config.json` names and that is in no folder read here; a place that could not be examined.
@@ -140,15 +128,15 @@ In what it reads, `status` reports:
 
 It reads files and runs nothing. It reads every script a command names (each word ending `.py` or `.sh`, and a program named by path that opens with `#!`) and the command's own text; it does not interpret shell. Two things are outside any reading of the disk, and the object says so: what the installed CLI itself lists under `/hooks`, which is the only thing that shows which sources it loads and in what order, and customization paths named in an agent's own discovery configuration.
 
-### Migrating from the `holy-and-agent-do` bridge
+### Migrating from a duplicate bridge
 
-That bridge is a script under `~/.gemini/config/hooks/` registered for the same events. Beside this hook it is a second voice: it gives agent-do's Claude hooks the conversation as `CLAUDE_SESSION_ID`, so a writer that outlives it records a Claude label for an Antigravity conversation, and it writes Holy's state to an inherited pane.
+That bridge is a script under `~/.gemini/config/hooks/` registered for the same events. Beside this hook it is a second voice: it gives agent-do's Claude hooks the conversation as `CLAUDE_SESSION_ID`, so a writer that outlives it records a Claude label for an Antigravity conversation, and may write to an inherited pane.
 
 ```bash
 ./install.sh --antigravity-only --register-hooks --antigravity-retire-legacy
 ```
 
-For an existing agent-do installation, this registers the Antigravity hook and then switches the bridge's entry off (`"enabled": false`), without running the full installer. It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
+For an existing agent-do installation, this registers the Antigravity hook and then switches the single known conflicting bridge's entry off (`"enabled": false`), without running the full installer. It deletes nothing, leaves the script where it is, and backs the file up first; setting `enabled` back to `true` undoes it. With multiple conflicting entries, select one using `agent-do-antigravity-register.py retire-legacy --entry <name>`. Missing or unreadable scripts are reported as unverified; inspect them before changing their registration. Without the last flag nothing of the bridge is touched and `status` says `NOTREADY`.
 
 Two things the bridge did are not agent-do's and are not carried over. `retire-legacy` names them when it runs:
 

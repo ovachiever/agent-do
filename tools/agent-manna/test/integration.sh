@@ -194,11 +194,14 @@ git init -q
 MANNA_TESTING=1 MANNA_TEST_INIT_PAUSE_BEFORE_IDENTITY_MS=30000 \
     "$MANNA_CORE" init >init.log 2>&1 &
 init_pid=$!
+# Wait for the final prerequisite to be atomically installed, not an earlier
+# file while the README staging write can still be in flight.
 init_prepared=0
 for _ in $(seq 1 200); do
     if [[ -f .manna/transactions/board-init.yaml ]] \
         && [[ -f .manna/issues.jsonl ]] \
         && [[ -f .manna/workflow.yaml ]] \
+        && [[ -f .handoff/README.md ]] \
         && [[ ! -e .manna/board.yaml ]]; then
         init_prepared=1
         break
@@ -1261,6 +1264,9 @@ else
     fail "failed create rolls back both sides of the pair" "rows $before_rows->$after_rows, handoffs $before_handoffs->$after_handoffs"
 fi
 printf '!.handoff/mn-*.md\n' >> .gitignore
+# Sync created more canonical fixture files after the initial tracking check.
+# A clean lint assertion requires the complete generated board in the index.
+git add -- .manna .handoff
 
 lint_exit=0
 output=$("$MANNA" lint 2>&1) || lint_exit=$?

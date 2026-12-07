@@ -62,15 +62,12 @@ def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
     require(entry["PostToolUse"][0]["matcher"] == "*", f"every finished tool is activity: {entry['PostToolUse']}")
     handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0], entry["PostToolUse"][0]["hooks"][0]]
     require(all(h["type"] == "command" for h in handlers), f"every handler is a command: {handlers}")
-    # Antigravity gives a handler 30 seconds unless told otherwise. The events
-    # that may need longer ask for it: the prompt, which runs three of
-    # agent-do's scripts, and the two that write both a state and a field to
-    # the pane, each behind a fresh look at who owns it. The gate before a
-    # command and the stop fit the default
-    # (tests/test_antigravity_lifecycle.py holds each number to its sources).
+    # Only prompt entry exceeds the native 30-second limit: three agent-do
+    # scripts plus the bounded wake-context read. Host presentation writes
+    # no longer consume any hook budget.
     timed = [h for h in handlers if "timeout" in h]
-    require(timed == [entry["SessionStart"][0], entry["PreInvocation"][0], entry["PostToolUse"][0]["hooks"][0]],
-            f"the session start, the prompt and a finished tool set a timeout of their own, and the other two take the default: {handlers}")
+    require(timed == [entry["PreInvocation"][0]],
+            f"only prompt entry needs an explicit timeout: {handlers}")
     require(
         entry["SessionStart"][0]["command"] == f"'{command}' SessionStart",
         f"the command is quoted and names its event: {entry['SessionStart'][0]['command']}",
@@ -312,7 +309,7 @@ def test_the_antigravity_only_install(root: Path) -> None:
     (home / ".gemini" / "antigravity-cli").mkdir()
     (config / "hooks" / "gemini-hook-bridge.py").write_text("#!/usr/bin/env python3\nimport os\nos.environ['CLAUDE_SESSION_ID'] = 'the conversation'\n", encoding="utf-8")
     legacy = {"Stop": [{"type": "command", "command": "/usr/bin/python3 ~/.gemini/config/hooks/gemini-hook-bridge.py Stop", "timeout": 25}]}
-    before = {"holy-and-agent-do": legacy, **USER_HOOKS}
+    before = {"legacy-session-bridge": legacy, **USER_HOOKS}
     hooks = config / "hooks.json"
     hooks.write_text(json.dumps(before, indent=2) + "\n", encoding="utf-8")
     (home / ".agent-do").mkdir()
@@ -359,7 +356,7 @@ def test_the_antigravity_only_install(root: Path) -> None:
     after = json.loads(hooks.read_text(encoding="utf-8"))
     want = json.loads(register("print", "--command", str(wrapper)).stdout)["agent-do"]
     require(after["agent-do"] == want, "the agent-do entry is what the register script prints for the wrapper")
-    require(after["holy-and-agent-do"] == {"enabled": False, **legacy}, "the bridge's entry is switched off and otherwise as it was")
+    require(after["legacy-session-bridge"] == {"enabled": False, **legacy}, "the bridge's entry is switched off and otherwise as it was")
     require({name: after[name] for name in USER_HOOKS} == USER_HOOKS and list(after) == [*before, "agent-do"], "every other entry is as it was, in its place")
     made = tree()
     backups = sorted(name for name in made if name.startswith(".gemini/config/hooks.json.bak."))

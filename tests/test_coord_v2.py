@@ -82,6 +82,9 @@ def run(
 
 
 def coord(args: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    fixture = env.get("COORD_TEST_LEGACY_WRITER")
+    if fixture and args[0] != "project":
+        return run([sys.executable, fixture, *args], cwd=cwd, env=env)
     return run([str(AGENT_DO), "coord", *args], cwd=cwd, env=env)
 
 
@@ -1763,8 +1766,6 @@ def test_assignment_targeting(tmp_path: Path, env_base: dict[str, str]) -> None:
     worker = session_env("worker-session-0001")
     replacement = session_env("replacement-session-0001")
     stranger = dict(base, CODEX_THREAD_ID="stranger-thread-0001")
-    coord_root = project / ".git/agent-do/coord"
-    bells = coord_root / "bells.json"
 
     init = manna(["init"], cwd=project, env=lead)
     require(init.returncode == 0, f"manna init failed: {init.stderr or init.stdout}")
@@ -1788,6 +1789,8 @@ def test_assignment_targeting(tmp_path: Path, env_base: dict[str, str]) -> None:
     # The binding: the worker's coord record carries the proof manna derived in
     # the worker's own process, and it equals the board's claim proof exactly.
     touched = coord_json(["touch"], cwd=project, env=worker)
+    coord_root = Path(touched["coord_root"])
+    bells = coord_root / "bells.json"
     worker_id = touched["agent_id"]
     require(touched["manna"]["proof"] == claimant["claim_token_hash"], f"touch must bind the claim proof: {touched['manna']} vs {claimant}")
     require(touched["manna"]["session"] == claimant["claimed_by"], f"bound label must be the claimant label: {touched['manna']}")
@@ -2242,7 +2245,7 @@ def test_wake_contract(tmp_path: Path, env_base: dict[str, str]) -> None:
     require(seen_by_b["bucket"] == "demands" and seen_by_b["wake_wanted"] is False and seen_by_b["notification"]["request"]["consumer"] == a_id, f"B sees who holds it: {seen_by_b['notification']}")
     awaiting = [i for i in coord_json(["interrupts"], cwd=project, env=lead)["interrupts"] if i.get("awaiting") and i.get("drop_id") == approval["id"]]
     require(awaiting and "wake requested" in awaiting[0]["summary"] and "not an ack" in awaiting[0]["summary"], f"the owner sees the transport state beside the stage: {awaiting}")
-    require(json.loads((project / ".git/agent-do/coord/drops.json").read_text())["drops"][0]["acks"] == {}, "a request writes no acknowledgment")
+    require(json.loads((Path(coord_json(["whoami"], cwd=project, env=lead)["coord_root"]) / "drops.json").read_text())["drops"][0]["acks"] == {}, "a request writes no acknowledgment")
 
     # --- D. Pending readiness: the holder says why it waits; a replay changes nothing. ---
     waiting = coord_json(["drop", "wake", approval["id"], "--request", request["id"], "--waiting", "session busy: tool call in flight"], cwd=project, env=host_a)
@@ -2548,7 +2551,7 @@ def test_wake_contract(tmp_path: Path, env_base: dict[str, str]) -> None:
     require(text.returncode == 0 and "wrq-" in text.stdout and "[requested]" in text.stdout and "instruction:" in text.stdout, f"request text: {text.stdout}")
 
     # Nothing here deleted a record or acknowledged anything on the recipients' behalf.
-    on_disk = json.loads((project / ".git/agent-do/coord/drops.json").read_text())["drops"]
+    on_disk = json.loads((Path(coord_json(["whoami"], cwd=project, env=lead)["coord_root"]) / "drops.json").read_text())["drops"]
     require({d["id"] for d in on_disk} >= {approval["id"], info["id"], broadcast["id"], pending["id"], ambiguous["id"], direct["id"], lane["id"], gate["id"]}, "drops are never deleted")
     acked_ids = {approval["id"], lane["id"], gate["id"]}
     require(all(not d["acks"] for d in on_disk if d["id"] not in acked_ids), "no acknowledgment exists beyond the worker's own")
@@ -2627,6 +2630,19 @@ def canonical_fixture(tmp: Path, base: dict[str, str], name: str) -> tuple[Path,
     left, right = tmp / (name + "-left"), tmp / (name + "-right")
     git("worktree", "add", "-q", "-b", "left", str(left))
     git("worktree", "add", "-q", "-b", "right", str(right))
+    if name in {"canonical", "canonical-migration", "review-reconcile"}:
+        # Produce genuine pre-auto-promotion stores for the explicit migration
+        # regression probes. Only this disposable legacy writer disables the
+        # new automatic path; project migrate still runs the real CLI.
+        fixture = tmp / (name + "-legacy-writer.py")
+        fixture.write_text("import runpy,sys\nm=runpy.run_path(" + repr(str(ROOT / "tools/agent-coord")) + ")\n"
+            "original=m['migrate_project']\n"
+            "def legacy(*args, **kwargs):\n"
+            "    if kwargs.get('automatic'): raise m['CoordinationRefused']('migration_required', 'fixture legacy writer')\n"
+            "    return original(*args, **kwargs)\n"
+            "m['run'].__globals__['migrate_project']=legacy\n"
+            "raise SystemExit(m['run'](sys.argv))\n")
+        a["COORD_TEST_LEGACY_WRITER"] = b["COORD_TEST_LEGACY_WRITER"] = str(fixture)
     return project, left, right, a, b, ids[0], ids[1]
 
 
@@ -2645,6 +2661,45 @@ def reservation_call(project: Path, env: dict, action: str, request: dict, reaso
     if reason:
         require(payload.get("reason") == reason, f"expected {reason}: {payload}")
     return payload
+
+
+def test_automatic_shared_storage(tmp: Path, base: dict[str, str]) -> None:
+    project = make_project(tmp, "automatic-shared")
+    env = {**live_env(base), "CODEX_THREAD_ID": "automatic-shared-fixture", "MANNA_OPERATOR": "0"}
+    touched = coord_json(["touch"], cwd=project, env=env)
+    coord_json(["claim", "src/old.py"], cwd=project, env=env)
+    drop = coord_json(["drop", "add", "old-report.md", "--for", touched["agent_id"]], cwd=project, env=env)["drop"]
+    legacy = Path(touched["coord_root"])
+    require(manna(["init"], cwd=project, env=env).returncode == 0, "automatic board init")
+    created = manna(["create", "Automatic routing", "fixture"], cwd=project, env=env)
+    require(created.returncode == 0, created.stdout + created.stderr)
+    item = re.search(r"^  id: (mn-[0-9a-f]+)$", created.stdout, re.MULTILINE).group(1)
+    asked = coord_json(["work", "ask", item, "--operation", "auto-question", "--note", "Which format?"], cwd=project, env=env)
+    require(asked["success"], "work ask promotes legacy storage without manual migration")
+    current = coord_json(["whoami"], cwd=project, env=env)
+    require(current["storage"] == "git-canonical" and current["agent_id"] == touched["agent_id"], "canonical promotion keeps identity")
+    require(legacy.is_file(), "legacy writers are fenced")
+    require(any(c["path"] == "src/old.py" for c in coord_json(["claims"], cwd=project, env=env)["claims"]), "advisory claims survive")
+    require(any(d["id"] == drop["id"] for d in coord_json(["drops", "--all"], cwd=project, env=env)["drops"]), "old drops survive")
+    run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@test.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "base"], cwd=project, env=env)
+    linked = tmp / "automatic-linked"
+    added = run(["git", "worktree", "add", "-qb", "linked", str(linked)], cwd=project, env=env)
+    require(added.returncode == 0, added.stderr)
+    linked_view = coord_json(["whoami"], cwd=linked, env=env)
+    require(linked_view["coord_root"] == current["coord_root"], "linked checkout joins the shared authority automatically")
+    repeated = coord_json(["work", "ask", item, "--operation", "auto-question", "--note", "Which format?"], cwd=linked, env=env)
+    require(repeated["drop"]["id"] == asked["drop"]["id"] and repeated["duplicate"], "linked question replay stays idempotent")
+    contended = tmp / "auto-contention-fixture"
+    contended.mkdir()
+    primary, left, right, a, b, _, _ = canonical_fixture(contended, base, "canonical-migration")
+    left_store = Path(coord_json(["touch"], cwd=left, env=a)["coord_root"])
+    right_store = Path(coord_json(["touch"], cwd=right, env=b)["coord_root"])
+    before = [(directory / "agents.json").read_bytes() for directory in (left_store, right_store)]
+    refused = run([str(ROOT / "tools/agent-coord"), "work", "sync", "--json"], cwd=primary, env=a)
+    require(refused.returncode == 2 and json.loads(refused.stdout)["reason"] == "migration_required", "contended legacy checkouts require explicit migration")
+    require(before == [(directory / "agents.json").read_bytes() for directory in (left_store, right_store)], "automatic refusal preserves both legacy writers")
+    require(not (primary / ".git/agent-do/coord-project.json").exists(), "contended automatic promotion writes no migration intent")
+    print("  ok: automatic legacy promotion preserves agents, claims and drops; linked worktrees share idempotent work routing", flush=True)
 
 
 def test_canonical_project_and_reservations(tmp: Path, base: dict[str, str]) -> None:
@@ -3510,13 +3565,13 @@ def test_watch() -> None:
                 pass
             require(store.agents_path.read_bytes() == before, "watch never revives departed SELF")
         require(len(reads) > 10, "every sample refreshed canonical item reports")
-        require(store.watch_guidance({"role": "overseer"}) == module["WATCH_GUIDANCE"], "overseer gets law")
+        require("Wake mode: standalone" in store.watch_guidance({"role": "overseer"}), "overseer gets law")
         item["status"] = "in_progress"
         save_board()
-        require(store.watch_guidance({}) == module["WATCH_GUIDANCE"], "active claims surface law")
+        require("Wake mode: standalone" in store.watch_guidance({}), "active claims surface law")
         item["status"] = "done"
         save_board()
-        require(store.watch_guidance({}) is None, "quiet builder needs no Lead law")
+        require("Wake mode: standalone" in store.watch_guidance({}), "quiet builder sees standalone physics")
 
         # The watch-only identity gate refuses before minting a fallback.
         with patch.dict(os.environ, {key: "" for key in THREAD_ENV_KEYS}):
@@ -3589,6 +3644,7 @@ def main() -> int:
         env_base = dict(os.environ)
         env_base["AGENT_DO_HOME"] = str(fake_home)
 
+        test_automatic_shared_storage(tmp_path, env_base)
         test_completed_worker_claim_lifecycle(tmp_path, env_base)
 
         test_canonical_bell_consumption(tmp_path, env_base)

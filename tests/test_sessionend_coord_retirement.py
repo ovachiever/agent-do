@@ -117,7 +117,9 @@ def claim_bound(estate: fx.Estate, worker: fx.Session, title: str) -> tuple[str,
 
 
 def coord_dir(estate: fx.Estate) -> Path:
-    return estate.primary / ".git" / "agent-do" / "coord"
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=estate.primary, text=True).strip()
+    control = (estate.primary / common).resolve() / "agent-do"
+    return control / ("coord-canonical" if (control / "coord-project.json").exists() else "coord")
 
 
 def store_fingerprint(estate: fx.Estate) -> dict[str, str]:
