@@ -38,7 +38,8 @@ class Fixture:
         self.track = self.manna("lead", ["create", "Program", "--type", "track"])["issue"]["id"]
         self.item = self.create("First")
         self.other = self.create("Second")
-        self.project = self.coord("lead", ["project", "migrate", "--operation", "fixture-cutover"])["project"]
+        self.coord("lead", ["touch"])
+        self.project = self.coord("lead", ["project", "inspect"])["project"]
         self.grants = {"version": 2, "grants": []}
         for actor in ["lead", "successor", "worker", "other-worker"]:
             capabilities = ["configure", "review", "accept", "release", "staff", "scope", "pause", "stop", "integrate", "appoint", "transfer"]
@@ -115,7 +116,7 @@ class Fixture:
     def team(self, command, request, actor="lead", **kwargs):
         return self.manna(actor, ["teams", command, "--request", "-"], body=request, **kwargs)
 
-    def plan(self, items=None, operation="plan", surface="holy", mode="team"):
+    def plan(self, items=None, operation="plan", surface="host", mode="team"):
         request = self.request(operation, mode=mode, surface=surface, selections=[{"item": item, "host": "fixture-host",
             "runtime": "codex", "work_order": self.order(item), "paths": [f"src/{item}"]} for item in (items or [self.item, self.other])])
         return self.team("plan", request), request
@@ -132,7 +133,7 @@ class Fixture:
             expected_generation=a["generation"], run_generation=self.view()["runs"][a["run"]]["generation"]))
 
     def install_reader_fixture(self):
-        # A read-only stand-in for Holy's authenticated host journal. Core reads
+        # A read-only stand-in for the authenticated host journal. Core reads
         # it itself; a model cannot pass its own JSON through the observe CLI.
         program = self.base / "host-reader"
         program.write_text("#!/usr/bin/env python3\nimport json,sys,pathlib\nq=json.load(sys.stdin)\np=pathlib.Path(__file__).parent/'observations'/q['assignment_id']\nprint(p.read_text())\n")
@@ -148,7 +149,7 @@ class Fixture:
             "launch_id": a["launch"]["id"], "attempt": a["attempt"], "generation": a["generation"], "host": "fixture-host",
             "state": state, "receipt": "host-observation-1", "binding": None if state != "established" else {
                 "worker": self.principal(actor), "host": "fixture-host", "runtime": "codex", "conversation": "native-" + actor,
-                "incarnation": "runtime-1", "roster_entry": "roster-" + actor, "terminal_route": "holy://terminal/" + actor,
+                "incarnation": "runtime-1", "roster_entry": "roster-" + actor, "terminal_route": "host://terminal/" + actor,
                 "receipt": "launch-receipt-" + a["id"]}, "interruptions": {}}
 
     def observe(self, observation, **kwargs):
@@ -198,6 +199,57 @@ class TeamsTests(unittest.TestCase):
             self.assertTrue(routed, request)
             self.assertTrue(all(d["status"] == ("open" if active else "resolved") for d in routed), routed)
 
+    def test_live_supervision_and_consumer_lease(self):
+        f = self.f
+        f.ready([f.item])
+        f.lead()
+        lead = f.coord("lead", ["status"])["supervision"]
+        self.assertEqual(lead["role"], "Responsible Lead")
+        self.assertEqual(lead["owned_scopes"], ["project"])
+        self.assertEqual(lead["bound_workers"][0]["item"], f.item)
+        self.assertTrue(lead["bound_workers"][0]["wake_eligible"])
+        worker = f.coord("worker", ["status"])["supervision"]
+        self.assertEqual(worker["role"], "Builder")
+        self.assertEqual(worker["assignments"][0]["responsible_lead"], f.principal("lead"))
+        self.assertEqual(worker["wake_wiring"]["mode"], "standalone")
+        host = f.coord("fixture-host-consumer", ["drops", "--wake"])["consumer"]["agent_id"]
+        pushed = f.coord("worker", ["status"])["supervision"]["wake_wiring"]
+        self.assertEqual(pushed["mode"], "host-pushed")
+        self.assertEqual(pushed["consumers"][0]["agent_id"], host)
+        store = Path(f.coord("worker", ["whoami"])["coord_root"])
+        agents = json.loads((store / "agents.json").read_text())
+        agents["agents"][host]["wake_consumer"]["lease_expires_at"] = "2000-01-01T00:00:00Z"
+        (store / "agents.json").write_text(json.dumps(agents))
+        f.coord("fixture-host-consumer", ["touch"])
+        self.assertEqual(f.coord("worker", ["status"])["supervision"]["wake_wiring"]["mode"], "standalone")
+        for verb in ("route", "sync"):
+            f.command("worker", [COORD, "lead", verb], ok=False)
+
+    def test_claimed_builder_and_sibling_supervision(self):
+        f = self.f
+        f.lead()
+        f.manna("worker", ["claim", f.item])
+        worker = f.coord("worker", ["status"])["supervision"]
+        self.assertEqual(worker["role"], "Builder")
+        self.assertEqual(worker["assignments"][0]["item"], f.item)
+        self.assertIsNone(worker["assignments"][0]["assignment_id"])
+        self.assertEqual(worker["assignments"][0]["responsible_lead"], f.principal("lead"))
+        f.manna("lead", ["lead", "apply", "--request", "-"], body={
+            "contract": "manna-responsibility/1", "board_id": f.project["board_id"], "authority_id": f.project["authority_id"],
+            "operation_id": "appoint-sibling", "action": "appoint", "mode": "lead",
+            "principal": f.principal("successor"), "selections": [{"scope": "item:" + f.other, "expected_generation": 0}],
+            "reason": "independent fixture scope", "briefs": []})
+        lead = f.coord("lead", ["status"])["supervision"]
+        self.assertEqual(lead["sibling_lead_count"], 1)
+        self.assertEqual(lead["sibling_leads"][0]["scope"], "item:" + f.other)
+        self.assertEqual(lead["bound_workers"][0]["item"], f.item)
+        human = f.command("worker", [COORD, "status"]).stdout.splitlines()
+        self.assertTrue(human[0].startswith("Wake mode: standalone"))
+        self.assertEqual(human[1], "Role: Builder")
+        self.assertIn(f.item + " (Responsible Lead: lead)", human[2])
+        self.assertEqual(human[3], "Bound Workers: none")
+        self.assertEqual(f.coord("spectator", ["status"])["supervision"]["role"], "Standalone")
+
     def test_track_item_overlap_is_symmetric(self):
         f = self.f
         f.manna("lead", ["handoff", "attach", f.track])
@@ -211,7 +263,7 @@ class TeamsTests(unittest.TestCase):
                     if divergent:
                         selection.update(host="another-host", runtime="claude", paths=["src/another"])
                     refused = f.team("plan", f.request(f"child-{mode}-{divergent}", mode=mode,
-                        surface="holy", selections=[selection]), ok=False)
+                        surface="host", selections=[selection]), ok=False)
                     self.assertIn("assignment_conflict", refused["error"])
         # Reassess releases the child from the frozen set, so it can be staffed
         # separately. Trying to absorb it again must refuse in the other order.
@@ -225,7 +277,7 @@ class TeamsTests(unittest.TestCase):
         reverse = Fixture(self.addCleanup)
         reverse.manna("lead", ["handoff", "attach", reverse.track])
         reverse.plan([reverse.item], mode="item")
-        refused = reverse.team("plan", reverse.request("track-after-child", mode="track", surface="holy",
+        refused = reverse.team("plan", reverse.request("track-after-child", mode="track", surface="host",
             selections=[{"item": reverse.track, "host": "fixture-host", "runtime": "codex",
                 "paths": ["src/track"], "work_order": reverse.order(reverse.track)}]), ok=False)
         self.assertIn("assignment_conflict", refused["error"])
@@ -359,7 +411,7 @@ class TeamsTests(unittest.TestCase):
         f.manna("lead", ["handoff", "attach", f.track])
         decision = f.create("[FIELD CHECK] Human check")
         dream = f.manna("lead", ["create", "Future idea", "--type", "dream", "--track", f.track])["issue"]["id"]
-        refused = f.team("plan", f.request("field-check-alone", mode="item", surface="holy",
+        refused = f.team("plan", f.request("field-check-alone", mode="item", surface="host",
             selections=[{"item": decision, "host": "fixture-host", "runtime": "codex",
                 "paths": ["src/field"], "work_order": f.order(decision)}]), ok=False)
         self.assertEqual(refused["reason"], "invalid_work")
@@ -463,19 +515,19 @@ class TeamsTests(unittest.TestCase):
         f.manna("lead", ["teams", "reconcile"])
         self.assertEqual(next(d for d in f.coord("other-worker", ["drops", "--all"])["drops"] if d["id"] == eligibility["id"])["status"], "resolved")
 
-    def test_holy_receipt_rejects_missing_thread_only_stale_and_untrusted(self):
+    def test_host_receipt_rejects_missing_thread_only_stale_and_untrusted(self):
         f = self.f
         f.plan([f.item])
         a = f.assignment(f.item)
         refused = f.team("bind", f.request("forged", assignment=a["id"], expected_generation=1,
             conversation="task-id", incarnation="one"), actor="worker", ok=False)
-        self.assertIn("holy_binding_missing", refused["error"])
+        self.assertIn("host_binding_missing", refused["error"])
         self.assertIn("host_unavailable", f.manna("lead", ["teams", "observe", a["id"]], ok=False)["error"])
         f.install_reader_fixture()
         f.dispatch(f.item)
         observation = f.observation(f.item)
         observation["binding"]["roster_entry"] = None
-        self.assertIn("holy_binding_missing", f.observe(observation, ok=False)["error"])
+        self.assertIn("host_binding_missing", f.observe(observation, ok=False)["error"])
         observation = f.observation(f.item)
         observation["launch_id"] = "wrong-launch"
         self.assertIn("stale_host_binding", f.observe(observation, ok=False)["error"])
@@ -607,6 +659,9 @@ class TeamsTests(unittest.TestCase):
         f.coord("lead", ["drop", "ack", question["id"]])
         f.lead("successor", 1)
         f.coord("successor", ["work", "sync"])
+        transfers = f.coord("successor", ["drops", "--all"])["drops"]
+        self.assertTrue(any(d["key"].startswith("stand-down:") and d["for_lead"]["principal"] == f.principal("lead") for d in transfers))
+        self.assertTrue(any(d["key"].startswith("catch-up:") and d["for_lead"]["principal"] == f.principal("successor") for d in transfers))
         questions = [d for d in f.coord("successor", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("event_id") == "question:question-one"]
         self.assertEqual(len(questions), 2)
         successor = next(d for d in questions if d["for_work"]["principal"] == f.principal("successor"))
@@ -637,7 +692,7 @@ class TeamsTests(unittest.TestCase):
         correction = next(d for d in f.coord("worker", ["drops", "--all"])["drops"] if (d.get("for_work") or {}).get("action") == "correct")
         self.assertEqual(correction["for_work"]["principal"], f.principal("worker"))
 
-    def test_standalone_teams_binding_needs_no_holy_reader(self):
+    def test_standalone_teams_binding_needs_no_host_reader(self):
         f = self.f
         f.plan([f.item], surface="standalone", mode="item")
         f.dispatch(f.item)
@@ -863,7 +918,7 @@ class TeamsTests(unittest.TestCase):
         from concurrent.futures import ThreadPoolExecutor
         f = self.f
         selection = {"item": f.item, "host": "fixture-host", "runtime": "codex", "work_order": f.order(f.item), "paths": ["src/one"]}
-        left = f.request("left-client", mode="team", surface="holy", selections=[selection])
+        left = f.request("left-client", mode="team", surface="host", selections=[selection])
         right = {**left, "operation_id": "right-client"}
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda req: f.team("plan", req), [left, right]))

@@ -681,25 +681,29 @@ def test_unreadable_answers_degrade_quietly() -> None:
 
 
 def test_watch_guidance_survives_hook_branches() -> None:
-    guidance = runpy.run_path(str(REPO / "tools/agent-coord"))["WATCH_GUIDANCE"]
-    print("Lead watch guardrail:")
-    for interrupts in (INTERRUPTS_NONE, INTERRUPTS_SOME):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=interrupts)
-            (fixtures / "coord-touch.json").write_text(json.dumps({**TOUCH, "watch_guidance": guidance}))
-            proc = run_hook(root, bindir, fixtures, log, "valid")
-            check("Claude keeps the law with or without interrupts", guidance.strip() in context_of(proc), proc.stderr)
-    codex = runpy.run_path(str(REPO / "hooks/codex/agent-do-session-start.py"))
-    for touch, interrupts in ((TOUCH, INTERRUPTS_NONE), (TOUCH, INTERRUPTS_SOME), ({}, INTERRUPTS_NONE)):
-        with patch.dict(codex["coord"].__globals__, coord_reads=lambda *a: ({**touch, "watch_guidance": guidance}, interrupts)):
-            check("Codex keeps the law in every render branch", guidance.strip() in codex["coord"]("agent-do", "/project"))
+    module = runpy.run_path(str(REPO / "tools/agent-coord"))
+    store = object.__new__(module["CoordStore"])
+    print("Host-neutral wake guidance:")
+    for mode in ("standalone", "host-pushed"):
+        store.wake_wiring = lambda: {"mode": mode}
+        guidance = store.watch_guidance({})
+        for interrupts in (INTERRUPTS_NONE, INTERRUPTS_SOME):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=interrupts)
+                (fixtures / "coord-touch.json").write_text(json.dumps({**TOUCH, "watch_guidance": guidance}))
+                proc = run_hook(root, bindir, fixtures, log, "valid")
+                check("Claude keeps " + mode + " with or without interrupts", guidance.strip() in context_of(proc), proc.stderr)
+        codex = runpy.run_path(str(REPO / "hooks/codex/agent-do-session-start.py"))
+        for touch, interrupts in ((TOUCH, INTERRUPTS_NONE), (TOUCH, INTERRUPTS_SOME), ({}, INTERRUPTS_NONE)):
+            with patch.dict(codex["coord"].__globals__, coord_reads=lambda *a: ({**touch, "watch_guidance": guidance}, interrupts)):
+                check("Codex keeps " + mode + " in every render branch", guidance.strip() in codex["coord"]("agent-do", "/project"))
     cursor = CURSOR_HOOK.read_text()
     antigravity = (REPO / "hooks/antigravity/agent_do_antigravity_lifecycle.py").read_text()
     check("Cursor delegates to the shared SessionStart", 'run_canonical_hook(repo, "hooks/claude/agent-do-session-start.sh", payload)' in cursor)
     check("Antigravity delegates to the shared SessionStart", 'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in antigravity)
-    check("law names native push and one-shot fallback", "coord-wake/1" in guidance and "--init-baseline" in guidance and "re-arm" in guidance)
-    check("law forbids timers and worker checkout commands", "Never start schedule/cron timers or foreground" in guidance and "Never execute git/build/test" in guidance)
+    check("host-pushed grammar names questions and returns", "coord work ask" in guidance and "manna submit" in guidance)
+    check("host-pushed requires idle with zero background tasks", "idle with zero background tasks" in guidance)
 
 
 def main() -> int:

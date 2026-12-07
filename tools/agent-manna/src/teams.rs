@@ -19,7 +19,8 @@ pub const HOST_CONTRACT: &str = "manna-host-observation/1";
 pub enum Surface {
     #[default]
     Standalone,
-    Holy,
+    #[serde(alias = "holy")]
+    Host,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +77,32 @@ pub struct Plan {
     pub selections: Vec<Selection>,
 }
 
+impl Plan {
+    fn legacy_host_digest(&self) -> String {
+        // Preserve the original struct field order: receipt hashes predate
+        // the neutral surface spelling. This is read compatibility only.
+        #[derive(Serialize)]
+        struct LegacyPlan<'a> {
+            contract: &'a str,
+            board_id: &'a str,
+            authority_id: &'a str,
+            operation_id: &'a str,
+            mode: &'a Mode,
+            surface: &'a str,
+            selections: &'a [Selection],
+        }
+        lead::digest(&LegacyPlan {
+            contract: &self.contract,
+            board_id: &self.board_id,
+            authority_id: &self.authority_id,
+            operation_id: &self.operation_id,
+            mode: &self.mode,
+            surface: "holy",
+            selections: &self.selections,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Run {
@@ -90,7 +117,7 @@ pub struct Run {
     pub reason: Option<String>,
 }
 
-/// This is an attested reference into Holy's journal, not a copy of its roster.
+/// This is an attested reference into the host's journal, not a copy of its roster.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
@@ -350,7 +377,7 @@ pub struct Operation {
     pub result: Value,
 }
 
-/// The operator pins a local Holy journal reader. No model-supplied receipt or
+/// The operator pins a local host journal reader. No model-supplied receipt or
 /// PATH lookup is accepted. The reader does authentication to the owning host;
 /// core invokes only its read operation with a fixed versioned query on stdin.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -470,7 +497,15 @@ impl TeamState {
         session: &SessionIdentity,
     ) -> Result<Value, String> {
         self.request(&request.board_id, &request.authority_id, &request.contract)?;
-        let digest = lead::digest(request);
+        let mut digest = lead::digest(request);
+        if request.surface == Surface::Host {
+            if let Some(previous) = self.operations.get(&request.operation_id) {
+                let legacy = request.legacy_host_digest();
+                if previous.digest == legacy {
+                    digest = legacy;
+                }
+            }
+        }
         if let Some(result) = self.replay(&request.operation_id, session, &digest)? {
             return Ok(result);
         }
@@ -897,7 +932,7 @@ pub fn valid_binding(a: &Assignment, binding: &Binding) -> Result<(), String> {
     {
         return Err("invalid_host_binding: exact host, runtime, conversation, incarnation and receipt required".into());
     }
-    if a.surface == Surface::Holy
+    if a.surface == Surface::Host
         && [
             binding.roster_entry.as_deref(),
             binding.terminal_route.as_deref(),
@@ -905,7 +940,7 @@ pub fn valid_binding(a: &Assignment, binding: &Binding) -> Result<(), String> {
         .iter()
         .any(|v| v.is_none_or(|v| v.trim().is_empty()))
     {
-        return Err("holy_binding_missing: persistent roster entry and accessible same-conversation terminal required".into());
+        return Err("host_binding_missing: persistent roster entry and accessible same-conversation terminal required".into());
     }
     Ok(())
 }
@@ -981,7 +1016,7 @@ pub fn observe(state: &mut TeamState, observation: &Observation) -> Result<(), S
         let b = observation
             .binding
             .as_ref()
-            .ok_or("holy_binding_missing: established receipt has no binding")?;
+            .ok_or("host_binding_missing: established receipt has no binding")?;
         valid_binding(a, b)?;
         if a.launch.binding.as_ref().is_some_and(|old| old != b) {
             return Err("host_binding_conflict: replacement needs an explicit new attempt".into());
@@ -1310,4 +1345,61 @@ pub fn overview(root: &Path, issues: &[Issue]) -> Value {
         json!({"contract": CONTRACT, "availability": "unavailable", "reason": reason,
         "runs": null, "assignments": null, "read": ["teams", "directory", "--json"]})
     })
+}
+
+#[cfg(test)]
+mod surface_compatibility {
+    use super::*;
+
+    #[test]
+    fn legacy_surface_is_readable_but_writes_host() {
+        let old: Surface = serde_json::from_str("\"holy\"").unwrap();
+        assert_eq!(old, Surface::Host);
+        assert_eq!(serde_json::to_string(&old).unwrap(), "\"host\"");
+        assert_eq!(
+            serde_json::from_str::<Surface>("\"host\"").unwrap(),
+            Surface::Host
+        );
+    }
+
+    #[test]
+    fn legacy_plan_receipt_replays_without_reauthorizing_or_changing_intent() {
+        let actor = SessionIdentity::from_token("fixture", &"x".repeat(32)).unwrap();
+        let other = SessionIdentity::from_token("other", &"y".repeat(32)).unwrap();
+        let mut state = TeamState::new("board", "authority");
+        let mut plan = Plan {
+            contract: CONTRACT.into(),
+            board_id: "board".into(),
+            authority_id: "authority".into(),
+            operation_id: "old-plan".into(),
+            mode: Mode::Team,
+            surface: Surface::Host,
+            selections: vec![],
+        };
+        let receipt = json!({"run": {"id": "existing-run"}});
+        // Receipt from the pre-rename serialized Plan, not the new helper.
+        let legacy_digest = "sha256:3f7df3da1c05f6e2acc11334d98c91e0d409bccfdeac97f15f839e0263adb8f3".to_string();
+        state.record(
+            &plan.operation_id,
+            &actor,
+            legacy_digest.clone(),
+            receipt.clone(),
+        );
+        assert_eq!(
+            state
+                .plan(&plan, &[], &GrantFile::default(), &actor)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(state.operations[&plan.operation_id].digest, legacy_digest);
+        assert!(state
+            .plan(&plan, &[], &GrantFile::default(), &other)
+            .unwrap_err()
+            .starts_with("operation_conflict:"));
+        plan.mode = Mode::Item;
+        assert!(state
+            .plan(&plan, &[], &GrantFile::default(), &actor)
+            .unwrap_err()
+            .starts_with("operation_conflict:"));
+    }
 }

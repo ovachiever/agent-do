@@ -413,7 +413,10 @@ def agent_for(conversation: str) -> str:
 
 def coord_dir(estate: fx.Estate) -> Path:
     git_dir = subprocess.run(["git", "rev-parse", "--git-dir"], cwd=str(estate.primary), text=True, capture_output=True, check=True).stdout.strip()
-    return (estate.primary / git_dir).resolve() / "agent-do" / "coord"
+    common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=str(estate.primary), text=True, capture_output=True, check=True).stdout.strip()
+    control = (estate.primary / common).resolve() / "agent-do"
+    directory = control / "coord-canonical" if (control / "coord-project.json").exists() else (estate.primary / git_dir).resolve() / "agent-do" / "coord"
+    return directory
 
 
 def record(estate: fx.Estate, agent_id: str) -> dict:

@@ -16,11 +16,18 @@ sys.path.insert(0, str(ROOT / "lib"))
 TEST_HOME = tempfile.TemporaryDirectory()
 TEST_AGENT_DO_HOME = Path(TEST_HOME.name)
 
-# This file simulates multi-session coord scenarios via CODEX_THREAD_ID
+# This file simulates multi-session coord scenarios via hook payload
 # fixtures; a real session's pinned identity would collapse them into one
 # writer (env dicts here are os.environ copies, including raw subprocess
 # calls that bypass run()). Scrub once at module level.
-os.environ.pop("AGENT_DO_COORD_SESSION", None)
+for variable in json.loads((ROOT / "lib/launch-identity.json").read_text())["clear"]:
+    os.environ.pop(variable["name"], None)
+os.environ["AGENT_DO_HOME"] = str(TEST_AGENT_DO_HOME)
+os.environ["AGENT_DO_COORD_PID"] = str(os.getpid())
+os.environ["AGENT_DO_COORD_PID_START"] = subprocess.check_output(
+    ["ps", "-p", str(os.getpid()), "-o", "lstart="], text=True
+).strip()
+os.environ["PATH"] = str(ROOT) + os.pathsep + os.environ.get("PATH", "")
 
 from registry import load_registry, match_prompt_tools, find_raw_cli_equivalent  # noqa: E402
 
@@ -353,11 +360,11 @@ def main() -> int:
         env["AGENT_DO_HOME"] = str(project / ".agent-do-home")
 
         first_env = dict(env)
-        first_env["CODEX_THREAD_ID"] = "alpha-123"
+        first_env.update(CLAUDE_SESSION_ID="alpha-123", AGENT_DO_COORD_SESSION="alpha-123")
         first_hook = run(
             "bash",
             "hooks/claude/agent-do-session-start.sh",
-            input_text=json.dumps({"cwd": str(project)}),
+            input_text=json.dumps({"cwd": str(project), "session_id": "alpha-123"}),
             env=first_env,
         )
         require(first_hook.returncode == 0, f"first coord session hook failed: {first_hook.stderr}")
@@ -367,11 +374,11 @@ def main() -> int:
         require("Coord Focus Reminder" not in first_additional, f"unexpected coord focus reminder for first session: {first_additional}")
 
         second_env = dict(env)
-        second_env["CODEX_THREAD_ID"] = "beta-456"
+        second_env.update(CLAUDE_SESSION_ID="beta-456", AGENT_DO_COORD_SESSION="beta-456")
         second_hook = run(
             "bash",
             "hooks/claude/agent-do-session-start.sh",
-            input_text=json.dumps({"cwd": str(project)}),
+            input_text=json.dumps({"cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(second_hook.returncode == 0, f"second coord session hook failed: {second_hook.stderr}")
@@ -383,7 +390,7 @@ def main() -> int:
         quiet_prompt = run(
             "python3",
             "hooks/claude/agent-do-prompt-router.py",
-            input_text=json.dumps({"prompt": "could you tell me whether agent-do suggest uses an AI model?", "cwd": str(project)}),
+            input_text=json.dumps({"prompt": "could you tell me whether agent-do suggest uses an AI model?", "cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(quiet_prompt.returncode == 0, f"quiet coord prompt-router failed: {quiet_prompt.stderr}")
@@ -392,7 +399,7 @@ def main() -> int:
         work_prompt = run(
             "python3",
             "hooks/claude/agent-do-prompt-router.py",
-            input_text=json.dumps({"prompt": "fix the render config in this repo", "cwd": str(project)}),
+            input_text=json.dumps({"prompt": "fix the render config in this repo", "cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(work_prompt.returncode == 0, f"work coord prompt-router failed: {work_prompt.stderr}")
@@ -405,7 +412,7 @@ def main() -> int:
         docs_prompt = run(
             "python3",
             "hooks/claude/agent-do-prompt-router.py",
-            input_text=json.dumps({"prompt": "update docs, clean repo, update readme, do the thang and THEN push", "cwd": str(project)}),
+            input_text=json.dumps({"prompt": "update docs, clean repo, update readme, do the thang and THEN push", "cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(docs_prompt.returncode == 0, f"docs prompt-router failed: {docs_prompt.stderr}")
@@ -443,7 +450,7 @@ def main() -> int:
         overlap_hook = run(
             "bash",
             "hooks/claude/agent-do-session-start.sh",
-            input_text=json.dumps({"cwd": str(project)}),
+            input_text=json.dumps({"cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(overlap_hook.returncode == 0, f"overlap coord session hook failed: {overlap_hook.stderr}")
@@ -455,7 +462,7 @@ def main() -> int:
         coord_prompt = run(
             "python3",
             "hooks/claude/agent-do-prompt-router.py",
-            input_text=json.dumps({"prompt": "please review the other agent's work so we do not conflict", "cwd": str(project)}),
+            input_text=json.dumps({"prompt": "please review the other agent's work so we do not conflict", "cwd": str(project), "session_id": "beta-456"}),
             env=second_env,
         )
         require(coord_prompt.returncode == 0, f"coord prompt-router failed: {coord_prompt.stderr}")

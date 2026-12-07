@@ -165,8 +165,14 @@ def coord_agent(session_id: str) -> str:
     return "session-" + "".join(c for c in session_id if c.isalnum())[:COORD_SESSION_ID_CHARS]
 
 
+def coord_dir(estate: fx.Estate) -> Path:
+    common = subprocess.check_output(["git", "rev-parse", "--git-common-dir"], cwd=estate.primary, text=True).strip()
+    control = (estate.primary / common).resolve() / "agent-do"
+    return control / ("coord-canonical" if (control / "coord-project.json").exists() else "coord")
+
+
 def records(estate: fx.Estate) -> dict[str, dict]:
-    store = estate.primary / ".git" / "agent-do" / "coord" / "agents.json"
+    store = coord_dir(estate) / "agents.json"
     if not store.is_file():
         return {}
     payload = json.loads(store.read_text(encoding="utf-8"))
@@ -679,7 +685,7 @@ def test_pulse_does_not_bind_an_inherited_proof(root: Path, base: dict[str, str]
                     AGENT_DO_COORD_PID=str(launcher.anchor.pid), AGENT_DO_COORD_PID_START=fx.lstart(launcher.anchor.pid)))
 
     def pulse(event: str) -> dict:
-        pulse_file = estate.primary / ".git/agent-do/coord/pulse.json"
+        pulse_file = coord_dir(estate) / "pulse.json"
         old_count = 0
         if pulse_file.is_file():
             existing = json.loads(pulse_file.read_text())
@@ -727,7 +733,7 @@ def test_pulse_does_not_bind_an_inherited_proof(root: Path, base: dict[str, str]
     record = pulse("UserPromptSubmit")
     want = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, **pin))
     check("pinned pulse: preserves valid explicit proof", (record.get("manna") or {}).get("proof") == want["proof"], repr(record.get("manna")))
-    pulse_file = estate.primary / ".git/agent-do/coord/pulse.json"
+    pulse_file = coord_dir(estate) / "pulse.json"
     prior = pulse_file.read_bytes()
     for value in (None, " ", 42):
         proc = child.run(["bash", str(PULSE)], cwd=estate.primary, env=child.launch_env,

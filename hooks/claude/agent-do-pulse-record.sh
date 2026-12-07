@@ -19,7 +19,11 @@ cd "$CWD" 2>/dev/null || exit 0
 # Only projects that already use coord get pulse rows (same restraint as the
 # SessionEnd coord-stop hook). Global-fallback stores stay untouched.
 GIT_DIR=$(git rev-parse --git-dir 2>/dev/null || true)
-[ -n "$GIT_DIR" ] && [ -d "$GIT_DIR/agent-do/coord" ] || exit 0
+GIT_COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if ! { [ -n "$GIT_DIR" ] && [ -d "$GIT_DIR/agent-do/coord" ]; } &&
+   ! { [ -n "$GIT_COMMON_DIR" ] && [ -f "$GIT_COMMON_DIR/agent-do/coord-project.json" ] && [ -d "$GIT_COMMON_DIR/agent-do/coord-canonical" ]; }; then
+    exit 0
+fi
 
 # Resolve agent-do (same chain as agent-do-coord-stop.sh, condensed).
 AGENT_DO=""

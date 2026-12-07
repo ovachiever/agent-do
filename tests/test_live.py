@@ -89,6 +89,7 @@ def main() -> int:
 
         env = os.environ.copy()
         env["AGENT_DO_HOME"] = str(fake_home)
+        env["HOME"] = str(fake_home)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
         previous_home = os.environ.get("AGENT_DO_HOME")
         os.environ["AGENT_DO_HOME"] = str(fake_home)

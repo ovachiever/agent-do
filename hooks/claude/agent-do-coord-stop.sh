@@ -40,7 +40,9 @@ bounded_run() {
 
 # --- Coord retirement: only in projects that already use coord ---
 GIT_DIR=$(git rev-parse --git-dir 2>/dev/null || true)
-if [ -n "$GIT_DIR" ] && [ -d "$GIT_DIR/agent-do/coord" ]; then
+GIT_COMMON_DIR=$(git rev-parse --git-common-dir 2>/dev/null || true)
+if { [ -n "$GIT_DIR" ] && [ -d "$GIT_DIR/agent-do/coord" ]; } ||
+   { [ -n "$GIT_COMMON_DIR" ] && [ -f "$GIT_COMMON_DIR/agent-do/coord-project.json" ] && [ -d "$GIT_COMMON_DIR/agent-do/coord-canonical" ]; }; then
     # Retire the same identity the session used (session-start pinned it via
     # AGENT_DO_COORD_SESSION in CLAUDE_ENV_FILE from the same session_id).
     [ -n "$SESSION_ID" ] && export AGENT_DO_COORD_SESSION="$SESSION_ID"

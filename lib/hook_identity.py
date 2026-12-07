@@ -88,10 +88,17 @@ def identity_notice(payload: dict, env: dict[str, str], runtime: str) -> str:
     if not isinstance(cwd, str) or not cwd:
         return ""
     try:
-        git = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
-                             cwd=cwd, text=True, capture_output=True, timeout=2, check=True)
-        common = Path(git.stdout.strip())
-        store = json.loads((common / "agent-do/coord/agents.json").read_text())
+        # Use the same read-only authority validation and storage selection as
+        # Coord. A promoted legacy directory is a fence, not a record store.
+        coord = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/agent-coord"))
+        try:
+            paths = coord["resolve_project_paths"](Path(cwd))
+        except coord["CoordinationRefused"]:
+            return ""
+        if not paths.get("common_dir"):
+            return ""
+        common = Path(paths["common_dir"])
+        store = json.loads((Path(paths["coord_root"]) / "agents.json").read_text())
         record = store.get("agents", store).get("session-" + re.sub(r"[^A-Za-z0-9]", "", own)[:12], {})
         # The complete native id must agree, not only the shortened key.
         if record.get("session") != own or (record.get("manna") or {}).get("session") != inherited:

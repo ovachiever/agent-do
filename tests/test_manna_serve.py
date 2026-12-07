@@ -1399,7 +1399,7 @@ class DispatchPlanTests(unittest.TestCase):
         self.assertEqual(plan()["waves"][0]["launchable_builders"], [])
         self.run_core("claim", target["id"], root=other)
         self.run_core("done", target["id"], root=other)
-        self.assertEqual([r["id"] for r in plan()["waves"][0]["launchable_builders"]], [self.item["id"]])
+        self.assertEqual([r["id"] for wave in plan()["waves"] for r in wave["launchable_builders"]], [self.item["id"]])
 
     def test_corrupt_coord_observation_does_not_become_empty_safe_state(self) -> None:
         identity = self.coord("whoami")

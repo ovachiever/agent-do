@@ -262,7 +262,15 @@ pub fn cmd_lead(command: LeadCommands) -> ! {
             };
             let result = board.with_board_lock(|| {
                 let issues = board.load_issues()?;
-                let view = lead::directory(&crate::board_root(), &issues, None, None);
+                let mut view = lead::directory(&crate::board_root(), &issues, None, None);
+                if view["source"] == "available" {
+                    for issue in &issues {
+                        view["work"][&issue.id]["claim"] = json!({
+                            "session": issue.claimed_by, "proof": issue.claim_token_hash,
+                            "status": issue.status
+                        });
+                    }
+                }
                 if let Some(id) = id {
                     if !issues.iter().any(|i| i.id == id) { return Err(MannaError::IssueNotFound(id.into())); }
                     Ok(json!({"responsibility": view["work"][id], "contract": lead::CONTRACT,
@@ -387,8 +395,6 @@ where
 }
 
 pub(super) fn catch_up() -> Value {
-    let mut result = coord_read(&["lead", "sync", "--json"]).unwrap_or_else(|reason|
-        json!({"source": "pending", "reason": reason, "next": "agent-do coord lead sync --json"}));
-    result["work"] = super::teams_cli::catch_up();
-    result
+    coord_read(&["work", "sync", "--json"]).unwrap_or_else(|reason|
+        json!({"source": "pending", "reason": reason, "next": "agent-do coord work sync --json"}))
 }
