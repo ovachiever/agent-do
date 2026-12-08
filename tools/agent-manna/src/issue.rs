@@ -284,15 +284,27 @@ impl Issue {
     /// Claim this issue for a session
     ///
     /// # Arguments
-    /// * `session_id` - Session identifier claiming the issue
+    /// * `session` - Authenticated session identity claiming the issue
     ///
     /// # Returns
-    /// Result indicating success or error if already claimed
+    /// Result indicating success (including idempotent re-claim by the exact
+    /// authenticated owner) or error if claimed by another actor or not open
     pub fn claim(&mut self, session: &SessionIdentity) -> Result<(), String> {
         // The gate lives on the model so no caller can claim a dream, whatever
         // path it arrives by. The CLI checks first to exit 2 with the same text.
         if self.issue_type == IssueType::Dream {
             return Err(dream_claim_refusal(&self.id));
+        }
+
+        if self.status == IssueStatus::InProgress
+            && self.claimed_by.as_deref() == Some(session.id())
+            && self
+                .claim_token_hash
+                .as_deref()
+                .is_some_and(|expected| constant_time_eq(expected, session.token_hash()))
+            && self.require_owner(session).is_ok()
+        {
+            return Ok(());
         }
 
         if self.status != IssueStatus::Open {
@@ -777,7 +789,107 @@ mod tests {
         issue.claim(&session("ses_123")).unwrap();
         let result = issue.claim(&session("ses_456"));
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("must be 'open'"));
+        assert_eq!(
+            result.unwrap_err(),
+            "Cannot claim issue with status 'in_progress', must be 'open'"
+        );
+    }
+
+    #[test]
+    fn test_claim_idempotent_for_exact_owner_preserves_timestamps() {
+        let mut issue = Issue::new("mn-abc123".to_string(), "Test".to_string()).unwrap();
+        let owner = session("ses_123");
+        issue.claim(&owner).unwrap();
+
+        let past = DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        issue.claimed_at = Some(past);
+        issue.updated_at = past;
+        let before = issue.clone();
+
+        issue.claim(&owner).unwrap();
+        assert_eq!(issue.status, IssueStatus::InProgress);
+        assert_eq!(issue.claimed_by.as_deref(), Some("ses_123"));
+        assert_eq!(issue.claimed_at, Some(past));
+        assert_eq!(issue.updated_at, past);
+        assert_eq!(issue, before);
+    }
+
+    #[test]
+    fn test_claim_rejects_same_session_id_with_wrong_token() {
+        let mut issue = Issue::new("mn-abc123".to_string(), "Test".to_string()).unwrap();
+        let owner = SessionIdentity::from_token(
+            "ses_123",
+            "owner-secret-0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let impersonator = SessionIdentity::from_token(
+            "ses_123",
+            "wrong-secret-0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        issue.claim(&owner).unwrap();
+        let before = issue.clone();
+
+        let err = issue.claim(&impersonator).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot claim issue with status 'in_progress', must be 'open'"
+        );
+        assert_eq!(issue, before);
+    }
+
+    #[test]
+    fn test_claim_rejects_operator_over_foreign_claim_but_allows_own_idempotent_claim() {
+        let mut issue = Issue::new("mn-abc123".to_string(), "Test".to_string()).unwrap();
+        let worker = session("ses_worker");
+        let operator = session("operator-erik").into_operator();
+        issue.claim(&worker).unwrap();
+        let before = issue.clone();
+
+        let err = issue.claim(&operator).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot claim issue with status 'in_progress', must be 'open'"
+        );
+        assert_eq!(issue, before);
+
+        let mut operator_issue =
+            Issue::new("mn-abc124".to_string(), "Operator item".to_string()).unwrap();
+        operator_issue.claim(&operator).unwrap();
+        let operator_before = operator_issue.clone();
+        operator_issue.claim(&operator).unwrap();
+        assert_eq!(operator_issue, operator_before);
+    }
+
+    #[test]
+    fn test_claim_rejects_done_and_blocked_even_for_prior_owner() {
+        let owner = session("ses_123");
+
+        let mut blocked = Issue::new("mn-abc123".to_string(), "Blocked".to_string()).unwrap();
+        blocked.claim(&owner).unwrap();
+        blocked.add_blocker("mn-def456".to_string());
+        assert_eq!(blocked.status, IssueStatus::Blocked);
+        let before_blocked = blocked.clone();
+        let err = blocked.claim(&owner).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot claim issue with status 'blocked', must be 'open'"
+        );
+        assert_eq!(blocked, before_blocked);
+
+        let mut done = Issue::new("mn-abc125".to_string(), "Done".to_string()).unwrap();
+        done.claim(&owner).unwrap();
+        done.complete(&owner).unwrap();
+        assert_eq!(done.status, IssueStatus::Done);
+        let before_done = done.clone();
+        let err = done.claim(&owner).unwrap_err();
+        assert_eq!(
+            err,
+            "Cannot claim issue with status 'done', must be 'open'"
+        );
+        assert_eq!(done, before_done);
     }
 
     #[test]
