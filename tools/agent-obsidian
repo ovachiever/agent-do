@@ -72,6 +72,17 @@ TASKS & METADATA
                              Vault graph and hygiene queries
   audit [--scope folder]     Persist vault-health findings to ledger
 
+CANVAS (JSON Canvas 1.0)
+  canvas list|read|validate  List, inspect, or schema-validate .canvas boards
+  canvas build <name> --spec <yaml|json|->
+                             Auto-layout semantic groups/cards/edges into .canvas
+  canvas from-mermaid <name> [--input <mmd|->]
+                             Convert a Mermaid flowchart into an auto-laid-out .canvas
+  canvas add-group|add-node|connect|relayout
+                             Incrementally edit or repack an existing .canvas board
+  canvas export <name> [--format html|svg|md] [--out <path>]
+                             Export standalone interactive pan/zoom HTML, SVG, or Markdown
+
 SAVE
   save --content <text>      Save content with conventions frontmatter
   save-group <hub> --child name:body
@@ -1302,6 +1313,7 @@ main() {
         move)                 _run_local_required move "$@" ;;
         delete)               _run_local_required delete "$@" ;;
         graph)                _run_local_required graph "$@" ;;
+        canvas)               _run_local_required canvas "$@" ;;
         templates)            _run_local_required templates "$@" ;;
         audit)                _run_local_required audit "$@" ;;
         eval)                 cmd_eval "$@" ;;

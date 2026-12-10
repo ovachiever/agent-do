@@ -34,10 +34,13 @@ except ModuleNotFoundError:  # pragma: no cover
     yaml = None
 
 try:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
     from ai_router import call_json_model  # type: ignore
 except Exception:  # pragma: no cover
     call_json_model = None
+
+import canvas as canvas_mod  # noqa: E402
 
 
 NO_LOCAL_VAULT = 3
@@ -45,6 +48,7 @@ NEEDS_CLARIFICATION = 2
 AGENT_DIR = ".agent-do"
 OBSIDIAN_DIR = ".obsidian"
 NOTE_SUFFIX = ".md"
+CANVAS_SUFFIX = ".canvas"
 EXCLUDED_DIRS = {
     ".git",
     ".hg",
@@ -521,6 +525,7 @@ def scan_diagnostics() -> dict[str, Any]:
         "directories_seen": 0,
         "files_seen": 0,
         "markdown_files": 0,
+        "canvas_files": 0,
         "non_markdown_files": 0,
         "excluded_dirs": [],
         "walk_errors": [],
@@ -617,7 +622,20 @@ def note_files(vault: Path, diagnostics: dict[str, Any] | None = None) -> Iterab
                     diagnostics["markdown_files"] += 1
                 yield root_path / name
             elif diagnostics is not None:
+                if name.endswith(CANVAS_SUFFIX):
+                    diagnostics["canvas_files"] = int(diagnostics.get("canvas_files", 0)) + 1
                 diagnostics["non_markdown_files"] += 1
+
+
+def canvas_files(vault: Path) -> list[Path]:
+    found: list[Path] = []
+    for root, dirs, files in os.walk(vault):
+        dirs[:] = [d for d in dirs if d not in EXCLUDED_DIRS and not d.startswith(".")]
+        root_path = Path(root)
+        for name in sorted(files):
+            if name.endswith(CANVAS_SUFFIX):
+                found.append(root_path / name)
+    return sorted(found)
 
 
 def stat_payload(path: Path) -> dict[str, Any]:
@@ -896,6 +914,17 @@ def init_db(conn: sqlite3.Connection) -> None:
           key TEXT PRIMARY KEY,
           value TEXT
         );
+        CREATE TABLE IF NOT EXISTS canvases (
+          path TEXT PRIMARY KEY,
+          title TEXT,
+          folder TEXT,
+          mtime_ns INTEGER,
+          size INTEGER,
+          node_count INTEGER,
+          edge_count INTEGER,
+          group_count INTEGER,
+          summary_text TEXT
+        );
         CREATE INDEX IF NOT EXISTS notes_mtime ON notes (mtime_ns);
         CREATE INDEX IF NOT EXISTS notes_folder ON notes (folder);
         CREATE INDEX IF NOT EXISTS notes_scope ON notes (scope);
@@ -926,17 +955,22 @@ def note_name_maps_from_paths(paths: Iterable[Path], vault: Path) -> dict[str, s
         stem = path.stem
         mapping.setdefault(stem.lower(), rp)
         mapping.setdefault(rp.lower(), rp)
-        mapping.setdefault(rp[:-3].lower(), rp)
+        if path.suffix:
+            mapping.setdefault(rp[: -len(path.suffix)].lower(), rp)
     return mapping
 
 
 def note_name_maps(vault: Path) -> dict[str, str]:
-    return note_name_maps_from_paths(note_files(vault), vault)
+    return note_name_maps_from_paths([*note_files(vault), *canvas_files(vault)], vault)
 
 
 def resolve_link(target: str, maps: dict[str, str]) -> str:
-    key = target.strip().removesuffix(NOTE_SUFFIX).lower()
-    return maps.get(key) or maps.get((target + NOTE_SUFFIX).lower()) or ""
+    cleaned = target.strip().replace("\\", "/")
+    lower = cleaned.lower()
+    if lower in maps:
+        return maps[lower]
+    key = cleaned.removesuffix(NOTE_SUFFIX).lower()
+    return maps.get(key) or maps.get((cleaned + NOTE_SUFFIX).lower()) or maps.get((cleaned + CANVAS_SUFFIX).lower()) or ""
 
 
 def parse_note(path: Path, vault: Path, maps: dict[str, str] | None = None) -> dict[str, Any]:
@@ -1191,21 +1225,66 @@ def upsert_note(conn: sqlite3.Connection, note: dict[str, Any], *, delete_existi
         )
 
 
+def delete_canvas_rows(conn: sqlite3.Connection, path: str) -> None:
+    conn.execute("DELETE FROM canvases WHERE path = ?", (path,))
+    conn.execute("DELETE FROM links WHERE src_path = ?", (path,))
+
+
+def upsert_canvas(conn: sqlite3.Connection, path: Path, vault: Path, maps: dict[str, str]) -> None:
+    rp = relpath(path, vault)
+    delete_canvas_rows(conn, rp)
+    st = path.stat()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            data = {"nodes": [], "edges": []}
+    except json.JSONDecodeError:
+        data = {"nodes": [], "edges": []}
+
+    nodes = [n for n in (data.get("nodes") or []) if isinstance(n, dict)]
+    edges = [e for e in (data.get("edges") or []) if isinstance(e, dict)]
+    groups = [n for n in nodes if n.get("type") == "group"]
+    folder = str(Path(rp).parent) if str(Path(rp).parent) != "." else ""
+    group_labels = [str(g.get("label")) for g in groups if g.get("label")]
+    summary_text = ", ".join(group_labels[:8])
+
+    conn.execute(
+        """
+        INSERT INTO canvases(path,title,folder,mtime_ns,size,node_count,edge_count,group_count,summary_text)
+        VALUES(?,?,?,?,?,?,?,?,?)
+        """,
+        (rp, path.stem, folder, st.st_mtime_ns, st.st_size, len(nodes), len(edges), len(groups), summary_text),
+    )
+    for target in canvas_mod.extract_canvas_links(data):
+        resolved = resolve_link(target, maps)
+        if not resolved and (vault / target).exists():
+            resolved = target
+        conn.execute(
+            "INSERT OR IGNORE INTO links(src_path,target_name,resolved_path) VALUES(?,?,?)",
+            (rp, target, resolved),
+        )
+
+
 def refresh(rt: Runtime, *, full: bool = False, verbose: bool = False) -> dict[str, Any]:
     diagnostics = scan_diagnostics()
     paths = list(note_files(rt.vault, diagnostics=diagnostics))
     raise_walk_errors(rt.vault, diagnostics)
-    maps = note_name_maps_from_paths(paths, rt.vault)
+    c_paths = canvas_files(rt.vault)
+    maps = note_name_maps_from_paths([*paths, *c_paths], rt.vault)
     parsed = 0
     deleted = 0
     started = time.time()
     with connect(rt) as conn:
         if full:
-            for table in ("notes", "notes_fts", "tags", "links", "tasks", "chunks", "chunks_fts", "embeddings"):
+            for table in ("notes", "notes_fts", "tags", "links", "tasks", "chunks", "chunks_fts", "embeddings", "canvases"):
                 conn.execute(f"DELETE FROM {table}")
         indexed = {
             row["path"]: (int(row["mtime_ns"]), int(row["size"]))
             for row in conn.execute("SELECT path,mtime_ns,size FROM notes")
+        }
+        indexed_canvases = {
+            row["path"]: (int(row["mtime_ns"]), int(row["size"]))
+            for row in conn.execute("SELECT path,mtime_ns,size FROM canvases")
         }
         seen: set[str] = set()
         for path in paths:
@@ -1219,6 +1298,18 @@ def refresh(rt: Runtime, *, full: bool = False, verbose: bool = False) -> dict[s
         for rp in sorted(set(indexed) - seen):
             delete_index_rows(conn, rp)
             deleted += 1
+
+        seen_canvases: set[str] = set()
+        for cpath in c_paths:
+            crp = relpath(cpath, rt.vault)
+            seen_canvases.add(crp)
+            cst = cpath.stat()
+            if not full and indexed_canvases.get(crp) == (cst.st_mtime_ns, cst.st_size):
+                continue
+            upsert_canvas(conn, cpath, rt.vault, maps)
+        for crp in sorted(set(indexed_canvases) - seen_canvases):
+            delete_canvas_rows(conn, crp)
+
         conn.execute("INSERT OR REPLACE INTO state(key,value) VALUES('last_refresh',?)", (utc_now(),))
         conn.commit()
         counts = index_counts(conn)
@@ -1248,6 +1339,7 @@ def index_counts(conn: sqlite3.Connection) -> dict[str, Any]:
     last = conn.execute("SELECT value FROM state WHERE key='last_refresh'").fetchone()
     return {
         "note_count": count("SELECT COUNT(*) FROM notes"),
+        "canvas_count": count("SELECT COUNT(*) FROM canvases"),
         "tag_count": count("SELECT COUNT(DISTINCT tag) FROM tags"),
         "task_count": count("SELECT COUNT(*) FROM tasks"),
         "link_count": count("SELECT COUNT(*) FROM links"),
@@ -2011,11 +2103,29 @@ def cmd_backlinks(rt: Runtime, args: argparse.Namespace) -> int:
         rows = [
             row_to_note(r)
             for r in conn.execute(
-                "SELECT n.* FROM links l JOIN notes n ON n.path=l.src_path WHERE l.resolved_path=? ORDER BY n.path",
+                "SELECT n.* FROM notes n WHERE n.path IN (SELECT src_path FROM links WHERE resolved_path=?) ORDER BY n.path",
                 (note_path,),
             )
         ]
-    emit({"success": True, "target": note_path, "count": len(rows), "backlinks": rows}, rt.json_mode)
+        canvas_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT c.path,c.title,c.folder,c.node_count,c.edge_count,c.group_count,c.summary_text "
+                "FROM canvases c WHERE c.path IN (SELECT src_path FROM links WHERE resolved_path=?) ORDER BY c.path",
+                (note_path,),
+            )
+        ]
+    emit(
+        {
+            "success": True,
+            "target": note_path,
+            "count": len(rows),
+            "backlinks": rows,
+            "canvas_count": len(canvas_rows),
+            "canvas_backlinks": canvas_rows,
+        },
+        rt.json_mode,
+    )
     return 0
 
 
@@ -3045,6 +3155,224 @@ def cmd_delete(rt: Runtime, args: argparse.Namespace) -> int:
     return 0
 
 
+def resolve_canvas_path(rt: Runtime, name: str, *, must_exist: bool = True) -> Path:
+    rel = canvas_mod.normalize_canvas_relpath(name)
+    direct = (rt.vault / rel).resolve()
+    try:
+        in_vault = direct.is_relative_to(rt.vault.resolve())
+    except ValueError:
+        in_vault = False
+    if not in_vault:
+        raise AgentObsidianError(f"canvas path escapes vault: {name}", code=2)
+    if direct.exists() or not must_exist:
+        return direct
+    # Fallback stem search across vault .canvas files
+    stem_lower = Path(rel).stem.lower()
+    matches = [p for p in canvas_files(rt.vault) if p.stem.lower() == stem_lower]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise AgentObsidianError(
+            f"ambiguous canvas name {name!r}",
+            code=NEEDS_CLARIFICATION,
+            candidates=[relpath(m, rt.vault) for m in matches],
+        )
+    raise AgentObsidianError(f"canvas not found: {rel}", code=1)
+
+
+def _write_canvas_atomic(rt: Runtime, target_path: Path, data: dict[str, Any]) -> str:
+    canonical = canvas_mod.canonicalize_canvas(data)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(canonical, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp_path.replace(target_path)
+    refresh(rt, full=False)
+    return relpath(target_path, rt.vault)
+
+
+def cmd_canvas(rt: Runtime, args: argparse.Namespace) -> int:
+    try:
+        subcmd = args.canvas_cmd
+        if subcmd == "list":
+            ensure_fresh(rt)
+            with connect(rt) as conn:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT path,title,folder,node_count,edge_count,group_count,summary_text,size FROM canvases ORDER BY path"
+                    )
+                ]
+            emit({"success": True, "count": len(rows), "canvases": rows}, rt.json_mode)
+            return 0
+
+        if subcmd == "read":
+            cpath = resolve_canvas_path(rt, args.name, must_exist=True)
+            data = canvas_mod.load_canvas_file(cpath)
+            summary = canvas_mod.summarize_canvas(data, path=relpath(cpath, rt.vault), vault_root=rt.vault)
+            emit({"success": True, "canvas": summary}, rt.json_mode)
+            return 0
+
+        if subcmd == "validate":
+            targets = [resolve_canvas_path(rt, args.name, must_exist=True)] if getattr(args, "name", None) else canvas_files(rt.vault)
+            results = []
+            all_valid = True
+            for cpath in targets:
+                data = canvas_mod.load_canvas_file(cpath)
+                res = canvas_mod.validate_canvas_data(data, vault_root=rt.vault)
+                res["path"] = relpath(cpath, rt.vault)
+                if not res["valid"]:
+                    all_valid = False
+                results.append(res)
+            emit({"success": all_valid, "valid": all_valid, "count": len(results), "results": results}, rt.json_mode)
+            return 0 if all_valid else 1
+
+        if subcmd == "build":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=False)
+            if cpath.exists() and not args.overwrite:
+                raise AgentObsidianError(f"canvas already exists (use --overwrite): {relpath(cpath, rt.vault)}", code=1)
+            raw_spec = sys.stdin.read() if args.spec == "-" else Path(args.spec).expanduser().read_text(encoding="utf-8")
+            spec = canvas_mod.load_spec_text(raw_spec)
+            compiled = canvas_mod.compile_spec(spec)
+            validation = canvas_mod.validate_canvas_data(compiled, vault_root=rt.vault)
+            if not validation["valid"]:
+                raise AgentObsidianError("compiled canvas failed validation", code=1, errors=validation["errors"])
+            rp = _write_canvas_atomic(rt, cpath, compiled)
+            emit(
+                {
+                    "success": True,
+                    "path": rp,
+                    "absolute_path": str(cpath),
+                    "stats": validation["stats"],
+                    "warnings": validation["warnings"],
+                },
+                rt.json_mode,
+            )
+            return 0
+
+        if subcmd == "from-mermaid":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=False)
+            if cpath.exists() and not args.overwrite:
+                raise AgentObsidianError(f"canvas already exists (use --overwrite): {relpath(cpath, rt.vault)}", code=1)
+            src = args.input or "-"
+            mmd_text = sys.stdin.read() if src == "-" else Path(src).expanduser().read_text(encoding="utf-8")
+            spec = canvas_mod.mermaid_to_spec(mmd_text)
+            compiled = canvas_mod.compile_spec(spec)
+            validation = canvas_mod.validate_canvas_data(compiled, vault_root=rt.vault)
+            rp = _write_canvas_atomic(rt, cpath, compiled)
+            emit({"success": True, "path": rp, "stats": validation["stats"]}, rt.json_mode)
+            return 0
+
+        if subcmd == "add-group":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=False)
+            data = canvas_mod.load_canvas_file(cpath) if cpath.exists() else {"nodes": [], "edges": []}
+            updated, grp = canvas_mod.add_group_to_canvas(
+                data,
+                label=args.label,
+                group_id=args.id,
+                color=args.color,
+                x=args.x,
+                y=args.y,
+                width=args.width or 560,
+                height=args.height or 360,
+            )
+            rp = _write_canvas_atomic(rt, cpath, updated)
+            emit({"success": True, "path": rp, "group": grp}, rt.json_mode)
+            return 0
+
+        if subcmd == "add-node":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=False)
+            data = canvas_mod.load_canvas_file(cpath) if cpath.exists() else {"nodes": [], "edges": []}
+            ntype = args.type or ("file" if args.file else "link" if args.url else "text")
+            updated, node = canvas_mod.add_node_to_canvas(
+                data,
+                node_type=ntype,
+                node_id=args.id,
+                text=args.text,
+                file_path=args.file,
+                subpath=args.subpath,
+                url=args.url,
+                group_id=args.group,
+                color=args.color,
+                x=args.x,
+                y=args.y,
+                width=args.width,
+                height=args.height,
+            )
+            rp = _write_canvas_atomic(rt, cpath, updated)
+            emit({"success": True, "path": rp, "node": node}, rt.json_mode)
+            return 0
+
+        if subcmd == "connect":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=True)
+            data = canvas_mod.load_canvas_file(cpath)
+            updated, edge = canvas_mod.connect_nodes_in_canvas(
+                data,
+                from_node=args.from_node,
+                to_node=args.to_node,
+                edge_id=args.id,
+                label=args.label,
+                color=args.color,
+                from_side=args.from_side,
+                to_side=args.to_side,
+                bidirectional=args.bidirectional,
+            )
+            rp = _write_canvas_atomic(rt, cpath, updated)
+            emit({"success": True, "path": rp, "edge": edge}, rt.json_mode)
+            return 0
+
+        if subcmd == "relayout":
+            cpath = resolve_canvas_path(rt, args.target, must_exist=True)
+            data = canvas_mod.load_canvas_file(cpath)
+            repacked = canvas_mod.relayout_canvas(data, direction=(args.direction or "LR").upper())
+            validation = canvas_mod.validate_canvas_data(repacked, vault_root=rt.vault)
+            rp = _write_canvas_atomic(rt, cpath, repacked)
+            emit({"success": True, "path": rp, "stats": validation["stats"]}, rt.json_mode)
+            return 0
+
+        if subcmd == "export":
+            cpath = resolve_canvas_path(rt, args.name, must_exist=True)
+            data = canvas_mod.load_canvas_file(cpath)
+            fmt = (args.format or "html").lower()
+            title = args.title or cpath.stem
+            has_overview = cpath.stem != "00-Overview" and (rt.vault / "00-Overview.canvas").exists()
+            if fmt == "html":
+                rendered = canvas_mod.export_canvas_html(data, title=title, vault_root=rt.vault, has_overview=has_overview)
+                ext = ".html"
+            elif fmt == "svg":
+                rendered = canvas_mod.export_canvas_svg(data, title=title)
+                ext = ".svg"
+            elif fmt in ("md", "markdown"):
+                rendered = canvas_mod.export_canvas_markdown(data, title=title)
+                ext = ".md"
+            else:
+                raise AgentObsidianError(f"unsupported export format {fmt!r}", code=2)
+
+            if args.out:
+                out_path = Path(args.out).expanduser()
+                if out_path.is_dir():
+                    out_path = out_path / f"{cpath.stem}{ext}"
+            else:
+                out_path = rt.vault / "html" / f"{cpath.stem}{ext}" if fmt == "html" else cpath.with_suffix(ext)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+            emit(
+                {
+                    "success": True,
+                    "source": relpath(cpath, rt.vault),
+                    "format": fmt,
+                    "out": str(out_path),
+                    "bytes": len(rendered.encode("utf-8")),
+                },
+                rt.json_mode,
+            )
+            return 0
+
+    except canvas_mod.CanvasError as exc:
+        raise AgentObsidianError(exc.message, code=exc.code, **exc.payload) from exc
+
+    raise AgentObsidianError("unknown canvas command", code=NEEDS_CLARIFICATION)
+
+
 def cmd_graph(rt: Runtime, args: argparse.Namespace) -> int:
     ensure_fresh(rt)
     with connect(rt) as conn:
@@ -3453,6 +3781,63 @@ def build_parser() -> argparse.ArgumentParser:
     gt = gp.add_parser("tag-usage")
     gt.add_argument("tag")
 
+    p = sub.add_parser("canvas")
+    cp = p.add_subparsers(dest="canvas_cmd", required=True)
+    cp.add_parser("list")
+    cr = cp.add_parser("read")
+    cr.add_argument("name")
+    cv = cp.add_parser("validate")
+    cv.add_argument("name", nargs="?")
+    cb = cp.add_parser("build")
+    cb.add_argument("target")
+    cb.add_argument("--spec", required=True)
+    cb.add_argument("--overwrite", action="store_true")
+    cfm = cp.add_parser("from-mermaid")
+    cfm.add_argument("target")
+    cfm.add_argument("--input", default="-")
+    cfm.add_argument("--overwrite", action="store_true")
+    cag = cp.add_parser("add-group")
+    cag.add_argument("target")
+    cag.add_argument("--label", required=True)
+    cag.add_argument("--id")
+    cag.add_argument("--color")
+    cag.add_argument("--x", type=int)
+    cag.add_argument("--y", type=int)
+    cag.add_argument("--width", type=int)
+    cag.add_argument("--height", type=int)
+    can = cp.add_parser("add-node")
+    can.add_argument("target")
+    can.add_argument("--id")
+    can.add_argument("--type", choices=["text", "file", "link"])
+    can.add_argument("--text")
+    can.add_argument("--file")
+    can.add_argument("--subpath")
+    can.add_argument("--url")
+    can.add_argument("--group")
+    can.add_argument("--color")
+    can.add_argument("--x", type=int)
+    can.add_argument("--y", type=int)
+    can.add_argument("--width", type=int)
+    can.add_argument("--height", type=int)
+    ccn = cp.add_parser("connect")
+    ccn.add_argument("target")
+    ccn.add_argument("--from", dest="from_node", required=True)
+    ccn.add_argument("--to", dest="to_node", required=True)
+    ccn.add_argument("--id")
+    ccn.add_argument("--label")
+    ccn.add_argument("--color")
+    ccn.add_argument("--from-side", choices=["top", "right", "bottom", "left"])
+    ccn.add_argument("--to-side", choices=["top", "right", "bottom", "left"])
+    ccn.add_argument("--bidirectional", action="store_true")
+    crl = cp.add_parser("relayout")
+    crl.add_argument("target")
+    crl.add_argument("--direction", default="LR", choices=["LR", "TB", "lr", "tb"])
+    cex = cp.add_parser("export")
+    cex.add_argument("name")
+    cex.add_argument("--format", default="html", choices=["html", "svg", "md", "markdown"])
+    cex.add_argument("--out")
+    cex.add_argument("--title")
+
     p = sub.add_parser("audit")
     p.add_argument("audit_cmd", nargs="?", default="run", choices=["run", "fix"])
     p.add_argument("issue_id", nargs="?")
@@ -3527,6 +3912,8 @@ def run(rt: Runtime, args: argparse.Namespace) -> int:
         return cmd_delete(rt, args)
     if cmd == "graph":
         return cmd_graph(rt, args)
+    if cmd == "canvas":
+        return cmd_canvas(rt, args)
     if cmd == "audit":
         return cmd_audit(rt, args)
     raise AgentObsidianError(f"unknown command: {cmd}", code=NEEDS_CLARIFICATION)

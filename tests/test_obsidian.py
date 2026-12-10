@@ -174,7 +174,7 @@ def test_registry_entry() -> None:
                 "embed", "context", "chat", "connections",
                 "daily", "prop", "tasks", "tags", "backlinks",
                 "refresh", "save", "save-group", "query", "relate", "summarize",
-                "weekly", "period", "graph", "templates", "audit", "move", "delete",
+                "weekly", "period", "graph", "canvas", "templates", "audit", "move", "delete",
                 "eval", "dev", "plugin"):
         require(cmd in entry["commands"], f"obsidian registry missing command: {cmd}")
     # Subcommands we deliberately do NOT ship in v1: `open` (semantics
@@ -785,6 +785,155 @@ def test_local_vault_refresh_reports_walk_errors(tmp: Path) -> None:
         engine.os.walk = original_walk
 
 
+def test_canvas_v1_surface(tmp: Path) -> None:
+    """Exercise JSON Canvas 1.0 build, auto-layout non-overlap + z-order,
+    Mermaid import, incremental mutations, vault SQLite link-graph indexing
+    (orphans/backlinks/broken-links), validation, and HTML/SVG/MD exports.
+    """
+    vault = tmp / "canvas-vault"
+    (vault / ".obsidian").mkdir(parents=True)
+    (vault / "Notes").mkdir(parents=True)
+    (vault / "Notes" / "Engine.md").write_text("# Engine\n\nCore layout & SQLite engine.\n\n## Internals\n\nDetailed internals section.\n", encoding="utf-8")
+    (vault / "Notes" / "Viewer.md").write_text("# Viewer\n\nInteractive pan/zoom HTML viewer.\n", encoding="utf-8")
+    (vault / "Notes" / "TrueOrphan.md").write_text("# True Orphan\n\nUnlinked everywhere.\n", encoding="utf-8")
+
+    env = base_env(tmp, tmp / "unused.log", fake_cli=None)
+    env["AGENT_OBSIDIAN_VAULT_PATH"] = str(vault)
+
+    spec_data = {
+        "direction": "LR",
+        "banner": "# System Architecture\n\nTop-level spatial map.",
+        "groups": [
+            {
+                "id": "grp-core",
+                "label": "Core Subsystem",
+                "color": "cyan",
+                "nodes": [
+                    {"id": "card-entry", "title": "CLI Dispatcher", "body": "Routes commands into [[Engine]]."},
+                    {"id": "card-engine", "type": "file", "file": "Notes/Engine.md", "subpath": "#Internals"},
+                ],
+            },
+            {
+                "id": "grp-out",
+                "label": "Export Surfaces",
+                "color": "purple",
+                "nodes": [
+                    {"id": "card-html", "type": "file", "file": "Notes/Viewer.md"},
+                    {"id": "card-spec", "type": "link", "url": "https://jsoncanvas.org/spec/1.0/"},
+                ],
+            },
+        ],
+        "nodes": [
+            {
+                "id": "flow-1",
+                "band": "flow",
+                "color": "green",
+                "text": "### 1. Parse Spec\n\nLoad YAML/JSON semantic model.",
+            },
+            {
+                "id": "flow-2",
+                "band": "flow",
+                "color": "green",
+                "text": "### 2. Pack & Route\n\n```python\ncompile_spec(spec)\n```",
+            },
+        ],
+        "edges": [
+            {"from": "card-entry", "to": "card-engine", "label": "invokes", "color": "cyan"},
+            {"from": "card-engine", "to": "card-html", "label": "renders", "color": "purple"},
+            {"from": "flow-1", "to": "flow-2", "label": "feeds"},
+        ],
+    }
+    spec_file = tmp / "arch-spec.json"
+    spec_file.write_text(json.dumps(spec_data), encoding="utf-8")
+
+    r = run(str(AGENT_OBSIDIAN), "canvas", "build", "Architecture", "--spec", str(spec_file), "--json", env=env)
+    require(r.returncode == 0, f"canvas build failed: {r.stdout} / {r.stderr}")
+    built = json.loads(r.stdout)
+    require(built["path"] == "Architecture.canvas", f"unexpected canvas path: {built}")
+
+    canvas_json = json.loads((vault / "Architecture.canvas").read_text(encoding="utf-8"))
+    nodes = canvas_json["nodes"]
+    # Z-order check: all group nodes must precede non-group nodes
+    first_non_group = next(i for i, n in enumerate(nodes) if n["type"] != "group")
+    require(all(n["type"] == "group" for n in nodes[:first_non_group]), f"groups must come first: {nodes}")
+    require(all(n["type"] != "group" for n in nodes[first_non_group:]), f"no group after leaf nodes: {nodes}")
+
+    # Group containment & non-overlap check among leaf cards
+    by_id = {n["id"]: n for n in nodes}
+    g_core = by_id["grp-core"]
+    for cid in ("card-entry", "card-engine"):
+        c = by_id[cid]
+        require(
+            c["x"] >= g_core["x"] and c["y"] >= g_core["y"]
+            and c["x"] + c["width"] <= g_core["x"] + g_core["width"]
+            and c["y"] + c["height"] <= g_core["y"] + g_core["height"],
+            f"child {cid} must fit inside grp-core: child={c}, group={g_core}",
+        )
+    # Induced group-to-group ordering: grp-core should sit left of grp-out in LR layout
+    g_out = by_id["grp-out"]
+    require(g_core["x"] + g_core["width"] <= g_out["x"], f"grp-core should precede grp-out horizontally: {g_core} vs {g_out}")
+
+    leaves = [n for n in nodes if n["type"] != "group"]
+    for idx_a in range(len(leaves)):
+        for idx_b in range(idx_a + 1, len(leaves)):
+            a, b = leaves[idx_a], leaves[idx_b]
+            overlap = (
+                a["x"] < b["x"] + b["width"]
+                and a["x"] + a["width"] > b["x"]
+                and a["y"] < b["y"] + b["height"]
+                and a["y"] + a["height"] > b["y"]
+            )
+            require(not overlap, f"leaf cards must never overlap: {a['id']}={a} vs {b['id']}={b}")
+
+    # Incremental mutation: add-node + connect + validate + relayout
+    r = run(str(AGENT_OBSIDIAN), "canvas", "add-node", "Architecture", "--id", "card-svg",
+            "--text", "### SVG Vector Output\n\n Crisp bezier export.", "--group", "grp-out", "--color", "orange", "--json", env=env)
+    require(r.returncode == 0, f"canvas add-node failed: {r.stdout} / {r.stderr}")
+    r = run(str(AGENT_OBSIDIAN), "canvas", "connect", "Architecture", "--from", "card-engine", "--to", "card-svg",
+            "--label", "vectorizes", "--bidirectional", "--json", env=env)
+    require(r.returncode == 0, f"canvas connect failed: {r.stdout} / {r.stderr}")
+    r = run(str(AGENT_OBSIDIAN), "canvas", "relayout", "Architecture", "--direction", "LR", "--json", env=env)
+    require(r.returncode == 0, f"canvas relayout failed: {r.stdout} / {r.stderr}")
+
+    r = run(str(AGENT_OBSIDIAN), "canvas", "validate", "--json", env=env)
+    require(r.returncode == 0, f"canvas validate failed: {r.stdout} / {r.stderr}")
+    val_payload = json.loads(r.stdout)
+    require(val_payload["valid"] is True and val_payload["count"] == 1, f"unexpected validate payload: {val_payload}")
+
+    # Mermaid import
+    mmd = tmp / "flow.mmd"
+    mmd.write_text('flowchart LR\n  subgraph sg1 ["Ingest"]\n    A["Read Repo"] --> B["Measure Cards"]\n  end\n  B -->|pack| C["Write .canvas"]\n', encoding="utf-8")
+    r = run(str(AGENT_OBSIDIAN), "canvas", "from-mermaid", "Pipeline", "--input", str(mmd), "--json", env=env)
+    require(r.returncode == 0, f"canvas from-mermaid failed: {r.stdout} / {r.stderr}")
+
+    # Vault index integration: note_count stays 3, canvas_count is 2, Engine & Viewer are NOT orphans, backlinks report Architecture.canvas
+    r = run(str(AGENT_OBSIDIAN), "canvas", "list", "--json", env=env)
+    require(r.returncode == 0, f"canvas list failed: {r.stdout} / {r.stderr}")
+    require(json.loads(r.stdout)["count"] == 2, f"expected 2 canvases: {r.stdout}")
+
+    r = run(str(AGENT_OBSIDIAN), "backlinks", "Engine", "--json", env=env)
+    require(r.returncode == 0, f"backlinks failed: {r.stdout} / {r.stderr}")
+    bl = json.loads(r.stdout)
+    require(bl["canvas_count"] == 1 and bl["canvas_backlinks"][0]["path"] == "Architecture.canvas",
+            f"expected Architecture.canvas in canvas_backlinks: {bl}")
+
+    r = run(str(AGENT_OBSIDIAN), "graph", "orphans", "--json", env=env)
+    require(r.returncode == 0, f"graph orphans failed: {r.stdout} / {r.stderr}")
+    orphan_paths = [n["path"] for n in json.loads(r.stdout)["notes"]]
+    require(orphan_paths == ["Notes/TrueOrphan.md"],
+            f"notes embedded or wikilinked on a canvas must not be orphans: {orphan_paths}")
+
+    # Exports: HTML, SVG, Markdown
+    for fmt, needle in (("html", "<!DOCTYPE html>"), ("svg", "<svg "), ("md", "# Architecture")):
+        out_f = tmp / f"out.{fmt}"
+        r = run(str(AGENT_OBSIDIAN), "canvas", "export", "Architecture", "--format", fmt, "--out", str(out_f), "--json", env=env)
+        require(r.returncode == 0, f"canvas export {fmt} failed: {r.stdout} / {r.stderr}")
+        txt = out_f.read_text(encoding="utf-8")
+        require(needle in txt, f"missing {needle!r} in exported {fmt}")
+        if fmt == "html":
+            require("Detailed internals section." in txt, "HTML export must bundle vault file subpath preview and note drawer")
+
+
 def main() -> int:
     test_static_artifacts()
     test_registry_entry()
@@ -811,6 +960,7 @@ def main() -> int:
         test_semantic_search_uses_stored_embeddings(tmp)
         test_chunker_splits_oversized_unbroken_text()
         test_local_vault_refresh_reports_walk_errors(tmp)
+        test_canvas_v1_surface(tmp)
 
     print("obsidian tests passed")
     return 0
