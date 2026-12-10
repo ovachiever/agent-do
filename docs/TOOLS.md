@@ -87,7 +87,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [namecheap](#namecheap) | Namecheap domain and DNS management — domains, DNS records (safe upsert with exact verification), nameservers, SSL, availability | write | 13 |
 | [network](#network) | Network diagnostics | read | 4 |
 | [notion](#notion) | Notion team operating layer for pages, data sources, tasks, decisions, handoffs, comments, cache, and webhooks | mixed | 22 |
-| [obsidian](#obsidian) | Obsidian vault integration with a local SQLite vault index plus official Obsidian CLI fallback | mixed | 31 |
+| [obsidian](#obsidian) | Obsidian vault integration with a local SQLite vault index plus official Obsidian CLI fallback | mixed | 32 |
 | [ocr](#ocr) | Screen text extraction | read | 4 |
 | [okta](#okta) | Okta tenant management — applications (OIDC/SAML), SSO configuration, users, groups, authorization servers, system logs | mixed | 14 |
 | [pdf](#pdf) | Control PDF operations | mixed | 4 |
@@ -3265,6 +3265,7 @@ Concurrency: `mixed`
 - build cited agent context and GPT-5.5 vault chat answers from local chunks
 - save individual notes and linked note groups with per-vault conventions
 - manage daily, weekly, period, template, graph, tag, backlink, and task workflows
+- author, auto-layout, index, validate, and export JSON Canvas 1.0 (.canvas) spatial boards to standalone pan/zoom HTML, SVG, and Markdown
 - read and write YAML frontmatter properties, including batch updates
 - target a specific vault path with --vault or AGENT_OBSIDIAN_VAULT_PATH, or fall back to obsidian-cli for named live vaults
 - emit structured JSON output for every local-index command
@@ -3297,6 +3298,7 @@ Concurrency: `mixed`
 - `tags`: List or manage tags: tags [--counts] [--sort name|count]
 - `backlinks`: Backlinks for a note: backlinks \<name>
 - `graph`: Vault graph: graph orphans|broken-links|clusters|cluster|tag-usage
+- `canvas`: JSON Canvas 1.0 boards: canvas list|read|validate|build|from-mermaid|add-group|add-node|connect|relayout|export
 - `templates`: Vault templates: templates list|show|apply|register
 - `audit`: Vault hygiene ledger: audit [--scope folder] [--json]
 - `move`: Move note with journaled link rewrite: move \<from> \<to> [--update-links]
@@ -3334,6 +3336,10 @@ agent-do obsidian tasks next --horizon today --json
 agent-do obsidian prop set status done --file "Projects/agent-obsidian"
 # list backlinks for a note
 agent-do obsidian backlinks "agent-do roadmap"
+# compile a semantic architecture spec into an Obsidian JSON Canvas board
+agent-do obsidian canvas build "Architecture.canvas" --spec spec.yaml --overwrite --json
+# export a .canvas board to a standalone pan/zoom HTML viewer
+agent-do obsidian canvas export "Architecture.canvas" --format html --json
 # run obsidian dev tools (requires +live)
 agent-do +live(scope=desktop,app=Obsidian,ttl=15m) obsidian dev errors
 ```
@@ -3350,8 +3356,8 @@ agent-do +live(scope=desktop,app=Obsidian,ttl=15m) obsidian dev errors
 
 **Safety (from contracts)**
 
-- Read-only (snapshot/verify; safe to parallelize): `audit`, `backlinks`, `connections`, `context build`, `daily list`, `daily read`, `embed status`, `graph broken-links`, `graph cluster`, `graph clusters`, `graph orphans`, `graph tag-usage`, `period read`, `prop get`, `prop list`, `query`, `read`, `relate`, `search`, `snapshot`, `summarize`, `tags`, `tasks list`, `tasks next`, `templates list`, `templates show`, `weekly list`, `weekly read`
-- Write (connect/interact/save): `append`, `audit fix`, `chat`, `create`, `daily append`, `delete`, `doctor`, `embed refresh`, `move`, `prop batch`, `prop set`, `refresh`, `save`, `save-group`, `tags merge`, `tags rename`, `tasks add`, `tasks complete`, `tasks update`, `templates apply`, `templates register`, `weekly append`
+- Read-only (snapshot/verify; safe to parallelize): `audit`, `backlinks`, `canvas list`, `canvas read`, `canvas validate`, `connections`, `context build`, `daily list`, `daily read`, `embed status`, `graph broken-links`, `graph cluster`, `graph clusters`, `graph orphans`, `graph tag-usage`, `period read`, `prop get`, `prop list`, `query`, `read`, `relate`, `search`, `snapshot`, `summarize`, `tags`, `tasks list`, `tasks next`, `templates list`, `templates show`, `weekly list`, `weekly read`
+- Write (connect/interact/save): `append`, `audit fix`, `canvas add-group`, `canvas add-node`, `canvas build`, `canvas connect`, `canvas export`, `canvas from-mermaid`, `canvas relayout`, `chat`, `create`, `daily append`, `delete`, `doctor`, `embed refresh`, `move`, `prop batch`, `prop set`, `refresh`, `save`, `save-group`, `tags merge`, `tags rename`, `tasks add`, `tasks complete`, `tasks update`, `templates apply`, `templates register`, `weekly append`
 - destructive (irreversible data loss; confirm before auto-running): `delete`
 - long_running (daemon/stream/session; may never return): `chat`, `embed refresh`
 - composite (one call performs several beats internally): `doctor`

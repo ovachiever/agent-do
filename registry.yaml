@@ -2545,6 +2545,7 @@ tools:
     - build cited agent context and GPT-5.5 vault chat answers from local chunks
     - save individual notes and linked note groups with per-vault conventions
     - manage daily, weekly, period, template, graph, tag, backlink, and task workflows
+    - author, auto-layout, index, validate, and export JSON Canvas 1.0 (.canvas) spatial boards to standalone pan/zoom HTML, SVG, and Markdown
     - read and write YAML frontmatter properties, including batch updates
     - target a specific vault path with --vault or AGENT_OBSIDIAN_VAULT_PATH, or fall back to obsidian-cli for named live vaults
     - emit structured JSON output for every local-index command
@@ -2578,6 +2579,7 @@ tools:
       tags: 'List or manage tags: tags [--counts] [--sort name|count]'
       backlinks: 'Backlinks for a note: backlinks <name>'
       graph: 'Vault graph: graph orphans|broken-links|clusters|cluster|tag-usage'
+      canvas: 'JSON Canvas 1.0 boards: canvas list|read|validate|build|from-mermaid|add-group|add-node|connect|relayout|export'
       templates: 'Vault templates: templates list|show|apply|register'
       audit: 'Vault hygiene ledger: audit [--scope folder] [--json]'
       move: 'Move note with journaled link rewrite: move <from> <to> [--update-links]'
@@ -2612,6 +2614,10 @@ tools:
       command: agent-do obsidian prop set status done --file "Projects/agent-obsidian"
     - intent: list backlinks for a note
       command: agent-do obsidian backlinks "agent-do roadmap"
+    - intent: compile a semantic architecture spec into an Obsidian JSON Canvas board
+      command: agent-do obsidian canvas build "Architecture.canvas" --spec spec.yaml --overwrite --json
+    - intent: export a .canvas board to a standalone pan/zoom HTML viewer
+      command: agent-do obsidian canvas export "Architecture.canvas" --format html --json
     - intent: run obsidian dev tools (requires +live)
       command: agent-do +live(scope=desktop,app=Obsidian,ttl=15m) obsidian dev errors
     credentials:
@@ -2654,12 +2660,16 @@ tools:
       - backlinks
       - markdown vault
       - yaml frontmatter
+      - obsidian canvas
+      - json canvas
       prompt_patterns:
       - \bobsidian\b
       - \bdaily note\b
       - \bbacklinks?\b
       - \bvault\b
       - \bfrontmatter\b
+      - \bjson\s*canvas\b
+      - \.canvas\b
       intents:
       - label: vault_save_intent
         examples:
@@ -2738,6 +2748,8 @@ tools:
       - graph clusters
       - graph cluster
       - graph tag-usage
+      - canvas list
+      - canvas read
       - daily read
       - daily list
       - weekly read
@@ -2766,13 +2778,21 @@ tools:
       - weekly append
       - templates apply
       - templates register
+      - canvas build
+      - canvas from-mermaid
+      - canvas add-group
+      - canvas add-node
+      - canvas connect
+      - canvas relayout
       - audit fix
       verify:
       - doctor
       - audit
+      - canvas validate
       save:
       - save
       - save-group
+      - canvas export
       attributes:
         doctor: [composite]
         delete: [destructive]
