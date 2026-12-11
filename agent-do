@@ -28,8 +28,13 @@ AGENT_DO_HOME="${AGENT_DO_HOME:-$HOME/.agent-do}"
 # Ensure home directory exists
 mkdir -p "$AGENT_DO_HOME"
 
-# Ensure tools directory is in PATH for this script
-export PATH="$SCRIPT_DIR/tools:$PATH"
+# Ensure agent-do's own Python virtualenv and tools directory lead PATH so
+# Homebrew system Python upgrades never break internal YAML/SDK/Keychain helpers.
+if [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+    export PATH="$SCRIPT_DIR/.venv/bin:$SCRIPT_DIR/tools:$PATH"
+else
+    export PATH="$SCRIPT_DIR/tools:$PATH"
+fi
 
 if [[ -f "$SCRIPT_DIR/lib/creds-helper.sh" ]]; then
     # shellcheck source=lib/creds-helper.sh
