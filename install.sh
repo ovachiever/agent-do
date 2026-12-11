@@ -53,7 +53,8 @@ AGENT_DO_HOME="${AGENT_DO_HOME:-$HOME/.agent-do}"
 PYTHON_PIN_PATH="$AGENT_DO_HOME/python-path"
 CLAUDE_HOOKS_DIR="$HOME/.claude/hooks"
 CLAUDE_SETTINGS_PATH="${CLAUDE_SETTINGS_PATH:-$HOME/.claude/settings.json}"
-CODEX_HOOKS_DIR="$HOME/.codex/hooks"
+CODEX_HOOKS_DIR="${CODEX_HOOKS_DIR:-$HOME/.codex/hooks}"
+CODEX_HOOKS_JSON="${CODEX_HOOKS_JSON:-$HOME/.codex/hooks.json}"
 FACTORY_DIR="${FACTORY_DIR:-$HOME/.factory}"
 FACTORY_INDEX_PATH="$FACTORY_DIR/agent-do-index.yaml"
 HOOKS_DIR="$REPO_DIR/hooks"
@@ -198,12 +199,43 @@ claude_settings_stream() {
 # second run leaves the file byte-identical. Every write is preceded by a
 # timestamped backup, and unrelated hooks and settings keys are never touched.
 claude_settings_merge() {
+    settings_hooks_merge "$1" "$CLAUDE_SETTINGS_PATH" "$(claude_settings_stream)"
+}
+
+# The shipped template is the canonical Codex registration spec. Relocation
+# changes only the installed directory, retaining each command's interpreter.
+codex_hooks_stream() {
+    python3 - "$CODEX_HOOKS_SRC/hooks.json.example" "$CODEX_HOOKS_DIR" <<'PYSPECS'
+import json
+import sys
+from pathlib import Path
+
+source, directory = sys.argv[1:]
+stock = "~/.codex/hooks"
+if Path(directory) == Path.home() / ".codex/hooks":
+    directory = stock
+for event, groups in json.loads(Path(source).read_text())["hooks"].items():
+    for group in groups:
+        for entry in group["hooks"]:
+            command = entry["command"].replace(stock + "/", directory + "/", 1)
+            print(f"{event}|{group.get('matcher', '')}|{command}|{entry['timeout']}")
+PYSPECS
+}
+
+codex_hooks_merge() {
+    local specs
+    specs="$(codex_hooks_stream)" || return $?
+    settings_hooks_merge "$1" "$CODEX_HOOKS_JSON" "$specs"
+}
+
+# Shared safety rules for Claude settings.json and Codex hooks.json.
+settings_hooks_merge() {
     local mode="$1"
     # The spec travels by environment, not by pipe: `python3 -` reads its own
     # program from stdin, which would swallow anything piped in.
     AGENT_DO_MERGE_MODE="$mode" \
-    AGENT_DO_SETTINGS_PATH="$CLAUDE_SETTINGS_PATH" \
-    AGENT_DO_MERGE_SPECS="$(claude_settings_stream)" \
+    AGENT_DO_SETTINGS_PATH="$2" \
+    AGENT_DO_MERGE_SPECS="$3" \
     python3 - <<'PYMERGE'
 import json
 import os
@@ -670,6 +702,12 @@ uninstall() {
         fi
     done
 
+    # Unregister before removing wrappers so a failed merge leaves hooks usable.
+    step "Unregistering hooks from Codex hooks.json"
+    local codex_output
+    codex_output=$(codex_hooks_merge remove) || return $?
+    printf '%s\n' "$codex_output" | report_settings_merge
+
     # Remove Codex hooks that agent-do installs (only those, not personal hooks)
     local codex_hooks=(
         "agent-do-session-start.py"
@@ -677,6 +715,7 @@ uninstall() {
         "agent-do-now-stamp.py"
         "agent-do-coord-doorbell.py"
         "agent-do-pretooluse-check.py"
+        "agent-do-zpc-trigger.py"
         "agent-do-touch-ledger.py"
         "agent-do-pulse-record.sh"
         "stop-quality-gate.sh"
@@ -739,8 +778,8 @@ uninstall() {
     fi
 
     echo ""
-    warn "Codex and Cursor are not swept automatically: remove the agent-do hooks"
-    warn "from ~/.codex/hooks.json and ~/.cursor/hooks.json by hand. Search for 'agent-do'."
+    warn "Cursor is not swept automatically: remove the agent-do hooks"
+    warn "from ~/.cursor/hooks.json by hand. Search for 'agent-do'."
     echo ""
     info "Uninstall complete. Repo at $REPO_DIR is untouched."
     exit 0
@@ -920,7 +959,7 @@ if [ "$should_install_codex" = "yes" ]; then
     done
 
     info "Codex registration template: $CODEX_HOOKS_SRC/hooks.json.example"
-    info "Merge into ~/.codex/hooks.json (see snippet at the end of this run)"
+    info "Codex registration is configured in step 9b (--register-hooks applies it)"
 else
     info "Skipped Codex install (use --codex to force, or install ~/.codex/ first)"
 fi
@@ -1161,19 +1200,19 @@ else
     print_settings_snippet
 fi
 
-# 9b. Print Codex hooks.json snippet if Codex install ran
+# 9b. Register Codex hooks with the same consent as Claude, or print the spec.
+codex_registered="no"
 if [ "$should_install_codex" = "yes" ]; then
     step "Codex hooks.json configuration"
-    echo ""
-    echo "Codex now supports hookSpecificOutput.additionalContext on PreToolUse"
-    echo "(May 2026 release). The wrappers in ~/.codex/hooks/ runpy-pass-through to"
-    echo "this repo's hooks, so updates flow through automatically."
-    echo ""
-    echo "Merge the following into ~/.codex/hooks.json (full template is at"
-    echo "$CODEX_HOOKS_SRC/hooks.json.example):"
-    echo ""
-    cat "$CODEX_HOOKS_SRC/hooks.json.example"
-    echo ""
+    if [ "$do_register" = "yes" ]; then
+        merge_output=$(codex_hooks_merge apply) || exit $?
+        printf '%s\n' "$merge_output" | report_settings_merge
+        codex_registered="yes"
+        info "Codex hooks registered. Restart Codex to pick them up."
+    else
+        echo "Merge the following into $(display_path "$CODEX_HOOKS_JSON"):"
+        codex_hooks_merge print
+    fi
 fi
 
 # 9c. Print Cursor hooks.json snippet if Cursor install ran
@@ -1238,8 +1277,8 @@ if [ "$should_install_cursor" = "yes" ]; then
     echo "  1b. Merge the Cursor hooks.json snippet into ~/.cursor/hooks.json"
     echo "     (Cursor-only — do not also register agent-do via settings.json)"
 fi
-if [ "$should_install_codex" = "yes" ]; then
-    echo "  1c. Merge the Codex hooks.json snippet into ~/.codex/hooks.json"
+if [ "$should_install_codex" = "yes" ] && [ "$codex_registered" != "yes" ]; then
+    echo "  1c. Merge the Codex hooks.json snippet into $(display_path "$CODEX_HOOKS_JSON")"
 fi
 if [ "$should_install_antigravity" = "yes" ] && [ "$antigravity_registered" != "yes" ]; then
     echo "  1d. Add the Antigravity entry above to $(display_path "$ANTIGRAVITY_HOOKS_JSON")"

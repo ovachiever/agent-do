@@ -134,12 +134,12 @@ What the installer actually does, in order:
 2. Writes the repo path to `~/.agent-do/install-path` (the breadcrumb wrappers and hooks resolve)
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
 4. Writes the Claude hook **wrappers** to `~/.claude/hooks/`; `CLAUDE_HOOK_SPECS` in `install.sh` lists the sources, including `agent-do-quantity-check.py` and `agent-do-prose-lint.py`
-5. Optionally writes five Codex wrappers to `~/.codex/hooks/` (the three event hooks plus `stop-quality-gate.sh`/`.py`)
+5. Optionally writes the Codex wrappers declared in `CODEX_HOOK_SPECS` to `~/.codex/hooks/`
 5b. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 6. Installs Python dependencies through one Python 3.10+ interpreter and records that exact runtime at `~/.agent-do/python-path`
 7. Interactively offers `npm install` for browse/unbrowse and `cargo build --release` for manna
 8. Runs `agent-do --health`
-9. Prints the Claude `settings.json` snippet, the Codex `hooks.json` template when Codex install ran, the Antigravity `hooks.json` entry when that install ran (or registers it, under the same consent as Claude's), and a project CLAUDE.md snippet
+9. Registers Claude, installed Codex, and installed Antigravity hooks with `--register-hooks` or interactive approval; otherwise prints their snippets. Also prints a project CLAUDE.md snippet.
 
 Claude registration is required: **Claude Code does not auto-discover hooks**.
 The installer asks before merging `settings.json` in an interactive terminal;
@@ -270,6 +270,14 @@ Consequences:
 - Re-run `install.sh` only when the wrapper format version bumps, a hook file is added, or the repo moves (rewriting the breadcrumb)
 
 ## Codex registration (hooks.json)
+
+`./install.sh --codex --register-hooks` merges the Codex registrations
+idempotently, preserving personal and host hooks and top-level settings. The
+shipped `hooks/codex/hooks.json.example` is the canonical registration spec.
+Existing files are backed up before atomic replacement; invalid JSON is refused.
+`--uninstall` removes only owned registrations. `CODEX_HOOKS_JSON` relocates the
+settings file and `CODEX_HOOKS_DIR` relocates installed wrappers. Without
+registration approval, the installer prints the corresponding snippet.
 
 Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s), PreToolUse (`matcher: Bash`, 10s), and Stop (`stop-quality-gate.sh`, 30s). The Codex wrappers under `~/.codex/hooks/` delegate exactly like the Claude ones.
 

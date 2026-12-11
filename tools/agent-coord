@@ -606,6 +606,7 @@ DOORBELL_NUDGE = "The ledger has entries concerning you; read coord."
 # Every one of those is a transport fact: only the recipient's own ack and
 # resolve move a drop, and nothing here touches approval scope or the claim.
 WAKE_CONTRACT = "coord-wake/1"
+WAKE_RUNTIMES = ("claude", "codex", "antigravity")
 WAKE_INSTRUCTION = (
     "The ledger has entries concerning you; run `agent-do coord interrupts` "
     "and `agent-do coord drops --for-me`."
@@ -5033,22 +5034,31 @@ class CoordStore:
 
     def _register_wake_consumer(self) -> dict[str, Any]:
         record = self.register_self()
+        runtimes = sorted({runtime.strip().lower()
+                           for runtime in os.environ.get("AGENT_DO_COORD_WAKE_RUNTIMES", "").split(",")
+                           if runtime.strip().lower() in WAKE_RUNTIMES}) or ["claude"]
         with self.locked():
             agents = self._load_agents()
             record = agents.get(self.agent_id, record)
-            record["wake_consumer"] = {"contract": WAKE_CONTRACT, "lease_expires_at": record.get("lease_expires_at")}
+            record["wake_consumer"] = {"contract": WAKE_CONTRACT, "lease_expires_at": record.get("lease_expires_at"),
+                                       "runtimes": runtimes}
             agents[self.agent_id] = record
             self._save_agents(agents)
         return record
 
-    def wake_wiring(self) -> dict[str, Any]:
+    def wake_wiring(self, runtime: str | None = None) -> dict[str, Any]:
         consumers = []
         for agent_id, record in self._load_agents().items():
             lease = record.get("wake_consumer") or {}
             expires = parse_iso(lease.get("lease_expires_at"))
             if lease.get("contract") == WAKE_CONTRACT and expires and expires.tzinfo and expires > now() and classify_presence(record) == "active":
-                consumers.append({"agent_id": agent_id, "lease_expires_at": lease["lease_expires_at"]})
-        return {"contract": WAKE_CONTRACT, "mode": "host-pushed" if consumers else "standalone",
+                runtimes = sorted({r for r in (lease.get("runtimes") or ["claude"]) if r in WAKE_RUNTIMES}) or ["claude"]
+                consumers.append({"agent_id": agent_id, "lease_expires_at": lease["lease_expires_at"], "runtimes": runtimes})
+        deliverable_runtimes = sorted({r for consumer in consumers for r in consumer["runtimes"]})
+        target = self.runtime if runtime is None else runtime
+        deliverable = target in deliverable_runtimes if target in WAKE_RUNTIMES else bool(consumers)
+        return {"contract": WAKE_CONTRACT, "mode": "host-pushed" if deliverable else "standalone",
+                "deliverable_runtimes": deliverable_runtimes,
                 "consumer_lease": "active" if consumers else "absent", "consumers": sorted(consumers, key=lambda r: r["agent_id"])}
 
     def wake_list(self) -> dict[str, Any]:

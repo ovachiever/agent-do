@@ -48,6 +48,7 @@ THREAD_ENV_KEYS = [
     "AGENT_DO_COORD_PID",
     "AGENT_DO_COORD_PID_START",
     "AGENT_DO_COORD_RUNTIME",
+    "AGENT_DO_COORD_WAKE_RUNTIMES",
     "AGENT_DO_COORD_MODEL",
     "AGENT_DO_COORD_ISOLATION_NUDGE",
     "TMUX_PANE",
@@ -1592,6 +1593,109 @@ def test_doorbell_ledger(tmp_path: Path, env_base: dict[str, str]) -> None:
     require(not doorbell_hook(project, coordinator, "bell-coordinator", "session.idle").stdout, "unsupported harness event must stay silent")
     require(json.loads(bells.read_text()) == {target: True}, "unsupported boundary consumed the bell")
     require(bool(doorbell_hook(project, coordinator, "bell-coordinator").stdout), "next supported boundary lost the ring")
+
+
+def test_wake_runtime_coverage(tmp_path: Path, env_base: dict[str, str]) -> None:
+    project = make_project(tmp_path, "wake-runtime-coverage")
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    env = live_env(env_base)
+    env["CODEX_THREAD_ID"] = "wake-runtime-host"
+    with patch.dict(os.environ, env, clear=True):
+        store = module["CoordStore"](project)
+        require(store.wake_wiring("other")["mode"] == "standalone", "absent lease")
+        for declared, expected in ((None, ["claude"]),
+                                   ("claude,antigravity,codex", ["antigravity", "claude", "codex"]),
+                                   (" CODEX, codex,unsupported, CLAUDE ", ["claude", "codex"]),
+                                   (" ,unsupported, ", ["claude"])):
+            if declared is None:
+                os.environ.pop("AGENT_DO_COORD_WAKE_RUNTIMES", None)
+            else:
+                os.environ["AGENT_DO_COORD_WAKE_RUNTIMES"] = declared
+            record = store._register_wake_consumer()
+            require(record["wake_consumer"]["runtimes"] == expected, f"registration: {declared}")
+            for runtime in (*module["WAKE_RUNTIMES"], "other"):
+                store.runtime = runtime
+                wiring = store.wake_wiring()
+                mode = "host-pushed" if runtime in expected or runtime == "other" else "standalone"
+                require(wiring["mode"] == mode, f"{declared}: {runtime}: {wiring}")
+                require(wiring["consumer_lease"] == "active", "lease independent of coverage")
+                require(wiring["deliverable_runtimes"] == expected, "deliverable union")
+                require(wiring["consumers"][0]["runtimes"] == expected, "consumer coverage")
+                require(store.watch_guidance(record).startswith(f"Wake mode: {mode}"), "truthful watch guidance")
+                require(store.wake_wiring("claude")["mode"] == "host-pushed", "explicit target override")
+        # Read old on-disk leases, including empty/unknown coverage, as Claude-only.
+        for coverage in (None, [], ["unsupported"]):
+            agents = store._load_agents()
+            lease = agents[store.agent_id]["wake_consumer"]
+            if coverage is None:
+                lease.pop("runtimes")
+            else:
+                lease["runtimes"] = coverage
+            store._save_agents(agents)
+            require(store.wake_wiring("claude")["mode"] == "host-pushed", "legacy Claude coverage")
+            for runtime in ("codex", "antigravity"):
+                require(store.wake_wiring(runtime)["mode"] == "standalone", "legacy cannot promise other runtimes")
+        # The union covers separate consumers, and expired leases contribute nothing.
+        agents = store._load_agents()
+        second = json.loads(json.dumps(agents[store.agent_id]))
+        second["wake_consumer"]["runtimes"] = ["codex", "antigravity"]
+        agents["second-consumer"] = second
+        store._save_agents(agents)
+        require(store.wake_wiring()["deliverable_runtimes"] == ["antigravity", "claude", "codex"], "multiple consumer union")
+        for record in agents.values():
+            record["wake_consumer"]["lease_expires_at"] = iso_ago(60)
+        store._save_agents(agents)
+        require(store.wake_wiring()["consumer_lease"] == "absent", "expired consumers excluded")
+        require(store.wake_wiring()["deliverable_runtimes"] == [], "expired coverage excluded")
+    print("  ok: wake coverage defaults, declared runtimes, legacy leases, union, expiry and guidance", flush=True)
+
+
+def test_doorbell_runtime_boundaries(tmp_path: Path, env_base: dict[str, str]) -> None:
+    """Real bell storage and hook subprocesses; no live harness is launched."""
+    project = make_project(tmp_path, "doorbell-runtime-boundaries")
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    store = module["CoordStore"](project, identify=False)
+    message = "The ledger has entries concerning you; read coord."
+    for runtime, key in (("claude", "CLAUDE_SESSION_ID"), ("codex", "CODEX_THREAD_ID")):
+        env = live_env(env_base)
+        session = f"{runtime}-boundary-fixture"
+        env[key] = session
+        target = coord_json(["touch"], cwd=project, env=env)["agent"]["agent_id"]
+        require(store.ring(target), f"ring {runtime}")
+        prompt = doorbell_hook(project, env, session)
+        require(prompt.returncode == 0 and json.loads(prompt.stdout) == {
+            "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": message}}, f"{runtime} context")
+        require(store.ring(target), "ring stop")
+        stop = doorbell_hook(project, env, session, "Stop", stop_hook_active=False)
+        require(json.loads(stop.stdout) == {"decision": "block", "reason": message}, f"{runtime} continuation")
+        require(not doorbell_hook(project, env, session, "Stop", stop_hook_active=False).stdout, "consumed once")
+        require(store.ring(target), "ring continuation")
+        require(not doorbell_hook(project, env, session, "Stop", stop_hook_active=True).stdout, "no continuation loop")
+        require(bool(doorbell_hook(project, env, session).stdout), "guard retains next prompt bell")
+
+    # Exercise Antigravity's actual lifecycle mapping and actual shared bell hook.
+    life = runpy.run_path(str(ROOT / "hooks/antigravity/agent_do_antigravity_lifecycle.py"))
+    env = live_env(env_base)
+    session = "antigravity-boundary-fixture"
+    # Pin a fixture record via the existing Codex fixture identity, then use the
+    # lifecycle's verified-conversation boundary, which consumes by session ID.
+    env["CODEX_THREAD_ID"] = session
+    target = coord_json(["touch"], cwd=project, env=env)["agent"]["agent_id"]
+    env.pop("CODEX_THREAD_ID")
+    env.update(HOME=str(tmp_path / "boundary-home"), AGENT_DO_HOOK_AI="off",
+               AGENT_DO_ZPC_INJECT="0", AGENT_DO_ZPC_AUTOINIT="0", AGENT_DO_TELEMETRY_SUPPRESS="1")
+    require(store.ring(target), "ring Antigravity prompt")
+    prompt = life["run"](ROOT, "PreInvocation", {"lastUserInput": "fixture", "invocationNum": 0},
+                         session, project, env, None, {})
+    require(prompt and message in json.dumps(prompt), f"Antigravity context: {prompt}")
+    require(store.ring(target), "ring Antigravity stop")
+    stop = life["run"](ROOT, "Stop", {"terminationReason": "model_stop"}, session, project, env, None, {})
+    require(stop == {"decision": "continue", "reason": message}, f"Antigravity continuation: {stop}")
+    require(store.ring(target), "ring Antigravity continuation")
+    guarded = life["run"](ROOT, "Stop", {"terminationReason": "model_stop", "continuationActive": True},
+                          session, project, env, None, {})
+    require(guarded is None and store.take_bell(session), "Antigravity loop guard retains bell")
+    print("  ok: Claude/Codex prompt and Stop bell protocol; Antigravity PreInvocation and guarded continuation", flush=True)
 
 
 def test_doorbell_degradation(tmp_path: Path, env_base: dict[str, str]) -> None:
@@ -4128,6 +4232,8 @@ def main() -> int:
         test_assignment_targeting(tmp_path, env_base)
         test_assignment_ambiguity(tmp_path, env_base)
         test_assignment_turnover(tmp_path, env_base)
+        test_wake_runtime_coverage(tmp_path, env_base)
+        test_doorbell_runtime_boundaries(tmp_path, env_base)
         test_wake_contract(tmp_path, env_base)
         test_wake_fixtures()
         test_pulse(tmp_path, env_base)
