@@ -164,7 +164,12 @@ fn gui_operator_origin_from(
             // not a credential and never suffices on its own.
             "holy-ghostty" => Some("identifier \"org.holyghostty.app\" or identifier \"org.holyghostty.app.debug\""),
             "holy-host-controller-link" => Some("identifier \"org.holyghostty.host-controller\""),
-            "sshd" | "sshd-session" => Some("anchor apple and (identifier \"com.apple.sshd\" or identifier \"com.apple.sshd-session\")"),
+            // macOS sshd rewrites comm with setproctitle. Only the exact
+            // executable or its colon-space title boundary is a candidate;
+            // the running process must still pass Apple code verification.
+            name if matches!(name, "sshd" | "sshd-session")
+                || name.starts_with("sshd: ")
+                || name.starts_with("sshd-session: ") => Some("anchor apple and (identifier \"com.apple.sshd\" or identifier \"com.apple.sshd-session\")"),
             _ => None,
         };
         if let Some(requirement) = requirement {
@@ -1751,6 +1756,76 @@ mod tests {
             );
         }
         assert!(gui_operator_origin_from(&gui_table("zsh", "launchd"), 30, |_, _| Ok(())).is_err());
+    }
+
+    #[test]
+    fn gui_operator_accepts_sshd_titles_only_after_apple_verification() {
+        for origin in [
+            "sshd-session: erik@notty",
+            "sshd-session: erik@ttys015,ttys016",
+            "sshd-session: erik [priv]",
+            "sshd: erik@notty",
+        ] {
+            let table = gui_table(origin, "launchd");
+            assert_eq!(table.get(20).unwrap().name, origin);
+            let verified = std::cell::Cell::new(false);
+            assert_eq!(
+                gui_operator_origin_from(&table, 30, |pid, requirement| {
+                    assert_eq!(pid, 20);
+                    assert_eq!(
+                        requirement,
+                        "anchor apple and (identifier \"com.apple.sshd\" or identifier \"com.apple.sshd-session\")"
+                    );
+                    verified.set(true);
+                    Ok(())
+                }),
+                Ok(()),
+                "{origin}"
+            );
+            assert!(verified.get(), "{origin}");
+            assert_eq!(
+                gui_operator_origin_from(&table, 30, |_, _| Err("forged code".into())),
+                Err("forged code".into()),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn gui_operator_rejects_sshd_title_lookalikes_before_verification() {
+        for origin in [
+            "sshd-session-helper",
+            "sshd-session-evil",
+            "sshd-sessionfake",
+            "sshdfake",
+            "sshd-session:erik@notty",
+            "sshd:erik@notty",
+            "sshd-session-helper: erik@notty",
+        ] {
+            let table = gui_table(origin, "launchd");
+            assert!(
+                gui_operator_origin_from(&table, 30, |_, _| panic!(
+                    "lookalike {origin} must not reach code verification"
+                ))
+                .is_err(),
+                "{origin}"
+            );
+        }
+    }
+
+    #[test]
+    fn gui_operator_rejects_agents_beneath_sshd_titles_before_verification() {
+        for runtime in ["agy", "claude", "codex", "opencode"] {
+            let table = gui_table(runtime, "sshd-session: erik@notty");
+            let refusal = operator_ancestry_guard(&table, 30).unwrap_err();
+            assert!(refusal.contains(runtime_for_executable(runtime).unwrap()));
+            assert_eq!(
+                gui_operator_origin_from(&table, 30, |_, _| panic!(
+                    "must refuse agent ancestry before code verification"
+                )),
+                Err(refusal)
+            );
+        }
     }
 
     #[test]
