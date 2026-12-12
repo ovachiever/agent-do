@@ -157,6 +157,1381 @@
         "personified-labor": "\\b(?:doing (?:quiet |the |heavy |real )?work|(?:does|doing) the (?:heavy )?lifting|pulling (?:its|their) weight|earning (?:its|their) keep)\\b",
         "knowing-wink": "\\b(?:and I would know|if I'?m (?:being )?honest|trust me on this|believe me,)"
       }
+    },
+    "erik-clean-2026-12-12:sovereign": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "sovereign": 0
+      },
+      "patterns": {
+        "sovereign": "\\bsovereign\\w*"
+      },
+      "ceilings": {
+        "sovereign": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:covenant": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "covenant": 0
+      },
+      "patterns": {
+        "covenant": "\\bcovenant\\w*"
+      },
+      "ceilings": {
+        "covenant": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:unmistakable": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "unmistakable": 0
+      },
+      "patterns": {
+        "unmistakable": "\\bunmistakabl\\w+"
+      },
+      "ceilings": {
+        "unmistakable": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:unhurried": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "unhurried": 0
+      },
+      "patterns": {
+        "unhurried": "\\bunhurried\\w*"
+      },
+      "ceilings": {
+        "unhurried": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:uncompromising": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "uncompromising": 0
+      },
+      "patterns": {
+        "uncompromising": "\\buncompromising\\w*"
+      },
+      "ceilings": {
+        "uncompromising": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:incorruptible": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "incorruptible": 0
+      },
+      "patterns": {
+        "incorruptible": "\\b(incorruptib\\w+|uncorrupted)"
+      },
+      "ceilings": {
+        "incorruptible": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:unflinching": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "unflinching": 0
+      },
+      "patterns": {
+        "unflinching": "\\bunflinching\\w*"
+      },
+      "ceilings": {
+        "unflinching": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:stewardship": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "stewardship": 2
+      },
+      "patterns": {
+        "stewardship": "\\b(stewardship|custodial)"
+      },
+      "ceilings": {
+        "stewardship": 0.206831649378988
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 2
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:consecrated": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "consecrated": 5
+      },
+      "patterns": {
+        "consecrated": "\\b(sacred|consecrat\\w+)"
+      },
+      "ceilings": {
+        "consecrated": 0.51707912344747
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 5
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:crown": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "crown": 0
+      },
+      "patterns": {
+        "crown": "\\b(crowns?|crowned|coronation)\\b"
+      },
+      "ceilings": {
+        "crown": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:summit": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "summit": 0
+      },
+      "patterns": {
+        "summit": "\\bsummits?\\b"
+      },
+      "ceilings": {
+        "summit": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:harvest": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "harvest": 0
+      },
+      "patterns": {
+        "harvest": "\\bharvest\\w*"
+      },
+      "ceilings": {
+        "harvest": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:apprenticeship": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "apprenticeship": 0
+      },
+      "patterns": {
+        "apprenticeship": "\\bapprenticeships?\\b"
+      },
+      "ceilings": {
+        "apprenticeship": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:mandate": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "mandate": 2
+      },
+      "patterns": {
+        "mandate": "\\bmandates?\\b"
+      },
+      "ceilings": {
+        "mandate": 0.206831649378988
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 2
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:crucible": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "crucible": 1
+      },
+      "patterns": {
+        "crucible": "\\bcrucibles?\\b"
+      },
+      "ceilings": {
+        "crucible": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:subterranean": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "subterranean": 0
+      },
+      "patterns": {
+        "subterranean": "\\bsubterranean"
+      },
+      "ceilings": {
+        "subterranean": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:sanctuary": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "sanctuary": 0
+      },
+      "patterns": {
+        "sanctuary": "\\bsanctuar(y|ies)\\b"
+      },
+      "ceilings": {
+        "sanctuary": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:threshold": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "threshold": 2
+      },
+      "patterns": {
+        "threshold": "\\bthresholds?\\b"
+      },
+      "ceilings": {
+        "threshold": 0.206831649378988
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 2
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:white-hot": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "white-hot": 0
+      },
+      "patterns": {
+        "white-hot": "\\bwhite-hot\\b"
+      },
+      "ceilings": {
+        "white-hot": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:alchemy": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "alchemy": 0
+      },
+      "patterns": {
+        "alchemy": "\\balchem\\w+"
+      },
+      "ceilings": {
+        "alchemy": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:forge": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "forge": 0
+      },
+      "patterns": {
+        "forge": "\\bforg(e|ed|es|ing)\\b"
+      },
+      "ceilings": {
+        "forge": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:furnace": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "furnace": 0
+      },
+      "patterns": {
+        "furnace": "\\bfurnaces?\\b"
+      },
+      "ceilings": {
+        "furnace": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:non-negotiable": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "non-negotiable": 1
+      },
+      "patterns": {
+        "non-negotiable": "\\bnon-negotiable\\b"
+      },
+      "ceilings": {
+        "non-negotiable": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:high-stakes": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "high-stakes": 0
+      },
+      "patterns": {
+        "high-stakes": "\\bhigh-stakes\\b"
+      },
+      "ceilings": {
+        "high-stakes": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:performative": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "performative": 0
+      },
+      "patterns": {
+        "performative": "\\bperformative\\b"
+      },
+      "ceilings": {
+        "performative": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:groupthink": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "groupthink": 0
+      },
+      "patterns": {
+        "groupthink": "\\bgroupthink\\b"
+      },
+      "ceilings": {
+        "groupthink": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:lukewarm": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "lukewarm": 0
+      },
+      "patterns": {
+        "lukewarm": "\\blukewarm\\b"
+      },
+      "ceilings": {
+        "lukewarm": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:half-hearted": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "half-hearted": 0
+      },
+      "patterns": {
+        "half-hearted": "\\bhalf-hearted\\w*"
+      },
+      "ceilings": {
+        "half-hearted": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:never-meant-to": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "never-meant-to": 0
+      },
+      "patterns": {
+        "never-meant-to": "\\byou were never (meant|built|wired) to\\b"
+      },
+      "ceilings": {
+        "never-meant-to": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:inside-out": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "inside-out": 1
+      },
+      "patterns": {
+        "inside-out": "\\bfrom the inside out\\b"
+      },
+      "ceilings": {
+        "inside-out": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:all-the-way-down": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "all-the-way-down": 0
+      },
+      "patterns": {
+        "all-the-way-down": "\\ball the way down\\b"
+      },
+      "ceilings": {
+        "all-the-way-down": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:behind-closed-doors": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "behind-closed-doors": 0
+      },
+      "patterns": {
+        "behind-closed-doors": "\\bbehind closed doors\\b"
+      },
+      "ceilings": {
+        "behind-closed-doors": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:exact-same-moment": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "exact-same-moment": 0
+      },
+      "patterns": {
+        "exact-same-moment": "\\bat the exact same (time|moment)\\b"
+      },
+      "ceilings": {
+        "exact-same-moment": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:fam-forge": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "fam-forge": 1
+      },
+      "patterns": {
+        "fam-forge": "\\b(forg(e|ed|es|ing)|furnaces?|volcanic|steel|crucibles?|weld\\w*|temper(ed|ing)|alchem\\w+|anvils?|white-hot|molten|kilns?|smelt\\w*|titanium|ironclad)\\b"
+      },
+      "ceilings": {
+        "fam-forge": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:fam-masonry": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "fam-masonry": 17
+      },
+      "patterns": {
+        "fam-masonry": "\\b(thresholds?|sanctuar(y|ies)|subterranean|chambers?|bedrock|underground|granite|workshops?|vaults?|watchtowers?|pillars?|workbench(es)?|blueprints?|cathedrals?|scaffold\\w*|floorboards|porch|fortress\\w*|studs)\\b"
+      },
+      "ceilings": {
+        "fam-masonry": 1.7580690197213977
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 17
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:fam-machinery": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "fam-machinery": 28
+      },
+      "patterns": {
+        "fam-machinery": "\\b(engines?|wired|wiring|diagnostics?|radars?|instruments?|circuit\\w*|forensic\\w*|blades?|scalpel|compass(es)?|barometers?|hydrophone|sonar|seismograph|antennae?|x-ray|calibrat\\w+|machinery|apparatus|turbines?|gyroscop\\w+)\\b"
+      },
+      "ceilings": {
+        "fam-machinery": 2.8956430913058315
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 28
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:particularly": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "particularly": 2
+      },
+      "patterns": {
+        "particularly": "\\bparticularly\\b"
+      },
+      "ceilings": {
+        "particularly": 0.206831649378988
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 2
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:essentially": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "essentially": 0
+      },
+      "patterns": {
+        "essentially": "\\bessentially\\b"
+      },
+      "ceilings": {
+        "essentially": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:increasingly": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "increasingly": 0
+      },
+      "patterns": {
+        "increasingly": "\\bincreasingly\\b"
+      },
+      "ceilings": {
+        "increasingly": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:remarkable": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "remarkable": 0
+      },
+      "patterns": {
+        "remarkable": "\\bremarkable\\b"
+      },
+      "ceilings": {
+        "remarkable": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:fascinating": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "fascinating": 1
+      },
+      "patterns": {
+        "fascinating": "\\bfascinating\\b"
+      },
+      "ceilings": {
+        "fascinating": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:numerous": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "numerous": 1
+      },
+      "patterns": {
+        "numerous": "\\bnumerous\\b"
+      },
+      "ceilings": {
+        "numerous": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:overall": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "overall": 2
+      },
+      "patterns": {
+        "overall": "\\boverall\\b"
+      },
+      "ceilings": {
+        "overall": 0.206831649378988
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 2
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:valuable": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "valuable": 0
+      },
+      "patterns": {
+        "valuable": "\\bvaluable\\b"
+      },
+      "ceilings": {
+        "valuable": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:emphasize": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "emphasize": 0
+      },
+      "patterns": {
+        "emphasize": "\\bemphasize\\b"
+      },
+      "ceilings": {
+        "emphasize": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:emphasizing": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "emphasizing": 0
+      },
+      "patterns": {
+        "emphasizing": "\\bemphasizing\\b"
+      },
+      "ceilings": {
+        "emphasizing": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:fundamentally": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "fundamentally": 0
+      },
+      "patterns": {
+        "fundamentally": "\\bfundamentally\\b"
+      },
+      "ceilings": {
+        "fundamentally": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:arguably": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "arguably": 1
+      },
+      "patterns": {
+        "arguably": "\\barguably\\b"
+      },
+      "ceilings": {
+        "arguably": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:innovative": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "innovative": 1
+      },
+      "patterns": {
+        "innovative": "\\binnovative\\b"
+      },
+      "ceilings": {
+        "innovative": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:aligns": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "aligns": 1
+      },
+      "patterns": {
+        "aligns": "\\baligns\\b"
+      },
+      "ceilings": {
+        "aligns": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:not-only-but": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "not-only-but": 1
+      },
+      "patterns": {
+        "not-only-but": "\\bnot only\\b[^.?!]{0,80}?\\bbut\\b"
+      },
+      "ceilings": {
+        "not-only-but": 0.103415824689494
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 1
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:not-just-but": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "not-just-but": 13
+      },
+      "patterns": {
+        "not-just-but": "\\bnot (?:just|merely|simply)\\b[^.?!]{0,80}?\\bbut\\b"
+      },
+      "ceilings": {
+        "not-just-but": 1.344405720963422
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 13
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:serves-as": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "serves-as": 0
+      },
+      "patterns": {
+        "serves-as": "\\b(?:serves|stands|functions|acts) as\\b"
+      },
+      "ceilings": {
+        "serves-as": 0.0
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 0
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:triad": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "triad": 16
+      },
+      "patterns": {
+        "triad": "\\b[A-Za-z']+, [a-z']+, and [a-z']+\\b"
+      },
+      "ceilings": {
+        "triad": 1.654653195031904
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 16
+        }
+      ]
+    },
+    "erik-clean-2026-12-12:whether-or": {
+      "kind": "computed",
+      "measured_on": "2026-12-12",
+      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
+      "method": "Exact matches / prose words; caller attests corpus provenance.",
+      "preprocessing": "deai-prose-v1",
+      "words": 96697,
+      "counts": {
+        "whether-or": 5
+      },
+      "patterns": {
+        "whether-or": "\\bwhether\\b[^.?!]{3,60}\\bor\\b[^.?!]{3,60}[,.]"
+      },
+      "ceilings": {
+        "whether-or": 0.51707912344747
+      },
+      "files": [
+        {
+          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
+          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
+          "words": 96697,
+          "count": 5
+        }
+      ]
     }
   },
   "rules": [
@@ -908,6 +2283,258 @@
       "label": "knowing wink (and I would know etc.)",
       "pattern": "\\b(?:and I would know|if I'?m (?:being )?honest|trust me on this|believe me,)",
       "evidence": "House ruling 2026-09-10/11; certified corpus counts in source linter"
+    },
+    {
+      "id": "sovereign",
+      "tier": 2,
+      "label": "sovereign",
+      "pattern": "\\bsovereign\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 90 hits = 9.02/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (87x the human rate or floor)"
+    },
+    {
+      "id": "covenant",
+      "tier": 2,
+      "label": "covenant",
+      "pattern": "\\bcovenant\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 53 hits = 5.31/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (51x the human rate or floor)"
+    },
+    {
+      "id": "unmistakable",
+      "tier": 2,
+      "label": "unmistakable",
+      "pattern": "\\bunmistakabl\\w+",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 64 hits = 6.41/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (62x the human rate or floor)"
+    },
+    {
+      "id": "unhurried",
+      "tier": 2,
+      "label": "unhurried",
+      "pattern": "\\bunhurried\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 51 hits = 5.11/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (49x the human rate or floor)"
+    },
+    {
+      "id": "uncompromising",
+      "tier": 2,
+      "label": "uncompromising",
+      "pattern": "\\buncompromising\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 27 hits = 2.71/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (26x the human rate or floor)"
+    },
+    {
+      "id": "incorruptible",
+      "tier": 2,
+      "label": "incorruptible / uncorrupted",
+      "pattern": "\\b(incorruptib\\w+|uncorrupted)",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 18 hits = 1.80/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (17x the human rate or floor)"
+    },
+    {
+      "id": "unflinching",
+      "tier": 2,
+      "label": "unflinching",
+      "pattern": "\\bunflinching\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 6 hits = 0.60/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (6x the human rate or floor)"
+    },
+    {
+      "id": "stewardship",
+      "tier": 2,
+      "label": "stewardship / custodial",
+      "pattern": "\\b(stewardship|custodial)",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 38 hits = 3.81/10k vs Erik paste-cleaned chat 2 hits = 0.21/10k (18x the human rate or floor)"
+    },
+    {
+      "id": "consecrated",
+      "tier": 2,
+      "label": "sacred / consecrated",
+      "pattern": "\\b(sacred|consecrat\\w+)",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 38 hits = 3.81/10k vs Erik paste-cleaned chat 5 hits = 0.52/10k (7x the human rate or floor)"
+    },
+    {
+      "id": "crown",
+      "tier": 2,
+      "label": "crown / coronation",
+      "pattern": "\\b(crowns?|crowned|coronation)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 44 hits = 4.41/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (43x the human rate or floor)"
+    },
+    {
+      "id": "summit",
+      "tier": 2,
+      "label": "summit",
+      "pattern": "\\bsummits?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 60 hits = 6.01/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (58x the human rate or floor)"
+    },
+    {
+      "id": "harvest",
+      "tier": 2,
+      "label": "harvest",
+      "pattern": "\\bharvest\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 44 hits = 4.41/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (43x the human rate or floor)"
+    },
+    {
+      "id": "apprenticeship",
+      "tier": 2,
+      "label": "apprenticeship",
+      "pattern": "\\bapprenticeships?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 21 hits = 2.10/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (20x the human rate or floor)"
+    },
+    {
+      "id": "mandate",
+      "tier": 2,
+      "label": "mandate",
+      "pattern": "\\bmandates?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 11 hits = 1.10/10k vs Erik paste-cleaned chat 2 hits = 0.21/10k (5x the human rate or floor)"
+    },
+    {
+      "id": "crucible",
+      "tier": 2,
+      "label": "crucible",
+      "pattern": "\\bcrucibles?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 17 hits = 1.70/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (16x the human rate or floor)"
+    },
+    {
+      "id": "subterranean",
+      "tier": 2,
+      "label": "subterranean",
+      "pattern": "\\bsubterranean",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 61 hits = 6.11/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (59x the human rate or floor)"
+    },
+    {
+      "id": "sanctuary",
+      "tier": 2,
+      "label": "sanctuary",
+      "pattern": "\\bsanctuar(y|ies)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (103x the human rate or floor)"
+    },
+    {
+      "id": "threshold",
+      "tier": 2,
+      "label": "threshold",
+      "pattern": "\\bthresholds?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 2 hits = 0.21/10k (51x the human rate or floor)"
+    },
+    {
+      "id": "white-hot",
+      "tier": 2,
+      "label": "white-hot",
+      "pattern": "\\bwhite-hot\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 4 hits = 0.40/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (4x the human rate or floor)"
+    },
+    {
+      "id": "alchemy",
+      "tier": 2,
+      "label": "alchemy / alchemical",
+      "pattern": "\\balchem\\w+",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 10 hits = 1.00/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (10x the human rate or floor)"
+    },
+    {
+      "id": "forge",
+      "tier": 2,
+      "label": "forge / forged",
+      "pattern": "\\bforg(e|ed|es|ing)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 66 hits = 6.61/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (64x the human rate or floor)"
+    },
+    {
+      "id": "furnace",
+      "tier": 2,
+      "label": "furnace",
+      "pattern": "\\bfurnaces?\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 33 hits = 3.31/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (32x the human rate or floor)"
+    },
+    {
+      "id": "non-negotiable",
+      "tier": 2,
+      "label": "non-negotiable",
+      "pattern": "\\bnon-negotiable\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 23 hits = 2.31/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (22x the human rate or floor)"
+    },
+    {
+      "id": "high-stakes",
+      "tier": 2,
+      "label": "high-stakes",
+      "pattern": "\\bhigh-stakes\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 20 hits = 2.00/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (19x the human rate or floor)"
+    },
+    {
+      "id": "performative",
+      "tier": 2,
+      "label": "performative",
+      "pattern": "\\bperformative\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 10 hits = 1.00/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (10x the human rate or floor)"
+    },
+    {
+      "id": "groupthink",
+      "tier": 2,
+      "label": "groupthink",
+      "pattern": "\\bgroupthink\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 7 hits = 0.70/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (7x the human rate or floor)"
+    },
+    {
+      "id": "lukewarm",
+      "tier": 2,
+      "label": "lukewarm",
+      "pattern": "\\blukewarm\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 6 hits = 0.60/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (6x the human rate or floor)"
+    },
+    {
+      "id": "half-hearted",
+      "tier": 2,
+      "label": "half-hearted",
+      "pattern": "\\bhalf-hearted\\w*",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 5 hits = 0.50/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (5x the human rate or floor)"
+    },
+    {
+      "id": "never-meant-to",
+      "tier": 3,
+      "label": "you were never meant/built/wired to",
+      "pattern": "\\byou were never (meant|built|wired) to\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 11 hits = 1.10/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (11x the human rate or floor)"
+    },
+    {
+      "id": "inside-out",
+      "tier": 3,
+      "label": "from the inside out",
+      "pattern": "\\bfrom the inside out\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 5 hits = 0.50/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (5x the human rate or floor)"
+    },
+    {
+      "id": "all-the-way-down",
+      "tier": 3,
+      "label": "all the way down",
+      "pattern": "\\ball the way down\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 14 hits = 1.40/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (14x the human rate or floor)"
+    },
+    {
+      "id": "behind-closed-doors",
+      "tier": 3,
+      "label": "behind closed doors",
+      "pattern": "\\bbehind closed doors\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 23 hits = 2.31/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (22x the human rate or floor)"
+    },
+    {
+      "id": "exact-same-moment",
+      "tier": 3,
+      "label": "at the exact same time/moment",
+      "pattern": "\\bat the exact same (time|moment)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 24 hits = 2.41/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (23x the human rate or floor)"
+    },
+    {
+      "id": "fam-forge",
+      "tier": 3,
+      "label": "forge-and-furnace imagery density",
+      "pattern": "\\b(forg(e|ed|es|ing)|furnaces?|volcanic|steel|crucibles?|weld\\w*|temper(ed|ing)|alchem\\w+|anvils?|white-hot|molten|kilns?|smelt\\w*|titanium|ironclad)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 195 hits = 19.54/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (189x the human rate or floor)"
+    },
+    {
+      "id": "fam-masonry",
+      "tier": 3,
+      "label": "masonry-and-vault imagery density",
+      "pattern": "\\b(thresholds?|sanctuar(y|ies)|subterranean|chambers?|bedrock|underground|granite|workshops?|vaults?|watchtowers?|pillars?|workbench(es)?|blueprints?|cathedrals?|scaffold\\w*|floorboards|porch|fortress\\w*|studs)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 483 hits = 48.41/10k vs Erik paste-cleaned chat 17 hits = 1.76/10k (28x the human rate or floor)"
+    },
+    {
+      "id": "fam-machinery",
+      "tier": 3,
+      "label": "instrument-and-machinery imagery density",
+      "pattern": "\\b(engines?|wired|wiring|diagnostics?|radars?|instruments?|circuit\\w*|forensic\\w*|blades?|scalpel|compass(es)?|barometers?|hydrophone|sonar|seismograph|antennae?|x-ray|calibrat\\w+|machinery|apparatus|turbines?|gyroscop\\w+)\\b",
+      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 476 hits = 47.71/10k vs Erik paste-cleaned chat 28 hits = 2.90/10k (16x the human rate or floor)"
     }
   ]
 }

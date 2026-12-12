@@ -93,6 +93,22 @@ one occurrence per **that rule's** measured corpus. Raw original per-rule
 counts were not retained for the older study; this migration imports its
 reported measurements and does not claim to have rerun that study.
 
+**2026-12-12 promotion (Erik).** 36 costume rules (28 words, 5 sentence
+moves, 3 imagery families: forge, masonry, machinery) came from AI-written
+astrology reading books, where each ran 4x to 189x Erik's rate. Their
+ceilings are computed on `substack-writings/voice/corpus/erik-chat-paste-cleaned.txt`
+(the certified chat minus paste-shaped messages; `build_paste_cleaned.py`
+rebuilds it). The same corpus re-measured every older rate rule. A ceiling
+was replaced only where the new effective value is lower: Erik's chat is
+instruction-heavy ("ensure" runs 11.9/10k), so it may tighten a ceiling but
+never loosen one. Each rule's `evidence` carries both rates. Default and
+product-answer exempt the families and literal technical words (threshold,
+forge, harvest, mandate, non-negotiable, high-stakes); email exempts
+machinery, threshold, harvest and mandate.
+
+A zero-use human rate sets the ceiling at one use per measured corpus, so a
+single use passes only in documents of roughly 5,000 words or more.
+
 ## Adding a measured tell
 
 Measure the proposed pattern on a corpus whose provenance you can attest:

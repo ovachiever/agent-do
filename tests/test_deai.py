@@ -36,7 +36,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [49, 46, 12])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [49, 74, 20])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -183,7 +183,17 @@ class DeaiTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         payload = json.loads(result.stdout)
         self.assertEqual(payload["total_packs"], 1)
-        self.assertEqual(len(payload["rules"]), 107)
+        self.assertEqual(len(payload["rules"]), len(self.catalog["rules"]))
+
+    def test_costume_words_flag_on_repeat_and_stay_quiet_once(self):
+        # Zero human uses puts the ceiling at the corpus floor: one use passes only in a long text.
+        filler = " plain words" * 2800
+        self.assertNotIn("sanctuary", self.ids("The house was a sanctuary." + filler))
+        self.assertIn("sanctuary", self.ids("The house was a sanctuary." + " plain words" * 200))
+        self.assertIn("sanctuary", self.ids("A sanctuary. Another sanctuary." + filler))
+        engines = "The engine reads the instruments, the wiring, the diagnostics, the circuit. " * 3
+        self.assertIn("fam-machinery", self.ids(engines + filler))
+        self.assertNotIn("fam-machinery", self.ids(engines + filler, register="default"))
 
     def test_public_stdin_defaults_to_all_and_technical_pack_stays_opt_in(self):
         text = "A robust architecture with structural typing."

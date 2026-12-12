@@ -28,28 +28,28 @@
       "measurement": "human-2026-09-08"
     },
     "particularly": {
-      "per_10k": 0.81,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.206831649378988,
+      "measurement": "erik-clean-2026-12-12:particularly"
     },
     "essentially": {
-      "per_10k": 0.2,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:essentially"
     },
     "increasingly": {
-      "per_10k": 0.39,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:increasingly"
     },
     "remarkable": {
-      "per_10k": 0.59,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:remarkable"
     },
     "remarkably": {
       "per_10k": 0.09,
       "measurement": "human-2026-09-08"
     },
     "fascinating": {
-      "per_10k": 0.2,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:fascinating"
     },
     "profound": {
       "per_10k": 0.0,
@@ -92,16 +92,16 @@
       "measurement": "human-2026-09-08"
     },
     "numerous": {
-      "per_10k": 0.18,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:numerous"
     },
     "overall": {
-      "per_10k": 0.36,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.206831649378988,
+      "measurement": "erik-clean-2026-12-12:overall"
     },
     "valuable": {
-      "per_10k": 1.26,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:valuable"
     },
     "ensure": {
       "per_10k": 3.42,
@@ -124,12 +124,12 @@
       "measurement": "human-2026-09-08"
     },
     "emphasize": {
-      "per_10k": 0.18,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:emphasize"
     },
     "emphasizing": {
-      "per_10k": 0.2,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:emphasizing"
     },
     "enhance": {
       "per_10k": 0.0,
@@ -140,28 +140,28 @@
       "measurement": "human-2026-09-08"
     },
     "fundamentally": {
-      "per_10k": 0.2,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:fundamentally"
     },
     "arguably": {
-      "per_10k": 0.2,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:arguably"
     },
     "compelling": {
       "per_10k": 0.0,
       "measurement": "human-2026-09-08"
     },
     "innovative": {
-      "per_10k": 0.18,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:innovative"
     },
     "undoubtedly": {
       "per_10k": 0.09,
       "measurement": "human-2026-09-08"
     },
     "aligns": {
-      "per_10k": 0.17,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:aligns"
     },
     "realm": {
       "per_10k": 0.0,
@@ -192,32 +192,32 @@
       "measurement": "human-2026-09-08"
     },
     "not-only-but": {
-      "per_10k": 0.72,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:not-only-but"
     },
     "not-just-but": {
-      "per_10k": 1.89,
-      "measurement": "human-2026-09-08"
+      "per_10k": 1.344405720963422,
+      "measurement": "erik-clean-2026-12-12:not-just-but"
     },
     "not-x-its-y": {
       "per_10k": 0.81,
       "measurement": "human-2026-09-08"
     },
     "serves-as": {
-      "per_10k": 0.18,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:serves-as"
     },
     "triad": {
-      "per_10k": 1.98,
-      "measurement": "human-2026-09-08"
+      "per_10k": 1.654653195031904,
+      "measurement": "erik-clean-2026-12-12:triad"
     },
     "from-to": {
       "per_10k": 1.53,
       "measurement": "human-2026-09-08"
     },
     "whether-or": {
-      "per_10k": 1.17,
-      "measurement": "human-2026-09-08"
+      "per_10k": 0.51707912344747,
+      "measurement": "erik-clean-2026-12-12:whether-or"
     },
     "instant-answer": {
       "per_10k": 1.08,
@@ -238,6 +238,150 @@
     "knowing-wink": {
       "per_10k": 0.0,
       "measurement": "erik-2026-09-11"
+    },
+    "sovereign": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:sovereign"
+    },
+    "covenant": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:covenant"
+    },
+    "unmistakable": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:unmistakable"
+    },
+    "unhurried": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:unhurried"
+    },
+    "uncompromising": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:uncompromising"
+    },
+    "incorruptible": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:incorruptible"
+    },
+    "unflinching": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:unflinching"
+    },
+    "stewardship": {
+      "per_10k": 0.206831649378988,
+      "measurement": "erik-clean-2026-12-12:stewardship"
+    },
+    "consecrated": {
+      "per_10k": 0.51707912344747,
+      "measurement": "erik-clean-2026-12-12:consecrated"
+    },
+    "crown": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:crown"
+    },
+    "summit": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:summit"
+    },
+    "harvest": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:harvest"
+    },
+    "apprenticeship": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:apprenticeship"
+    },
+    "mandate": {
+      "per_10k": 0.206831649378988,
+      "measurement": "erik-clean-2026-12-12:mandate"
+    },
+    "crucible": {
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:crucible"
+    },
+    "subterranean": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:subterranean"
+    },
+    "sanctuary": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:sanctuary"
+    },
+    "threshold": {
+      "per_10k": 0.206831649378988,
+      "measurement": "erik-clean-2026-12-12:threshold"
+    },
+    "white-hot": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:white-hot"
+    },
+    "alchemy": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:alchemy"
+    },
+    "forge": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:forge"
+    },
+    "furnace": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:furnace"
+    },
+    "non-negotiable": {
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:non-negotiable"
+    },
+    "high-stakes": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:high-stakes"
+    },
+    "performative": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:performative"
+    },
+    "groupthink": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:groupthink"
+    },
+    "lukewarm": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:lukewarm"
+    },
+    "half-hearted": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:half-hearted"
+    },
+    "never-meant-to": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:never-meant-to"
+    },
+    "inside-out": {
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:inside-out"
+    },
+    "all-the-way-down": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:all-the-way-down"
+    },
+    "behind-closed-doors": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:behind-closed-doors"
+    },
+    "exact-same-moment": {
+      "per_10k": 0.0,
+      "measurement": "erik-clean-2026-12-12:exact-same-moment"
+    },
+    "fam-forge": {
+      "per_10k": 0.103415824689494,
+      "measurement": "erik-clean-2026-12-12:fam-forge"
+    },
+    "fam-masonry": {
+      "per_10k": 1.7580690197213977,
+      "measurement": "erik-clean-2026-12-12:fam-masonry"
+    },
+    "fam-machinery": {
+      "per_10k": 2.8956430913058315,
+      "measurement": "erik-clean-2026-12-12:fam-machinery"
     }
   },
   "whitelist": [
@@ -287,6 +431,21 @@
       ],
       "source": "mn-e6e2e0 register design, 2026-09-18 policy decision",
       "reason": "Lists, role descriptions, ranges, and alternatives carry concrete instructions in code docs and product answers; their mere presence is not a prose tell in this register."
+    },
+    {
+      "source": "Erik 2026-12-12 costume-word promotion",
+      "reason": "Technical prose uses these literally (engines, thresholds, git forges, harvest scripts, mandates); the costume ban targets readings and essays. Erik 2026-12-12.",
+      "rules": [
+        "fam-machinery",
+        "fam-masonry",
+        "fam-forge",
+        "threshold",
+        "forge",
+        "harvest",
+        "mandate",
+        "non-negotiable",
+        "high-stakes"
+      ]
     }
   ]
 }
