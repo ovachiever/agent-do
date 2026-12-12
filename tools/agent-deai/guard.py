@@ -48,7 +48,7 @@ def check(register):
                 if b"\0" in raw:
                     payload["skipped"].append({"path": path, "reason": "binary content"})
                     continue
-                result = deai.lint_text(raw.decode("utf-8"), catalog, packs[register])
+                result = deai.lint_text(raw.decode("utf-8"), catalog, deai.pack_for(packs, register))
                 payload["files"].append({"path": path, "blob": blob.decode("ascii"), **result})
             except (OSError, UnicodeError, ValueError) as exc:
                 payload["errors"].append({"path": path, "error": str(exc)})

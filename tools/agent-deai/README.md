@@ -5,7 +5,7 @@ Python 3.10+; the commit-time guard also needs Git. No network calls or prose
 input rewrites.
 
 ```bash
-agent-do deai lint draft.md --register essay
+agent-do deai lint draft.md            # all pack, every rule
 agent-do deai lint README.md --json
 agent-do deai lint - --register product-answer --json < answer.md
 agent-do deai packs --register email --json
@@ -22,12 +22,12 @@ original line, column, and text. `success` says whether the command ran;
 ```bash
 agent-do deai guard check --json
 agent-do deai guard install
-agent-do deai guard install --register essay
+agent-do deai guard install
 ```
 
 The Git pre-commit guard runs for every harness, including Codex, Droid, and
-Cursor. It uses the same deai engine and defaults to the technical-safe
-`default` pack. It checks the complete staged versions of added or modified
+Cursor. It uses the same deai engine and defaults to the strict
+`all` pack. It checks the complete staged versions of added or modified
 `.md`, `.markdown`, `.rst`, and `.txt` files, including rename destinations.
 Unstaged edits and untracked files do not enter the check. Deleted files,
 symlinks, and binary content are not linted. Names with spaces or newlines are
@@ -51,12 +51,12 @@ existing commit gate.
 
 | Pack | Policy |
 | --- | --- |
-| `essay` | All house bans and measured rate rules, including structural and architecture from the existing essay voice law. |
+| `all` | Every rule, nothing exempted. The default when `--register` is omitted (Erik, 2026-12-12). `essay` is an alias kept for installed hooks and scripts. |
 | `default` | Keeps high-signal words and phrases; exempts ambiguous technical words and functional list/range/role constructions. |
 | `email` | Permits technical vocabulary, scheduling ranges, and alternatives; retains prose constructions and house tells. |
 | `product-answer` | Permits the same technical vocabulary and instructional formatting as default. Separate pack so future measured changes remain explicit. |
 
-The default cannot infer whether "robust" is literal or promotional from one
+The `default` pack (opt-in since 2026-12-12) cannot infer whether "robust" is literal or promotional from one
 word. Its whitelist exempts that ambiguous word rule. It still catches
 phrases such as "it is worth noting" and "let me explain". Code fences
 (backticks and tildes), inline code, YAML frontmatter, HTML comments, URLs,
@@ -78,7 +78,7 @@ false-positive guarantees.
 `voice/ai-speak-lexicon.md`. The local `ai-speak-lexicon.md` is an unchanged
 historical evidence snapshot; its relative links refer to that source repo.
 The executable rules now live here. The Substack entry point delegates to
-`agent-do deai lint --register essay` and keeps its optional word-hunt review
+`agent-do deai lint --register essay` (alias of `all`) and keeps its optional word-hunt review
 advisory. That feed does not become automatic bans.
 
 The migration retains 47 source bans, 46 word-rate rules, and 12 construction

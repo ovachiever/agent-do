@@ -1461,12 +1461,12 @@ Concurrency: `mixed`
 
 - lint essays, email, technical prose, and product answers without rewriting input
 - report every finding with source line, column, rule, and measurement provenance
-- preserve strict essay rules while allowing literal technical language in the default pack
+- run every rule by default (the all pack); opt into the technical-safe default pack for code docs
 - measure proposed rules on a local corpus with word denominators and content hashes
 
 **Commands**
 
-- `lint`: lint \<file...|-> [--register essay|email|default|product-answer] [--json]; exit 0 clean, 1 findings, 2 error
+- `lint`: lint \<file...|-> [--register all|email|default|product-answer] [--json] (default all; essay is an alias of all); exit 0 clean, 1 findings, 2 error
 - `packs`: packs [--register NAME] [--json]; complete rules, ceilings, whitelists, and provenance
 - `measure`: measure \<file...> --rule-id ID --pattern REGEX --source CITATION [--json]; exact local corpus measurement
 - `validate`: validate [--json]; reject missing measurements, changed patterns, or unattributed whitelists
@@ -1476,7 +1476,7 @@ Concurrency: `mixed`
 
 ```bash
 # lint an essay for prose tells
-agent-do deai lint draft.md --register essay
+agent-do deai lint draft.md
 # check technical prose without banning literal engineering terms
 agent-do deai lint README.md --register default --json
 # inspect register policy and measured ceilings

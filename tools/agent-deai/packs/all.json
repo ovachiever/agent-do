@@ -1,10 +1,10 @@
 {
   "schema": "deai-pack-v1",
-  "register": "essay",
+  "register": "all",
   "provenance": {
     "source": "mn-e6e2e0 + rules.json pinned source migration",
-    "calibration": "Inherited source measurements; no separate essay calibration is claimed.",
-    "policy": "Strict house essay rules."
+    "calibration": "Inherited source measurements; no separate calibration is claimed.",
+    "policy": "Strict: every rule runs, nothing exempted. Renamed from 'essay' and made the CLI default 2026-12-12 (Erik); 'essay' stays as an alias."
   },
   "ceilings": {
     "moreover": {

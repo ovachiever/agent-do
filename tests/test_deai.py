@@ -23,10 +23,10 @@ class DeaiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.catalog, cls.packs = deai.load()
 
-    def lint(self, text, register="essay"):
-        return deai.lint_text(text, self.catalog, self.packs[register])
+    def lint(self, text, register="all"):
+        return deai.lint_text(text, self.catalog, deai.pack_for(self.packs, register))
 
-    def ids(self, text, register="essay"):
+    def ids(self, text, register="all"):
         return {f["rule"] for f in self.lint(text, register)["findings"]}
 
     def cli(self, *args, stdin=None):
@@ -133,7 +133,7 @@ class DeaiTests(unittest.TestCase):
                             {"per_10k": 999, "measurement": "human-2026-09-08"}):
             with self.subTest(replacement=replacement):
                 packs = copy.deepcopy(self.packs)
-                packs["essay"]["ceilings"]["ensure"] = replacement
+                packs["all"]["ceilings"]["ensure"] = replacement
                 with self.assertRaises((ValueError, KeyError)):
                     deai.validate_data(self.catalog, packs)
 
@@ -151,7 +151,7 @@ class DeaiTests(unittest.TestCase):
         for entry in ({"rules": ["robust"], "source": "", "reason": "because"},
                       {"rules": ["typo"], "source": "policy", "reason": "because"}):
             packs = copy.deepcopy(self.packs)
-            packs["essay"]["whitelist"] = [entry]
+            packs["all"]["whitelist"] = [entry]
             with self.assertRaises(ValueError):
                 deai.validate_data(self.catalog, packs)
 
@@ -185,10 +185,20 @@ class DeaiTests(unittest.TestCase):
         self.assertEqual(payload["total_packs"], 1)
         self.assertEqual(len(payload["rules"]), 107)
 
-    def test_public_stdin_defaults_to_technical_safe_pack(self):
-        result = self.cli("lint", "-", "--json", stdin="A robust architecture with structural typing.")
+    def test_public_stdin_defaults_to_all_and_technical_pack_stays_opt_in(self):
+        text = "A robust architecture with structural typing."
+        result = self.cli("lint", "-", "--json", stdin=text)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["register"], "all")
+        result = self.cli("lint", "-", "--register", "default", "--json", stdin=text)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)["clean"])
+
+    def test_essay_alias_runs_the_all_pack_and_echoes_its_name(self):
+        self.assertIs(deai.pack_for(self.packs, "essay"), self.packs["all"])
+        result = self.cli("lint", "-", "--register", "essay", "--json", stdin="We delve.")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["register"], "essay")
 
     def test_public_findings_are_complete_and_inputs_unchanged(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -237,7 +247,7 @@ class DeaiTests(unittest.TestCase):
             deai.validate_data(None, self.packs)
         for value in (None, [], "invalid"):
             packs = copy.deepcopy(self.packs)
-            packs["essay"] = value
+            packs["all"] = value
             with self.assertRaises(ValueError):
                 deai.validate_data(self.catalog, packs)
 
@@ -342,10 +352,12 @@ class GuardTests(unittest.TestCase):
 
     def test_default_pack_matches_engine_and_explicit_register(self):
         self.stage("README.md", "A robust architecture with structural typing.\n")
-        self.assertTrue(self.check()["clean"])
-        result = self.cli("check", "--register", "essay", "--json")
-        self.assertEqual(result.returncode, 0)
-        self.assertFalse(json.loads(result.stdout)["clean"])
+        self.assertFalse(self.check()["clean"])
+        for register, clean in (("essay", False), ("default", True)):
+            result = self.cli("check", "--register", register, "--json")
+            self.assertEqual(result.returncode, 0)
+            self.assertIs(json.loads(result.stdout)["clean"], clean)
+        self.stage("README.md", "A plain sentence.\n")
         self.stage("code.md", "```\ndelve\n```\nA plain sentence.\n")
         self.assertTrue(self.check()["clean"])
 

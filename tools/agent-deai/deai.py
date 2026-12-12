@@ -12,7 +12,14 @@ import re
 import sys
 
 HERE = Path(__file__).resolve().parent
-REGISTERS = ("essay", "email", "default", "product-answer")
+REGISTERS = ("all", "email", "default", "product-answer")
+# Old names keep working for installed hooks and scripts; the result echoes the name asked for.
+ALIASES = {"essay": "all"}
+CHOICES = REGISTERS + tuple(ALIASES)
+
+
+def pack_for(packs, register):
+    return packs[ALIASES.get(register, register)]
 WORD_RE = re.compile(r"[A-Za-z']+")
 PREPROCESSING = "deai-prose-v1"
 
@@ -223,11 +230,11 @@ def main(argv=None):
                     epilog="Exit: 0 clean/success; 1 prose findings; 2 input or rule-data error. "
                            "Guard check always exits 0 (advisory). Never rewrites prose input.")
     sub = parser.add_subparsers(dest="command", required=True)
-    lint = sub.add_parser("lint", help="Lint files (or - for stdin); default register permits technical language")
+    lint = sub.add_parser("lint", help="Lint files (or - for stdin); default register 'all' runs every rule")
     lint.add_argument("paths", nargs="+")
-    lint.add_argument("--register", choices=REGISTERS, default="default")
+    lint.add_argument("--register", choices=CHOICES, default="all")
     packs_parser = sub.add_parser("packs", help="Show rules, ceilings, whitelists, and provenance")
-    packs_parser.add_argument("--register", choices=REGISTERS)
+    packs_parser.add_argument("--register", choices=CHOICES)
     validation = sub.add_parser("validate", help="Validate all rule measurements and register packs")
     measurement = sub.add_parser("measure", help="Measure a proposed rule on an explicitly sourced local corpus")
     measurement.add_argument("paths", nargs="+")
@@ -238,7 +245,7 @@ def main(argv=None):
     guard_sub = guard_parser.add_subparsers(dest="guard_command", required=True)
     for verb in ("check", "install"):
         child = guard_sub.add_parser(verb, help="Check staged prose" if verb == "check" else "Install the advisory hook")
-        child.add_argument("--register", choices=REGISTERS, default="default")
+        child.add_argument("--register", choices=CHOICES, default="all")
         child.add_argument("--json", action="store_true")
     for child in (lint, packs_parser, validation, measurement):
         child.add_argument("--json", action="store_true", help="Emit the complete machine-readable result")
@@ -251,15 +258,15 @@ def main(argv=None):
         code = 0
         payload = {"schema": "deai-result-v1", "tool": "deai", "command": args.command, "success": True}
         if args.command == "lint":
-            results = [{"path": name, **lint_text(raw, catalog, packs[args.register])}
+            results = [{"path": name, **lint_text(raw, catalog, pack_for(packs, args.register))}
                        for name, raw in read_inputs(args.paths)]
             clean = all(result["clean"] for result in results)
-            payload.update(register=args.register, provenance=packs[args.register]["provenance"],
+            payload.update(register=args.register, provenance=pack_for(packs, args.register)["provenance"],
                            clean=clean, files=results, total_files=len(results),
                            total_findings=sum(len(r["findings"]) for r in results))
             code = 0 if clean else 1
         elif args.command == "packs":
-            selected = {args.register: packs[args.register]} if args.register else packs
+            selected = {args.register: pack_for(packs, args.register)} if args.register else packs
             payload.update(packs=selected, rules=catalog["rules"], measurements=catalog["measurements"],
                            test=catalog["test"], provenance=catalog["provenance"], total_packs=len(selected))
         elif args.command == "validate":
