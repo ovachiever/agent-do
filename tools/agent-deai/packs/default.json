@@ -295,38 +295,6 @@
       "per_10k": 0.206831649378988,
       "measurement": "erik-clean-2026-12-12:mandate"
     },
-    "crucible": {
-      "per_10k": 0.103415824689494,
-      "measurement": "erik-clean-2026-12-12:crucible"
-    },
-    "subterranean": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:subterranean"
-    },
-    "sanctuary": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:sanctuary"
-    },
-    "threshold": {
-      "per_10k": 0.206831649378988,
-      "measurement": "erik-clean-2026-12-12:threshold"
-    },
-    "white-hot": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:white-hot"
-    },
-    "alchemy": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:alchemy"
-    },
-    "forge": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:forge"
-    },
-    "furnace": {
-      "per_10k": 0.0,
-      "measurement": "erik-clean-2026-12-12:furnace"
-    },
     "non-negotiable": {
       "per_10k": 0.103415824689494,
       "measurement": "erik-clean-2026-12-12:non-negotiable"
@@ -370,18 +338,6 @@
     "exact-same-moment": {
       "per_10k": 0.0,
       "measurement": "erik-clean-2026-12-12:exact-same-moment"
-    },
-    "fam-forge": {
-      "per_10k": 0.103415824689494,
-      "measurement": "erik-clean-2026-12-12:fam-forge"
-    },
-    "fam-masonry": {
-      "per_10k": 1.7580690197213977,
-      "measurement": "erik-clean-2026-12-12:fam-masonry"
-    },
-    "fam-machinery": {
-      "per_10k": 2.8956430913058315,
-      "measurement": "erik-clean-2026-12-12:fam-machinery"
     }
   },
   "whitelist": [
@@ -434,17 +390,67 @@
     },
     {
       "source": "Erik 2026-12-12 costume-word promotion",
-      "reason": "Technical prose uses these literally (engines, thresholds, git forges, harvest scripts, mandates); the costume ban targets readings and essays. Erik 2026-12-12.",
+      "reason": "Technical prose uses these literally (engines, thresholds, git forges, harvest scripts, mandates); the costume ban targets readings and essays. Erik 2026-12-12. 2026-12-13: family rules split into banned single words; exemption carried over.",
       "rules": [
-        "fam-machinery",
-        "fam-masonry",
-        "fam-forge",
         "threshold",
         "forge",
         "harvest",
         "mandate",
         "non-negotiable",
-        "high-stakes"
+        "high-stakes",
+        "furnace",
+        "crucible",
+        "alchemy",
+        "white-hot",
+        "volcanic",
+        "steel",
+        "weld",
+        "tempered",
+        "anvil",
+        "molten",
+        "kiln",
+        "smelt",
+        "titanium",
+        "ironclad",
+        "sanctuary",
+        "subterranean",
+        "chamber",
+        "bedrock",
+        "underground",
+        "granite",
+        "workshop",
+        "vault",
+        "watchtower",
+        "pillar",
+        "workbench",
+        "blueprint",
+        "cathedral",
+        "scaffold",
+        "floorboards",
+        "porch",
+        "fortress",
+        "studs",
+        "engine",
+        "wired",
+        "diagnostic",
+        "radar",
+        "instrument",
+        "circuit",
+        "forensic",
+        "blade",
+        "scalpel",
+        "compass",
+        "barometer",
+        "hydrophone",
+        "sonar",
+        "seismograph",
+        "antenna",
+        "x-ray",
+        "calibrate",
+        "machinery",
+        "apparatus",
+        "turbine",
+        "gyroscope"
       ]
     }
   ]

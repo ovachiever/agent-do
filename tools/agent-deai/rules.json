@@ -508,206 +508,6 @@
         }
       ]
     },
-    "erik-clean-2026-12-12:crucible": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "crucible": 1
-      },
-      "patterns": {
-        "crucible": "\\bcrucibles?\\b"
-      },
-      "ceilings": {
-        "crucible": 0.103415824689494
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 1
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:subterranean": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "subterranean": 0
-      },
-      "patterns": {
-        "subterranean": "\\bsubterranean"
-      },
-      "ceilings": {
-        "subterranean": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:sanctuary": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "sanctuary": 0
-      },
-      "patterns": {
-        "sanctuary": "\\bsanctuar(y|ies)\\b"
-      },
-      "ceilings": {
-        "sanctuary": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:threshold": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "threshold": 2
-      },
-      "patterns": {
-        "threshold": "\\bthresholds?\\b"
-      },
-      "ceilings": {
-        "threshold": 0.206831649378988
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 2
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:white-hot": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "white-hot": 0
-      },
-      "patterns": {
-        "white-hot": "\\bwhite-hot\\b"
-      },
-      "ceilings": {
-        "white-hot": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:alchemy": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "alchemy": 0
-      },
-      "patterns": {
-        "alchemy": "\\balchem\\w+"
-      },
-      "ceilings": {
-        "alchemy": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:forge": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "forge": 0
-      },
-      "patterns": {
-        "forge": "\\bforg(e|ed|es|ing)\\b"
-      },
-      "ceilings": {
-        "forge": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:furnace": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "furnace": 0
-      },
-      "patterns": {
-        "furnace": "\\bfurnaces?\\b"
-      },
-      "ceilings": {
-        "furnace": 0.0
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 0
-        }
-      ]
-    },
     "erik-clean-2026-12-12:non-negotiable": {
       "kind": "computed",
       "measured_on": "2026-12-12",
@@ -980,81 +780,6 @@
           "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
           "words": 96697,
           "count": 0
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:fam-forge": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "fam-forge": 1
-      },
-      "patterns": {
-        "fam-forge": "\\b(forg(e|ed|es|ing)|furnaces?|volcanic|steel|crucibles?|weld\\w*|temper(ed|ing)|alchem\\w+|anvils?|white-hot|molten|kilns?|smelt\\w*|titanium|ironclad)\\b"
-      },
-      "ceilings": {
-        "fam-forge": 0.103415824689494
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 1
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:fam-masonry": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "fam-masonry": 17
-      },
-      "patterns": {
-        "fam-masonry": "\\b(thresholds?|sanctuar(y|ies)|subterranean|chambers?|bedrock|underground|granite|workshops?|vaults?|watchtowers?|pillars?|workbench(es)?|blueprints?|cathedrals?|scaffold\\w*|floorboards|porch|fortress\\w*|studs)\\b"
-      },
-      "ceilings": {
-        "fam-masonry": 1.7580690197213977
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 17
-        }
-      ]
-    },
-    "erik-clean-2026-12-12:fam-machinery": {
-      "kind": "computed",
-      "measured_on": "2026-12-12",
-      "source": "Erik certified chat corpus (voice/corpus claude+droid, mn-e7e2c0) minus paste-shaped messages, built by substack-writings/voice/corpus/build_paste_cleaned.py; 2026-12-12",
-      "method": "Exact matches / prose words; caller attests corpus provenance.",
-      "preprocessing": "deai-prose-v1",
-      "words": 96697,
-      "counts": {
-        "fam-machinery": 28
-      },
-      "patterns": {
-        "fam-machinery": "\\b(engines?|wired|wiring|diagnostics?|radars?|instruments?|circuit\\w*|forensic\\w*|blades?|scalpel|compass(es)?|barometers?|hydrophone|sonar|seismograph|antennae?|x-ray|calibrat\\w+|machinery|apparatus|turbines?|gyroscop\\w+)\\b"
-      },
-      "ceilings": {
-        "fam-machinery": 2.8956430913058315
-      },
-      "files": [
-        {
-          "path": "substack-writings/voice/corpus/erik-chat-paste-cleaned.txt",
-          "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2",
-          "words": 96697,
-          "count": 28
         }
       ]
     },
@@ -2384,59 +2109,59 @@
     },
     {
       "id": "crucible",
-      "tier": 2,
+      "tier": 1,
       "label": "crucible",
       "pattern": "\\bcrucibles?\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 17 hits = 1.70/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (16x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 17 hits = 1.70/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (16x the human rate or floor)"
     },
     {
       "id": "subterranean",
-      "tier": 2,
+      "tier": 1,
       "label": "subterranean",
       "pattern": "\\bsubterranean",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 61 hits = 6.11/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (59x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 61 hits = 6.11/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (59x the human rate or floor)"
     },
     {
       "id": "sanctuary",
-      "tier": 2,
+      "tier": 1,
       "label": "sanctuary",
       "pattern": "\\bsanctuar(y|ies)\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (103x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (103x the human rate or floor)"
     },
     {
       "id": "threshold",
-      "tier": 2,
+      "tier": 1,
       "label": "threshold",
       "pattern": "\\bthresholds?\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 2 hits = 0.21/10k (51x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 106 hits = 10.62/10k vs Erik paste-cleaned chat 2 hits = 0.21/10k (51x the human rate or floor)"
     },
     {
       "id": "white-hot",
-      "tier": 2,
+      "tier": 1,
       "label": "white-hot",
       "pattern": "\\bwhite-hot\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 4 hits = 0.40/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (4x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 4 hits = 0.40/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (4x the human rate or floor)"
     },
     {
       "id": "alchemy",
-      "tier": 2,
+      "tier": 1,
       "label": "alchemy / alchemical",
       "pattern": "\\balchem\\w+",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 10 hits = 1.00/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (10x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 10 hits = 1.00/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (10x the human rate or floor)"
     },
     {
       "id": "forge",
-      "tier": 2,
+      "tier": 1,
       "label": "forge / forged",
       "pattern": "\\bforg(e|ed|es|ing)\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 66 hits = 6.61/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (64x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 66 hits = 6.61/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (64x the human rate or floor)"
     },
     {
       "id": "furnace",
-      "tier": 2,
+      "tier": 1,
       "label": "furnace",
       "pattern": "\\bfurnaces?\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 33 hits = 3.31/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (32x the human rate or floor)"
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. Was rate-limited: Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 33 hits = 3.31/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (32x the human rate or floor)"
     },
     {
       "id": "non-negotiable",
@@ -2516,25 +2241,333 @@
       "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 24 hits = 2.41/10k vs Erik paste-cleaned chat 0 hits = 0.00/10k (23x the human rate or floor)"
     },
     {
-      "id": "fam-forge",
-      "tier": 3,
-      "label": "forge-and-furnace imagery density",
-      "pattern": "\\b(forg(e|ed|es|ing)|furnaces?|volcanic|steel|crucibles?|weld\\w*|temper(ed|ing)|alchem\\w+|anvils?|white-hot|molten|kilns?|smelt\\w*|titanium|ironclad)\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 195 hits = 19.54/10k vs Erik paste-cleaned chat 1 hits = 0.10/10k (189x the human rate or floor)"
+      "id": "volcanic",
+      "tier": 1,
+      "label": "volcanic",
+      "pattern": "\\bvolcanic\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 23 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
     },
     {
-      "id": "fam-masonry",
-      "tier": 3,
-      "label": "masonry-and-vault imagery density",
-      "pattern": "\\b(thresholds?|sanctuar(y|ies)|subterranean|chambers?|bedrock|underground|granite|workshops?|vaults?|watchtowers?|pillars?|workbench(es)?|blueprints?|cathedrals?|scaffold\\w*|floorboards|porch|fortress\\w*|studs)\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 483 hits = 48.41/10k vs Erik paste-cleaned chat 17 hits = 1.76/10k (28x the human rate or floor)"
+      "id": "steel",
+      "tier": 1,
+      "label": "steel",
+      "pattern": "\\bsteel\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 13 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
     },
     {
-      "id": "fam-machinery",
-      "tier": 3,
-      "label": "instrument-and-machinery imagery density",
-      "pattern": "\\b(engines?|wired|wiring|diagnostics?|radars?|instruments?|circuit\\w*|forensic\\w*|blades?|scalpel|compass(es)?|barometers?|hydrophone|sonar|seismograph|antennae?|x-ray|calibrat\\w+|machinery|apparatus|turbines?|gyroscop\\w+)\\b",
-      "evidence": "Erik 2026-12-12 promotion: three AI-written astrology reading books (99777 prose words) 476 hits = 47.71/10k vs Erik paste-cleaned chat 28 hits = 2.90/10k (16x the human rate or floor)"
+      "id": "weld",
+      "tier": 1,
+      "label": "weld",
+      "pattern": "\\bweld\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 13 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "tempered",
+      "tier": 1,
+      "label": "tempered",
+      "pattern": "\\btemper(ed|ing)\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 11 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "anvil",
+      "tier": 1,
+      "label": "anvil",
+      "pattern": "\\banvils?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 4 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "molten",
+      "tier": 1,
+      "label": "molten",
+      "pattern": "\\bmolten\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 0 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "kiln",
+      "tier": 1,
+      "label": "kiln",
+      "pattern": "\\bkilns?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 0 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "smelt",
+      "tier": 1,
+      "label": "smelt",
+      "pattern": "\\bsmelt\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 0 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "titanium",
+      "tier": 1,
+      "label": "titanium",
+      "pattern": "\\btitanium\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 1 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "ironclad",
+      "tier": 1,
+      "label": "ironclad",
+      "pattern": "\\bironclad\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as forge-imagery costume; a register needing it gets its own pack. AI reading books: 0 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "chamber",
+      "tier": 1,
+      "label": "chamber",
+      "pattern": "\\bchambers?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 35 hits in 99777 words; Erik paste-cleaned chat: 1 hits in 96697 words."
+    },
+    {
+      "id": "bedrock",
+      "tier": 1,
+      "label": "bedrock",
+      "pattern": "\\bbedrock\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 28 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "underground",
+      "tier": 1,
+      "label": "underground",
+      "pattern": "\\bunderground\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 29 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "granite",
+      "tier": 1,
+      "label": "granite",
+      "pattern": "\\bgranite\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 22 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "workshop",
+      "tier": 1,
+      "label": "workshop",
+      "pattern": "\\bworkshops?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 14 hits in 99777 words; Erik paste-cleaned chat: 2 hits in 96697 words."
+    },
+    {
+      "id": "vault",
+      "tier": 1,
+      "label": "vault",
+      "pattern": "\\bvaults?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 19 hits in 99777 words; Erik paste-cleaned chat: 2 hits in 96697 words."
+    },
+    {
+      "id": "watchtower",
+      "tier": 1,
+      "label": "watchtower",
+      "pattern": "\\bwatchtowers?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 14 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "pillar",
+      "tier": 1,
+      "label": "pillar",
+      "pattern": "\\bpillars?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 14 hits in 99777 words; Erik paste-cleaned chat: 2 hits in 96697 words."
+    },
+    {
+      "id": "workbench",
+      "tier": 1,
+      "label": "workbench",
+      "pattern": "\\bworkbench(es)?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 8 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "blueprint",
+      "tier": 1,
+      "label": "blueprint",
+      "pattern": "\\bblueprints?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 7 hits in 99777 words; Erik paste-cleaned chat: 2 hits in 96697 words."
+    },
+    {
+      "id": "cathedral",
+      "tier": 1,
+      "label": "cathedral",
+      "pattern": "\\bcathedrals?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 5 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "scaffold",
+      "tier": 1,
+      "label": "scaffold",
+      "pattern": "\\bscaffold\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 5 hits in 99777 words; Erik paste-cleaned chat: 6 hits in 96697 words."
+    },
+    {
+      "id": "floorboards",
+      "tier": 1,
+      "label": "floorboards",
+      "pattern": "\\bfloorboards?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 3 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "porch",
+      "tier": 1,
+      "label": "porch",
+      "pattern": "\\bporch(es)?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 2 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "fortress",
+      "tier": 1,
+      "label": "fortress",
+      "pattern": "\\bfortress\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 4 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "studs",
+      "tier": 1,
+      "label": "studs",
+      "pattern": "\\bstuds\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as masonry-imagery costume; a register needing it gets its own pack. AI reading books: 1 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "engine",
+      "tier": 1,
+      "label": "engine",
+      "pattern": "\\bengines?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 86 hits in 99777 words; Erik paste-cleaned chat: 23 hits in 96697 words."
+    },
+    {
+      "id": "wired",
+      "tier": 1,
+      "label": "wired",
+      "pattern": "\\b(wired|wiring)\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 64 hits in 99777 words; Erik paste-cleaned chat: 1 hits in 96697 words."
+    },
+    {
+      "id": "diagnostic",
+      "tier": 1,
+      "label": "diagnostic",
+      "pattern": "\\bdiagnostics?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 61 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "radar",
+      "tier": 1,
+      "label": "radar",
+      "pattern": "\\bradars?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 40 hits in 99777 words; Erik paste-cleaned chat: 1 hits in 96697 words."
+    },
+    {
+      "id": "instrument",
+      "tier": 1,
+      "label": "instrument",
+      "pattern": "\\binstruments?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 35 hits in 99777 words; Erik paste-cleaned chat: 3 hits in 96697 words."
+    },
+    {
+      "id": "circuit",
+      "tier": 1,
+      "label": "circuit",
+      "pattern": "\\bcircuit\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 31 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "forensic",
+      "tier": 1,
+      "label": "forensic",
+      "pattern": "\\bforensic\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 28 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "blade",
+      "tier": 1,
+      "label": "blade",
+      "pattern": "\\bblades?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 21 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "scalpel",
+      "tier": 1,
+      "label": "scalpel",
+      "pattern": "\\bscalpels?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 5 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "compass",
+      "tier": 1,
+      "label": "compass",
+      "pattern": "\\bcompass(es)?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 19 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "barometer",
+      "tier": 1,
+      "label": "barometer",
+      "pattern": "\\bbarometers?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 15 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "hydrophone",
+      "tier": 1,
+      "label": "hydrophone",
+      "pattern": "\\bhydrophones?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 16 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "sonar",
+      "tier": 1,
+      "label": "sonar",
+      "pattern": "\\bsonar\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 3 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "seismograph",
+      "tier": 1,
+      "label": "seismograph",
+      "pattern": "\\bseismograph\\w*",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 2 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "antenna",
+      "tier": 1,
+      "label": "antenna",
+      "pattern": "\\bantenna[es]?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 9 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "x-ray",
+      "tier": 1,
+      "label": "x-ray",
+      "pattern": "\\bx-rays?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 16 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "calibrate",
+      "tier": 1,
+      "label": "calibrate",
+      "pattern": "\\bcalibrat\\w+",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 12 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "machinery",
+      "tier": 1,
+      "label": "machinery",
+      "pattern": "\\bmachinery\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 6 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "apparatus",
+      "tier": 1,
+      "label": "apparatus",
+      "pattern": "\\bapparatus\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 1 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "turbine",
+      "tier": 1,
+      "label": "turbine",
+      "pattern": "\\bturbines?\\b",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 3 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
+    },
+    {
+      "id": "gyroscope",
+      "tier": 1,
+      "label": "gyroscope",
+      "pattern": "\\bgyroscop\\w+",
+      "evidence": "Erik ruling 2026-12-13: banned outright as machinery-imagery costume; a register needing it gets its own pack. AI reading books: 5 hits in 99777 words; Erik paste-cleaned chat: 0 hits in 96697 words."
     }
   ]
 }

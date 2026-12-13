@@ -109,6 +109,16 @@ machinery, threshold, harvest and mandate.
 A zero-use human rate sets the ceiling at one use per measured corpus, so a
 single use passes only in documents of roughly 5,000 words or more.
 
+**2026-12-13 ban (Erik).** Every forge, masonry and machinery imagery word
+is now tier 1: 47 words that only counted toward a family, plus forge,
+furnace, crucible, alchemy, white-hot, threshold, sanctuary and subterranean.
+The three family rules are gone, since each member flags on its own. AI
+draws on these words too often for any use to pass. This is Erik's ruling,
+the one exception to the measured-tell workflow below; each rule's evidence
+cites its book and chat counts. Writing that needs them gets its own pack.
+Default and product-answer still exempt all three groups; email exempts the
+machinery words.
+
 ## Adding a measured tell
 
 Measure the proposed pattern on a corpus whose provenance you can attest:
