@@ -338,6 +338,10 @@
     "exact-same-moment": {
       "per_10k": 0.0,
       "measurement": "erik-clean-2026-12-12:exact-same-moment"
+    },
+    "ai-word-bank": {
+      "per_10k": 29.336980547492022,
+      "measurement": "google-books-2019:ai-word-bank"
     }
   },
   "whitelist": [
@@ -451,6 +455,25 @@
         "apparatus",
         "turbine",
         "gyroscope"
+      ]
+    },
+    {
+      "source": "Erik 2026-12-13 AI word list promotion",
+      "reason": "Literal technical or business usage in this register; the word bank's vocabulary (integrate, utilize, capability, methodology) is ordinary in technical prose.",
+      "rules": [
+        "onboarding",
+        "deliverables",
+        "drill-down",
+        "out-of-the-box",
+        "key-performance-indicators",
+        "continuous-improvement",
+        "target-audience",
+        "user-journey",
+        "customer-journey",
+        "mission-critical",
+        "please-note-that",
+        "as-previously-mentioned",
+        "ai-word-bank"
       ]
     }
   ]

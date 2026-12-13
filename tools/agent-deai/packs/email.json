@@ -338,6 +338,10 @@
     "exact-same-moment": {
       "per_10k": 0.0,
       "measurement": "erik-clean-2026-12-12:exact-same-moment"
+    },
+    "ai-word-bank": {
+      "per_10k": 29.336980547492022,
+      "measurement": "google-books-2019:ai-word-bank"
     }
   },
   "whitelist": [
@@ -413,6 +417,17 @@
         "apparatus",
         "turbine",
         "gyroscope"
+      ]
+    },
+    {
+      "source": "Erik 2026-12-13 AI word list promotion",
+      "reason": "Literal business usage in workplace email.",
+      "rules": [
+        "onboarding",
+        "deliverables",
+        "key-stakeholders",
+        "target-audience",
+        "key-performance-indicators"
       ]
     }
   ]

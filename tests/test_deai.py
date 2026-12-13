@@ -36,7 +36,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [104, 66, 17])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [261, 66, 18])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -194,6 +194,18 @@ class DeaiTests(unittest.TestCase):
         engines = "The engine reads the instruments and the wiring."
         self.assertTrue({"engine", "instrument", "wired"} <= self.ids(engines))
         self.assertFalse({"engine", "instrument", "wired"} & self.ids(engines, register="default"))
+
+    def test_word_bank_shares_one_allowance_and_rare_stock_phrases_are_banned(self):
+        filler = " plain words" * 500
+        few = "It was practical. The strategic part was steady. "
+        self.assertNotIn("ai-word-bank", self.ids(few + filler))
+        heavy = ("A practical, strategic, steady craft. Deeper mastery, quietly enduring, genuinely expansive, "
+                 "a breakthrough insight to unlock. ")
+        self.assertIn("ai-word-bank", self.ids(heavy + filler))
+        self.assertNotIn("ai-word-bank", self.ids(heavy + filler, register="default"))
+        self.assertIn("move-the-needle", self.ids("This will move the needle." + filler))
+        self.assertIn("onboarding", self.ids("The onboarding flow." + filler))
+        self.assertNotIn("onboarding", self.ids("The onboarding flow." + filler, register="default"))
 
     def test_public_stdin_defaults_to_all_and_technical_pack_stays_opt_in(self):
         text = "A robust architecture with structural typing."

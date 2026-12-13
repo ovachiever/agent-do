@@ -119,6 +119,23 @@ cites its book and chat counts. Writing that needs them gets its own pack.
 Default and product-answer still exempt all three groups; email exempts the
 machinery words.
 
+**2026-12-13 AI word lists (Erik).** Two published lists (a scribd overuse
+list and Wikipedia's Signs of AI writing) were sorted by how common each term
+is in ordinary pre-AI English: Google Books 2015-2019, plus wordfreq for single
+words, taking the higher rate. Terms at or above 0.493 per 10k stayed legal
+(39 words, 11 phrases). That line is where a ban would misfire on 5% of
+1,041-word essays (the mean essay length).
+
+Banning every rarer term one by one would have flagged about 96% of human
+essays, since small per-word risks add up. So the rarest 157 terms, whose
+combined rate fits the same 5% budget, are tier-1 bans. The other 289 form
+`ai-word-bank`, one rule with a shared allowance. Any member may be used, but
+the bank as a whole flags when its total is improbable at the human rate
+(29.34/10k, about 3 per 1,000 words). AI reading books run 100-135/10k. The
+bank's measurement lists every member with its own rate. Technical packs
+exempt the bank and literal business terms (onboarding, deliverables, KPIs).
+Evidence and scripts: `substack-writings/voice/deai-evidence/2026-12-13/`.
+
 ## Adding a measured tell
 
 Measure the proposed pattern on a corpus whose provenance you can attest:
