@@ -24,6 +24,11 @@ WORD_RE = re.compile(r"[A-Za-z']+")
 PREPROCESSING = "deai-prose-v1"
 
 
+def bank_pattern(members):
+    """One alternation over every member, longest term first so a phrase wins over its own words."""
+    return "(?:" + "|".join(m["pattern"] for m in sorted(members, key=lambda m: -len(m["term"]))) + ")"
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -74,6 +79,19 @@ def validate_data(catalog, packs):
                     f"{rule_id}: ceiling differs from measurement")
             require(by_id[rule_id]["pattern"] == measurement["patterns"][rule_id],
                     f"{rule_id}: pattern changed without measurement")
+            if "members" in measurement:
+                # A word bank: every member carries its own human rate; the bank's ceiling is their sum.
+                members = measurement["members"]
+                require(isinstance(members, list) and members, f"{rule_id}: empty word bank")
+                for member in members:
+                    require(member["term"] and number(member["per_10k"]),
+                            f"{rule_id}: bank member needs a term and a measured rate")
+                    require(not re.compile(member["pattern"], re.I).search(""),
+                            f"{rule_id}/{member['term']}: empty-match pattern")
+                require(rate == math.fsum(m["per_10k"] for m in members),
+                        f"{rule_id}: bank ceiling differs from its members' rates")
+                require(by_id[rule_id]["pattern"] == bank_pattern(members),
+                        f"{rule_id}: bank pattern differs from its members")
             if measurement["kind"] == "computed":
                 require(measurement["preprocessing"] == PREPROCESSING,
                         f"{rule_id}: incompatible measurement preprocessing")
@@ -160,6 +178,24 @@ def poisson_tail(k, lam):
     return max(0.0, min(1.0, 1.0 - total))
 
 
+def bank_allowance(text, words, measurement, catalog):
+    """Shared allowance plus no-favorites: is the most-repeated member improbable for human prose?
+
+    Under human rates every member count is Poisson; the chance that ANY member reaches the observed
+    maximum is 1 - prod P(X_i < max). Testing the maximum, not each word, keeps one family-wise test
+    however many members the bank holds, and it grows lenient with length the way human repetition does.
+    """
+    basis = catalog["rate_basis_words"]
+    counts = {m["term"]: len(matches(m["pattern"], text)) for m in measurement["members"]}
+    top = max(counts.values())
+    log_none = sum(math.log1p(-min(poisson_tail(top, m["per_10k"] * words / basis), 1.0 - sys.float_info.epsilon))
+                   for m in measurement["members"]) if top else 0.0
+    used = {t: c for t, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if c}
+    return {"members_used": used, "max_repeat": top,
+            "repeated": [t for t, c in used.items() if c == top and top > 1],
+            "repeat_p_value": -math.expm1(log_none) if top else 1.0}
+
+
 def lint_text(raw, catalog, pack):
     text = mask_nonprose(raw)
     words = len(WORD_RE.findall(text))
@@ -179,11 +215,17 @@ def lint_text(raw, catalog, pack):
             measurement = catalog["measurements"][ceiling["measurement"]]
             effective = max(ceiling["per_10k"], catalog["rate_basis_words"] / measurement["words"])
             p = poisson_tail(len(hits), effective * words / catalog["rate_basis_words"])
-            if p >= catalog["test"]["alpha"]:
+            bank = bank_allowance(text, words, measurement, catalog) if "members" in measurement else None
+            alpha = catalog["test"]["alpha"]
+            if p >= alpha and not (bank and bank["repeat_p_value"] < alpha):
                 continue
             finding.update(ceiling=ceiling, effective_ceiling_per_10k=effective,
                            baseline_words=measurement["words"], p_value=p,
                            rate_per_10k=len(hits) * catalog["rate_basis_words"] / max(words, 1))
+            if bank:
+                bank["over_allowance"] = p < alpha
+                bank["allowance"] = effective * words / catalog["rate_basis_words"]
+                finding["bank"] = bank
         finding["occurrences"] = []
         for hit in hits:
             line = bisect_right(line_starts, hit.start())
@@ -283,6 +325,14 @@ def main(argv=None):
                 if result["clean"]:
                     print("  clean: no prose-tell flags")
                 for finding in result["findings"]:
+                    bank = finding.get("bank")
+                    if bank:
+                        why = []
+                        if bank["over_allowance"]:
+                            why.append(f"{finding['count']} uses against a human allowance of {bank['allowance']:.1f}")
+                        if bank["repeat_p_value"] < catalog["test"]["alpha"]:
+                            why.append(f"favorite repeated: {', '.join(bank['repeated'])} x{bank['max_repeat']}")
+                        print(f"  TIER{finding['tier']} [{finding['rule']}] {'; '.join(why)}")
                     for hit in finding["occurrences"]:
                         print(f"  TIER{finding['tier']} line {hit['line']}:{hit['column']}: {hit['text']!r} [{finding['rule']}]")
         return code

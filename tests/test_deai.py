@@ -207,6 +207,27 @@ class DeaiTests(unittest.TestCase):
         self.assertIn("onboarding", self.ids("The onboarding flow." + filler))
         self.assertNotIn("onboarding", self.ids("The onboarding flow." + filler, register="default"))
 
+    def bank_finding(self, text):
+        return next((f for f in self.lint(text)["findings"] if f["rule"] == "ai-word-bank"), None)
+
+    def test_word_bank_flags_a_repeated_favorite_and_relaxes_with_length(self):
+        essay = " plain words" * 500
+        self.assertIsNone(self.bank_finding("It moved quietly." + essay))
+        finding = self.bank_finding("It moved quietly. Then quietly again." + essay)
+        self.assertEqual(finding["bank"]["repeated"], ["quietly"])
+        self.assertFalse(finding["bank"]["over_allowance"])
+        self.assertLess(finding["bank"]["repeat_p_value"], self.catalog["test"]["alpha"])
+        self.assertIsNone(self.bank_finding("quietly. quietly." + " plain words" * 5000))
+
+    def test_word_bank_members_must_sum_to_the_ceiling_and_build_the_pattern(self):
+        mid = self.packs["all"]["ceilings"]["ai-word-bank"]["measurement"]
+        for mutate in (lambda m: m["members"][0].update(per_10k=m["members"][0]["per_10k"] + 1),
+                       lambda m: m["members"].pop()):
+            catalog = copy.deepcopy(self.catalog)
+            mutate(catalog["measurements"][mid])
+            with self.assertRaises(ValueError):
+                deai.validate_data(catalog, self.packs)
+
     def test_public_stdin_defaults_to_all_and_technical_pack_stays_opt_in(self):
         text = "A robust architecture with structural typing."
         result = self.cli("lint", "-", "--json", stdin=text)

@@ -1462,6 +1462,7 @@ Concurrency: `mixed`
 - lint essays, email, technical prose, and product answers without rewriting input
 - report every finding with source line, column, rule, and measurement provenance
 - run every rule by default (the all pack); opt into the technical-safe default pack for code docs
+- pool normal-but-overdrawn words into a word bank with one shared allowance and a family-wise no-favorites repeat test
 - measure proposed rules on a local corpus with word denominators and content hashes
 
 **Commands**

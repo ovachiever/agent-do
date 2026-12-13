@@ -131,8 +131,19 @@ essays, since small per-word risks add up. So the rarest 157 terms, whose
 combined rate fits the same 5% budget, are tier-1 bans. The other 289 form
 `ai-word-bank`, one rule with a shared allowance. Any member may be used, but
 the bank as a whole flags when its total is improbable at the human rate
-(29.34/10k, about 3 per 1,000 words). AI reading books run 100-135/10k. The
-bank's measurement lists every member with its own rate. Technical packs
+(29.34/10k, about 3 per 1,000 words). AI reading books run 100-135/10k.
+
+The bank runs a second test against leaning on favorites. Under each member's
+own human rate, it asks how likely it is that any member reaches the
+most-repeated member's count. That is one family-wise test, not one per word.
+In a 1,000-word essay one "quietly" passes and two flag; at 10,000 words
+three still pass, because human repetition grows with length. Together the two
+tests flag 91 of 98 essay-length AI book pieces, at about 7% on human essays.
+Findings carry `bank.members_used`, `bank.repeated`, `bank.over_allowance` and
+`bank.repeat_p_value`; text output leads with the reason. The validator
+requires member rates to sum (`math.fsum`) to the ceiling and members to
+rebuild the rule pattern. The bank's measurement lists every member with its
+own rate. Technical packs
 exempt the bank and literal business terms (onboarding, deliverables, KPIs).
 Evidence and scripts: `substack-writings/voice/deai-evidence/2026-12-13/`.
 
