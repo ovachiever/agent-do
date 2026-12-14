@@ -7,7 +7,7 @@ caller's last look, one-tap suggestions carried as data (never executed),
 and a paragraph whose every sentence cites a receipt.
 
 Design source of truth (read it before changing shapes):
-  holy-ghostty repo, .dev/session-prompts/10-INTELLIGENT-INBOX.md (sibling checkout)
+  consumer repo, .dev/session-prompts/10-INTELLIGENT-INBOX.md (sibling checkout)
 
 The honesty covenant, non-negotiable:
   - every assertion carries a receipt id (commit hash, mn-id, PR ref, event id)
@@ -790,7 +790,7 @@ def _board_only_landing(evidence: str, git_source: dict[str, Any]) -> bool:
 
     A `Manna:` trailer proves a commit REFERENCED the item, not that its work
     landed — a board-staging chore touches only .manna/ (consumer feedback on
-    mn-f79edc, 2026-08-11; same trailer≠landed class the holy-ghostty board
+    mn-f79edc, 2026-08-11; same trailer≠landed class the consumer board
     audit flagged). Downgrade only when every evidence commit resolves in the
     focused repo's log AND every file across them sits under .manna/; an
     unresolved commit or a missing file list stays unknown, and unknown keeps

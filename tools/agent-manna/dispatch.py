@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Stateless native worker launch and conservative cleanup from canonical Manna."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import uuid
+from contextlib import contextmanager
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+PREFIXES = ('ANTIGRAVITY_', 'MANNA_', 'CLAUDE', 'CODEX_', 'AGENT_DO_COORD_', 'TMUX', 'DIRENV_')
+
+
+class Refused(Exception):
+    pass
+
+
+def run(argv, *, cwd=None, env=None, check=True):
+    result = subprocess.run([str(x) for x in argv], cwd=cwd, env=env,
+                            text=True, capture_output=True)
+    if check and result.returncode:
+        raise Refused(f"{shlex.join([str(x) for x in argv[:4]])}: {result.stderr.strip() or result.stdout.strip()}")
+    return result
+
+
+def core_binary():
+    for path in (ROOT / 'tools/agent-manna/target/release/manna-core',
+                 ROOT / 'tools/agent-manna/target/debug/manna-core'):
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    found = shutil.which('manna-core')
+    if not found:
+        raise Refused('manna-core executable not found')
+    return found
+
+
+def checkout_root():
+    # Core intentionally treats ordinary subdirectories as independent board
+    # locations. Dispatch is a Git worker operation, so enter the checkout first;
+    # core state then owns canonical linked-worktree board resolution.
+    return Path(run(['git', 'rev-parse', '--show-toplevel']).stdout.strip()).resolve()
+
+
+def core(binary, *args, cwd=None):
+    value = json.loads(run([binary, *args, '--json'], cwd=cwd).stdout)
+    if value.get('success') is False:
+        raise Refused(value.get('error', 'Manna read refused'))
+    return value
+
+
+def validate_id(item_id):
+    if not re.fullmatch(r'mn-[0-9a-f]{6}', item_id):
+        raise Refused(f'Invalid item id: {item_id}')
+    return item_id
+
+
+def clear_names(env):
+    contract = json.loads((ROOT / 'lib/launch-identity.json').read_text())
+    if contract.get('contract') != 'launch-identity/2':
+        raise Refused('Unsupported launch identity contract')
+    return sorted({row['name'] for row in contract['clear']} |
+                  {key for key in env if key.startswith(PREFIXES)})
+
+
+def clean_environment():
+    env = dict(os.environ)
+    for name in clear_names(env):
+        env.pop(name, None)
+    return env
+
+
+def locate_runtime(runtime):
+    name = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy'}[runtime]
+    env = clean_environment()
+    # Login configuration supplies the normal user PATH, without caller identity.
+    shell = env.get('SHELL', '/bin/sh')
+    result = run([shell, '-lc', 'printf "%s" "$PATH"'], env=env, check=False)
+    paths = result.stdout.strip().split(os.pathsep) if result.returncode == 0 else []
+    home = Path.home()
+    versions = sorted((home / '.nvm/versions/node').glob('v*/bin'),
+                      key=lambda p: tuple(int(n) for n in re.findall(r'\d+', p.parent.name)), reverse=True)
+    paths += [str(p) for p in versions] + [str(home / '.local/bin'), '/opt/homebrew/bin',
+              '/usr/local/bin', str(home / '.npm-global/bin'), str(home / '.npm/bin')]
+    for directory in paths:
+        candidate = Path(directory) / name
+        if directory and candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate.absolute())
+    raise Refused(f'Runtime executable {name} not found in clean login PATH or supported locations')
+
+
+def verify_handoff(root, issue):
+    prompt, digest = issue.get('prompt'), issue.get('handoff_digest')
+    if not prompt or not digest:
+        raise Refused(f"{issue['id']}: attached, sealed dispatch work order required")
+    path = (root / prompt).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise Refused(f"{issue['id']}: missing or escaped handoff {prompt}")
+    text = path.read_bytes().decode('utf-8')
+    if not text.startswith('---\n') or '\n---\n' not in text[4:]:
+        raise Refused(f"{issue['id']}: malformed handoff")
+    front, body = text[4:].split('\n---\n', 1)
+    lines = front.splitlines()
+    if sum(line.startswith('binding:') for line in lines) != 1:
+        raise Refused(f"{issue['id']}: unsealed handoff")
+    metadata = yaml.safe_load(front)
+    material = '---\n' + '\n'.join("binding: ''" if line.startswith('binding:') else line for line in lines) + '\n---\n' + body
+    actual = 'sha256:' + hashlib.sha256(material.encode()).hexdigest()
+    if not isinstance(metadata, dict) or metadata.get('manna') != issue['id'] or metadata.get('binding') != digest or actual != digest:
+        raise Refused(f"{issue['id']}: handoff binding changed or unsealed")
+
+
+def antigravity_preflight(root):
+    home = Path.home()
+    agent_home = Path(os.environ.get('AGENT_DO_HOME', home / '.agent-do'))
+    result = run([sys.executable, ROOT / 'hooks/antigravity/agent-do-antigravity-register.py',
+                  'status', '--command', agent_home / 'hooks/antigravity/agent-do-antigravity-hook.py',
+                  '--project', root, '--json'], check=False)
+    try:
+        report = json.loads(result.stdout)
+    except ValueError as exc:
+        raise Refused(f'Antigravity readiness unavailable: {result.stderr or result.stdout}') from exc
+    if result.returncode or not report.get('registration', {}).get('ok') or not report.get('ready'):
+        raise Refused('Antigravity not ready: ' + json.dumps(report))
+    roots = [home / '.gemini/config', home / '.gemini/antigravity-cli/builtin/plugins']
+    roots += [parent / folder for parent in (root, *root.parents)
+              for folder in ('.agents', '.agent', '_agents', '_agent')]
+    seen = set()
+    def inspect(directory, ancestors=frozenset()):
+        if not directory.exists() and not directory.is_symlink():
+            return
+        resolved = directory.resolve()
+        if resolved in ancestors:
+            raise Refused(f'Unreadable MCP config tree: symlink cycle at {directory}')
+        if resolved in seen:
+            return
+        seen.add(resolved)
+        try:
+            for child in directory.iterdir():
+                if child.name == 'mcp_config.json':
+                    config = json.loads(child.read_text())
+                    servers = config.get('mcpServers', {})
+                    if not isinstance(servers, dict):
+                        raise ValueError('mcpServers must be an object')
+                    for name, server in servers.items():
+                        if not isinstance(server, dict) or server.get('disabled') is not True:
+                            raise Refused(f'Enabled MCP server {name} in {child}')
+                elif child.is_dir():
+                    inspect(child, ancestors | {resolved})
+                elif child.is_symlink() and not child.exists():
+                    raise Refused(f'Unreadable MCP config tree: {child}')
+        except (OSError, ValueError, AttributeError) as exc:
+            raise Refused(f'Unreadable MCP config under {directory}: {exc}') from exc
+    for directory in roots:
+        inspect(directory)
+
+
+def startup_brief(root, issue, plan):
+    item_id = issue['id']
+    brief = f'''Claim and build {item_id} in {root}.
+Worker profile: {plan['runtime']}, intelligence level {plan['level']}, model {plan['model']}.
+First run: agent-do manna claim {item_id}
+If the claim fails or another worker owns the item, stop and report the refusal. Never steal a claim.
+Then read and verify the sealed handoff {issue['prompt']} from canonical board root {root}; expected binding {issue['handoff_digest']}. Verify against canonical Manna state and stop if missing, changed or unsealed.
+'''
+    if plan['isolation'] == 'worktree':
+        brief += f"Do all edits, tests and commits in {plan['working_directory']} on branch {plan['branch']}. Never switch branches or edit the canonical board root directly. Read the sealed handoff from the canonical root; Manna commands resolve there automatically.\n"
+    brief += f'''Read the nearest AGENTS.md and establish agent-do coord focus before editing.
+Ask mid-build rulings through agent-do coord work ask {item_id} --operation <op> --note <text>.
+Follow stack ownership: read seam lines first, edit canonical owners and callers directly, and delete replaced paths instead of adding shims, wrappers or fallbacks.
+Execute focused verification suites and distinguish executed tests from compiled tests. Never launch or install desktop apps. Never push or open pull requests.
+Commit verified changes with trailer Manna: {item_id}. Once verified, close with agent-do manna done {item_id}, or use agent-do manna submit {item_id} when managed and follow its acceptance gates.
+'''
+    if plan['kind'] == 'track':
+        brief += 'Work the whole track: inspect children, claim and build each eligible child in dependency order, verify and commit each child, and repeat until all children are done. Do not bypass blockers. Close the track only after every child is complete.\n'
+    return brief
+
+
+def launch_plan(root, row, shown, args):
+    issue = shown['issue']
+    item_id = validate_id(issue['id'])
+    kind = issue.get('type', row.get('kind', 'item'))
+    if kind == 'dream':
+        raise Refused('Dreams cannot be dispatched. Convert the dream to an item first.')
+    if kind not in {'item', 'track'}:
+        raise Refused(f'{item_id}: unsupported kind {kind}')
+    if issue.get('status') != 'open' or issue.get('claimed_by') or row.get('claimant'):
+        raise Refused(f'{item_id}: item must be open and unclaimed')
+    if row.get('effective') != 'ready':
+        raise Refused(f'{item_id}: item is not ready')
+    verify_handoff(root, issue)
+    profile = shown.get('dispatch_resolved') or {}
+    runtime = args.runtime or profile.get('runtime') or 'codex'
+    if runtime not in {'codex', 'claude', 'antigravity'}:
+        raise Refused(f'Unsupported runtime: {runtime}')
+    model = args.model if args.model is not None else profile.get('model')
+    if not model:
+        model = {'codex': 'gpt-6-astra', 'claude': 'fable', 'antigravity': ''}[runtime]
+    level = args.level or profile.get('level') or ('high' if runtime == 'antigravity' else 'max')
+    if level not in {'low', 'med', 'high', 'xhigh', 'max'}:
+        raise Refused(f'Unsupported level: {level}')
+    if runtime == 'antigravity' and level == 'max':
+        level = 'xhigh'
+    effort = 'medium' if level == 'med' else level
+    isolation = args.isolation or ('checkout' if kind == 'track' else profile.get('isolation') or 'worktree')
+    if isolation not in {'checkout', 'worktree'}:
+        raise Refused(f'Unsupported isolation: {isolation}')
+    executable = locate_runtime(runtime)
+    if runtime == 'antigravity':
+        antigravity_preflight(root)
+    plan = dict(id=item_id, kind=kind, title=issue['title'], prompt=issue['prompt'],
+                handoff_digest=issue['handoff_digest'], runtime=runtime, model=model, level=level,
+                effort=effort, isolation=isolation, executable=executable,
+                working_directory=str(root / '.dev/worktrees' / f'manna-{item_id}' if isolation == 'worktree' else root),
+                branch=f'manna/{item_id}' if isolation == 'worktree' else None,
+                clear_env=clear_names(os.environ))
+    brief = startup_brief(root, issue, plan)
+    argv = [executable]
+    if runtime == 'codex':
+        argv += ['--model', model, '-c', f'model_reasoning_effort="{effort}"', '--config',
+                 'check_for_update_on_startup=false', '--no-daemon', '--', brief]
+    elif runtime == 'claude':
+        argv += ['--model', model, '--effort', effort, '--', brief]
+    else:
+        argv += (['--model', model] if model else []) + ['--effort', effort, '--prompt-interactive', brief]
+    prefix = shlex.quote(str(Path(executable).parent)) + ':'
+    if runtime == 'antigravity':
+        prefix += shlex.quote(str(Path.home() / '.local/bin')) + ':'
+    command = 'export PATH=' + prefix + '"$PATH"; '
+    if runtime == 'antigravity':
+        command += 'unset SSH_CLIENT SSH_CONNECTION SSH_TTY; '
+    command += 'exec ' + shlex.join(argv)
+    plan.update(argv=argv, command=command, brief=brief)
+    return plan
+
+
+def git(root, *args, check=True):
+    return run(['git', '-C', root, *args], check=check)
+
+
+@contextmanager
+def worktree_lock(root):
+    common = Path(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').stdout.strip())
+    path = common / 'manna-worktrees.lock'
+    if path.is_symlink():
+        raise Refused(f'Refusing symlinked worktree lock: {path}')
+    with path.open('a') as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        yield
+
+
+def tmux_prefix(socket):
+    if socket is None:
+        return ['tmux']
+    return ['tmux', '-S' if '/' in socket else '-L', socket]
+
+
+def sockets(target, extra=False):
+    result = [target] if target else []
+    result.append(None)
+    if extra:
+        directory = Path(f'/tmp/tmux-{os.getuid()}')
+        if directory.exists():
+            for path in sorted(directory.iterdir()):
+                if stat.S_ISSOCK(path.stat().st_mode):
+                    result.append(str(path))
+    return list(dict.fromkeys(result))
+
+
+def panes(socket, env):
+    result = run([*tmux_prefix(socket), 'list-panes', '-a', '-F',
+                  '#{session_name}\t#{pane_current_path}\t#{pane_dead}'], env=env, check=False)
+    if result.returncode:
+        if any(s in result.stderr.lower() for s in ('no server running', 'no such file', 'connection refused')):
+            return []
+        raise Refused(f'Cannot inspect tmux socket {socket or "default"}: {result.stderr.strip()}')
+    return [line.split('\t') for line in result.stdout.splitlines()]
+
+
+def under(path, directory):
+    return Path(path).resolve().is_relative_to(directory.resolve())
+
+
+def refuse_live(plan, target, env):
+    directory = Path(plan['working_directory'])
+    for socket in sockets(target):
+        for name, path, dead in panes(socket, env):
+            if dead != '1' and (name.startswith(f"manna-worker-{plan['id']}-") or under(path, directory)):
+                raise Refused(f"{plan['id']}: live tmux worker already exists: {name}")
+
+
+def registrations(root):
+    result = {}
+    for record in git(root, 'worktree', 'list', '--porcelain', '-z').stdout.split('\0\0'):
+        fields = record.split('\0')
+        if fields[0].startswith('worktree '):
+            result[Path(fields[0][9:]).resolve()] = next((f[7:] for f in fields if f.startswith('branch ')), None)
+    return result
+
+
+def clean_worktree(root, path):
+    raw = git(path, 'status', '--porcelain=v1', '--untracked-files=all', '-z').stdout
+    zpc = path / '.zpc'
+    if zpc.is_symlink() and zpc.resolve() == (root / '.zpc').resolve():
+        raw = raw.replace('?? .zpc\0', '')
+    if raw:
+        raise Refused(f'Dirty worktree: {path}')
+
+
+def prepare_worktree(root, plan):
+    path, branch = Path(plan['working_directory']), plan['branch']
+    if path.resolve() != path:
+        raise Refused(f'Symlinked worktree path: {path}')
+    head = git(root, 'rev-parse', 'HEAD').stdout.strip()
+    registered = registrations(root)
+    exists = git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}', check=False).returncode == 0
+    if path.exists():
+        if registered.get(path) != f'refs/heads/{branch}':
+            raise Refused(f'Unregistered or wrong-branch leftover worktree: {path}')
+        clean_worktree(root, path)
+        if git(path, 'rev-parse', 'HEAD').stdout.strip() != head:
+            raise Refused(f'Diverged leftover worktree: {path}')
+        return False, False
+    if path in registered:
+        raise Refused(f'Stale worktree registration: {path}')
+    if exists and git(root, 'rev-parse', f'refs/heads/{branch}').stdout.strip() != head:
+        raise Refused(f'Diverged leftover branch: {branch}')
+    path.parent.mkdir(parents=True, exist_ok=True)
+    git(root, 'worktree', 'add', path, *([branch] if exists else ['-b', branch, 'HEAD']))
+    return True, not exists
+
+
+def sanitize_server(socket, env):
+    prefix = tmux_prefix(socket)
+    result = run([*prefix, 'show-environment', '-g'], env=env, check=False)
+    if result.returncode:
+        # list-panes already established that this socket is either readable or absent.
+        if any(s in result.stderr.lower() for s in ('no server running', 'no such file', 'connection refused')):
+            return
+        raise Refused(f'Cannot inspect tmux environment: {result.stderr.strip()}')
+    server = {line.lstrip('-').split('=', 1)[0]: '' for line in result.stdout.splitlines()}
+    for name in clear_names({**os.environ, **server}):
+        run([*prefix, 'set-environment', '-gu', name], env=env)
+
+
+def dispatch_one(root, plan, target):
+    env = clean_environment()
+    created = created_branch = linked = False
+    session = f"manna-worker-{plan['id']}-{uuid.uuid4().hex[:8]}"
+    path = Path(plan['working_directory'])
+    with worktree_lock(root):
+        refuse_live(plan, target, env)
+        try:
+            if plan['isolation'] == 'worktree':
+                created, created_branch = prepare_worktree(root, plan)
+                if (root / '.zpc').exists() and not (path / '.zpc').exists() and not (path / '.zpc').is_symlink():
+                    (path / '.zpc').symlink_to(root / '.zpc', target_is_directory=True)
+                    linked = True
+            sanitize_server(target, env)
+            result = run([*tmux_prefix(target), 'new-session', '-d', '-P', '-F', '#{pane_id}\t#{pane_pid}',
+                          '-s', session, '-c', path, 'sh -lc ' + shlex.quote(plan['command'])], env=env)
+            pane_id, pid = result.stdout.strip().split('\t')
+            os.kill(int(pid), 0)
+        except (Refused, OSError, ValueError) as exc:
+            # Only undo resources created by this invocation, never a leftover branch.
+            run([*tmux_prefix(target), 'kill-session', '-t', '=' + session], env=env, check=False)
+            if created:
+                git(root, 'worktree', 'remove', '--force', path)
+                if created_branch:
+                    git(root, 'branch', '-D', plan['branch'])
+            elif linked:
+                (path / '.zpc').unlink()
+            raise Refused(f"{plan['id']}: launch failed: {exc}") from exc
+    return {**{key: plan[key] for key in ('id', 'runtime', 'model', 'level', 'isolation', 'working_directory', 'branch')},
+            'session_name': session, 'socket': target, 'pane_id': pane_id, 'pane_pid': int(pid)}
+
+
+def reap_one(root, item_id, issue, target):
+    if issue.get('status') != 'done':
+        raise Refused(f'{item_id}: unfinished workers cannot be reaped')
+    path, branch = root / '.dev/worktrees' / f'manna-{item_id}', f'manna/{item_id}'
+    env = clean_environment()
+    with worktree_lock(root):
+        if path.is_symlink():
+            raise Refused(f'Symlinked worktree: {path}')
+        if path.exists():
+            if registrations(root).get(path) != f'refs/heads/{branch}':
+                raise Refused(f'Unregistered or wrong-branch worktree: {path}')
+            clean_worktree(root, path)
+            head = git(path, 'rev-parse', 'HEAD').stdout.strip()
+            if git(root, 'merge-base', '--is-ancestor', head, 'HEAD', check=False).returncode:
+                raise Refused(f'{item_id}: unmerged worktree commits')
+        exists = git(root, 'show-ref', '--verify', '--quiet', f'refs/heads/{branch}', check=False).returncode == 0
+        if exists and git(root, 'merge-base', '--is-ancestor', f'refs/heads/{branch}', 'HEAD', check=False).returncode:
+            raise Refused(f'{item_id}: unmerged branch commits')
+        victims = []
+        for socket in sockets(target, extra=True):
+            sessions = {}
+            for name, cwd, dead in panes(socket, env):
+                sessions.setdefault(name, []).append(cwd)
+            for name, paths in sessions.items():
+                if name.startswith(f'manna-worker-{item_id}-') or all(under(p, path) for p in paths):
+                    victims.append((socket, name))
+        killed = []
+        for socket, name in victims:
+            # Socket aliases may refer to the same server; re-read before killing.
+            if any(p[0] == name for p in panes(socket, env)):
+                run([*tmux_prefix(socket), 'kill-session', '-t', '=' + name], env=env)
+                killed.append({'socket': socket, 'session_name': name})
+        if path.exists():
+            zpc = path / '.zpc'
+            if (zpc.is_symlink() and zpc.resolve() == (root / '.zpc').resolve()
+                    and git(path, 'ls-files', '--error-unmatch', '.zpc', check=False).returncode != 0):
+                zpc.unlink()
+            git(root, 'worktree', 'remove', path)
+            git(root, 'worktree', 'prune')
+        if exists:
+            git(root, 'branch', '-d', branch)
+    return {'id': item_id, 'working_directory': str(path), 'branch': branch, 'sessions': killed}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog='agent-do manna')
+    commands = parser.add_subparsers(dest='verb', required=True)
+    for verb in ('dispatch', 'reap'):
+        p = commands.add_parser(verb, help='Launch native workers' if verb == 'dispatch' else 'Remove merged, done workers')
+        p.add_argument('ids', nargs='*')
+        p.add_argument('--socket')
+        p.add_argument('--json', action='store_true')
+        if verb == 'dispatch':
+            p.add_argument('--ready', action='store_true')
+            p.add_argument('--plan-only', action='store_true')
+            p.add_argument('--runtime', choices=['codex', 'claude', 'antigravity'])
+            p.add_argument('--model')
+            p.add_argument('--level', choices=['low', 'med', 'high', 'xhigh', 'max'])
+            p.add_argument('--isolation', choices=['worktree', 'checkout'])
+        else:
+            p.add_argument('--done', action='store_true')
+    args = parser.parse_args(argv)
+    payload = {'contract': f'manna-{args.verb}/1'}
+    try:
+        if not args.ids and not getattr(args, 'ready', False) and not getattr(args, 'done', False):
+            raise Refused('Supply item IDs or ' + ('--ready' if args.verb == 'dispatch' else '--done'))
+        binary = core_binary()
+        state = core(binary, 'state', cwd=checkout_root())
+        root = Path(state['root']).resolve()
+        rows = {row['id']: row for row in state['all']}
+        target = args.socket or os.environ.get('AGENT_DO_TMUX_SOCKET') or None
+        ids = list(args.ids)
+        if args.verb == 'dispatch':
+            if args.ready:
+                ids += [row['id'] for row in rows.values() if row.get('status') == 'open' and row.get('effective') == 'ready'
+                        and row.get('kind') == 'item' and row.get('prompt') and row.get('handoff_digest')
+                        and not row.get('claimed_by') and not row.get('claimant')]
+            plans = []
+            for item_id in dict.fromkeys(ids):
+                validate_id(item_id)
+                if item_id not in rows:
+                    raise Refused(f'{item_id}: absent from canonical state')
+                plans.append(launch_plan(root, rows[item_id], core(binary, 'show', item_id, cwd=root), args))
+            payload.update(mode='plan' if args.plan_only else 'dispatched', board_root=str(root))
+            if args.plan_only:
+                payload['items'] = plans
+            else:
+                payload['launched'] = []
+                for plan in plans:
+                    # Recheck the canonical issue and seal after any preceding launch.
+                    fresh = core(binary, 'state', cwd=root)
+                    row = next((r for r in fresh['all'] if r['id'] == plan['id']), {})
+                    current = launch_plan(root, row, core(binary, 'show', plan['id'], cwd=root), args)
+                    if current != plan:
+                        raise Refused(f"{plan['id']}: launch plan changed; retry from fresh state")
+                    payload['launched'].append(dispatch_one(root, plan, target))
+        else:
+            payload.update(reaped=[], refused=[])
+            if args.done:
+                candidates = {p.name.removeprefix('manna-') for p in (root / '.dev/worktrees').glob('manna-mn-*')}
+                for socket in sockets(target, extra=True):
+                    for name, cwd, dead in panes(socket, clean_environment()):
+                        match = re.match(r'^manna-worker-(mn-[0-9a-f]{6})-', name)
+                        if match:
+                            candidates.add(match[1])
+                ids += [i for i in sorted(candidates) if rows.get(i, {}).get('status') == 'done']
+            for item_id in dict.fromkeys(ids):
+                try:
+                    validate_id(item_id)
+                    shown = core(binary, 'show', item_id, cwd=root)
+                    payload['reaped'].append(reap_one(root, item_id, shown['issue'], target))
+                except Refused as exc:
+                    payload['refused'].append({'id': item_id, 'reason': str(exc)})
+        status = 2 if payload.get('refused') else 0
+    except (Refused, OSError, ValueError, KeyError, TypeError) as exc:
+        payload.update(success=False, error=str(exc))
+        status = 2
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(yaml.safe_dump(payload, sort_keys=False), end='')
+    return status
+
+
+if __name__ == '__main__':
+    sys.exit(main())

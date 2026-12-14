@@ -619,8 +619,7 @@ def test_prompts_are_project_agnostic() -> None:
         lower = prompt.lower()
         for phrase in (
             "agent-do",
-            "Holy Ghostty",
-            "[Launch Wave 1]",
+            "agent-do manna dispatch",
             "up to N",
             "Git worktrees",
             "local tracked source files ONLY",

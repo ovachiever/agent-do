@@ -496,3 +496,26 @@ To block instead of nudge, edit `hooks/claude/agent-do-pretooluse-check.py` to e
 ```
 
 Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), and the agent-do hook wrappers from both `~/.claude/hooks/` and `~/.codex/hooks/`, touching nothing else in those directories. Hook entries in `~/.claude/settings.json` and `~/.codex/hooks.json` must be removed manually. The Antigravity wrapper and its one `agent-do` entry in `~/.gemini/config/hooks.json` are removed together; every other entry in that file stays.
+
+## Stateless Manna workers
+
+`agent-do manna dispatch <id>...` (or `--ready`) validates canonical readiness,
+sealed handoff contents and resolved staffing before launching native workers in
+detached `manna-worker-<id>-<suffix>` tmux sessions. `--plan-only --json` emits the
+validated command, brief, working directory and identity names to clear without
+changing worktrees or tmux. Explicit `--runtime`, `--model`, `--level` and
+`--isolation` override staffing. Items default to isolated `.dev/worktrees/manna-<id>`
+checkouts; tracks default to the canonical checkout. `--socket` overrides
+`AGENT_DO_TMUX_SOCKET`, otherwise the default tmux server is used.
+
+Workers claim for themselves, use canonical sealed work orders and commit with
+`Manna: <id>`. Dispatch never stores worker state or claims on their behalf. It
+clears inherited runtime identity from both the launch environment and tmux server.
+Antigravity additionally requires complete hook readiness and no enabled or
+unreadable MCP configuration.
+
+`agent-do manna reap <id>...` (or `--done`) removes only done workers whose
+worktrees are clean and whose commits are merged into the canonical checkout's
+HEAD. It discovers sessions from tmux, including extra local sockets, and refuses
+unfinished work, dirty files or unmerged commits before killing sessions. No
+worker daemon, receipt database or persistent worker registry is involved.
