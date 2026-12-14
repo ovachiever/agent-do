@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -150,15 +151,22 @@ def local_authority(layout: GitLayout) -> dict[str, Any]:
             "common_dir": str(layout.common_dir), "device": stat.st_dev, "inode": stat.st_ino}
 
 
-def project_manifest(layout: GitLayout) -> dict[str, Any] | None:
+def project_manifest(layout: GitLayout, *, authority_locked: bool = False) -> dict[str, Any] | None:
     path = layout.common_dir / "agent-do/coord-project.json"
     record = strict_json(path)
     if record is None:
         return None
     if not isinstance(record, dict) or record.get("version") != PROJECT_VERSION or record.get("contract") != PROJECT_CONTRACT:
         raise CoordinationRefused("unsupported_schema", f"Unsupported Coord project state at {path}")
-    if record.get("local_authority") != local_authority(layout):
-        raise CoordinationRefused("authority_unavailable", "This is a replica or moved authority. Route mutations to the recorded authority; no local fallback.", authority=record.get("local_authority"))
+    current = local_authority(layout)
+    recorded = record.get("local_authority")
+    if recorded != current:
+        # APFS may renumber st_dev at boot. The host, user, canonical store
+        # path and inode must still agree; device alone is not durable identity.
+        if not isinstance(recorded, dict) or set(recorded) != set(current) or any(
+            recorded.get(key) != current[key] for key in ("host", "uid", "common_dir", "inode")
+        ):
+            raise CoordinationRefused("authority_unavailable", "This is a replica or moved authority. Route mutations to the recorded authority; no local fallback.", authority=recorded)
     if record.get("board_id") != board_identity(layout.canonical_root):
         raise CoordinationRefused("project_changed", "Canonical Manna identity changed; refusing to combine project state.")
     if record.get("phase") not in {"migrating", "active", "suspended"}:
@@ -179,6 +187,21 @@ def project_manifest(layout: GitLayout) -> dict[str, Any] | None:
         valid_root = root == layout.common_dir or (root.parent == layout.common_dir / "worktrees")
         if not valid_root or path != root / "agent-do/coord" or source.get("backup") != str(archive / f"original-{index}") or not isinstance(source.get("files"), dict):
             raise CoordinationRefused("invalid_state", "Migration source escaped the canonical project")
+    if recorded != current:
+        # Share the existing migration/write lock and re-read before replacing:
+        # a reboot repair must never overwrite a concurrent suspension/cutover.
+        try:
+            if not authority_locked:
+                with file_lock(layout.common_dir / "agent-do/coord-project.lock", wait=False):
+                    return project_manifest(layout, authority_locked=True)
+            record["local_authority"] = current
+            durable_json(layout.common_dir / "agent-do/coord-project.json", record)
+        except OSError as exc:
+            if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS, errno.EAGAIN}:
+                raise
+            # Read-only or currently locked authority is still the same store.
+            # A later writable observation persists the device-only refresh.
+            record["local_authority"] = current
     return record
 
 
@@ -220,7 +243,7 @@ def project_write_gate(cwd: Path, expected_root: Path, *, wait: bool = True, lay
         return
     layout = layout or project_layout(cwd)
     with file_lock(layout.common_dir / "agent-do/coord-project.lock", wait=wait):
-        record = project_manifest(layout)
+        record = project_manifest(layout, authority_locked=True)
         selected = layout.git_dir / "agent-do/coord"
         if record:
             if record["phase"] != "active":
@@ -1088,7 +1111,7 @@ def migrate_project(cwd: Path, action: str, operation: str, *, automatic: bool =
     if not operation.strip():
         raise CoordinationRefused("invalid_request", "A stable operation ID is required")
     with file_lock(control / "coord-project.lock"), ExitStack() as stack:
-        record = project_manifest(layout)
+        record = project_manifest(layout, authority_locked=True)
         if record is None and action == "recover":
             raise CoordinationRefused("migration_missing", "No cutover is recorded; opt in explicitly with project migrate")
         if action == "rollback":

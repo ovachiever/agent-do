@@ -4196,6 +4196,45 @@ def test_legacy_watch_cache_migration(tmp: Path, base: dict[str, str]) -> None:
     print("  ok: legacy coord/watch baseline cache passes inspect/migrate and archives intact; unexpected watch entries fail closed", flush=True)
 
 
+def test_authority_device_renumber(tmp: Path, base: dict[str, str]) -> None:
+    project, left, right, a, b, item, _ = canonical_fixture(tmp, base, "device-renumber")
+    coord_json(["project", "migrate", "--operation", "device-renumber"], cwd=project, env=a)
+    path = project / ".git/agent-do/coord-project.json"
+    pristine = json.loads(path.read_text())
+    shifted = json.loads(json.dumps(pristine))
+    shifted["local_authority"]["device"] += 1
+    path.write_text(json.dumps(shifted))
+    coord_json(["project", "inspect"], cwd=left, env=a)
+    require(json.loads(path.read_text()) == pristine, "device-only drift must atomically heal")
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    manifest = module["project_manifest"]
+    layout = module["project_layout"](project)
+    path.write_text(json.dumps(shifted))
+    import errno
+    with patch.dict(manifest.__globals__, durable_json=Mock(side_effect=OSError(errno.EROFS, "read-only fixture"))):
+        require(manifest(layout, authority_locked=True)["local_authority"] == pristine["local_authority"], "read-only store still identifies the same authority")
+    require(json.loads(path.read_text()) == shifted, "read-only repair must preserve disk bytes")
+    real_lock = manifest.__globals__["file_lock"]
+    def concurrent_suspension(lock_path, **kwargs):
+        changed = json.loads(path.read_text())
+        changed.update(phase="suspended", resume_phase="active")
+        path.write_text(json.dumps(changed))
+        return real_lock(lock_path, **kwargs)
+    with patch.dict(manifest.__globals__, file_lock=concurrent_suspension):
+        require(manifest(layout)["phase"] == "suspended", "refresh must re-read concurrent project changes under the lock")
+    require(json.loads(path.read_text())["phase"] == "suspended", "device repair must preserve concurrent suspension")
+    for field in ("host", "uid", "common_dir", "inode"):
+        wrong = json.loads(json.dumps(shifted))
+        old = wrong["local_authority"][field]
+        wrong["local_authority"][field] = old + 1 if isinstance(old, int) else old + "-moved"
+        path.write_text(json.dumps(wrong))
+        result = coord(["project", "inspect", "--json"], cwd=left, env=a)
+        require(result.returncode == 2 and json.loads(result.stdout)["reason"] == "authority_unavailable", f"{field} mismatch must fail closed: {result.stdout}")
+        require(json.loads(path.read_text()) == wrong, "refusal must preserve manifest")
+    path.write_text(json.dumps(pristine))
+    print("  ok: device-only renumber heals; host, uid, common_dir and inode mismatch refuse", flush=True)
+
+
 def main() -> int:
     test_watch()
     test_pulse_notifications()
@@ -4206,6 +4245,7 @@ def main() -> int:
         env_base = dict(os.environ)
         env_base["AGENT_DO_HOME"] = str(fake_home)
 
+        test_authority_device_renumber(tmp_path, env_base)
         test_legacy_watch_cache_migration(tmp_path, env_base)
         test_automatic_shared_storage(tmp_path, env_base)
         test_completed_worker_claim_lifecycle(tmp_path, env_base)

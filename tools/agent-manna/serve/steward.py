@@ -1195,10 +1195,10 @@ class ProjectRealityContext:
 
 def operational_instructions() -> str:
     return (
-        "# agent-do and Holy Ghostty execution physics\n"
-        "A ticket with work_kind: build and readiness: ready goes behind Holy Ghostty's "
-        "[Launch Wave 1] button, which spawns up to N autonomous flagship coding agents "
-        "simultaneously in isolated local Git worktrees through agent-do. Git worktrees "
+        "# agent-do execution physics\n"
+        "Tickets with work_kind: build and readiness: ready can be launched through "
+        "agent-do manna dispatch, spawning up to N autonomous flagship coding agents "
+        "simultaneously in isolated local Git worktrees. Git worktrees "
         "isolate local tracked source files ONLY. They do NOT isolate shared staging/production "
         "databases (Supabase, Postgres), cloud storage buckets, deployed webhooks/queues, "
         "external rate-limited APIs, or corpus-wide paid LLM/vision batch runs. Execution "

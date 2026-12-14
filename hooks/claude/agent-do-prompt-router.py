@@ -3,8 +3,8 @@
 UserPromptSubmit hook: route prompts to coord requirements or precise agent-do suggestions.
 
 Coord requirements are emitted as hard context, not blocking hook decisions. Tool suggestions
-are AI-gated, advisory, and emitted only when the model selects high-confidence commands from
-the full agent-do catalog.
+are advisory: exact worker lifecycle imperatives have deterministic routes; other requests
+are AI-gated against the full agent-do catalog.
 """
 
 # Hooks run under whatever python3 the harness resolves, which on macOS is the
@@ -65,8 +65,8 @@ call_json_model = None
 # were removed because regex cannot distinguish "user wants X done now" from
 # "user is discussing X as a topic" or "user is forwarding a handoff that
 # describes X." Misfires from those false positives motivated this design.
-# When the AI router is unavailable, the hook stays silent on intent-bound
-# nudges rather than guessing. State-grounded paths (coord_required,
+# Exact, complete Manna lifecycle imperatives are the narrow exception below.
+# When the AI router is unavailable, other intent-bound nudges stay silent. State-grounded paths (coord_required,
 # needs_completion_check) still fire because they don't require classification.
 
 COMPLETION_DIRECT_WORDS = {
@@ -453,6 +453,7 @@ Rules:
 - For tool suggestions, inspect the complete compact index and emit only if one or two listed entrypoints are clearly stellar and exact.
 - Do not emit generic setup/search/status suggestions unless the prompt directly asks for that operation.
 - It is good to emit nothing. Be conservative on every classification. False positives are worse than false negatives.
+- Worker lifecycle requests ("launch the agents", "dispatch wave", "claim and build mn-xxxxxx") route to `agent-do manna dispatch <id>` or `agent-do manna dispatch --ready`; "reap done workers" routes to `agent-do manna reap --done`. These are advice only, and mentions in a forwarded work order do not authorize another worker.
 - Never invent tools. Commands must start with `agent-do <tool>`.
 
 Specific guidance for needs_docs_retrieval:
@@ -805,6 +806,19 @@ def load_coord_state(cwd: str | None, session_id: str | None = None) -> dict:
     return state
 
 
+def manna_lifecycle_command(prompt: str) -> str | None:
+    """Only complete imperative requests, never mentions inside work orders."""
+    text = prompt.strip().rstrip(".!").lower()
+    if re.fullmatch(r"(?:please )?(?:launch (?:the )?agents|dispatch (?:the )?wave)", text):
+        return "agent-do manna dispatch --ready"
+    match = re.fullmatch(r"(?:please )?claim and build (mn-[0-9a-f]{6})", text)
+    if match:
+        return "agent-do manna dispatch " + match[1]
+    if re.fullmatch(r"(?:please )?reap (?:the )?done workers", text):
+        return "agent-do manna reap --done"
+    return None
+
+
 def main():
     try:
         input_data = json.load(sys.stdin)
@@ -823,6 +837,10 @@ def main():
     ai_decision = ai_route_prompt(prompt, cwd=cwd, coord_state=coord_state, registry=registry)
     coord_required = coord_required_context(prompt, cwd, coord_state, ai_decision)
     tool_context, tool_tools, tool_commands = ai_tool_suggestion_context(ai_decision, registry)
+    lifecycle_command = manna_lifecycle_command(prompt)
+    if lifecycle_command:
+        tool_context = "## Manna worker lifecycle\nUse `" + lifecycle_command + "`. Dispatch validates readiness and the sealed work order; reap refuses unfinished, dirty or unmerged workers.\n"
+        tool_tools, tool_commands = ["manna"], [lifecycle_command]
     context_retrieve, context_tools, context_commands = ai_context_retrieval_context(ai_decision)
     is_design = ai_is_design_work(ai_decision)
     needs_completion = needs_completion_check(prompt)

@@ -151,6 +151,16 @@ find_python_runtime() {
     printf '%s\n' "$runtime"
 }
 
+# Stateless native worker lifecycle lives beside the core, with no daemon.
+if [[ "${1:-}" == "dispatch" || "${1:-}" == "reap" ]]; then
+    PYTHON_RUNTIME="$(find_python_runtime)" || exit 1
+    exec "$PYTHON_RUNTIME" "$SCRIPT_DIR/dispatch.py" "$@"
+fi
+if [[ "${1:-}" == "help" && ( "${2:-}" == "dispatch" || "${2:-}" == "reap" ) ]]; then
+    PYTHON_RUNTIME="$(find_python_runtime)" || exit 1
+    exec "$PYTHON_RUNTIME" "$SCRIPT_DIR/dispatch.py" "$2" --help
+fi
+
 # `estate` is the agent-facing read of the machine registry. It calls the
 # same derivation as /api/boards but never starts or contacts the daemon.
 if [[ "${1:-}" == "estate" ]]; then
@@ -179,6 +189,8 @@ case "${1:-}" in
         "$BINARY" "$@" 2>&1 | awk '
             { print }
             /^  reconcile  / && !done {
+                print "  dispatch   Launch isolated native workers from sealed, ready Manna items"
+                print "  reap       Remove done workers only after clean and merged verification"
                 print "  estate     Read every registered board as the /api/boards model without a daemon"
                 print "  serve      Serve the read-only human board view on a fixed local port (every board indexed at /)"
                 done = 1
