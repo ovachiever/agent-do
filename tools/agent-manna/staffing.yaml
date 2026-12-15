@@ -15,7 +15,7 @@ runtimes:
     isolation: worktree
   antigravity:
     model: gemini-4-neon
-    level: high
+    level: xhigh
     isolation: worktree
 
 intents:
@@ -52,7 +52,7 @@ intents:
   surface_and_sweep:
     runtime: antigravity
     model: gemini-4-neon
-    level: high
+    level: xhigh
     isolation: worktree
     description: "High-density operational views (tables, grids, worksheets, queues, forms), live screenshot and visual QA polish, and fast, well-defined mechanical changes across files"
   corpus_synthesis:
