@@ -758,6 +758,30 @@ def _report_fallback(
         pass
 
 
+def role_timeout_seconds(role: str) -> float:
+    """Return `roles.<role>.timeout` from models.yaml, else the client default.
+
+    Slow roles (vision critiques over screenshots, code edits over whole
+    source files) declare a longer per-request timeout; a missing, malformed,
+    or non-positive value falls back to DEFAULT_CLIENT_TIMEOUT_SECONDS.
+    """
+    try:
+        roles = load_config().get("roles") or {}
+    except Exception:
+        return DEFAULT_CLIENT_TIMEOUT_SECONDS
+    role_config = roles.get(role) if isinstance(roles, dict) else None
+    if not isinstance(role_config, dict):
+        return DEFAULT_CLIENT_TIMEOUT_SECONDS
+    value = role_config.get("timeout")
+    if isinstance(value, bool):
+        return DEFAULT_CLIENT_TIMEOUT_SECONDS
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CLIENT_TIMEOUT_SECONDS
+    return seconds if seconds > 0 else DEFAULT_CLIENT_TIMEOUT_SECONDS
+
+
 def llm_call(
     role: str,
     messages: list[dict[str, Any]],
@@ -765,11 +789,17 @@ def llm_call(
     json_schema: dict[str, Any] | None = None,
     images: list[Any] | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
-    timeout_seconds: float = DEFAULT_CLIENT_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = None,
     max_retries: int = DEFAULT_CLIENT_RETRIES,
     effort: str | None = None,
 ) -> LLMResponse:
-    """Call an internal role, crossing providers only on model-not-found."""
+    """Call an internal role, crossing providers only on model-not-found.
+
+    `timeout_seconds=None` resolves the role's `timeout` from models.yaml
+    (falling back to DEFAULT_CLIENT_TIMEOUT_SECONDS); an explicit number wins.
+    """
+    if timeout_seconds is None:
+        timeout_seconds = role_timeout_seconds(role)
     chain = [
         selected
         for selected in candidates(role)
@@ -886,7 +916,7 @@ def call_json_model(
     flag_override: str | None = None,
     max_tokens: int | None = None,
     system: str | None = None,
-    timeout_seconds: float = DEFAULT_CLIENT_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = DEFAULT_CLIENT_TIMEOUT_SECONDS,
     max_retries: int = DEFAULT_CLIENT_RETRIES,
 ) -> dict | None:
     """Call the configured fast model and parse a JSON object, returning None on fallback-worthy failure."""

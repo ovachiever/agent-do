@@ -123,7 +123,7 @@ Interactive `./install.sh` prompts before building optional runtimes or merging 
 
 ## Internal model routing (`models`)
 
-`models.yaml` centralizes `agent-do`'s own internal LLM calls across **7** capability roles (`fast`, `steward_intake`, `steward_board`, `vision`, `deep`, `corpus_audit`, `media`) and **4** providers (`anthropic`, `openai`, `openrouter`, `google`), with ordered fallback chains ending in generally available public models so fresh installations work out of the box with any configured provider key. Explicit user model selections outside `agent-do` internals are never overridden.
+`models.yaml` centralizes `agent-do`'s own internal LLM calls across **8** capability roles (`fast`, `steward_intake`, `steward_board`, `vision`, `code`, `deep`, `corpus_audit`, `media`) and **4** providers (`anthropic`, `openai`, `openrouter`, `google`), with ordered fallback chains ending in generally available public models so fresh installations work out of the box with any configured provider key. Slow roles declare a per-request `timeout` (`vision` 150s, `code` 90s); every other role uses the 30s client default unless a caller passes an explicit timeout. Explicit user model selections outside `agent-do` internals are never overridden.
 
 ## Documentation
 

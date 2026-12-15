@@ -180,6 +180,7 @@ def main() -> None:
             check_openrouter_and_google_generation(Path(tmp))
             check_doctor_retired_vs_unavailable(Path(tmp))
             check_bundled_chains_and_preview_doctor_guard(Path(tmp))
+            check_role_timeouts(Path(tmp))
         finally:
             os.environ.clear()
             os.environ.update(old_env)
@@ -490,6 +491,7 @@ def check_bundled_chains_and_preview_doctor_guard(tmp: Path) -> None:
         "steward_intake": "openrouter/openai/gpt-6.1-terra",
         "steward_board": "anthropic/claude-opus-5-5",
         "vision": "google/gemini-4-neon",
+        "code": "anthropic/claude-sonnet-5-5",
         "deep": "anthropic/claude-opus-5-5",
         "corpus_audit": "google/gemini-4-carbon",
         "media": "google/gemini-nano-banana-3",
@@ -601,6 +603,120 @@ def check_bundled_chains_and_preview_doctor_guard(tmp: Path) -> None:
             and "claude-opus-5-5" not in provider_retired,
             f"frontier model destructively retired: {fixed['retired']}",
         )
+
+
+def check_role_timeouts(tmp: Path) -> None:
+    """Per-role timeouts: vision 150s, code 90s, explicit numbers win."""
+    import ai_router
+
+    saved = {
+        key: os.environ.get(key)
+        for key in (
+            "AGENT_DO_MODELS_FILE",
+            "AGENT_DO_MODEL_VISION",
+            "AGENT_DO_MODEL_CODE",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "GOOGLE_API_KEY",
+        )
+    }
+    original_google = ai_router._google_call
+    original_anthropic = ai_router._anthropic_call
+    captured: list[tuple[str, str, float]] = []
+
+    def fake_call(provider: str):
+        def _call(role, model, messages, **kwargs):
+            captured.append((provider, role, kwargs["timeout_seconds"]))
+            return ai_router.LLMResponse(text="{}", provider=provider, model=model, raw=None)
+
+        return _call
+
+    try:
+        for key in saved:
+            os.environ.pop(key, None)
+        bundled = load_config()
+        roles = bundled.get("roles") or {}
+        require(
+            roles["vision"].get("timeout") == 150,
+            f"models.yaml roles.vision.timeout must be 150: {roles['vision']}",
+        )
+        require(
+            roles["code"].get("timeout") == 90,
+            f"models.yaml roles.code.timeout must be 90: {roles['code']}",
+        )
+        require(
+            ai_router.role_timeout_seconds("vision") == 150.0,
+            "vision role timeout did not resolve to 150s",
+        )
+        require(
+            ai_router.role_timeout_seconds("code") == 90.0,
+            "code role timeout did not resolve to 90s",
+        )
+        require(
+            ai_router.role_timeout_seconds("fast")
+            == ai_router.DEFAULT_CLIENT_TIMEOUT_SECONDS
+            == 30.0,
+            "roles without a timeout must fall back to the 30s client default",
+        )
+        require(
+            ai_router.role_timeout_seconds("no-such-role") == 30.0,
+            "unknown roles must fall back to the 30s client default",
+        )
+
+        ai_router._google_call = fake_call("google")
+        ai_router._anthropic_call = fake_call("anthropic")
+        os.environ["GOOGLE_API_KEY"] = "test-google-key"
+        ai_router.llm_call("vision", [{"role": "user", "content": "hi"}])
+        require(
+            captured[-1] == ("google", "vision", 150.0),
+            f"llm_call(vision) must pass the 150s role timeout: {captured}",
+        )
+        ai_router.llm_call(
+            "vision", [{"role": "user", "content": "hi"}], timeout_seconds=12
+        )
+        require(
+            captured[-1] == ("google", "vision", 12),
+            f"explicit timeout_seconds must win over the role timeout: {captured}",
+        )
+        os.environ.pop("GOOGLE_API_KEY", None)
+        os.environ["ANTHROPIC_API_KEY"] = "test-anthropic-key"
+        if ai_router.anthropic is not None:
+            ai_router.llm_call("code", [{"role": "user", "content": "hi"}])
+            require(
+                captured[-1] == ("anthropic", "code", 90.0),
+                f"llm_call(code) must pass the 90s role timeout: {captured}",
+            )
+
+        broken = tmp / "timeout-models.yaml"
+        broken.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "roles": {
+                        "vision": {"chain": ["google/x"], "timeout": "slow"},
+                        "code": {"chain": ["google/x"], "timeout": -5},
+                        "deep": {"chain": ["google/x"], "timeout": True},
+                    },
+                    "models": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.environ["AGENT_DO_MODELS_FILE"] = str(broken)
+        for role in ("vision", "code", "deep"):
+            require(
+                ai_router.role_timeout_seconds(role) == 30.0,
+                f"malformed {role} timeout must fall back to 30s",
+            )
+    finally:
+        ai_router._google_call = original_google
+        ai_router._anthropic_call = original_anthropic
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 if __name__ == "__main__":

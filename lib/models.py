@@ -24,6 +24,7 @@ DEFAULT_MODELS_FILE = ROOT_DIR / "models.yaml"
 VALID_ROLES = (
     "fast",
     "vision",
+    "code",
     "deep",
     "corpus_audit",
     "steward_intake",
@@ -277,6 +278,7 @@ def role_snapshot() -> dict[str, Any]:
                 "candidates": candidates(role),
                 "chain": declared.get(role, {}).get("chain", []),
                 "env": declared.get(role, {}).get("env"),
+                "timeout": declared.get(role, {}).get("timeout"),
                 "generation": declared.get(role, {}).get("generation", {}),
             }
             for role in active_roles

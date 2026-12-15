@@ -4981,7 +4981,7 @@ tools:
   models:
     description: Capability-aware model roles for agent-do's internal LLM calls
     capabilities:
-    - resolve fast, steward_intake, steward_board, vision, deep, corpus_audit, and media internal model roles
+    - resolve fast, steward_intake, steward_board, vision, code, deep, corpus_audit, and media internal model roles
     - expose provider, endpoint, modality, and generation capability records
     - preserve explicit user-selected models outside agent-do internals
     commands:
