@@ -151,19 +151,21 @@ class ProbeHygieneTests(unittest.TestCase):
         )
         self.assertEqual(re.findall(r"\$[{(\w]", src), [])
 
-        slop_block = re.search(r"const SLOP_RULE_IDS = \[(.*?)\];", src, re.S)
+        cliche_block = re.search(r"const CLICHE_RULE_IDS = \[(.*?)\];", src, re.S)
         qual_block = re.search(r"const QUALITY_RULE_IDS = \[(.*?)\];", src, re.S)
-        self.assertIsNotNone(slop_block)
+        self.assertIsNotNone(cliche_block)
         self.assertIsNotNone(qual_block)
-        slop_ids = re.findall(r'"([^"]+)"', slop_block.group(1))
+        cliche_ids = re.findall(r'"([^"]+)"', cliche_block.group(1))
         qual_ids = re.findall(r'"([^"]+)"', qual_block.group(1))
         self.assertEqual(
-            len(slop_ids), 29, f"Expected 29 slop rules, got {len(slop_ids)}"
+            len(cliche_ids),
+            29,
+            f"Expected 29 template-cliche rules, got {len(cliche_ids)}",
         )
         self.assertEqual(
             len(qual_ids), 34, f"Expected 34 quality rules, got {len(qual_ids)}"
         )
-        self.assertEqual(len(set(slop_ids) | set(qual_ids)), 63)
+        self.assertEqual(len(set(cliche_ids) | set(qual_ids)), 63)
 
 
 class FastAuditTests(unittest.TestCase):
@@ -316,7 +318,7 @@ class LiveBrowserAuditTests(unittest.TestCase):
                 code = design_audit.run_audit(args)
         return code, json.loads(buf.getvalue())
 
-    def test_wave2_claude_slop_page_exits_1_and_flags_every_defect_class(self) -> None:
+    def test_template_cliche_page_exits_1_and_flags_every_defect_class(self) -> None:
         with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
             # Place scratch dir under .dev so repo stays clean if inspected
             work = Path(tmp)

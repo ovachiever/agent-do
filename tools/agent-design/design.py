@@ -63,7 +63,7 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument(
         "--lint",
         action="store_true",
-        help="Validate DESIGN.md against Stitch v0.5.0 + craft token/contrast rules without writing",
+        help="Validate DESIGN.md against canonical section, token, contrast, and craft rules without writing",
     )
     init_cmd.add_argument(
         "--dir",
@@ -124,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     canvas_cmd = commands.add_parser(
         "canvas",
-        help="Inject zero-MCP live Shadow-DOM HUD with React 18/19 source mapping and token-snapped CSS drags",
+        help="Inject Shadow-DOM live canvas HUD with React 18/19 source mapping and token-snapped CSS drags",
     )
     canvas_cmd.add_argument(
         "url", help="Live application URL to open with the canvas HUD"
@@ -155,7 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     audit_cmd = commands.add_parser(
         "audit",
-        help="Run <100ms static AST anti-slop checks (--fast) or 375/768/1440 rendered DOM physics + spatial vision audit",
+        help="Run <100ms static AST template-cliche checks (--fast) or 375/768/1440 rendered DOM physics + spatial vision audit",
     )
     audit_cmd.add_argument(
         "url",
@@ -167,7 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         type=Path,
         metavar="FILE",
-        help="Run sub-100ms offline token/contrast/anti-slop check on source files without a browser",
+        help="Run sub-100ms offline token, contrast, and template-cliche checks on source files without a browser",
     )
     audit_cmd.add_argument(
         "--routes",
@@ -177,7 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument(
         "--bolder",
         metavar="SELECTOR",
-        help="Run Skeleton Test amplification check on selector",
+        help="Run focal hierarchy amplification check on selector",
     )
     audit_cmd.add_argument(
         "--design",

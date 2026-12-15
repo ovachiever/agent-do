@@ -21,12 +21,19 @@ Imports nothing from the repo.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
 import time
+from typing import Iterator
 from pathlib import Path
+
+try:
+    import fcntl
+except ModuleNotFoundError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 AGENT_DO_HOME = Path(os.environ.get("AGENT_DO_HOME", Path.home() / ".agent-do"))
 LEDGER_DIR = AGENT_DO_HOME / "hooks" / "touched"
@@ -150,6 +157,27 @@ def ledger_path(key: str) -> Path:
     return LEDGER_DIR / f"{key}.jsonl"
 
 
+def lock_path(key: str) -> Path:
+    return LEDGER_DIR / f"{key}.lock"
+
+
+@contextmanager
+def _ledger_lock(key: str, *, shared: bool = False) -> Iterator[None]:
+    """Acquire an advisory flock (`<key>.lock`) around JSONL reads, appends, and truncations."""
+    LEDGER_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path(key)), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _as_text(tool_input) -> str:
     if isinstance(tool_input, str):
         return tool_input
@@ -205,9 +233,46 @@ def _sweep_stale() -> None:
                 entry.suffix == ".jsonl"
                 and now - entry.stat().st_mtime > SWEEP_AFTER_SECONDS
             ):
-                entry.unlink()
+                key = entry.stem
+                lpath = lock_path(key)
+                fd = -1
+                try:
+                    fd = os.open(str(lpath), os.O_CREAT | os.O_RDWR, 0o600)
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    if (
+                        entry.exists()
+                        and now - entry.stat().st_mtime > SWEEP_AFTER_SECONDS
+                    ):
+                        entry.unlink(missing_ok=True)
+                        lpath.unlink(missing_ok=True)
+                except OSError:
+                    continue
+                finally:
+                    if fd >= 0:
+                        try:
+                            if fcntl is not None:
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+                        os.close(fd)
     except OSError:
         pass
+
+
+def _parse_ledger_lines(raw_text: str) -> list[dict]:
+    entries: list[dict] = []
+    for line in raw_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        except json.JSONDecodeError:
+            continue
+    return entries
 
 
 def record(payload: dict, runtime: str = "") -> list[str]:
@@ -233,28 +298,31 @@ def record(payload: dict, runtime: str = "") -> list[str]:
     _sweep_stale()
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     recorded: list[str] = []
-    with ledger_path(key).open("a", encoding="utf-8") as handle:
-        for raw in raw_paths:
-            absolute = (
-                str(Path(cwd, os.path.expanduser(raw)).resolve())
-                if not os.path.isabs(raw)
-                else str(Path(raw).resolve())
+    lines_out: list[str] = []
+    for raw in raw_paths:
+        absolute = (
+            str(Path(cwd, os.path.expanduser(raw)).resolve())
+            if not os.path.isabs(raw)
+            else str(Path(raw).resolve())
+        )
+        recorded.append(absolute)
+        lines_out.append(
+            json.dumps(
+                {
+                    "ts": stamp,
+                    "runtime": runtime or os.environ.get("AGENT_DO_HOOK_RUNTIME", ""),
+                    "tool": tool_name,
+                    "path": absolute,
+                    "cwd": str(cwd),
+                    "scope": scope,
+                }
             )
-            recorded.append(absolute)
-            handle.write(
-                json.dumps(
-                    {
-                        "ts": stamp,
-                        "runtime": runtime
-                        or os.environ.get("AGENT_DO_HOOK_RUNTIME", ""),
-                        "tool": tool_name,
-                        "path": absolute,
-                        "cwd": str(cwd),
-                        "scope": scope,
-                    }
-                )
-                + "\n"
-            )
+            + "\n"
+        )
+    with _ledger_lock(key, shared=False):
+        with ledger_path(key).open("a", encoding="utf-8") as handle:
+            handle.writelines(lines_out)
+            handle.flush()
     return recorded
 
 
@@ -263,32 +331,27 @@ def peek(key: str) -> list[dict]:
     path = ledger_path(key)
     if not path.exists():
         return []
-    entries: list[dict] = []
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                parsed = json.loads(line)
-                if isinstance(parsed, dict):
-                    entries.append(parsed)
-            except json.JSONDecodeError:
-                continue
+        with _ledger_lock(key, shared=True):
+            if not path.exists():
+                return []
+            return _parse_ledger_lines(path.read_text(encoding="utf-8"))
     except OSError:
-        return entries
-    return entries
+        return []
 
 
 def read_and_consume(key: str) -> list[dict]:
-    """Return every entry for the session, then truncate the ledger so the
-    next Stop only sees what was touched after this one."""
+    """Atomically return every entry for the session and truncate the ledger under one exclusive flock."""
     path = ledger_path(key)
     if not path.exists():
         return []
-    entries = peek(key)
+    entries: list[dict] = []
     try:
-        path.write_text("", encoding="utf-8")
+        with _ledger_lock(key, shared=False):
+            if not path.exists():
+                return []
+            entries = _parse_ledger_lines(path.read_text(encoding="utf-8"))
+            path.write_text("", encoding="utf-8")
     except OSError:
         return entries
     return entries

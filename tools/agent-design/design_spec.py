@@ -1,4 +1,4 @@
-"""Stitch @google/design.md v0.5.0 superset parser, first-principles OKLCH color math, 14-rule linter, and CSS/Tailwind v4 token compiler."""
+"""Canonical DESIGN.md specification parser, CSS Color 4 OKLCH/OKLab/WCAG engine, 14-rule contract linter, and CSS/Tailwind v4 token compiler."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ except ModuleNotFoundError:  # pragma: no cover - fallback for bare system pytho
     yaml = None
 
 
-STITCH_SCHEMA_KEYS: tuple[str, ...] = (
+CORE_SCHEMA_KEYS: tuple[str, ...] = (
     "version",
     "name",
     "description",
@@ -29,7 +29,7 @@ STITCH_SCHEMA_KEYS: tuple[str, ...] = (
     "components",
 )
 
-ALLOWED_SCHEMA_KEYS: tuple[str, ...] = STITCH_SCHEMA_KEYS + (
+ALLOWED_SCHEMA_KEYS: tuple[str, ...] = CORE_SCHEMA_KEYS + (
     "craft",
     "status",
     "primitives",
@@ -163,43 +163,49 @@ _COPY_PLACEHOLDER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _COPY_BUZZWORD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bseamlessly\b", re.IGNORECASE), "wave-2 buzzword 'seamlessly'"),
+    (re.compile(r"\bseamlessly\b", re.IGNORECASE), "marketing buzzword 'seamlessly'"),
     (
         re.compile(r"\belevate\s+your\b", re.IGNORECASE),
-        "wave-2 buzzword 'elevate your'",
+        "marketing buzzword 'elevate your'",
     ),
     (
         re.compile(r"\bunlock\s+the\s+power\b", re.IGNORECASE),
-        "wave-2 buzzword 'unlock the power'",
+        "marketing buzzword 'unlock the power'",
     ),
-    (re.compile(r"\bsupercharge\b", re.IGNORECASE), "wave-2 buzzword 'supercharge'"),
-    (re.compile(r"\bgame-changer\b", re.IGNORECASE), "wave-2 buzzword 'game-changer'"),
+    (re.compile(r"\bsupercharge\b", re.IGNORECASE), "marketing buzzword 'supercharge'"),
+    (
+        re.compile(r"\bgame-changer\b", re.IGNORECASE),
+        "marketing buzzword 'game-changer'",
+    ),
     (
         re.compile(r"\bnext-generation\b", re.IGNORECASE),
-        "wave-2 buzzword 'next-generation'",
+        "marketing buzzword 'next-generation'",
     ),
     (
         re.compile(r"\brevolutionize\b", re.IGNORECASE),
-        "wave-2 buzzword 'revolutionize'",
+        "marketing buzzword 'revolutionize'",
     ),
-    (re.compile(r"\bcutting-edge\b", re.IGNORECASE), "wave-2 buzzword 'cutting-edge'"),
-    (re.compile(r"\breimagining\b", re.IGNORECASE), "wave-2 buzzword 'reimagining'"),
+    (
+        re.compile(r"\bcutting-edge\b", re.IGNORECASE),
+        "marketing buzzword 'cutting-edge'",
+    ),
+    (re.compile(r"\breimagining\b", re.IGNORECASE), "marketing buzzword 'reimagining'"),
     (
         re.compile(r"\bempower\s+your\b", re.IGNORECASE),
-        "wave-2 buzzword 'empower your'",
+        "marketing buzzword 'empower your'",
     ),
-    (re.compile(r"\bdelve\s+into\b", re.IGNORECASE), "AI tell 'delve into'"),
+    (re.compile(r"\bdelve\s+into\b", re.IGNORECASE), "synthetic phrase 'delve into'"),
     (
         re.compile(r"\bin\s+today's\s+fast-paced\b", re.IGNORECASE),
-        "AI tell 'in today's fast-paced'",
+        "synthetic phrase 'in today's fast-paced'",
     ),
     (
         re.compile(r"\bNot\s+[^.!?\n]{2,50}\.\s+Just\s+[^.!?\n]{2,50}\."),
-        "wave-2 aphoristic cadence ('Not X. Just Y.')",
+        "aphoristic marketing cadence ('Not X. Just Y.')",
     ),
     (
         re.compile(r"\bWhere\s+[A-Za-z-]+\s+meets\s+[A-Za-z-]+\b", re.IGNORECASE),
-        "wave-2 aphorism ('Where X meets Y')",
+        "marketing aphorism ('Where X meets Y')",
     ),
 )
 
@@ -553,11 +559,51 @@ def _parse_color_mix(inner: str) -> ParsedColor:
     raise ValueError(f"unsupported color-mix colorspace '{colorspace}'")
 
 
+_NAMED_SRGB: dict[str, tuple[float, float, float]] = {
+    "black": (0.0, 0.0, 0.0),
+    "white": (1.0, 1.0, 1.0),
+    "red": (1.0, 0.0, 0.0),
+    "green": (0.0, 128.0 / 255.0, 0.0),
+    "blue": (0.0, 0.0, 1.0),
+    "gray": (128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0),
+    "grey": (128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0),
+    "silver": (192.0 / 255.0, 192.0 / 255.0, 192.0 / 255.0),
+    "maroon": (128.0 / 255.0, 0.0, 0.0),
+    "olive": (128.0 / 255.0, 128.0 / 255.0, 0.0),
+    "lime": (0.0, 1.0, 0.0),
+    "aqua": (0.0, 1.0, 1.0),
+    "cyan": (0.0, 1.0, 1.0),
+    "teal": (0.0, 128.0 / 255.0, 128.0 / 255.0),
+    "navy": (0.0, 0.0, 128.0 / 255.0),
+    "fuchsia": (1.0, 0.0, 1.0),
+    "magenta": (1.0, 0.0, 1.0),
+    "purple": (128.0 / 255.0, 0.0, 128.0 / 255.0),
+    "yellow": (1.0, 1.0, 0.0),
+    "orange": (1.0, 165.0 / 255.0, 0.0),
+}
+
+_NON_BOUNDABLE_PAINTS: frozenset[str] = frozenset(
+    {
+        "",
+        "none",
+        "transparent",
+        "currentcolor",
+        "inherit",
+        "initial",
+        "unset",
+    }
+)
+
+
 def parse_color(value: str) -> ParsedColor:
-    """Parse #hex (3/4/6/8), rgb/rgba, hsl/hsla, oklab, oklch, and color-mix() from first principles."""
+    """Parse #hex (3/4/6/8), named CSS colors, rgb/rgba, hsl/hsla, oklab, oklch, and color-mix() from first principles."""
     if not isinstance(value, str) or not value.strip():
         raise ValueError("color value must be a non-empty string")
     raw = value.strip()
+    lowered = raw.lower()
+    if lowered in _NAMED_SRGB:
+        r_n, g_n, b_n = _NAMED_SRGB[lowered]
+        return _from_srgb(r_n, g_n, b_n, 1.0)
 
     if raw.startswith("#"):
         hex_digits = raw[1:]
@@ -728,41 +774,144 @@ def contrast_ratio(
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def parse_color_to_oklab(value: str) -> tuple[float, float, float] | None:
+    """Parse a CSS color expression into perceptual OKLab (L, a, b), ignoring transparent/non-paint values."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if lower in _NON_BOUNDABLE_PAINTS or lower.startswith(("url(", "var(")):
+        return None
+    try:
+        parsed = parse_color(text)
+    except ValueError:
+        return None
+    if parsed.a <= 0.0:
+        return None
+    return (parsed.ok_l, parsed.ok_a, parsed.ok_b)
+
+
+def oklab_distance(
+    c1: ParsedColor | tuple[float, float, float],
+    c2: ParsedColor | tuple[float, float, float],
+) -> float:
+    """Compute Euclidean perceptual distance between two OKLab colors."""
+    l1, a1, b1 = (c1.ok_l, c1.ok_a, c1.ok_b) if isinstance(c1, ParsedColor) else c1
+    l2, a2, b2 = (c2.ok_l, c2.ok_a, c2.ok_b) if isinstance(c2, ParsedColor) else c2
+    return math.sqrt((l1 - l2) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2)
+
+
+def parse_css_color_rgb(value: str) -> tuple[int, int, int] | None:
+    """Parse a CSS color expression into sRGB byte triple (0..255), returning None if invalid."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = parse_color(value)
+    except ValueError:
+        return None
+    return (round(parsed.r * 255), round(parsed.g * 255), round(parsed.b * 255))
+
+
 def _stdlib_yaml_load(text: str) -> Any:
-    """Minimal indentation-based YAML subset loader when PyYAML is absent on bare Python."""
+    """Quote-aware indentation-based YAML subset loader when PyYAML is absent on bare Python."""
+
+    def _split_flow_items(expr: str, sep: str = ",") -> list[str]:
+        parts: list[str] = []
+        depth_paren = 0
+        depth_bracket = 0
+        depth_brace = 0
+        in_s = False
+        in_d = False
+        start = 0
+        for idx, ch in enumerate(expr):
+            if ch == "'" and not in_d:
+                in_s = not in_s
+            elif ch == '"' and not in_s and (idx == 0 or expr[idx - 1] != "\\"):
+                in_d = not in_d
+            elif not in_s and not in_d:
+                if ch == "(":
+                    depth_paren += 1
+                elif ch == ")":
+                    depth_paren -= 1
+                elif ch == "[":
+                    depth_bracket += 1
+                elif ch == "]":
+                    depth_bracket -= 1
+                elif ch == "{":
+                    depth_brace += 1
+                elif ch == "}":
+                    depth_brace -= 1
+                elif (
+                    ch == sep
+                    and depth_paren == 0
+                    and depth_bracket == 0
+                    and depth_brace == 0
+                ):
+                    parts.append(expr[start:idx].strip())
+                    start = idx + 1
+                if depth_paren < 0 or depth_bracket < 0 or depth_brace < 0:
+                    raise ValueError(f"unbalanced delimiter in '{expr}'")
+        if in_s or in_d or depth_paren != 0 or depth_bracket != 0 or depth_brace != 0:
+            raise ValueError(f"unclosed quote or bracket in '{expr}'")
+        parts.append(expr[start:].strip())
+        return parts
 
     def _parse_scalar(raw: str) -> Any:
         val = raw.strip()
-        if not val or val in ("null", "~"):
+        if not val or val in ("null", "Null", "NULL", "~"):
             return None
-        if val == "true":
+        if val in ("true", "True", "TRUE"):
             return True
-        if val == "false":
+        if val in ("false", "False", "FALSE"):
             return False
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
+        if val[0] in ('"', "'"):
+            quote = val[0]
+            if (
+                len(val) < 2
+                or not val.endswith(quote)
+                or (
+                    quote == '"'
+                    and len(val) >= 2
+                    and val[-2] == "\\"
+                    and not val.endswith('\\\\"')
+                )
+            ):
+                raise ValueError(f"unclosed quoted scalar '{val}'")
             inner = val[1:-1]
-            if val.startswith('"'):
+            if quote == '"':
                 return inner.replace('\\"', '"').replace("\\\\", "\\")
             return inner.replace("''", "'")
-        if val.startswith("[") and val.endswith("]"):
+        if val.startswith("["):
+            if not val.endswith("]"):
+                raise ValueError(f"unclosed flow sequence '{val}'")
             inner = val[1:-1].strip()
             if not inner:
                 return []
-            return [_parse_scalar(part) for part in _split_top_level(inner, ",")]
-        if val.startswith("{") and val.endswith("}"):
+            return [
+                _parse_scalar(part)
+                for part in _split_flow_items(inner, ",")
+                if part != ""
+            ]
+        if val.startswith("{"):
+            if not val.endswith("}"):
+                raise ValueError(f"unclosed flow mapping '{val}'")
             inner = val[1:-1].strip()
             if not inner:
                 return {}
             out: dict[str, Any] = {}
-            for entry in _split_top_level(inner, ","):
+            for entry in _split_flow_items(inner, ","):
+                if not entry:
+                    continue
                 if ":" not in entry:
                     raise ValueError(f"invalid inline mapping entry '{entry}'")
                 k, v = entry.split(":", 1)
                 key_parsed = _parse_scalar(k)
                 out[str(key_parsed)] = _parse_scalar(v)
             return out
+        if val.endswith(("]", "}")):
+            raise ValueError(f"unexpected closing bracket in '{val}'")
         if re.fullmatch(r"[+-]?\d+", val):
             return int(val)
         if re.fullmatch(r"[+-]?(?:\d+\.\d*|\.\d+)", val):
@@ -770,6 +919,8 @@ def _stdlib_yaml_load(text: str) -> Any:
         return val
 
     def _strip_comment(line: str) -> str:
+        if "\t" in line[: len(line) - len(line.lstrip())]:
+            raise ValueError("YAML indentation cannot use tab characters")
         in_single = False
         in_double = False
         for idx, ch in enumerate(line):
@@ -780,6 +931,8 @@ def _stdlib_yaml_load(text: str) -> Any:
             elif ch == "#" and not in_single and not in_double:
                 if idx == 0 or line[idx - 1].isspace():
                     return line[:idx].rstrip()
+        if in_single or in_double:
+            raise ValueError(f"unclosed quote in YAML line: {line.strip()}")
         return line.rstrip()
 
     cleaned: list[tuple[int, str]] = []
@@ -843,8 +996,10 @@ def _stdlib_yaml_load(text: str) -> Any:
                 break
             if cur_indent > base_indent:
                 raise ValueError(f"unexpected mapping indentation at '{cur}'")
-            if cur.startswith("- ") or ":" not in cur:
-                break
+            if cur.startswith("- ") or cur == "-":
+                raise ValueError(f"unexpected sequence entry inside mapping at '{cur}'")
+            if ":" not in cur:
+                raise ValueError(f"expected key: value at '{cur}'")
             # Split first unquoted colon
             colon_idx = -1
             in_s = False
@@ -873,14 +1028,20 @@ def _stdlib_yaml_load(text: str) -> Any:
                     mapping[key] = None
         return mapping, pos
 
-    parsed, _ = _parse_block(0, cleaned[0][0])
+    parsed, end_pos = _parse_block(0, cleaned[0][0])
+    if end_pos < len(cleaned):
+        raise ValueError(f"unexpected YAML syntax at '{cleaned[end_pos][1]}'")
     return parsed
 
 
-def _load_yaml_block(block_text: str) -> Any:
+def load_yaml_block(block_text: str) -> Any:
+    """Parse a YAML block via PyYAML when available or the quote-aware stdlib YAML loader."""
     if yaml is not None:
         return yaml.safe_load(block_text)
     return _stdlib_yaml_load(block_text)
+
+
+_load_yaml_block = load_yaml_block
 
 
 def levenshtein_distance(a: str, b: str) -> int:
@@ -930,13 +1091,18 @@ def _merge_yaml_dict(dst: dict[str, Any], src: dict[str, Any]) -> None:
             and key
             in (
                 "colors",
+                "color",
                 "typography",
                 "rounded",
+                "radius",
+                "radii",
                 "spacing",
+                "space",
                 "motion",
                 "components",
                 "craft",
                 "primitives",
+                "tokens",
             )
         ):
             dst[key] = {**dst[key], **val}
@@ -944,9 +1110,25 @@ def _merge_yaml_dict(dst: dict[str, Any], src: dict[str, Any]) -> None:
             dst[key] = val
 
 
+_DTCG_META_KEYS: frozenset[str] = frozenset(
+    {
+        "value",
+        "type",
+        "$type",
+        "description",
+        "$description",
+        "extensions",
+        "$extensions",
+    }
+)
+
+
 def _unwrap_dtcg_value(node: Any) -> Any:
-    if isinstance(node, dict) and "$value" in node:
-        return node["$value"]
+    if isinstance(node, dict):
+        if "$value" in node:
+            return node["$value"]
+        if "value" in node and set(node.keys()) <= _DTCG_META_KEYS:
+            return node["value"]
     return node
 
 
@@ -1057,11 +1239,16 @@ def resolve_dtcg_tokens(
     for top_key, top_val in raw_tokens.items():
         if top_key in (
             "colors",
+            "color",
             "typography",
             "rounded",
+            "radius",
+            "radii",
             "spacing",
+            "space",
             "motion",
             "components",
+            "tokens",
         ):
             init_chain: tuple[str, ...] = ()
             if isinstance(top_val, dict):
@@ -1080,8 +1267,13 @@ def resolve_dtcg_tokens(
     return resolved, broken_refs, referenced_paths
 
 
-def parse_design_md(text: str, source: Path | None = None) -> dict[str, Any]:
-    """Parse Stitch v0.5.0-superset DESIGN.md frontmatter, YAML blocks, and Markdown sections."""
+def parse_design_md(
+    text: str,
+    source: Path | None = None,
+    *,
+    strict_yaml: bool = False,
+) -> dict[str, Any]:
+    """Parse DESIGN.md frontmatter, YAML blocks, DTCG token references, and Markdown sections."""
     lines = text.splitlines()
     raw_yaml: dict[str, Any] = {}
     yaml_errors: list[str] = []
@@ -1190,6 +1382,10 @@ def parse_design_md(text: str, source: Path | None = None) -> dict[str, Any]:
             f"Unclosed fenced code block starting at line {fence_start_line}"
         )
 
+    if strict_yaml and yaml_errors:
+        loc = f" in {source}" if source is not None else ""
+        raise DesignError(f"Malformed DESIGN.md YAML{loc}: {yaml_errors[0]}")
+
     section_map: dict[str, str] = {}
     for sec in sections:
         body = "\n".join(sec["body_lines"]).strip()
@@ -1258,13 +1454,13 @@ def parse_design_md(text: str, source: Path | None = None) -> dict[str, Any]:
     }
 
 
-def load_design_md(path: Path) -> dict[str, Any]:
-    """Load and parse a DESIGN.md file, raising DesignError if absent or unreadable."""
+def load_design_md(path: Path, *, strict_yaml: bool = False) -> dict[str, Any]:
+    """Load and parse a DESIGN.md file, raising DesignError if absent or (when strict_yaml) malformed."""
     target = Path(path)
     if not target.is_file():
         raise DesignError(f"DESIGN.md not found at {target}")
     text = target.read_text(encoding="utf-8")
-    return parse_design_md(text, source=target)
+    return parse_design_md(text, source=target, strict_yaml=strict_yaml)
 
 
 def _parse_duration_ms(raw: Any) -> float | None:
@@ -1287,7 +1483,7 @@ def _parse_duration_ms(raw: Any) -> float | None:
 
 
 def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
-    """Run all 11 Stitch @google/design.md v0.5.0 lint rules + 3 Craft invariant rules."""
+    """Run all 14 DESIGN.md contract lint rules (schema, DTCG references, WCAG AA contrast, section structure, and craft invariants)."""
     findings: list[dict[str, Any]] = []
     raw_yaml = spec.get("raw", {})
     tokens = spec.get("tokens", {})
@@ -1420,7 +1616,7 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                             "rule": "omitted",
                             "severity": "error",
                             "path": f"omitted[{idx}].section",
-                            "message": f"Unknown Stitch section '{sec_raw}' in omitted[{idx}].",
+                            "message": f"Unknown canonical section '{sec_raw}' in omitted[{idx}].",
                         }
                     )
                     continue
@@ -1454,7 +1650,7 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "rule": "missing-sections",
                     "severity": "error",
                     "path": f"sections.{required_sec}",
-                    "message": f"Missing required Stitch section '## {required_sec}' (and not declared in omitted[]).",
+                    "message": f"Missing required DESIGN.md section '## {required_sec}' (and not declared in omitted[]).",
                 }
             )
 
@@ -1487,7 +1683,7 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "path": f"sections.{canon}",
                     "message": (
                         f"Section '## {sec['heading']}' (canonical '{canon}') appears after "
-                        f"'{highest_name}', breaking Stitch canonical section order."
+                        f"'{highest_name}', breaking canonical DESIGN.md section order."
                     ),
                 }
             )
@@ -1717,12 +1913,12 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                     "path": f"line:{fence['line']}",
                     "message": (
                         f"Token-like definitions inside '{lang_label}' code fence at line {fence['line']} "
-                        f"are ignored by the Stitch YAML parser; use YAML frontmatter or ```yaml."
+                        f"are ignored by the DESIGN.md YAML parser; use YAML frontmatter or ```yaml."
                     ),
                 }
             )
 
-    # Craft Rule 12: craft-cards-policy
+    # Rule 12: craft-cards-policy
     craft = tokens.get("craft") if isinstance(tokens.get("craft"), dict) else {}
     cards_policy = craft.get("cards_policy")
     waivers = craft.get("waivers") if isinstance(craft.get("waivers"), dict) else {}
@@ -1737,13 +1933,13 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 "severity": "error",
                 "path": "craft.cards_policy",
                 "message": (
-                    "Craft Rule 1 requires 'craft.cards_policy: interactive-only' "
+                    "DESIGN.md craft contract requires 'craft.cards_policy: interactive-only' "
                     "(or an explicit 'craft.waivers.cards_policy' rationale)."
                 ),
             }
         )
 
-    # Craft Rule 13: craft-motion-budget
+    # Rule 13: craft-motion-budget
     motion_budget = craft.get("motion_budget")
     if not isinstance(motion_budget, dict):
         findings.append(
@@ -1752,7 +1948,7 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                 "severity": "error",
                 "path": "craft.motion_budget",
                 "message": (
-                    "Craft Rule 3 requires 'craft.motion_budget' with state_ms in [120, 240], "
+                    "DESIGN.md craft contract requires 'craft.motion_budget' with state_ms in [120, 240], "
                     "scroll_fade_ins: forbidden, and springs: gesture-only."
                 ),
             }
@@ -1819,7 +2015,7 @@ def lint_design_spec(spec: dict[str, Any]) -> list[dict[str, Any]]:
                         }
                     )
 
-    # Craft Rule 14: craft-copy-gate
+    # Rule 14: craft-copy-gate
     if (
         "Voice & Content Strategy" not in valid_omitted
         and "Voice & Content Strategy" in present_set
@@ -2044,7 +2240,7 @@ def compile_tokens_css(
 
     if include_helpers:
         blocks.append(
-            """/* Structural Craft Helpers (Craft Rules 1 & 3: zero static card-itis, restrained transitions) */
+            """/* Structural Craft Helpers (non-interactive card restraint, bounded transitions) */
 .grid-editorial-12 {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));

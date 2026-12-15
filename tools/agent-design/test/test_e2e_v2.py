@@ -209,7 +209,7 @@ class DogfoodAppServer:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Wave-2 Slop Fixture</title>
+  <title>Template Cliche Fixture</title>
   <style>
     body { margin: 0; background: #FAF8F5; color: #1a1a1a; font-family: Inter, sans-serif; padding: 32px; }
     .eyebrow { display: inline-block; border-radius: 9999px; border: 1px solid #d4cfc7; padding: 4px 14px; text-transform: uppercase; letter-spacing: 0.14em; font-size: 11px; color: #C96442; }
@@ -644,7 +644,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
     def test_01_full_five_stage_cross_verb_and_hook_lifecycle(self) -> None:
         env = self._base_env("e2e-dogfood-session")
 
-        # ── Stage 1: `design init --explore 3` deals 3 orthogonal archetypes & `.tokens.css` ──
+        # Phase 1: `design init --explore 3` deals 3 orthogonal archetypes & `.tokens.css`
         init_proc = subprocess.run(
             [
                 str(ROOT_DIR / "agent-do"),
@@ -697,7 +697,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
             )
             design_md.write_text(md_text, encoding="utf-8")
 
-        # ── Stage 2: `design asset layers` & `design asset svg` through real pipeline ──
+        # Phase 2: `design asset layers` & `design asset svg` through real pipeline
         plates = _make_inpainted_three_plates(160, 90)
         fake_layers_resp = {
             "provider": "google",
@@ -779,7 +779,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
         self.assertTrue(svg_file.is_file())
         self.assertIn("var(--color-", svg_file.read_text(encoding="utf-8"))
 
-        # ── Stage 3: Live `design audit` catches `/slop` (exit 1) & passes `/proto-1..3` (exit 0 + receipt) ──
+        # Phase 3: Live `design audit` catches `/slop` (exit 1) & passes `/proto-1..3` (exit 0 + receipt)
         slop_proc = subprocess.run(
             [
                 str(ROOT_DIR / "agent-do"),
@@ -857,7 +857,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
         saved_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertTrue(saved_receipt["clean"])
 
-        # ── Stage 4: `design canvas <url>/proto-2` HUD, React 19 VLQ click, token-snapped drag, AFS JSONL ──
+        # Phase 4: `design canvas <url>/proto-2` HUD, React 19 VLQ click, token-snapped drag, AFS JSONL
         canvas_env = env.copy()
         canvas_env["AGENT_BROWSER_SESSION"] = self.canvas_session
         canvas_proc = subprocess.run(
@@ -976,7 +976,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
         self.assertEqual(click_pkts[-1]["sourceTier"], "tier2:react19-debug-stack-vlq")
         self.assertEqual(click_pkts[-1]["comment"], "Promote primary settlement CTA")
 
-        # ── Stage 5: `design init --lock 2`, `--lint`, and Hook Lifecycle Enforcement ──
+        # Phase 5: `design init --lock 2`, `--lint`, and Hook Lifecycle Enforcement
         survivor_slug = protos[1]["archetype"]
         lock_proc = subprocess.run(
             [
@@ -1023,7 +1023,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
         self.assertTrue(json.loads(lint_proc.stdout)["valid"])
 
         # PostToolUse (`agent-do-design-check.py` + `agent-do-touch-ledger.py`) & Stop (`agent-do-design-stop-gate.py`)
-        # 5a. Write a sloppy UI file -> PostToolUse `design-check` flags wave-2 slop in <1s & touch_ledger records it
+        # 5a. Write a template-cliche UI file -> PostToolUse `design-check` flags defects in <1s & touch_ledger records it
         time.sleep(0.05)
         ui_component = self.project_dir / "src" / "components" / "BerthCard.tsx"
         ui_component.parent.mkdir(parents=True, exist_ok=True)

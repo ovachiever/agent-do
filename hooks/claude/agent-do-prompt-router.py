@@ -140,65 +140,58 @@ def build_design_toolkit_context(cwd: str | None) -> str:
         return DESIGN_TOOLKIT_CONTEXT
 
     digest_lines: list[str] = []
-    fm = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", raw, re.S)
-    if fm:
-        try:
-            import yaml
+    design_dir = str(Path(__file__).resolve().parents[2] / "tools" / "agent-design")
+    if design_dir not in sys.path:
+        sys.path.insert(0, design_dir)
+    import design_spec  # type: ignore
 
-            parsed = yaml.safe_load(fm.group(1))
-        except Exception:
-            try:
-                design_dir = str(
-                    Path(__file__).resolve().parents[2] / "tools" / "agent-design"
+    spec = design_spec.parse_design_md(raw, source=design_md, strict_yaml=False)
+    for err in spec.get("yaml_errors", []):
+        digest_lines.append(
+            f"- YAML error in DESIGN.md: {err} (run `agent-do design init --lint`)"
+        )
+    parsed = spec.get("tokens")
+    if isinstance(parsed, dict) and spec.get("raw"):
+        name = parsed.get("name")
+        status = parsed.get("status")
+        if name or status:
+            digest_lines.append(
+                f"- System: {name or design_md.parent.name}"
+                + (f" (status: {status})" if status else "")
+            )
+        craft = parsed.get("craft")
+        if isinstance(craft, dict):
+            craft_bits = [
+                f"{k}={craft[k]}"
+                for k in (
+                    "archetype",
+                    "mode",
+                    "macrostructure",
+                    "grid",
+                    "cards_policy",
                 )
-                if design_dir not in sys.path:
-                    sys.path.insert(0, design_dir)
-                import design_audit  # type: ignore
-
-                parsed = design_audit._stdlib_parse_yaml_block(fm.group(1))
-            except Exception:
-                parsed = None
-        if isinstance(parsed, dict):
-            name = parsed.get("name")
-            status = parsed.get("status")
-            if name or status:
-                digest_lines.append(
-                    f"- System: {name or design_md.parent.name}"
-                    + (f" (status: {status})" if status else "")
-                )
-            craft = parsed.get("craft")
-            if isinstance(craft, dict):
-                craft_bits = [
-                    f"{k}={craft[k]}"
-                    for k in (
-                        "archetype",
-                        "mode",
-                        "macrostructure",
-                        "grid",
-                        "cards_policy",
-                    )
-                    if k in craft
-                ]
-                if craft_bits:
-                    digest_lines.append("- Craft: " + ", ".join(craft_bits))
-                mb = craft.get("motion_budget")
-                if isinstance(mb, dict):
-                    mb_bits = [f"{k}={v}" for k, v in mb.items()]
-                    if mb_bits:
-                        digest_lines.append("- Motion budget: " + ", ".join(mb_bits))
-            colors = parsed.get("colors")
-            if isinstance(colors, dict) and colors:
-                color_pairs = [f"--color-{k}: {v}" for k, v in list(colors.items())[:8]]
-                digest_lines.append("- Tokens (colors): " + ", ".join(color_pairs))
-            typo = parsed.get("typography")
-            if isinstance(typo, dict) and typo:
-                fonts = [
-                    f"{role}={cfg.get('fontFamily')}"
-                    for role, cfg in typo.items()
-                    if isinstance(cfg, dict) and cfg.get("fontFamily")
-                ]
-                if fonts:
-                    digest_lines.append("- Typography: " + ", ".join(fonts))
+                if k in craft
+            ]
+            if craft_bits:
+                digest_lines.append("- Craft: " + ", ".join(craft_bits))
+            mb = craft.get("motion_budget")
+            if isinstance(mb, dict):
+                mb_bits = [f"{k}={v}" for k, v in mb.items()]
+                if mb_bits:
+                    digest_lines.append("- Motion budget: " + ", ".join(mb_bits))
+        colors = parsed.get("colors")
+        if isinstance(colors, dict) and colors:
+            color_pairs = [f"--color-{k}: {v}" for k, v in list(colors.items())[:8]]
+            digest_lines.append("- Tokens (colors): " + ", ".join(color_pairs))
+        typo = parsed.get("typography")
+        if isinstance(typo, dict) and typo:
+            fonts = [
+                f"{role}={cfg.get('fontFamily')}"
+                for role, cfg in typo.items()
+                if isinstance(cfg, dict) and cfg.get("fontFamily")
+            ]
+            if fonts:
+                digest_lines.append("- Typography: " + ", ".join(fonts))
 
     if not digest_lines:
         first_heading = next(

@@ -1,4 +1,4 @@
-"""Exhaustive unit suite for `agent-do design init`, Stitch v0.5.0 + Craft DESIGN.md linter, OKLCH contrast math, and 50-archetype evolutionary dealing."""
+"""Exhaustive unit suite for `agent-do design init`, DESIGN.md specification linter, OKLCH contrast math, and 50-archetype evolutionary dealing."""
 
 from __future__ import annotations
 
@@ -297,7 +297,7 @@ class ColorMathTests(unittest.TestCase):
         self.assertLess(contrast_ratio(translucent_fg, "#ffffff"), 2.0)
 
 
-class StitchAndCraftLinterTests(unittest.TestCase):
+class DesignSpecAndCraftLinterTests(unittest.TestCase):
     def setUp(self) -> None:
         catalog = load_catalog()
         arch = next(a for a in catalog["archetypes"] if a["slug"] == "almanac")
@@ -399,7 +399,7 @@ class StitchAndCraftLinterTests(unittest.TestCase):
         fm_body = self.valid_md[4:fm_end]
         markdown_rest = self.valid_md[fm_end + 5 :]
         interleaved = (
-            "# Interleaved Stitch Spec\n\n```yaml\n"
+            "# Interleaved Design Spec\n\n```yaml\n"
             + fm_body
             + "\n```\n\nSee `@src/components/Button.tsx` for code connect.\n\n"
             + markdown_rest
@@ -759,6 +759,132 @@ class DesignInitEvolutionaryAndCliTests(unittest.TestCase):
             history = load_design_history(hist_file)
             self.assertEqual(history[-1]["slug"], survivor_arch)
             self.assertEqual(history[-1]["mode"], "locked")
+
+    def test_stdlib_yaml_fallback_preserves_hex_tokens_and_rejects_malformed_yaml(
+        self,
+    ) -> None:
+        import design_asset
+        import design_audit
+        import design_canvas
+        from design_browser import DesignError
+        import design_spec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            design_md = root / "DESIGN.md"
+            design_md.write_text(
+                """---
+name: "Hex Fallback Verification"
+colors:
+  primary: "#1a2b3c"
+  on-primary: '#f8fafc'
+  surface: "#ffffff"
+  on-surface: "#111827"
+  accent: "{colors.primary}"
+spacing:
+  md: "16px"
+  gap: "{spacing.md}"
+typography:
+  body:
+    fontFamily: "Georgia"
+    fontSize: "16px"
+---
+# Hex Verification
+""",
+                encoding="utf-8",
+            )
+
+            with patch.object(design_spec, "yaml", None):
+                canvas_ctx = design_canvas.load_design_context(
+                    design_md, "http://127.0.0.1:3000/proto-1", cwd=root
+                )
+                self.assertEqual(canvas_ctx["tokens"]["--color-primary"], "#1a2b3c")
+                self.assertEqual(canvas_ctx["tokens"]["--color-on-primary"], "#f8fafc")
+                self.assertEqual(canvas_ctx["tokens"]["--color-accent"], "#1a2b3c")
+                self.assertEqual(canvas_ctx["tokens"]["--space-gap"], "16px")
+
+                asset_tokens = design_asset.load_design_tokens(design_md)
+                self.assertEqual(asset_tokens.colors["--color-primary"][0], "#1a2b3c")
+                self.assertEqual(asset_tokens.colors["--color-accent"][0], "#1a2b3c")
+
+                audit_spec = design_audit.load_design_spec(design_md)
+                self.assertIn("#1a2b3c", audit_spec["approved_hexes"])
+                self.assertEqual(audit_spec["defects"], [])
+
+            malformed_md = root / "MALFORMED.md"
+            malformed_md.write_text(
+                "---\ncolors:\n  primary: [unclosed\n---\n",
+                encoding="utf-8",
+            )
+            for yaml_override in (design_spec.yaml, None):
+                with patch.object(design_spec, "yaml", yaml_override):
+                    with self.assertRaises(DesignError):
+                        design_canvas.load_design_context(
+                            malformed_md, "http://127.0.0.1:3000", cwd=root
+                        )
+                    with self.assertRaises(DesignError):
+                        design_asset.load_design_tokens(malformed_md)
+                    with self.assertRaises(DesignError):
+                        design_audit.load_design_spec(malformed_md)
+
+    def test_lock_refuses_symlink_traversal_and_dirty_non_proto_files(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hist_file = root / "history.json"
+            outside_dir = root / "outside-precious"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "keep.txt"
+            outside_file.write_text("do not delete", encoding="utf-8")
+
+            app_dir = root / "guarded-app"
+            app_dir.mkdir()
+            code, _out, err = _invoke_design(
+                ["init", "--explore", "3", "--dir", str(app_dir), "--json"],
+                hist_file,
+            )
+            self.assertEqual(code, 0, err)
+
+            # 1. Symlinked /proto-1 escaping target_dir -> refused atomically (exit 2), outside_file intact, DESIGN.md still exploring
+            (app_dir / "app").mkdir()
+            (app_dir / "app" / "proto-1").symlink_to(outside_dir)
+            code_sym, _out_sym, err_sym = _invoke_design(
+                ["init", "--lock", "2", "--dir", str(app_dir), "--json"],
+                hist_file,
+            )
+            self.assertEqual(code_sym, 2)
+            self.assertIn("symlink", err_sym.lower())
+            self.assertTrue(outside_file.is_file())
+            self.assertEqual(load_design_md(app_dir / "DESIGN.md")["status"], "exploring")
+            (app_dir / "app" / "proto-1").unlink()
+
+            # 2. Git repo with untracked non-prototype file inside app/proto-1 -> refused atomically
+            subprocess.run(["git", "init", "-q"], cwd=app_dir, check=True)
+            proto1_dir = app_dir / "app" / "proto-1"
+            proto1_dir.mkdir(parents=True)
+            (proto1_dir / "page.tsx").write_text("export default function P1() { return null; }\n")
+            (proto1_dir / "migration.sql").write_text("CREATE TABLE secrets (id INT);\n")
+
+            code_dirty, _out_dirty, err_dirty = _invoke_design(
+                ["init", "--lock", "2", "--dir", str(app_dir), "--json"],
+                hist_file,
+            )
+            self.assertEqual(code_dirty, 2)
+            self.assertIn("non-prototype file", err_dirty)
+            self.assertTrue((proto1_dir / "migration.sql").is_file())
+            self.assertEqual(load_design_md(app_dir / "DESIGN.md")["status"], "exploring")
+
+            # Once non-prototype file is removed, --lock 2 succeeds cleanly
+            (proto1_dir / "migration.sql").unlink()
+            code_ok, out_ok, err_ok = _invoke_design(
+                ["init", "--lock", "2", "--dir", str(app_dir), "--json"],
+                hist_file,
+            )
+            self.assertEqual(code_ok, 0, err_ok)
+            locked = json.loads(out_ok)
+            self.assertEqual(locked["status"], "locked")
+            self.assertIn("app/proto-1", locked["deleted"])
 
 
 if __name__ == "__main__":

@@ -74,9 +74,7 @@
     };
   }
 
-  /* ==========================================================================
-   * 1. BASE64-VLQ V3 SOURCEMAP DECODER (ZERO EXTERNAL DEPS, <1ms CACHED)
-   * ========================================================================== */
+  /* 1. Base64-VLQ V3 SourceMap decoder (zero external deps, <1ms cached) */
 
   function decodeBase64Utf8(b64) {
     const cleaned = String(b64 || "").replace(/\s+/g, "");
@@ -569,9 +567,7 @@
     }
   }
 
-  /* ==========================================================================
-   * 2. 4-TIER SOURCE & CODE-CONNECT RESOLVER (SVELTE/VUE -> REACT 18/19 -> CSS -> DESIGN.MD)
-   * ========================================================================== */
+  /* 2. 4-tier source & Code-Connect resolver (Svelte/Vue -> React 18/19 -> CSS -> DESIGN.md) */
 
   const INTERNAL_REACT_FRAME_RE =
     /(?:react-stack-top-frame|react[-_.]jsx[-_.]dev[-_.]runtime|react[-_.]jsx[-_.]runtime|react-dom(?:\.development|\.client)?|node_modules\/react(?:-dom)?\/|jsxDEV|createFiberFrom|renderWithHooks|beginWork)/i;
@@ -1246,9 +1242,7 @@
     };
   }
 
-  /* ==========================================================================
-   * 3. TOKEN HARVEST & PAPER/PENCIL TOKEN-SNAPPED LIVE DOM SCRUBBER
-   * ========================================================================== */
+  /* 3. Token harvest & token-snapped live DOM scrubber */
 
   let measureProbeEl = null;
 
@@ -1851,9 +1845,7 @@
     return Array.from(selectorMap.values());
   }
 
-  /* ==========================================================================
-   * 4. FORENSIC AFS PACKET BUILDER & BINDING TRANSPORT
-   * ========================================================================== */
+  /* 4. Forensic AFS packet builder & binding transport */
 
   function cssEscapeIdent(ident) {
     if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -2068,9 +2060,7 @@
     });
   }
 
-  /* ==========================================================================
-   * 5. AGENTATION 2.0 6-MODE CAPTURE & EVOLUTIONARY PROTO ROUTE ENGINE
-   * ========================================================================== */
+  /* 5. Six-mode forensic capture & evolutionary prototype route switcher */
 
   function detectProtoRoutes() {
     const routeSet = new Set(state.config.protoRoutes || []);
@@ -2533,9 +2523,7 @@
     });
   }
 
-  /* ==========================================================================
-   * 6. CLOSED SHADOW-DOM STUDIO HUD RENDERER & INTERACTION LOOP
-   * ========================================================================== */
+  /* 6. Closed Shadow-DOM HUD renderer & interaction loop */
 
   let hostEl = null;
   let shadowRootRef = null;

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""PostToolUse (<100ms, zero-browser) UI anti-slop & DESIGN.md token check.
+"""PostToolUse (<100ms, zero-browser) UI template-cliche & DESIGN.md token check.
 
 Fires on file-edit tools across Claude Code (Edit|Write|MultiEdit), Codex
 (apply_patch), Cursor (afterFileEdit), and Antigravity (write_file|edit_file).
 Never blocks a completed edit; injects concise `additionalContext` surgical
-directives the instant raw slop hexes, static card-itis clusters, `transition-all`,
-scroll-fade wrappers, `placehold.co`, or single-italic-word H1 clichés are written.
+directives the instant unapproved raw hex literals, non-interactive card grids, `transition-all`,
+scroll-fade wrappers, `placehold.co`, or single-italic-word H1 cliches are written.
 """
 
 from __future__ import annotations
@@ -111,7 +111,7 @@ def is_ui_file(raw_path: str | Path, cwd: Path | None = None) -> bool:
 
 
 def _render_advisory(rel_paths: list[str], defects: list[dict], cwd: Path) -> str:
-    header = "Design check (--fast): anti-slop / token findings in " + ", ".join(
+    header = "Design check (--fast): template-cliche / token findings in " + ", ".join(
         rel_paths
     )
     lines = [header]

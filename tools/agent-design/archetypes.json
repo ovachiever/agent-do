@@ -6677,7 +6677,7 @@
       "section_sequence": [
         {
           "slot": "01-pipeline-overview",
-          "layout": "6-col concrete workflow thesis + CTA paired with 6-col live stage-1 input/output view",
+          "layout": "6-col concrete workflow thesis + CTA paired with 6-col live initial-step input/output view",
           "rule": "Real domain payloads, zero abstract arrows-in-circles art."
         },
         {

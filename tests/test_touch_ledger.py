@@ -251,6 +251,83 @@ def test_hook_registered_supports_all_four_runtimes(ledger, tmp_path, monkeypatc
         assert ledger.hook_registered(rt) is True
 
 
+def test_concurrent_flock_writers_and_consumers_lose_zero_entries(ledger, tmp_path):
+    """Parallel subprocess workers sharing a cwd-<sha1> fallback key never corrupt JSONL or drop lines across consume."""
+    home_dir = tmp_path / "home"
+    shared_cwd = tmp_path / "shared-worktree"
+    shared_cwd.mkdir(parents=True, exist_ok=True)
+    key, scope = ledger.session_key({"cwd": str(shared_cwd)})
+    assert scope == "cwd"
+
+    worker_script = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(LIB)!r})\n"
+        "import touch_ledger\n"
+        "wid = int(sys.argv[1])\n"
+        "count = int(sys.argv[2])\n"
+        "cwd = sys.argv[3]\n"
+        "for i in range(count):\n"
+        "    touch_ledger.record({'cwd': cwd, 'tool_name': 'Edit', 'tool_input': {'file_path': f'src/w{wid}_{i}.tsx'}})\n"
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "CLAUDE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+            "CURSOR_SESSION_ID",
+            "CURSOR_TRACE_ID",
+            "AGENT_DO_COORD_SESSION",
+        }
+    }
+    env["AGENT_DO_HOME"] = str(home_dir)
+
+    num_workers = 6
+    writes_per_worker = 25
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                worker_script,
+                str(w),
+                str(writes_per_worker),
+                str(shared_cwd),
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for w in range(num_workers)
+    ]
+
+    harvested: list[dict] = []
+    while any(p.poll() is None for p in procs):
+        _ = ledger.peek(key)
+        harvested.extend(ledger.read_and_consume(key))
+
+    for p in procs:
+        _out, err = p.communicate(timeout=20)
+        assert p.returncode == 0, err
+
+    harvested.extend(ledger.read_and_consume(key))
+    assert ledger.peek(key) == []
+    assert ledger.lock_path(key).exists()
+
+    expected_paths = {
+        str((shared_cwd / f"src/w{w}_{i}.tsx").resolve())
+        for w in range(num_workers)
+        for i in range(writes_per_worker)
+    }
+    actual_paths = [entry["path"] for entry in harvested]
+    assert len(actual_paths) == num_workers * writes_per_worker
+    assert set(actual_paths) == expected_paths
+
+
 class _MonkeyPatch:
     def __init__(self) -> None:
         self._saved: dict[str, str | None] = {}
@@ -333,6 +410,9 @@ class TouchLedgerUnittestBridge(unittest.TestCase):
 
     def test_10_hook_registered_all_four_runtimes(self) -> None:
         self._run_case(test_hook_registered_supports_all_four_runtimes, True)
+
+    def test_11_concurrent_flock_writers_and_consumers(self) -> None:
+        self._run_case(test_concurrent_flock_writers_and_consumers_lose_zero_entries)
 
 
 if __name__ == "__main__":

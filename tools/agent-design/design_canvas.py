@@ -1,4 +1,4 @@
-"""Zero-MCP live Shadow-DOM design canvas HUD, React 18/19 V3 SourceMap bridge, and token-snapped CSS drags."""
+"""Shadow-DOM live design canvas HUD, React 18/19 V3 SourceMap bridge, and token-snapped CSS drags."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import uuid
 
 from design_browser import DesignError
+from design_spec import parse_design_md
 
 TOOL = Path(__file__).resolve().parent
 ROOT = TOOL.parent.parent
@@ -25,66 +26,6 @@ AGENT_BROWSE_BIN = ROOT / "tools" / "agent-browse" / "agent-browse"
 OVERLAY_JS_PATH = TOOL / "inspect-overlay.js"
 BINDING_NAME = "__agentDoCanvasEmit"
 DEFAULT_SESSION = "design-canvas"
-
-try:
-    import yaml as _yaml
-except ModuleNotFoundError:  # pragma: no cover - stdlib fallback for bare python3
-    _yaml = None
-
-
-def _parse_minimal_yaml(text: str) -> dict[str, Any]:
-    """Minimal indentation-aware YAML mapping parser when PyYAML is absent."""
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in text.splitlines():
-        stripped_comment = raw_line.split("#", 1)[0].rstrip()
-        if not stripped_comment.strip() or stripped_comment.lstrip().startswith("- "):
-            continue
-        indent = len(stripped_comment) - len(stripped_comment.lstrip(" "))
-        line = stripped_comment.strip()
-        if ":" not in line:
-            continue
-        key, val = line.split(":", 1)
-        key = key.strip().strip("'\"")
-        val = val.strip()
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        if not val:
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-        else:
-            if (val.startswith('"') and val.endswith('"')) or (
-                val.startswith("'") and val.endswith("'")
-            ):
-                val = val[1:-1]
-            parent[key] = val
-    return root
-
-
-def _load_yaml_blocks(markdown_text: str) -> list[dict[str, Any]]:
-    blocks: list[dict[str, Any]] = []
-    fm_match = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", markdown_text, re.DOTALL)
-    candidates: list[str] = []
-    if fm_match:
-        candidates.append(fm_match.group(1))
-    for fenced in re.finditer(
-        r"```(?:yaml|yml)\s*\n(.*?)```", markdown_text, re.DOTALL | re.IGNORECASE
-    ):
-        candidates.append(fenced.group(1))
-    for block in candidates:
-        parsed: Any = None
-        if _yaml is not None:
-            try:
-                parsed = _yaml.safe_load(block)
-            except Exception:
-                parsed = None
-        if parsed is None:
-            parsed = _parse_minimal_yaml(block)
-        if isinstance(parsed, dict):
-            blocks.append(parsed)
-    return blocks
 
 
 def _kebab(value: str) -> str:
@@ -96,8 +37,6 @@ def _flatten_token_tree(
     prefix: str,
     node: Any,
     out_tokens: dict[str, str],
-    dtcg_lookup: dict[str, str],
-    dot_prefix: str = "",
 ) -> None:
     if not isinstance(node, dict):
         return
@@ -109,8 +48,6 @@ def _flatten_token_tree(
         raw_val = str(node.get("$value", node.get("value"))).strip()
         if prefix:
             out_tokens[f"--{prefix}"] = raw_val
-        if dot_prefix:
-            dtcg_lookup[dot_prefix] = raw_val
         return
     for raw_key, child in node.items():
         key_str = str(raw_key).strip()
@@ -121,37 +58,10 @@ def _flatten_token_tree(
             continue
         kebab_key = _kebab(key_str)
         next_prefix = f"{prefix}-{kebab_key}" if prefix else kebab_key
-        next_dot = f"{dot_prefix}.{key_str}" if dot_prefix else key_str
-        if isinstance(child, (str, int, float)):
-            val_str = str(child).strip()
-            out_tokens[f"--{next_prefix}"] = val_str
-            dtcg_lookup[next_dot] = val_str
+        if isinstance(child, (str, int, float)) and not isinstance(child, bool):
+            out_tokens[f"--{next_prefix}"] = str(child).strip()
         elif isinstance(child, dict):
-            _flatten_token_tree(next_prefix, child, out_tokens, dtcg_lookup, next_dot)
-
-
-def _resolve_dtcg_refs(
-    tokens: dict[str, str], dtcg_lookup: dict[str, str]
-) -> dict[str, str]:
-    ref_re = re.compile(r"^\{([a-zA-Z0-9_.-]+)\}$")
-    resolved: dict[str, str] = {}
-    for name, value in tokens.items():
-        curr = value
-        for _ in range(6):
-            match = ref_re.match(curr)
-            if not match:
-                break
-            ref_path = match.group(1)
-            if ref_path in dtcg_lookup:
-                curr = dtcg_lookup[ref_path]
-                continue
-            css_candidate = "--" + _kebab(ref_path.replace(".", "-"))
-            if css_candidate in tokens:
-                curr = tokens[css_candidate]
-                continue
-            break
-        resolved[name] = curr
-    return resolved
+            _flatten_token_tree(next_prefix, child, out_tokens)
 
 
 def _extract_css_custom_properties(text: str) -> dict[str, str]:
@@ -233,7 +143,6 @@ def load_design_context(
         project_root = work_dir
 
     tokens: dict[str, str] = {}
-    dtcg_lookup: dict[str, str] = {}
     primitives: dict[str, Any] = {}
     yaml_docs: list[dict[str, Any]] = []
 
@@ -251,23 +160,23 @@ def load_design_context(
     if design_path is not None and design_path.is_file():
         raw_md = design_path.read_text(encoding="utf-8")
         tokens.update(_extract_css_custom_properties(raw_md))
-        yaml_docs = _load_yaml_blocks(raw_md)
-        category_prefixes = {
-            "spacing": ("space", "spacing"),
-            "space": ("space", "space"),
-            "colors": ("color", "colors"),
-            "color": ("color", "color"),
-            "rounded": ("radius", "rounded"),
-            "radius": ("radius", "radius"),
-            "radii": ("radius", "radii"),
-            "motion": ("motion", "motion"),
-        }
-        for doc in yaml_docs:
-            for key, (css_prefix, dot_root) in category_prefixes.items():
+        parsed_spec = parse_design_md(raw_md, source=design_path, strict_yaml=True)
+        doc = parsed_spec["tokens"]
+        if isinstance(doc, dict) and doc:
+            yaml_docs.append(doc)
+            category_prefixes = {
+                "spacing": "space",
+                "space": "space",
+                "colors": "color",
+                "color": "color",
+                "rounded": "radius",
+                "radius": "radius",
+                "radii": "radius",
+                "motion": "motion",
+            }
+            for key, css_prefix in category_prefixes.items():
                 if isinstance(doc.get(key), dict):
-                    _flatten_token_tree(
-                        css_prefix, doc[key], tokens, dtcg_lookup, dot_root
-                    )
+                    _flatten_token_tree(css_prefix, doc[key], tokens)
             typo = doc.get("typography")
             if isinstance(typo, dict):
                 for sub_key, sub_val in typo.items():
@@ -279,26 +188,14 @@ def load_design_context(
                         "font-size",
                         "scale",
                     ) and isinstance(sub_val, dict):
-                        _flatten_token_tree(
-                            "text",
-                            sub_val,
-                            tokens,
-                            dtcg_lookup,
-                            f"typography.{sub_key}",
-                        )
+                        _flatten_token_tree("text", sub_val, tokens)
                     elif low in (
                         "lineheights",
                         "line_height",
                         "line-height",
                         "leading",
                     ) and isinstance(sub_val, dict):
-                        _flatten_token_tree(
-                            "leading",
-                            sub_val,
-                            tokens,
-                            dtcg_lookup,
-                            f"typography.{sub_key}",
-                        )
+                        _flatten_token_tree("leading", sub_val, tokens)
                     elif isinstance(sub_val, dict):
                         if "fontSize" in sub_val or "size" in sub_val:
                             sz = str(
@@ -316,7 +213,7 @@ def load_design_context(
                         tokens[f"--text-{_kebab(sub_key)}"] = str(sub_val).strip()
             raw_tokens = doc.get("tokens")
             if isinstance(raw_tokens, dict):
-                _flatten_token_tree("", raw_tokens, tokens, dtcg_lookup, "tokens")
+                _flatten_token_tree("", raw_tokens, tokens)
 
             raw_prims = doc.get("primitives")
             if isinstance(raw_prims, dict):
@@ -333,7 +230,6 @@ def load_design_context(
                             "primitive"
                         )
 
-    tokens = _resolve_dtcg_refs(tokens, dtcg_lookup)
     proto_routes = _discover_proto_routes(target_url, project_root, yaml_docs)
 
     return {

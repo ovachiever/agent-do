@@ -41,7 +41,7 @@ class DeaiTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
         self.assertEqual(self.catalog["measurements"]["human-2026-09-08"]["words"], 110977)
-        self.assertEqual(self.catalog["measurements"]["erik-2026-09-11"]["words"], 120102)
+        self.assertEqual(self.catalog["measurements"]["reference-human-2026-09-11"]["words"], 120102)
 
     def test_default_permits_literal_technical_words_and_instructions(self):
         text = ("The architecture uses structural typing and robust regression. "

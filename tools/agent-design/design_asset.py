@@ -2,12 +2,12 @@
 
 Implements three deterministic, fail-closed asset pipelines with zero external
 Python imaging dependencies:
-1. `svg`    — `gemini-nano-banana-3` `SVG_LAYERING` post-processed with stdlib XML,
+1. `svg`    — Media-role `SVG_LAYERING` post-processed with stdlib XML,
               XSS/script/foreignObject rejection, hybrid base64 `<image>` plate
               extraction to local `.webp`/`.png` (<4 KB inline SVG/TSX), semantic
               `<g data-layer="...">` grouping, and perceptual OKLab binding onto
               `DESIGN.md` `var(--color-*)` & `var(--font-*)` custom properties.
-2. `layers` — `gemini-nano-banana-3` `LAYER_DECOMPOSITION` verified by a first-principles
+2. `layers` — Media-role `LAYER_DECOMPOSITION` verified by a first-principles
               RFC 2083 stdlib PNG decoder across all 5 scanline filters (None, Sub, Up,
               Average, Paeth), enforcing 3..6 pixel-registered plates, >=99.9% opaque
               amodally inpainted Layer 0 background, true RGBA upper cutouts with tight
@@ -27,7 +27,6 @@ import hashlib
 import html
 from html.parser import HTMLParser
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -51,12 +50,12 @@ if str(LIB_DIR) not in sys.path:
 
 from ai_router import media_call  # noqa: E402
 from design_browser import DesignError  # noqa: E402
+from design_spec import (  # noqa: E402
+    oklab_distance,
+    parse_color_to_oklab,
+    parse_design_md,
+)
 import quantities  # noqa: E402
-
-try:
-    import yaml
-except ModuleNotFoundError:  # pragma: no cover - optional under system python
-    yaml = None
 
 
 SVG_NS = "http://www.w3.org/2000/svg"
@@ -67,7 +66,7 @@ ET.register_namespace("xlink", XLINK_NS)
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 WIKIMEDIA_API_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIMEDIA_USER_AGENT = (
-    "agent-do-design/2.0 (https://github.com/erik/agent-do; design-asset-foundry)"
+    "agent-do-design/2.0 (https://github.com/ovachiever/agent-do; design-asset-foundry)"
 )
 WIKIMEDIA_MIN_WIDTH = 1600
 
@@ -80,29 +79,7 @@ _DATA_IMAGE_RE = re.compile(
     r"^data:(image/(?:png|jpeg|jpg|webp));base64,([A-Za-z0-9+/=\s]+)$",
     re.IGNORECASE,
 )
-_HEX_COLOR_RE = re.compile(r"^#([0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 _CSS_VAR_DECL_RE = re.compile(r"(--(?:color|font)-[a-zA-Z0-9_-]+)\s*:\s*([^;}\n]+)")
-_DTCG_REF_RE = re.compile(r"^\{([a-zA-Z0-9_.-]+)\}$")
-
-_NAMED_SRGB: dict[str, tuple[float, float, float]] = {
-    "black": (0.0, 0.0, 0.0),
-    "white": (1.0, 1.0, 1.0),
-    "red": (1.0, 0.0, 0.0),
-    "green": (0.0, 0.50196, 0.0),
-    "blue": (0.0, 0.0, 1.0),
-    "gray": (0.50196, 0.50196, 0.50196),
-    "grey": (0.50196, 0.50196, 0.50196),
-}
-
-_NON_BOUNDABLE_PAINTS = {
-    "",
-    "none",
-    "transparent",
-    "currentcolor",
-    "inherit",
-    "initial",
-    "unset",
-}
 
 _EXCLUDED_WIKIMEDIA_TERMS = (
     "svg",
@@ -160,18 +137,18 @@ _JSX_ATTR_MAP = {
 }
 
 
-# ── Authority Ceilings ───────────────────────────────────────────────────────
+# Authority ceilings
 
 
-def _nano_banana_limits() -> tuple[int, int, int]:
-    """Read published Nano Banana 3 plate and timeout ceilings from models.yaml."""
+def _media_plate_limits() -> tuple[int, int, int]:
+    """Read published media-role plate and timeout ceilings from models.yaml."""
     min_plates = int(quantities.lookup("google.nano_banana_3.min_plates")["value"])
     max_plates = int(quantities.lookup("google.nano_banana_3.max_plates")["value"])
     timeout_s = int(quantities.lookup("google.nano_banana_3.timeout_s")["value"])
     return min_plates, max_plates, timeout_s
 
 
-# ── Naming & Aspect Helpers ──────────────────────────────────────────────────
+# Naming & aspect helpers
 
 
 def normalize_aspect(raw: str | None, default: str = "16:9") -> tuple[str, str]:
@@ -253,163 +230,7 @@ def public_src_prefix(out_dir: Path) -> str:
     return "."
 
 
-# ── Color Math (sRGB / HSL / OKLab / OKLCH -> Perceptual OKLab) ──────────────
-
-
-def _srgb_channel_to_linear(c: float) -> float:
-    c = max(0.0, min(1.0, c))
-    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
-
-
-def srgb_to_oklab(r: float, g: float, b: float) -> tuple[float, float, float]:
-    """Convert normalized sRGB `[0..1]` to Björn Ottosson OKLab `(L, a, b)`."""
-    rl = _srgb_channel_to_linear(r)
-    gl = _srgb_channel_to_linear(g)
-    bl = _srgb_channel_to_linear(b)
-
-    l_lms = 0.4122214708 * rl + 0.5363325363 * gl + 0.0514459929 * bl
-    m_lms = 0.2119034982 * rl + 0.6806995451 * gl + 0.1073969566 * bl
-    s_lms = 0.0883024619 * rl + 0.2817188376 * gl + 0.6299787005 * bl
-
-    l_c = l_lms ** (1.0 / 3.0) if l_lms > 0.0 else 0.0
-    m_c = m_lms ** (1.0 / 3.0) if m_lms > 0.0 else 0.0
-    s_c = s_lms ** (1.0 / 3.0) if s_lms > 0.0 else 0.0
-
-    L = 0.2104542553 * l_c + 0.7936177850 * m_c - 0.0040720468 * s_c
-    a = 1.9779984951 * l_c - 2.4285922050 * m_c + 0.4505937099 * s_c
-    b_val = 0.0259040371 * l_c + 0.7827717662 * m_c - 0.8086757660 * s_c
-    return (L, a, b_val)
-
-
-def _parse_hue_radians(token: str) -> float:
-    raw = token.strip().lower()
-    if raw.endswith("turn"):
-        return float(raw[:-4]) * 2.0 * math.pi
-    if raw.endswith("rad"):
-        return float(raw[:-3])
-    if raw.endswith("grad"):
-        return float(raw[:-4]) * 0.9 * (math.pi / 180.0)
-    if raw.endswith("deg"):
-        return float(raw[:-3]) * (math.pi / 180.0)
-    return float(raw) * (math.pi / 180.0)
-
-
-def parse_color_to_oklab(value: str) -> tuple[float, float, float] | None:
-    """Parse CSS `#hex`, `rgb()`, `hsl()`, `oklab()`, or `oklch()` into OKLab `(L, a, b)`."""
-    if not isinstance(value, str):
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    lower = text.lower()
-    if lower in _NON_BOUNDABLE_PAINTS or lower.startswith(("url(", "var(")):
-        return None
-    if lower in _NAMED_SRGB:
-        return srgb_to_oklab(*_NAMED_SRGB[lower])
-
-    hex_match = _HEX_COLOR_RE.match(text)
-    if hex_match:
-        digits = hex_match.group(1)
-        if len(digits) in (3, 4):
-            r = int(digits[0] * 2, 16) / 255.0
-            g = int(digits[1] * 2, 16) / 255.0
-            b = int(digits[2] * 2, 16) / 255.0
-            if len(digits) == 4 and int(digits[3] * 2, 16) == 0:
-                return None
-            return srgb_to_oklab(r, g, b)
-        r = int(digits[0:2], 16) / 255.0
-        g = int(digits[2:4], 16) / 255.0
-        b = int(digits[4:6], 16) / 255.0
-        if len(digits) == 8 and int(digits[6:8], 16) == 0:
-            return None
-        return srgb_to_oklab(r, g, b)
-
-    try:
-        if lower.startswith(("rgb(", "rgba(")):
-            inner = text[text.index("(") + 1 : text.rindex(")")].split("/")[0]
-            parts = [p for p in re.split(r"[\s,]+", inner.strip()) if p][:3]
-            if len(parts) != 3:
-                return None
-            channels = [
-                (float(p[:-1]) / 100.0) if p.endswith("%") else (float(p) / 255.0)
-                for p in parts
-            ]
-            return srgb_to_oklab(channels[0], channels[1], channels[2])
-
-        if lower.startswith(("hsl(", "hsla(")):
-            inner = text[text.index("(") + 1 : text.rindex(")")].split("/")[0]
-            parts = [p for p in re.split(r"[\s,]+", inner.strip()) if p][:3]
-            if len(parts) != 3:
-                return None
-            h_deg = (_parse_hue_radians(parts[0]) * 180.0 / math.pi) % 360.0
-            s_val = max(0.0, min(1.0, float(parts[1].rstrip("%")) / 100.0))
-            l_val = max(0.0, min(1.0, float(parts[2].rstrip("%")) / 100.0))
-            c = (1.0 - abs(2.0 * l_val - 1.0)) * s_val
-            x = c * (1.0 - abs(((h_deg / 60.0) % 2.0) - 1.0))
-            m = l_val - c / 2.0
-            idx = int(h_deg // 60.0) % 6
-            rgb_table = [
-                (c, x, 0.0),
-                (x, c, 0.0),
-                (0.0, c, x),
-                (0.0, x, c),
-                (x, 0.0, c),
-                (c, 0.0, x),
-            ]
-            r0, g0, b0 = rgb_table[idx]
-            return srgb_to_oklab(r0 + m, g0 + m, b0 + m)
-
-        if lower.startswith("oklab("):
-            inner = text[text.index("(") + 1 : text.rindex(")")].split("/")[0]
-            parts = [p for p in re.split(r"[\s,]+", inner.strip()) if p]
-            if len(parts) != 3:
-                return None
-            L = (
-                float(parts[0][:-1]) / 100.0
-                if parts[0].endswith("%")
-                else float(parts[0])
-            )
-            a = (
-                float(parts[1][:-1]) * 0.4 / 100.0
-                if parts[1].endswith("%")
-                else float(parts[1])
-            )
-            b_val = (
-                float(parts[2][:-1]) * 0.4 / 100.0
-                if parts[2].endswith("%")
-                else float(parts[2])
-            )
-            return (L, a, b_val)
-
-        if lower.startswith("oklch("):
-            inner = text[text.index("(") + 1 : text.rindex(")")].split("/")[0]
-            parts = [p for p in re.split(r"[\s,]+", inner.strip()) if p]
-            if len(parts) != 3:
-                return None
-            L = (
-                float(parts[0][:-1]) / 100.0
-                if parts[0].endswith("%")
-                else float(parts[0])
-            )
-            C = (
-                float(parts[1][:-1]) * 0.4 / 100.0
-                if parts[1].endswith("%")
-                else float(parts[1])
-            )
-            H = _parse_hue_radians(parts[2])
-            return (L, C * math.cos(H), C * math.sin(H))
-    except (ValueError, IndexError):
-        return None
-    return None
-
-
-def oklab_distance(
-    c1: tuple[float, float, float], c2: tuple[float, float, float]
-) -> float:
-    return math.sqrt((c1[0] - c2[0]) ** 2 + (c1[1] - c2[1]) ** 2 + (c1[2] - c2[2]) ** 2)
-
-
-# ── Self-Contained DESIGN.md Token Reader ────────────────────────────────────
+# DESIGN.md token reader (backed by design_spec)
 
 
 @dataclass
@@ -422,64 +243,6 @@ class DesignTokens:
     ]  # role ('display'|'body'|'mono') -> css_var ('var(--font-...)')
     font_families: dict[str, str]  # role -> declared font-family string
     source_path: str | None = None
-
-
-def _parse_yaml_snippet(snippet: str) -> dict[str, Any]:
-    if not snippet.strip():
-        return {}
-    if yaml is not None:
-        try:
-            loaded = yaml.safe_load(snippet)
-            return loaded if isinstance(loaded, dict) else {}
-        except Exception:
-            pass
-    try:
-        ruby = subprocess.run(
-            [
-                "ruby",
-                "-ryaml",
-                "-rjson",
-                "-e",
-                "data = YAML.safe_load(STDIN.read, permitted_classes: [Date, Time]) || {}; print JSON.generate(data)",
-            ],
-            input=snippet,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-        if ruby.returncode == 0 and ruby.stdout.strip():
-            loaded = json.loads(ruby.stdout)
-            return loaded if isinstance(loaded, dict) else {}
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
-    return _parse_minimal_yaml(snippet)
-
-
-def _parse_minimal_yaml(snippet: str) -> dict[str, Any]:
-    """Indentation-aware fallback reader for simple nested key: value mappings."""
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in snippet.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#") or ":" not in stripped:
-            continue
-        indent = len(raw_line) - len(raw_line.lstrip(" "))
-        key, _, rest = stripped.partition(":")
-        key = key.strip().strip("\"'")
-        val = rest.strip()
-        if " #" in val and not (val.startswith(("'", '"'))):
-            val = val.split(" #", 1)[0].strip()
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        if not val:
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-        else:
-            parent[key] = val.strip("\"'")
-    return root
 
 
 def _extract_scalar_token(node: Any) -> str | None:
@@ -516,36 +279,6 @@ def _flatten_color_map(node: Any, prefix: str = "") -> dict[str, str]:
     return flat
 
 
-def _resolve_dtcg_value(
-    raw: str, lookup_tree: dict[str, Any], flat_colors: dict[str, str]
-) -> str:
-    current = raw.strip()
-    seen: set[str] = set()
-    for _ in range(10):
-        match = _DTCG_REF_RE.match(current)
-        if not match:
-            return current
-        ref_path = match.group(1)
-        if ref_path in seen:
-            return current
-        seen.add(ref_path)
-        node: Any = lookup_tree
-        for seg in ref_path.split("."):
-            if isinstance(node, dict) and seg in node:
-                node = node[seg]
-            else:
-                node = None
-                break
-        resolved = _extract_scalar_token(node)
-        if resolved is None:
-            tail = re.sub(r"^colors?\.", "", ref_path).replace(".", "-").lower()
-            resolved = flat_colors.get(tail)
-        if not resolved:
-            return current
-        current = resolved
-    return current
-
-
 def load_design_tokens(design_arg: Path | None = None) -> DesignTokens:
     """Load color and typography tokens from `DESIGN.md` (frontmatter, YAML fences, CSS `:root`)."""
     colors: dict[str, tuple[str, tuple[float, float, float]]] = {}
@@ -565,26 +298,13 @@ def load_design_tokens(design_arg: Path | None = None) -> DesignTokens:
         )
 
     text = candidate_path.read_text(encoding="utf-8")
-    merged_spec: dict[str, Any] = {}
+    parsed_spec = parse_design_md(text, source=candidate_path, strict_yaml=True)
+    merged_spec = parsed_spec["tokens"]
 
-    if text.startswith("---"):
-        end_idx = text.find("\n---", 3)
-        if end_idx != -1:
-            merged_spec.update(_parse_yaml_snippet(text[3:end_idx]))
-
-    for fence in re.finditer(
-        r"```(?:yaml|yml)\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE
-    ):
-        parsed = _parse_yaml_snippet(fence.group(1))
-        for k, v in parsed.items():
-            if isinstance(v, dict) and isinstance(merged_spec.get(k), dict):
-                merged_spec[k] = {**merged_spec[k], **v}
-            else:
-                merged_spec[k] = v
-
-    raw_colors = _flatten_color_map(merged_spec.get("colors") or {})
-    for slug, raw_val in raw_colors.items():
-        resolved = _resolve_dtcg_value(raw_val, merged_spec, raw_colors)
+    raw_colors = _flatten_color_map(
+        merged_spec.get("colors") or merged_spec.get("color") or {}
+    )
+    for slug, resolved in raw_colors.items():
         oklab = parse_color_to_oklab(resolved)
         if oklab is not None:
             var_name = slug if slug.startswith("--color-") else f"--color-{slug}"
@@ -679,7 +399,7 @@ def match_nearest_color_token(
     return (f"var({best_var})", best_var, round(best_dist, 4))
 
 
-# ── First-Principles Stdlib PNG Decoder & Raster Header Inspector ────────────
+# First-principles stdlib PNG decoder & raster header inspector
 
 
 @dataclass
@@ -998,7 +718,7 @@ def read_raster_dimensions(data: bytes) -> tuple[int, int, str]:
     )
 
 
-# ── Local WebP / PNG Raster Persistence ──────────────────────────────────────
+# Local WebP / PNG raster persistence
 
 
 def _find_binary(name: str, extra_paths: tuple[str, ...] = ()) -> str | None:
@@ -1112,7 +832,7 @@ def write_raster_asset(
     return fallback_path
 
 
-# ── Mode 1: `kind == "svg"` (`SVG_LAYERING`) ─────────────────────────────────
+# Mode 1: `kind == "svg"` (`SVG_LAYERING`)
 
 
 def _local_name(tag: str) -> str:
@@ -1625,7 +1345,7 @@ def process_svg_xml(
 
 
 def run_svg_asset(args: argparse.Namespace) -> dict[str, Any]:
-    _min_p, _max_p, timeout_s = _nano_banana_limits()
+    _min_p, _max_p, timeout_s = _media_plate_limits()
     api_aspect, _css_aspect = normalize_aspect(args.aspect, default="16:9")
     tokens = load_design_tokens(args.design)
     out_dir, slug, component_name = derive_asset_identity(
@@ -1669,7 +1389,7 @@ def run_svg_asset(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-# ── Mode 2: `kind == "layers"` (`LAYER_DECOMPOSITION`) ───────────────────────
+# Mode 2: `kind == "layers"` (`LAYER_DECOMPOSITION`)
 
 
 DEPTH_STAGE_CSS = """.nb-depth-stage {
@@ -1864,7 +1584,7 @@ def process_layer_plates(
 
 
 def run_layers_asset(args: argparse.Namespace) -> dict[str, Any]:
-    min_plates, max_plates, timeout_s = _nano_banana_limits()
+    min_plates, max_plates, timeout_s = _media_plate_limits()
     requested_plates = int(args.plates) if args.plates is not None else 4
     if requested_plates < min_plates or requested_plates > max_plates:
         raise DesignError(
@@ -1954,7 +1674,7 @@ def run_layers_asset(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-# ── Mode 3: `kind == "photo"` (Wikimedia Commons Open Licenses & `--from`) ───
+# Mode 3: `kind == "photo"` (Wikimedia Commons open licenses & `--from`)
 
 
 class _HtmlTextStripper(HTMLParser):
@@ -2486,7 +2206,7 @@ def run_photo_asset(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-# ── CLI Entrypoint ───────────────────────────────────────────────────────────
+# CLI entrypoint
 
 
 def _emit_result(payload: dict[str, Any], as_json: bool) -> None:

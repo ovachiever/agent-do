@@ -1,4 +1,4 @@
-"""Stitch v0.5.0-superset DESIGN.md compiler, linter, 50-archetype x 21-macrostructure dealer, and /proto-1..N evolutionary route controller."""
+"""DESIGN.md specification compiler, linter, 50-archetype x 21-macrostructure dealer, and /proto-1..N evolutionary route controller."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -53,6 +54,33 @@ ROUTE_FILE_EXTENSIONS: tuple[str, ...] = (
     ".svelte",
     ".astro",
     ".html",
+)
+
+SAFE_PROTO_TREE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".tsx",
+        ".ts",
+        ".jsx",
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".vue",
+        ".svelte",
+        ".astro",
+        ".html",
+        ".htm",
+        ".css",
+        ".scss",
+        ".less",
+        ".svg",
+        ".png",
+        ".webp",
+        ".jpg",
+        ".jpeg",
+        ".avif",
+        ".json",
+        ".map",
+    }
 )
 
 SITE_KIND_KEYWORDS: dict[str, tuple[str, ...]] = {
@@ -234,7 +262,7 @@ def _humanize_project_name(raw: str) -> str:
 
 
 def _sanitize_project_text(text: str) -> str:
-    """Strip banned placeholder or wave-2 buzzwords from external READMEs so Voice gate stays clean."""
+    """Strip banned placeholder or generic marketing buzzwords from external READMEs so Voice gate stays clean."""
     replacements = (
         (r"lorem\s+ipsum[^.!?\n]*", ""),
         (r"dolor\s+sit\s+amet[^.!?\n]*", ""),
@@ -733,7 +761,7 @@ def build_design_md_content(
     explore_protos: list[dict[str, Any]] | None = None,
     round_num: int = 1,
 ) -> str:
-    """Render a complete, 100% Stitch v0.5.0 + Craft lint-clean DESIGN.md document."""
+    """Render a complete, 100% contract-lint-clean DESIGN.md document."""
     colors: dict[str, str] = archetype["colors"]
     typography: dict[str, dict[str, Any]] = archetype["typography"]
     rounded: dict[str, str] = archetype["rounded"]
@@ -1125,59 +1153,211 @@ def _mutate_survivor_for_branch(
     ]
 
 
-def _cleanup_losing_proto_routes(
+def _assert_contained_non_symlink(resolved_root: Path, candidate: Path) -> Path:
+    """Ensure `candidate` and every path component beneath `resolved_root` is a non-symlink strictly inside `resolved_root`."""
+    try:
+        rel_parts = candidate.relative_to(resolved_root).parts
+    except ValueError as exc:
+        raise DesignError(
+            f"Refusing prototype cleanup outside target directory: {candidate}"
+        ) from exc
+    if not rel_parts:
+        raise DesignError(f"Refusing to delete target root directory: {candidate}")
+
+    cursor = resolved_root
+    for part in rel_parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise DesignError(
+                f"Refusing to delete symlinked prototype path '{cursor.relative_to(resolved_root).as_posix()}'"
+            )
+
+    resolved_candidate = candidate.resolve()
+    if resolved_candidate == resolved_root or not resolved_candidate.is_relative_to(
+        resolved_root
+    ):
+        raise DesignError(
+            f"Refusing prototype cleanup outside target directory: {candidate}"
+        )
+    return resolved_candidate
+
+
+def _is_safe_proto_artifact(file_path: Path) -> bool:
+    name = file_path.name
+    if name.startswith("."):
+        return False
+    return file_path.suffix.lower() in SAFE_PROTO_TREE_EXTENSIONS
+
+
+def _check_git_dirty_non_proto(resolved_root: Path, dir_candidate: Path) -> None:
+    """If inside a git worktree, refuse deleting `dir_candidate` when git reports dirty/untracked non-prototype files."""
+    if shutil.which("git") is None:
+        return
+    try:
+        top_proc = subprocess.run(
+            ["git", "-C", str(resolved_root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if top_proc.returncode != 0:
+        return
+
+    try:
+        status_proc = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(resolved_root),
+                "status",
+                "--porcelain",
+                "--untracked-files=all",
+                "--",
+                str(dir_candidate),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if status_proc.returncode != 0:
+        return
+
+    git_top = Path(top_proc.stdout.strip()).resolve()
+    for raw_line in status_proc.stdout.splitlines():
+        if len(raw_line) < 4:
+            continue
+        rel_git_path = raw_line[3:].strip()
+        if " -> " in rel_git_path:
+            rel_git_path = rel_git_path.split(" -> ", 1)[1].strip()
+        rel_git_path = rel_git_path.strip('"')
+        reported = git_top / rel_git_path
+        if not _is_safe_proto_artifact(reported):
+            raise DesignError(
+                f"Refusing to delete '{dir_candidate.relative_to(resolved_root).as_posix()}': "
+                f"git reports untracked or modified non-prototype file '{rel_git_path}'"
+            )
+
+
+def _plan_losing_proto_cleanup(
     target_dir: Path,
     winner_idx: int,
     candidate_indices: set[int],
-) -> list[str]:
-    """Delete losing prototype route directories and files inside target_dir while keeping winner_idx intact."""
-    deleted: list[str] = []
+) -> list[tuple[str, Path, bool]]:
+    """Validate and plan losing prototype deletions (`(rel_posix, path, is_dir)`) before any state mutation."""
     resolved_root = target_dir.resolve()
+    discovered_indices = set(candidate_indices)
 
-    # Also scan known route roots for any proto-<K> directories or files
     for rel_root in ROUTE_ROOT_CANDIDATES:
         route_root = resolved_root / rel_root
-        if not route_root.is_dir():
+        if route_root.is_symlink() or not route_root.is_dir():
             continue
         for child in route_root.iterdir():
             m_dir = re.fullmatch(r"proto-(\d+)", child.name)
             if m_dir:
-                candidate_indices.add(int(m_dir.group(1)))
+                discovered_indices.add(int(m_dir.group(1)))
                 continue
             for ext in ROUTE_FILE_EXTENSIONS:
                 if child.name.endswith(ext):
                     stem = child.name[: -len(ext)]
                     m_file = re.fullmatch(r"proto-(\d+)", stem)
                     if m_file:
-                        candidate_indices.add(int(m_file.group(1)))
+                        discovered_indices.add(int(m_file.group(1)))
 
-    losers = sorted(k for k in candidate_indices if k != winner_idx)
+    losers = sorted(k for k in discovered_indices if k != winner_idx)
+    plan: list[tuple[str, Path, bool]] = []
+    seen_rels: set[str] = set()
+
     for k in losers:
         for rel_root in ROUTE_ROOT_CANDIDATES:
             route_root = resolved_root / rel_root
-            if not route_root.is_dir():
+            if not route_root.exists() and not route_root.is_symlink():
                 continue
             dir_candidate = route_root / f"proto-{k}"
-            if (
-                dir_candidate.is_dir()
-                and resolved_root in dir_candidate.resolve().parents
-            ):
-                shutil.rmtree(dir_candidate)
-                deleted.append(str(dir_candidate.relative_to(resolved_root)))
+            if dir_candidate.exists() or dir_candidate.is_symlink():
+                _assert_contained_non_symlink(resolved_root, dir_candidate)
+                if dir_candidate.is_dir():
+                    for walk_root, subdirs, files in os.walk(
+                        dir_candidate, followlinks=False
+                    ):
+                        walk_path = Path(walk_root)
+                        for dname in subdirs:
+                            sub_p = walk_path / dname
+                            _assert_contained_non_symlink(resolved_root, sub_p)
+                        for fname in files:
+                            file_p = walk_path / fname
+                            _assert_contained_non_symlink(resolved_root, file_p)
+                            if not _is_safe_proto_artifact(file_p):
+                                rel_bad = file_p.relative_to(resolved_root).as_posix()
+                                raise DesignError(
+                                    f"Refusing to delete '{dir_candidate.relative_to(resolved_root).as_posix()}': "
+                                    f"contains non-prototype file '{rel_bad}'"
+                                )
+                    _check_git_dirty_non_proto(resolved_root, dir_candidate)
+                    rel_str = dir_candidate.relative_to(resolved_root).as_posix()
+                    if rel_str not in seen_rels:
+                        seen_rels.add(rel_str)
+                        plan.append((rel_str, dir_candidate, True))
+
             for ext in ROUTE_FILE_EXTENSIONS:
                 file_candidate = route_root / f"proto-{k}{ext}"
-                if (
-                    file_candidate.is_file()
-                    and resolved_root in file_candidate.resolve().parents
-                ):
-                    file_candidate.unlink()
-                    deleted.append(str(file_candidate.relative_to(resolved_root)))
+                if file_candidate.exists() or file_candidate.is_symlink():
+                    _assert_contained_non_symlink(resolved_root, file_candidate)
+                    if file_candidate.is_file():
+                        rel_str = file_candidate.relative_to(resolved_root).as_posix()
+                        if rel_str not in seen_rels:
+                            seen_rels.add(rel_str)
+                            plan.append((rel_str, file_candidate, False))
 
     protos_meta_dir = resolved_root / ".design" / "protos"
-    if protos_meta_dir.is_dir() and resolved_root in protos_meta_dir.resolve().parents:
-        shutil.rmtree(protos_meta_dir)
-        deleted.append(".design/protos")
+    if protos_meta_dir.exists() or protos_meta_dir.is_symlink():
+        _assert_contained_non_symlink(resolved_root, protos_meta_dir)
+        if protos_meta_dir.is_dir():
+            for walk_root, subdirs, files in os.walk(
+                protos_meta_dir, followlinks=False
+            ):
+                walk_path = Path(walk_root)
+                for dname in subdirs:
+                    _assert_contained_non_symlink(resolved_root, walk_path / dname)
+                for fname in files:
+                    file_p = walk_path / fname
+                    _assert_contained_non_symlink(resolved_root, file_p)
+                    if not re.fullmatch(r"proto-\d+\.(?:json|tokens\.css)", fname):
+                        rel_bad = file_p.relative_to(resolved_root).as_posix()
+                        raise DesignError(
+                            f"Refusing to delete '.design/protos': unexpected non-prototype file '{rel_bad}'"
+                        )
+            plan.append((".design/protos", protos_meta_dir, True))
 
+    return plan
+
+
+def _cleanup_losing_proto_routes(
+    target_dir: Path,
+    winner_idx: int,
+    candidate_indices: set[int],
+    *,
+    prevalidated_plan: list[tuple[str, Path, bool]] | None = None,
+) -> list[str]:
+    """Delete validated losing prototype route directories and files inside target_dir while keeping winner_idx intact."""
+    plan = (
+        prevalidated_plan
+        if prevalidated_plan is not None
+        else _plan_losing_proto_cleanup(target_dir, winner_idx, candidate_indices)
+    )
+    deleted: list[str] = []
+    for rel_str, candidate_path, is_dir in plan:
+        if is_dir and candidate_path.is_dir():
+            shutil.rmtree(candidate_path)
+            deleted.append(rel_str)
+        elif not is_dir and candidate_path.is_file():
+            candidate_path.unlink()
+            deleted.append(rel_str)
     return deleted
 
 
@@ -1444,6 +1624,10 @@ def run_init(args: argparse.Namespace) -> int:
             if m:
                 candidate_indices.add(int(m.group(1)))
 
+        cleanup_plan = _plan_losing_proto_cleanup(
+            target_dir, lock_idx, candidate_indices
+        )
+
         survivor = json.loads(survivor_path.read_text(encoding="utf-8"))
         proj_name = survivor.get("project_name") or context["name"]
         proj_summary = survivor.get("project_summary") or context["summary"]
@@ -1467,13 +1651,16 @@ def run_init(args: argparse.Namespace) -> int:
                 f"Locked DESIGN.md failed lint validation ({len(errors)} errors): {errors[0]['message']}"
             )
 
-        spec = load_design_md(design_path)
+        spec = load_design_md(design_path, strict_yaml=True)
         tokens_path = target_dir / ".design" / "tokens.css"
         tokens_path.parent.mkdir(parents=True, exist_ok=True)
         tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
 
         deleted_routes = _cleanup_losing_proto_routes(
-            target_dir, lock_idx, candidate_indices
+            target_dir,
+            lock_idx,
+            candidate_indices,
+            prevalidated_plan=cleanup_plan,
         )
 
         append_design_history(
@@ -1550,7 +1737,7 @@ def run_init(args: argparse.Namespace) -> int:
                     print(f"  - [{err['rule']}] {err['message']}", file=sys.stderr)
             return 1
 
-        spec = load_design_md(design_path)
+        spec = load_design_md(design_path, strict_yaml=True)
         tokens_path.parent.mkdir(parents=True, exist_ok=True)
         tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
         craft = spec.get("craft", {})

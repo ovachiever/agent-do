@@ -1,4 +1,4 @@
-/* 63-rule rendered DOM physics, anti-slop, token-lock, backdrop-contrast, and Nano Banana
+/* 63-rule rendered DOM physics, template-cliche, token-lock, backdrop-contrast, and RGBA
  * depth-plate integrity detector. Evaluated inside the rendered page via agent-do browse.
  * Space-indented only: zero raw tab characters, zero backticks, and zero bash-expandable
  * dollar identifiers so agent-browse build_eval_cmd heredoc transport is lossless. */
@@ -6,7 +6,7 @@ async function runDesignAuditProbe(config = {}) {
   await document.fonts.ready;
   await new Promise(requestAnimationFrame);
 
-  const SLOP_RULE_IDS = [
+  const CLICHE_RULE_IDS = [
     "ai-color-palette",
     "gradient-text",
     "dark-glow",
@@ -23,9 +23,9 @@ async function runDesignAuditProbe(config = {}) {
     "nested-cards",
     "static-card-grid",
     "numbered-section-labels",
-    "gpt-thin-border-wide-shadow",
+    "thin-border-wide-shadow",
     "repeating-stripes-gradient",
-    "codex-grid-background",
+    "dot-grid-background",
     "side-tab",
     "border-accent-on-rounded",
     "overused-font",
@@ -75,7 +75,7 @@ async function runDesignAuditProbe(config = {}) {
     "foreground-plate-text-occlusion",
   ];
 
-  const TOTAL_RULES = SLOP_RULE_IDS.length + QUALITY_RULE_IDS.length;
+  const TOTAL_RULES = CLICHE_RULE_IDS.length + QUALITY_RULE_IDS.length;
   // Diagnostic CSS snippet preview cap: keeps JSON defect payloads compact without truncating CSS function names.
   const DIAGNOSTIC_PREVIEW_CHARS = 80;
   const pixel = 1 / (window.devicePixelRatio || 1);
@@ -816,7 +816,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "gradient-text",
-        "slop",
+        "template-cliche",
         "error",
         {
           backgroundImage: st.backgroundImage.slice(
@@ -825,7 +825,7 @@ async function runDesignAuditProbe(config = {}) {
           ),
           backgroundClip: bgClip,
         },
-        "Gradient-clipped display text is a wave-1 AI landing-page cliche.",
+        "Gradient-clipped display text is a generic landing-page cliche.",
         "Remove background-clip: text and set solid high-contrast ink from DESIGN.md (--color-on-surface or --color-primary).",
       );
     }
@@ -1052,7 +1052,7 @@ async function runDesignAuditProbe(config = {}) {
     });
   };
 
-  /* ==================== 29 SLOP RULES ==================== */
+  /* 29 template-cliche rules */
   const pageBg = document.body
     ? compositedBgFor(document.body).rgb
     : [255, 255, 255, 1];
@@ -1112,7 +1112,7 @@ async function runDesignAuditProbe(config = {}) {
           emitForEl(
             el,
             "ai-color-palette",
-            "slop",
+            "template-cliche",
             "error",
             {
               hue_deg: Math.round(h),
@@ -1133,7 +1133,7 @@ async function runDesignAuditProbe(config = {}) {
       for (const gc of gradColors) checkPurple(parseColor(gc), "gradient");
     }
 
-    /* Track terracotta accent for cream-palette Wave-2 detection */
+    /* Track terracotta accent for unapproved warm-cream palette detection */
     for (const candidate of [bg, fg, parseColor(st.borderTopColor)]) {
       if (!candidate || candidate[3] < 0.3) continue;
       const [h, s, l] = rgbToHsl(candidate);
@@ -1143,7 +1143,7 @@ async function runDesignAuditProbe(config = {}) {
       }
     }
 
-    /* 3. dark-glow & 17. gpt-thin-border-wide-shadow */
+    /* 3. dark-glow & 17. thin-border-wide-shadow */
     const shadows = parseShadows(st.boxShadow);
     for (const sh of shadows) {
       if (sh.inset || !sh.color) continue;
@@ -1157,10 +1157,10 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "dark-glow",
-          "slop",
+          "template-cliche",
           "error",
           { blur_px: sh.blur, saturation: Math.round(shSat * 100) / 100 },
-          "Chromatic neon glow shadow on dark ground is a wave-1 AI dark-mode cliche.",
+          "Chromatic neon glow shadow on dark ground is a generic dark-mode cliche.",
           "Remove glowing colored box-shadow; separate surfaces with 1px --color-rule hairlines or subtle OKLCH lightness shifts.",
         );
       }
@@ -1189,7 +1189,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "radial-halo",
-        "slop",
+        "template-cliche",
         "error",
         {
           filter: filterStr,
@@ -1210,7 +1210,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "radial-spotlight-glow",
-        "slop",
+        "template-cliche",
         "error",
         { backgroundImage: bgImg.slice(0, DIAGNOSTIC_PREVIEW_CHARS) },
         "Large radial-gradient spotlight wash across hero/section background is an AI template tell.",
@@ -1218,15 +1218,15 @@ async function runDesignAuditProbe(config = {}) {
       );
     }
 
-    /* 18. repeating-stripes-gradient & 19. codex-grid-background */
+    /* 18. repeating-stripes-gradient & 19. dot-grid-background */
     if (/repeating-linear-gradient/i.test(bgImg)) {
       emitForEl(
         el,
         "repeating-stripes-gradient",
-        "slop",
+        "template-cliche",
         "warning",
         { backgroundImage: bgImg.slice(0, DIAGNOSTIC_PREVIEW_CHARS) },
-        "Repeating diagonal stripe background fill is a wave-3 generated wireframe tell.",
+        "Repeating diagonal stripe background fill is a stock wireframe template cliche.",
         "Replace repeating-linear-gradient fill with clean surface tokens or structural hairline dividers.",
       );
     }
@@ -1248,11 +1248,11 @@ async function runDesignAuditProbe(config = {}) {
       ) {
         emitForEl(
           el,
-          "codex-grid-background",
-          "slop",
+          "dot-grid-background",
+          "template-cliche",
           "error",
           { backgroundSize: st.backgroundSize },
-          "Tiled CSS dot-matrix / graph-paper background grid is an overused wave-3 developer-landing cliche.",
+          "Tiled CSS dot-matrix / graph-paper background grid is an overused developer-landing cliche.",
           "Remove repeating grid background-image and let real typographic grid alignment carry the structure.",
         );
       }
@@ -1263,7 +1263,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "marquee",
-        "slop",
+        "template-cliche",
         "error",
         { tag: "marquee" },
         "Auto-scrolling marquee ticker creates gratuitous motion clutter.",
@@ -1289,7 +1289,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "pulsing-dot",
-          "slop",
+          "template-cliche",
           "error",
           {
             animationName: animName,
@@ -1308,7 +1308,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "blinking-cursor",
-          "slop",
+          "template-cliche",
           "warning",
           { animationName: animName },
           "Fake blinking typewriter cursor is decorative terminal theater.",
@@ -1321,7 +1321,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "marquee",
-          "slop",
+          "template-cliche",
           "error",
           { animationName: animName },
           "Infinite horizontal marquee animation distracts from primary reading hierarchy.",
@@ -1347,7 +1347,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "nested-cards",
-          "slop",
+          "template-cliche",
           "error",
           { parent_card: selectorFor(ancestorCard) },
           "Boxed card nested inside another boxed card (card_depth >= 2) creates Russian-doll container clutter.",
@@ -1366,10 +1366,10 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "static-card-grid",
-          "slop",
+          "template-cliche",
           "error",
           { static_card_count: staticCards.length },
-          "3+ sibling static boxed cards violate Craft Rule 1 (cards are for interactive objects only).",
+          "3+ sibling non-interactive boxed cards violate DESIGN.md craft.cards_policy (cards are for interactive objects only).",
           "Unbox static feature blocks: replace rounded borders/fills with a 12-col or 70/30 grid separated by 1px --color-rule hairlines.",
         );
       }
@@ -1403,10 +1403,10 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "icon-tile-stack",
-          "slop",
+          "template-cliche",
           "error",
           { count: iconTileKids.length },
-          "3+ repeated rounded icon tiles stacked above headings is a wave-1 AI feature-grid cliche.",
+          "3+ repeated rounded icon tiles stacked above headings is a generic feature-grid cliche.",
           "Remove decorative icon squares; lead directly with strong typographic headings, tabular numerals, or 1px hairlines.",
         );
       }
@@ -1430,7 +1430,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "side-tab",
-        "slop",
+        "template-cliche",
         "error",
         { borderLeftWidth: blw, borderRadius: rad },
         "Thick left accent border on a rounded container is a signature LLM callout-box cliche.",
@@ -1444,7 +1444,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "border-accent-on-rounded",
-        "slop",
+        "template-cliche",
         "warning",
         { borders: [btw, brw, bbw, blw], borderRadius: rad },
         "Single-side thick colored accent border on a rounded card looks machine-templated.",
@@ -1469,10 +1469,10 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "transition-all",
-        "slop",
+        "template-cliche",
         "error",
         { transitionProperty: st.transitionProperty, duration_ms: maxDur },
-        "transition-property: all animates layout geometry unintentionally and violates Craft Rule 3.",
+        "transition-property: all animates layout geometry unintentionally and violates DESIGN.md craft.motion_budget.",
         "Specify exact composited/paint properties (e.g. transition: background-color 160ms cubic-bezier(0.2, 0, 0, 1), color 160ms).",
       );
     }
@@ -1484,12 +1484,12 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "motion-duration-bounds",
-          "slop",
+          "template-cliche",
           "error",
           { duration_ms: Math.round(maxDur), bounds_ms: [80, 240] },
           "UI state transition duration (" +
             Math.round(maxDur) +
-            "ms) falls outside Craft Rule 3's 80-240ms crisp response window.",
+            "ms) falls outside DESIGN.md craft.motion_budget's 80-240ms crisp response window.",
           "Set UI state transition duration between 150ms and 220ms (never sluggish 300-600ms transitions).",
         );
       }
@@ -1505,10 +1505,10 @@ async function runDesignAuditProbe(config = {}) {
           emitForEl(
             el,
             "bounce-easing",
-            "slop",
+            "template-cliche",
             "warning",
             { timingFunction: tf },
-            "Overshoot/spring cubic-bezier easing on a non-draggable element violates Craft Rule 3.",
+            "Overshoot/spring cubic-bezier easing on a non-draggable element violates DESIGN.md craft.motion_budget.",
             "Reserve spring overshoot for direct pointer drag/dismiss gestures; use cubic-bezier(0.2, 0, 0, 1) for UI states.",
           );
         }
@@ -1549,7 +1549,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           el,
           "emoji-as-icon",
-          "slop",
+          "template-cliche",
           "error",
           { text: directText.slice(0, DIAGNOSTIC_PREVIEW_CHARS) },
           "Unicode emoji used as UI icon or heading ornament reads as uncrafted placeholder chrome.",
@@ -1573,10 +1573,10 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         el,
         "scroll-fade-spam",
-        "slop",
+        "template-cliche",
         "error",
         { animationTimeline: animTimeline || "scroll-reveal-attr" },
-        "Scroll-triggered reveal wrapper violates Craft Rule 3 (scroll fade-ins are forbidden outside depth-stage plates).",
+        "Scroll-triggered reveal wrapper violates DESIGN.md craft.motion_budget (scroll fade-ins are forbidden outside depth-stage plates).",
         "Render content visible at rest (opacity: 1, transform: none) and remove scroll-reveal attributes/timelines.",
       );
     }
@@ -1595,10 +1595,10 @@ async function runDesignAuditProbe(config = {}) {
     emitForEl(
       terracottaEl || document.body,
       "cream-palette",
-      "slop",
+      "template-cliche",
       "error",
       { page_rgb: pageBg.slice(0, 3) },
-      "Unapproved warm cream (#FAF8F5) + terracotta combination is the default Wave-2 Claude editorial reflex.",
+      "Unapproved warm cream (#FAF8F5) + terracotta combination bypasses DESIGN.md surface and primary tokens.",
       "Run 'agent-do design init' to deal an orthogonal human material archetype and lock its DESIGN.md tokens.",
     );
   }
@@ -1633,14 +1633,14 @@ async function runDesignAuditProbe(config = {}) {
           emitForEl(
             h,
             "italic-word-in-h1",
-            "slop",
+            "template-cliche",
             "error",
             {
               alias: "italic-serif-display",
               italic_words: emWords,
               heading_words: totalWords.length,
             },
-            "Single italic emphasis word inside a roman display heading is a Wave-2 AI editorial cliche (rule 38i).",
+            "Single italic emphasis word inside a roman display heading is a stock editorial heading cliche.",
             "Set the entire display heading in one confident voice/weight, or mark genuine user-authored emphasis in DESIGN.md.",
           );
         }
@@ -1660,10 +1660,10 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           h,
           "italic-word-in-h1",
-          "slop",
+          "template-cliche",
           "error",
           { alias: "italic-serif-display", fontFamily: primaryFont },
-          "Unapproved all-italic display serif H1 is a default Wave-2 editorial reflex.",
+          "Unapproved all-italic display serif H1 bypasses DESIGN.md display typography tokens.",
           "Lock an intentional variable display pairing in DESIGN.md via 'agent-do design init'.",
         );
       }
@@ -1674,7 +1674,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           h,
           "overused-font",
-          "slop",
+          "template-cliche",
           "error",
           { fontFamily: primaryFont },
           "Display H1 uses overused default typeface '" +
@@ -1721,10 +1721,10 @@ async function runDesignAuditProbe(config = {}) {
           emitForEl(
             target,
             "hero-eyebrow-chip",
-            "slop",
+            "template-cliche",
             "error",
             { text: ctext, borderRadius: crad },
-            "Rounded pill/chip eyebrow badge perched directly above H1 is a hallmark AI hero template tell.",
+            "Rounded pill/chip eyebrow badge perched directly above H1 is a stock hero template cliche.",
             "Remove the pill badge above H1; open directly with the headline or a plain hairlined dateline/index.",
           );
           break;
@@ -1738,7 +1738,7 @@ async function runDesignAuditProbe(config = {}) {
     emitForEl(
       kickers[0],
       "kicker-above-heading",
-      "slop",
+      "template-cliche",
       "warning",
       { count: kickers.length },
       kickers.length +
@@ -1752,26 +1752,26 @@ async function runDesignAuditProbe(config = {}) {
     emitForEl(
       numberedLabels[0],
       "numbered-section-labels",
-      "slop",
+      "template-cliche",
       "warning",
       {
         count: numberedLabels.length,
         sample: norm(numberedLabels[0].textContent),
       },
-      "Decorative '01 / 02' numbered section prefixes without an actual ledger/index table is a Wave-2 cliche.",
+      "Decorative '01 / 02' numbered section prefixes without an actual ledger/index table is a stock editorial cliche.",
       "Remove ornamental '01 /' prefixes unless rendering a genuine multi-row reference index.",
     );
   }
 
-  /* 17. gpt-thin-border-wide-shadow */
+  /* 17. thin-border-wide-shadow */
   if (thinBorderWideShadows.length >= 2) {
     emitForEl(
       thinBorderWideShadows[0],
-      "gpt-thin-border-wide-shadow",
-      "slop",
+      "thin-border-wide-shadow",
+      "template-cliche",
       "warning",
       { count: thinBorderWideShadows.length },
-      "Repeated 1px border + wide diffuse drop-shadow containers are a Wave-3 GPT/Codex surface tell.",
+      "Repeated 1px border + wide diffuse drop-shadow containers create generic elevated-card monotony.",
       "Drop diffuse shadows in favor of flat paper/surface hierarchy and crisp 1px --color-rule hairlines.",
     );
   }
@@ -1793,7 +1793,7 @@ async function runDesignAuditProbe(config = {}) {
       emitForEl(
         h1List[0],
         "flat-type-hierarchy",
-        "slop",
+        "template-cliche",
         "error",
         {
           h1_px: h1Size,
@@ -1830,7 +1830,7 @@ async function runDesignAuditProbe(config = {}) {
         emitForEl(
           topSections[0],
           "monotonous-spacing",
-          "slop",
+          "template-cliche",
           "warning",
           {
             section_count: topSections.length,
@@ -1843,7 +1843,7 @@ async function runDesignAuditProbe(config = {}) {
     }
   }
 
-  /* ==================== 34 QUALITY & MEDIA RULES ==================== */
+  /* 34 quality & media rules */
 
   /* 1-4. DESIGN.md token lock rules (when config.designTokens is supplied) */
   if (rawTokens) {
@@ -3222,7 +3222,7 @@ async function runDesignAuditProbe(config = {}) {
     }
   }
 
-  /* Optional --bolder <selector> Skeleton Test (structural salience with words ignored) */
+  /* Optional --bolder <selector> focal hierarchy check (structural salience with words ignored) */
   let bolderSkeleton = undefined;
   if (config.bolder && typeof config.bolder === "string") {
     const target = document.querySelector(config.bolder);
@@ -3277,7 +3277,7 @@ async function runDesignAuditProbe(config = {}) {
       const gaps = [];
       if (scaleJump < 2.5 && surfaceContrast < 1.18) {
         gaps.push(
-          "Skeleton Test flat: display-to-body scale jump is only " +
+          "Focal hierarchy flat: display-to-body scale jump is only " +
             scaleJump.toFixed(2) +
             "x (< 2.5x) and section surface blends into neighbors (" +
             surfaceContrast.toFixed(2) +
@@ -3312,7 +3312,7 @@ async function runDesignAuditProbe(config = {}) {
         conviction_gaps: gaps,
         recommendation:
           gaps.length === 0
-            ? "Section passes the Skeleton Test with clear spatial and typographic authority."
+            ? "Section passes the focal hierarchy check with clear spatial and typographic authority."
             : "Scope is sovereign: amplify ONLY '" +
               config.bolder +
               "' using existing DESIGN.md tokens — commit to one bold move (>= 2.5x display jump, asymmetric 70/30 focal split, or committed DESIGN.md surface field shift) without adding new colors or fonts.",
@@ -3322,7 +3322,9 @@ async function runDesignAuditProbe(config = {}) {
 
   const errorCount = defects.filter((d) => d.severity === "error").length;
   const warningCount = defects.filter((d) => d.severity === "warning").length;
-  const slopCount = defects.filter((d) => d.category === "slop").length;
+  const clicheCount = defects.filter(
+    (d) => d.category === "template-cliche",
+  ).length;
   const qualityCount = defects.filter((d) => d.category === "quality").length;
 
   const result = {
@@ -3337,7 +3339,7 @@ async function runDesignAuditProbe(config = {}) {
       total_defects: defects.length,
       error_count: errorCount,
       warning_count: warningCount,
-      slop_count: slopCount,
+      cliche_count: clicheCount,
       quality_count: qualityCount,
       elements_indexed: elementIndex.length,
       text_blocks_measured: blockRuns.length,

@@ -1,15 +1,15 @@
 """Stateless 2-tier design invariant audit engine (`agent-do design audit`).
 
 Tier 1 (`--fast <files...>`): <100ms zero-browser DESIGN.md token/contrast validator
-and source anti-slop scanner (Wave-1/2/3 visual tells, Craft Rule 1 static card-itis,
-Craft Rule 3 motion violations, placeholder media, and AI copy clichés).
+and static template-cliche scanner (unapproved palette literals, non-interactive card grids,
+unbounded transitions, placeholder media, and generic marketing cliches).
 
 Tier 2 (`<url|html>`): Single-session headless responsive audit across 375x812,
 768x1024, 1440x900 (+ 320x812 narrow overflow walk):
-  - Pass 1: Unanchored Gemini 4 Neon spatial vision critique (`box_2d` 0..1000)
+  - Pass 1: Unanchored multimodal spatial vision critique (`box_2d` 0..1000)
             evaluated BEFORE Pass 2 lint hits so taste critique stays unbiased.
   - Pass 2: 63-rule rendered DOM physics, line-box math, offscreen-<canvas> backdrop
-            contrast, and Nano Banana RGBA foreground-plate occlusion probe.
+            contrast, and RGBA foreground-plate occlusion probe.
   - Pass 3: Pixel-to-source IoU + center-containment fusion against Pass 2's
             4-tier `element_index`, P0-P3 surgical deduplication, and atomic
             Stop-gate receipt at `~/.agent-do/design/receipts/<session_key>.json`.
@@ -21,7 +21,6 @@ import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -31,12 +30,14 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-try:
-    import yaml
-except ModuleNotFoundError:  # pragma: no cover - bare system Python fallback
-    yaml = None
-
 from design_browser import Browser, DesignError, PageNotReady, settle_options
+from design_spec import (
+    MAX_REF_DEPTH,
+    contrast_ratio,
+    parse_css_color_rgb,
+    parse_design_md,
+    resolve_dtcg_tokens,
+)
 
 TOOL_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOL_DIR.parent.parent
@@ -49,8 +50,8 @@ import touch_ledger  # noqa: E402
 PROBE_PATH = TOOL_DIR / "audit-probe.js"
 PROBE_RULE_COUNT = 63
 
-# DTCG curly token reference cycle ceiling matching @google/design.md v0.5.0 spec.
-DTCG_REF_RESOLUTION_CEILING = 10
+# DTCG curly token reference cycle ceiling matching DESIGN.md specification.
+DTCG_REF_RESOLUTION_CEILING = MAX_REF_DEPTH
 
 # Snippet preview width for terminal/JSON surgical diagnostics so minified bundles never bloat output.
 SNIPPET_PREVIEW_CHARS = 120
@@ -96,7 +97,7 @@ VISION_RESPONSE_SCHEMA: dict[str, Any] = {
     "properties": {
         "specificity_verdict": {
             "type": "string",
-            "enum": ["authored", "generic", "slop"],
+            "enum": ["authored", "generic", "template-cliche"],
         },
         "specificity_score": {"type": "integer"},
         "holistic_critique": {"type": "string"},
@@ -130,149 +131,7 @@ VISION_RESPONSE_SCHEMA: dict[str, Any] = {
 }
 
 
-# ─── Color & DESIGN.md Offline Parser ────────────────────────────────────────
-
-
-def _clamp01(value: float) -> float:
-    return max(0.0, min(1.0, value))
-
-
-def _linear_to_srgb_byte(channel: float) -> int:
-    c = _clamp01(channel)
-    s = 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
-    return round(_clamp01(s) * 255)
-
-
-def _oklab_to_rgb(L: float, a: float, b: float) -> tuple[int, int, int]:
-    l_ = L + 0.3963377774 * a + 0.2158037573 * b
-    m_ = L - 0.1055613458 * a - 0.0638541728 * b
-    s_ = L - 0.0894841775 * a - 1.2914855480 * b
-    l_lin = l_ * l_ * l_
-    m_lin = m_ * m_ * m_
-    s_lin = s_ * s_ * s_
-    r = +4.0767416621 * l_lin - 3.3077115913 * m_lin + 0.2309699292 * s_lin
-    g = -1.2684380046 * l_lin + 2.6097574011 * m_lin - 0.3413193965 * s_lin
-    bl = -0.0041960863 * l_lin - 0.7034186147 * m_lin + 1.7076147010 * s_lin
-    return (_linear_to_srgb_byte(r), _linear_to_srgb_byte(g), _linear_to_srgb_byte(bl))
-
-
-def parse_css_color_rgb(raw: str) -> tuple[int, int, int] | None:
-    """Convert Hex, rgb(), hsl(), oklch(), or oklab() token strings to sRGB (0..255)."""
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    hex_m = re.fullmatch(r"#([0-9a-fA-F]{3,8})", text)
-    if hex_m:
-        h = hex_m.group(1)
-        if len(h) in (3, 4):
-            return (int(h[0] * 2, 16), int(h[1] * 2, 16), int(h[2] * 2, 16))
-        if len(h) in (6, 8):
-            return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
-    rgb_m = re.fullmatch(r"rgba?\(([^)]+)\)", text, re.I)
-    if rgb_m:
-        parts = re.split(r"[\s,/]+", rgb_m.group(1).strip())
-        if len(parts) >= 3:
-            try:
-                vals = [
-                    round(_clamp01(float(p[:-1]) / 100.0) * 255)
-                    if p.endswith("%")
-                    else round(max(0.0, min(255.0, float(p))))
-                    for p in parts[:3]
-                ]
-                return (vals[0], vals[1], vals[2])
-            except ValueError:
-                return None
-    hsl_m = re.fullmatch(r"hsla?\(([^)]+)\)", text, re.I)
-    if hsl_m:
-        parts = re.split(r"[\s,/]+", hsl_m.group(1).strip())
-        if len(parts) >= 3:
-            try:
-                hue = (
-                    float(re.sub(r"[a-z%]+$", "", parts[0], flags=re.I)) % 360.0
-                ) / 360.0
-                sat = _clamp01(float(parts[1].rstrip("%")) / 100.0)
-                lig = _clamp01(float(parts[2].rstrip("%")) / 100.0)
-                if sat == 0:
-                    b_val = round(lig * 255)
-                    return (b_val, b_val, b_val)
-                q = lig * (1 + sat) if lig < 0.5 else lig + sat - lig * sat
-                p = 2 * lig - q
-
-                def _h2rgb(t: float) -> float:
-                    t = t % 1.0
-                    if t < 1 / 6:
-                        return p + (q - p) * 6 * t
-                    if t < 1 / 2:
-                        return q
-                    if t < 2 / 3:
-                        return p + (q - p) * (2 / 3 - t) * 6
-                    return p
-
-                return (
-                    round(_h2rgb(hue + 1 / 3) * 255),
-                    round(_h2rgb(hue) * 255),
-                    round(_h2rgb(hue - 1 / 3) * 255),
-                )
-            except ValueError:
-                return None
-    oklch_m = re.fullmatch(r"oklch\(([^)]+)\)", text, re.I)
-    if oklch_m:
-        body = oklch_m.group(1).split("/")[0].strip()
-        parts = body.split()
-        if len(parts) >= 3:
-            try:
-                L = (
-                    float(parts[0][:-1]) / 100.0
-                    if parts[0].endswith("%")
-                    else float(parts[0])
-                )
-                C = (
-                    float(parts[1][:-1]) / 100.0 * 0.4
-                    if parts[1].endswith("%")
-                    else float(parts[1])
-                )
-                h_str = parts[2].lower()
-                if h_str.endswith("rad"):
-                    deg = float(h_str[:-3]) * 180.0 / math.pi
-                elif h_str.endswith("turn"):
-                    deg = float(h_str[:-4]) * 360.0
-                elif h_str.endswith("deg"):
-                    deg = float(h_str[:-3])
-                else:
-                    deg = float(h_str)
-                rad = math.radians(deg)
-                return _oklab_to_rgb(L, C * math.cos(rad), C * math.sin(rad))
-            except ValueError:
-                return None
-    oklab_m = re.fullmatch(r"oklab\(([^)]+)\)", text, re.I)
-    if oklab_m:
-        body = oklab_m.group(1).split("/")[0].strip()
-        parts = body.split()
-        if len(parts) >= 3:
-            try:
-                L = (
-                    float(parts[0][:-1]) / 100.0
-                    if parts[0].endswith("%")
-                    else float(parts[0])
-                )
-                a = float(parts[1])
-                b = float(parts[2])
-                return _oklab_to_rgb(L, a, b)
-            except ValueError:
-                return None
-    return None
-
-
-def wcag_contrast(rgb_a: tuple[int, int, int], rgb_b: tuple[int, int, int]) -> float:
-    def _lum(rgb: tuple[int, int, int]) -> float:
-        chans = []
-        for v in rgb:
-            s = _clamp01(v / 255.0)
-            chans.append(s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4)
-        return 0.2126 * chans[0] + 0.7152 * chans[1] + 0.0722 * chans[2]
-
-    la, lb = _lum(rgb_a), _lum(rgb_b)
-    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+# DESIGN.md offline loader (backed by design_spec)
 
 
 def locate_design_md(explicit: Path | None, anchor: Path | None = None) -> Path | None:
@@ -293,139 +152,13 @@ def locate_design_md(explicit: Path | None, anchor: Path | None = None) -> Path 
     return None
 
 
-def _resolve_dtcg_ref(val: Any, root_doc: dict[str, Any]) -> tuple[Any, bool]:
-    cur = val
-    for _ in range(DTCG_REF_RESOLUTION_CEILING):
-        if not isinstance(cur, str):
-            return cur, True
-        m = re.fullmatch(r"\{([A-Za-z0-9_.-]+)\}", cur.strip())
-        if not m:
-            return cur, True
-        node: Any = root_doc
-        for part in m.group(1).split("."):
-            if isinstance(node, dict) and part in node:
-                node = node[part]
-            else:
-                return cur, False
-        cur = node
-    return cur, False
-
-
-def _stdlib_parse_yaml_block(block: str) -> dict[str, Any]:
-    """Minimal indentation-aware YAML mapping parser for bare system Python without PyYAML."""
-
-    def _scalar(raw: str) -> Any:
-        val = raw.strip()
-        if not val or val in {"~", "null", "None"}:
-            return None
-        if val in {"true", "True"}:
-            return True
-        if val in {"false", "False"}:
-            return False
-        if (val.startswith('"') and val.endswith('"')) or (
-            val.startswith("'") and val.endswith("'")
-        ):
-            return val[1:-1]
-        if val.startswith("[") and val.endswith("]"):
-            inner = val[1:-1].strip()
-            return (
-                [_scalar(item) for item in inner.split(",") if item.strip()]
-                if inner
-                else []
-            )
-        if val.startswith("{") and val.endswith("}"):
-            inner = val[1:-1].strip()
-            out: dict[str, Any] = {}
-            if inner:
-                for pair in inner.split(","):
-                    if ":" in pair:
-                        pk, pv = pair.split(":", 1)
-                        out[pk.strip().strip("\"'")] = _scalar(pv)
-            return out
-        if re.fullmatch(r"-?\d+", val):
-            return int(val)
-        if re.fullmatch(r"-?\d+\.\d+", val):
-            return float(val)
-        return val
-
-    root: dict[str, Any] = {}
-    stack: list[tuple[int, dict[str, Any]]] = [(-1, root)]
-    for raw_line in block.splitlines():
-        # Strip unquoted trailing comments
-        in_q: str | None = None
-        clean_chars: list[str] = []
-        for ch in raw_line:
-            if ch in {'"', "'"}:
-                if in_q == ch:
-                    in_q = None
-                elif in_q is None:
-                    in_q = ch
-            elif ch == "#" and in_q is None:
-                break
-            clean_chars.append(ch)
-        line = "".join(clean_chars).rstrip()
-        if not line.strip():
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        stripped = line.strip()
-        if ":" not in stripped or stripped.startswith("- "):
-            continue
-        key_part, val_part = stripped.split(":", 1)
-        key = key_part.strip().strip("\"'")
-        if not key:
-            continue
-        while len(stack) > 1 and indent <= stack[-1][0]:
-            stack.pop()
-        parent = stack[-1][1]
-        if not val_part.strip():
-            child: dict[str, Any] = {}
-            parent[key] = child
-            stack.append((indent, child))
-        else:
-            parent[key] = _scalar(val_part)
-    return root
-
-
 def load_design_spec(path: Path) -> dict[str, Any]:
-    """Parse DESIGN.md frontmatter/YAML blocks, validate token/contrast rules, and extract probe config."""
+    """Parse DESIGN.md via design_spec, validate token/contrast rules, and extract probe config."""
     raw = path.read_text(encoding="utf-8", errors="replace")
-    merged: dict[str, Any] = {}
+    parsed_spec = parse_design_md(raw, source=path, strict_yaml=True)
+    raw_yaml = parsed_spec["raw"]
+    merged = parsed_spec["tokens"]
     defects: list[dict[str, Any]] = []
-
-    fm_match = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", raw, re.S)
-    body_md = raw[fm_match.end() :] if fm_match else raw
-    yaml_blocks: list[str] = []
-    if fm_match:
-        yaml_blocks.append(fm_match.group(1))
-    yaml_blocks.extend(re.findall(r"```ya?ml\s*\n(.*?)```", body_md, re.S))
-
-    for block in yaml_blocks:
-        try:
-            loaded = (
-                yaml.safe_load(block)
-                if yaml is not None
-                else _stdlib_parse_yaml_block(block)
-            )
-            if isinstance(loaded, dict):
-                for k, v in loaded.items():
-                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                        merged[k] = {**merged[k], **v}
-                    else:
-                        merged[k] = v
-        except Exception as exc:
-            defects.append(
-                {
-                    "file": str(path),
-                    "line": 1,
-                    "column": 1,
-                    "rule_id": "design-md-yaml",
-                    "category": "quality",
-                    "severity": "error",
-                    "snippet": str(exc).splitlines()[0][:SNIPPET_PREVIEW_CHARS],
-                    "message": "Invalid YAML token block in DESIGN.md.",
-                    "fix_hint": "Fix YAML syntax in DESIGN.md or re-run 'agent-do design init --lint'.",
-                }
-            )
 
     colors_raw = merged.get("colors") if isinstance(merged.get("colors"), dict) else {}
     typo_raw = (
@@ -439,7 +172,7 @@ def load_design_spec(path: Path) -> dict[str, Any]:
     )
     craft_raw = merged.get("craft") if isinstance(merged.get("craft"), dict) else {}
 
-    if yaml_blocks:
+    if raw_yaml:
         if "primary" not in colors_raw and "accent" not in colors_raw:
             defects.append(
                 {
@@ -469,44 +202,54 @@ def load_design_spec(path: Path) -> dict[str, Any]:
                 }
             )
 
+    broken_paths = {b.get("path") for b in parsed_spec["broken_refs"]}
+    for broken in parsed_spec["broken_refs"]:
+        defects.append(
+            {
+                "file": str(path),
+                "line": 1,
+                "column": 1,
+                "rule_id": "broken-ref",
+                "category": "quality",
+                "severity": "error",
+                "snippet": str(broken.get("path", ""))[:SNIPPET_PREVIEW_CHARS],
+                "message": broken["message"],
+                "fix_hint": "Point curly reference {colors.*} at an existing token in DESIGN.md.",
+            }
+        )
+
     resolved_colors: dict[str, str] = {}
     resolved_rgbs: dict[str, tuple[int, int, int]] = {}
     for cname, cval in colors_raw.items():
-        if isinstance(cval, dict) and "$value" in cval:
-            cval = cval["$value"]
-        final_val, ok = _resolve_dtcg_ref(cval, merged)
-        if not ok:
-            defects.append(
-                {
-                    "file": str(path),
-                    "line": 1,
-                    "column": 1,
-                    "rule_id": "broken-ref",
-                    "category": "quality",
-                    "severity": "error",
-                    "snippet": f"colors.{cname}: {cval}",
-                    "message": f"Unresolved DTCG token reference '{cval}' in DESIGN.md.",
-                    "fix_hint": "Point curly reference {colors.*} at an existing token in DESIGN.md.",
-                }
-            )
+        if f"colors.{cname}" in broken_paths:
             continue
-        if isinstance(final_val, str):
-            resolved_colors[str(cname)] = final_val
-            rgb = parse_css_color_rgb(final_val)
+        if isinstance(cval, str):
+            resolved_colors[str(cname)] = cval
+            rgb = parse_css_color_rgb(cval)
             if rgb is not None:
                 resolved_rgbs[str(cname)] = rgb
 
-    # Check surface vs on-surface & component backgroundColor vs textColor WCAG AA 4.5:1
     pair_checks: list[tuple[str, Any, Any]] = []
-    if "surface" in colors_raw and "on-surface" in colors_raw:
+    if (
+        "surface" in colors_raw
+        and "on-surface" in colors_raw
+        and "colors.surface" not in broken_paths
+        and "colors.on-surface" not in broken_paths
+    ):
         pair_checks.append(
-            ("colors.surface/on-surface", "{colors.surface}", "{colors.on-surface}")
+            (
+                "colors.surface/on-surface",
+                colors_raw["surface"],
+                colors_raw["on-surface"],
+            )
         )
     for comp_name, comp_cfg in comp_raw.items():
         if (
             isinstance(comp_cfg, dict)
             and "backgroundColor" in comp_cfg
             and "textColor" in comp_cfg
+            and f"components.{comp_name}.backgroundColor" not in broken_paths
+            and f"components.{comp_name}.textColor" not in broken_paths
         ):
             pair_checks.append(
                 (
@@ -516,68 +259,60 @@ def load_design_spec(path: Path) -> dict[str, Any]:
                 )
             )
 
-    for label, bg_ref, fg_ref in pair_checks:
-        bg_val, bg_ok = _resolve_dtcg_ref(bg_ref, merged)
-        fg_val, fg_ok = _resolve_dtcg_ref(fg_ref, merged)
-        if not bg_ok or not fg_ok:
+    for label, bg_val, fg_val in pair_checks:
+        if not isinstance(bg_val, str) or not isinstance(fg_val, str):
+            continue
+        try:
+            ratio = contrast_ratio(fg_val, bg_val)
+        except ValueError:
+            continue
+        if ratio < 4.5:
             defects.append(
                 {
                     "file": str(path),
                     "line": 1,
                     "column": 1,
-                    "rule_id": "broken-ref",
+                    "rule_id": "contrast-ratio",
                     "category": "quality",
                     "severity": "error",
-                    "snippet": f"{label}: {bg_ref} / {fg_ref}",
-                    "message": f"Component '{label}' references a missing DESIGN.md token.",
-                    "fix_hint": "Fix {colors.*} reference in DESIGN.md components block.",
+                    "snippet": f"{label}: {ratio:.2f}:1",
+                    "message": f"DESIGN.md token pair '{label}' has {ratio:.2f}:1 contrast (< 4.5:1 WCAG AA).",
+                    "fix_hint": "Adjust lightness separation between background and foreground tokens in DESIGN.md.",
                 }
             )
-            continue
-        bg_rgb = parse_css_color_rgb(str(bg_val))
-        fg_rgb = parse_css_color_rgb(str(fg_val))
-        if bg_rgb and fg_rgb:
-            ratio = wcag_contrast(bg_rgb, fg_rgb)
-            if ratio < 4.5:
-                defects.append(
-                    {
-                        "file": str(path),
-                        "line": 1,
-                        "column": 1,
-                        "rule_id": "contrast-ratio",
-                        "category": "quality",
-                        "severity": "error",
-                        "snippet": f"{label}: {ratio:.2f}:1",
-                        "message": f"DESIGN.md token pair '{label}' has {ratio:.2f}:1 contrast (< 4.5:1 WCAG AA).",
-                        "fix_hint": "Adjust lightness separation between background and foreground tokens in DESIGN.md.",
-                    }
-                )
 
     fonts: list[str] = []
     font_sizes: list[str] = []
-    for role_cfg in typo_raw.values():
+    for role_name, role_cfg in typo_raw.items():
         if isinstance(role_cfg, dict):
-            fam, ok = _resolve_dtcg_ref(role_cfg.get("fontFamily"), merged)
-            if ok and isinstance(fam, str) and fam.strip():
+            fam = role_cfg.get("fontFamily")
+            if (
+                f"typography.{role_name}.fontFamily" not in broken_paths
+                and isinstance(fam, str)
+                and fam.strip()
+            ):
                 fonts.append(fam.strip())
-            fsize, ok_s = _resolve_dtcg_ref(role_cfg.get("fontSize"), merged)
-            if ok_s and isinstance(fsize, str) and fsize.strip():
+            fsize = role_cfg.get("fontSize")
+            if (
+                f"typography.{role_name}.fontSize" not in broken_paths
+                and isinstance(fsize, str)
+                and fsize.strip()
+            ):
                 font_sizes.append(fsize.strip())
 
     radii: list[str] = []
-    for rval in rounded_raw.values():
-        if isinstance(rval, dict) and "$value" in rval:
-            rval = rval["$value"]
-        res_r, ok = _resolve_dtcg_ref(rval, merged)
-        if ok and isinstance(res_r, (str, int, float)):
-            radii.append(str(res_r))
+    for r_name, rval in rounded_raw.items():
+        if (
+            f"rounded.{r_name}" not in broken_paths
+            and isinstance(rval, (str, int, float))
+            and not isinstance(rval, bool)
+        ):
+            radii.append(str(rval))
 
-    copy_match = re.search(
-        r"^##\s+(?:Voice\s*&\s*Content\s*Strategy|Copy|Approved\s*Copy)\b[^\n]*\n(.*?)(?=^##\s+|\Z)",
-        body_md,
-        re.M | re.S | re.I,
-    )
-    design_copy = copy_match.group(1).strip() if copy_match else body_md.strip()
+    design_copy = (
+        parsed_spec["section_map"].get("Voice & Content Strategy")
+        or parsed_spec["prose"]
+    ).strip()
 
     summary_lines = [
         f"System: {merged.get('name', path.parent.name)} — {merged.get('description', '')}".strip(),
@@ -624,13 +359,13 @@ def load_design_spec(path: Path) -> dict[str, Any]:
     }
 
 
-# ─── Tier 1: Sub-100ms Fast Static Source Scanner (`--fast`) ─────────────────
+# Tier 1: Sub-100ms fast static source scanner (`--fast`)
 
-SLOP_CREAM_HEX_RE = re.compile(r"#(?:faf8f5|fbf9f5|f9f6f0|fcfbf7)\b", re.I)
-SLOP_PURPLE_HEX_RE = re.compile(
+CLICHE_CREAM_HEX_RE = re.compile(r"#(?:faf8f5|fbf9f5|f9f6f0|fcfbf7)\b", re.I)
+CLICHE_PURPLE_HEX_RE = re.compile(
     r"#(?:6366f1|8b5cf6|7c3aed|a855f7|4f46e5|9333ea)\b", re.I
 )
-SLOP_PURPLE_TW_RE = re.compile(
+CLICHE_PURPLE_TW_RE = re.compile(
     r"\b(?:bg|from|via|to|text|border|ring)-(?:indigo|violet|purple)-(?:400|500|600|700)\b"
 )
 TW_ARBITRARY_HEX_RE = re.compile(
@@ -704,7 +439,7 @@ def fast_audit_files(
     design_path: Path | None = None,
     cwd: Path | None = None,
 ) -> dict[str, Any]:
-    """Run <100ms offline token/contrast and anti-slop scan on source files."""
+    """Run <100ms offline token, contrast, and template-cliche scan on source files."""
     started = time.perf_counter()
     resolved_files = [p.expanduser().resolve() for p in paths]
     anchor = resolved_files[0] if resolved_files else (cwd or Path.cwd())
@@ -771,14 +506,14 @@ def fast_audit_files(
                 }
             )
 
-        # 1. Cream Wave-2 hex & Purple Wave-1 hex/Tailwind
+        # 1. Unapproved default warm-cream & purple/indigo template palette literals
         # Warm cream (#FAF8F5) is close in Euclidean sRGB to pure white (#FFFFFF, distSq=174),
         # so it is only approved if DESIGN.md explicitly declared a warm cream token (R > G >= B, R-B >= 4).
         has_approved_cream = any(
             a[0] >= 244 and a[0] > a[1] and a[1] >= a[2] and (a[0] - a[2]) >= 4
             for a in approved_rgbs
         )
-        for m in SLOP_CREAM_HEX_RE.finditer(text):
+        for m in CLICHE_CREAM_HEX_RE.finditer(text):
             rgb = parse_css_color_rgb(m.group(0))
             if not (
                 has_approved_cream
@@ -788,25 +523,25 @@ def fast_audit_files(
                 _emit(
                     m.start(),
                     "cream-palette",
-                    "slop",
+                    "template-cliche",
                     "error",
-                    f"Hardcoded warm cream hex '{m.group(0)}' is the default Wave-2 AI editorial reflex.",
+                    f"Hardcoded warm cream hex '{m.group(0)}' bypasses DESIGN.md surface tokens.",
                     "Replace raw hex with var(--color-surface) locked by 'agent-do design init'.",
                 )
 
-        for m in SLOP_PURPLE_HEX_RE.finditer(text):
+        for m in CLICHE_PURPLE_HEX_RE.finditer(text):
             rgb = parse_css_color_rgb(m.group(0))
             if not (rgb and _rgb_near_approved(rgb, approved_rgbs)):
                 _emit(
                     m.start(),
                     "ai-color-palette",
-                    "slop",
+                    "template-cliche",
                     "error",
-                    f"Unapproved purple/indigo hex '{m.group(0)}' is a Wave-1 AI SaaS tell.",
+                    f"Unapproved purple/indigo hex '{m.group(0)}' is a generic SaaS template palette literal.",
                     "Bind accent colors to var(--color-primary) from DESIGN.md.",
                 )
 
-        for m in SLOP_PURPLE_TW_RE.finditer(text):
+        for m in CLICHE_PURPLE_TW_RE.finditer(text):
             if not any(
                 rgb_item[2] > rgb_item[1] + 40 and rgb_item[0] > 70
                 for rgb_item in approved_rgbs
@@ -814,9 +549,9 @@ def fast_audit_files(
                 _emit(
                     m.start(),
                     "ai-color-palette",
-                    "slop",
+                    "template-cliche",
                     "error",
-                    f"Unapproved purple/violet Tailwind class '{m.group(0)}' is a Wave-1 AI palette tell.",
+                    f"Unapproved purple/violet Tailwind class '{m.group(0)}' bypasses DESIGN.md palette tokens.",
                     "Use semantic DESIGN.md Tailwind theme tokens (bg-primary, text-primary) instead of default indigo/violet.",
                 )
 
@@ -836,9 +571,9 @@ def fast_audit_files(
             if suffix in {".tsx", ".jsx", ".vue", ".svelte", ".astro"}:
                 for m in RAW_HEX_LITERAL_RE.finditer(text):
                     hx = m.group(1)
-                    if SLOP_CREAM_HEX_RE.fullmatch(hx) or SLOP_PURPLE_HEX_RE.fullmatch(
+                    if CLICHE_CREAM_HEX_RE.fullmatch(
                         hx
-                    ):
+                    ) or CLICHE_PURPLE_HEX_RE.fullmatch(hx):
                         continue
                     rgb = parse_css_color_rgb(hx)
                     if rgb and not _rgb_near_approved(rgb, approved_rgbs):
@@ -856,13 +591,13 @@ def fast_audit_files(
             _emit(
                 m.start(),
                 "gradient-text",
-                "slop",
+                "template-cliche",
                 "error",
-                "Gradient-clipped text is a Wave-1 AI landing-page cliché.",
+                "Gradient-clipped display text is a generic landing-page cliche.",
                 "Use solid high-contrast ink tokens from DESIGN.md.",
             )
 
-        # 4. Craft Rule 1: static card-itis clusters
+        # 4. Non-interactive card grid clusters (craft.cards_policy: interactive-only)
         static_card_hits: list[int] = []
         for m in STATIC_CARD_CLASS_RE.finditer(text):
             cls = m.group("cls")
@@ -890,20 +625,20 @@ def fast_audit_files(
             _emit(
                 static_card_hits[0],
                 "static-card-grid",
-                "slop",
+                "template-cliche",
                 "error",
-                "Static rounded/bordered card cluster violates Craft Rule 1 (cards are for interactive controls only).",
+                "Non-interactive rounded/bordered card grid violates DESIGN.md craft.cards_policy (cards are for interactive controls only).",
                 "Unbox static feature blocks: use a 12-col or 70/30 grid divided by 1px var(--color-rule) hairlines and typographic hierarchy.",
             )
 
-        # 5. Craft Rule 3: transition-all, sluggish duration, scroll-fade spam
+        # 5. Motion budget: transition-all, sluggish duration, scroll-fade wrappers
         for m in TRANSITION_ALL_RE.finditer(text):
             _emit(
                 m.start(),
                 "transition-all",
-                "slop",
+                "template-cliche",
                 "error",
-                f"'{m.group(0)}' violates Craft Rule 3 by animating layout geometry indiscriminately.",
+                f"'{m.group(0)}' violates DESIGN.md craft.motion_budget by animating layout geometry indiscriminately.",
                 "Specify exact paint/compositor properties (e.g. transition-colors duration-150 or transition: background-color 160ms).",
             )
 
@@ -911,9 +646,9 @@ def fast_audit_files(
             _emit(
                 m.start(),
                 "motion-duration-bounds",
-                "slop",
+                "template-cliche",
                 "error",
-                f"Sluggish UI transition '{m.group(0).strip()}' exceeds Craft Rule 3's 240ms ceiling.",
+                f"Sluggish UI transition '{m.group(0).strip()}' exceeds DESIGN.md craft.motion_budget's 240ms ceiling.",
                 "Keep UI state transitions crisp between 150ms and 220ms.",
             )
 
@@ -921,9 +656,9 @@ def fast_audit_files(
             _emit(
                 m.start(),
                 "scroll-fade-spam",
-                "slop",
+                "template-cliche",
                 "error",
-                f"Scroll-reveal fade wrapper ('{m.group(0).strip()}') violates Craft Rule 3 and hides content at rest.",
+                f"Scroll-reveal fade wrapper ('{m.group(0).strip()}') violates DESIGN.md craft.motion_budget and hides content at rest.",
                 "Remove scroll-triggered opacity fade-ins; render sections legible at rest.",
             )
 
@@ -945,9 +680,9 @@ def fast_audit_files(
                 _emit(
                     m.start(),
                     "italic-word-in-h1",
-                    "slop",
+                    "template-cliche",
                     "error",
-                    f"Single italic emphasis word ('{phrase}') inside <h1> is a Wave-2 AI editorial cliché.",
+                    f"Single italic emphasis word ('{phrase}') inside <h1> is a stock editorial heading cliche.",
                     "Set the display heading in one unified typographic voice without single-word italic ornament.",
                 )
 
@@ -955,9 +690,9 @@ def fast_audit_files(
             _emit(
                 m.start(),
                 "hero-eyebrow-chip",
-                "slop",
+                "template-cliche",
                 "error",
-                "Uppercase rounded-full eyebrow pill directly above <h1> is a stock AI hero template tell.",
+                "Uppercase rounded-full eyebrow pill directly above <h1> is a stock hero template cliche.",
                 "Remove the pill wrapper above <h1>; lead directly with the display headline or a hairlined index row.",
             )
 
@@ -968,21 +703,21 @@ def fast_audit_files(
                 _emit(
                     m.start(),
                     "overused-font",
-                    "slop",
+                    "template-cliche",
                     "warning",
                     f"Default font '{raw_font}' used without an explicit lock in DESIGN.md.",
                     "Use the variable display/body font pairing locked in DESIGN.md.",
                 )
 
-        # 9. AI marketing aphorisms & buzzwords
+        # 9. Generic marketing aphorisms & buzzwords
         if suffix in {".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"}:
             for m in APHORISM_COPY_RE.finditer(text):
                 _emit(
                     m.start(),
                     "aphoristic-cadence",
-                    "slop",
+                    "template-cliche",
                     "warning",
-                    f"AI copywriting tic ('{m.group(0)}') detected.",
+                    f"Aphoristic marketing copywriting pattern ('{m.group(0)}') detected.",
                     "Replace 'Not X. Just Y.' cadence with specific domain nouns and verifiable product facts.",
                 )
             for m in BUZZWORD_COPY_RE.finditer(text):
@@ -990,9 +725,9 @@ def fast_audit_files(
                 _emit(
                     m.start(),
                     "marketing-buzzword",
-                    "slop",
+                    "template-cliche",
                     "warning",
-                    f"Generic AI marketing buzzword ('{word}') weakens domain authenticity.",
+                    f"Generic marketing buzzword ('{word}') weakens domain authenticity.",
                     "Write concrete operational copy naming the actual category, buyer, and mechanism.",
                 )
 
@@ -1011,7 +746,7 @@ def fast_audit_files(
     }
 
 
-# ─── Pass 1 & Pass 3: Unanchored Gemini 4 Spatial Vision + IoU Source Join ───
+# Pass 1 & Pass 3: Unanchored multimodal spatial vision + IoU source join
 
 
 def _parse_viewports(csv_value: str) -> list[tuple[int, int]]:
@@ -1092,7 +827,7 @@ def run_spatial_vision_pass(
         "UNANCHORED Pass-1 visual critique across responsive viewports ("
         + vp_labels
         + "). Evaluate holistic Design Specificity (authored for this domain vs interchangeable "
-        "AI template slop) and pinpoint concrete perceptual defects that only eyes see: "
+        "stock template cliches) and pinpoint concrete perceptual defects that only eyes see: "
         "optical crowding, text colliding with foreground cutout subjects or SVG illustrations, "
         "awkward baseline/grid misalignment, visual hierarchy inversion, or broken mobile stacking. "
         "Return strict JSON matching the schema with normalized 0..1000 box_2d: [ymin, xmin, ymax, xmax] "
@@ -1387,7 +1122,7 @@ def _safe_eval_probe(
     return result
 
 
-# ─── Human-Readable Formatter & Entrypoint ───────────────────────────────────
+# Human-readable formatter & entrypoint
 
 
 def _format_human_fast(report: dict[str, Any]) -> str:
@@ -1412,7 +1147,7 @@ def _format_human_live(report: dict[str, Any]) -> str:
     if report.get("bolder_skeleton"):
         bs = report["bolder_skeleton"]
         verdict = "PASSED" if bs.get("passed") else "NEEDS CONVICTION"
-        lines.append(f"Skeleton Test ({bs.get('selector')}): {verdict}")
+        lines.append(f"Focal Hierarchy Check ({bs.get('selector')}): {verdict}")
         for gap in bs.get("conviction_gaps") or []:
             lines.append(f"  - {gap}")
         if bs.get("recommendation"):
@@ -1430,37 +1165,53 @@ def _format_human_live(report: dict[str, Any]) -> str:
 
 
 def _extract_probe_tokens_from_dict(merged: dict[str, Any]) -> dict[str, Any] | None:
-    colors_raw = merged.get("colors") if isinstance(merged.get("colors"), dict) else {}
+    resolved_doc, broken_refs, _ = resolve_dtcg_tokens(merged)
+    broken_paths = {b.get("path") for b in broken_refs}
+    colors_raw = (
+        resolved_doc.get("colors")
+        if isinstance(resolved_doc.get("colors"), dict)
+        else {}
+    )
     typo_raw = (
-        merged.get("typography") if isinstance(merged.get("typography"), dict) else {}
+        resolved_doc.get("typography")
+        if isinstance(resolved_doc.get("typography"), dict)
+        else {}
     )
     rounded_raw = (
-        merged.get("rounded") if isinstance(merged.get("rounded"), dict) else {}
+        resolved_doc.get("rounded")
+        if isinstance(resolved_doc.get("rounded"), dict)
+        else {}
     )
-    resolved_colors: list[str] = []
-    for cval in colors_raw.values():
-        if isinstance(cval, dict) and "$value" in cval:
-            cval = cval["$value"]
-        final_val, ok = _resolve_dtcg_ref(cval, merged)
-        if ok and isinstance(final_val, str):
-            resolved_colors.append(final_val)
+    resolved_colors: list[str] = [
+        cval
+        for cname, cval in colors_raw.items()
+        if f"colors.{cname}" not in broken_paths and isinstance(cval, str)
+    ]
     fonts: list[str] = []
     font_sizes: list[str] = []
-    for role_cfg in typo_raw.values():
+    for rname, role_cfg in typo_raw.items():
         if isinstance(role_cfg, dict):
-            fam, ok = _resolve_dtcg_ref(role_cfg.get("fontFamily"), merged)
-            if ok and isinstance(fam, str) and fam.strip():
+            fam = role_cfg.get("fontFamily")
+            if (
+                f"typography.{rname}.fontFamily" not in broken_paths
+                and isinstance(fam, str)
+                and fam.strip()
+            ):
                 fonts.append(fam.strip())
-            fsize, ok_s = _resolve_dtcg_ref(role_cfg.get("fontSize"), merged)
-            if ok_s and isinstance(fsize, str) and fsize.strip():
+            fsize = role_cfg.get("fontSize")
+            if (
+                f"typography.{rname}.fontSize" not in broken_paths
+                and isinstance(fsize, str)
+                and fsize.strip()
+            ):
                 font_sizes.append(fsize.strip())
-    radii: list[str] = []
-    for rval in rounded_raw.values():
-        if isinstance(rval, dict) and "$value" in rval:
-            rval = rval["$value"]
-        res_r, ok = _resolve_dtcg_ref(rval, merged)
-        if ok and isinstance(res_r, (str, int, float)):
-            radii.append(str(res_r))
+    radii: list[str] = [
+        str(rval)
+        for rname, rval in rounded_raw.items()
+        if f"rounded.{rname}" not in broken_paths
+        and isinstance(rval, (str, int, float))
+        and not isinstance(rval, bool)
+    ]
     if not (resolved_colors or fonts or radii or font_sizes):
         return None
     return {
@@ -1683,7 +1434,7 @@ def run_audit(args: argparse.Namespace) -> int:
         finally:
             try:
                 browser.close()
-            except Exception:
+            except (DesignError, OSError):
                 pass
 
     if spec_info and spec_info["defects"]:

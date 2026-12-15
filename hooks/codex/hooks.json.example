@@ -97,7 +97,7 @@
             "type": "command",
             "command": "python3 ~/.codex/hooks/agent-do-design-check.py",
             "timeout": 5,
-            "statusMessage": "Checking UI anti-slop and DESIGN.md tokens"
+            "statusMessage": "Checking UI template cliches and DESIGN.md tokens"
           },
           {
             "type": "command",

@@ -26,7 +26,7 @@ import design_asset  # noqa: E402
 from design_browser import DesignError  # noqa: E402
 
 
-# ── Real Multi-Filter RFC 2083 PNG Synthesizer for First-Principles Verification ─
+# Real multi-filter RFC 2083 PNG synthesizer for first-principles verification
 
 
 def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
