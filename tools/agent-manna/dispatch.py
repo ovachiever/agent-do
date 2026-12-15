@@ -149,7 +149,10 @@ def antigravity_preflight(root):
         try:
             for child in directory.iterdir():
                 if child.name == 'mcp_config.json':
-                    config = json.loads(child.read_text())
+                    raw = child.read_text(encoding='utf-8').strip()
+                    config = json.loads(raw) if raw else {}
+                    if not isinstance(config, dict):
+                        raise ValueError('mcp_config.json must be an object')
                     servers = config.get('mcpServers', {})
                     if not isinstance(servers, dict):
                         raise ValueError('mcpServers must be an object')

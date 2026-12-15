@@ -151,13 +151,45 @@ class Plans(unittest.TestCase):
                 d.antigravity_preflight(self.root)
             config.write_text(json.dumps({'mcpServers': {'disabled': {'disabled': True}}}))
             d.antigravity_preflight(self.root)
-            config.write_text('{')
-            with self.assertRaisesRegex(d.Refused, 'Unreadable MCP'):
-                d.antigravity_preflight(self.root)
+            for raw in ('{', '[]', '123', 'null', '{"mcpServers": []}'):
+                with self.subTest(raw=raw):
+                    config.write_text(raw)
+                    with self.assertRaisesRegex(d.Refused, 'Unreadable MCP config'):
+                        d.antigravity_preflight(self.root)
             response.stdout = json.dumps({'registration': {'ok': True}, 'ready': False,
                                           'effective_chain': {'gaps': [{'reason': 'exact readiness gap'}]}})
             with self.assertRaisesRegex(d.Refused, 'exact readiness gap'):
                 d.antigravity_preflight(self.root)
+
+    def test_antigravity_empty_user_mcp_config(self):
+        self.preflight.stop()
+        response = subprocess.CompletedProcess([], 0, json.dumps({'registration': {'ok': True}, 'ready': True}), '')
+        config = self.root / '.gemini/config/mcp_config.json'
+        config.parent.mkdir(parents=True)
+        with patch.object(Path, 'home', return_value=self.root), patch.object(d, 'run', return_value=response):
+            for raw in ('', ' \n\t\r\n'):
+                with self.subTest(raw=raw):
+                    config.write_text(raw, encoding='utf-8')
+                    self.assertEqual(self.plan(runtime='antigravity')['runtime'], 'antigravity')
+
+    def test_antigravity_mcp_symlinks_fail_closed(self):
+        self.preflight.stop()
+        response = subprocess.CompletedProcess([], 0, json.dumps({'registration': {'ok': True}, 'ready': True}), '')
+        directory = self.root / '.gemini/config'
+        directory.mkdir(parents=True)
+        with patch.object(Path, 'home', return_value=self.root), patch.object(d, 'run', return_value=response):
+            link = directory / 'cycle'
+            link.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(d.Refused, 'symlink cycle'):
+                d.antigravity_preflight(self.root)
+            link.unlink()
+            for name in ('broken', 'mcp_config.json'):
+                with self.subTest(name=name):
+                    link = directory / name
+                    link.symlink_to(directory / 'missing')
+                    with self.assertRaisesRegex(d.Refused, 'Unreadable MCP config'):
+                        d.antigravity_preflight(self.root)
+                    link.unlink()
 
     def test_router(self):
         router = runpy.run_path(str(ROOT / 'hooks/claude/agent-do-prompt-router.py'))['manna_lifecycle_command']
