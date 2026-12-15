@@ -1179,7 +1179,7 @@ mod tests {
             scope,
             reason: "test".to_string(),
             granted_at: Utc.with_ymd_and_hms(2026, 10, 30, 0, 0, 0).unwrap(),
-            granted_by: "operator-erik".to_string(),
+            granted_by: "operator-lead".to_string(),
             revoked: None,
         }
     }
@@ -1241,7 +1241,7 @@ mod tests {
         );
         grant.revoked = Some(Revocation {
             at: Utc::now(),
-            by: "operator-erik".to_string(),
+            by: "operator-lead".to_string(),
             reason: "done".to_string(),
         });
         let grants = GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(),
@@ -1261,7 +1261,7 @@ mod tests {
             required: vec!["integration".to_string(), "deployed".to_string()],
             grant: "grant-x".to_string(),
             managed_at: Utc::now(),
-            managed_by: "operator-erik".to_string(),
+            managed_by: "operator-lead".to_string(),
             target: None,
             submission: None,
             acceptances: Vec::new(),
@@ -1592,13 +1592,13 @@ mod tests {
 
     fn board_intent(action: &str, grants_after: GrantFile) -> Intent {
         let started_at = Utc.with_ymd_and_hms(2026, 10, 30, 22, 29, 42).unwrap();
-        let txn = transaction_id(BOARD_SCOPE, action, &started_at, "operator-erik");
+        let txn = transaction_id(BOARD_SCOPE, action, &started_at, "operator-lead");
         Intent {
             txn: txn.clone(),
             issue_id: BOARD_SCOPE.to_string(),
             action: action.to_string(),
             started_at,
-            actor: "operator-erik".to_string(),
+            actor: "operator-lead".to_string(),
             actor_proof: "sha256:operator".to_string(),
             record_after: None,
             grants_after: Some(grants_after),
@@ -1608,7 +1608,7 @@ mod tests {
                 at: started_at,
                 action: action.to_string(),
                 issue_id: BOARD_SCOPE.to_string(),
-                actor: "operator-erik".to_string(),
+                actor: "operator-lead".to_string(),
                 authority: "operator".to_string(),
                 attempt: None,
                 reason: Some("fixture".to_string()),
@@ -1679,7 +1679,7 @@ mod tests {
         let mut revoked = live.clone();
         revoked.revoked = Some(Revocation {
             at: Utc.with_ymd_and_hms(2026, 10, 30, 22, 30, 0).unwrap(),
-            by: "operator-erik".to_string(),
+            by: "operator-lead".to_string(),
             reason: "rotate".to_string(),
         });
         let intent = board_intent("revoke", GrantFile { authority_id: None, operations: BTreeMap::new(), appointments: BTreeMap::new(), version: 1, grants: vec![revoked] });

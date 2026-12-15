@@ -19,7 +19,7 @@ use manna_core::federation::{self, MannaUri, Relation, RelationKind};
 use manna_core::host::{self, HostSession};
 use manna_core::id::generate_unique_id;
 use manna_core::issue::{
-    dream_claim_refusal, is_default_type, Issue, IssueStatus, IssueType, SessionIdentity,
+    dream_claim_refusal_for, is_default_type, Issue, IssueStatus, IssueType, SessionIdentity,
     DREAM_INERT_MARKER,
 };
 use manna_core::liveness::{
@@ -39,13 +39,15 @@ use manna_core::steward;
 use manna_core::store::MannaStore;
 use manna_core::track::{is_paired, pairable, track_children, track_close_refusal, TrackChildren};
 use manna_core::workflow::{
-    adopt_handoff, attach_handoff, canonical_handoff_path, create_paired_issue,
-    delete_paired_issue, detach_handoff, ensure_steward_catalog_visible, find_orphan_handoffs, handoff_manna_id, handoff_order_ids,
-    handoff_presentation_drift, initialize_workflow, load_workflow_for_board, migrate_legacy_board,
-    rebind_handoff_metadata, recover_legacy_migration, recover_pair_transactions,
-    regenerate_handoff, runtime_session_identity, runtime_session_label, seal_handoff,
-    set_handoff_priority, sync_handoff_presentation, untracked_durable_paths, validate_handoff,
-    validate_scaffold, HandoffSyncResult, WorkflowConfig, HANDOFF_DIR,
+    adopt_handoff, attach_handoff, board_is_git_tracked, canonical_handoff_path,
+    create_paired_issue, delete_paired_issue, detach_handoff, ensure_steward_catalog_visible,
+    find_orphan_handoffs, handoff_manna_id, handoff_order_ids, handoff_presentation_drift,
+    initialize_workflow, initialize_workflow_with_tracking, load_workflow_for_board,
+    migrate_legacy_board, rebind_handoff_metadata, recover_legacy_migration,
+    recover_pair_transactions, regenerate_handoff, resolve_operator_name, runtime_session_identity,
+    runtime_session_label, seal_handoff, set_handoff_priority, sync_handoff_presentation,
+    tracked_local_only_paths, untracked_durable_paths, validate_handoff, validate_scaffold,
+    GitTrackMode, HandoffSyncResult, WorkflowConfig, HANDOFF_DIR,
 };
 
 /// Exit codes
@@ -67,8 +69,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Initialize .manna/ plus the tracked .handoff/ workflow
-    Init,
+    /// Initialize .manna/ plus the .handoff/ workflow (Git-tracked on private repos, local-only on public repos)
+    Init {
+        /// Git tracking mode for .manna/ and .handoff/ (auto, true, or false)
+        #[arg(long = "git-tracked", value_name = "MODE", default_value = "auto")]
+        git_tracked: String,
+    },
 
     /// Admit a legacy board into the enforced handoff workflow
     Migrate,
@@ -776,6 +782,7 @@ struct InitData {
     workflow_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     handoff_path: Option<String>,
+    git_tracked: bool,
     gitignore_updated: bool,
     recovered_transactions: usize,
     upgraded_items: usize,
@@ -931,8 +938,9 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
         (Some(id), Some(token)) => {
             return SessionIdentity::from_token(&id, &token)
                 .and_then(|identity| {
-                    let identity = if std::env::var("MANNA_OPERATOR").as_deref()
-                        == Ok(manna_core::gui_operator::REQUEST)
+                    let identity = if manna_core::gui_operator::is_request(
+                        std::env::var("MANNA_OPERATOR").ok().as_deref(),
+                    )
                     {
                         host::verify_gui_operator_origin(host_session())?;
                         manna_core::gui_operator::authenticate(&identity)?;
@@ -963,10 +971,10 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
         }
         (None, None) => {}
     }
-    if std::env::var("MANNA_OPERATOR").as_deref() == Ok(manna_core::gui_operator::REQUEST) {
+    if manna_core::gui_operator::is_request(std::env::var("MANNA_OPERATOR").ok().as_deref()) {
         return Err(IdentityRefusal::new(
             "invalid-pin", None,
-            "GUI operator authority requires Holy's complete private identity pin",
+            "GUI operator authority requires a complete private host identity pin",
         ));
     }
 
@@ -1486,7 +1494,11 @@ fn board_root() -> PathBuf {
     }
 }
 
-fn cmd_init() -> ! {
+fn cmd_init(git_tracked: String) -> ! {
+    let track_mode = match git_tracked.parse::<GitTrackMode>() {
+        Ok(mode) => mode,
+        Err(error) => output_error(&error, EXIT_USER_ERROR),
+    };
     let root = board_root()
         .canonicalize()
         .unwrap_or_else(|error| handle_manna_error(error.into()));
@@ -1503,7 +1515,7 @@ fn cmd_init() -> ! {
         );
     }
     let store = MannaStore::new(Path::new("."));
-    let workflow = match initialize_workflow(Path::new("."), &store) {
+    let workflow = match initialize_workflow_with_tracking(Path::new("."), &store, track_mode) {
         Ok(initialized) => initialized,
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     };
@@ -1512,6 +1524,10 @@ fn cmd_init() -> ! {
         Ok(initialized) => initialized,
         Err(error) => handle_manna_error(error),
     };
+    let resolved_tracked = workflow.as_ref().map_or_else(
+        || board_is_git_tracked(Path::new(".")).unwrap_or(true),
+        |state| state.git_tracked,
+    );
 
     output_success(InitData {
         initialized: true,
@@ -1523,6 +1539,7 @@ fn cmd_init() -> ! {
         },
         workflow_version: workflow.as_ref().map(|state| state.config.version),
         handoff_path: workflow.as_ref().map(|_| HANDOFF_DIR.to_string()),
+        git_tracked: resolved_tracked,
         gitignore_updated: workflow
             .as_ref()
             .is_some_and(|state| state.gitignore_updated),
@@ -1863,10 +1880,15 @@ fn cmd_claim(id: String) -> ! {
     // common failure, and its answer names the right board.
     let issue = find_issue(&issues, &id);
 
+    let operator_name = resolve_operator_name(Some(&board_root()));
+
     // Dreams are visible but inert: refuse before the store is ever touched,
     // and exit 2 so an orchestrator reads "escalate", not "retry differently".
     if issue.issue_type == IssueType::Dream {
-        output_error(&dream_claim_refusal(&issue.id), EXIT_NEEDS_AUTHORIZATION);
+        output_error(
+            &dream_claim_refusal_for(&issue.id, &operator_name),
+            EXIT_NEEDS_AUTHORIZATION,
+        );
     }
     // A track is claimable only once it carries a dispatch work order; a
     // container track is organization, not an assignment. Same exit 2, same
@@ -1882,7 +1904,7 @@ fn cmd_claim(id: String) -> ! {
 
     let claimed = match store.claim_issue_checked(&id, &session, |current, current_board| {
         if current.issue_type == IssueType::Dream {
-            return Err(dream_claim_refusal(&current.id));
+            return Err(dream_claim_refusal_for(&current.id, &operator_name));
         }
         let current_workflow = load_workflow_for_board(&board_root(), current_board)?;
         if let Some(config) = current_workflow.as_ref() {
@@ -2994,14 +3016,17 @@ fn context_line(issue: &Issue) -> String {
 /// The conversion instruction, printed once wherever dreams are rendered: the
 /// per-row marker stays short, so the command is spelled out per section
 /// instead of per line.
-const DREAMS_SECTION_NOTE: &str =
-    "Dreams are parked sparks, not work. `claim` refuses them; Erik converts one \
-     with `agent-do manna update <id> --type item` before any agent builds it.\n";
+fn dreams_section_note(operator: &str) -> String {
+    format!(
+        "Dreams are parked sparks, not work. `claim` refuses them; {operator} converts one \
+with `agent-do manna update <id> --type item` before any agent builds it.\n"
+    )
+}
 
 /// Build the context blob. Boards with track rows render a track tree
 /// (per-track sections, then Untracked, then Dreams); boards with zero
 /// tracks keep the v1 by-status render byte for byte.
-fn build_context(issues: &[Issue]) -> String {
+fn build_context_for(issues: &[Issue], operator: &str) -> String {
     let mut context = String::new();
     context.push_str("# Manna Context\n\n");
 
@@ -3050,7 +3075,7 @@ fn build_context(issues: &[Issue]) -> String {
             .collect();
         if !dreams.is_empty() {
             context.push_str("## Dreams\n");
-            context.push_str(DREAMS_SECTION_NOTE);
+            context.push_str(&dreams_section_note(operator));
             for dream in &dreams {
                 context.push_str(&context_line(dream));
             }
@@ -3101,14 +3126,20 @@ fn build_context(issues: &[Issue]) -> String {
         .any(|i| i.issue_type == IssueType::Dream);
     if renders_dream {
         context.push('\n');
-        context.push_str(DREAMS_SECTION_NOTE);
+        context.push_str(&dreams_section_note(operator));
     }
 
     context
 }
 
+#[cfg(test)]
+fn build_context(issues: &[Issue]) -> String {
+    build_context_for(issues, &resolve_operator_name(None))
+}
+
 fn cmd_context(max_tokens: usize, json: bool) -> ! {
-    let store = MannaStore::new(&board_root());
+    let root = board_root();
+    let store = MannaStore::new(&root);
 
     if !store.is_initialized() {
         output_error(
@@ -3123,7 +3154,8 @@ fn cmd_context(max_tokens: usize, json: bool) -> ! {
         Err(err) => handle_manna_error(err),
     };
 
-    let mut context = build_context(&issues);
+    let operator = resolve_operator_name(Some(&root));
+    let mut context = build_context_for(&issues, &operator);
 
     // Truncate if needed (rough estimate: 1 token ≈ 4 chars)
     let max_chars = max_tokens * 4;
@@ -3272,15 +3304,38 @@ fn cmd_lint(json: bool) -> ! {
                 detail: finding.detail,
             }),
     );
-    match untracked_durable_paths(&board_root()) {
-        Ok(paths) => findings.extend(paths.into_iter().map(|path| LintFinding {
-            issue_id: "board".to_string(),
-            rule: "workflow_tracking".to_string(),
-            detail: format!(
-                "durable workflow file {} is not tracked by Git (git-tracked: no)",
-                path.display()
-            ),
-        })),
+    match board_is_git_tracked(&board_root()) {
+        Ok(true) => match untracked_durable_paths(&board_root()) {
+            Ok(paths) => findings.extend(paths.into_iter().map(|path| LintFinding {
+                issue_id: "board".to_string(),
+                rule: "workflow_tracking".to_string(),
+                detail: format!(
+                    "durable workflow file {} is not tracked by Git (git-tracked: no)",
+                    path.display()
+                ),
+            })),
+            Err(error) => findings.push(LintFinding {
+                issue_id: "board".to_string(),
+                rule: "workflow_tracking".to_string(),
+                detail: format!("cannot verify durable board tracking: {}", error),
+            }),
+        },
+        Ok(false) => match tracked_local_only_paths(&board_root()) {
+            Ok(paths) => findings.extend(paths.into_iter().map(|path| LintFinding {
+                issue_id: "board".to_string(),
+                rule: "workflow_tracking".to_string(),
+                detail: format!(
+                    "local-only workflow file {} is tracked or staged in Git on an untracked board (git_tracked: false); run `git rm --cached -- {}`",
+                    path.display(),
+                    path.display()
+                ),
+            })),
+            Err(error) => findings.push(LintFinding {
+                issue_id: "board".to_string(),
+                rule: "workflow_tracking".to_string(),
+                detail: format!("cannot verify local-only board tracking: {}", error),
+            }),
+        },
         Err(error) => findings.push(LintFinding {
             issue_id: "board".to_string(),
             rule: "workflow_tracking".to_string(),
@@ -4427,6 +4482,22 @@ fn cmd_reconcile(
             }),
     );
 
+    // 6b. local-only public board tracking guard (warns if board files are staged/tracked in Git)
+    if let Ok(false) = board_is_git_tracked(&board_root()) {
+        if let Ok(paths) = tracked_local_only_paths(&board_root()) {
+            findings.extend(paths.into_iter().map(|path| Finding {
+                kind: FindingKind::WorkflowTracking,
+                issue_id: None,
+                detail: format!(
+                    "local-only workflow file {} is tracked or staged in Git on an untracked board (git_tracked: false)",
+                    path.display()
+                ),
+                evidence: Some(path.display().to_string()),
+                proposed_fix: Some(format!("git rm --cached -- {}", path.display())),
+            }));
+        }
+    }
+
     // 7. doc_reference
     findings.extend(check_doc_references(&issues));
 
@@ -4535,7 +4606,7 @@ fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Init => cmd_init(),
+        Commands::Init { git_tracked } => cmd_init(git_tracked),
         Commands::Migrate => cmd_migrate(),
         Commands::Status => cmd_status(),
         Commands::State {
@@ -4760,7 +4831,7 @@ mod tests {
         // Model the expensive .dev shape: a large DerivedData subtree with
         // many small artifacts plus document-looking build metadata. Pruning
         // the root must make every descendant irrelevant to doc_reference.
-        let products = dev.join("DerivedData-Holy").join("Build").join("Products");
+        let products = dev.join("DerivedData-App").join("Build").join("Products");
         std::fs::create_dir_all(&products).unwrap();
         for index in 0..256 {
             std::fs::write(
@@ -5265,6 +5336,7 @@ mod tests {
                 workflow: "strict".to_string(),
                 workflow_version: Some(2),
                 handoff_path: Some(".handoff".to_string()),
+                git_tracked: true,
                 gitignore_updated: false,
                 recovered_transactions: 0,
                 upgraded_items: 0,
@@ -5621,7 +5693,7 @@ mod tests {
         let project = TempDir::new().unwrap();
         std::fs::create_dir(project.path().join(HANDOFF_DIR)).unwrap();
         let generated_roots = [
-            project.path().join(".dev/DerivedData-Holy/Build"),
+            project.path().join(".dev/DerivedData-App/Build"),
             project.path().join(".dev/toolchains/swift"),
             project.path().join(".dev/worktrees/install-lane"),
         ];
@@ -5785,8 +5857,8 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap();
         let saved = ["USER", "LOGNAME"].map(|name| (name, std::env::var(name).ok()));
         std::env::set_var("USER", "  ");
-        std::env::set_var("LOGNAME", "erik");
-        assert_eq!(operator_user().as_deref(), Some("erik"));
+        std::env::set_var("LOGNAME", "operator-two");
+        assert_eq!(operator_user().as_deref(), Some("operator-two"));
         std::env::set_var("USER", "operator-one");
         assert_eq!(operator_user().as_deref(), Some("operator-one"));
         for (name, value) in saved {

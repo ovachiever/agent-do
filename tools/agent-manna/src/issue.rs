@@ -14,7 +14,7 @@ pub struct SessionIdentity {
     id: String,
     token_hash: String,
     /// The human at the keyboard, derived only when no agent runtime pinned an
-    /// identity and stdin is a terminal, or the authenticated Holy GUI path
+    /// identity and stdin is a terminal, or the authenticated host GUI path
     /// passes its independent process and credential checks. The operator is
     /// the estate's root:
     /// `require_owner` never refuses it. Nothing on the board stores this
@@ -154,17 +154,46 @@ pub struct LegacyMigrationAnnotation {
 /// safe, so an agent reads the idea and its un-actionable status at once.
 pub const DREAM_INERT_MARKER: &str = "[DREAM: not claimable, needs conversion]";
 
-/// The refusal text for claiming a dream.
+/// Default operator label when neither `MANNA_OPERATOR_NAME` nor `.manna/board.yaml`
+/// `operator` configures a named human owner.
+pub const DEFAULT_OPERATOR_NAME: &str = "the board operator";
+
+/// Resolve the configured operator label from `MANNA_OPERATOR_NAME`, falling
+/// back to [`DEFAULT_OPERATOR_NAME`]. Board-aware callers resolve `board.yaml`
+/// `operator` via `workflow::resolve_operator_name`.
+pub fn operator_name_from_env() -> Option<String> {
+    std::env::var("MANNA_OPERATOR_NAME")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// The refusal text for claiming a dream, parameterized by operator label.
 ///
 /// A dream is a parked spark, not work. Conversion (`update --type item`) is
-/// the authorization act, and Erik is the one who performs it; refusing here,
+/// the authorization act performed by the board operator; refusing here,
 /// rather than hiding the row, is what keeps an agent from building it unasked.
-pub fn dream_claim_refusal(id: &str) -> String {
+pub fn dream_claim_refusal_for(id: &str, operator: &str) -> String {
+    let operator = {
+        let trimmed = operator.trim();
+        if trimmed.is_empty() {
+            DEFAULT_OPERATOR_NAME
+        } else {
+            trimmed
+        }
+    };
     format!(
         "{id} is a dream, not claimable work: nothing was written. \
-         A dream is a parked spark and becomes work only when Erik converts it. \
+         A dream is a parked spark and becomes work only when {operator} converts it. \
          Authorize with: agent-do manna update {id} --type item"
     )
+}
+
+/// The refusal text for claiming a dream using environment or default operator label.
+pub fn dream_claim_refusal(id: &str) -> String {
+    let operator =
+        operator_name_from_env().unwrap_or_else(|| DEFAULT_OPERATOR_NAME.to_string());
+    dream_claim_refusal_for(id, &operator)
 }
 
 /// An issue in Manna.
@@ -844,7 +873,7 @@ mod tests {
     fn test_claim_rejects_operator_over_foreign_claim_but_allows_own_idempotent_claim() {
         let mut issue = Issue::new("mn-abc123".to_string(), "Test".to_string()).unwrap();
         let worker = session("ses_worker");
-        let operator = session("operator-erik").into_operator();
+        let operator = session("operator-lead").into_operator();
         issue.claim(&worker).unwrap();
         let before = issue.clone();
 
@@ -1168,11 +1197,14 @@ mod tests {
 
     #[test]
     fn test_dream_refusal_names_id_and_conversion() {
-        let message = dream_claim_refusal("mn-abc123");
+        let message = dream_claim_refusal_for("mn-abc123", DEFAULT_OPERATOR_NAME);
         assert!(message.contains("mn-abc123"));
         assert!(message.contains("not claimable work"));
         assert!(message.contains("agent-do manna update mn-abc123 --type item"));
-        assert!(message.contains("Erik"));
+        assert!(message.contains("the board operator"));
+
+        let custom = dream_claim_refusal_for("mn-abc123", "Jordan");
+        assert!(custom.contains("only when Jordan converts it"));
     }
 
     #[test]
@@ -1211,11 +1243,11 @@ mod tests {
     fn operator_identity_bypasses_require_owner() {
         let mut issue = Issue::new("mn-op0001".to_string(), "Owned elsewhere".to_string()).unwrap();
         issue.claim(&session("ses_builder")).unwrap();
-        let operator = session("operator-erik").into_operator();
+        let operator = session("operator-lead").into_operator();
         assert!(operator.is_operator());
         assert!(issue.require_owner(&operator).is_ok());
         // A pinned label that merely spells "operator-…" carries nothing.
-        let pretender = session("operator-erik");
+        let pretender = session("operator-lead");
         assert!(!pretender.is_operator());
         assert!(issue.require_owner(&pretender).is_err());
     }
@@ -1265,7 +1297,7 @@ mod tests {
 
     #[test]
     fn complete_as_operator_closes_any_live_status_and_only_for_operators() {
-        let operator = session("operator-erik").into_operator();
+        let operator = session("operator-lead").into_operator();
         let mut open = Issue::new("mn-op0002".to_string(), "Open".to_string()).unwrap();
         open.complete_as_operator(&operator).unwrap();
         assert_eq!(open.status, IssueStatus::Done);

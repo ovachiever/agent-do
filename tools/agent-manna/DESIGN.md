@@ -255,7 +255,7 @@ These are explicitly **NOT** in v1:
 1. **Minimal** - <5K LOC total (Rust + Bash)
 2. **Git-friendly** - JSONL diffs cleanly
 3. **Agent-first** - YAML output, no colors/spinners
-4. **Robust** - File locking, corruption recovery
+4. **Crash-safe** - File locking, corruption recovery
 5. **Simple** - No database, no async, no config files
 6. **Fast** - <100ms for all operations
 

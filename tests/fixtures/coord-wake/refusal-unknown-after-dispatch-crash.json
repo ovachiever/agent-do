@@ -1,11 +1,11 @@
 {
   "success": false,
-  "error": "session-holyfixturec entered dispatch on wrq-ae6a4e474785 for drp-0d75dc4df7b6 at 2026-11-03T21:16:30Z and its presence is dead: transport may have occurred and no receipt exists, so its outcome is unknown; record `agent-do coord drop wake drp-0d75dc4df7b6 --request wrq-ae6a4e474785 --outcome submitted|failed --evidence <what established it>` before another request; a missing receipt, a reconnect or a timeout is not grounds to submit again",
+  "error": "session-wakefixturec entered dispatch on wrq-ae6a4e474785 for drp-0d75dc4df7b6 at 2026-11-03T21:16:30Z and its presence is dead: transport may have occurred and no receipt exists, so its outcome is unknown; record `agent-do coord drop wake drp-0d75dc4df7b6 --request wrq-ae6a4e474785 --outcome submitted|failed --evidence <what established it>` before another request; a missing receipt, a reconnect or a timeout is not grounds to submit again",
   "code": 2,
   "outstanding": {
     "id": "wrq-ae6a4e474785",
-    "consumer": "session-holyfixturec",
-    "consumer_label": "session-holyfixturec",
+    "consumer": "session-wakefixturec",
+    "consumer_label": "session-wakefixturec",
     "consumer_presence": "dead",
     "requested_at": "2026-11-03T21:16:30Z",
     "age": "2s ago",
@@ -13,7 +13,7 @@
     "waiting": null,
     "dispatch": {
       "at": "2026-11-03T21:16:30Z",
-      "by": "session-holyfixturec",
+      "by": "session-wakefixturec",
       "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty",
       "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
       "recipient": {
@@ -113,8 +113,8 @@
       "demand_id": "drp-0d75dc4df7b6:r1:c3b1196294d8",
       "request": {
         "id": "wrq-ae6a4e474785",
-        "consumer": "session-holyfixturec",
-        "consumer_label": "session-holyfixturec",
+        "consumer": "session-wakefixturec",
+        "consumer_label": "session-wakefixturec",
         "consumer_presence": "dead",
         "requested_at": "2026-11-03T21:16:30Z",
         "age": "2s ago",
@@ -122,7 +122,7 @@
         "waiting": null,
         "dispatch": {
           "at": "2026-11-03T21:16:30Z",
-          "by": "session-holyfixturec",
+          "by": "session-wakefixturec",
           "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty",
           "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
           "recipient": {
@@ -140,7 +140,7 @@
       },
       "lapsed": {
         "request": "wrq-ae6a4e474785",
-        "consumer": "session-holyfixturec",
+        "consumer": "session-wakefixturec",
         "consumer_presence": "dead",
         "reclaimable": false,
         "dispatch_started_at": "2026-11-03T21:16:30Z",

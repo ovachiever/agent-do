@@ -6,8 +6,8 @@
     "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
     "drop_id": "drp-88440f5131eb",
     "revision": 1,
-    "consumer": "session-holyfixturea",
-    "consumer_label": "session-holyfixturea",
+    "consumer": "session-wakefixturea",
+    "consumer_label": "session-wakefixturea",
     "requested_at": "2026-11-03T21:16:23Z",
     "recipient": "session-fixtureworke",
     "after": null,
@@ -20,7 +20,7 @@
       {
         "event": "requested",
         "at": "2026-11-03T21:16:23Z",
-        "by": "session-holyfixturea"
+        "by": "session-wakefixturea"
       }
     ]
   },
@@ -49,7 +49,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],
@@ -129,8 +129,8 @@
       "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
       "request": {
         "id": "wrq-2ace20b071f9",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:23Z",
         "age": "0s ago",

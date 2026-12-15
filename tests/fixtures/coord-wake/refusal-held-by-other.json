@@ -1,11 +1,11 @@
 {
   "success": false,
-  "error": "drp-88440f5131eb is held by session-holyfixturea since 2026-11-03T21:16:23Z (wrq-2ace20b071f9); one live consumer per demand",
+  "error": "drp-88440f5131eb is held by session-wakefixturea since 2026-11-03T21:16:23Z (wrq-2ace20b071f9); one live consumer per demand",
   "code": 2,
   "held_by": {
     "id": "wrq-2ace20b071f9",
-    "consumer": "session-holyfixturea",
-    "consumer_label": "session-holyfixturea",
+    "consumer": "session-wakefixturea",
+    "consumer_label": "session-wakefixturea",
     "consumer_presence": "active",
     "requested_at": "2026-11-03T21:16:23Z",
     "age": "1s ago",
@@ -37,7 +37,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],
@@ -117,8 +117,8 @@
       "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
       "request": {
         "id": "wrq-2ace20b071f9",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:23Z",
         "age": "1s ago",

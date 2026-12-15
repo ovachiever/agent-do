@@ -116,10 +116,10 @@ fn operator_environment_from(present: impl Fn(&str) -> bool) -> Result<(), Strin
     Ok(())
 }
 
-/// A Holy credential alone cannot elevate a shell. The origin must also be
-/// the running GUI, signed Host Controller supervisor, or an authenticated
-/// SSH account carrying its host-local Holy credential. Code is checked
-/// against the kernel, not argv or PATH.
+/// A host actor credential alone cannot elevate a shell. The origin must also
+/// be the running desktop GUI, signed Host Controller supervisor, or an
+/// authenticated SSH account carrying its host-local credential. Code is
+/// checked against the kernel, not argv or PATH.
 pub fn verify_gui_operator_origin(session: &HostSession) -> Result<(), String> {
     operator_environment_guard()?;
     let pid = std::process::id();
@@ -159,9 +159,11 @@ fn gui_operator_origin_from(
             .get(cursor)
             .ok_or("parent is absent from process table")?;
         let requirement = match row.name.as_str() {
-            // Local development builds are ad-hoc signed. The private Holy
+            // Local development builds are ad-hoc signed. The private host
             // credential is required independently; a bundle identifier is
             // not a credential and never suffices on its own.
+            "agent-do-host" => Some("identifier \"com.agent-do.host\" or identifier \"com.agent-do.host.debug\""),
+            "agent-do-host-controller" => Some("identifier \"com.agent-do.host-controller\""),
             "holy-ghostty" => Some("identifier \"org.holyghostty.app\" or identifier \"org.holyghostty.app.debug\""),
             "holy-host-controller-link" => Some("identifier \"org.holyghostty.host-controller\""),
             // macOS sshd rewrites comm with setproctitle. Only the exact
@@ -179,7 +181,7 @@ fn gui_operator_origin_from(
         cursor = row.ppid;
     }
     Err(
-        "GUI operator authority requires a verified Holy GUI, signed Host Controller supervisor, or authenticated Host Link SSH origin"
+        "GUI operator authority requires a verified desktop host GUI, signed Host Controller supervisor, or authenticated Host Link SSH origin"
             .into(),
     )
 }
@@ -919,15 +921,21 @@ impl SystemWitness {
 struct CodeDisplay {
     executable: Option<PathBuf>,
     cdhash: Option<String>,
+    universal_arches: Vec<String>,
 }
 
 /// `target` is a path, or `+<pid>` for the code a running process was
 /// started from as the kernel holds it (codesign(1): "dynamic validation is
 /// performed on that process"; it prints `Format=pid diskrep`).
 #[cfg(target_os = "macos")]
-fn codesign_display(target: &str) -> Result<CodeDisplay, String> {
-    let output = Command::new("/usr/bin/codesign")
-        .args(["-d", "--verbose=4", target])
+fn codesign_display(target: &str, arch: Option<&str>) -> Result<CodeDisplay, String> {
+    let mut cmd = Command::new("/usr/bin/codesign");
+    cmd.args(["-d", "--verbose=4"]);
+    if let Some(arch) = arch {
+        cmd.args(["--arch", arch]);
+    }
+    let output = cmd
+        .arg(target)
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("codesign could not run: {}", error))?;
@@ -943,12 +951,21 @@ fn codesign_display(target: &str) -> Result<CodeDisplay, String> {
     let mut display = CodeDisplay {
         executable: None,
         cdhash: None,
+        universal_arches: Vec::new(),
     };
     for line in text.lines() {
         if let Some(value) = line.strip_prefix("Executable=") {
             display.executable = Some(PathBuf::from(value));
         } else if let Some(value) = line.strip_prefix("CDHash=") {
             display.cdhash = Some(value.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Format=Mach-O universal (") {
+            if let Some(inner) = rest.strip_suffix(')') {
+                display.universal_arches = inner
+                    .split_whitespace()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
         }
     }
     Ok(display)
@@ -960,11 +977,12 @@ fn codesign_display(target: &str) -> Result<CodeDisplay, String> {
 /// kernel's record of the running code gives its executable and code
 /// directory hash; the file at that path must satisfy the requirement (a
 /// requirement anchored at Apple's root cannot be met by a signature someone
-/// made up); and that file's hash must be the hash the process is running,
-/// so a file swapped in after the process started proves nothing.
+/// made up); and that file's hash (or matching universal Mach-O slice hash)
+/// must be the hash the process is running, so a file swapped in after the
+/// process started proves nothing.
 #[cfg(target_os = "macos")]
 fn verify_running_code(pid: u32, requirement: &str) -> Result<(), String> {
-    let running = codesign_display(&format!("+{}", pid))?;
+    let running = codesign_display(&format!("+{}", pid), None)?;
     let executable = running
         .executable
         .ok_or_else(|| format!("codesign named no executable for pid {}", pid))?;
@@ -986,8 +1004,29 @@ fn verify_running_code(pid: u32, requirement: &str) -> Result<(), String> {
             String::from_utf8_lossy(&verified.stderr).trim()
         ));
     }
-    let on_disk = codesign_display(&executable.to_string_lossy())?.cdhash;
-    if on_disk.as_deref() != Some(running_hash.as_str()) {
+    let exec_str = executable.to_string_lossy();
+    let on_disk = codesign_display(&exec_str, None)?;
+    let mut hash_matches = on_disk.cdhash.as_deref() == Some(running_hash.as_str());
+    if !hash_matches {
+        for arch in &on_disk.universal_arches {
+            if let Ok(slice) = codesign_display(&exec_str, Some(arch)) {
+                if slice.cdhash.as_deref() == Some(running_hash.as_str()) {
+                    let slice_verified = Command::new("/usr/bin/codesign")
+                        .args(["--verify", "--arch", arch])
+                        .arg(format!("-R={}", requirement))
+                        .arg(&executable)
+                        .stdin(Stdio::null())
+                        .output()
+                        .map_err(|error| format!("codesign could not run: {}", error))?;
+                    if slice_verified.status.success() {
+                        hash_matches = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !hash_matches {
         return Err(format!(
             "pid {} is not running the code now at {}",
             pid,
@@ -1761,10 +1800,10 @@ mod tests {
     #[test]
     fn gui_operator_accepts_sshd_titles_only_after_apple_verification() {
         for origin in [
-            "sshd-session: erik@notty",
-            "sshd-session: erik@ttys015,ttys016",
-            "sshd-session: erik [priv]",
-            "sshd: erik@notty",
+            "sshd-session: operator@notty",
+            "sshd-session: operator@ttys015,ttys016",
+            "sshd-session: operator [priv]",
+            "sshd: operator@notty",
         ] {
             let table = gui_table(origin, "launchd");
             assert_eq!(table.get(20).unwrap().name, origin);
@@ -1798,9 +1837,9 @@ mod tests {
             "sshd-session-evil",
             "sshd-sessionfake",
             "sshdfake",
-            "sshd-session:erik@notty",
-            "sshd:erik@notty",
-            "sshd-session-helper: erik@notty",
+            "sshd-session:operator@notty",
+            "sshd:operator@notty",
+            "sshd-session-helper: operator@notty",
         ] {
             let table = gui_table(origin, "launchd");
             assert!(
@@ -1816,7 +1855,7 @@ mod tests {
     #[test]
     fn gui_operator_rejects_agents_beneath_sshd_titles_before_verification() {
         for runtime in ["agy", "claude", "codex", "opencode"] {
-            let table = gui_table(runtime, "sshd-session: erik@notty");
+            let table = gui_table(runtime, "sshd-session: operator@notty");
             let refusal = operator_ancestry_guard(&table, 30).unwrap_err();
             assert!(refusal.contains(runtime_for_executable(runtime).unwrap()));
             assert_eq!(

@@ -9,6 +9,42 @@ set -euo pipefail
 # ============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Individual cases supply runtime identities explicitly. Clear outer agent
+# harness variables and detach from any outer host-bound runtime process tree
+# (e.g. agy) so kernel process-ancestry checks see only the test harness.
+unset CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID CLAUDE_THREAD_ID CLAUDE_AGENT_ID CLAUDECODE
+unset CODEX_THREAD_ID CODEX_SESSION_ID CODEX_SANDBOX
+unset ANTIGRAVITY_CONVERSATION_ID AGY_SESSION_ID OPENCODE_SESSION_ID OPENCODE OPENCODE_CLIENT
+
+if [[ "${MANNA_INTEGRATION_ORPHANED:-}" != "1" ]] && command -v python3 >/dev/null 2>&1; then
+    exec python3 - "$0" "$@" <<'PY'
+import os, subprocess, sys, tempfile
+
+script = os.path.abspath(sys.argv[1])
+args = sys.argv[2:]
+with tempfile.TemporaryDirectory() as tmp:
+    fifo = os.path.join(tmp, "rc.fifo")
+    os.mkfifo(fifo)
+    pid = os.fork()
+    if pid == 0:
+        os.setsid()
+        gpid = os.fork()
+        if gpid > 0:
+            os._exit(0)
+        env = dict(os.environ)
+        env["MANNA_INTEGRATION_ORPHANED"] = "1"
+        rc = subprocess.call(["bash", script, *args], env=env)
+        with open(fifo, "w", encoding="utf-8") as fh:
+            fh.write(f"{rc}\n")
+        os._exit(rc)
+    os.waitpid(pid, 0)
+    with open(fifo, "r", encoding="utf-8") as fh:
+        line = fh.read().strip()
+    raise SystemExit(int(line) if line else 1)
+PY
+fi
+
 MANNA="$SCRIPT_DIR/../agent-manna"
 TEST_DIR=$(mktemp -d)
 PASSED=0
@@ -17,9 +53,6 @@ export AGENT_DO_HOME="$TEST_DIR/.agent-do-home"
 # `manna sync` runs the steward intake (a model call) when the catalog is
 # stale. These cases exercise board mechanics, never a provider.
 export AGENT_DO_MANNA_AI=0
-# Individual cases supply runtime identities explicitly. Do not let Claude
-# Code's native Bash export turn no-identity cases into authenticated callers.
-unset CLAUDE_CODE_SESSION_ID OPENCODE_SESSION_ID OPENCODE OPENCODE_CLIENT
 
 # Build the Rust binary so this test validates the current source tree.
 if ! cargo build --release --quiet --manifest-path "$SCRIPT_DIR/../Cargo.toml"; then
@@ -94,6 +127,7 @@ check_exit() {
 check_item_completion() {
     local path="$1"
     local id="$2"
+    local expected_operator="${3:-the board operator}"
     local completion
     completion=$(sed -n '/^## Completion$/,$p' "$path")
     check_yaml "$completion" "Verified means this file's verification steps passed and the trailer commit exists." "item completion defines verified"
@@ -101,7 +135,7 @@ check_item_completion() {
     check_yaml "$completion" "Once verified, the claim-holder runs \`agent-do manna done $id\`" "item completion names the claimant's close"
     check_yaml "$completion" "never waiting for human acceptance" "item completion does not park live work for acceptance"
     check_yaml "$completion" "Managed items follow their required submission and acceptance gates instead." "item completion preserves managed acceptance"
-    check_yaml "$completion" "own item (\`field check: ...\`, owner Erik)" "item completion separates human field checks"
+    check_yaml "$completion" "own item (\`field check: ...\`, owner $expected_operator)" "item completion separates human field checks"
     check_yaml "$completion" "close this build item on its verification receipts and trailer commit" "field checks do not hold the build item open"
     check_yaml "$completion" "Never reopen a closed item. A failed field check is a new item citing \`$id\`." "failed field checks create linked new work"
 }
@@ -1797,7 +1831,11 @@ output=$("$MANNA" dream "A parked spark" 2>&1) || true
 G_DREAM=$(extract_id "$output")
 
 # The refusal must not touch the board: hash the file on both sides.
-if command -v md5 &>/dev/null; then
+if command -v shasum &>/dev/null; then
+    hash_cmd() { shasum -a 256 "$1" | awk '{print $1}'; }
+elif [[ -x /sbin/md5 ]]; then
+    hash_cmd() { /sbin/md5 -q "$1"; }
+elif command -v md5 &>/dev/null; then
     hash_cmd() { md5 -q "$1"; }
 else
     hash_cmd() { md5sum "$1" | awk '{print $1}'; }
@@ -1812,7 +1850,9 @@ check_yaml "$output" "success: false" "claim on a dream refuses"
 check_yaml "$output" "$G_DREAM" "refusal names the dream id"
 check_yaml "$output" "not claimable work" "refusal says a dream is not claimable work"
 check_yaml "$output" "update $G_DREAM --type item" "refusal gives the exact conversion command"
-check_yaml "$output" "Erik" "refusal names who authorizes"
+check_yaml "$output" "the board operator" "refusal names default operator who authorizes"
+custom_refusal=$(MANNA_OPERATOR_NAME="Jordan" "$MANNA" claim "$G_DREAM" 2>&1) || true
+check_yaml "$custom_refusal" "Jordan" "refusal honors MANNA_OPERATOR_NAME override"
 if [[ "$before_hash" == "$after_hash" ]]; then
     pass "refused claim wrote nothing (board byte-identical)"
 else
@@ -3374,7 +3414,7 @@ check_yaml "$(echo "$STATE" | tjson "[r['children']['next'] for r in d['all'] if
 check_yaml "$(echo "$STATE" | tjson "[r['kind'] for r in d['all'] if r['id']=='$TR'][0]")" "track" "the row stays a track: containers are preserved"
 check_yaml "$(echo "$STATE" | tjson "d['tracks'][0]['id']")" "$TR" "the track still groups its items"
 check_yaml "$(echo "$STATE" | tjson "sorted(r['id'] for r in d['tracks'][0]['items'])")" "$(python3 -c "print(sorted(['$A','$B','$C','$D']))")" "track grouping lists exactly its items"
-# The same three fields Holy's worker dispatch reads before it launches.
+# The same three fields a native wave dispatcher reads before launching.
 check_yaml "$(echo "$STATE" | tjson "[(bool(r['prompt']), bool(r['handoff_digest']), r['handoff_exists']) for r in d['all'] if r['id']=='$TR'][0]")" "(True, True, True)" "dispatch fields (prompt, handoff_digest, handoff_exists) are complete for the track"
 
 # ----------------------------------------------------------------------------
@@ -3731,6 +3771,47 @@ fi
 
 cd "$TEST_DIR"
 rm -rf "$TRACK_DIR"
+
+# ============================================================================
+# Public vs Private Repo Tracking Mode & Custom Operator Label
+# ============================================================================
+echo ""
+echo "Test P1: public local-only tracking mode (--git-tracked false & auto public visibility)"
+PUB_DIR=$(mktemp -d)
+cd "$PUB_DIR"
+git init -q
+git config user.email "test@example.com"
+git config user.name "Test"
+output=$(MANNA_GITHUB_REPO_VISIBILITY=public "$MANNA" init 2>&1) || true
+check_yaml "$output" "git_tracked: false" "public repo visibility auto-selects git_tracked: false"
+check_yaml "$(cat .manna/board.yaml)" "git_tracked: false" "board.yaml records git_tracked: false"
+pub_ignore_exit=0
+git check-ignore --quiet -- .manna/board.yaml || pub_ignore_exit=$?
+check_exit 0 "$pub_ignore_exit" ".manna/board.yaml is gitignored on public board"
+pub_handoff_ignore=0
+git check-ignore --quiet -- .handoff/README.md || pub_handoff_ignore=$?
+check_exit 0 "$pub_handoff_ignore" ".handoff/README.md is gitignored on public board"
+
+output=$(MANNA_OPERATOR_NAME="Jordan" "$MANNA" create "Public repo feature" 2>&1) || true
+check_yaml "$output" "success: true" "create works natively on gitignored public board"
+PUB_ID=$(extract_id "$output")
+check_item_completion ".handoff/$PUB_ID-public-repo-feature.md" "$PUB_ID" "Jordan"
+"$MANNA" sync >/dev/null 2>&1
+pub_lint_exit=0
+output=$("$MANNA" lint 2>&1) || pub_lint_exit=$?
+check_exit 0 "$pub_lint_exit" "manna lint emits zero false workflow_tracking errors on clean public board"
+pub_rec_exit=0
+output=$("$MANNA" reconcile --json 2>&1) || pub_rec_exit=$?
+check_exit 0 "$pub_rec_exit" "manna reconcile exits 0 on clean public board"
+
+git add -f .manna/issues.jsonl
+pub_staged_lint=0
+output=$("$MANNA" lint 2>&1) || pub_staged_lint=$?
+check_exit 1 "$pub_staged_lint" "manna lint catches accidentally staged board file on public board"
+check_yaml "$output" "workflow_tracking" "public board staging warning uses workflow_tracking rule"
+git rm --cached -q .manna/issues.jsonl
+cd "$TEST_DIR"
+rm -rf "$PUB_DIR"
 
 # ============================================================================
 # Summary

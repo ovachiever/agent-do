@@ -5,7 +5,7 @@
   "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
   "observed_at": "2026-11-03T21:16:22Z",
   "consumer": {
-    "agent_id": "session-holyfixturea",
+    "agent_id": "session-wakefixturea",
     "presence": "active"
   },
   "demands": [
@@ -31,7 +31,7 @@
             "local build and test"
           ],
           "attempt": null,
-          "authorized_by": "Erik, 2026-11-03, via Claude",
+          "authorized_by": "Board Operator, 2026-11-03, via Claude",
           "excludes": [
             "applying it to staging or production"
           ],

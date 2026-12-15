@@ -34,7 +34,6 @@ tools/streamdeck/
 
 # ZPC memory (local, git-ignored)
 .zpc/
-!.zpc/team/
 
 # Session handoff docs (local, git-ignored)
 .handoff/
@@ -45,26 +44,8 @@ tools/streamdeck/
 # Probe debris: a verb that mistakes a flag for an output path
 --json
 
-# Manna drift advisory (per-machine SessionEnd output, not repo truth)
-.manna/drift.yaml
+# Manna board state (local-only on public repos; tracked on private repos)
+.manna/
 
 # Tool-local test boards never ship
 tools/agent-manna/.manna/
-.manna/board.lock
-
-# agent-do workflow: .manna and .handoff are durable state
-!.manna/
-.manna/*
-!.manna/issues.jsonl
-!.manna/sessions.jsonl
-!.manna/board.yaml
-!.manna/workflow.yaml
-!.manna/drift.yaml
-.manna/board.lock
-.manna/transactions/
-!.handoff/
-!.handoff/**
-!.manna/handoff-order.yaml
-!.manna/federation.yaml
-!.manna/steward.json
-!.manna/waves.json

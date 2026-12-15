@@ -24,7 +24,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],
@@ -107,8 +107,8 @@
       "demand_id": "drp-88440f5131eb:r2:c3b1196294d8",
       "request": {
         "id": "wrq-7eb55be4ff8a",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:28Z",
         "age": "9s ago",
@@ -117,10 +117,10 @@
         "dispatch": null,
         "outcome": {
           "at": "2026-11-03T21:16:29Z",
-          "by": "session-holyfixturea",
+          "by": "session-wakefixturea",
           "corrects": {
             "at": "2026-11-03T21:16:28Z",
-            "by": "session-holyfixturea",
+            "by": "session-wakefixturea",
             "evidence": "the host link reconnected before the submit reply arrived",
             "state": "unknown"
           },

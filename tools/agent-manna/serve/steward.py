@@ -104,12 +104,11 @@ BROAD_ROOT_SEGMENTS = {
     "tools",
     "macos",
     "macos/Sources",
-    "macos/Sources/HolyGhostty",
     "macos/Tests",
-    "macos/Tests/HolyGhostty",
     "tests",
     "docs",
 }
+BROAD_MACOS_TARGET_RE = re.compile(r"^macos/(?:Sources|Tests)/[^/]+$")
 
 # Balanced route groups belong to the path; surrounding prose brackets do not.
 PATH_SEGMENT = (
@@ -634,7 +633,7 @@ def normalize_path(
         return None
     if cleaned.startswith(".manna") or cleaned.startswith(".handoff"):
         return None
-    if cleaned in BROAD_ROOT_SEGMENTS:
+    if cleaned in BROAD_ROOT_SEGMENTS or BROAD_MACOS_TARGET_RE.match(cleaned):
         return None
     if cleaned in index.files or cleaned in index.dirs:
         return cleaned
@@ -1279,7 +1278,7 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "   - Route adversarial code/spec reviews, security/boundary checks, invariant proofs, and end-to-end test/release-gate verification to `verification`.\n"
         "   - Agents have CLI access to cloud, database, hosting, browser, and identity tools. Use `operator` ONLY when a ticket has zero coding, CLI provisioning, or automated verification work for an agent to perform.\n"
         "   - Choose only from the roles listed above.\n"
-        "2. `display_title`: the title a person scans on a board. Plain words, no leading `[BRACKET]` tags, no ticket ids, no trailing punctuation. Preserve any crisp named product or feature prefix before a colon (such as `Holy Ghost: ...`, `Library: ...`, or `Fresh Lead: ...`) so the ticket keeps the same anchor across every view.\n"
+        "2. `display_title`: the title a person scans on a board. Plain words, no leading `[BRACKET]` tags, no ticket ids, no trailing punctuation. Preserve any crisp named product or feature prefix before a colon (such as `Gateway: ...`, `Library: ...`, or `Fresh Lead: ...`) so the ticket keeps the same anchor across every view.\n"
         "3. `summary`: one plain-English sentence saying what will exist or be true when the ticket is done.\n"
         "4. `work_kind`:\n"
         "   - `build`: one agent changes product code, configuration, or documents to deliver this ticket.\n"

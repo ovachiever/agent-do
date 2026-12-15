@@ -4,7 +4,7 @@
 //! Tickets store authored choices (`actor`, `intent`, `runtime`, `tier` or explicit `model` override,
 //! `level`, `isolation`, `wave_hint`, `rationale`), never machine-resolved tier
 //! models. `~/.agent-do/manna/staffing.yaml` maps `(runtime, tier)` to current
-//! model identifiers at read time so Holy Board and Watchtower pre-select
+//! model identifiers at read time so board and supervisor clients pre-select
 //! per-ticket models and launch waves without hardcoded model rot. Un-annotated
 //! actionable work may receive deterministic, read-only intent recommendations.
 
@@ -27,7 +27,7 @@ fn default_staffing_version() -> u32 {
     STAFFING_VERSION
 }
 
-/// Who performs a dispatched ticket. Watchtower's Launch Wave pre-flight starts
+/// Who performs a dispatched ticket. Wave launch pre-flight starts
 /// unlocked `builder` rows and skips `reviewer` and `operator` rows.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1817,7 +1817,7 @@ runtimes:
         // Operator ticket without worker fields stays human-only.
         let operator = DispatchSpec {
             actor: Some(DispatchActor::Operator),
-            rationale: Some("Erik live feel check".to_string()),
+            rationale: Some("Operator live verification".to_string()),
             ..DispatchSpec::default()
         };
         let resolved_op = policy.resolve(&operator);
@@ -1882,10 +1882,10 @@ intents:
         );
         let mut issue = Issue::new(
             "mn-523f53".into(),
-            "Holy Ghost: prove native control for Codex, Claude and Antigravity".into(),
+            "Supervisor: prove native control for Codex, Claude and Antigravity".into(),
         )
         .unwrap();
-        issue.description = Some("Governing design: HOLY-GHOST-MASTER-PRODUCT-DESIGN.".into());
+        issue.description = Some("Governing design: SUPERVISOR-MASTER-PRODUCT-DESIGN.".into());
 
         // Without a catalog row, substring cue "design:" would pick fast_code_ui.
         assert_eq!(

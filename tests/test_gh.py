@@ -211,11 +211,11 @@ def main() -> int:
 
         sweep_pulls = {
             "ovachiever/agent-do": [
-                rest_pull("agent-do", 3, "christyrrell", "head3"),
+                rest_pull("agent-do", 3, "jordan-acme", "head3"),
                 rest_pull("agent-do", 4, "ovachiever", "head4"),
-                rest_pull("agent-do", 6, "christyrrell", "head6"),
-                rest_pull("agent-do", 7, "christyrrell", "head7"),
-                rest_pull("agent-do", 8, "christyrrell", "head8"),
+                rest_pull("agent-do", 6, "taylor-acme", "head6"),
+                rest_pull("agent-do", 7, "jordan-acme", "head7"),
+                rest_pull("agent-do", 8, "jordan-acme", "head8"),
             ],
             "ovachiever/bots": [rest_pull("bots", 2, "dependabot[bot]", "headb2")],
             "acme/widgets": [
@@ -268,7 +268,7 @@ def emit(payload):
     print(json.dumps(payload))
 
 if args[:2] == ["api", "user"]:
-    emit({{"login": "ovachiever", "id": 1, "name": "Erik", "html_url": "https://github.com/ovachiever"}})
+    emit({{"login": "ovachiever", "id": 1, "name": "Operator", "html_url": "https://github.com/ovachiever"}})
 elif args[:3] == ["api", "--paginate", "--slurp"]:
     path = args[3]
     repos_fixture = json.loads({json.dumps(sweep_repos)!r})
@@ -316,9 +316,9 @@ elif args[:2] == ["search", "prs"]:
             "number": 9,
             "title": "PR 9",
             "state": "open",
-            "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/9",
-            "repository": {{"nameWithOwner": "Acme-Intelligence-Division/vms.io"}},
-            "author": {{"login": "christyrrell"}},
+            "url": "https://github.com/acme-cloud/platform-api/pull/9",
+            "repository": {{"nameWithOwner": "acme-cloud/platform-api"}},
+            "author": {{"login": "jordan-acme"}},
             "isDraft": False,
             "updatedAt": "2026-04-29T12:00:00Z",
             "commentsCount": 2,
@@ -340,7 +340,7 @@ elif args[:2] == ["search", "prs"]:
         "state": "open",
         "url": f"https://github.com/ovachiever/agent-do/pull/{{number}}",
         "repository": {{"nameWithOwner": "ovachiever/agent-do"}},
-        "author": {{"login": "christyrrell"}},
+        "author": {{"login": "jordan-acme"}},
         "isDraft": False,
         "updatedAt": "2026-04-29T12:00:00Z",
         "commentsCount": 2,
@@ -355,7 +355,7 @@ elif args[:2] == ["pr", "view"]:
             "title": "PR 9",
             "state": "OPEN",
             "isDraft": False,
-            "author": {{"login": "christyrrell"}},
+            "author": {{"login": "jordan-acme"}},
             "baseRefName": "main",
             "headRefName": "fix/rls",
             "headRefOid": "cafe",
@@ -379,7 +379,7 @@ elif args[:2] == ["pr", "view"]:
         "title": "Escape JSON control chars",
         "state": "OPEN",
         "isDraft": False,
-        "author": {{"login": "christyrrell"}},
+        "author": {{"login": "jordan-acme"}},
         "baseRefName": "main",
         "headRefName": "feat/snapshot-control-char-escaping",
         "headRefOid": "b352",
@@ -614,9 +614,9 @@ else:
                 "gh",
                 "awaiting",
                 "--owner",
-                "Acme-Intelligence-Division",
+                "acme-cloud",
                 "--author",
-                "christyrrell",
+                "jordan-acme",
                 "--json",
             ],
             cwd=ROOT,
@@ -624,7 +624,7 @@ else:
         )
         require(awaiting.returncode == 0, f"awaiting failed: {awaiting.stderr}")
         awaiting_payload = json.loads(awaiting.stdout)
-        require(awaiting_payload["items"][0]["ref"] == "Acme-Intelligence-Division/vms.io#9", f"unexpected awaiting refs: {awaiting_payload}")
+        require(awaiting_payload["items"][0]["ref"] == "acme-cloud/platform-api#9", f"unexpected awaiting refs: {awaiting_payload}")
         require("not_reviewed_by_me" in awaiting_payload["items"][0]["reasons"], f"missing awaiting reason: {awaiting_payload}")
 
         awaiting_replies = run(
@@ -633,9 +633,9 @@ else:
                 "gh",
                 "awaiting",
                 "--owner",
-                "Acme-Intelligence-Division",
+                "acme-cloud",
                 "--author",
-                "christyrrell",
+                "jordan-acme",
                 "--audit",
                 "--replies",
             ],
@@ -643,7 +643,7 @@ else:
             env=env,
         )
         require(awaiting_replies.returncode == 0, f"awaiting replies failed: {awaiting_replies.stderr}")
-        require("## Acme-Intelligence-Division/vms.io#9" in awaiting_replies.stdout, f"missing awaiting reply header: {awaiting_replies.stdout}")
+        require("## acme-cloud/platform-api#9" in awaiting_replies.stdout, f"missing awaiting reply header: {awaiting_replies.stdout}")
         require("How to address:" in awaiting_replies.stdout, f"missing awaiting fix guidance: {awaiting_replies.stdout}")
 
         threads = run([str(AGENT_DO), "gh", "threads", "ovachiever/agent-do#3", "--json"], cwd=ROOT, env=env)
@@ -830,7 +830,7 @@ def test_issue_and_pr_creation() -> None:
         calls_file = tmp / "calls.jsonl"
         state_file = tmp / "issue.json"
         fixture = {"number": 12, "title": "Fix export", "body": "Details", "state": "open",
-                   "html_url": "https://github.com/acme/widgets/issues/12", "user": {"login": "erik"},
+                   "html_url": "https://github.com/acme/widgets/issues/12", "user": {"login": "jordan-acme"},
                    "assignees": [{"login": "someone"}], "labels": [{"name": "ready"}]}
         state_file.write_text(json.dumps(fixture))
         fake_gh = tmp / "gh"
@@ -862,7 +862,7 @@ if args[:3] == ["api", "--paginate", "--slurp"]:
         second = dict(state, number=13, html_url="https://github.com/acme/widgets/issues/13")
         print(json.dumps([[state, pr], [second]]))
 elif args == ["api", "user"]:
-    print(json.dumps({"login": "erik"}))
+    print(json.dumps({"login": "jordan-acme"}))
 elif args[0] == "api" and "/git/ref/heads/" in args[1]:
     print(json.dumps({"object": {"sha": "different" if mode == "remote-diverged" else os.environ["GH_TEST_HEAD"]}}))
 elif args[0] == "api" and args[1].startswith("repos/acme/widgets/issues/"):
@@ -886,7 +886,7 @@ elif args[:2] in (["issue", "create"], ["issue", "edit"], ["issue", "close"], ["
         for field, key, add, remove in (("assignees", "login", "--add-assignee", "--remove-assignee"),
                                          ("labels", "name", "--add-label", "--remove-label")):
             existing = {item[key] for item in state[field]}
-            resolve = lambda value: "erik" if value == "@me" else value
+            resolve = lambda value: "jordan-acme" if value == "@me" else value
             existing.update(resolve(v) for v in values(add))
             existing.difference_update(resolve(v) for v in values(remove))
             state[field] = [{key: v} for v in sorted(existing)]
@@ -957,7 +957,7 @@ else:
         require(listed["issues"][0]["ref"] == "acme/widgets#12", "issue ref missing")
         query = calls()[-1]["args"]
         require(query == ["api", "--paginate", "--slurp",
-                          "repos/acme/widgets/issues?state=all&assignee=erik&labels=help+wanted"],
+                          "repos/acme/widgets/issues?state=all&assignee=jordan-acme&labels=help+wanted"],
                 f"issue query did not encode filters: {query}")
         require(json.loads(cli("issue", "list", "--json").stdout)["count"] == 2, "default list was capped")
         require("1 of 2 shown" in cli("issue", "list", "--limit", "1").stdout, "text truncation missing")
@@ -974,7 +974,7 @@ else:
         creation_call = calls()[-2]
         require(creation_call["body"] == body and "--body" not in creation_call["args"], "body must travel over stdin")
         assigned = json.loads(cli("issue", "assign", "acme/widgets#12", "--json").stdout)
-        require(assigned["issue"]["assignees"] == ["erik", "someone"], "assignment must preserve existing assignees")
+        require(assigned["issue"]["assignees"] == ["jordan-acme", "someone"], "assignment must preserve existing assignees")
         unassigned = json.loads(cli("issue", "unassign", "12", "--repo", "acme/widgets", "--json").stdout)
         require(unassigned["issue"]["assignees"] == ["someone"], "unassign removed another user")
         cli("issue", "assign", "12", "--assignee", "alice", "--assignee", "bob")
@@ -1209,7 +1209,7 @@ def test_graphql_inbox() -> None:
         "headRefOid": "headsha",
         "reviews": {"totalCount": 1, "nodes": [
             {"state": "APPROVED", "submittedAt": "2026-08-10T00:00:00Z",
-             "author": {"login": "erik"}, "commit": {"oid": "oldsha"}},
+             "author": {"login": "jordan-acme"}, "commit": {"oid": "oldsha"}},
         ]},
     }
     entry = gh.normalize_graphql_pr(node)
@@ -1224,29 +1224,29 @@ def test_graphql_inbox() -> None:
     stats = {"repos_swept": 0, "prs_classified": 0, "waiting_on_author": 0,
              "unswept": [], "skipped_no_role": 0}
     # Viewer's review sits on an old sha -> maintainer_review_stale.
-    gh._classify_sweep_node(node, "erik", {"o/r"}, add, stats)
+    gh._classify_sweep_node(node, "jordan-acme", {"o/r"}, add, stats)
     require(("maintainer_review_stale", "o/r#7") in added, f"stale review misclassified: {added}")
     # Changes requested at head -> ball with the author, nothing added.
     node2 = json.loads(json.dumps(node))
     node2["reviews"]["nodes"][0].update({"state": "CHANGES_REQUESTED", "commit": {"oid": "headsha"}})
     before = list(added)
-    gh._classify_sweep_node(node2, "erik", {"o/r"}, add, stats)
+    gh._classify_sweep_node(node2, "jordan-acme", {"o/r"}, add, stats)
     require(added == before and stats["waiting_on_author"] == 1,
             f"changes-requested at head must wait on author: {stats}")
     # A repo outside the eligible set is skipped, mirroring the REST sweep.
-    gh._classify_sweep_node(node, "erik", {"other/repo"}, add, stats)
+    gh._classify_sweep_node(node, "jordan-acme", {"other/repo"}, add, stats)
     require(stats["skipped_no_role"] == 1, f"non-eligible repo must be skipped: {stats}")
     # Viewer-authored PRs never enter the sweep.
     node3 = json.loads(json.dumps(node))
-    node3["author"] = {"login": "erik"}
+    node3["author"] = {"login": "jordan-acme"}
     before = list(added)
-    gh._classify_sweep_node(node3, "erik", {"o/r"}, add, stats)
+    gh._classify_sweep_node(node3, "jordan-acme", {"o/r"}, add, stats)
     require(added == before, "viewer-authored PR must not enter the sweep")
     # Bot author, no viewer review -> maintainer_unreviewed + bot_author.
     node4 = json.loads(json.dumps(node))
     node4["author"] = {"login": "dependabot"}
     node4["reviews"] = {"totalCount": 0, "nodes": []}
-    gh._classify_sweep_node(node4, "erik", {"o/r"}, add, stats)
+    gh._classify_sweep_node(node4, "jordan-acme", {"o/r"}, add, stats)
     require(("maintainer_unreviewed", "o/r#7") in added and ("bot_author", "o/r#7") in added,
             f"bot classification drifted: {added}")
 

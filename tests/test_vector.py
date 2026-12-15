@@ -34,7 +34,7 @@ def main() -> int:
         fake_curl = Path(tmp) / "curl"
         fake_curl.write_text(
             """#!/usr/bin/env bash
-printf '%s\n' '[{"slug":"vms-io","name":"VMS.io","phase":"build","pulse":"hot","owner":"144160007+ovachiever@users.noreply.github.com"}]'
+printf '%s\n' '[{"slug":"acme-api","name":"Acme API","phase":"build","pulse":"hot","owner":"jordan@acme.example"}]'
 """,
         )
         fake_curl.chmod(fake_curl.stat().st_mode | stat.S_IXUSR)
@@ -53,8 +53,8 @@ printf '%s\n' '[{"slug":"vms-io","name":"VMS.io","phase":"build","pulse":"hot","
             check=False,
         )
         require(result.returncode == 0, result.stderr)
-        require("vms-io" in result.stdout, result.stdout)
-        require("VMS.io" in result.stdout, result.stdout)
+        require("acme-api" in result.stdout, result.stdout)
+        require("Acme API" in result.stdout, result.stdout)
 
     print("vector tests passed")
     return 0

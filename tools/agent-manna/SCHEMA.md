@@ -7,7 +7,7 @@ This document defines the exact JSONL (JSON Lines) format for Manna's storage fi
 All data is stored in `.manna/` directory:
 - `.manna/issues.jsonl` - Issue records (one JSON object per line)
 - `.manna/sessions.jsonl` - Session event log (one JSON object per line)
-- `.manna/board.yaml` - Independent board identity (`strict` or `legacy`)
+- `.manna/board.yaml` - Independent board identity (`strict` or `legacy`, optional `git_tracked: true|false`, optional `operator` label)
 - `.manna/handoff-order.yaml` - First-class ordered priority for paired items
 - `.manna/drift.yaml` - Latest reconcile findings (written by `reconcile --write-drift`)
 - `.manna/workflow.yaml` - Strict workflow version and canonical handoff root
@@ -112,7 +112,7 @@ Each line is a complete JSON object representing one issue.
 
 v1 rows carry none of the new optional fields (`type`, `track`, `source`,
 `prompt`, `handoff_digest`, `claim_token_hash`, `dispatch`); they deserialize as `type: item` and re-serialize unchanged (lazy
-upgrade — the file is never rewritten just to add defaults).
+upgrade: the file is never rewritten just to add defaults).
 
 ### Dispatch staffing and `~/.agent-do/manna/staffing.yaml`
 
@@ -128,7 +128,7 @@ structured `--dispatch '<json>'` / `--clear-dispatch`):
 - `model`: explicit model override string (1–200 chars, no control characters; takes precedence over `tier`)
 - `level`: `low` | `med` | `high` | `xhigh` | `max`
 - `isolation`: `worktree` | `checkout`
-- `wave_hint`: integer `>= 1` (minimum topological wave for Watchtower planning)
+- `wave_hint`: integer `>= 1` (minimum topological wave for dispatch wave planning)
 - `rationale`: concise staffing/wave rationale (1–2000 bytes)
 
 Board rows store only authored intent (`tier` or an explicit `model` override),
@@ -207,24 +207,24 @@ intents:
     model: gemini-4-carbon
     level: high
     isolation: worktree
-    description: Actual visual design, agent-do design rounds, layout/typography/color direction, screenshot pixel polish
+    description: Visual design specifications, agent-do design init/asset/canvas/audit workflows, layout/typography/color direction, screenshot verification
     match_any:
       - "design:"
       - "[design]"
-      - "design polish"
-      - dpt
-      - ballot
+      - "design init"
+      - "design asset"
+      - "design canvas"
+      - "design audit"
       - typography
       - palette
       - visual
       - screenshot
-      - midjourney
   data_arch:
     runtime: antigravity
     model: gemini-4-carbon
     level: high
     isolation: worktree
-    description: Memory/storage/seed/columnar optimization, RAM and lookup latency cuts, cross-repo/schema refactoring, parser hardening, Markdown/reading clarity
+    description: Memory/storage/seed/columnar optimization, RAM and lookup latency cuts, cross-repo/schema refactoring, parser hardening, Markdown clarity
     match_any:
       - compression
       - columnar
@@ -243,7 +243,7 @@ intents:
       - markdown
       - parser
       - deserializ
-      - chaldean
+      - parquet
   feature:
     runtime: claude
     model: claude-fable-5-2
@@ -256,35 +256,35 @@ intents:
       - "[board]"
       - "[panes]"
       - "[summary]"
-      - "[secondchair]"
+      - "[dashboard]"
       - "[docs]"
       - "roster:"
       - "board:"
-      - "war plan"
+      - "wave plan"
       - swiftui
       - popover
       - sidebar
       - "menu bar"
-      - companion
+      - assistant
       - deai
-      - substack
+      - publishing
   systems_math:
     runtime: codex
     model: gpt-6-astra
     level: xhigh
     isolation: worktree
-    description: Localized mathematical/astronomical precision, Rust/Zig/SQLite/Git/tmux/SSH invariants, surgical shared-file diffs
+    description: Localized mathematical/numerical precision, Rust/Zig/SQLite/Git/tmux/SSH invariants, surgical shared-file diffs
     match_any:
       - rust
       - zig
       - sqlite
       - tmux
       - ssh
-      - ephemeris
-      - ketu
-      - dasha
-      - sidereal
-      - solstice
+      - numerical
+      - "floating-point"
+      - monotonic
+      - consensus
+      - quorum
       - lock
       - invariant
       - "state-machine"
@@ -418,10 +418,10 @@ board unchanged. `lint` applies the same contract, and
 
 - **Forward**: an issue's pointer resolves to an existing file that never
   mentions the issue's id.
-- **Reverse**: a claim command in `.handoff/**/*.md` — a line
+- **Reverse**: a claim command in `.handoff/**/*.md` (a line
   containing `manna claim mn-xxxxxx`, any invocation prefix
-  (`agent-do manna claim`, absolute-path binary, `MANNA_SESSION_ID=...`
-  pins) — targets a board issue whose pointer is missing or does not
+  such as `agent-do manna claim`, absolute-path binary, or `MANNA_SESSION_ID=...`
+  pins) targets a board issue whose pointer is missing or does not
   resolve back to that file. The claim relationship is the signal: bare id
   mentions elsewhere in a prompt file are data, not pairing promises.
   Foreign-board ids are ignored (cross-repo prompts are legal).
@@ -520,13 +520,13 @@ item-to-non-item conversion archive the handoff before removing its live pointer
 
 ### The dream gate
 
-A `type: dream` row has no entry into that diagram. `claim` refuses it — exit
-2, nothing written — and names the conversion; the refusal, not hiding, is the
+A `type: dream` row has no entry into that diagram. `claim` refuses it (exit
+2, nothing written) and names the conversion; the refusal, not hiding, is the
 gate. Dreams stay visible in `list` and `context` throughout, every row marked
 `[DREAM: not claimable, needs conversion]`, so an agent reads the idea and its
 un-actionable status in the same glance.
 
-`update <id> --type item` is the authorization act (Erik's to make) and prints
+`update <id> --type item` is the authorization act (the board operator's to make, configurable via `MANNA_OPERATOR_NAME` or `board.yaml` `operator`) and prints
 an explicit `AUTHORIZED:` line saying the row is now claimable work; the
 reverse prints `PARKED:`. Every other verb still works on a dream, and
 `done <id>` is the explicit unclaimed lifecycle transition for closing a dream.
@@ -786,7 +786,7 @@ Written atomically (temp + rename) by `reconcile --write-drift`. Shape:
 generated_at: "<ISO8601 UTC>"
 session: "<session id or null>"   # explicit or host-derived identity, else null
 findings:
-  - kind: landed_open|dead_claim|blocker_desync|stale_dream|dangling_track|doc_reference|prompt_pairing|handoff_presentation|workflow_sprawl|orphan_handoff|skipped
+  - kind: landed_open|dead_claim|blocker_desync|stale_dream|dangling_track|federation_integrity|doc_reference|prompt_pairing|handoff_presentation|workflow_sprawl|orphan_handoff|workflow_tracking|skipped
     issue_id: "mn-xxxxxx"   # optional
     detail: "one line"
     evidence: "sha / file:line / pid"   # optional

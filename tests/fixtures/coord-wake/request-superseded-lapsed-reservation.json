@@ -6,8 +6,8 @@
     "demand_id": "drp-c1747dfd60f5:r1:c3b1196294d8",
     "drop_id": "drp-c1747dfd60f5",
     "revision": 1,
-    "consumer": "session-holyfixturea",
-    "consumer_label": "session-holyfixturea",
+    "consumer": "session-wakefixturea",
+    "consumer_label": "session-wakefixturea",
     "requested_at": "2026-11-03T21:16:34Z",
     "recipient": "session-fixtureworke",
     "after": null,
@@ -17,14 +17,14 @@
     "outcome": null,
     "supersedes": {
       "request": "wrq-8cf811daa747",
-      "consumer": "session-holyfixtured",
+      "consumer": "session-wakefixtured",
       "consumer_presence": "dead"
     },
     "history": [
       {
         "event": "requested",
         "at": "2026-11-03T21:16:34Z",
-        "by": "session-holyfixturea"
+        "by": "session-wakefixturea"
       }
     ]
   },
@@ -32,7 +32,7 @@
   "duplicate": false,
   "supersedes": {
     "request": "wrq-8cf811daa747",
-    "consumer": "session-holyfixtured",
+    "consumer": "session-wakefixtured",
     "consumer_presence": "dead"
   },
   "demand": {
@@ -119,8 +119,8 @@
       "demand_id": "drp-c1747dfd60f5:r1:c3b1196294d8",
       "request": {
         "id": "wrq-dbdd15fd51d3",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:34Z",
         "age": "0s ago",

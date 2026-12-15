@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Offline tests for lib/ci_triage.py - classification, parsing, redaction.
 
-Fixture-based: no network, no gh. Fixtures mirror real failures observed on
-the Acme fleet 2026-07-01..14 (the same runs the classifier was derived
-from), so these are regression tests for the deterministic handlers.
+Fixture-based: no network, no gh. Fixtures mirror real failures observed across
+a production repository fleet (2026-07-01..14, the same runs the classifier was
+derived from), so these are regression tests for the deterministic handlers.
 """
 
 from __future__ import annotations

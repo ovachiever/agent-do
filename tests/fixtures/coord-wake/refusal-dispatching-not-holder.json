@@ -1,11 +1,11 @@
 {
   "success": false,
-  "error": "dispatch is the holder's own act: wrq-ae6a4e474785 belongs to session-holyfixturec (active); a lapsed reservation is reclaimed by a new request, never dispatched on the holder's behalf",
+  "error": "dispatch is the holder's own act: wrq-ae6a4e474785 belongs to session-wakefixturec (active); a lapsed reservation is reclaimed by a new request, never dispatched on the holder's behalf",
   "code": 2,
   "held_by": {
     "after": null,
-    "consumer": "session-holyfixturec",
-    "consumer_label": "session-holyfixturec",
+    "consumer": "session-wakefixturec",
+    "consumer_label": "session-wakefixturec",
     "demand_id": "drp-0d75dc4df7b6:r1:c3b1196294d8",
     "dispatch": null,
     "drop_id": "drp-0d75dc4df7b6",
@@ -13,7 +13,7 @@
     "history": [
       {
         "at": "2026-11-03T21:16:30Z",
-        "by": "session-holyfixturec",
+        "by": "session-wakefixturec",
         "event": "requested"
       }
     ],

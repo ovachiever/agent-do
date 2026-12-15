@@ -53,9 +53,74 @@ def main() -> int:
         subprocess.run(["git", "init", "-q"], cwd=project, check=True)
 
         env_base = dict(os.environ)
-        # A real session's pinned identity would override the fixture identities.
-        env_base.pop("AGENT_DO_COORD_SESSION", None)
+        # A real session's pinned or runtime-inherited identity would override fixture identities.
+        for key in (
+            "MANNA_SESSION_ID",
+            "MANNA_SESSION_TOKEN",
+            "CODEX_THREAD_ID",
+            "CODEX_SESSION_ID",
+            "CODEX_SANDBOX",
+            "AGENT_DO_COORD_SESSION",
+            "AGENT_DO_COORD_PID",
+            "AGENT_DO_COORD_PID_START",
+            "AGENT_DO_COORD_RUNTIME",
+            "AGENT_DO_COORD_WAKE_RUNTIMES",
+            "AGENT_DO_COORD_MODEL",
+            "AGENT_DO_COORD_ISOLATION_NUDGE",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "AGY_SESSION_ID",
+            "CLAUDE_THREAD_ID",
+            "CLAUDE_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_AGENT_ID",
+            "CLAUDECODE",
+            "CLAUDE_ENV_FILE",
+            "OPENCODE_SESSION_ID",
+            "OPENCODE",
+            "OPENCODE_CLIENT",
+            "AGENT_DO_HOOK_RUNTIME",
+            "TMUX",
+            "TMUX_PANE",
+        ):
+            env_base.pop(key, None)
+        # Isolate the test runner from any outer host-bound agent runtime (e.g. agy)
+        # above this test process while preserving real ps output for children.
+        fake_bin = tmp_path / "bin"
+        fake_bin.mkdir()
+        real_ps = "/bin/ps" if Path("/bin/ps").exists() else "/usr/bin/ps"
+        ps_shim = fake_bin / "ps"
+        ps_shim.write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            f"real_ps = {real_ps!r}\n"
+            f"runner_pid = {os.getpid()}\n"
+            "res = subprocess.run([real_ps, *sys.argv[1:]], text=True, capture_output=True)\n"
+            "if sys.argv[1:] == ['-axo', 'pid=,ppid=,comm='] and res.returncode == 0:\n"
+            "    out = []\n"
+            "    for line in res.stdout.splitlines():\n"
+            "        parts = line.split(None, 2)\n"
+            "        if len(parts) == 3 and parts[0].isdigit() and int(parts[0]) == runner_pid:\n"
+            "            out.append(f'{runner_pid} 1 {parts[2]}')\n"
+            "        else:\n"
+            "            out.append(line)\n"
+            "    sys.stdout.write('\\n'.join(out) + ('\\n' if out else ''))\n"
+            "else:\n"
+            "    sys.stdout.write(res.stdout)\n"
+            "sys.stderr.write(res.stderr)\n"
+            "raise SystemExit(res.returncode)\n"
+        )
+        ps_shim.chmod(0o755)
+        env_base["PATH"] = f"{fake_bin}:{env_base.get('PATH', '')}"
+        lstart = subprocess.run(
+            [real_ps, "-p", str(os.getpid()), "-o", "lstart="],
+            text=True,
+            capture_output=True,
+            check=True,
+        ).stdout.strip()
         env_base["AGENT_DO_HOME"] = str(fake_home)
+        env_base["AGENT_DO_COORD_PID"] = str(os.getpid())
+        env_base["AGENT_DO_COORD_PID_START"] = lstart
+        env_base["AGENT_DO_COORD_RUNTIME"] = "codex"
 
         env_a = dict(env_base)
         env_a["CODEX_THREAD_ID"] = "alpha-123"
@@ -107,9 +172,9 @@ def main() -> int:
                 "set",
                 "private Render networking",
                 "--path",
-                "recognition-oracle/render.yaml",
+                "acme-gateway/render.yaml",
                 "--path",
-                "dm-ck/render.yaml",
+                "acme-console/render.yaml",
                 "--json",
             ],
             cwd=project,
@@ -122,7 +187,7 @@ def main() -> int:
                 str(AGENT_DO),
                 "coord",
                 "claim",
-                "recognition-oracle/render.yaml",
+                "acme-gateway/render.yaml",
                 "--reason",
                 "private Render blueprint wiring",
                 "--strength",
@@ -193,7 +258,7 @@ def main() -> int:
                 "set",
                 "render blueprint review",
                 "--path",
-                "recognition-oracle/render.yaml",
+                "acme-gateway/render.yaml",
                 "--json",
             ],
             cwd=project,
@@ -210,14 +275,14 @@ def main() -> int:
         require(len(path_contentions) == 1, f"expected one path contention interrupt: {overlap_payload}")
         require(len(build_nudges) == 1, f"expected one concurrent-builder nudge: {overlap_payload}")
         require(
-            "recognition-oracle/render.yaml" in path_contentions[0]["paths"],
+            "acme-gateway/render.yaml" in path_contentions[0]["paths"],
             f"unexpected contention payload: {contentions}",
         )
 
         _ = run([str(AGENT_DO), "coord", "interrupts", "--json", "--mark-seen"], cwd=project, env=env_b)
 
         release_a = run(
-            [str(AGENT_DO), "coord", "release", "recognition-oracle/render.yaml", "--json"],
+            [str(AGENT_DO), "coord", "release", "acme-gateway/render.yaml", "--json"],
             cwd=project,
             env=env_a,
         )

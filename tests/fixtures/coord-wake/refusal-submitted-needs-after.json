@@ -4,21 +4,21 @@
   "code": 2,
   "submitted": {
     "id": "wrq-2ace20b071f9",
-    "consumer": "session-holyfixturea",
-    "consumer_label": "session-holyfixturea",
+    "consumer": "session-wakefixturea",
+    "consumer_label": "session-wakefixturea",
     "consumer_presence": "active",
     "requested_at": "2026-11-03T21:16:23Z",
     "age": "3s ago",
     "phase": "reservation",
     "waiting": {
       "at": "2026-11-03T21:16:24Z",
-      "by": "session-holyfixturea",
+      "by": "session-wakefixturea",
       "reason": "session busy: a tool call is in flight"
     },
     "dispatch": null,
     "outcome": {
       "at": "2026-11-03T21:16:25Z",
-      "by": "session-holyfixturea",
+      "by": "session-wakefixturea",
       "evidence": "tmux pane %5, server epoch 12, composer empty before submit",
       "state": "submitted"
     },
@@ -46,7 +46,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],
@@ -126,21 +126,21 @@
       "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
       "request": {
         "id": "wrq-2ace20b071f9",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:23Z",
         "age": "3s ago",
         "phase": "reservation",
         "waiting": {
           "at": "2026-11-03T21:16:24Z",
-          "by": "session-holyfixturea",
+          "by": "session-wakefixturea",
           "reason": "session busy: a tool call is in flight"
         },
         "dispatch": null,
         "outcome": {
           "at": "2026-11-03T21:16:25Z",
-          "by": "session-holyfixturea",
+          "by": "session-wakefixturea",
           "evidence": "tmux pane %5, server epoch 12, composer empty before submit",
           "state": "submitted"
         },

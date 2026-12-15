@@ -88,7 +88,7 @@ def main() -> None:
 
         # B: the workspace case. A store ABOVE the toplevel is out of reach from
         # inside a repo that has none — the repository's memory is the
-        # repository's. This is the 91-repo change under Custom-Coding.
+        # repository's. This enforces multi-repository workspace isolation.
         workspace_store = store(home / "work")
         bare_repo = repo(home / "work" / "storeless")
         inside = bare_repo / "src"

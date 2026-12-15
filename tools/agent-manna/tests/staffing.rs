@@ -301,15 +301,13 @@ fn v2_unannotated_board_classifies_all_outcomes_without_actor_or_ledger_writes()
         ("[P1] [HUMAN] choose a lane", "", "operator", "inferred", None),
         ("Finish [FIELD CHECK] work", "", "operator", "inferred", None),
         ("[SECURITY] authority proofs", "", "audit", "inferred", Some("gpt-6-astra")),
-        ("Design: DPT screenshot polish", "", "design", "inferred", Some("gemini-4-carbon")),
-        // Live estate titles, frozen 2026-11-29. Full descriptions are also
-        // verified against the live board in the handoff receipts.
-        ("Natal reading dossier, Markdown renderer & lookup remediation: Chaldean decennials, shallow-merge orb bug, tautology/trap filters, schedule coalescing, 1x Projection reuse, and fast companion lookup", "Reading/lookup latency and Markdown table cleanup", "data_arch", "inferred", Some("gemini-4-carbon")),
-        ("100k-user natal storage architecture: compact stored-natal seed (~5 MB binary/zstd vs 404 MB run-record.json.gz), decoupled proving archive, and lean ~9 MB portable packets", "440 MB to 10 MB seed compression and <1s transit startup", "data_arch", "inferred", Some("gemini-4-carbon")),
-        ("Evaluator antipodes, Vedic/Yogini/Chinese completeness & star catalog hygiene: Ketu Lahiri partitions, Sidereal houses, Panchanga names, 4-cycle L2 Yogini, forward solar term, 1-ULP OOB guard, and non-optical 0.0-mag star exclusion", "Ketu Sidereal Yogini Dasha Solstice rounding", "systems_math", "inferred", Some("gpt-6-astra")),
+        ("Design: design audit screenshot review", "", "design", "inferred", Some("gemini-4-carbon")),
+        ("Parquet columnar store, Markdown renderer & lookup remediation: BTree indexes, shallow-merge cache bug, schedule coalescing, and fast projection lookup", "Query/lookup latency and Markdown table cleanup", "data_arch", "inferred", Some("gemini-4-carbon")),
+        ("100k-tenant columnar storage architecture: compact zstd seed (~5 MB binary/zstd vs 404 MB run-record.json.gz), decoupled archive, and lean ~9 MB portable packets", "440 MB to 10 MB seed compression and <1s startup", "data_arch", "inferred", Some("gemini-4-carbon")),
+        ("Numerical evaluator bounds & floating-point consensus: monotonic clocks, quorum partitions, 1-ULP OOB guard, and socket lock invariants", "Numerical monotonic quorum consensus rounding", "systems_math", "inferred", Some("gpt-6-astra")),
         ("[UX] [ROSTER] [BOARD] SwiftUI DEAI workflow", "", "feature", "inferred", Some("claude-fable-5-2")),
         ("A fresh undertaking", "", "systems_math", "default", Some("gpt-6-astra")),
-        ("Exceed and reseed the ballotbox", "", "systems_math", "default", Some("gpt-6-astra")),
+        ("Exceed and reseed the cluster", "", "systems_math", "default", Some("gpt-6-astra")),
         ("DESIGN: rust", "", "design", "inferred", Some("gemini-4-carbon")),
         ("Rust", "markdown lookup", "data_arch", "inferred", Some("gemini-4-carbon")),
         ("Rust rust rust", "markdown", "systems_math", "inferred", Some("gpt-6-astra")),
@@ -427,7 +425,7 @@ fn create_show_list_and_state_resolve_staffing_yaml_without_hardcoded_model_rot(
 
     // Un-annotated board without staffing.yaml: state --json exposes unconfigured
     // staffing defaults and never leaks serve/private keys.
-    let track = fx.run_json(&["create", "Watchtower track", "--type", "track", "--json"]);
+    let track = fx.run_json(&["create", "Supervisor track", "--type", "track", "--json"]);
     let track_id = track["issue"]["id"].as_str().unwrap().to_string();
     let plain = fx.run_json(&[
         "create",
@@ -498,7 +496,7 @@ runtimes:
     // Create a tier-backed builder item: issues.jsonl stores only tier, never the model string.
     let builder = fx.run_json(&[
         "create",
-        "Build Watchtower table",
+        "Build wave dispatch table",
         "Topological wave table",
         "--track",
         &track_id,
@@ -569,7 +567,7 @@ runtimes:
         "--wave-hint",
         "4",
         "--rationale",
-        "Erik interactive verification",
+        "Operator interactive verification",
         "--json",
     ]);
     let operator_id = operator["issue"]["id"].as_str().unwrap().to_string();

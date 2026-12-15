@@ -2013,7 +2013,7 @@ mod tests {
         let agent = session("ses_agent");
         assert!(store.complete_issue_as_operator(&issue.id, &agent).is_err());
 
-        let operator = session("operator-erik").into_operator();
+        let operator = session("operator-lead").into_operator();
         let completed = store
             .complete_issue_as_operator(&issue.id, &operator)
             .unwrap();

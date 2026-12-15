@@ -3,12 +3,12 @@
   "tool": "coord",
   "request": {
     "after": null,
-    "consumer": "session-holyfixturec",
-    "consumer_label": "session-holyfixturec",
+    "consumer": "session-wakefixturec",
+    "consumer_label": "session-wakefixturec",
     "demand_id": "drp-0d75dc4df7b6:r1:c3b1196294d8",
     "dispatch": {
       "at": "2026-11-03T21:16:30Z",
-      "by": "session-holyfixturec",
+      "by": "session-wakefixturec",
       "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty",
       "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
       "recipient": {
@@ -26,19 +26,19 @@
     "history": [
       {
         "at": "2026-11-03T21:16:30Z",
-        "by": "session-holyfixturec",
+        "by": "session-wakefixturec",
         "event": "requested"
       },
       {
         "at": "2026-11-03T21:16:30Z",
-        "by": "session-holyfixturec",
+        "by": "session-wakefixturec",
         "event": "dispatching",
         "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty"
       },
       {
         "event": "outcome:submitted",
         "at": "2026-11-03T21:16:33Z",
-        "by": "session-holyfixturea",
+        "by": "session-wakefixturea",
         "evidence": "pane %7 scrollback shows the wake instruction after epoch 12; composer empty"
       }
     ],
@@ -47,7 +47,7 @@
       "state": "submitted",
       "evidence": "pane %7 scrollback shows the wake instruction after epoch 12; composer empty",
       "at": "2026-11-03T21:16:33Z",
-      "by": "session-holyfixturea"
+      "by": "session-wakefixturea"
     },
     "recipient": "session-fixtureworke",
     "requested_at": "2026-11-03T21:16:30Z",
@@ -143,8 +143,8 @@
       "demand_id": "drp-0d75dc4df7b6:r1:c3b1196294d8",
       "request": {
         "id": "wrq-ae6a4e474785",
-        "consumer": "session-holyfixturec",
-        "consumer_label": "session-holyfixturec",
+        "consumer": "session-wakefixturec",
+        "consumer_label": "session-wakefixturec",
         "consumer_presence": "dead",
         "requested_at": "2026-11-03T21:16:30Z",
         "age": "3s ago",
@@ -152,7 +152,7 @@
         "waiting": null,
         "dispatch": {
           "at": "2026-11-03T21:16:30Z",
-          "by": "session-holyfixturec",
+          "by": "session-wakefixturec",
           "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty",
           "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
           "recipient": {
@@ -169,7 +169,7 @@
           "state": "submitted",
           "evidence": "pane %7 scrollback shows the wake instruction after epoch 12; composer empty",
           "at": "2026-11-03T21:16:33Z",
-          "by": "session-holyfixturea"
+          "by": "session-wakefixturea"
         },
         "after": null
       },

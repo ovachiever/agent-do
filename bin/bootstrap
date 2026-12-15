@@ -22,6 +22,7 @@ force=false
 yes=false
 never=false
 allow=false
+git_tracked="auto"
 cwd="$PWD"
 OPTOUT_MARKER=".agent-do-no-bootstrap"
 
@@ -30,23 +31,24 @@ show_help() {
 agent-do bootstrap - initialize stateful agent-do tools for the current project
 
 Usage:
-  agent-do bootstrap [--recommend] [--json] [--cwd PATH] [--yes] [--force]
+  agent-do bootstrap [--recommend] [--json] [--cwd PATH] [--git-tracked MODE] [--yes] [--force]
 
 What it bootstraps:
   - context: shared docs store in ~/.agent-do/context
   - zpc: project-local .zpc/ when project files indicate ZPC usage
-  - workflow: project-local .manna/ plus tracked .handoff/ in every project
+  - workflow: project-local .manna/ plus .handoff/ (Git-tracked on private repos, gitignored on public repos)
 
 Options:
-  --recommend   Detect pending bootstrap work without making changes
-  --json        Output structured JSON
-  --cwd PATH    Detect the target project from PATH instead of the current dir
-  --yes         Non-interactive mode for callers that already have user approval
-  --force       Re-run init commands even if the target already exists
-  --never       Mark this root opted out: write .agent-do-no-bootstrap so
-                recommend reports nothing pending and hooks stop asking
-  --allow       Remove the opt-out marker written by --never
-  --help, -h    Show this help
+  --recommend          Detect pending bootstrap work without making changes
+  --json               Output structured JSON
+  --cwd PATH           Detect the target project from PATH instead of the current dir
+  --git-tracked MODE   Manna Git tracking mode: auto (default), true, or false
+  --yes                Non-interactive mode for callers that already have user approval
+  --force              Re-run init commands even if the target already exists
+  --never              Mark this root opted out: write .agent-do-no-bootstrap so
+                       recommend reports nothing pending and hooks stop asking
+  --allow              Remove the opt-out marker written by --never
+  --help, -h           Show this help
 
 Examples:
   agent-do bootstrap
@@ -68,6 +70,31 @@ while [[ $# -gt 0 ]]; do
         --cwd)
             cwd="$2"
             shift 2
+            ;;
+        --git-tracked)
+            case "${2:-}" in
+                auto|true|false)
+                    git_tracked="$2"
+                    shift 2
+                    ;;
+                *)
+                    echo "Error: --git-tracked must be auto, true, or false (got '${2:-}')" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+        --git-tracked=*)
+            _gt_val="${1#--git-tracked=}"
+            case "$_gt_val" in
+                auto|true|false)
+                    git_tracked="$_gt_val"
+                    shift
+                    ;;
+                *)
+                    echo "Error: --git-tracked must be auto, true, or false (got '$_gt_val')" >&2
+                    exit 1
+                    ;;
+            esac
             ;;
         --yes)
             yes=true
@@ -144,6 +171,43 @@ join_by() {
         fi
     done
     printf '%s' "$out"
+}
+
+detect_repo_git_tracked() {
+    local root="$1"
+    local mode="$2"
+    if [[ "$mode" == "true" || "$mode" == "false" ]]; then
+        printf '%s' "$mode"
+        return 0
+    fi
+    case "${MANNA_GITHUB_REPO_VISIBILITY:-}" in
+        private|true|1)
+            printf 'true'
+            return 0
+            ;;
+        public|false|0)
+            printf 'false'
+            return 0
+            ;;
+    esac
+    if command -v git >/dev/null 2>&1 && command -v gh >/dev/null 2>&1; then
+        local remote_url=""
+        remote_url="$(GIT_OPTIONAL_LOCKS=0 git -C "$root" remote get-url origin 2>/dev/null || true)"
+        if [[ "$remote_url" =~ github\.com[:/]([^/]+/[^/]+) ]]; then
+            local gh_repo="${BASH_REMATCH[1]}"
+            gh_repo="${gh_repo%.git}"
+            local is_private=""
+            is_private="$(gh repo view "$gh_repo" --json isPrivate --jq .isPrivate 2>/dev/null || true)"
+            if [[ "$is_private" == "true" ]]; then
+                printf 'true'
+                return 0
+            elif [[ "$is_private" == "false" ]]; then
+                printf 'false'
+                return 0
+            fi
+        fi
+    fi
+    printf 'auto'
 }
 
 cwd="$(cd "$cwd" 2>/dev/null && pwd || true)"
@@ -307,7 +371,11 @@ if [[ "$wants_manna" == true ]]; then
         || { [[ "$manna_strict_marker" == true ]] && [[ "$manna_workflow_healthy" != true ]]; }; then
         pending_actions+=("manna_init")
         pending_labels+=("manna + handoff + federation workflow")
-        pending_commands+=("agent-do manna init")
+        if [[ "$git_tracked" == "auto" ]]; then
+            pending_commands+=("agent-do manna init")
+        else
+            pending_commands+=("agent-do manna init --git-tracked $git_tracked")
+        fi
     fi
 fi
 
@@ -402,9 +470,10 @@ for action in "${pending_actions[@]}"; do
             executed+=("zpc")
             ;;
         manna_init)
+            resolved_git_tracked="$(detect_repo_git_tracked "$project_root" "$git_tracked")"
             (
                 cd "$project_root"
-                "$AGENT_DO" manna init >/dev/null
+                "$AGENT_DO" manna init --git-tracked "$resolved_git_tracked" >/dev/null
             )
             executed+=("manna")
             ;;

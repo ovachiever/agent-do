@@ -17,8 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::MannaError;
 use crate::issue::{
-    Issue, IssueStatus, IssueType, LegacyMigrationAnnotation, LegacyMigrationDisposition,
-    SessionIdentity,
+    operator_name_from_env, Issue, IssueStatus, IssueType, LegacyMigrationAnnotation,
+    LegacyMigrationDisposition, SessionIdentity, DEFAULT_OPERATOR_NAME,
 };
 use crate::reconcile::{prompt_pointer, strip_prompt_annotation};
 use crate::store::MannaStore;
@@ -87,11 +87,38 @@ enum BoardMode {
     Legacy,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitTrackMode {
+    Auto,
+    True,
+    False,
+}
+
+impl std::str::FromStr for GitTrackMode {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(GitTrackMode::Auto),
+            "true" | "yes" | "1" => Ok(GitTrackMode::True),
+            "false" | "no" | "0" => Ok(GitTrackMode::False),
+            other => Err(format!(
+                "invalid --git-tracked value '{}' (expected true, false, or auto)",
+                other
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BoardConfig {
     version: u32,
     workflow: BoardMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_tracked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     migrated_from_legacy_at: Option<chrono::DateTime<Utc>>,
 }
@@ -101,6 +128,8 @@ impl BoardConfig {
         BoardConfig {
             version: 1,
             workflow: BoardMode::Strict,
+            git_tracked: None,
+            operator: None,
             migrated_from_legacy_at: None,
         }
     }
@@ -109,6 +138,8 @@ impl BoardConfig {
         BoardConfig {
             version: 1,
             workflow: BoardMode::Legacy,
+            git_tracked: None,
+            operator: None,
             migrated_from_legacy_at: None,
         }
     }
@@ -155,6 +186,7 @@ impl WorkflowConfig {
 #[derive(Debug, Clone)]
 pub struct WorkflowInit {
     pub config: WorkflowConfig,
+    pub git_tracked: bool,
     pub gitignore_updated: bool,
     pub upgraded_items: usize,
     pub restored_config: bool,
@@ -310,6 +342,7 @@ struct BoardInitPreparation {
     transaction: BoardInitTransaction,
     changed: bool,
     strict: bool,
+    git_tracked: bool,
     gitignore_updated: bool,
     restored_config: bool,
     old_workflow: bool,
@@ -678,9 +711,123 @@ fn git_path_tracked(base: &Path, relative: &Path) -> Result<bool, String> {
     }
 }
 
+/// Resolve the configured human operator label: `MANNA_OPERATOR_NAME` env
+/// takes first priority, then `.manna/board.yaml` `operator`, falling back to
+/// `"the board operator"`.
+pub fn resolve_operator_name(base: Option<&Path>) -> String {
+    if let Some(env_name) = operator_name_from_env() {
+        return env_name;
+    }
+    if let Some(base) = base {
+        if let Ok(Some(config)) = load_board_config(base) {
+            if let Some(name) = config
+                .operator
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+            {
+                return name;
+            }
+        }
+    }
+    DEFAULT_OPERATOR_NAME.to_string()
+}
+
+fn parse_github_owner_repo(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim();
+    let tail = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("git@github.com:"))
+        .or_else(|| trimmed.strip_prefix("ssh://git@github.com/"))?;
+    let tail = tail.strip_suffix(".git").unwrap_or(tail).trim_matches('/');
+    let mut parts = tail.split('/');
+    let owner = parts.next()?.trim();
+    let repo = parts.next()?.trim();
+    if owner.is_empty() || repo.is_empty() || parts.next().is_some() {
+        return None;
+    }
+    Some(format!("{owner}/{repo}"))
+}
+
+/// Inspect GitHub repository visibility (`true` = private, `false` = public)
+/// when a `github.com` remote and `gh` CLI exist. Never runs network probes
+/// under `MANNA_TESTING=1` unless `MANNA_GITHUB_REPO_VISIBILITY` is set.
+pub fn detect_github_repo_is_private(base: &Path) -> Option<bool> {
+    if let Ok(override_val) = std::env::var("MANNA_GITHUB_REPO_VISIBILITY") {
+        match override_val.trim().to_ascii_lowercase().as_str() {
+            "private" | "true" | "1" => return Some(true),
+            "public" | "false" | "0" => return Some(false),
+            _ => {}
+        }
+    }
+    if std::env::var("MANNA_TESTING").as_deref() == Ok("1") {
+        return None;
+    }
+    let remote = Command::new("git")
+        .current_dir(base)
+        .args(["remote", "get-url", "origin"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !remote.status.success() {
+        return None;
+    }
+    let slug = parse_github_owner_repo(&String::from_utf8_lossy(&remote.stdout))?;
+    let gh = Command::new("gh")
+        .current_dir(base)
+        .args(["repo", "view", &slug, "--json", "isPrivate", "--jq", ".isPrivate"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !gh.status.success() {
+        return None;
+    }
+    match String::from_utf8_lossy(&gh.stdout).trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn has_explicit_local_only_gitignore(base: &Path) -> bool {
+    let gitignore_path = base.join(".gitignore");
+    let Ok(existing) = fs::read_to_string(&gitignore_path) else {
+        return false;
+    };
+    if existing.contains("# agent-do workflow: .manna and .handoff are durable state") {
+        return false;
+    }
+    if existing.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("!.manna") || trimmed.starts_with("!.handoff")
+    }) {
+        return false;
+    }
+    git_path_ignored(base, Path::new(BOARD_FILE)).unwrap_or(false)
+        && git_path_ignored(base, Path::new(HANDOFF_README)).unwrap_or(false)
+}
+
+/// Whether this board tracks `.manna/` and `.handoff/` in Git (`true`, private
+/// repository default) or operates strictly on local disk (`false`, public
+/// repository / gitignored mode).
+pub fn board_is_git_tracked(base: &Path) -> Result<bool, String> {
+    if let Some(board) = load_board_config(base)? {
+        if let Some(tracked) = board.git_tracked {
+            return Ok(tracked);
+        }
+        if board.workflow == BoardMode::Strict
+            && base.join(WORKFLOW_FILE).is_file()
+            && has_explicit_local_only_gitignore(base)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Durable board files can be Git-visible without being in the index. Lint
-/// reports that distinction so an ignored-state repair cannot be mistaken for
-/// actual history protection.
+/// reports that distinction on `git_tracked: true` boards so an ignored-state
+/// repair cannot be mistaken for actual history protection.
 pub fn untracked_durable_paths(base: &Path) -> Result<Vec<PathBuf>, String> {
     durable_paths()
         .into_iter()
@@ -701,6 +848,39 @@ pub fn untracked_durable_paths(base: &Path) -> Result<Vec<PathBuf>, String> {
             },
         )
         .collect()
+}
+
+/// On a `git_tracked: false` local-only board (public repository), report any
+/// `.manna/` or `.handoff/` files accidentally staged or tracked in Git.
+pub fn tracked_local_only_paths(base: &Path) -> Result<Vec<PathBuf>, String> {
+    let inside = Command::new("git")
+        .current_dir(base)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map_err(|error| format!("git rev-parse unavailable: {}", error))?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Ok(Vec::new());
+    }
+    let output = Command::new("git")
+        .current_dir(base)
+        .args(["ls-files", "-z", "--", ".manna", HANDOFF_DIR])
+        .output()
+        .map_err(|error| format!("git ls-files unavailable: {}", error))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git ls-files failed with status {:?}",
+            output.status.code()
+        ));
+    }
+    let mut paths: Vec<PathBuf> = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| PathBuf::from(String::from_utf8_lossy(entry).into_owned()))
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
 }
 
 fn read_optional_text(path: &Path, label: &str) -> Result<Option<String>, String> {
@@ -744,7 +924,81 @@ fn workflow_gitignore_content(existing: &str) -> String {
     updated
 }
 
+fn untracked_workflow_gitignore_content(existing: &str) -> String {
+    let marker = "# agent-do workflow: .manna and .handoff are durable state";
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_managed_block = false;
+    for line in existing.lines() {
+        let trimmed = line.trim();
+        if trimmed == marker {
+            in_managed_block = true;
+            continue;
+        }
+        if in_managed_block {
+            if matches!(
+                trimmed,
+                "!.manna/"
+                    | ".manna/*"
+                    | "!.manna/issues.jsonl"
+                    | "!.manna/sessions.jsonl"
+                    | "!.manna/board.yaml"
+                    | "!.manna/workflow.yaml"
+                    | "!.manna/handoff-order.yaml"
+                    | "!.manna/federation.yaml"
+                    | "!.manna/steward.json"
+                    | "!.manna/waves.json"
+                    | "!.manna/drift.yaml"
+                    | "!.manna/coordinators.json"
+                    | "!.manna/managed.json"
+                    | "!.manna/lifecycle.jsonl"
+                    | ".manna/board.lock"
+                    | ".manna/transactions/"
+                    | "!.handoff/"
+                    | "!.handoff/**"
+            ) {
+                continue;
+            }
+            in_managed_block = false;
+        }
+        if trimmed.starts_with("!.manna") || trimmed.starts_with("!.handoff") {
+            continue;
+        }
+        kept.push(line);
+    }
+    while kept.last().is_some_and(|line| line.trim().is_empty()) {
+        kept.pop();
+    }
+    let has_manna_ignore = kept
+        .iter()
+        .any(|line| matches!(line.trim(), ".manna" | ".manna/" | "/.manna" | "/.manna/"));
+    let has_handoff_ignore = kept.iter().any(|line| {
+        matches!(
+            line.trim(),
+            ".handoff" | ".handoff/" | "/.handoff" | "/.handoff/"
+        )
+    });
+    let mut updated = kept.join("\n");
+    if !updated.is_empty() {
+        updated.push('\n');
+    }
+    if !has_manna_ignore || !has_handoff_ignore {
+        if !updated.is_empty() && (!has_manna_ignore && !has_handoff_ignore) {
+            updated.push('\n');
+        }
+        if !has_manna_ignore {
+            updated.push_str(".manna/\n");
+        }
+        if !has_handoff_ignore {
+            updated.push_str(".handoff/\n");
+        }
+    }
+    updated
+}
+
 fn ensure_workflow_tracked(base: &Path) -> Result<bool, String> {
+    if !board_is_git_tracked(base)? {
+        return Ok(false);
+    }
     let ignored_before = durable_visibility_paths()
         .map(|path| git_path_ignored(base, Path::new(path)))
         .collect::<Result<Vec<_>, _>>()?;
@@ -777,11 +1031,12 @@ fn ensure_workflow_tracked(base: &Path) -> Result<bool, String> {
 }
 
 /// Make `.manna/steward.json` visible to Git where the board's ignore rules
-/// still hide it. The catalog is optional state, so it stays out of the
-/// durable-file set that `init` and `migrate` must prove visible: only
-/// `manna sync`, the command that writes the whole catalog, converges the
-/// allowlist. Returns whether `.gitignore` changed.
+/// still hide it on `git_tracked: true` boards. Local-only boards (`git_tracked:
+/// false`) keep `.manna/` ignored and return `Ok(false)`.
 pub fn ensure_steward_catalog_visible(base: &Path) -> Result<bool, String> {
+    if !board_is_git_tracked(base)? {
+        return Ok(false);
+    }
     if !git_path_ignored(base, Path::new(STEWARD_CATALOG_FILE))? {
         return Ok(false);
     }
@@ -1884,7 +2139,15 @@ fn render_document(frontmatter: &HandoffFrontmatter, body: &str) -> Result<Strin
 }
 
 /// New and adopted item work orders share the same explicit closing rule.
-fn item_completion(id: &str) -> String {
+fn item_completion_for(id: &str, operator: &str) -> String {
+    let operator = {
+        let trimmed = operator.trim();
+        if trimmed.is_empty() {
+            DEFAULT_OPERATOR_NAME
+        } else {
+            trimmed
+        }
+    };
     format!(
         "## Completion\n\n\
 1. Produce the scoped deliverables and verification receipts.\n\
@@ -1892,12 +2155,12 @@ fn item_completion(id: &str) -> String {
 3. Seal changes with `agent-do manna handoff seal {id}`.\n\
 4. Commit with `Manna: {id}`. Verified means this file's verification steps passed and the trailer commit exists.\n\
 5. Once verified, the claim-holder runs `agent-do manna done {id}`. `in_progress` means a live session is working, never waiting for human acceptance. Managed items follow their required submission and acceptance gates instead.\n\
-6. File any check requiring Erik's judgment as its own item (`field check: ...`, owner Erik); close this build item on its verification receipts and trailer commit.\n\
+6. File any check requiring {operator}'s judgment as its own item (`field check: ...`, owner {operator}); close this build item on its verification receipts and trailer commit.\n\
 7. Never reopen a closed item. A failed field check is a new item citing `{id}`.\n"
     )
 }
 
-fn generated_body(issue: &Issue) -> String {
+fn generated_body_for(issue: &Issue, operator: &str) -> String {
     if issue.issue_type == IssueType::Track {
         return generated_track_body(issue);
     }
@@ -1919,7 +2182,7 @@ fn generated_body(issue: &Issue) -> String {
         issue.title,
         inputs,
         work_order,
-        item_completion(&issue.id)
+        item_completion_for(&issue.id, operator)
     )
 }
 
@@ -1966,7 +2229,7 @@ Board state is canonical in `.manna/`. This file is the work order for one track
     )
 }
 
-fn adopted_body(issue: &Issue, legacy: &str, provenance: &str) -> String {
+fn adopted_body(issue: &Issue, legacy: &str, provenance: &str, operator: &str) -> String {
     let inputs = if let Some(source) = issue.source.as_deref() {
         format!("- {}", source)
     } else {
@@ -1982,7 +2245,7 @@ fn adopted_body(issue: &Issue, legacy: &str, provenance: &str) -> String {
         inputs,
         provenance,
         legacy,
-        item_completion(&issue.id)
+        item_completion_for(&issue.id, operator)
     )
 }
 
@@ -2000,7 +2263,11 @@ fn frontmatter_for(base: &Path, issue: &Issue) -> HandoffFrontmatter {
 }
 
 pub fn render_handoff(base: &Path, issue: &Issue) -> Result<String, String> {
-    render_document(&frontmatter_for(base, issue), &generated_body(issue))
+    let operator = resolve_operator_name(Some(base));
+    render_document(
+        &frontmatter_for(base, issue),
+        &generated_body_for(issue, &operator),
+    )
 }
 
 fn render_adopted_handoff(
@@ -2009,9 +2276,10 @@ fn render_adopted_handoff(
     legacy: &str,
     provenance: &str,
 ) -> Result<String, String> {
+    let operator = resolve_operator_name(Some(base));
     render_document(
         &frontmatter_for(base, issue),
-        &adopted_body(issue, legacy, provenance),
+        &adopted_body(issue, legacy, provenance, &operator),
     )
 }
 
@@ -2860,7 +3128,46 @@ fn init_transaction_changed(transaction: &BoardInitTransaction) -> bool {
             .is_some_and(init_managed_changed)
 }
 
+fn resolve_init_git_tracked(
+    base: &Path,
+    track_mode: GitTrackMode,
+    existing_board: Option<&BoardConfig>,
+    existing_workflow: Option<&WorkflowConfig>,
+) -> (bool, Option<bool>) {
+    match track_mode {
+        GitTrackMode::True => (true, Some(true)),
+        GitTrackMode::False => (false, Some(false)),
+        GitTrackMode::Auto => {
+            if let Some(tracked) = existing_board.and_then(|board| board.git_tracked) {
+                return (tracked, Some(tracked));
+            }
+            if existing_board.is_some()
+                && existing_workflow.is_some()
+                && has_explicit_local_only_gitignore(base)
+            {
+                return (false, Some(false));
+            }
+            if let Some(is_private) = detect_github_repo_is_private(base) {
+                return if is_private {
+                    (true, Some(true))
+                } else {
+                    (false, Some(false))
+                };
+            }
+            (true, None)
+        }
+    }
+}
+
+#[cfg(test)]
 fn build_board_init(base: &Path) -> Result<BoardInitPreparation, String> {
+    build_board_init_with_mode(base, GitTrackMode::Auto)
+}
+
+fn build_board_init_with_mode(
+    base: &Path,
+    track_mode: GitTrackMode,
+) -> Result<BoardInitPreparation, String> {
     let issues_before = read_optional_text(&base.join(".manna/issues.jsonl"), "issues board")?;
     let issues_after = issues_before.clone().unwrap_or_default();
     let issues = parse_init_issues(&issues_after)?;
@@ -2890,15 +3197,31 @@ fn build_board_init(base: &Path) -> Result<BoardInitPreparation, String> {
         config.validate_loadable()?;
     }
 
+    let (target_git_tracked, desired_pin) = resolve_init_git_tracked(
+        base,
+        track_mode,
+        existing_board.as_ref(),
+        existing_workflow.as_ref(),
+    );
+
     let strict_markers = workflow_markers_present(base, &issues);
-    let board = match existing_board {
+    let mut board = match existing_board.clone() {
         Some(board) => board,
         None if strict_markers || issues.is_empty() => BoardConfig::strict(),
         None => BoardConfig::legacy(),
     };
+    let mut update_board_file = board_before.is_none();
+    if board.workflow == BoardMode::Strict {
+        if let Some(pin) = desired_pin {
+            if board.git_tracked != Some(pin) {
+                board.git_tracked = Some(pin);
+                update_board_file = true;
+            }
+        }
+    }
     let board_after = match board_before.as_deref() {
-        Some(existing) => existing.to_string(),
-        None => serde_yaml::to_string(&board)
+        Some(existing) if !update_board_file => existing.to_string(),
+        _ => serde_yaml::to_string(&board)
             .map_err(|error| format!("failed to serialize board identity: {}", error))?,
     };
     let board_managed = InitManagedText {
@@ -2936,6 +3259,7 @@ fn build_board_init(base: &Path) -> Result<BoardInitPreparation, String> {
             changed: init_transaction_changed(&transaction),
             transaction,
             strict: false,
+            git_tracked: target_git_tracked,
             gitignore_updated: false,
             restored_config: false,
             old_workflow: false,
@@ -2962,15 +3286,25 @@ fn build_board_init(base: &Path) -> Result<BoardInitPreparation, String> {
         render_presentation_files(base, &issues, order_before.as_deref())?;
     let readme_before = read_optional_text(&base.join(HANDOFF_README), "handoff README")?;
 
-    let ignored = durable_visibility_paths()
-        .map(|path| git_path_ignored(base, Path::new(path)))
-        .collect::<Result<Vec<_>, _>>()?;
-    let gitignore = if ignored.iter().any(|ignored| *ignored) {
-        let before = read_optional_text(&base.join(".gitignore"), ".gitignore")?;
-        let after = workflow_gitignore_content(before.as_deref().unwrap_or_default());
-        Some(InitManagedText { before, after })
+    let gitignore = if target_git_tracked {
+        let ignored = durable_visibility_paths()
+            .map(|path| git_path_ignored(base, Path::new(path)))
+            .collect::<Result<Vec<_>, _>>()?;
+        if ignored.iter().any(|ignored| *ignored) {
+            let before = read_optional_text(&base.join(".gitignore"), ".gitignore")?;
+            let after = workflow_gitignore_content(before.as_deref().unwrap_or_default());
+            Some(InitManagedText { before, after })
+        } else {
+            None
+        }
     } else {
-        None
+        let before = read_optional_text(&base.join(".gitignore"), ".gitignore")?;
+        let after = untracked_workflow_gitignore_content(before.as_deref().unwrap_or_default());
+        if before.as_deref() != Some(after.as_str()) {
+            Some(InitManagedText { before, after })
+        } else {
+            None
+        }
     };
     let gitignore_updated = gitignore.as_ref().is_some_and(init_managed_changed);
 
@@ -2998,6 +3332,7 @@ fn build_board_init(base: &Path) -> Result<BoardInitPreparation, String> {
         changed: init_transaction_changed(&transaction),
         transaction,
         strict: true,
+        git_tracked: target_git_tracked,
         gitignore_updated,
         restored_config,
         old_workflow,
@@ -3041,10 +3376,17 @@ fn validate_board_init_transaction(
             board.version
         ));
     }
-    if transaction.board.before.is_some()
-        && transaction.board.before.as_deref() != Some(transaction.board.after.as_str())
-    {
-        return Err("board init cannot replace an existing board identity".to_string());
+    if let Some(before_raw) = transaction.board.before.as_deref() {
+        if before_raw != transaction.board.after.as_str() {
+            let before_board: BoardConfig = serde_yaml::from_str(before_raw)
+                .map_err(|error| format!("invalid prior board identity: {}", error))?;
+            if before_board.version != board.version
+                || before_board.workflow != board.workflow
+                || before_board.migrated_from_legacy_at != board.migrated_from_legacy_at
+            {
+                return Err("board init cannot replace an existing board identity".to_string());
+            }
+        }
     }
     let inferred = if workflow_markers_present(base, &issues) || issues.is_empty() {
         BoardMode::Strict
@@ -3097,8 +3439,13 @@ fn validate_board_init_transaction(
                 return Err("board init README is not the canonical generated index".to_string());
             }
             if let Some(gitignore) = transaction.gitignore.as_ref() {
-                let expected =
-                    workflow_gitignore_content(gitignore.before.as_deref().unwrap_or_default());
+                let expected = if board.git_tracked == Some(false) {
+                    untracked_workflow_gitignore_content(
+                        gitignore.before.as_deref().unwrap_or_default(),
+                    )
+                } else {
+                    workflow_gitignore_content(gitignore.before.as_deref().unwrap_or_default())
+                };
                 if gitignore.after != expected {
                     return Err("board init Git visibility update is not canonical".to_string());
                 }
@@ -3229,7 +3576,9 @@ fn apply_board_init_files(base: &Path, transaction: &BoardInitTransaction) -> Re
     }
     archive_init_readme_temps(base, transaction)?;
 
-    if transaction.workflow.is_some() {
+    let target_board: BoardConfig = serde_yaml::from_str(&transaction.board.after)
+        .map_err(|error| format!("invalid initialized board identity: {}", error))?;
+    if transaction.workflow.is_some() && target_board.git_tracked != Some(false) {
         for relative in durable_visibility_paths() {
             if git_path_ignored(base, Path::new(relative))? {
                 return Err(format!(
@@ -3438,17 +3787,19 @@ fn validate_sync_file_state(
                 rename.issue_id, error
             )
         })?;
-        if git_path_ignored(base, &from)? {
-            return Err(format!(
-                "handoff sync source is ignored by Git: {}",
-                from.display()
-            ));
-        }
-        if git_path_ignored(base, &to)? {
-            return Err(format!(
-                "handoff sync destination is ignored by Git: {}",
-                to.display()
-            ));
+        if board_is_git_tracked(base)? {
+            if git_path_ignored(base, &from)? {
+                return Err(format!(
+                    "handoff sync source is ignored by Git: {}",
+                    from.display()
+                ));
+            }
+            if git_path_ignored(base, &to)? {
+                return Err(format!(
+                    "handoff sync destination is ignored by Git: {}",
+                    to.display()
+                ));
+            }
         }
     }
     Ok(())
@@ -4413,7 +4764,7 @@ fn prepare_bound_issue(issue: &Issue, document: String) -> Result<(Issue, String
 
 fn preflight_handoff(base: &Path, relative: &Path) -> Result<(), String> {
     safe_relative_path(base, relative, true)?;
-    if git_path_ignored(base, relative)? {
+    if board_is_git_tracked(base)? && git_path_ignored(base, relative)? {
         return Err(format!("handoff is ignored by Git: {}", relative.display()));
     }
     Ok(())
@@ -4721,7 +5072,8 @@ fn upgrade_legacy_handoff(
     let body = if let Ok((_, body)) = split_handoff(&old) {
         body.to_string()
     } else {
-        generated_body(issue)
+        let operator = resolve_operator_name(Some(base));
+        generated_body_for(issue, &operator)
     };
     let document = render_document(&frontmatter_for(base, issue), &body)?;
     let (after, document) = prepare_bound_issue(issue, document)?;
@@ -5477,6 +5829,14 @@ pub fn initialize_workflow(
     base: &Path,
     store: &MannaStore,
 ) -> Result<Option<WorkflowInit>, String> {
+    initialize_workflow_with_tracking(base, store, GitTrackMode::Auto)
+}
+
+pub fn initialize_workflow_with_tracking(
+    base: &Path,
+    store: &MannaStore,
+    track_mode: GitTrackMode,
+) -> Result<Option<WorkflowInit>, String> {
     store
         .validate_storage_root()
         .map_err(|error| error.to_string())?;
@@ -5486,7 +5846,7 @@ pub fn initialize_workflow(
     } else {
         0
     };
-    let preparation = build_board_init(base)?;
+    let preparation = build_board_init_with_mode(base, track_mode)?;
     if preparation.changed {
         run_board_init_transaction(base, store, preparation.transaction.clone())?;
     }
@@ -5545,6 +5905,7 @@ pub fn initialize_workflow(
     }
     Ok(Some(WorkflowInit {
         config,
+        git_tracked: preparation.git_tracked,
         gitignore_updated: preparation.gitignore_updated,
         upgraded_items,
         restored_config: preparation.restored_config,
@@ -5559,13 +5920,14 @@ pub fn validate_scaffold(base: &Path, config: &WorkflowConfig) -> Result<(), Str
     if board.workflow != BoardMode::Strict {
         return Err("board identity is not strict".to_string());
     }
+    let expect_git_tracked = board_is_git_tracked(base)?;
     for relative in durable_paths() {
         safe_relative_path(base, Path::new(relative), false)?;
         let path = base.join(relative);
         if !path.is_file() {
             return Err(format!("missing durable workflow file {}", relative));
         }
-        if git_path_ignored(base, Path::new(relative))? {
+        if expect_git_tracked && git_path_ignored(base, Path::new(relative))? {
             return Err(format!(
                 "durable workflow file {} is ignored by Git",
                 relative
@@ -5591,7 +5953,7 @@ pub fn validate_handoff(
     if !path.is_file() {
         return Err(format!("handoff does not exist: {}", relative.display()));
     }
-    if git_path_ignored(base, &relative)? {
+    if board_is_git_tracked(base)? && git_path_ignored(base, &relative)? {
         return Err(format!("handoff is ignored by Git: {}", relative.display()));
     }
     let text = fs::read_to_string(&path)
@@ -7601,5 +7963,85 @@ mod tests {
         assert!(init.restored_config);
         assert!(temp.path().join(WORKFLOW_FILE).is_file());
         assert!(temp.path().join(HANDOFF_README).is_file());
+    }
+
+    #[test]
+    fn public_local_only_tracking_mode_supports_full_lifecycle_and_flags_accidental_staging() {
+        let temp = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        std::env::set_var("AGENT_DO_HOME", home.path());
+        std::env::set_var("MANNA_TESTING", "1");
+        Command::new("git")
+            .current_dir(temp.path())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        let store = MannaStore::new(temp.path());
+        let init = initialize_workflow_with_tracking(temp.path(), &store, GitTrackMode::False)
+            .unwrap()
+            .unwrap();
+        assert!(!init.git_tracked);
+        assert!(init.gitignore_updated);
+        assert!(!board_is_git_tracked(temp.path()).unwrap());
+        assert!(git_path_ignored(temp.path(), Path::new(BOARD_FILE)).unwrap());
+        assert!(git_path_ignored(temp.path(), Path::new(HANDOFF_README)).unwrap());
+
+        let created = create_paired_issue(
+            temp.path(),
+            &store,
+            &init.config,
+            &issue("mn-c00001", "Local public-repo item"),
+            None,
+        )
+        .unwrap();
+        validate_handoff(temp.path(), &init.config, &created).unwrap();
+        let synced = sync_handoff_presentation(temp.path(), &store, &init.config).unwrap();
+        assert_eq!(synced.renamed, 1);
+        assert!(!ensure_steward_catalog_visible(temp.path()).unwrap());
+
+        crate::federation::initialize(temp.path(), &store).unwrap();
+        let issues = store.load_issues().unwrap();
+        let fed_findings = crate::federation::lint(temp.path(), &issues);
+        assert!(fed_findings.is_empty(), "unexpected federation findings: {:?}", fed_findings);
+        assert!(tracked_local_only_paths(temp.path()).unwrap().is_empty());
+
+        // Accidentally force-staging a local board file is caught immediately.
+        Command::new("git")
+            .current_dir(temp.path())
+            .args(["add", "-f", ".manna/issues.jsonl"])
+            .status()
+            .unwrap();
+        let staged = tracked_local_only_paths(temp.path()).unwrap();
+        assert_eq!(staged, vec![PathBuf::from(".manna/issues.jsonl")]);
+    }
+
+    #[test]
+    fn parse_github_remote_and_operator_resolution_precedence() {
+        assert_eq!(
+            parse_github_owner_repo("https://github.com/ovachiever/agent-do.git").as_deref(),
+            Some("ovachiever/agent-do")
+        );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:acme-cloud/platform-api.git").as_deref(),
+            Some("acme-cloud/platform-api")
+        );
+        assert_eq!(parse_github_owner_repo("/tmp/local-repo"), None);
+
+        let temp = TempDir::new().unwrap();
+        fs::create_dir_all(temp.path().join(".manna")).unwrap();
+        std::env::remove_var("MANNA_OPERATOR_NAME");
+        assert_eq!(
+            resolve_operator_name(Some(temp.path())),
+            "the board operator"
+        );
+        fs::write(
+            temp.path().join(BOARD_FILE),
+            "version: 1\nworkflow: strict\noperator: Alice\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_operator_name(Some(temp.path())), "Alice");
+        std::env::set_var("MANNA_OPERATOR_NAME", "Jordan");
+        assert_eq!(resolve_operator_name(Some(temp.path())), "Jordan");
+        std::env::remove_var("MANNA_OPERATOR_NAME");
     }
 }

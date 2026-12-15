@@ -2,7 +2,7 @@
   "count": 30,
   "items": [
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -34,7 +34,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/23"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -66,7 +66,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/15"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -98,7 +98,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/13"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -151,14 +151,14 @@
       "reasons": [
         "authored_open"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#89",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#89",
+      "repo": "acme-cloud/platform-api",
       "review_decision": "APPROVED",
       "review_requests": 0,
       "state": "open",
-      "title": "Campaign 03: platform glue \u2014 Traction Report, global search, inbox fixes, projects parity, home/directory",
+      "title": "feat(platform): global search, inbox filters, and workspace directory",
       "updated_at": "2026-08-13T18:49:52Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/89"
+      "url": "https://github.com/acme-cloud/platform-api/pull/89"
     },
     {
       "author": "ovachiever",
@@ -182,14 +182,14 @@
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/IAMthat.vision#2",
-      "repo": "ovachiever/IAMthat.vision",
+      "ref": "acme-cloud/web-console#2",
+      "repo": "acme-cloud/web-console",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "fix(security): upgrade Next.js and add CI",
       "updated_at": "2026-07-09T21:15:57Z",
-      "url": "https://github.com/ovachiever/IAMthat.vision/pull/2"
+      "url": "https://github.com/acme-cloud/web-console/pull/2"
     },
     {
       "author": "ovachiever",
@@ -209,18 +209,18 @@
         "verb": "Draft",
         "yours": false
       },
-      "number": 1,
+      "number": 5,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/iamthat-vision#1",
-      "repo": "ovachiever/iamthat-vision",
+      "ref": "acme-cloud/edge-worker#5",
+      "repo": "acme-cloud/edge-worker",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "chore(repo): publish network truth without unsafe assets",
+      "title": "chore(repo): tighten public asset bundle hygiene",
       "updated_at": "2026-07-09T21:20:37Z",
-      "url": "https://github.com/ovachiever/iamthat-vision/pull/1"
+      "url": "https://github.com/acme-cloud/edge-worker/pull/5"
     },
     {
       "author": "ovachiever",
@@ -240,18 +240,18 @@
         "verb": "Draft",
         "yours": false
       },
-      "number": 1,
+      "number": 12,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/dm-ds-lab#1",
-      "repo": "ovachiever/dm-ds-lab",
+      "ref": "acme-cloud/eval-suite#12",
+      "repo": "acme-cloud/eval-suite",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "feat(eval): add IAMthat resonance harness",
+      "title": "feat(eval): add deterministic regression suite",
       "updated_at": "2026-07-09T21:01:28Z",
-      "url": "https://github.com/ovachiever/dm-ds-lab/pull/1"
+      "url": "https://github.com/acme-cloud/eval-suite/pull/12"
     },
     {
       "author": "ovachiever",
@@ -271,18 +271,18 @@
         "verb": "Draft",
         "yours": false
       },
-      "number": 1,
+      "number": 14,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/recognition-oracle#1",
-      "repo": "ovachiever/recognition-oracle",
+      "ref": "acme-cloud/platform-api#14",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "feat(iamthat): add Recognition Oracle funnel",
+      "title": "feat(onboarding): add self-serve workspace funnel",
       "updated_at": "2026-07-09T20:57:48Z",
-      "url": "https://github.com/ovachiever/recognition-oracle/pull/1"
+      "url": "https://github.com/acme-cloud/platform-api/pull/14"
     },
     {
       "author": "ovachiever",
@@ -304,18 +304,18 @@
         "verb": "Resolve conflicts",
         "yours": true
       },
-      "number": 2,
+      "number": 19,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/vms.io---codex-web-version#2",
-      "repo": "ovachiever/vms.io---codex-web-version",
+      "ref": "acme-cloud/web-console#19",
+      "repo": "acme-cloud/web-console",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "fix: update icon import for next og",
       "updated_at": "2025-10-16T15:48:27Z",
-      "url": "https://github.com/ovachiever/vms.io---codex-web-version/pull/2"
+      "url": "https://github.com/acme-cloud/web-console/pull/19"
     },
     {
       "author": "ovachiever",
@@ -335,18 +335,18 @@
         "verb": "Draft",
         "yours": false
       },
-      "number": 1,
+      "number": 20,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/youaretheSTAR.app#1",
-      "repo": "ovachiever/youaretheSTAR.app",
+      "ref": "acme-cloud/web-console#20",
+      "repo": "acme-cloud/web-console",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "Redesign and reorganize website layout and content",
       "updated_at": "2025-10-17T15:34:28Z",
-      "url": "https://github.com/ovachiever/youaretheSTAR.app/pull/1"
+      "url": "https://github.com/acme-cloud/web-console/pull/20"
     },
     {
       "author": "ovachiever",
@@ -365,14 +365,14 @@
       "reasons": [
         "authored_open"
       ],
-      "ref": "Doriandarko/o1-engineer#21",
-      "repo": "Doriandarko/o1-engineer",
+      "ref": "acme-cloud/edge-worker#21",
+      "repo": "acme-cloud/edge-worker",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "Added o1-eng_OR.py for Accessing o1 Models via OpenRouter API",
+      "title": "feat(router): add OpenRouter fallback adapter",
       "updated_at": "2024-10-04T13:46:12Z",
-      "url": "https://github.com/Doriandarko/o1-engineer/pull/21"
+      "url": "https://github.com/acme-cloud/edge-worker/pull/21"
     },
     {
       "author": "ovachiever",
@@ -387,21 +387,21 @@
         "verb": "Resolve conflicts",
         "yours": true
       },
-      "number": 1,
+      "number": 17,
       "reasons": [
         "authored_open"
       ],
-      "ref": "ovachiever/acme-agi#1",
-      "repo": "ovachiever/acme-agi",
+      "ref": "acme-cloud/eval-suite#17",
+      "repo": "acme-cloud/eval-suite",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "Experimental streaming",
       "updated_at": "2024-05-11T01:37:07Z",
-      "url": "https://github.com/ovachiever/acme-agi/pull/1"
+      "url": "https://github.com/acme-cloud/eval-suite/pull/17"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -422,14 +422,14 @@
       "reasons": [
         "maintainer_unreviewed"
       ],
-      "ref": "Acme-Intelligence-Division/vid-watcher#29",
-      "repo": "Acme-Intelligence-Division/vid-watcher",
+      "ref": "acme-cloud/edge-worker#29",
+      "repo": "acme-cloud/edge-worker",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "feat: add Aggregator v1 offline proposal gate",
       "updated_at": "2026-08-13T16:37:47Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vid-watcher/pull/29"
+      "url": "https://github.com/acme-cloud/edge-worker/pull/29"
     },
     {
       "author": "dependabot",
@@ -449,14 +449,14 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#94",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#94",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps): bump pnpm/action-setup from 6.0.9 to 6.0.10",
       "updated_at": "2026-08-10T22:15:12Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/94"
+      "url": "https://github.com/acme-cloud/platform-api/pull/94"
     },
     {
       "author": "dependabot",
@@ -476,14 +476,14 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#93",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#93",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps): bump @ai-sdk/react from 3.0.118 to 4.0.41",
       "updated_at": "2026-08-03T22:20:19Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/93"
+      "url": "https://github.com/acme-cloud/platform-api/pull/93"
     },
     {
       "author": "dependabot",
@@ -503,14 +503,14 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#92",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#92",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps-dev): bump eslint from 9.39.4 to 9.39.5",
       "updated_at": "2026-08-03T22:17:50Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/92"
+      "url": "https://github.com/acme-cloud/platform-api/pull/92"
     },
     {
       "author": "dependabot",
@@ -530,14 +530,14 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#91",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#91",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps): bump @tanstack/react-query-devtools from 5.101.2 to 5.101.4",
       "updated_at": "2026-08-03T22:17:18Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/91"
+      "url": "https://github.com/acme-cloud/platform-api/pull/91"
     },
     {
       "author": "dependabot",
@@ -557,14 +557,14 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#90",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#90",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps): bump the react group across 1 directory with 2 updates",
       "updated_at": "2026-08-10T22:16:55Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/90"
+      "url": "https://github.com/acme-cloud/platform-api/pull/90"
     },
     {
       "author": "dependabot",
@@ -584,17 +584,17 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/vms.io#86",
-      "repo": "Acme-Intelligence-Division/vms.io",
+      "ref": "acme-cloud/platform-api#86",
+      "repo": "acme-cloud/platform-api",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
       "title": "chore(deps): bump the radix-ui group across 1 directory with 19 updates",
       "updated_at": "2026-08-10T22:25:27Z",
-      "url": "https://github.com/Acme-Intelligence-Division/vms.io/pull/86"
+      "url": "https://github.com/acme-cloud/platform-api/pull/86"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -625,7 +625,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/27"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -656,7 +656,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/26"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -682,7 +682,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/25"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 0,
         "passed": 4,
@@ -708,7 +708,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/24"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -734,7 +734,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/18"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -765,7 +765,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/16"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -791,7 +791,7 @@
       "url": "https://github.com/ovachiever/agent-do/pull/10"
     },
     {
-      "author": "ClaudeRogers",
+      "author": "taylor-acme",
       "checks": {
         "failed": 0,
         "passed": 1,
@@ -839,17 +839,17 @@
         "maintainer_unreviewed",
         "bot_author"
       ],
-      "ref": "Acme-Intelligence-Division/acme-inspectV2#4",
-      "repo": "Acme-Intelligence-Division/acme-inspectV2",
+      "ref": "acme-cloud/web-console#4",
+      "repo": "acme-cloud/web-console",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "chore(wren-ai-service): bump the all group across 1 directory with 42 updates",
+      "title": "chore(deps): bump the web-console group across 1 directory with 42 updates",
       "updated_at": "2026-07-27T23:40:43Z",
-      "url": "https://github.com/Acme-Intelligence-Division/acme-inspectV2/pull/4"
+      "url": "https://github.com/acme-cloud/web-console/pull/4"
     },
     {
-      "author": "christyrrell",
+      "author": "jordan-acme",
       "checks": {
         "failed": 1,
         "passed": 3,
@@ -865,14 +865,14 @@
       "reasons": [
         "maintainer_unreviewed"
       ],
-      "ref": "Acme-Intelligence-Division/rhAIzome#1",
-      "repo": "Acme-Intelligence-Division/rhAIzome",
+      "ref": "acme-cloud/eval-suite#1",
+      "repo": "acme-cloud/eval-suite",
       "review_decision": null,
       "review_requests": 0,
       "state": "open",
-      "title": "fix: enable RLS on organisms and evolution_history tables",
+      "title": "fix: enable RLS on workspaces and audit_history tables",
       "updated_at": "2026-04-15T18:59:30Z",
-      "url": "https://github.com/Acme-Intelligence-Division/rhAIzome/pull/1"
+      "url": "https://github.com/acme-cloud/eval-suite/pull/1"
     }
   ],
   "sweep": {

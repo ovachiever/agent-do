@@ -24,7 +24,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],

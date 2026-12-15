@@ -26,12 +26,13 @@ pub enum FindingKind {
     HandoffPresentation,
     WorkflowSprawl,
     OrphanHandoff,
+    WorkflowTracking,
     Skipped,
 }
 
 impl FindingKind {
     /// Every kind, in declaration order (for --only's error text).
-    pub const ALL: [FindingKind; 12] = [
+    pub const ALL: [FindingKind; 13] = [
         FindingKind::LandedOpen,
         FindingKind::DeadClaim,
         FindingKind::BlockerDesync,
@@ -43,6 +44,7 @@ impl FindingKind {
         FindingKind::HandoffPresentation,
         FindingKind::WorkflowSprawl,
         FindingKind::OrphanHandoff,
+        FindingKind::WorkflowTracking,
         FindingKind::Skipped,
     ];
 
@@ -60,6 +62,7 @@ impl FindingKind {
             FindingKind::HandoffPresentation => "handoff_presentation",
             FindingKind::WorkflowSprawl => "workflow_sprawl",
             FindingKind::OrphanHandoff => "orphan_handoff",
+            FindingKind::WorkflowTracking => "workflow_tracking",
             FindingKind::Skipped => "skipped",
         }
     }

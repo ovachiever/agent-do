@@ -498,6 +498,7 @@ fn archive_paths(base: &Path) -> std::result::Result<Vec<PathBuf>, String> {
 pub fn lint(base: &Path, issues: &[Issue]) -> Vec<FederationFinding> {
     let path = federation_path(base);
     let manifest_exists = fs::symlink_metadata(&path).is_ok();
+    let expect_git_tracked = crate::workflow::board_is_git_tracked(base).unwrap_or(true);
     let mut findings = Vec::new();
     match read_optional_text(&path, "federation manifest") {
         Ok(Some(text)) => match serde_yaml::from_str::<FederationManifest>(&text) {
@@ -518,21 +519,23 @@ pub fn lint(base: &Path, issues: &[Issue]) -> Vec<FederationFinding> {
                     }),
                     _ => {}
                 }
-                match git_tracked(base, Path::new(FEDERATION_FILE)) {
-                    Ok(true) => {}
-                    Ok(false) => findings.push(FederationFinding {
-                        issue_id: "board".to_string(),
-                        rule: "federation_tracking",
-                        detail: format!(
-                            "durable federation file {} is not tracked by Git (git-tracked: no)",
-                            FEDERATION_FILE
-                        ),
-                    }),
-                    Err(error) => findings.push(FederationFinding {
-                        issue_id: "board".to_string(),
-                        rule: "federation_tracking",
-                        detail: error,
-                    }),
+                if expect_git_tracked {
+                    match git_tracked(base, Path::new(FEDERATION_FILE)) {
+                        Ok(true) => {}
+                        Ok(false) => findings.push(FederationFinding {
+                            issue_id: "board".to_string(),
+                            rule: "federation_tracking",
+                            detail: format!(
+                                "durable federation file {} is not tracked by Git (git-tracked: no)",
+                                FEDERATION_FILE
+                            ),
+                        }),
+                        Err(error) => findings.push(FederationFinding {
+                            issue_id: "board".to_string(),
+                            rule: "federation_tracking",
+                            detail: error,
+                        }),
+                    }
                 }
             }
             Err(error) => findings.push(FederationFinding {
@@ -626,21 +629,23 @@ pub fn lint(base: &Path, issues: &[Issue]) -> Vec<FederationFinding> {
                         detail: format!("failed to read {}: {}", relative.display(), error),
                     }),
                 }
-                match git_tracked(base, &relative) {
-                    Ok(true) => {}
-                    Ok(false) => findings.push(FederationFinding {
-                        issue_id: "board".to_string(),
-                        rule: "federation_tracking",
-                        detail: format!(
-                            "durable federation archive {} is not tracked by Git (git-tracked: no)",
-                            relative.display()
-                        ),
-                    }),
-                    Err(error) => findings.push(FederationFinding {
-                        issue_id: "board".to_string(),
-                        rule: "federation_tracking",
-                        detail: error,
-                    }),
+                if expect_git_tracked {
+                    match git_tracked(base, &relative) {
+                        Ok(true) => {}
+                        Ok(false) => findings.push(FederationFinding {
+                            issue_id: "board".to_string(),
+                            rule: "federation_tracking",
+                            detail: format!(
+                                "durable federation archive {} is not tracked by Git (git-tracked: no)",
+                                relative.display()
+                            ),
+                        }),
+                        Err(error) => findings.push(FederationFinding {
+                            issue_id: "board".to_string(),
+                            rule: "federation_tracking",
+                            detail: error,
+                        }),
+                    }
                 }
             }
         }

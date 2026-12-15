@@ -44,44 +44,44 @@ The Rust binary is `manna-core`. The wrapper resolves `target/release/manna-core
 falls back to `target/debug/manna-core`, and can also use a `manna-core` binary on
 `$PATH`.
 
-### Authenticated Holy operator completion
+### Authenticated GUI operator completion
 
-Holy requests operator authority on the existing `done` and `identity` paths
-with `MANNA_OPERATOR=holy-gui` and its private `MANNA_SESSION_ID`/`MANNA_SESSION_TOKEN`
-pin. This is a request, not an override. Manna requires all of the following:
+A signed host supervisor GUI may request operator authority on the `done` and
+`identity` paths using `MANNA_OPERATOR` together with its private
+`MANNA_SESSION_ID`/`MANNA_SESSION_TOKEN` pin. This is a verified request, never
+an environment override. Manna requires all of the following:
 
 - The system process table shows the complete ancestry and no `claude`,
   `codex`, `agy`, or `opencode` anywhere above the caller. An unreadable or
   incomplete ancestry and `HostSession::Unseen` refuse authority.
 - No agent session/runtime marker is present, even with an empty value.
-- A running Holy GUI or Apple-signed SSH server is in that ancestry. Its
+- A verified host GUI or Apple-signed SSH server is in that ancestry. Its
   code identity and running code hash are verified using the kernel process,
   and its process incarnation must remain unchanged during verification.
 - The pin matches the existing, same-user, mode-0600 regular `manna-actor.json`
-  under `~/Library/Application Support/org.holyghostty.app/HolyGhostty/`
-  (or `org.holyghostty.app.debug`). Symlinks and malformed credentials refuse.
+  in the host application's private `Application Support` directory. Symlinks
+  and malformed credentials refuse.
 
-Holy checks the originating GUI with `identity --json` before remote completion.
-Host Link uses the target account's existing Holy credential; forwarded session
-labels/tokens do not confer operator authority on that host. The helper preserves
-agent markers, and the target Manna binary repeats the ancestry and credential
-checks. A target without its own Holy credential refuses; no identity is silently
-enrolled. Running-code verification currently supports macOS only.
+The supervisor checks the originating GUI with `identity --json` before remote
+completion. Remote host links use the target account's existing host credential;
+forwarded session labels/tokens do not confer operator authority on that host.
+The helper preserves agent markers, and the target Manna binary repeats the
+ancestry and credential checks. A target without its own host credential
+refuses; no identity is silently enrolled. Running-code verification currently
+supports macOS only.
 
 As with Manna's existing machine key, this is a same-account process boundary,
 not a sandbox against someone who can modify the trusted application or read
 and replace that account's private files. Local development builds are ad-hoc
 signed, so the bundle identifier is never sufficient without the private
-credential and non-agent ancestry. No environment setting, public `holy-` label,
+credential and non-agent ancestry. No environment setting, public session label,
 or agent-owned terminal alone grants operator authority. Ordinary explicit pins
 retain their existing ownership semantics unless this request passes every gate.
 
 Focused validation: `cargo test --lib host::tests`,
 `cargo test --lib gui_operator::tests`, and `cargo test --test gui_operator`.
 The ignored child entry in the last suite is executed four times by its parent
-under actual fixture executables named for each runtime. Positive real CLI
-completion is exercised by Holy's guarded, app-hosted candidate tests, with
-`TEST_RUNNER_HOLY_MANNA_CANDIDATE_AGENT_DO` pointing at an isolated built checkout.
+under actual fixture executables named for each runtime.
 
 ### Verify Installation
 
@@ -125,20 +125,22 @@ agent-do manna context
 
 ## Commands
 
-### `init`
+### `init [--git-tracked auto|true|false]`
 
-Initialize `.manna/` and the tracked `.handoff/` work-order root in the current
+Initialize `.manna/` and the `.handoff/` work-order root in the current
 location. New or empty boards receive strict workflow version 2, board-owned
 `.manna/handoff-order.yaml`, and a generated `.handoff/README.md`. Existing
 nonempty legacy boards are classified explicitly and left unchanged. Strict
 mode is pinned independently in `.manna/board.yaml`; deleting the workflow
-config cannot turn validation off. Local ignore rules are narrowed so
-the board and work orders remain Git-visible while the runtime lock stays
-ignored. Every successful init also creates or preserves the tracked public
-identity in `.manna/federation.yaml`; no relation is inferred.
+config cannot turn validation off. Under `--git-tracked auto` (default), private
+repositories track `.manna/` and `.handoff/` in Git while public GitHub
+repositories set `git_tracked: false` in `.manna/board.yaml` and keep `.manna/`
+and `.handoff/` gitignored on local disk. Every successful init also creates or
+preserves the board identity in `.manna/federation.yaml`; no relation is inferred.
 
 ```bash
 agent-do manna init
+agent-do manna init --git-tracked false
 ```
 
 **Output:**
@@ -149,6 +151,7 @@ path: .manna
 workflow: strict
 workflow_version: 2
 handoff_path: .handoff
+git_tracked: true
 gitignore_updated: false
 recovered_transactions: 0
 upgraded_items: 0
@@ -664,7 +667,7 @@ The human window: a read-only cockpit on `127.0.0.1:7777`. `/` is the estate
 (every registered board with needs-you / working / here); `/<name>` is one
 board:
 
-- **three tabs** — `inbox` (every ask, one shape per row: who/what · the ask ·
+- **three tabs**: `inbox` (every ask, one shape per row: who/what · the ask ·
   the verb you perform: grant, fix, rule, split, close, read, launch),
   `board` (now / next / waiting, chips `live · +done · dreams · track`, a
   `list | timeline` switch), `coordination` (needs you, peers with what they
@@ -757,13 +760,9 @@ null, recording `children.stall`. A lane that ends releases the track with
   one, or schedules anything: the board changes state, and whoever reads it
   next acts.
 - A paired track is `effective: ready|waiting|active|done` on every consumer
-  of `state`. The Holy board's worker dispatch additionally guards
-  `kind == "item"` in its refusal
-  (`macos/Sources/HolyGhostty/Board/HolyMannaBoardWorker.swift`,
-  `HolyMannaWorkerDispatch.refusal`); until that guard admits a ready track,
-  Holy will refuse to launch one even though the row carries every field it
-  reads. That counterpart is Holy's to change; `manna serve`'s launch pointer
-  needs nothing.
+  of `state`. External GUI wave launchers that restrict launches to
+  `kind == "item"` refuse to launch a track until their item-kind guard opts in;
+  `manna serve`'s launch pointer needs nothing.
 - Older `manna-core` binaries read a strict board that holds a paired track as
   invalid (`cannot carry an item handoff`); rebuild them. No track gains a
   handoff until someone creates one or runs `handoff attach`.
@@ -982,7 +981,7 @@ cargo test
 1. **Minimal** - <5K LOC total
 2. **Git-friendly** - JSONL diffs cleanly
 3. **Agent-first** - YAML output, no colors/spinners
-4. **Robust** - Atomic lifecycle mutations plus recoverable row/file transactions
+4. **Crash-safe** - Atomic lifecycle mutations plus recoverable row/file transactions
 5. **Simple** - No database or async runtime; explicit board and workflow identities
 6. **Fast** - <100ms for all operations
 
@@ -1047,7 +1046,7 @@ the same data is YAML. The existing wrong-board `show` pointer uses this lookup.
 
 Run `agent-do manna sync` after creating, reordering, or unblocking tickets,
 then `agent-do manna plan`. The report uses the same read-only state and
-planner as Holy War Plan. It never renews Coord presence or changes the board.
+planner as live wave dispatch surfaces. It never renews Coord presence or changes the board.
 A stale catalog prints `stale_items` and asks for a sync; it cannot launch work.
 
 ```bash

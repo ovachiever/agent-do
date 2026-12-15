@@ -5,7 +5,7 @@
   "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
   "observed_at": "2026-11-03T21:16:34Z",
   "consumer": {
-    "agent_id": "session-holyfixturea",
+    "agent_id": "session-wakefixturea",
     "presence": "active"
   },
   "demands": [
@@ -31,7 +31,7 @@
             "local build and test"
           ],
           "attempt": null,
-          "authorized_by": "Erik, 2026-11-03, via Claude",
+          "authorized_by": "Board Operator, 2026-11-03, via Claude",
           "excludes": [
             "applying it to staging or production"
           ],
@@ -111,8 +111,8 @@
         "demand_id": "drp-88440f5131eb:r2:c3b1196294d8",
         "request": {
           "id": "wrq-7eb55be4ff8a",
-          "consumer": "session-holyfixturea",
-          "consumer_label": "session-holyfixturea",
+          "consumer": "session-wakefixturea",
+          "consumer_label": "session-wakefixturea",
           "consumer_presence": "active",
           "requested_at": "2026-11-03T21:16:28Z",
           "age": "6s ago",
@@ -121,10 +121,10 @@
           "dispatch": null,
           "outcome": {
             "at": "2026-11-03T21:16:29Z",
-            "by": "session-holyfixturea",
+            "by": "session-wakefixturea",
             "corrects": {
               "at": "2026-11-03T21:16:28Z",
-              "by": "session-holyfixturea",
+              "by": "session-wakefixturea",
               "evidence": "the host link reconnected before the submit reply arrived",
               "state": "unknown"
             },
@@ -225,8 +225,8 @@
         "demand_id": "drp-c1747dfd60f5:r1:c3b1196294d8",
         "request": {
           "id": "wrq-8cf811daa747",
-          "consumer": "session-holyfixtured",
-          "consumer_label": "session-holyfixtured",
+          "consumer": "session-wakefixtured",
+          "consumer_label": "session-wakefixtured",
           "consumer_presence": "dead",
           "requested_at": "2026-11-03T21:16:33Z",
           "age": "1s ago",
@@ -238,7 +238,7 @@
         },
         "lapsed": {
           "request": "wrq-8cf811daa747",
-          "consumer": "session-holyfixtured",
+          "consumer": "session-wakefixtured",
           "consumer_presence": "dead",
           "reclaimable": true,
           "dispatch_started_at": null,
@@ -335,8 +335,8 @@
         "demand_id": "drp-0d75dc4df7b6:r1:c3b1196294d8",
         "request": {
           "id": "wrq-ae6a4e474785",
-          "consumer": "session-holyfixturec",
-          "consumer_label": "session-holyfixturec",
+          "consumer": "session-wakefixturec",
+          "consumer_label": "session-wakefixturec",
           "consumer_presence": "dead",
           "requested_at": "2026-11-03T21:16:30Z",
           "age": "4s ago",
@@ -344,7 +344,7 @@
           "waiting": null,
           "dispatch": {
             "at": "2026-11-03T21:16:30Z",
-            "by": "session-holyfixturec",
+            "by": "session-wakefixturec",
             "evidence": "tmux pane %7, server epoch 12, worker pid alive, composer empty",
             "instruction": "The ledger has entries concerning you; run `agent-do coord interrupts` and `agent-do coord drops --for-me`.",
             "recipient": {
@@ -359,7 +359,7 @@
           },
           "outcome": {
             "at": "2026-11-03T21:16:33Z",
-            "by": "session-holyfixturea",
+            "by": "session-wakefixturea",
             "evidence": "pane %7 scrollback shows the wake instruction after epoch 12; composer empty",
             "state": "submitted"
           },

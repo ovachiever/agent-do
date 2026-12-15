@@ -3,8 +3,8 @@
   "tool": "coord",
   "request": {
     "after": null,
-    "consumer": "session-holyfixturea",
-    "consumer_label": "session-holyfixturea",
+    "consumer": "session-wakefixturea",
+    "consumer_label": "session-wakefixturea",
     "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
     "dispatch": null,
     "drop_id": "drp-88440f5131eb",
@@ -12,13 +12,13 @@
     "history": [
       {
         "at": "2026-11-03T21:16:23Z",
-        "by": "session-holyfixturea",
+        "by": "session-wakefixturea",
         "event": "requested"
       },
       {
         "event": "waiting",
         "at": "2026-11-03T21:16:24Z",
-        "by": "session-holyfixturea",
+        "by": "session-wakefixturea",
         "reason": "session busy: a tool call is in flight"
       }
     ],
@@ -31,7 +31,7 @@
     "waiting": {
       "reason": "session busy: a tool call is in flight",
       "at": "2026-11-03T21:16:24Z",
-      "by": "session-holyfixturea"
+      "by": "session-wakefixturea"
     }
   },
   "phase": "reservation",
@@ -60,7 +60,7 @@
           "local build and test"
         ],
         "attempt": null,
-        "authorized_by": "Erik, 2026-11-03, via Claude",
+        "authorized_by": "Board Operator, 2026-11-03, via Claude",
         "excludes": [
           "applying it to staging or production"
         ],
@@ -140,8 +140,8 @@
       "demand_id": "drp-88440f5131eb:r1:c3b1196294d8",
       "request": {
         "id": "wrq-2ace20b071f9",
-        "consumer": "session-holyfixturea",
-        "consumer_label": "session-holyfixturea",
+        "consumer": "session-wakefixturea",
+        "consumer_label": "session-wakefixturea",
         "consumer_presence": "active",
         "requested_at": "2026-11-03T21:16:23Z",
         "age": "1s ago",
@@ -149,7 +149,7 @@
         "waiting": {
           "reason": "session busy: a tool call is in flight",
           "at": "2026-11-03T21:16:24Z",
-          "by": "session-holyfixturea"
+          "by": "session-wakefixturea"
         },
         "dispatch": null,
         "outcome": null,

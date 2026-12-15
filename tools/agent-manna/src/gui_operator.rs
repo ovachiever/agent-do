@@ -1,4 +1,4 @@
-//! Holy's existing private actor credential authenticates an explicit GUI
+//! Host desktop actor credential authentication for an explicit GUI
 //! operator request. It never replaces the independent host/ancestry gate.
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -9,35 +9,42 @@ use serde::Deserialize;
 use crate::issue::SessionIdentity;
 use crate::workflow::reject_symlink_components;
 
-pub const REQUEST: &str = "holy-gui";
+pub const REQUEST: &str = "host-gui";
+pub const LEGACY_REQUEST: &str = "holy-gui";
+
+pub fn is_request(value: Option<&str>) -> bool {
+    matches!(value, Some(REQUEST | LEGACY_REQUEST))
+}
 
 #[derive(Deserialize)]
-struct HolyIdentity {
+struct HostActorIdentity {
     session_id: String,
     token: String,
 }
 
 pub fn authenticate(identity: &SessionIdentity) -> Result<(), String> {
-    let home = std::env::var_os("HOME").ok_or("Holy operator credential home is unavailable")?;
+    let home = std::env::var_os("HOME").ok_or("host operator credential home is unavailable")?;
     authenticate_at(identity, Path::new(&home))
 }
 
 fn authenticate_at(identity: &SessionIdentity, home: &Path) -> Result<(), String> {
-    for bundle in ["org.holyghostty.app", "org.holyghostty.app.debug"] {
-        let path = home
-            .join("Library/Application Support")
-            .join(bundle)
-            .join("HolyGhostty/manna-actor.json");
+    let candidates = [
+        home.join("Library/Application Support/com.agent-do.host/AgentDoHost/manna-actor.json"),
+        home.join("Library/Application Support/com.agent-do.host.debug/AgentDoHost/manna-actor.json"),
+        home.join("Library/Application Support/org.holyghostty.app/HolyGhostty/manna-actor.json"),
+        home.join("Library/Application Support/org.holyghostty.app.debug/HolyGhostty/manna-actor.json"),
+    ];
+    for path in candidates {
         if matches!(read_identity(&path), Ok(ref stored) if stored.id() == identity.id() && stored.proof() == identity.proof())
         {
             return Ok(());
         }
     }
-    Err("GUI operator credential does not match a private Holy actor identity on this host".into())
+    Err("GUI operator credential does not match a private host actor identity on this host".into())
 }
 
 fn read_identity(path: &Path) -> Result<SessionIdentity, String> {
-    reject_symlink_components(path, "Holy actor credential")?;
+    reject_symlink_components(path, "host actor credential")?;
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -50,10 +57,10 @@ fn read_identity(path: &Path) -> Result<SessionIdentity, String> {
     }
     let file = options
         .open(path)
-        .map_err(|_| "Holy actor credential is unavailable")?;
+        .map_err(|_| "host actor credential is unavailable")?;
     let info = file
         .metadata()
-        .map_err(|_| "Holy actor credential metadata is unavailable")?;
+        .map_err(|_| "host actor credential metadata is unavailable")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -61,22 +68,22 @@ fn read_identity(path: &Path) -> Result<SessionIdentity, String> {
             fn geteuid() -> u32;
         }
         if info.uid() != unsafe { geteuid() } || info.mode() & 0o777 != 0o600 {
-            return Err("Holy actor credential must be private to this account".into());
+            return Err("host actor credential must be private to this account".into());
         }
     }
     if !info.is_file() || info.len() > 4096 {
-        return Err("Holy actor credential is not a bounded regular file".into());
+        return Err("host actor credential is not a bounded regular file".into());
     }
     let mut contents = Vec::new();
     file.take(4097)
         .read_to_end(&mut contents)
-        .map_err(|_| "Holy actor credential is unreadable")?;
+        .map_err(|_| "host actor credential is unreadable")?;
     if contents.len() > 4096 {
-        return Err("Holy actor credential is too large".into());
+        return Err("host actor credential is too large".into());
     }
-    let stored: HolyIdentity =
-        serde_json::from_slice(&contents).map_err(|_| "Holy actor credential is invalid")?;
-    if !stored.session_id.starts_with("holy-")
+    let stored: HostActorIdentity =
+        serde_json::from_slice(&contents).map_err(|_| "host actor credential is invalid")?;
+    if !(stored.session_id.starts_with("host-") || stored.session_id.starts_with("holy-"))
         || stored.session_id.len() > 80
         || !stored
             .session_id
@@ -88,7 +95,7 @@ fn read_identity(path: &Path) -> Result<SessionIdentity, String> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
-        return Err("Holy actor credential is invalid".into());
+        return Err("host actor credential is invalid".into());
     }
     SessionIdentity::from_token(&stored.session_id, &stored.token)
 }
