@@ -67,8 +67,8 @@ uses those lifecycle hooks, not Codex's separate `notify` command, so existing
 notification chains are unchanged. Features/hooks and the registrations must
 be enabled in the host; editing this repo does not install or enable them.
 
-This checkout has no OpenCode hook/plugin installer. OpenCode and other
-unintegrated harnesses therefore retain poll-at-pause behavior; no automatic
+OpenCode 2.x receives the bell through its plugin ([OpenCode](#opencode)).
+Other unintegrated harnesses retain poll-at-pause behavior; no automatic
 delivery is claimed for them. A notification-only host can surface only the
 same fixed nudge through its supported adapter; no alternative message path
 is part of this implementation. The bell does not launch, resume, or wake an
@@ -125,6 +125,9 @@ select a different runtime deliberately.
 ./install.sh --no-codex     # Skip Codex install even when ~/.codex/ is present
 ./install.sh --antigravity  # Force the Antigravity CLI hook install even without agy
 ./install.sh --no-antigravity  # Skip it even when agy is installed
+./install.sh --opencode  # Force the OpenCode plugin install even when OpenCode is not found
+./install.sh --no-opencode  # Skip it even when OpenCode is installed
+./install.sh --opencode-only  # Only the OpenCode adapter and plugin
 ./install.sh --uninstall    # Remove symlink, breadcrumb, generated index, and hook wrappers
 ```
 
@@ -136,6 +139,7 @@ What the installer actually does, in order:
 4. Writes the Claude hook **wrappers** to `~/.claude/hooks/`; `CLAUDE_HOOK_SPECS` in `install.sh` lists the sources, including `agent-do-quantity-check.py` and `agent-do-prose-lint.py`
 5. Optionally writes the Codex wrappers declared in `CODEX_HOOK_SPECS` to `~/.codex/hooks/`
 5b. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
+5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
 6. Installs Python dependencies through one Python 3.10+ interpreter and records that exact runtime at `~/.agent-do/python-path`
 7. Interactively offers `npm install` for browse/unbrowse and `cargo build --release` for manna
 8. Runs `agent-do --health`
@@ -301,6 +305,16 @@ The nomination is taken only on the kernel's word: the caller runs in the `agy` 
 `agy` can run the agent's commands inside a terminal sandbox, and does so in `auto` mode, the mode a session with no saved mode starts in. There an agent-do under your home directory cannot be executed and the process table cannot be read, so the agent's own `agent-do` commands identify nobody (exit 2 from agent-do where it can run at all; never the launching session). Hooks run outside the sandbox, so binding is unaffected. The sandbox is a setting of the session: an allow rule such as `command(agent-do)` decides whether `agy` asks before running a command, not where it runs. A session whose agent should take part in agent-do is started with the sandbox off; [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) gives the settings that were run and what turning it off means for every other command.
 
 The installer ends by saying what is in place: whether `agy` was found and whether it is the signed code a bind requires (its signature is checked; it is never run), whether the wrapper exists, whether the entry is registered, stale, or switched off, and what the trust record holds. Antigravity has no session-end, prompt-submit or notification event, so there is no `coord stop` on exit (the `agy` process ending retires the session) and no `needs-user` pulse from this hook. Registering it signs nobody in and starts nothing.
+
+## OpenCode
+
+OpenCode 2.x loads every file in the `plugins/` folder of its config directory (`$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). agent-do owns one file there, `agent-do.ts`:
+
+```bash
+./install.sh --opencode-only   # the adapter and the plugin, nothing else
+```
+
+The plugin sends OpenCode's session, prompt, tool and turn-end events to an adapter under `~/.agent-do/hooks/opencode/`, which runs the same hook scripts the other runtimes use. The installer refuses OpenCode 1.x and refuses to replace a file it did not write. Events, identity and limits: [hooks/opencode/README.md](../hooks/opencode/README.md).
 
 ## Environment the hooks establish
 

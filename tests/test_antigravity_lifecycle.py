@@ -845,7 +845,7 @@ def test_host_neutral_wake_context(root: Path) -> None:
         payload = {"lastUserInput": "continue", "invocationNum": 1}
         guidance = "Wake mode: " + mode
         with patch.object(life, "run_script", return_value={}), patch.object(life, "wake_context", return_value=guidance) as wake, \
-             patch.object(life.subprocess, "run", side_effect=AssertionError("lifecycle must not invoke host presentation")):
+             patch.object(life.hook_runner.subprocess, "run", side_effect=AssertionError("lifecycle must not invoke host presentation")):
             reply = life.run(ROOT, "PreInvocation", payload, mode, project, env, None, {})
             require(guidance in json.dumps(reply), f"first prompt renders {mode}: {reply}")
             require(life.run(ROOT, "PreInvocation", payload, mode, project, env, None, {}) is None, "same invocation is deduplicated")

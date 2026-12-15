@@ -19,7 +19,7 @@ export AGENT_DO_HOME="$TEST_DIR/.agent-do-home"
 export AGENT_DO_MANNA_AI=0
 # Individual cases supply runtime identities explicitly. Do not let Claude
 # Code's native Bash export turn no-identity cases into authenticated callers.
-unset CLAUDE_CODE_SESSION_ID
+unset CLAUDE_CODE_SESSION_ID OPENCODE_SESSION_ID OPENCODE OPENCODE_CLIENT
 
 # Build the Rust binary so this test validates the current source tree.
 if ! cargo build --release --quiet --manifest-path "$SCRIPT_DIR/../Cargo.toml"; then

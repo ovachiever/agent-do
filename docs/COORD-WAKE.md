@@ -31,13 +31,13 @@ A consumer is an ordinary coord participant. It runs the commands with:
 
 ```
 AGENT_DO_COORD_SESSION=<stable consumer id, e.g. holy:<host>:<server-epoch>>
-AGENT_DO_COORD_WAKE_RUNTIMES=claude,codex,antigravity  # only runtimes this consumer delivers to
+AGENT_DO_COORD_WAKE_RUNTIMES=claude,codex,antigravity,opencode  # only runtimes this consumer delivers to
 AGENT_DO_COORD_PID=<the consumer's own long-lived pid>
 AGENT_DO_COORD_PID_START=<ps -o lstart= of that pid>   # optional; coord reads it when absent
 ```
 
 `AGENT_DO_COORD_WAKE_RUNTIMES` declares consumer coverage as comma-separated
-runtime names (`claude`, `codex`, `antigravity`), trimmed, lowercased, deduplicated
+runtime names (`claude`, `codex`, `antigravity`, `opencode`), trimmed, lowercased, deduplicated
 and sorted. Unset or wholly invalid values, and legacy leases without coverage,
 default to `claude`. `wake_wiring` exposes each consumer's `runtimes` and their
 union as `deliverable_runtimes`. A harness receives host-pushed guidance only

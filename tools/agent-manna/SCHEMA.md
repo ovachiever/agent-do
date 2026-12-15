@@ -123,7 +123,7 @@ structured `--dispatch '<json>'` / `--clear-dispatch`):
 
 - `actor`: `builder` | `reviewer` | `operator`
 - `intent`: 1-64 ASCII `[a-z0-9_-]` characters, trimmed and normalized lowercase; `--dispatch-intent` aliases `--intent`, and `update --intent ""` clears it
-- `runtime`: `codex` | `claude` | `antigravity`
+- `runtime`: `codex` | `claude` | `antigravity` | `opencode` (OpenCode 2.0 or later; models are `provider/model`)
 - `tier`: `flagship` | `fast`
 - `model`: explicit model override string (1–200 chars, no control characters; takes precedence over `tier`)
 - `level`: `low` | `med` | `high` | `xhigh` | `max`

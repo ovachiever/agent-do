@@ -717,6 +717,7 @@ class Board:
             "CLAUDE_SESSION_ID",
             "CLAUDE_AGENT_ID",
             "CLAUDE_CODE_SESSION_ID",
+            "OPENCODE_SESSION_ID",
             "ANTIGRAVITY_CONVERSATION_ID",
             "AGENT_DO_SERVE_AI",
         ):
@@ -1703,6 +1704,7 @@ def test_sync_allowlists_catalog_on_an_ignoring_board() -> None:
             "CLAUDE_SESSION_ID",
             "CLAUDE_AGENT_ID",
             "CLAUDE_CODE_SESSION_ID",
+            "OPENCODE_SESSION_ID",
             "ANTIGRAVITY_CONVERSATION_ID",
         ):
             base.pop(var, None)

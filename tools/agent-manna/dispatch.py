@@ -20,7 +20,10 @@ from contextlib import contextmanager
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIXES = ('ANTIGRAVITY_', 'MANNA_', 'CLAUDE', 'CODEX_', 'AGENT_DO_COORD_', 'TMUX', 'DIRENV_')
+PREFIXES = ('ANTIGRAVITY_', 'MANNA_', 'CLAUDE', 'CODEX_', 'OPENCODE', 'AGENT_DO_COORD_', 'TMUX', 'DIRENV_')
+RUNTIMES = ('codex', 'claude', 'antigravity', 'opencode')
+# First line of the plugin install.sh writes (OPENCODE_PLUGIN_STAMP there).
+OPENCODE_PLUGIN_STAMP = '// agent-do-opencode-plugin '
 
 
 class Refused(Exception):
@@ -82,7 +85,7 @@ def clean_environment():
 
 
 def locate_runtime(runtime):
-    name = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy'}[runtime]
+    name = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy', 'opencode': 'opencode'}[runtime]
     env = clean_environment()
     # Login configuration supplies the normal user PATH, without caller identity.
     shell = env.get('SHELL', '/bin/sh')
@@ -91,7 +94,7 @@ def locate_runtime(runtime):
     home = Path.home()
     versions = sorted((home / '.nvm/versions/node').glob('v*/bin'),
                       key=lambda p: tuple(int(n) for n in re.findall(r'\d+', p.parent.name)), reverse=True)
-    paths += [str(p) for p in versions] + [str(home / '.local/bin'), '/opt/homebrew/bin',
+    paths += [str(p) for p in versions] + [str(home / '.opencode/bin'), str(home / '.local/bin'), '/opt/homebrew/bin',
               '/usr/local/bin', str(home / '.npm-global/bin'), str(home / '.npm/bin')]
     for directory in paths:
         candidate = Path(directory) / name
@@ -169,6 +172,43 @@ def antigravity_preflight(root):
         inspect(directory)
 
 
+def opencode_preflight(executable, model, effort):
+    """Refuse a worker that would start without agent-do, or at another effort than the plan says."""
+    result = run([executable, '--version'], env=clean_environment(), check=False)
+    version = re.search(r'(\d+)\.\d+\.\d+', result.stdout)
+    if result.returncode or not version:
+        raise Refused(f'OpenCode version unavailable from {executable}: {(result.stderr or result.stdout).strip()}')
+    if int(version[1]) < 2:
+        raise Refused(f'OpenCode {version[0]} at {executable}: OpenCode v2 required (2.0.0 or later)')
+    home = Path.home()
+    config = os.environ.get('OPENCODE_CONFIG_DIR') or Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config') / 'opencode'
+    plugin = Path(config) / 'plugins/agent-do.ts'
+    adapter = Path(os.environ.get('AGENT_DO_HOME') or home / '.agent-do') / 'hooks/opencode/agent-do-opencode-hook.py'
+    if not plugin.is_file() or not plugin.read_text(encoding='utf-8').startswith(OPENCODE_PLUGIN_STAMP):
+        raise Refused(f'agent-do OpenCode plugin not installed at {plugin}; run ./install.sh --opencode-only')
+    if not adapter.is_file():
+        raise Refused(f'agent-do OpenCode adapter not installed at {adapter}; run ./install.sh --opencode-only')
+    # OpenCode remembers the last effort picked for a model and prefers it to any config.
+    saved = Path(os.environ.get('XDG_STATE_HOME') or home / '.local/state') / 'opencode/model.json'
+    try:
+        remembered = json.loads(saved.read_text(encoding='utf-8')).get('variant', {}).get(model) if saved.is_file() else None
+    except (OSError, ValueError, AttributeError) as exc:
+        raise Refused(f'Unreadable OpenCode model preferences {saved}: {exc}') from exc
+    if remembered is not None and remembered != effort:
+        raise Refused(f"OpenCode remembers effort '{remembered}' for {model} and would run it instead of '{effort}'; "
+                      f"pass the matching --level, or pick '{effort}' for that model in OpenCode")
+
+
+def opencode_config(model, effort=None):
+    """The model and effort as OpenCode reads them: the variant counts only on the top-level model in its TUI."""
+    if '/' not in model:
+        raise Refused(f"OpenCode models are named provider/model, not '{model}'")
+    if not effort:
+        return json.dumps({'model': model})
+    chosen = f'{model}#{effort}'
+    return json.dumps({'model': chosen, 'agents': {'build': {'model': chosen}}})
+
+
 def startup_brief(root, issue, plan):
     item_id = issue['id']
     brief = f'''Claim and build {item_id} in {root}.
@@ -205,12 +245,12 @@ def launch_plan(root, row, shown, args):
     verify_handoff(root, issue)
     profile = shown.get('dispatch_resolved') or {}
     runtime = args.runtime or profile.get('runtime') or 'codex'
-    if runtime not in {'codex', 'claude', 'antigravity'}:
+    if runtime not in RUNTIMES:
         raise Refused(f'Unsupported runtime: {runtime}')
     model = args.model if args.model is not None else profile.get('model')
     if not model:
-        model = {'codex': 'gpt-6-astra', 'claude': 'fable', 'antigravity': ''}[runtime]
-    level = args.level or profile.get('level') or ('high' if runtime == 'antigravity' else 'max')
+        model = {'codex': 'gpt-6-astra', 'claude': 'fable', 'antigravity': '', 'opencode': 'openai/gpt-6-astra'}[runtime]
+    level = args.level or profile.get('level') or ('high' if runtime in {'antigravity', 'opencode'} else 'max')
     if level not in {'low', 'med', 'high', 'xhigh', 'max'}:
         raise Refused(f'Unsupported level: {level}')
     if runtime == 'antigravity' and level == 'max':
@@ -222,6 +262,8 @@ def launch_plan(root, row, shown, args):
     executable = locate_runtime(runtime)
     if runtime == 'antigravity':
         antigravity_preflight(root)
+    elif runtime == 'opencode':
+        opencode_preflight(executable, model, effort)
     plan = dict(id=item_id, kind=kind, title=issue['title'], prompt=issue['prompt'],
                 handoff_digest=issue['handoff_digest'], runtime=runtime, model=model, level=level,
                 effort=effort, isolation=isolation, executable=executable,
@@ -235,6 +277,8 @@ def launch_plan(root, row, shown, args):
                  'check_for_update_on_startup=false', '--no-daemon', '--', brief]
     elif runtime == 'claude':
         argv += ['--model', model, '--effort', effort, '--', brief]
+    elif runtime == 'opencode':
+        argv += ['--standalone', '--auto', '--prompt', brief]
     else:
         argv += (['--model', model] if model else []) + ['--effort', effort, '--prompt-interactive', brief]
     prefix = shlex.quote(str(Path(executable).parent)) + ':'
@@ -243,6 +287,12 @@ def launch_plan(root, row, shown, args):
     command = 'export PATH=' + prefix + '"$PATH"; '
     if runtime == 'antigravity':
         command += 'unset SSH_CLIENT SSH_CONNECTION SSH_TTY; '
+    elif runtime == 'opencode':
+        # OPENCODE* is cleared for every worker. The config directory is the one
+        # setting among them the preflight relied on, so the worker gets it back.
+        if os.environ.get('OPENCODE_CONFIG_DIR'):
+            command += 'export OPENCODE_CONFIG_DIR=' + shlex.quote(os.environ['OPENCODE_CONFIG_DIR']) + '; '
+        command += 'export OPENCODE_CONFIG_CONTENT=' + shlex.quote(opencode_config(model, effort)) + '; '
     command += 'exec ' + shlex.join(argv)
     plan.update(argv=argv, command=command, brief=brief)
     return plan
@@ -444,7 +494,7 @@ def main(argv=None):
         if verb == 'dispatch':
             p.add_argument('--ready', action='store_true')
             p.add_argument('--plan-only', action='store_true')
-            p.add_argument('--runtime', choices=['codex', 'claude', 'antigravity'])
+            p.add_argument('--runtime', choices=RUNTIMES)
             p.add_argument('--model')
             p.add_argument('--level', choices=['low', 'med', 'high', 'xhigh', 'max'])
             p.add_argument('--isolation', choices=['worktree', 'checkout'])

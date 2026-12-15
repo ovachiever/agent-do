@@ -82,6 +82,21 @@
       "why": "native Claude Code Bash session id when the env-file hook is unavailable; a launcher must clear it so its child cannot inherit the parent's identity"
     },
     {
+      "name": "OPENCODE_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "set by OpenCode in every shell it runs for a session; last environment candidate for Manna and for coord, so a runtime started inside OpenCode that names itself is still itself"
+    },
+    {
+      "name": "OPENCODE",
+      "read_by": "manna",
+      "why": "OpenCode's own agent marker; an inherited value keeps a plain terminal from being the operator and labels telemetry opencode"
+    },
+    {
+      "name": "OPENCODE_CLIENT",
+      "read_by": "manna",
+      "why": "OpenCode's client marker; an inherited value keeps a plain terminal from being the operator"
+    },
+    {
       "name": "AGENT_DO_COORD_SESSION",
       "read_by": "coord",
       "why": "coord session override; Claude and Cursor session-start hooks replace inherited values with their payload. Beneath observed Codex, a command override conflicting with its thread is refused; a Manna pin may name only a row already carrying its proof. Hook payloads have explicit precedence; outside that guard the environment still names the session"
@@ -144,6 +159,7 @@
           "CLAUDE_THREAD_ID",
           "CLAUDE_AGENT_ID",
           "CLAUDE_CODE_SESSION_ID",
+          "OPENCODE_SESSION_ID",
           "AGENT_DO_COORD_PID",
           "AGENT_DO_COORD_PID_START",
           "AGENT_DO_HOOK_RUNTIME",
@@ -166,6 +182,20 @@
       "carried_by": "environment: CODEX_THREAD_ID",
       "manna_label": "codex-<first 16 alphanumerics of the thread id>",
       "coord_agent": "codex-<first 16 alphanumerics of the thread id>"
+    },
+    "opencode": {
+      "executable": "opencode",
+      "minimum_version": "2.0.0",
+      "session": "the session id OpenCode gives every shell it runs (`ses_...`)",
+      "carried_by": "environment: OPENCODE_SESSION_ID. OpenCode 2.5.1 sets it itself in the model's shell tool, after every plugin hook, so a plugin cannot change it there; agent-do's plugin sets it in the shells a user runs with `!`, where OpenCode sets none, and leaves it unset when more than one root session could own the shell",
+      "inherited": {
+        "rule": "agent-do's plugin removes every variable in clear from the shells OpenCode runs, because a launcher's Claude or Codex id would outrank OpenCode's own. A complete explicit Manna pin is kept. Without the plugin nothing removes them: clear them at launch",
+        "pane": "TMUX and TMUX_PANE are kept only when OpenCode's own process is verified to run on that pane's terminal, beneath that pane's process. The background service (`opencode serve --service`) belongs to no pane"
+      },
+      "subagents": "a subagent is an OpenCode session of its own: its shells carry its own id, and so name neither the parent's claims nor its coord row. agent-do's plugin runs the session, prompt and stop hooks for root sessions only",
+      "process": "`opencode --standalone` runs the session, its plugins and its shells in a child `opencode serve --stdio` that has no terminal; the terminal belongs to the parent",
+      "manna_label": "opencode-<first 16 alphanumerics of the session id>",
+      "coord_agent": "opencode-<first 16 alphanumerics of the session id>, for its shells and for a hook payload naming the same id"
     },
     "antigravity": {
       "executable": "agy",

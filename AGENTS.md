@@ -23,7 +23,7 @@ Applies to `agent-do/`.
 
 - `assets/`: images and visual assets
 - `bin/`: core routing, discovery, and bootstrap scripts
-- `hooks/`: Claude Code, Codex, Cursor and Antigravity CLI integration hooks
+- `hooks/`: Claude Code, Codex, Cursor, Antigravity CLI and OpenCode integration hooks
 - `lib/`: shared library code (Python, Bash, Node.js)
 - `tests/`: test scripts
 - `tools/`: 103 tools (standalone scripts + directory-based tools)
@@ -56,7 +56,7 @@ Applies to `agent-do/`.
 - Commits that advance an item cite it with a `Manna: mn-xxxxxx` trailer.
 - Lead sessions run `agent-do manna sync` followed by `agent-do manna plan` after creating, reordering, or unblocking tickets, so terminal wave briefings match Holy War Plan.
 - Items and handoffs pair automatically: `manna create` writes the initial work order and its board pointer, and the handoff carries the exact claim command. `.manna/handoff-order.yaml` owns priority; `manna sync` transactionally derives dense `.handoff/<NN>[b<MM>]-<mn-id>-<slug>.md` names and the generated index. `claim` fails closed when the pair is broken. `manna reconcile` verifies both directions, reports presentation drift, and flags shadow roots as `workflow_sprawl`.
-- Identity is host-anchored and authenticated: Claude and Cursor persist a stable host session id, Codex supplies its opaque thread id, the Antigravity CLI's hook binds its conversation id to the `agy` process (resolved by ancestry, never from the environment; taken only from a hook of the signed CLI process that holds that conversation's presence lock, one verified root per process: subagent hooks preserve it, and commands require a valid ANTIGRAVITY_CONVERSATION_ID matching that root), and Manna derives the proof under a machine-local key. A launcher clears the variables listed in `lib/launch-identity.json` (docs/LAUNCH-IDENTITY.md). `AGENT_DO_COORD_SESSION` anchors coordination separately. There is no transient-pid fallback, the visible owner label is not a credential, and scripted lanes export both `MANNA_SESSION_ID` and secret `MANNA_SESSION_TOKEN` explicitly.
+- Identity is host-anchored and authenticated: Claude and Cursor persist a stable host session id, Codex supplies its opaque thread id, OpenCode 2.x its `OPENCODE_SESSION_ID`, the Antigravity CLI's hook binds its conversation id to the `agy` process (resolved by ancestry, never from the environment; taken only from a hook of the signed CLI process that holds that conversation's presence lock, one verified root per process: subagent hooks preserve it, and commands require a valid ANTIGRAVITY_CONVERSATION_ID matching that root), and Manna derives the proof under a machine-local key. A launcher clears the variables listed in `lib/launch-identity.json` (docs/LAUNCH-IDENTITY.md). `AGENT_DO_COORD_SESSION` anchors coordination separately. There is no transient-pid fallback, the visible owner label is not a credential, and scripted lanes export both `MANNA_SESSION_ID` and secret `MANNA_SESSION_TOKEN` explicitly.
 - Reconcile is the drift net: `manna lint` enforces board grammar and reports canonical board files absent from the Git index as `workflow_tracking` with `git-tracked: no`; `manna reconcile [--fix]` detects landed-but-open items, dead-session claims, blocker desync, stale dreams, dangling track edges, and doc references to nonexistent issues. The SessionEnd hook runs it advisorily and writes `.manna/drift.yaml`, which the next SessionStart surfaces as a greeting.
 
 ## Validation

@@ -191,6 +191,96 @@ class Plans(unittest.TestCase):
                         d.antigravity_preflight(self.root)
                     link.unlink()
 
+    def opencode_home(self, version='opencode v2.5.1'):
+        """A home with OpenCode, agent-do's plugin and its adapter, and nothing of this machine's."""
+        home = self.root / 'oc-home'
+        binary = home / '.opencode/bin/opencode'
+        binary.parent.mkdir(parents=True)
+        binary.write_text(f'#!/bin/sh\necho "{version}"\n')
+        binary.chmod(0o755)
+        plugin = home / '.config/opencode/plugins/agent-do.ts'
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text((ROOT / 'hooks/opencode/agent-do.ts').read_text())
+        adapter = home / '.agent-do/hooks/opencode/agent-do-opencode-hook.py'
+        adapter.parent.mkdir(parents=True)
+        adapter.write_text('')
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('OPENCODE', 'XDG_')) and k != 'AGENT_DO_HOME'}
+        for patcher in (patch.object(Path, 'home', return_value=home), patch.dict(os.environ, {**env, 'HOME': str(home)}, clear=True)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return home, binary, plugin, adapter
+
+    def test_opencode_plan(self):
+        home, binary, _plugin, _adapter = self.opencode_home()
+        self.patch.stop()
+        with patch.dict(os.environ, {'SHELL': '/bin/sh', 'PATH': '/usr/bin:/bin'}):
+            self.assertEqual(d.locate_runtime('opencode'), str(binary))
+            plan = self.plan(runtime='opencode')
+            self.assertEqual((plan['model'], plan['level'], plan['isolation']), ('openai/gpt-6-astra', 'high', 'worktree'))
+            self.assertEqual(plan['argv'], [str(binary), '--standalone', '--auto', '--prompt', plan['brief']])
+            setup, launched = plan['command'].split('; exec ')
+            self.assertEqual(shlex.split(launched), plan['argv'])
+            exported = {}
+            for part in shlex.split(setup.replace('; ', ' ')):
+                name, _, value = part.partition('=')
+                exported[name] = value.rstrip(';')
+            # The TUI takes the effort from the top-level model only, so both carry it.
+            self.assertEqual(json.loads(exported['OPENCODE_CONFIG_CONTENT']),
+                             {'model': 'openai/gpt-6-astra#high', 'agents': {'build': {'model': 'openai/gpt-6-astra#high'}}})
+            self.assertNotIn('OPENCODE_CONFIG_DIR', exported)
+            for name in ('OPENCODE_SESSION_ID', 'OPENCODE', 'OPENCODE_CLIENT'):
+                self.assertIn(name, plan['clear_env'])
+            seen = subprocess.run(['sh', '-c', setup + '; printf %s "$OPENCODE_CONFIG_CONTENT"'], env={'PATH': '/usr/bin:/bin'},
+                                  text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(seen.stdout)['model'], 'openai/gpt-6-astra#high')
+            self.assertIn('#medium', self.plan(runtime='opencode', level='med')['command'])
+            with self.assertRaisesRegex(d.Refused, 'provider/model'):
+                self.plan(runtime='opencode', model='gpt-6-astra')
+        self.assertEqual(json.loads(d.opencode_config('openai/x')), {'model': 'openai/x'})
+
+    def test_opencode_preflight_refusals(self):
+        home, binary, plugin, adapter = self.opencode_home()
+        check = lambda effort='high': d.opencode_preflight(str(binary), 'openai/gpt-6-astra', effort)
+        check()
+        for version in ('1.14.3', 'opencode v1.99.0'):
+            binary.write_text(f'#!/bin/sh\necho "{version}"\n')
+            with self.subTest(version=version), self.assertRaisesRegex(d.Refused, 'OpenCode v2 required'):
+                check()
+        for body in ('echo nonsense', 'exit 1'):
+            binary.write_text(f'#!/bin/sh\n{body}\n')
+            with self.subTest(body=body), self.assertRaisesRegex(d.Refused, 'version unavailable'):
+                check()
+        binary.write_text('#!/bin/sh\necho "opencode v10.0.0"\n')
+        check()
+        saved = home / '.local/state/opencode/model.json'
+        saved.parent.mkdir(parents=True)
+        saved.write_text(json.dumps({'variant': {'openai/gpt-6-astra': 'low', 'openai/other': 'max'}}))
+        with self.assertRaisesRegex(d.Refused, "remembers effort 'low'"):
+            check()
+        check('low')
+        saved.write_text('{')
+        with self.assertRaisesRegex(d.Refused, 'Unreadable OpenCode model preferences'):
+            check()
+        saved.unlink()
+        # OPENCODE_CONFIG_DIR replaces the global directory, and the worker is given the same one.
+        other = home / 'elsewhere'
+        with patch.dict(os.environ, {'OPENCODE_CONFIG_DIR': str(other)}):
+            with self.assertRaisesRegex(d.Refused, 'plugin not installed at .*elsewhere'):
+                check()
+            (other / 'plugins').mkdir(parents=True)
+            (other / 'plugins/agent-do.ts').write_text(plugin.read_text())
+            with patch.object(d, 'locate_runtime', return_value=str(binary)):
+                self.assertIn(f'export OPENCODE_CONFIG_DIR={other}; ', self.plan(runtime='opencode')['command'])
+        adapter.unlink()
+        with self.assertRaisesRegex(d.Refused, 'adapter not installed'):
+            check()
+        plugin.write_text('export default {}\n')
+        with self.assertRaisesRegex(d.Refused, 'plugin not installed'):
+            check()
+        plugin.unlink()
+        with self.assertRaisesRegex(d.Refused, 'plugin not installed'):
+            check()
+
     def test_router(self):
         router = runpy.run_path(str(ROOT / 'hooks/claude/agent-do-prompt-router.py'))['manna_lifecycle_command']
         for text, command in [('launch the agents', 'dispatch --ready'), ('dispatch wave', 'dispatch --ready'),

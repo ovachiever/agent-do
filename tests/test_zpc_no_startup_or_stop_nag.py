@@ -10,7 +10,7 @@ Verifies:
    zero ZPC lessons, decisions, or global preferences.
 3. The Stop write-nudge hook (`agent-do-zpc-write-nudge.sh`) is removed from
    the repository, from `install.sh` registration/hook specs, and from
-   Antigravity `STOP_HOOKS`.
+   the shared runner's `STOP_HOOKS` (Antigravity and OpenCode).
 4. ZPC templates carry no mandatory lesson-logging quotas or startup-inject
    instructions.
 """
@@ -38,10 +38,12 @@ class ZPCPhase1ZeroStartupAndNoNagTests(unittest.TestCase):
         self.assertNotIn("Stop||agent-do-zpc-write-nudge.sh", install_text)
         self.assertNotIn("hooks/claude/agent-do-zpc-write-nudge.sh", install_text)
 
-        lifecycle_text = (
-            ROOT / "hooks" / "antigravity" / "agent_do_antigravity_lifecycle.py"
-        ).read_text(encoding="utf-8")
-        self.assertNotIn("agent-do-zpc-write-nudge.sh", lifecycle_text)
+        # The Antigravity and OpenCode adapters run the runner's tables.
+        runner_text = (ROOT / "lib" / "hook_runner.py").read_text(encoding="utf-8")
+        self.assertIn("STOP_HOOKS = (", runner_text)
+        for source in (ROOT / "lib" / "hook_runner.py", *(ROOT / "hooks" / "antigravity").glob("*.py"), *(ROOT / "hooks" / "opencode").iterdir()):
+            if source.is_file():
+                self.assertNotIn("agent-do-zpc-write-nudge.sh", source.read_text(encoding="utf-8"), source)
 
     def test_templates_omit_lesson_quotas_and_startup_inject(self) -> None:
         tmpl_dir = ROOT / "tools" / "agent-zpc" / "templates"

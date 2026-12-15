@@ -72,6 +72,7 @@ pub enum DispatchRuntime {
     Codex,
     Claude,
     Antigravity,
+    Opencode,
 }
 
 impl std::fmt::Display for DispatchRuntime {
@@ -80,6 +81,7 @@ impl std::fmt::Display for DispatchRuntime {
             DispatchRuntime::Codex => write!(f, "codex"),
             DispatchRuntime::Claude => write!(f, "claude"),
             DispatchRuntime::Antigravity => write!(f, "antigravity"),
+            DispatchRuntime::Opencode => write!(f, "opencode"),
         }
     }
 }
@@ -92,8 +94,9 @@ impl FromStr for DispatchRuntime {
             "codex" => Ok(DispatchRuntime::Codex),
             "claude" => Ok(DispatchRuntime::Claude),
             "antigravity" | "agy" => Ok(DispatchRuntime::Antigravity),
+            "opencode" => Ok(DispatchRuntime::Opencode),
             _ => Err(format!(
-                "Invalid dispatch runtime '{}'. Valid options: codex, claude, antigravity",
+                "Invalid dispatch runtime '{}'. Valid options: codex, claude, antigravity, opencode",
                 value
             )),
         }
@@ -377,7 +380,7 @@ pub struct CreateDispatchArgs {
     #[arg(long, alias = "dispatch-actor", value_name = "ACTOR")]
     pub actor: Option<String>,
 
-    /// Target worker runtime (codex, claude, antigravity)
+    /// Target worker runtime (codex, claude, antigravity, opencode)
     #[arg(long, alias = "dispatch-runtime", value_name = "RUNTIME")]
     pub runtime: Option<String>,
 
@@ -500,7 +503,7 @@ pub struct UpdateDispatchArgs {
     #[arg(long, alias = "dispatch-actor", value_name = "ACTOR")]
     pub actor: Option<String>,
 
-    /// Target worker runtime: codex, claude, antigravity (empty string clears it)
+    /// Target worker runtime: codex, claude, antigravity, opencode (empty string clears it)
     #[arg(long, alias = "dispatch-runtime", value_name = "RUNTIME")]
     pub runtime: Option<String>,
 
@@ -808,6 +811,8 @@ pub struct RuntimeStaffingMap {
     pub claude: Option<RuntimeStaffingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub antigravity: Option<RuntimeStaffingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencode: Option<RuntimeStaffingConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,6 +940,7 @@ pub struct NormalizedRuntimes {
     pub codex: NormalizedRuntimeStaffing,
     pub claude: NormalizedRuntimeStaffing,
     pub antigravity: NormalizedRuntimeStaffing,
+    pub opencode: NormalizedRuntimeStaffing,
 }
 
 impl NormalizedRuntimes {
@@ -943,6 +949,7 @@ impl NormalizedRuntimes {
             DispatchRuntime::Codex => &self.codex,
             DispatchRuntime::Claude => &self.claude,
             DispatchRuntime::Antigravity => &self.antigravity,
+            DispatchRuntime::Opencode => &self.opencode,
         }
     }
 }
@@ -1002,7 +1009,8 @@ impl StaffingPolicy {
             runtimes: NormalizedRuntimes {
                 codex: empty_runtime.clone(),
                 claude: empty_runtime.clone(),
-                antigravity: empty_runtime,
+                antigravity: empty_runtime.clone(),
+                opencode: empty_runtime,
             },
             intents: StaffingIntents::default(),
         }
@@ -1064,6 +1072,7 @@ impl StaffingPolicy {
             codex: normalize_runtime(config.runtimes.codex.as_ref())?,
             claude: normalize_runtime(config.runtimes.claude.as_ref())?,
             antigravity: normalize_runtime(config.runtimes.antigravity.as_ref())?,
+            opencode: normalize_runtime(config.runtimes.opencode.as_ref())?,
         };
 
         for (_, intent) in &mut config.intents.0 {
@@ -1683,6 +1692,10 @@ intents:
         assert_eq!(
             "agy".parse::<DispatchRuntime>().unwrap(),
             DispatchRuntime::Antigravity
+        );
+        assert_eq!(
+            "opencode".parse::<DispatchRuntime>().unwrap(),
+            DispatchRuntime::Opencode
         );
         assert!("cursor".parse::<DispatchRuntime>().is_err());
 

@@ -28,7 +28,7 @@ HOOK_START = time.monotonic()
 # root is two parents up and lib/ is its sibling.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "lib"))
 
-from hook_identity import session_environment as identity_environment
+from hook_identity import ADAPTER_RUNTIMES, session_environment as identity_environment
 
 try:
     from registry import (
@@ -893,7 +893,7 @@ def hook_runtime() -> str:
     if globals().get("HOOK_RUNTIME") == "codex":
         return "codex"
     marker = os.environ.get("AGENT_DO_HOOK_RUNTIME", "").strip().lower()
-    return marker if marker in {"cursor", "antigravity"} else "claude"
+    return marker if marker in ADAPTER_RUNTIMES else "claude"
 
 
 def session_environment(session_id: str | None) -> dict:

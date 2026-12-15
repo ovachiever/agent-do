@@ -56,11 +56,19 @@ def main() -> int:
     explicit_default.pop("CLAUDE_SESSION_ID", None)
     explicit_default.pop("CLAUDE_AGENT_ID", None)
     explicit_default.pop("CLAUDE_CODE_SESSION_ID", None)
+    explicit_default.pop("OPENCODE_SESSION_ID", None)
     explicit_default.pop("TMUX_PANE", None)
 
     default_res = run(str(AGENT_DO), "browse", "session", env=explicit_default)
     require(default_res.returncode == 0, f"default browse session failed: {default_res.stderr}")
     require(session_name(default_res.stdout) == "default", f"expected default session: {default_res.stdout}")
+
+    opencode = dict(explicit_default, OPENCODE_SESSION_ID="ses_d8537b495ffeysZDEUueHfw6d1")
+    res_opencode = run(str(AGENT_DO), "browse", "session", env=opencode)
+    require(res_opencode.returncode == 0, f"OpenCode browse session failed: {res_opencode.stderr}")
+    require(session_name(res_opencode.stdout) == "opencode-sesd8537b495ffey", f"unexpected OpenCode session: {res_opencode.stdout}")
+    nested = run(str(AGENT_DO), "browse", "session", env=dict(opencode, CLAUDE_SESSION_ID="11111111-aaaa-4bbb-8ccc-000000000001"))
+    require(session_name(nested.stdout).startswith("claude-"), f"a Claude session inside OpenCode is Claude's: {nested.stdout}")
 
     thread_a = dict(explicit_default)
     thread_a["CODEX_THREAD_ID"] = "019d7912-5a47-7c01-b9ae-90ac2060a27e"

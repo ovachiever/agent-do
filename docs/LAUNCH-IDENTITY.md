@@ -51,9 +51,10 @@ Version 2 replaces `launch-identity/1`, the first submission of `mn-9c9959`, whi
 |---|---|---|---|
 | Claude Code | `claude` | the hook payload's `session_id` | the environment: the session-start hook exports `CLAUDE_SESSION_ID` and `AGENT_DO_COORD_SESSION` from the payload, over anything inherited |
 | Codex | `codex` | the thread id | the environment: Codex exports `CODEX_THREAD_ID` to every shell |
+| OpenCode 2.x | `opencode` | the main session's id | the environment: OpenCode sets `OPENCODE_SESSION_ID` in every shell its model runs, and agent-do's plugin takes inherited ids out of them ([hooks/opencode](../hooks/opencode/README.md)) |
 | Antigravity CLI | `agy` | the conversation the `agy` process is running | the process tree plus a mandatory `ANTIGRAVITY_CONVERSATION_ID` match to the verified root binding |
 
-Manna derives the ownership proof the same way for all three: an HMAC of the runtime name and that opaque id under the machine-local key (`$AGENT_DO_HOME/manna/session-identity.key`). The board stores a label (`claude-…`, `codex-…`, `antigravity-…` plus the first sixteen alphanumerics of the id) and a digest of the proof. The label is for people. Only the proof holds a claim.
+Manna derives the ownership proof the same way for all four: an HMAC of the runtime name and that opaque id under the machine-local key (`$AGENT_DO_HOME/manna/session-identity.key`). The board stores a label (`claude-…`, `codex-…`, `opencode-…`, `antigravity-…` plus the first sixteen alphanumerics of the id) and a digest of the proof. The label is for people. Only the proof holds a claim.
 
 **The nearest runtime decides, with one exception.** Every Manna and coord call walks its own ancestry, to the root. An `agy` started inside a Claude session is Antigravity. Beneath an `agy` process, though, that process's tree is one session: a `claude`, a `codex` or another `agy` started there is refused an identity. Whatever names a session in its environment may have come down through `agy`, a terminal on its stdin is `agy`'s, and a session started from a tool could resume any conversation its launcher named.
 
@@ -61,7 +62,7 @@ Manna derives the ownership proof the same way for all three: an HMAC of the run
 
 1. **Clear the inherited identity.** Remove every variable in `clear` from the environment of the process you start. They are how one session's identity reaches another:
 
-   `MANNA_SESSION_ID` `MANNA_SESSION_TOKEN` `CODEX_THREAD_ID` `CLAUDE_THREAD_ID` `CLAUDE_SESSION_ID` `CLAUDE_AGENT_ID` `CLAUDE_CODE_SESSION_ID` `AGENT_DO_COORD_SESSION` `AGENT_DO_COORD_PID` `AGENT_DO_COORD_PID_START` `AGENT_DO_COORD_RUNTIME` `AGENT_DO_COORD_MODEL` `AGENT_DO_COORD_ANCHOR_NAMES` `CLAUDECODE` `ANTIGRAVITY_CONVERSATION_ID`
+   `MANNA_SESSION_ID` `MANNA_SESSION_TOKEN` `CODEX_THREAD_ID` `CLAUDE_THREAD_ID` `CLAUDE_SESSION_ID` `CLAUDE_AGENT_ID` `CLAUDE_CODE_SESSION_ID` `OPENCODE_SESSION_ID` `OPENCODE` `OPENCODE_CLIENT` `AGENT_DO_COORD_SESSION` `AGENT_DO_COORD_PID` `AGENT_DO_COORD_PID_START` `AGENT_DO_COORD_RUNTIME` `AGENT_DO_COORD_MODEL` `AGENT_DO_COORD_ANCHOR_NAMES` `CLAUDECODE` `ANTIGRAVITY_CONVERSATION_ID`
 
    A tmux server keeps the environment it was started with and hands it to every pane. Clearing must happen in the command that starts the runtime (or in the server's global environment), not only in the process that asks for the pane.
 

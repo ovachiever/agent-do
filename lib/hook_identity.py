@@ -21,7 +21,12 @@ IDENTITY_CANDIDATES = (
     ("CLAUDE_SESSION_ID", "claude"),
     ("CLAUDE_AGENT_ID", "claude"),
     ("CLAUDE_CODE_SESSION_ID", "claude"),
+    ("OPENCODE_SESSION_ID", "opencode"),
 )
+# Runtimes whose sessions are named without help from these hooks.
+SELF_NAMED_RUNTIMES = frozenset({"codex", "antigravity", "opencode"})
+# Runtimes whose adapter says so; anything else is Claude.
+ADAPTER_RUNTIMES = frozenset({"cursor", "antigravity", "opencode"})
 # SessionIdentity::from_token in tools/agent-manna/src/issue.rs checks bytes.
 MANNA_TOKEN_MIN_BYTES = 32
 
@@ -42,11 +47,12 @@ def cursor_session(payload: dict) -> str:
 
 def session_updates(value: object, env: dict[str, str], runtime: str = "claude") -> dict[str, str]:
     """Only changed exports, including blanks that neutralize inherited names."""
-    if runtime in {"codex", "antigravity"}:
+    if runtime in SELF_NAMED_RUNTIMES:
         # Codex hooks cannot change command environments. Antigravity is
         # process-bound with a mandatory root-matching conversation marker.
-        # Preserve that marker for verified adapter calls; neither runtime
-        # may acquire a Claude identity here.
+        # OpenCode names its session in every shell, and its adapter already
+        # runs the hooks under that name. None may acquire a Claude identity
+        # here.
         return {}
     own = session_id(value)
     pinned = complete_pin(env)
@@ -77,7 +83,7 @@ def compact(value: str) -> str:
 def identity_notice(payload: dict, env: dict[str, str], runtime: str) -> str:
     """Read the session's pre-touch binding and the canonical board, never mutate."""
     own = session_id(payload.get("session_id"))
-    if not own or runtime in {"codex", "antigravity"} or complete_pin(env):
+    if not own or runtime in SELF_NAMED_RUNTIMES or complete_pin(env):
         return ""
     inherited = next((f"{prefix}-{compact(env[key])[:16]}" for key, prefix in IDENTITY_CANDIDATES
                       if env.get(key, "").strip() and compact(env[key])), "")
@@ -159,6 +165,9 @@ def main() -> None:
         coord = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/agent-coord"))
         _, _, nearest, governed_by = coord["find_runtime_anchor"]()
         runtime = governed_by or nearest or "claude"
+        if session_id(payload["session_id"]) == os.environ.get("OPENCODE_SESSION_ID", "").strip():
+            # The event's own session is the one OpenCode's adapter named here.
+            runtime = "opencode"
         updates = session_updates(payload["session_id"], os.environ, runtime)
         # A hook event observes the runtime, never a launcher's PID override.
         # If it detaches, Coord keeps an existing verified anchor rather than
@@ -168,10 +177,10 @@ def main() -> None:
                 updates[name] = ""
         print("".join(f"export {name}={shlex.quote(value)}\n" for name, value in updates.items()), end="")
         return
-    # This entry is Claude SessionStart or an explicit Cursor/Antigravity
-    # adapter. A leaked Codex marker cannot turn Claude SessionStart into Codex.
+    # This entry is Claude SessionStart or an explicit Cursor/Antigravity/
+    # OpenCode adapter. A leaked Codex marker cannot turn Claude SessionStart into Codex.
     runtime = os.environ.get("AGENT_DO_HOOK_RUNTIME", "")
-    if runtime not in {"cursor", "antigravity"}:
+    if runtime not in ADAPTER_RUNTIMES:
         runtime = "claude"
     updates = session_updates(payload.get("session_id"), os.environ, runtime)
     exports = "".join(f"export {name}={shlex.quote(value)}\n" for name, value in updates.items())

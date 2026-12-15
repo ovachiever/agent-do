@@ -640,6 +640,20 @@ Manna therefore derives a stable ownership proof from `CODEX_THREAD_ID` under
 The board stores only the compact coord-compatible owner label and a digest of
 that proof. The raw thread id and key never enter repository state.
 
+### OpenCode 2.x
+
+OpenCode sets `OPENCODE_SESSION_ID` in its model's shells; Manna and coord read
+it last, so a Claude or Codex session nested in OpenCode is itself.
+`hooks/opencode/agent-do.ts` is the plugin OpenCode loads. It only translates
+events; `hooks/opencode/agent-do-opencode-hook.py` runs the shared hook scripts
+through `lib/hook_runner.py`, the runner the Antigravity adapter uses too, and
+answers with context, a refusal or one Stop continuation. The plugin takes the
+launch contract's `clear` variables out of every shell and gives a shell the
+tmux pane only when that pane is verified as the session's own. Subagent
+sessions get no hooks. `manna dispatch --runtime opencode` requires OpenCode
+2.0.0 or later and this plugin, and sends the model and effort in
+`OPENCODE_CONFIG_CONTENT`. Event table and limits: `hooks/opencode/README.md`.
+
 ### Antigravity CLI
 
 `hooks/antigravity/agent-do-antigravity-hook.py` is one adapter for every event

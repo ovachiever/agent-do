@@ -699,9 +699,13 @@ def test_watch_guidance_survives_hook_branches() -> None:
             with patch.dict(codex["coord"].__globals__, coord_reads=lambda *a: ({**touch, "watch_guidance": guidance}, interrupts)):
                 check("Codex keeps " + mode + " in every render branch", guidance.strip() in codex["coord"]("agent-do", "/project"))
     cursor = CURSOR_HOOK.read_text()
+    runner = (REPO / "lib/hook_runner.py").read_text()
     antigravity = (REPO / "hooks/antigravity/agent_do_antigravity_lifecycle.py").read_text()
+    opencode = (REPO / "hooks/opencode/agent-do-opencode-hook.py").read_text()
     check("Cursor delegates to the shared SessionStart", 'run_canonical_hook(repo, "hooks/claude/agent-do-session-start.sh", payload)' in cursor)
-    check("Antigravity delegates to the shared SessionStart", 'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in antigravity)
+    check("the shared runner names the shared SessionStart", 'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in runner)
+    check("Antigravity delegates to the shared SessionStart", "    SESSION_START_HOOK,\n" in antigravity)
+    check("OpenCode delegates to the shared SessionStart", '"SessionStart": (hook_runner.SESSION_START_HOOK,)' in opencode)
     check("host-pushed grammar names questions and returns", "coord work ask" in guidance and "manna submit" in guidance)
     check("host-pushed requires idle with zero background tasks", "idle with zero background tasks" in guidance)
 

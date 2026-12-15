@@ -70,7 +70,7 @@ def current_git_root(cwd: str | None = None) -> str | None:
 
 
 def session_id() -> str | None:
-    for key in ("CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "AGENT_DO_SESSION_ID", "TMUX_PANE"):
+    for key in ("CODEX_THREAD_ID", "CLAUDE_SESSION_ID", "OPENCODE_SESSION_ID", "AGENT_DO_SESSION_ID", "TMUX_PANE"):
         value = os.environ.get(key)
         if value:
             return value
@@ -82,6 +82,8 @@ def host_name() -> str:
         return "codex"
     if os.environ.get("CLAUDE_SESSION_ID") or os.environ.get("CLAUDECODE"):
         return "claude"
+    if os.environ.get("OPENCODE_SESSION_ID") or os.environ.get("OPENCODE"):
+        return "opencode"
     return os.environ.get("AGENT_DO_HOST", "unknown")
 
 

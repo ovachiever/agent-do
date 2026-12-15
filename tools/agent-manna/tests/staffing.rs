@@ -59,6 +59,7 @@ impl StaffingFixture {
             .env_remove("CLAUDE_SESSION_ID")
             .env_remove("CLAUDE_AGENT_ID")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("OPENCODE_SESSION_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
             .env("AGENT_DO_HOME", &self.home)
             .env("MANNA_SESSION_ID", SESSION_ID)
@@ -117,6 +118,22 @@ fn collect_nested_keys(value: &Value, out: &mut HashSet<String>) {
         }
         _ => {}
     }
+}
+
+/// The policy this repository ships, resolved for an OpenCode worker.
+#[test]
+fn shipped_policy_staffs_opencode() {
+    let fx = StaffingFixture::new();
+    fx.write_staffing_yaml(include_str!("../staffing.yaml"));
+    let created = fx.run_json(&["create", "OpenCode lane", "--runtime", "opencode", "--json"]);
+    assert_eq!(created["issue"]["dispatch"]["runtime"], "opencode");
+    let resolved = &created["dispatch_resolved"];
+    assert_eq!(resolved["runtime"], "opencode");
+    assert_eq!(resolved["model"], "openai/gpt-6-astra");
+    assert_eq!(resolved["level"], "high");
+    assert_eq!(resolved["isolation"], "worktree");
+    let refused = fx.run(&["create", "No such runtime", "--runtime", "cursor", "--json"]);
+    assert_eq!(refused.status.code(), Some(1));
 }
 
 /// Exercise the exact documented policy, which is also the host deliverable.

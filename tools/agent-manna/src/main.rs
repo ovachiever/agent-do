@@ -1044,6 +1044,7 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
         ("claude", "CLAUDE_SESSION_ID"),
         ("claude", "CLAUDE_AGENT_ID"),
         ("claude", "CLAUDE_CODE_SESSION_ID"),
+        ("opencode", "OPENCODE_SESSION_ID"),
     ] {
         if let Ok(opaque_id) = std::env::var(variable) {
             if !opaque_id.trim().is_empty() {
@@ -1161,6 +1162,7 @@ fn current_session_label() -> Option<String> {
         ("claude", "CLAUDE_SESSION_ID"),
         ("claude", "CLAUDE_AGENT_ID"),
         ("claude", "CLAUDE_CODE_SESSION_ID"),
+        ("opencode", "OPENCODE_SESSION_ID"),
     ] {
         if let Ok(opaque_id) = std::env::var(variable) {
             if let Ok(label) = runtime_session_label(runtime, &opaque_id) {
@@ -4794,6 +4796,7 @@ mod tests {
             "CLAUDE_SESSION_ID",
             "CLAUDE_AGENT_ID",
             "CLAUDE_CODE_SESSION_ID",
+            "OPENCODE_SESSION_ID",
         ];
         let saved = runtime_variables.map(|name| (name, std::env::var(name).ok()));
         let saved_operator = std::env::var("MANNA_OPERATOR").ok();

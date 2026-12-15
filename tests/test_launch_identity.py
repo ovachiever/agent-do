@@ -53,6 +53,38 @@ class LaunchIdentityTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
             self.assertIn("ANTIGRAVITY_CONVERSATION_ID", result.stdout)
 
+    def test_opencode_session_is_one_identity_in_manna_and_coord(self):
+        session = "ses_d8537b495ffeysZDEUueHfw6d1"
+        label = "opencode-sesd8537b495ffey"
+        env = {"OPENCODE_SESSION_ID": session}
+        manna = self.run_json([MANNA, "identity", "--json"], env)
+        self.assertEqual(manna["session"], label)
+        self.assertEqual((manna["resolution"]["source"], manna["resolution"]["runtime"], manna["resolution"]["variable"]),
+                         ("environment", "opencode", "OPENCODE_SESSION_ID"))
+        for extra in ({}, {"AGENT_DO_COORD_SESSION": session}):
+            who = self.run_json([COORD, "whoami", "--json"], env | extra)
+            self.assertEqual((who["agent_id"], who["runtime"]), (label, "opencode"))
+        # A hook names the session in its payload: the same row, not a second peer.
+        hook = json.dumps({"session_id": session, "cwd": str(self.project), "hook_event_name": "UserPromptSubmit", "prompt": "x"})
+        self.run_json([COORD, "touch", "--json"], env)
+        self.run_json([COORD, "touch", "--from-hook", "--json"], env, stdin=hook)
+        subprocess.run([str(COORD), "pulse", "record", "--from-hook"], cwd=self.project, env=self.env | env, input=hook, text=True, check=True)
+        store = json.loads(next((self.project / ".git/agent-do").rglob("agents.json")).read_text())
+        self.assertEqual(list(store.get("agents", store)), [label])
+        # Another session's payload is another session, even when the ids share their first characters.
+        other = json.dumps({"session_id": session[:-1] + "Z"})
+        self.assertTrue(self.run_json([COORD, "touch", "--from-hook", "--json"], env, stdin=other)["agent"]["agent_id"].startswith("session-"))
+
+    def test_opencode_is_the_last_environment_candidate(self):
+        env = {"OPENCODE_SESSION_ID": "ses_d8537b495ffeysZDEUueHfw6d1"}
+        for variable, runtime in (("CODEX_THREAD_ID", "codex"), ("CLAUDE_SESSION_ID", "claude"), ("CLAUDE_CODE_SESSION_ID", "claude")):
+            with self.subTest(variable=variable):
+                nested = env | {variable: CHILD}
+                self.assertTrue(self.run_json([MANNA, "identity", "--json"], nested)["session"].startswith(runtime + "-"))
+                self.assertTrue(self.run_json([COORD, "whoami", "--json"], nested)["agent_id"].startswith(runtime + "-"))
+        report = self.preflight(env | {"OPENCODE": "1", "OPENCODE_CLIENT": "cli"}, expected=2)
+        self.assertEqual(sorted(leak["name"] for leak in report["leaks"]), ["OPENCODE", "OPENCODE_CLIENT", "OPENCODE_SESSION_ID"])
+
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory(prefix="launch-identity-")
         self.addCleanup(self.scratch.cleanup)

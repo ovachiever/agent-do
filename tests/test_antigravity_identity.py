@@ -149,6 +149,9 @@ CONTRACT_CLEAR = [
     "CLAUDE_SESSION_ID",
     "CLAUDE_AGENT_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "OPENCODE",
+    "OPENCODE_CLIENT",
     "AGENT_DO_COORD_SESSION",
     "AGENT_DO_COORD_PID",
     "AGENT_DO_COORD_PID_START",
@@ -574,7 +577,7 @@ def fixture_truth(root: Path, base: dict[str, str]) -> None:
     require(antigravity["executable"] == "agy" and antigravity["resume"] == ["--conversation", "<conversation id>"], f"the Antigravity entry names its executable and resume: {antigravity}")
     # Clear-list entries name a resolver or session-hook reader.
     coord_source = COORD.read_text(encoding="utf-8")
-    manna_source = (ROOT / "tools" / "agent-manna" / "src" / "main.rs").read_text(encoding="utf-8")
+    manna_source = "".join((ROOT / "tools" / "agent-manna" / "src" / name).read_text(encoding="utf-8") for name in ("main.rs", "host.rs"))
     hook_source = (ROOT / "lib/hook_identity.py").read_text(encoding="utf-8")
     for name in CONTRACT_CLEAR:
         require(name in coord_source or name in manna_source or name in hook_source,

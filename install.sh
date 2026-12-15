@@ -10,6 +10,8 @@
 #   5b. Optional: Cursor adapters to ~/.cursor/hooks/ (--cursor or auto-detected)
 #   5c. Optional: Antigravity CLI hook to ~/.agent-do/hooks/antigravity/
 #       (--antigravity or auto-detected)
+#   5d. Optional: OpenCode 2.x adapter to ~/.agent-do/hooks/opencode/ and its
+#       plugin to OpenCode's plugins/agent-do.ts (--opencode or auto-detected)
 #   6. Installs Python dependencies
 #   7. Optional: npm install for browse/unbrowse
 #   8. Optional: cargo build for manna
@@ -38,7 +40,10 @@
 #                                 # Only the Antigravity CLI hook: its wrapper, agent-do's trust record
 #                                 # and the one entry in ~/.gemini/config/hooks.json. Nothing of Claude,
 #                                 # Codex or Cursor is written, no package is installed, nothing is built
-#   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, Cursor, and Antigravity)
+#   ./install.sh --opencode       # Force the OpenCode plugin install even when OpenCode is not found
+#   ./install.sh --no-opencode    # Skip it even when OpenCode is installed
+#   ./install.sh --opencode-only  # Only the OpenCode adapter and plugin; nothing else is written or built
+#   ./install.sh --uninstall      # Remove symlink + hooks + settings.json entries (Claude, Codex, Cursor, Antigravity and OpenCode)
 
 set -euo pipefail
 
@@ -68,6 +73,15 @@ ANTIGRAVITY_HOOKS_SRC="$HOOKS_DIR/antigravity"
 ANTIGRAVITY_HOOKS_DIR="$AGENT_DO_HOME/hooks/antigravity"
 ANTIGRAVITY_HOOK_NAME="agent-do-antigravity-hook.py"
 ANTIGRAVITY_HOOKS_JSON="${AGENT_DO_ANTIGRAVITY_HOOKS_JSON:-$HOME/.gemini/config/hooks.json}"
+# OpenCode 2.x loads every file in the plugins folder of its config directory.
+# OPENCODE_CONFIG_DIR replaces that directory, it does not add one.
+OPENCODE_HOOKS_SRC="$HOOKS_DIR/opencode"
+OPENCODE_HOOKS_DIR="$AGENT_DO_HOME/hooks/opencode"
+OPENCODE_HOOK_NAME="agent-do-opencode-hook.py"
+OPENCODE_CONFIG_HOME="${OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}"
+OPENCODE_PLUGIN="$OPENCODE_CONFIG_HOME/plugins/agent-do.ts"
+# First line of every copy this installer wrote; anything else is not ours.
+OPENCODE_PLUGIN_STAMP="// agent-do-opencode-plugin "
 
 # Decide whether to install Codex hooks. Default: auto (yes if ~/.codex/ exists).
 INSTALL_CODEX="auto"
@@ -89,6 +103,9 @@ antigravity_registered="no"
 # warns and goes on, as it does for every optional part; --antigravity-only
 # exits 1.
 antigravity_trouble="no"
+# Default: auto (yes if OpenCode 2.x or its config directory is present).
+INSTALL_OPENCODE="auto"
+OPENCODE_ONLY="no"
 for arg in "$@"; do
     case "$arg" in
         --codex)          INSTALL_CODEX="yes" ;;
@@ -99,6 +116,9 @@ for arg in "$@"; do
         --no-antigravity) INSTALL_ANTIGRAVITY="no"  ;;
         --antigravity-retire-legacy) RETIRE_ANTIGRAVITY_LEGACY="yes" ;;
         --antigravity-only) ANTIGRAVITY_ONLY="yes"; INSTALL_ANTIGRAVITY="yes" ;;
+        --opencode)       INSTALL_OPENCODE="yes" ;;
+        --no-opencode)    INSTALL_OPENCODE="no"  ;;
+        --opencode-only)  OPENCODE_ONLY="yes"; INSTALL_OPENCODE="yes" ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     REGISTER_HOOKS="no"  ;;
     esac
@@ -586,6 +606,71 @@ install_antigravity_wrapper() {
     fi
 }
 
+# OpenCode's version, or nothing when it is not found or will not say.
+opencode_version() {
+    local candidate
+    for candidate in "$(command -v opencode 2>/dev/null || true)" "$HOME/.opencode/bin/opencode" "$HOME/.local/bin/opencode"; do
+        if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+            "$candidate" --version 2>/dev/null | sed -nE 's/^[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n 1
+            return 0
+        fi
+    done
+}
+
+opencode_plugin_is_ours() {
+    local first=""
+    IFS= read -r first < "$OPENCODE_PLUGIN" 2>/dev/null || true
+    case "$first" in "$OPENCODE_PLUGIN_STAMP"*) return 0 ;; *) return 1 ;; esac
+}
+
+# The OpenCode adapter's wrapper under agent-do's own home, and the plugin
+# OpenCode loads, stamped with that wrapper's path. Returns 1, having written
+# nothing, when it cannot be installed. Called by the full install (step 3e)
+# and by --opencode-only.
+install_opencode_plugin() {
+    step "Installing the OpenCode plugin"
+    local version hook_rel="hooks/opencode/$OPENCODE_HOOK_NAME"
+    version="$(opencode_version)"
+    case "$version" in
+        0.*|1.*)
+            err "OpenCode $version is installed; agent-do needs OpenCode 2.0.0 or later (its plugin interface changed)"
+            return 1
+            ;;
+    esac
+    if [ ! -f "$REPO_DIR/$hook_rel" ] || [ ! -f "$OPENCODE_HOOKS_SRC/agent-do.ts" ]; then
+        err "OpenCode hook sources not found under $OPENCODE_HOOKS_SRC"
+        return 1
+    fi
+    if { [ -e "$OPENCODE_PLUGIN" ] || [ -L "$OPENCODE_PLUGIN" ]; } && ! opencode_plugin_is_ours; then
+        err "$OPENCODE_PLUGIN exists and is not agent-do's; move it away and run ./install.sh --opencode-only"
+        return 1
+    fi
+    mkdir -p "$OPENCODE_HOOKS_DIR" "$(dirname "$OPENCODE_PLUGIN")"
+    install_py_wrapper "$hook_rel" "$OPENCODE_HOOKS_DIR/$OPENCODE_HOOK_NAME"
+    info "Installed OpenCode adapter: $OPENCODE_HOOK_NAME → $hook_rel"
+    if ! python3 - "$OPENCODE_HOOKS_SRC/agent-do.ts" "$OPENCODE_PLUGIN" "$OPENCODE_HOOKS_DIR/$OPENCODE_HOOK_NAME" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+source, target, adapter = sys.argv[1:]
+blank = 'const STAMPED_ADAPTER = ""\n'
+text = Path(source).read_text(encoding="utf-8")
+if text.count(blank) != 1:
+    sys.exit(f"{source}: no single line to stamp")
+# A name OpenCode does not load, so it never reads half a file.
+partial = Path(target + ".partial")
+partial.write_text(text.replace(blank, f"const STAMPED_ADAPTER = {json.dumps(adapter)}\n"), encoding="utf-8")
+os.replace(partial, target)
+PY
+    then
+        err "Could not write $OPENCODE_PLUGIN"
+        return 1
+    fi
+    info "Installed OpenCode plugin: $(display_path "$OPENCODE_PLUGIN")"
+}
+
 # The registration of the Antigravity hook in hooks.json (or the entry,
 # printed), the bridge migration when asked for, and what is in place
 # afterwards. Called by the full install (step 9d) and by --antigravity-only.
@@ -771,6 +856,20 @@ uninstall() {
         info "Removed Antigravity hook $ANTIGRAVITY_HOOKS_DIR/$ANTIGRAVITY_HOOK_NAME"
     fi
 
+    # The OpenCode plugin before the adapter it calls.
+    if [ -e "$OPENCODE_PLUGIN" ] || [ -L "$OPENCODE_PLUGIN" ]; then
+        if opencode_plugin_is_ours; then
+            rm "$OPENCODE_PLUGIN"
+            info "Removed OpenCode plugin $OPENCODE_PLUGIN"
+        else
+            warn "Skipped $OPENCODE_PLUGIN (no agent-do stamp; not ours)"
+        fi
+    fi
+    if [ -f "$OPENCODE_HOOKS_DIR/$OPENCODE_HOOK_NAME" ]; then
+        rm "$OPENCODE_HOOKS_DIR/$OPENCODE_HOOK_NAME"
+        info "Removed OpenCode adapter $OPENCODE_HOOKS_DIR/$OPENCODE_HOOK_NAME"
+    fi
+
     # Unregister from settings.json. Removing the wrappers without removing the
     # entries would leave Claude Code invoking commands that no longer exist,
     # so the sweep is part of uninstalling, not a reminder to the user. Only
@@ -816,6 +915,22 @@ if [ "$ANTIGRAVITY_ONLY" = "yes" ]; then
         err "The Antigravity hook is not fully in place; see above"
         exit 1
     fi
+    exit 0
+fi
+
+# ─── OpenCode only ───────────────────────────────────────────────────────────
+#
+# The same function as the full install's step, and nothing else. Like the
+# Antigravity wrapper, the adapter's runs the checkout install-path names.
+if [ "$OPENCODE_ONLY" = "yes" ]; then
+    echo -e "${BOLD}agent-do installer: the OpenCode plugin only${NC}"
+    echo "Repo: $REPO_DIR"
+    if [ "$(cat "$AGENT_DO_HOME/install-path" 2>/dev/null)" != "$REPO_DIR" ]; then
+        err "$AGENT_DO_HOME/install-path does not name this checkout ($REPO_DIR); the adapter runs the checkout it names. Run the full ./install.sh from here first"
+        exit 1
+    fi
+    install_opencode_plugin || exit 1
+    info "Restart OpenCode to load it"
     exit 0
 fi
 
@@ -1099,6 +1214,41 @@ else
     info "Skipped Antigravity install (use --antigravity to force, or install agy first)"
 fi
 
+# 3e. Optional: the OpenCode plugin. The file is agent-do's own, but OpenCode
+# loads whatever is in that folder, so writing it is registering it: asked for
+# by name (--opencode), or under the same consent as the registrations below.
+should_install_opencode="no"
+case "$INSTALL_OPENCODE" in
+    yes)  should_install_opencode="yes" ;;
+    auto)
+        opencode_found="$(opencode_version)"
+        case "$opencode_found" in
+            0.*|1.*) warn "OpenCode $opencode_found found; agent-do's plugin needs 2.0.0 or later" ;;
+            "")      [ ! -d "$OPENCODE_CONFIG_HOME" ] || should_install_opencode="yes" ;;
+            *)       should_install_opencode="yes" ;;
+        esac
+        if [ "$should_install_opencode" = "yes" ]; then
+            do_register_opencode="$REGISTER_HOOKS"
+            if [ "$do_register_opencode" = "ask" ]; then
+                do_register_opencode="no"
+                if [ -t 0 ]; then
+                    read -rp "Install the agent-do plugin at $(display_path "$OPENCODE_PLUGIN")? [y/N] " answer || answer=""
+                    if [[ "$answer" =~ ^[Yy] ]]; then do_register_opencode="yes"; fi
+                fi
+            fi
+            if [ "$do_register_opencode" != "yes" ]; then
+                should_install_opencode="no"
+                info "Not writing $(display_path "$OPENCODE_PLUGIN") (use --opencode or --register-hooks)"
+            fi
+        else
+            info "Skipped OpenCode install (use --opencode to force, or install OpenCode 2.x first)"
+        fi
+        ;;
+esac
+if [ "$should_install_opencode" = "yes" ]; then
+    install_opencode_plugin || warn "The OpenCode plugin is not installed; the rest of the install goes on"
+fi
+
 # 5. Python dependencies
 step "Installing Python dependencies"
 PYTHON_BIN=""
@@ -1310,6 +1460,6 @@ if [ "$should_install_antigravity" = "yes" ] && [ "$antigravity_registered" != "
     echo "     (or re-run: ./install.sh --register-hooks)"
 fi
 echo "  2. Optionally add the CLAUDE.md snippet to your project"
-echo "  3. Restart the harness (Claude Code / Cursor / Codex / agy) to pick up the new hooks"
+echo "  3. Restart the harness (Claude Code / Cursor / Codex / agy / OpenCode) to pick up the new hooks"
 echo ""
 echo "Verify: agent-do --list"

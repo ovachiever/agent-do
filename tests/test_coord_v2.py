@@ -34,6 +34,7 @@ THREAD_ENV_KEYS = [
     "CLAUDE_THREAD_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
     "CLAUDECODE",
     "CLAUDE_ENV_FILE",
     "ANTIGRAVITY_CONVERSATION_ID",
@@ -44,6 +45,7 @@ THREAD_ENV_KEYS = [
     "AGENT_DO_HOOK_RUNTIME",
     "CLAUDE_AGENT_ID",
     "CLAUDE_CODE_SESSION_ID",
+    "OPENCODE_SESSION_ID",
     "AGENT_DO_COORD_SESSION",
     "AGENT_DO_COORD_PID",
     "AGENT_DO_COORD_PID_START",
@@ -1605,6 +1607,7 @@ def test_wake_runtime_coverage(tmp_path: Path, env_base: dict[str, str]) -> None
         require(store.wake_wiring("other")["mode"] == "standalone", "absent lease")
         for declared, expected in ((None, ["claude"]),
                                    ("claude,antigravity,codex", ["antigravity", "claude", "codex"]),
+                                   ("claude,antigravity,codex,opencode", ["antigravity", "claude", "codex", "opencode"]),
                                    (" CODEX, codex,unsupported, CLAUDE ", ["claude", "codex"]),
                                    (" ,unsupported, ", ["claude"])):
             if declared is None:
@@ -1633,7 +1636,7 @@ def test_wake_runtime_coverage(tmp_path: Path, env_base: dict[str, str]) -> None
                 lease["runtimes"] = coverage
             store._save_agents(agents)
             require(store.wake_wiring("claude")["mode"] == "host-pushed", "legacy Claude coverage")
-            for runtime in ("codex", "antigravity"):
+            for runtime in ("codex", "antigravity", "opencode"):
                 require(store.wake_wiring(runtime)["mode"] == "standalone", "legacy cannot promise other runtimes")
         # The union covers separate consumers, and expired leases contribute nothing.
         agents = store._load_agents()
@@ -1656,7 +1659,7 @@ def test_doorbell_runtime_boundaries(tmp_path: Path, env_base: dict[str, str]) -
     module = runpy.run_path(str(ROOT / "tools/agent-coord"))
     store = module["CoordStore"](project, identify=False)
     message = "The ledger has entries concerning you; read coord."
-    for runtime, key in (("claude", "CLAUDE_SESSION_ID"), ("codex", "CODEX_THREAD_ID")):
+    for runtime, key in (("claude", "CLAUDE_SESSION_ID"), ("codex", "CODEX_THREAD_ID"), ("opencode", "OPENCODE_SESSION_ID")):
         env = live_env(env_base)
         session = f"{runtime}-boundary-fixture"
         env[key] = session
@@ -1695,7 +1698,7 @@ def test_doorbell_runtime_boundaries(tmp_path: Path, env_base: dict[str, str]) -
     guarded = life["run"](ROOT, "Stop", {"terminationReason": "model_stop", "continuationActive": True},
                           session, project, env, None, {})
     require(guarded is None and store.take_bell(session), "Antigravity loop guard retains bell")
-    print("  ok: Claude/Codex prompt and Stop bell protocol; Antigravity PreInvocation and guarded continuation", flush=True)
+    print("  ok: Claude/Codex/OpenCode prompt and Stop bell protocol; Antigravity PreInvocation and guarded continuation", flush=True)
 
 
 def test_doorbell_degradation(tmp_path: Path, env_base: dict[str, str]) -> None:

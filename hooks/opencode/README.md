@@ -1,0 +1,68 @@
+# OpenCode plugin for agent-do
+
+Gives an OpenCode session what Claude Code and Codex sessions get from agent-do's hooks: its identity in Manna and coord, the session-start context, prompt and command guidance, the edit ledger, the Stop bell, and clean retirement when the session is deleted.
+
+OpenCode 2.0.0 or later. Version 1's plugin interface is not supported. Behavior below was measured on OpenCode 2.5.1.
+
+## Install
+
+```bash
+./install.sh --opencode-only   # the adapter and the plugin, nothing else
+./install.sh --opencode        # with the full install, even when OpenCode is not found
+./install.sh --no-opencode     # never
+```
+
+The full install finds OpenCode by itself, and writes the plugin with your consent (`--register-hooks`, or yes at the prompt): OpenCode loads every file in that folder, so writing it is registering it.
+
+| Written | Where |
+|---|---|
+| Plugin | `plugins/agent-do.ts` in OpenCode's config directory: `$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` |
+| Adapter | `~/.agent-do/hooks/opencode/agent-do-opencode-hook.py`, a wrapper that runs this checkout's copy |
+
+Running it again updates both. A file at the plugin's path that agent-do did not write is refused, never overwritten, and `--uninstall` leaves it alone. Restart OpenCode after an install. The plugin is a copy, so a `git pull` that changes `agent-do.ts` needs another install; the adapter follows the checkout.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `agent-do.ts` | The plugin. Translates OpenCode's events, and nothing more. |
+| `agent-do-opencode-hook.py` | The adapter. Runs agent-do's hook scripts (`hooks/claude/`, through `lib/hook_runner.py`) as the session and answers `{context}`, `{deny}` or `{continue}`. |
+
+## What happens when
+
+| OpenCode | agent-do | The answer |
+|---|---|---|
+| first prompt or model step of a session | SessionStart | added to the system text of every step |
+| `session` hook `prompt` | UserPromptSubmit | added to the system text until the next prompt |
+| `tool` hook `execute.before` | PreToolUse, for `shell` and `read` | guidance on the next step, or a refusal: the tool call fails with the reason |
+| `tool` hook `execute.after` | PostToolUse, for `edit`, `write` and `patch` | guidance on the next step |
+| `session.execution.succeeded` | Stop | at most one continuation, then the turn is over |
+| `session.execution.failed`, `interrupted` | pulse only | none |
+| `session.deleted` | SessionEnd, which retires the coord presence | none |
+
+OpenCode rebuilds the system text for each step and does not store it. The conversation's history stays the user's own.
+
+Subagents are sessions with a parent. They get no hooks, and the parent's presence stays one row.
+
+An adapter that is missing, slow or broken answers nothing and the session goes on. The only error thrown into OpenCode is a refusal.
+
+## Identity
+
+OpenCode sets `OPENCODE_SESSION_ID` in every shell its model runs. Manna and coord both name that session `opencode-` plus the first sixteen letters and digits of the id. It is the last variable they consider, so a Claude or Codex session started from an OpenCode shell is itself.
+
+That order means an id OpenCode inherited from its own launcher would win. Before each shell starts, the plugin removes the variables on the [launch contract](../../docs/LAUNCH-IDENTITY.md)'s `clear` list, keeps a Manna pin only when both halves are usable, and passes the tmux pane on only when the process tree and tmux agree that it is this session's.
+
+## Limits
+
+- A subagent's shells carry the subagent's own id, set by OpenCode after the plugin runs. Claim and close Manna items from the main session.
+- A command the user runs with `!` is named only while this OpenCode has exactly one main session; otherwise it has no identity.
+- Quitting OpenCode sends no event. Coord finds the process gone instead.
+- `agent-do manna dispatch --runtime opencode` refuses to start when OpenCode remembers another effort for the model (`model.json` in its state directory): OpenCode would use the remembered one. An effort the model does not offer is dropped by OpenCode without a word.
+
+## Test
+
+```bash
+python3 tests/test_opencode_hooks.py
+```
+
+The suite writes only to temporary directories and does not start OpenCode. The plugin part needs Node.

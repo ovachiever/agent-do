@@ -454,6 +454,8 @@ Identity:
   ancestry. Subagent hooks preserve the parent binding, claims and pane state.
   A nested Claude/Codex or a marker without visible runtime ancestry still refuses.
   A hook payload may name only the bound root conversation.
+  An OpenCode session is named by OPENCODE_SESSION_ID, which OpenCode puts in every shell it
+  runs for the session; a hook payload naming that same id is that same session.
   What Manna answers depends on the agent-do home the caller's environment names, so beneath
   agy a caller that could have chosen that home is a conversation only once the session's
   record carries its Manna proof; otherwise exit 2. The conversation's own Antigravity hook,
@@ -499,6 +501,7 @@ THREAD_CANDIDATES: list[tuple[str, str]] = [
     ("claude", "CLAUDE_SESSION_ID"),
     ("claude", "CLAUDE_AGENT_ID"),
     ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("opencode", "OPENCODE_SESSION_ID"),
 ]
 
 ACTIVE_WINDOW_SECONDS = int(os.environ.get("AGENT_DO_COORD_ACTIVE_SECONDS", "900"))
@@ -507,11 +510,11 @@ STALE_AFTER_SECONDS = IDLE_WINDOW_SECONDS
 TOMBSTONE_SECONDS = int(os.environ.get("AGENT_DO_COORD_TOMBSTONE_SECONDS", str(24 * 60 * 60)))
 PRUNE_SECONDS = int(os.environ.get("AGENT_DO_COORD_PRUNE_SECONDS", str(7 * 24 * 60 * 60)))
 
-RUNTIMES = ("claude", "codex", "antigravity", "human", "other")
+RUNTIMES = ("claude", "codex", "antigravity", "opencode", "human", "other")
 
 # Executable names the ancestry walk recognizes as agent runtimes, and the
 # runtime each one is. `agy` is the Antigravity CLI.
-RUNTIME_EXECUTABLES = {"claude": "claude", "codex": "codex", "agy": "antigravity"}
+RUNTIME_EXECUTABLES = {"claude": "claude", "codex": "codex", "agy": "antigravity", "opencode": "opencode"}
 
 # Runtimes whose session is bound to the runtime process by the runtime's own
 # hook instead of riding the environment. The Antigravity CLI names its
@@ -629,7 +632,7 @@ DOORBELL_NUDGE = "The ledger has entries concerning you; read coord."
 # Every one of those is a transport fact: only the recipient's own ack and
 # resolve move a drop, and nothing here touches approval scope or the claim.
 WAKE_CONTRACT = "coord-wake/1"
-WAKE_RUNTIMES = ("claude", "codex", "antigravity")
+WAKE_RUNTIMES = ("claude", "codex", "antigravity", "opencode")
 WAKE_INSTRUCTION = (
     "The ledger has entries concerning you; run `agent-do coord interrupts` "
     "and `agent-do coord drops --for-me`."
@@ -1517,6 +1520,8 @@ def detect_runtime(identity_source: str, host_runtime: str | None = None) -> str
         return "codex"
     if identity_source.startswith("CLAUDE") or os.environ.get("CLAUDECODE"):
         return "claude"
+    if identity_source.startswith("OPENCODE"):
+        return "opencode"
     return "other"
 
 
@@ -1657,6 +1662,20 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
     return refused(message)
 
 
+def opencode_identity(session: str) -> dict[str, Any] | None:
+    """The shell identity of the OpenCode session that `session` names, or None.
+
+    OpenCode names its session in every shell it runs, so the session's own
+    commands register as that thread. Its hooks name the same id in a payload
+    or an override; keyed as `session-<12>` they would be a second peer beside
+    the first. Only the complete id counts as the same one.
+    """
+    value = os.environ.get("OPENCODE_SESSION_ID", "")
+    if not same_runtime_id(session, value):
+        return None
+    return {"agent_id": f"opencode-{compact(value)}", "source": "OPENCODE_SESSION_ID", "raw": value, "session": None}
+
+
 def derive_identity(
     coord_root: Path,
     anchor: dict[str, Any],
@@ -1742,6 +1761,9 @@ def derive_identity(
         # A hook payload named the session that generated the event. It
         # outranks an inherited pin: the hook reports for its own session
         # whatever environment it runs in.
+        native_thread = opencode_identity(payload_session)
+        if native_thread:
+            return native_thread
         short = compact(payload_session)[:12]
         if short:
             # The same record is written from the session's own shells; a
@@ -1756,6 +1778,9 @@ def derive_identity(
 
     explicit = os.environ.get("AGENT_DO_COORD_SESSION")
     if explicit:
+        native_thread = opencode_identity(explicit)
+        if native_thread:
+            return native_thread
         short = compact(explicit)[:12]
         if short:
             return {

@@ -107,6 +107,7 @@ pub fn health(source: IdentitySource) -> Value {
             ("claude", "CLAUDE_SESSION_ID"),
             ("claude", "CLAUDE_AGENT_ID"),
             ("claude", "CLAUDE_CODE_SESSION_ID"),
+            ("opencode", "OPENCODE_SESSION_ID"),
         ] {
             if nonempty(key).is_some() {
                 runtime = Some(name);

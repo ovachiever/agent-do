@@ -17,6 +17,10 @@ runtimes:
     model: gemini-4-neon
     level: xhigh
     isolation: worktree
+  opencode:
+    model: openai/gpt-6-astra
+    level: high
+    isolation: worktree
 
 intents:
   engineering:

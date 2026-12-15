@@ -25,6 +25,7 @@ candidates = [
     ("claude", os.environ.get("CLAUDE_THREAD_ID")),
     ("claude", os.environ.get("CLAUDE_SESSION_ID")),
     ("claude", os.environ.get("CLAUDE_AGENT_ID")),
+    ("opencode", os.environ.get("OPENCODE_SESSION_ID")),
 ]
 
 for prefix, value in candidates:
