@@ -347,6 +347,7 @@ API SKILLS:
 
 OPTIONS:
   --session <name>               Use named session
+  --cdp <port>                   Attach to an existing Chrome CDP port
   --headed                       Show browser window
   --debug                        Debug output
   --json                         JSON output
@@ -766,9 +767,13 @@ cmd_id() {
 build_launch_cmd() {
     local headless="true"
     [[ "${AGENT_BROWSER_HEADED:-0}" == "1" ]] && headless="false"
+    local cdp_field=""
+    if [[ -n "${AGENT_BROWSER_CDP_PORT:-}" ]]; then
+        cdp_field=",\"cdpPort\":${AGENT_BROWSER_CDP_PORT}"
+    fi
     
     cat << EOF
-{"id":"$(cmd_id)","action":"launch","headless":$headless}
+{"id":"$(cmd_id)","action":"launch","headless":$headless$cdp_field}
 EOF
 }
 
@@ -1082,6 +1087,11 @@ main() {
                 refresh_session_paths
                 shift 2
                 ;;
+            --cdp)
+                [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]] && { echo "Error: --cdp requires a numeric port" >&2; exit 1; }
+                export AGENT_BROWSER_CDP_PORT="$2"
+                shift 2
+                ;;
             --headed)
                 export AGENT_BROWSER_HEADED=1
                 shift
@@ -1115,11 +1125,29 @@ main() {
     case "$cmd" in
         open|back|forward|reload|click|dblclick|fill|type|press|hover|focus|check|uncheck|select|upload|snapshot|get|clipboard|wait|screenshot|pdf|eval|login|tab|network|vision|agent|capture|is|console|errors|highlight|viewport)
             preflight_daemon
+            if [[ -n "${AGENT_BROWSER_CDP_PORT:-}" ]]; then
+                local cdp_resp
+                cdp_resp=$(send_command "$(build_launch_cmd)" "$cmd_timeout") || exit 1
+                if echo "$cdp_resp" | grep -q '"success":false'; then
+                    parse_response "$cdp_resp" "$output_format"
+                    exit $?
+                fi
+            fi
             ;;
         auth)
             case "${1:-}" in
                 check-creds|get-creds|store-creds) ;;
-                *) preflight_daemon ;;
+                *)
+                    preflight_daemon
+                    if [[ -n "${AGENT_BROWSER_CDP_PORT:-}" ]]; then
+                        local cdp_resp
+                        cdp_resp=$(send_command "$(build_launch_cmd)" "$cmd_timeout") || exit 1
+                        if echo "$cdp_resp" | grep -q '"success":false'; then
+                            parse_response "$cdp_resp" "$output_format"
+                            exit $?
+                        fi
+                    fi
+                    ;;
             esac
             ;;
         *) ;;
@@ -1130,11 +1158,23 @@ main() {
     case "$cmd" in
         # Browser lifecycle
         launch)
-            # Accept --headed as positional flag too (global --headed also works)
-            if [[ "${1:-}" == "--headed" ]]; then
-                export AGENT_BROWSER_HEADED=1
-                shift
-            fi
+            # Accept --headed and --cdp as positional flags too (global flags also work)
+            while [[ $# -gt 0 ]]; do
+                case "$1" in
+                    --headed)
+                        export AGENT_BROWSER_HEADED=1
+                        shift
+                        ;;
+                    --cdp)
+                        [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]] && { echo "Error: --cdp requires a numeric port" >&2; exit 1; }
+                        export AGENT_BROWSER_CDP_PORT="$2"
+                        shift 2
+                        ;;
+                    *)
+                        break
+                        ;;
+                esac
+            done
             json=$(build_launch_cmd)
             ;;
         # Navigation

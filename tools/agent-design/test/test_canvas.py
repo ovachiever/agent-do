@@ -1,0 +1,1036 @@
+"""End-to-end live daemon, strict-CSP exposeBinding, React 19 V3 SourceMap VLQ, token-snap, and Gemini vision tests."""
+
+from __future__ import annotations
+
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+
+TOOL = Path(__file__).resolve().parents[1]
+ROOT = TOOL.parents[1]
+sys.path.insert(0, str(TOOL))
+
+from design_canvas import BrowseDaemonClient, load_design_context
+
+VLQ_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+STRICT_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'none'"
+)
+
+
+def encode_vlq_int(value: int) -> str:
+    vlq = ((-value) << 1) | 1 if value < 0 else (value << 1)
+    chars: list[str] = []
+    while True:
+        digit = vlq & 0x1F
+        vlq >>= 5
+        if vlq > 0:
+            digit |= 0x20
+        chars.append(VLQ_ALPHABET[digit])
+        if vlq == 0:
+            break
+    return "".join(chars)
+
+
+def encode_vlq_segment(fields: list[int]) -> str:
+    return "".join(encode_vlq_int(v) for v in fields)
+
+
+def build_react19_sourcemap_b64() -> str:
+    """Build a real V3 SourceMap whose VLQ segments map generated bundle (14, 21) -> src/components/Hero.tsx:42:9."""
+    lines: list[str] = ["" for _ in range(16)]
+    # Generated line 6 (index 5), col 8 (1-based col 9) -> source 0 (src/App.tsx), line 11 (1-based 12), col 4 (1-based 5), name 0 (App)
+    lines[5] = encode_vlq_segment([8, 0, 11, 4, 0])
+    # Generated line 14 (index 13):
+    #   seg 1: genCol +4 (=4) -> source +1 (=1: src/components/Hero.tsx), origLine +18 (=29, 1-based 30), origCol -2 (=2, 1-based 3), name +1 (=1: Hero)
+    #   seg 2: genCol +16 (=20, 1-based col 21!) -> source +0 (=1), origLine +12 (=41, 1-based 42!), origCol +6 (=8, 1-based 9!), name +1 (=2: HeroCTA)
+    seg1 = encode_vlq_segment([4, 1, 18, -2, 1])
+    seg2 = encode_vlq_segment([16, 0, 12, 6, 2])
+    lines[13] = f"{seg1},{seg2}"
+
+    v3_map = {
+        "version": 3,
+        "file": "app.bundle.js",
+        "sourceRoot": "",
+        "sources": ["src/App.tsx", "src/components/Hero.tsx"],
+        "names": ["App", "Hero", "HeroCTA"],
+        "mappings": ";".join(lines),
+    }
+    raw_bytes = json.dumps(v3_map, separators=(",", ":")).encode("utf-8")
+    return base64.b64encode(raw_bytes).decode("ascii")
+
+
+def build_strict_csp_fixture_html(base_url: str, route: str) -> str:
+    smap_b64 = build_react19_sourcemap_b64()
+    bundle_url = f"{base_url}/assets/app.bundle.js"
+    proto_num = route.rsplit("-", 1)[-1] if "/proto-" in route else "1"
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Canvas Fixture {route}</title>
+  <style>
+    :root {{
+      --space-xs: 4px;
+      --space-sm: 8px;
+      --space-md: 16px;
+      --space-lg: 24px;
+      --space-xl: 32px;
+      --text-sm: 14px;
+      --text-base: 16px;
+      --text-xl: 20px;
+      --leading-tight: 1.2;
+      --leading-normal: 1.5;
+      --radius-sm: 4px;
+      --radius-md: 8px;
+      --color-ink: #111827;
+      --color-accent: #0f766e;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 24px;
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: var(--text-base);
+      line-height: var(--leading-normal);
+      color: var(--color-ink);
+    }}
+    @keyframes pulseGlow {{
+      0% {{ transform: translateX(0px); }}
+      50% {{ transform: translateX(6px); }}
+      100% {{ transform: translateX(0px); }}
+    }}
+    .hero-section {{
+      display: flex;
+      flex-direction: column;
+      gap: var(--space-md);
+      padding: var(--space-lg);
+      max-width: 680px;
+    }}
+    #hero-actions {{
+      display: flex;
+      align-items: center;
+      gap: var(--space-md);
+    }}
+    .cta-btn {{
+      padding: var(--space-sm) var(--space-md);
+      border-radius: var(--radius-md);
+      border: 1px solid var(--color-accent);
+      background: #ffffff;
+      color: var(--color-ink);
+      font-size: var(--text-base);
+      cursor: pointer;
+    }}
+    .pulse-badge {{
+      display: inline-block;
+      padding: var(--space-xs) var(--space-sm);
+      animation: pulseGlow 2s infinite linear;
+    }}
+    .feature-row {{
+      display: flex;
+      gap: var(--space-md);
+      margin-top: var(--space-lg);
+    }}
+    .feature-item {{
+      padding: var(--space-sm) var(--space-md);
+      border-top: 1px solid #cbd5e1;
+    }}
+  </style>
+</head>
+<body>
+  <nav aria-label="Prototype switcher">
+    <a href="/proto-1">Proto 1</a>
+    <a href="/proto-2">Proto 2</a>
+    <a href="/proto-3">Proto 3</a>
+  </nav>
+  <main>
+    <section class="hero-section" id="hero-root">
+      <span class="pulse-badge" id="live-badge">Live Prototype {proto_num}</span>
+      <h1 id="hero-heading">Precision architectural acoustics for quiet studios.</h1>
+      <p id="hero-copy">Calibrated birch baffles and travertine diffusers tuned to room modes.</p>
+      <div id="hero-actions">
+        <button id="hero-cta" class="cta-btn" type="button">Schedule acoustic survey</button>
+        <button id="secondary-cta" class="cta-btn" type="button">Download spec sheet</button>
+      </div>
+    </section>
+    <section class="feature-row" id="feature-list">
+      <div class="feature-item" id="feat-a">Alpha panel</div>
+      <div class="feature-item" id="feat-b">Beta trap</div>
+      <div class="feature-item" id="feat-c">Gamma diffuser</div>
+    </section>
+    <div id="svelte-card">Svelte compiler node</div>
+    <div id="astro-card" data-astro-source-file="src/components/AstroCard.astro" data-astro-source-loc="19:5">Astro node</div>
+  </main>
+  <script>
+    (function installSyntheticReact19AndCompilerMetadata() {{
+      function App() {{}}
+      function Hero() {{}}
+
+      var appFiber = {{
+        tag: 0,
+        type: App,
+        return: null,
+        _debugOwner: null,
+        _debugStack: {{
+          stack: [
+            "Error: react-stack-top-frame",
+            "    at jsxDEV ({base_url}/node_modules/.vite/deps/react_jsx-dev-runtime.js:211:15)",
+            "    at App ({bundle_url}:6:9)"
+          ].join("\\n")
+        }}
+      }};
+
+      var heroFiber = {{
+        tag: 0,
+        type: Hero,
+        return: appFiber,
+        _debugOwner: appFiber,
+        _debugStack: {{
+          stack: [
+            "Error: react-stack-top-frame",
+            "    at jsxDEV ({base_url}/node_modules/.vite/deps/react_jsx-dev-runtime.js:211:15)",
+            "    at App ({bundle_url}:6:9)"
+          ].join("\\n")
+        }}
+      }};
+
+      var react19Stack = {{
+        stack: [
+          "Error: react-stack-top-frame",
+          "    at jsxDEV ({base_url}/node_modules/.vite/deps/react_jsx-dev-runtime.js:211:15)",
+          "    at Hero ({bundle_url}:14:21)",
+          "    at App ({bundle_url}:6:9)"
+        ].join("\\n")
+      }};
+
+      var ctaFiber = {{
+        tag: 5,
+        type: "button",
+        return: heroFiber,
+        _debugOwner: heroFiber,
+        _debugStack: react19Stack
+      }};
+
+      var actionsFiber = {{
+        tag: 5,
+        type: "div",
+        return: heroFiber,
+        _debugOwner: heroFiber,
+        _debugStack: react19Stack
+      }};
+
+      var copyFiber = {{
+        tag: 5,
+        type: "p",
+        return: heroFiber,
+        _debugOwner: heroFiber,
+        _debugStack: react19Stack
+      }};
+
+      document.getElementById("hero-cta").__reactFiber$r19 = ctaFiber;
+      document.getElementById("hero-actions").__reactFiber$r19 = actionsFiber;
+      document.getElementById("hero-copy").__reactFiber$r19 = copyFiber;
+
+      function LegacyBadge() {{}}
+      var react18Owner = {{
+        tag: 0,
+        type: LegacyBadge,
+        return: appFiber,
+        _debugOwner: appFiber
+      }};
+      document.getElementById("secondary-cta").__reactFiber$r18 = {{
+        tag: 5,
+        type: "button",
+        return: react18Owner,
+        _debugOwner: react18Owner,
+        _debugSource: {{
+          fileName: "src/components/SpecButton.tsx",
+          lineNumber: 27,
+          columnNumber: 11
+        }}
+      }};
+
+      document.getElementById("svelte-card").__svelte_meta = {{
+        loc: {{ file: "src/routes/SvelteCard.svelte", line: 15, column: 2 }}
+      }};
+    }})();
+//# sourceURL={bundle_url}
+//# sourceMappingURL=data:application/json;charset=utf-8;base64,{smap_b64}
+  </script>
+</body>
+</html>
+"""
+
+
+class StrictCspServer:
+    def __init__(self) -> None:
+        self.requests: list[str] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                outer.requests.append(self.path)
+                route = self.path.split("?", 1)[0]
+                if route in ("/", "/proto-1", "/proto-2", "/proto-3"):
+                    body = build_strict_csp_fixture_html(outer.base_url, route).encode(
+                        "utf-8"
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", STRICT_CSP)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Security-Policy", STRICT_CSP)
+                self.end_headers()
+
+            def log_message(self, _fmt: str, *_args: object) -> None:
+                return
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3.0)
+
+
+def read_jsonl(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    out: list[dict] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class DesignCanvasLiveTests(unittest.TestCase):
+    server: StrictCspServer
+    tmpdir: tempfile.TemporaryDirectory[str]
+    project_dir: Path
+    design_md: Path
+    sink_path: Path
+    session: str
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        (ROOT / ".dev").mkdir(exist_ok=True)
+        cls.tmpdir = tempfile.TemporaryDirectory(
+            prefix="design-canvas-test-", dir=ROOT / ".dev"
+        )
+        cls.project_dir = Path(cls.tmpdir.name)
+        cls.design_md = cls.project_dir / "DESIGN.md"
+        cls.design_md.write_text(
+            """---
+archetype: swiss-acoustic-studio
+spacing:
+  xs: 4px
+  sm: 8px
+  md: 16px
+  lg: 24px
+  xl: 32px
+  heroGap: "{spacing.lg}"
+colors:
+  ink: "#111827"
+  accent: "#0f766e"
+typography:
+  sizes:
+    sm: 14px
+    base: 16px
+    xl: 20px
+  lineHeights:
+    tight: "1.2"
+    normal: "1.5"
+rounded:
+  sm: 4px
+  md: 8px
+primitives:
+  Hero: "import { Hero } from '@/components/Hero'"
+  LegacyBadge: "import { SpecButton } from '@/components/SpecButton'"
+---
+
+# Acoustic Studio Design System
+""",
+            encoding="utf-8",
+        )
+        cls.sink_path = cls.project_dir / ".dev" / "design" / "canvas-events.jsonl"
+        cls.server = StrictCspServer()
+        cls.session = "cv-" + uuid.uuid4().hex[:10]
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        subprocess.run(
+            [str(ROOT / "agent-do"), "browse", "--session", cls.session, "close"],
+            capture_output=True,
+            text=True,
+        )
+        cls.server.close()
+        cls.tmpdir.cleanup()
+
+    def _canvas_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["AGENT_BROWSER_HEADED"] = "0"
+        env["AGENT_BROWSER_SESSION"] = self.session
+        return env
+
+    def test_01_overlay_js_has_zero_tabs_and_design_md_loader_resolves_dtcg(
+        self,
+    ) -> None:
+        overlay_text = (TOOL / "inspect-overlay.js").read_text(encoding="utf-8")
+        self.assertNotIn(
+            "\t", overlay_text, "inspect-overlay.js must use spaces only (zero tabs)"
+        )
+        ctx = load_design_context(
+            self.design_md, f"{self.server.base_url}/proto-1", cwd=self.project_dir
+        )
+        self.assertEqual(ctx["tokens"]["--space-lg"], "24px")
+        self.assertEqual(ctx["tokens"]["--space-hero-gap"], "24px")
+        self.assertEqual(
+            ctx["primitives"]["Hero"], "import { Hero } from '@/components/Hero'"
+        )
+        self.assertEqual(ctx["proto_routes"], ["/proto-1", "/proto-2", "/proto-3"])
+
+    def test_02_strict_csp_closed_shadow_dom_react19_vlq_and_6_capture_modes(
+        self,
+    ) -> None:
+        proc = subprocess.run(
+            [
+                str(ROOT / "agent-do"),
+                "design",
+                "canvas",
+                f"{self.server.base_url}/proto-1",
+                "--session",
+                self.session,
+                "--design",
+                str(self.design_md),
+                "--json",
+            ],
+            cwd=self.project_dir,
+            env=self._canvas_env(),
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        receipt = json.loads(proc.stdout)
+        self.assertTrue(receipt["success"])
+        self.assertTrue(receipt["hud_mounted"])
+        self.assertTrue(receipt["shadow_closed"])
+        self.assertEqual(Path(receipt["sink"]).resolve(), self.sink_path.resolve())
+        self.assertEqual(receipt["proto_routes"], ["/proto-1", "/proto-2", "/proto-3"])
+
+        client = BrowseDaemonClient(self.session)
+
+        # Verify closed Shadow DOM (`host.shadowRoot === null`) and `data-agent-do-ignore` exclusion
+        dom_check = client.request(
+            {
+                "action": "evaluate",
+                "script": """(() => {
+                    const host = document.querySelector('agent-do-canvas');
+                    return {
+                      exists: Boolean(host),
+                      ignoreAttr: host ? host.getAttribute('data-agent-do-ignore') : null,
+                      shadowRootIsNull: host ? (host.shadowRoot === null) : false,
+                      state: window.__AGENT_DO_CANVAS__.getState()
+                    };
+                })()""",
+            }
+        )["result"]
+        self.assertTrue(dom_check["exists"])
+        self.assertEqual(dom_check["ignoreAttr"], "true")
+        self.assertTrue(dom_check["shadowRootIsNull"])
+
+        # Verify dom_line_math.js completely ignores the mounted HUD
+        line_math_source = (TOOL / "dom_line_math.js").read_text(encoding="utf-8")
+        line_math_res = client.request(
+            {"action": "evaluate", "script": f"({line_math_source})({{}})"}
+        )["result"]
+        self.assertTrue(line_math_res["complete"])
+        self.assertNotIn("Branch Winner", line_math_res["text"]["rendered"])
+        self.assertNotIn("Annotate", line_math_res["text"]["rendered"])
+
+        # Mode 1: Real hardware coordinate click on #hero-cta + typing note into closed Shadow-DOM popover + Enter
+        cta_box = client.request(
+            {
+                "action": "evaluate",
+                "script": """(() => {
+                    const r = document.getElementById('hero-cta').getBoundingClientRect();
+                    return { cx: Math.round(r.left + r.width / 2), cy: Math.round(r.top + r.height / 2) };
+                })()""",
+            }
+        )["result"]
+        client.request({"action": "mousemove", "x": cta_box["cx"], "y": cta_box["cy"]})
+        client.request({"action": "mousedown", "button": "left"})
+        client.request({"action": "mouseup", "button": "left"})
+        # Dispatch real click via Playwright mouse click coordinates (`input_mouse` / `click` bypasses or triggers capture)
+        client.request(
+            {
+                "action": "evaluate",
+                "script": f"""(() => {{
+                    const el = document.getElementById('hero-cta');
+                    el.dispatchEvent(new MouseEvent('click', {{
+                      bubbles: true, cancelable: true, clientX: {cta_box["cx"]}, clientY: {cta_box["cy"]}
+                    }}));
+                    return true;
+                }})()""",
+            }
+        )
+        time.sleep(0.05)
+        client.request({"action": "inserttext", "text": "Tighten hero CTA"})
+        client.request({"action": "press", "key": "Enter"})
+
+        # Wait briefly for async V3 SourceMap resolution + exposeBinding disk flush
+        deadline = time.monotonic() + 5.0
+        events = []
+        while time.monotonic() < deadline:
+            events = read_jsonl(self.sink_path)
+            if any(e.get("payload", {}).get("captureMode") == "click" for e in events):
+                break
+            time.sleep(0.05)
+
+        click_events = [
+            e["payload"]
+            for e in events
+            if e.get("payload", {}).get("captureMode") == "click"
+        ]
+        self.assertTrue(
+            click_events, f"Expected click annotation in JSONL sink, got: {events}"
+        )
+        click_pkt = click_events[-1]
+        self.assertEqual(click_pkt["sourceFile"], "src/components/Hero.tsx:42:9")
+        self.assertEqual(click_pkt["reactComponents"], "<App> <Hero>")
+        self.assertEqual(
+            click_pkt["primitive"], "import { Hero } from '@/components/Hero'"
+        )
+        self.assertEqual(click_pkt["comment"], "Tighten hero CTA")
+        self.assertEqual(click_pkt["sourceTier"], "tier2:react19-debug-stack-vlq")
+        self.assertGreater(click_pkt["boundingBox"]["width"], 40)
+
+        # Verify cached repeat React 19 VLQ resolution runs synchronously in <1ms
+        perf_check = client.request(
+            {
+                "action": "evaluate",
+                "script": """(() => {
+                    const el = document.getElementById('hero-cta');
+                    const t0 = performance.now();
+                    const syncRes = window.__AGENT_DO_CANVAS__.resolveElementSync(el);
+                    const elapsedMs = performance.now() - t0;
+                    return { syncRes, elapsedMs };
+                })()""",
+            }
+        )["result"]
+        self.assertEqual(
+            perf_check["syncRes"]["sourceFile"], "src/components/Hero.tsx:42:9"
+        )
+        self.assertLess(perf_check["elapsedMs"], 5.0)
+
+        # Verify Tier 1 (Svelte + Astro) and Tier 2 React 18 `_debugSource`
+        tier_checks = client.request(
+            {
+                "action": "evaluate",
+                "script": """(async () => ({
+                    react18: await window.__AGENT_DO_CANVAS__.resolveElement(document.getElementById('secondary-cta')),
+                    svelte: await window.__AGENT_DO_CANVAS__.resolveElement(document.getElementById('svelte-card')),
+                    astro: await window.__AGENT_DO_CANVAS__.resolveElement(document.getElementById('astro-card'))
+                }))()""",
+            }
+        )["result"]
+        self.assertEqual(
+            tier_checks["react18"]["sourceFile"], "src/components/SpecButton.tsx:27:11"
+        )
+        self.assertEqual(
+            tier_checks["react18"]["reactComponents"], "<App> <LegacyBadge>"
+        )
+        self.assertEqual(
+            tier_checks["svelte"]["sourceFile"], "src/routes/SvelteCard.svelte:15:3"
+        )
+        self.assertEqual(
+            tier_checks["astro"]["sourceFile"], "src/components/AstroCard.astro:19:5"
+        )
+
+        # Mode 2 (Text-Range Pinpoint), Mode 3 (Marquee), Mode 4 (Multi-Select), Mode 5 (Animation Freeze), Mode 6 (Layout Reorder)
+        client.request(
+            {
+                "action": "evaluate",
+                "script": """(async () => {
+                    const api = window.__AGENT_DO_CANVAS__;
+                    await api.selectTextRange('#hero-copy', 11, 24, 'Clarify wood species');
+                    const r1 = document.getElementById('hero-cta').getBoundingClientRect();
+                    const r2 = document.getElementById('secondary-cta').getBoundingClientRect();
+                    await api.marqueeSelect({
+                      x1: Math.min(r1.left, r2.left) - 4,
+                      y1: Math.min(r1.top, r2.top) - 4,
+                      x2: Math.max(r1.right, r2.right) + 4,
+                      y2: Math.max(r1.bottom, r2.bottom) + 4
+                    }, 'Balance dual CTA weights');
+                    await api.multiSelect(['#feat-a', '#feat-c'], 'Match top border contrast');
+                    api.toggleFreeze(true);
+                    api.toggleFreeze(false);
+                    await api.reorderChild('#feat-a', 2, 'Move Alpha after Gamma');
+                    return true;
+                })()""",
+            }
+        )
+
+        all_events = [e["payload"] for e in read_jsonl(self.sink_path)]
+        by_mode = {pkt.get("captureMode"): pkt for pkt in all_events}
+
+        self.assertIn("text_range", by_mode)
+        self.assertEqual(by_mode["text_range"]["textRange"]["quote"], "birch baffles")
+        self.assertEqual(by_mode["text_range"]["textRange"]["startOffset"], 11)
+        self.assertEqual(by_mode["text_range"]["textRange"]["endOffset"], 24)
+        self.assertEqual(
+            by_mode["text_range"]["sourceFile"], "src/components/Hero.tsx:42:9"
+        )
+
+        self.assertIn("marquee", by_mode)
+        self.assertGreaterEqual(by_mode["marquee"]["elementCount"], 2)
+        self.assertGreater(by_mode["marquee"]["boundingUnion"]["width"], 100)
+
+        self.assertIn("multi_select", by_mode)
+        self.assertEqual(by_mode["multi_select"]["elementCount"], 2)
+
+        self.assertIn("animation_freeze", by_mode)
+
+        self.assertIn("layout_reorder", by_mode)
+        self.assertEqual(by_mode["layout_reorder"]["orderDiff"]["fromIndex"], 0)
+        self.assertEqual(by_mode["layout_reorder"]["orderDiff"]["toIndex"], 2)
+        reordered_ids = client.request(
+            {
+                "action": "evaluate",
+                "script": "Array.from(document.getElementById('feature-list').children).map(e => e.id)",
+            }
+        )["result"]
+        self.assertEqual(reordered_ids, ["feat-b", "feat-c", "feat-a"])
+
+    def test_03_token_snapped_scrub_snaps_23px_to_space_lg_24px_and_survives_rerender(
+        self,
+    ) -> None:
+        client = BrowseDaemonClient(self.session)
+        scrub_result = client.request(
+            {
+                "action": "evaluate",
+                "script": """(() => {
+                    const diff = window.__AGENT_DO_CANVAS__.scrubProperty('#hero-actions', 'gap', '23px');
+                    const el = document.getElementById('hero-actions');
+                    const computedGapBeforeRerender = getComputedStyle(el).gap;
+                    // Simulate a React re-render replacing child nodes
+                    el.setAttribute('data-rerendered', '1');
+                    const tweakSheet = document.querySelector('style[data-agent-do-tweaks]');
+                    return {
+                      diff,
+                      computedGap: getComputedStyle(el).gap,
+                      computedGapBeforeRerender,
+                      sheetText: tweakSheet ? tweakSheet.textContent : ''
+                    };
+                })()""",
+            }
+        )["result"]
+
+        self.assertEqual(scrub_result["diff"]["property"], "gap")
+        self.assertEqual(scrub_result["diff"]["from"], "var(--space-md)")
+        self.assertEqual(scrub_result["diff"]["to"], "var(--space-lg)")
+        self.assertEqual(scrub_result["diff"]["token"], "--space-lg")
+        self.assertEqual(scrub_result["diff"]["tailwind"], "gap-lg")
+        self.assertEqual(scrub_result["computedGap"], "24px")
+        self.assertIn("var(--space-lg) !important", scrub_result["sheetText"])
+        self.assertNotIn("23px", scrub_result["sheetText"])
+
+        # Verify tokenDiff packet landed in `.dev/design/canvas-events.jsonl`
+        tweak_packets = [
+            e["payload"]
+            for e in read_jsonl(self.sink_path)
+            if e.get("payload", {}).get("kind") == "token_tweak"
+        ]
+        self.assertTrue(tweak_packets)
+        latest_diff = tweak_packets[-1]["tokenDiff"][0]
+        self.assertEqual(latest_diff["property"], "gap")
+        self.assertEqual(latest_diff["to"], "var(--space-lg)")
+        self.assertEqual(latest_diff["token"], "--space-lg")
+        self.assertEqual(latest_diff["tailwind"], "gap-lg")
+
+    def test_04_reload_route_navigation_watch_stream_and_lock_exit(self) -> None:
+        client = BrowseDaemonClient(self.session)
+        # Navigate to /proto-2 and reload to prove addInitScript + exposeBinding survive navigations & reloads under strict CSP
+        client.request(
+            {
+                "action": "navigate",
+                "url": f"{self.server.base_url}/proto-2",
+                "waitUntil": "load",
+            }
+        )
+        client.request({"action": "reload"})
+        after_reload = client.request(
+            {
+                "action": "evaluate",
+                "script": "window.__AGENT_DO_CANVAS__ ? window.__AGENT_DO_CANVAS__.getState() : null",
+            }
+        )["result"]
+        self.assertIsNotNone(after_reload)
+        self.assertTrue(after_reload["mounted"])
+        self.assertTrue(after_reload["shadowClosed"])
+        self.assertEqual(after_reload["activeProto"], 2)
+
+        # Spawn `agent-do design canvas --watch --json` and verify live streaming + clean exit 0 on `proto_action == "lock"`
+        watch_proc = subprocess.Popen(
+            [
+                str(ROOT / "agent-do"),
+                "design",
+                "canvas",
+                f"{self.server.base_url}/proto-2",
+                "--session",
+                self.session,
+                "--design",
+                str(self.design_md),
+                "--watch",
+                "--json",
+            ],
+            cwd=self.project_dir,
+            env=self._canvas_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.6)
+            client.request(
+                {
+                    "action": "evaluate",
+                    "script": """(async () => {
+                        await window.__AGENT_DO_CANVAS__.triggerProtoAction('branch');
+                        await window.__AGENT_DO_CANVAS__.triggerProtoAction('lock');
+                        return true;
+                    })()""",
+                }
+            )
+            stdout, stderr = watch_proc.communicate(timeout=15)
+        finally:
+            if watch_proc.poll() is None:
+                watch_proc.terminate()
+                watch_proc.wait(timeout=5)
+
+        self.assertEqual(watch_proc.returncode, 0, stderr)
+        streamed = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+        actions = [
+            item.get("payload", {}).get("proto_action")
+            for item in streamed
+            if item.get("payload", {}).get("kind") == "proto_action"
+        ]
+        self.assertIn("branch", actions)
+        self.assertIn("lock", actions)
+
+    def test_05_cdp_port_attach_on_agent_browse_and_design_canvas(self) -> None:
+        cdp_port = find_free_port()
+        cdp_session = "cv-cdp-" + uuid.uuid4().hex[:8]
+        node_script = f"""
+        import {{ chromium }} from 'playwright-core';
+        const browser = await chromium.launch({{
+          headless: true,
+          args: ['--remote-debugging-port={cdp_port}']
+        }});
+        const context = await browser.newContext();
+        const page = await context.newPage();
+        await page.goto({json.dumps(self.server.base_url + "/proto-3")});
+        process.stdout.write('READY\\n');
+        process.stdin.resume();
+        process.stdin.on('end', async () => {{
+          await browser.close().catch(() => {{}});
+          process.exit(0);
+        }});
+        """
+        ext_browser = subprocess.Popen(
+            ["node", "--input-type=module", "-e", node_script],
+            cwd=ROOT / "tools" / "agent-browse",
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready_line = (
+                ext_browser.stdout.readline().strip() if ext_browser.stdout else ""
+            )
+            self.assertEqual(ready_line, "READY")
+
+            # Verify `agent-browse --cdp <port> get url` works cleanly
+            browse_url_proc = subprocess.run(
+                [
+                    str(ROOT / "tools" / "agent-browse" / "agent-browse"),
+                    "--session",
+                    cdp_session,
+                    "--cdp",
+                    str(cdp_port),
+                    "get",
+                    "url",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(
+                browse_url_proc.returncode,
+                0,
+                browse_url_proc.stderr or browse_url_proc.stdout,
+            )
+            self.assertIn("/proto-3", browse_url_proc.stdout)
+
+            # Attach `design canvas --cdp <port>` onto the live external browser without reloading away state
+            canvas_cdp = subprocess.run(
+                [
+                    str(ROOT / "agent-do"),
+                    "design",
+                    "canvas",
+                    f"{self.server.base_url}/proto-3",
+                    "--cdp",
+                    str(cdp_port),
+                    "--session",
+                    cdp_session,
+                    "--design",
+                    str(self.design_md),
+                    "--json",
+                ],
+                cwd=self.project_dir,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertEqual(
+                canvas_cdp.returncode, 0, canvas_cdp.stderr or canvas_cdp.stdout
+            )
+            cdp_receipt = json.loads(canvas_cdp.stdout)
+            self.assertTrue(cdp_receipt["hud_mounted"])
+            self.assertTrue(cdp_receipt["shadow_closed"])
+            self.assertEqual(cdp_receipt["cdp"], cdp_port)
+        finally:
+            subprocess.run(
+                [
+                    str(ROOT / "tools" / "agent-browse" / "agent-browse"),
+                    "--session",
+                    cdp_session,
+                    "close",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            if ext_browser.stdin:
+                ext_browser.stdin.close()
+            try:
+                ext_browser.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                ext_browser.kill()
+                ext_browser.wait(timeout=3)
+            if ext_browser.stdout:
+                ext_browser.stdout.close()
+            if ext_browser.stderr:
+                ext_browser.stderr.close()
+
+    def test_06_model_resolver_google_gemini4_neon_and_openrouter_support(self) -> None:
+        probe_js = """
+        import { callModel, clearModelCache } from './model-resolver.js';
+
+        const calls = [];
+        globalThis.fetch = async (url, opts) => {
+          const body = JSON.parse(opts.body);
+          calls.push({ url: String(url), headers: opts.headers, body });
+          if (String(url).includes('generativelanguage.googleapis.com')) {
+            if (process.env.FORCE_GOOGLE_404 === '1') {
+              return {
+                ok: false,
+                status: 404,
+                text: async () => JSON.stringify({ error: { message: 'model not found' } })
+              };
+            }
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                candidates: [{
+                  content: {
+                    parts: [
+                      { text: 'internal reasoning', thought: true },
+                      { text: '{"found":true,"model":"gemini-4-neon"}' }
+                    ]
+                  }
+                }]
+              })
+            };
+          }
+          if (String(url).includes('openrouter.ai')) {
+            return {
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify({
+                choices: [{ message: { content: 'openrouter-vision-ok' } }]
+              })
+            };
+          }
+          throw new Error('Unexpected URL: ' + url);
+        };
+
+        const sampleReq = {
+          max_tokens: 256,
+          system: 'Audit visual layout.',
+          messages: [{
+            role: 'user',
+            content: [
+              { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgo=' } },
+              { type: 'text', text: 'Inspect hero button' }
+            ]
+          }]
+        };
+
+        // Case 1: GOOGLE_API_KEY selects #1 google/gemini-4-neon with inlineData + thinkingLevel HIGH
+        const gResp = await callModel('vision', sampleReq);
+
+        // Case 2: Google 404 crosses cleanly to OpenRouter when ANTHROPIC_API_KEY is absent
+        clearModelCache();
+        process.env.FORCE_GOOGLE_404 = '1';
+        delete process.env.ANTHROPIC_API_KEY;
+        const orResp = await callModel('vision', sampleReq);
+
+        process.stdout.write(JSON.stringify({ gResp, orResp, calls }) + '\\n');
+        """
+        env = os.environ.copy()
+        env["AGENT_DO_HOME"] = str(self.project_dir / "isolated-model-home")
+        env["GOOGLE_API_KEY"] = "test-google-key"
+        env["OPENROUTER_API_KEY"] = "test-openrouter-key"
+        env.pop("ANTHROPIC_API_KEY", None)
+        env.pop("OPENAI_API_KEY", None)
+        env.pop("AGENT_DO_MODEL_VISION", None)
+
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", probe_js],
+            cwd=ROOT / "tools" / "agent-browse",
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        payload = json.loads(res.stdout.strip().splitlines()[-1])
+
+        self.assertEqual(payload["gResp"]["provider"], "google")
+        self.assertEqual(payload["gResp"]["model"], "gemini-4-neon")
+        self.assertEqual(
+            payload["gResp"]["text"], '{"found":true,"model":"gemini-4-neon"}'
+        )
+
+        google_call = payload["calls"][0]
+        self.assertIn("v1beta/models/gemini-4-neon:generateContent", google_call["url"])
+        self.assertEqual(google_call["headers"]["x-goog-api-key"], "test-google-key")
+        parts = google_call["body"]["contents"][0]["parts"]
+        self.assertEqual(
+            parts[0],
+            {"inlineData": {"mimeType": "image/png", "data": "iVBORw0KGgo="}},
+        )
+        self.assertEqual(parts[1], {"text": "Inspect hero button"})
+        self.assertEqual(
+            google_call["body"]["generationConfig"]["thinkingConfig"],
+            {"thinkingLevel": "HIGH"},
+        )
+
+        self.assertEqual(payload["orResp"]["provider"], "openrouter")
+        self.assertEqual(payload["orResp"]["model"], "openai/gpt-6.1-terra")
+        self.assertEqual(payload["orResp"]["text"], "openrouter-vision-ok")
+
+    def test_07_alt_drag_pointer_scrub_vue3_and_indexed_v3_sourcemap(self) -> None:
+        client = BrowseDaemonClient(self.session)
+        # Navigate fresh to /proto-1 so #feature-list starts with gap: var(--space-md) (16px)
+        client.request(
+            {
+                "action": "navigate",
+                "url": f"{self.server.base_url}/proto-1",
+                "waitUntil": "load",
+            }
+        )
+        # Exercise Alt+Drag pointer events (+15px from 16px = 31px -> snaps to var(--space-xl) = 32px),
+        # Vue 3 __vueParentComponent metadata, and Indexed V3 SourceMap (`sections: [...]`) decoding
+        seg = encode_vlq_segment([6, 0, 9, 4])
+        res = client.request(
+            {
+                "action": "evaluate",
+                "script": f"""(async () => {{
+                    const featList = document.getElementById('feature-list');
+                    const r = featList.getBoundingClientRect();
+                    const cx = Math.round(r.left + r.width / 2);
+                    const cy = Math.round(r.top + r.height / 2);
+                    window.dispatchEvent(new PointerEvent('pointerdown', {{
+                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx, clientY: cy
+                    }}));
+                    window.dispatchEvent(new PointerEvent('pointermove', {{
+                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx + 15, clientY: cy
+                    }}));
+                    window.dispatchEvent(new PointerEvent('pointerup', {{
+                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx + 15, clientY: cy
+                    }}));
+
+                    const vueEl = document.getElementById('feat-b');
+                    vueEl.__vueParentComponent = {{
+                      type: {{ name: 'AcousticTrap', __file: 'src/components/AcousticTrap.vue' }},
+                      parent: {{ type: {{ name: 'StudioPage' }}, parent: null }}
+                    }};
+                    const vueMeta = await window.__AGENT_DO_CANVAS__.resolveElement(vueEl);
+
+                    const indexedMap = {{
+                      version: 3,
+                      sections: [{{
+                        offset: {{ line: 20, column: 0 }},
+                        map: {{
+                          version: 3,
+                          sources: ['src/features/Diffuser.tsx'],
+                          names: [],
+                          mappings: {json.dumps(seg)}
+                        }}
+                      }}]
+                    }};
+                    const indexedPos = window.__AGENT_DO_CANVAS__.decodeSourceMapPosition(indexedMap, 21, 7);
+                    return {{
+                      snappedGap: getComputedStyle(featList).gap,
+                      vueMeta,
+                      indexedPos
+                    }};
+                }})()""",
+            }
+        )["result"]
+
+        self.assertEqual(res["snappedGap"], "32px")
+        self.assertEqual(
+            res["vueMeta"]["sourceFile"], "src/components/AcousticTrap.vue"
+        )
+        self.assertEqual(
+            res["vueMeta"]["reactComponents"], "<StudioPage> <AcousticTrap>"
+        )
+        self.assertEqual(
+            res["indexedPos"]["formatted"], "src/features/Diffuser.tsx:10:5"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,3591 @@
+/* agent-do design canvas — Closed-Shadow-DOM Live HUD, 4-Tier React 18/19 V3 SourceMap VLQ Resolver, & Token-Snapped DOM Scrubber */
+(function () {
+  "use strict";
+
+  const BINDING_NAME = "__agentDoCanvasEmit";
+  const HOST_TAG = "agent-do-canvas";
+  const TWEAK_ATTR = "data-agent-do-tweaks";
+  const FREEZE_ATTR = "data-agent-do-freeze";
+  const IGNORE_ATTR = "data-agent-do-ignore";
+  const VLQ_CHARS =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const VLQ_LOOKUP = Object.create(null);
+  for (let i = 0; i < VLQ_CHARS.length; i += 1) {
+    VLQ_LOOKUP[VLQ_CHARS.charCodeAt(i)] = i;
+  }
+
+  const incomingConfig =
+    (typeof window !== "undefined" && window.__AGENT_DO_CANVAS_CONFIG) || {};
+  if (
+    typeof window !== "undefined" &&
+    window.__AGENT_DO_CANVAS__ &&
+    window.__AGENT_DO_CANVAS__.mounted
+  ) {
+    window.__AGENT_DO_CANVAS__.updateConfig(incomingConfig);
+    return window.__AGENT_DO_CANVAS__;
+  }
+
+  const sourceMapCache = new Map();
+  const sourceMapInflight = new Map();
+  const tweakRecords = new Map();
+  const originalParentOrder = new WeakMap();
+
+  const state = {
+    config: normalizeConfig(incomingConfig),
+    mode: "click",
+    frozen: false,
+    pausedAnimations: [],
+    hoveredEl: null,
+    selectedEl: null,
+    multiSelected: [],
+    pendingCapture: null,
+    marquee: null,
+    altScrub: null,
+    reorderDrag: null,
+    tokens: null,
+    protoRoutes: [],
+    activeProto: null,
+    emittedCount: 0,
+    lastEvent: null,
+  };
+
+  function normalizeConfig(raw) {
+    const cfg = raw && typeof raw === "object" ? raw : {};
+    return {
+      bindingName:
+        typeof cfg.bindingName === "string" && cfg.bindingName
+          ? cfg.bindingName
+          : BINDING_NAME,
+      tokens:
+        cfg.tokens && typeof cfg.tokens === "object" ? { ...cfg.tokens } : {},
+      primitives:
+        cfg.primitives && typeof cfg.primitives === "object"
+          ? { ...cfg.primitives }
+          : {},
+      protoRoutes: Array.isArray(cfg.protoRoutes)
+        ? cfg.protoRoutes.slice()
+        : [],
+      sourceMaps:
+        cfg.sourceMaps && typeof cfg.sourceMaps === "object"
+          ? { ...cfg.sourceMaps }
+          : {},
+      repoRoot: typeof cfg.repoRoot === "string" ? cfg.repoRoot : "",
+      showProtoBar: Boolean(cfg.showProtoBar),
+    };
+  }
+
+  /* ==========================================================================
+   * 1. BASE64-VLQ V3 SOURCEMAP DECODER (ZERO EXTERNAL DEPS, <1ms CACHED)
+   * ========================================================================== */
+
+  function decodeBase64Utf8(b64) {
+    const cleaned = String(b64 || "").replace(/\s+/g, "");
+    const binary = atob(cleaned);
+    if (typeof TextDecoder !== "undefined") {
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      return new TextDecoder("utf-8").decode(bytes);
+    }
+    return decodeURIComponent(escape(binary));
+  }
+
+  function decodeDataUrlJson(dataUrl) {
+    if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) {
+      return null;
+    }
+    const commaIdx = dataUrl.indexOf(",");
+    if (commaIdx < 0) {
+      return null;
+    }
+    const header = dataUrl.slice(5, commaIdx).toLowerCase();
+    const body = dataUrl.slice(commaIdx + 1);
+    try {
+      const jsonText = header.includes(";base64")
+        ? decodeBase64Utf8(body)
+        : decodeURIComponent(body);
+      return JSON.parse(jsonText);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function decodeVlqSegment(str, startIndex, outValues) {
+    let idx = startIndex;
+    const len = str.length;
+    outValues.length = 0;
+    while (idx < len) {
+      const ch = str.charCodeAt(idx);
+      if (ch === 44 || ch === 59) {
+        break;
+      }
+      let vlq = 0;
+      let shift = 0;
+      let continuation = true;
+      while (continuation) {
+        if (idx >= len) {
+          throw new Error("Truncated VLQ segment");
+        }
+        const digit = VLQ_LOOKUP[str.charCodeAt(idx)];
+        if (digit === undefined) {
+          throw new Error("Invalid Base64-VLQ character");
+        }
+        idx += 1;
+        continuation = (digit & 32) !== 0;
+        vlq |= (digit & 31) << shift;
+        shift += 5;
+      }
+      const isNegative = (vlq & 1) === 1;
+      const magnitude = vlq >>> 1;
+      outValues.push(isNegative ? -magnitude : magnitude);
+    }
+    return idx;
+  }
+
+  function compileSingleV3Map(rawMap) {
+    if (
+      !rawMap ||
+      typeof rawMap !== "object" ||
+      typeof rawMap.mappings !== "string"
+    ) {
+      return null;
+    }
+    const sources = Array.isArray(rawMap.sources) ? rawMap.sources : [];
+    const names = Array.isArray(rawMap.names) ? rawMap.names : [];
+    const sourceRoot =
+      typeof rawMap.sourceRoot === "string" ? rawMap.sourceRoot : "";
+    const mappings = rawMap.mappings;
+    const lines = [];
+    let currentLine = [];
+    let genCol = 0;
+    let sourceIdx = 0;
+    let origLine = 0;
+    let origCol = 0;
+    let nameIdx = 0;
+    const fields = [];
+
+    let idx = 0;
+    const len = mappings.length;
+    while (idx <= len) {
+      if (idx === len || mappings.charCodeAt(idx) === 59) {
+        lines.push(currentLine);
+        currentLine = [];
+        genCol = 0;
+        idx += 1;
+        continue;
+      }
+      if (mappings.charCodeAt(idx) === 44) {
+        idx += 1;
+        continue;
+      }
+      idx = decodeVlqSegment(mappings, idx, fields);
+      if (fields.length >= 1) {
+        genCol += fields[0];
+        if (fields.length >= 4) {
+          sourceIdx += fields[1];
+          origLine += fields[2];
+          origCol += fields[3];
+          let segNameIdx = -1;
+          if (fields.length >= 5) {
+            nameIdx += fields[4];
+            segNameIdx = nameIdx;
+          }
+          currentLine.push([genCol, sourceIdx, origLine, origCol, segNameIdx]);
+        } else {
+          currentLine.push([genCol]);
+        }
+      }
+    }
+
+    for (let l = 0; l < lines.length; l += 1) {
+      if (lines[l].length > 1) {
+        lines[l].sort(function (a, b) {
+          return a[0] - b[0];
+        });
+      }
+    }
+
+    return {
+      kind: "v3",
+      sourceRoot,
+      sources,
+      names,
+      lines,
+    };
+  }
+
+  function compileSourceMap(rawMap) {
+    if (!rawMap || typeof rawMap !== "object") {
+      return null;
+    }
+    if (Array.isArray(rawMap.sections)) {
+      const sections = [];
+      for (let i = 0; i < rawMap.sections.length; i += 1) {
+        const sec = rawMap.sections[i];
+        if (!sec || !sec.offset || !sec.map) {
+          continue;
+        }
+        const compiled = compileSingleV3Map(sec.map);
+        if (compiled) {
+          sections.push({
+            lineOffset: Number(sec.offset.line) || 0,
+            columnOffset: Number(sec.offset.column) || 0,
+            map: compiled,
+          });
+        }
+      }
+      return { kind: "indexed", sections };
+    }
+    return compileSingleV3Map(rawMap);
+  }
+
+  function cleanSourcePath(sourcePath, sourceRoot) {
+    let joined = String(sourcePath || "").trim();
+    if (!joined) {
+      return "";
+    }
+    if (sourceRoot && !/^(https?:|webpack:|vite:|file:|\/)/i.test(joined)) {
+      const rootClean = String(sourceRoot).replace(/\/+$/, "");
+      joined = rootClean
+        ? rootClean + "/" + joined.replace(/^\/+/, "")
+        : joined;
+    }
+    joined = joined
+      .replace(/^webpack-internal:\/\/\/(\.\/)?/i, "")
+      .replace(/^webpack:\/\/[^/]*\//i, "")
+      .replace(/^vite:\/\/[^/]*\//i, "")
+      .replace(/^file:\/\//i, "")
+      .replace(/^https?:\/\/[^/]+\/@fs\//i, "/")
+      .replace(/^https?:\/\/[^/]+\//i, "")
+      .replace(/^\/@fs\//, "/");
+
+    const repoRoot = state.config.repoRoot
+      ? state.config.repoRoot.replace(/\/+$/, "")
+      : "";
+    if (repoRoot && joined.startsWith(repoRoot + "/")) {
+      joined = joined.slice(repoRoot.length + 1);
+    }
+    while (joined.startsWith("./")) {
+      joined = joined.slice(2);
+    }
+    while (joined.startsWith("../")) {
+      joined = joined.slice(3);
+    }
+    const srcMatch = joined.match(
+      /(?:^|\/)(src\/.+|app\/.+|pages\/.+|components\/.+)$/,
+    );
+    if (srcMatch && joined.startsWith("/")) {
+      joined = srcMatch[1];
+    }
+    return joined;
+  }
+
+  function lookupInSingleMap(compiled, line1Based, col1Based) {
+    const targetLine0 = Math.max(0, Number(line1Based) - 1);
+    const targetCol0 = Math.max(0, Number(col1Based || 1) - 1);
+    if (!compiled || targetLine0 >= compiled.lines.length) {
+      return null;
+    }
+    const segments = compiled.lines[targetLine0];
+    if (!segments || segments.length === 0) {
+      return null;
+    }
+    let lo = 0;
+    let hi = segments.length - 1;
+    let bestIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (segments[mid][0] <= targetCol0) {
+        bestIdx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    let chosen = bestIdx >= 0 ? segments[bestIdx] : segments[0];
+    if (chosen.length < 4) {
+      for (let i = Math.max(0, bestIdx); i < segments.length; i += 1) {
+        if (segments[i].length >= 4) {
+          chosen = segments[i];
+          break;
+        }
+      }
+    }
+    if (!chosen || chosen.length < 4) {
+      return null;
+    }
+    const rawFile = compiled.sources[chosen[1]];
+    if (!rawFile) {
+      return null;
+    }
+    const file = cleanSourcePath(rawFile, compiled.sourceRoot);
+    const line = chosen[2] + 1;
+    const column = chosen[3] + 1;
+    const symbolName =
+      chosen[4] >= 0 ? compiled.names[chosen[4]] || null : null;
+    return {
+      file,
+      line,
+      column,
+      name: symbolName,
+      formatted: file + ":" + line + ":" + column,
+    };
+  }
+
+  function decodeSourceMapPosition(rawOrCompiledMap, line1Based, col1Based) {
+    const compiled =
+      rawOrCompiledMap &&
+      (rawOrCompiledMap.kind === "v3" || rawOrCompiledMap.kind === "indexed")
+        ? rawOrCompiledMap
+        : compileSourceMap(rawOrCompiledMap);
+    if (!compiled) {
+      return null;
+    }
+    if (compiled.kind === "indexed") {
+      const targetLine0 = Math.max(0, Number(line1Based) - 1);
+      const targetCol0 = Math.max(0, Number(col1Based || 1) - 1);
+      let active = null;
+      for (let i = 0; i < compiled.sections.length; i += 1) {
+        const sec = compiled.sections[i];
+        if (
+          sec.lineOffset < targetLine0 ||
+          (sec.lineOffset === targetLine0 && sec.columnOffset <= targetCol0)
+        ) {
+          active = sec;
+        } else {
+          break;
+        }
+      }
+      if (!active) {
+        return null;
+      }
+      const adjLine1 = targetLine0 - active.lineOffset + 1;
+      const adjCol1 =
+        (targetLine0 === active.lineOffset
+          ? targetCol0 - active.columnOffset
+          : targetCol0) + 1;
+      return lookupInSingleMap(active.map, adjLine1, adjCol1);
+    }
+    return lookupInSingleMap(compiled, line1Based, col1Based);
+  }
+
+  function extractSourceMappingRef(codeText) {
+    if (typeof codeText !== "string" || !codeText) {
+      return null;
+    }
+    const regex = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)/g;
+    let match = null;
+    let lastUrl = null;
+    while ((match = regex.exec(codeText)) !== null) {
+      lastUrl = match[1].trim();
+    }
+    return lastUrl;
+  }
+
+  function extractSourceUrlComment(codeText) {
+    if (typeof codeText !== "string" || !codeText) {
+      return null;
+    }
+    const match = codeText.match(/\/\/[#@]\s*sourceURL=([^\s'"]+)/);
+    return match ? match[1].trim() : null;
+  }
+
+  function findInlineDomSourceMap(scriptUrl) {
+    const preloaded =
+      (typeof window !== "undefined" && window.__AGENT_DO_SOURCEMAPS__) || {};
+    const directRaw =
+      preloaded[scriptUrl] || state.config.sourceMaps[scriptUrl];
+    if (directRaw) {
+      const compiled = compileSourceMap(
+        typeof directRaw === "string" ? JSON.parse(directRaw) : directRaw,
+      );
+      if (compiled) {
+        sourceMapCache.set(scriptUrl, compiled);
+        return compiled;
+      }
+    }
+    if (typeof document === "undefined") {
+      return null;
+    }
+    const docUrlNoHash = String(window.location.href || "").split("#")[0];
+    const targetNoHash = String(scriptUrl || "").split("#")[0];
+    const scripts = document.querySelectorAll("script");
+    let fallbackInlineCompiled = null;
+    for (let i = 0; i < scripts.length; i += 1) {
+      const s = scripts[i];
+      if (s.hasAttribute(IGNORE_ATTR)) {
+        continue;
+      }
+      const text = s.textContent || "";
+      if (!text || text.indexOf("sourceMappingURL=") === -1) {
+        continue;
+      }
+      const mapRef = extractSourceMappingRef(text);
+      if (!mapRef || !mapRef.startsWith("data:")) {
+        continue;
+      }
+      const declaredUrl = extractSourceUrlComment(text);
+      let resolvedDeclared = declaredUrl || "";
+      if (declaredUrl) {
+        try {
+          resolvedDeclared = new URL(declaredUrl, window.location.href).href;
+        } catch (_err) {
+          resolvedDeclared = declaredUrl;
+        }
+      }
+      const parsedJson = decodeDataUrlJson(mapRef);
+      const compiled = compileSourceMap(parsedJson);
+      if (!compiled) {
+        continue;
+      }
+      if (
+        (declaredUrl &&
+          (declaredUrl === scriptUrl || resolvedDeclared === scriptUrl)) ||
+        (!declaredUrl &&
+          (targetNoHash === docUrlNoHash || targetNoHash === "<anonymous>"))
+      ) {
+        sourceMapCache.set(scriptUrl, compiled);
+        return compiled;
+      }
+      if (!fallbackInlineCompiled) {
+        fallbackInlineCompiled = compiled;
+      }
+    }
+    if (
+      fallbackInlineCompiled &&
+      (targetNoHash === docUrlNoHash || !scriptUrl)
+    ) {
+      sourceMapCache.set(scriptUrl, fallbackInlineCompiled);
+      return fallbackInlineCompiled;
+    }
+    return null;
+  }
+
+  async function fetchAndCompileSourceMap(scriptUrl, frame) {
+    if (!scriptUrl) {
+      return null;
+    }
+    if (sourceMapCache.has(scriptUrl)) {
+      return sourceMapCache.get(scriptUrl);
+    }
+    const inlineCompiled = findInlineDomSourceMap(scriptUrl);
+    if (inlineCompiled) {
+      return inlineCompiled;
+    }
+    if (sourceMapInflight.has(scriptUrl)) {
+      return await sourceMapInflight.get(scriptUrl);
+    }
+
+    const promise = (async function () {
+      const isNextJs = Boolean(
+        (typeof window !== "undefined" &&
+          (window.__NEXT_DATA__ || window.next)) ||
+          String(scriptUrl).includes("/_next/"),
+      );
+      if (isNextJs && frame && typeof fetch === "function") {
+        try {
+          const params = new URLSearchParams({
+            file: scriptUrl,
+            methodName: frame.fnName || "<unknown>",
+            lineNumber: String(frame.line),
+            column: String(frame.column || 1),
+            isServer: "false",
+          });
+          const nextResp = await fetch(
+            "/__nextjs_original-stack-frame?" + params.toString(),
+            {
+              credentials: "same-origin",
+            },
+          );
+          if (nextResp && nextResp.ok) {
+            const nextData = await nextResp.json();
+            const origFrame =
+              nextData && (nextData.originalStackFrame || nextData);
+            if (origFrame && origFrame.file) {
+              return {
+                kind: "nextjs-frame",
+                directFrame: {
+                  key: scriptUrl + ":" + frame.line + ":" + frame.column,
+                  file: cleanSourcePath(origFrame.file, ""),
+                  line: Number(origFrame.lineNumber || origFrame.line || 1),
+                  column: Number(origFrame.column || 1),
+                },
+              };
+            }
+          }
+        } catch (_err) {
+          /* CSP or non-Next dev server: fall through cleanly to V3 SourceMap */
+        }
+      }
+
+      if (typeof fetch !== "function" || !/^https?:/i.test(scriptUrl)) {
+        sourceMapCache.set(scriptUrl, null);
+        return null;
+      }
+
+      try {
+        const scriptResp = await fetch(scriptUrl, {
+          credentials: "same-origin",
+        });
+        if (!scriptResp || !scriptResp.ok) {
+          sourceMapCache.set(scriptUrl, null);
+          return null;
+        }
+        const headerMap =
+          scriptResp.headers &&
+          (scriptResp.headers.get("SourceMap") ||
+            scriptResp.headers.get("X-SourceMap"));
+        const codeText = await scriptResp.text();
+        const mapRef = headerMap || extractSourceMappingRef(codeText);
+        if (!mapRef) {
+          sourceMapCache.set(scriptUrl, null);
+          return null;
+        }
+        let rawMap = null;
+        if (mapRef.startsWith("data:")) {
+          rawMap = decodeDataUrlJson(mapRef);
+        } else {
+          const mapUrl = new URL(mapRef, scriptUrl).href;
+          const mapResp = await fetch(mapUrl, { credentials: "same-origin" });
+          if (mapResp && mapResp.ok) {
+            rawMap = await mapResp.json();
+          }
+        }
+        const compiled = compileSourceMap(rawMap);
+        sourceMapCache.set(scriptUrl, compiled);
+        return compiled;
+      } catch (_err) {
+        sourceMapCache.set(scriptUrl, null);
+        return null;
+      }
+    })();
+
+    sourceMapInflight.set(scriptUrl, promise);
+    try {
+      return await promise;
+    } finally {
+      sourceMapInflight.delete(scriptUrl);
+    }
+  }
+
+  /* ==========================================================================
+   * 2. 4-TIER SOURCE & CODE-CONNECT RESOLVER (SVELTE/VUE -> REACT 18/19 -> CSS -> DESIGN.MD)
+   * ========================================================================== */
+
+  const INTERNAL_REACT_FRAME_RE =
+    /(?:react-stack-top-frame|react[-_.]jsx[-_.]dev[-_.]runtime|react[-_.]jsx[-_.]runtime|react-dom(?:\.development|\.client)?|node_modules\/react(?:-dom)?\/|jsxDEV|createFiberFrom|renderWithHooks|beginWork)/i;
+
+  function parseStackFrames(stackInput) {
+    const rawStack =
+      typeof stackInput === "string"
+        ? stackInput
+        : stackInput && typeof stackInput.stack === "string"
+          ? stackInput.stack
+          : "";
+    if (!rawStack) {
+      return [];
+    }
+    const frames = [];
+    const lines = rawStack.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i].trim();
+      if (!line || /^Error(?::|$)/.test(line)) {
+        continue;
+      }
+      let fnName = "";
+      let locationPart = "";
+
+      const v8Paren = line.match(/^at\s+(.+?)\s+\((.+):(\d+):(\d+)\)$/);
+      if (v8Paren) {
+        fnName = v8Paren[1].trim();
+        locationPart = v8Paren[2];
+        frames.push({
+          fnName,
+          url: locationPart,
+          line: parseInt(v8Paren[3], 10),
+          column: parseInt(v8Paren[4], 10),
+          raw: line,
+        });
+        continue;
+      }
+
+      const v8Bare = line.match(/^at\s+(.+):(\d+):(\d+)$/);
+      if (v8Bare) {
+        frames.push({
+          fnName: "",
+          url: v8Bare[1].trim(),
+          line: parseInt(v8Bare[2], 10),
+          column: parseInt(v8Bare[3], 10),
+          raw: line,
+        });
+        continue;
+      }
+
+      const gecko = line.match(/^(.*?)@(.+):(\d+):(\d+)$/);
+      if (gecko) {
+        frames.push({
+          fnName: gecko[1].trim(),
+          url: gecko[2].trim(),
+          line: parseInt(gecko[3], 10),
+          column: parseInt(gecko[4], 10),
+          raw: line,
+        });
+      }
+    }
+    return frames;
+  }
+
+  function selectAuthoringReactFrame(frames) {
+    for (let i = 0; i < frames.length; i += 1) {
+      const frame = frames[i];
+      if (
+        !frame.url ||
+        frame.url.startsWith("node:") ||
+        frame.url.includes("inspect-overlay")
+      ) {
+        continue;
+      }
+      if (
+        INTERNAL_REACT_FRAME_RE.test(frame.fnName) ||
+        INTERNAL_REACT_FRAME_RE.test(frame.url)
+      ) {
+        continue;
+      }
+      return frame;
+    }
+    return frames[0] || null;
+  }
+
+  function resolveFrameSync(frame) {
+    if (!frame) {
+      return null;
+    }
+    let compiled = sourceMapCache.has(frame.url)
+      ? sourceMapCache.get(frame.url)
+      : findInlineDomSourceMap(frame.url);
+    if (compiled && compiled.kind === "nextjs-frame" && compiled.directFrame) {
+      const df = compiled.directFrame;
+      return {
+        file: df.file,
+        line: df.line,
+        column: df.column,
+        formatted: df.file + ":" + df.line + ":" + df.column,
+        mapped: true,
+      };
+    }
+    if (compiled) {
+      const decoded = decodeSourceMapPosition(
+        compiled,
+        frame.line,
+        frame.column,
+      );
+      if (decoded) {
+        return { ...decoded, mapped: true };
+      }
+    }
+    if (/\.(tsx|jsx|ts|vue|svelte)$/i.test(frame.url.split("?")[0])) {
+      const clean = cleanSourcePath(frame.url.split("?")[0], "");
+      return {
+        file: clean,
+        line: frame.line,
+        column: frame.column,
+        formatted: clean + ":" + frame.line + ":" + frame.column,
+        mapped: false,
+      };
+    }
+    return null;
+  }
+
+  async function resolveFrameAsync(frame) {
+    if (!frame) {
+      return null;
+    }
+    const syncHit = resolveFrameSync(frame);
+    if (syncHit && syncHit.mapped) {
+      return syncHit;
+    }
+    const compiled = await fetchAndCompileSourceMap(frame.url, frame);
+    if (compiled && compiled.kind === "nextjs-frame" && compiled.directFrame) {
+      const df = compiled.directFrame;
+      return {
+        file: df.file,
+        line: df.line,
+        column: df.column,
+        formatted: df.file + ":" + df.line + ":" + df.column,
+        mapped: true,
+      };
+    }
+    if (compiled) {
+      const decoded = decodeSourceMapPosition(
+        compiled,
+        frame.line,
+        frame.column,
+      );
+      if (decoded) {
+        return { ...decoded, mapped: true };
+      }
+    }
+    if (syncHit) {
+      return syncHit;
+    }
+    const fallbackFile = cleanSourcePath(frame.url.split("?")[0], "");
+    if (!fallbackFile) {
+      return null;
+    }
+    return {
+      file: fallbackFile,
+      line: frame.line,
+      column: frame.column,
+      formatted: fallbackFile + ":" + frame.line + ":" + frame.column,
+      mapped: false,
+    };
+  }
+
+  function findReactFiber(el) {
+    let node = el;
+    while (node && node !== document.documentElement) {
+      const keys = Object.getOwnPropertyNames(node);
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        if (
+          key.startsWith("__reactFiber$") ||
+          key.startsWith("__reactInternalInstance$")
+        ) {
+          return node[key];
+        }
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function getFiberComponentName(fiber) {
+    if (!fiber) {
+      return null;
+    }
+    const type = fiber.type || fiber.elementType;
+    if (!type || typeof type === "string") {
+      return null;
+    }
+    if (typeof type === "function") {
+      return type.displayName || type.name || null;
+    }
+    if (typeof type === "object") {
+      if (typeof type.displayName === "string" && type.displayName) {
+        return type.displayName;
+      }
+      if (type.render && (type.render.displayName || type.render.name)) {
+        return type.render.displayName || type.render.name;
+      }
+      if (type.type && (type.type.displayName || type.type.name)) {
+        return type.type.displayName || type.type.name;
+      }
+    }
+    return null;
+  }
+
+  function inspectReactChain(el) {
+    const fiber = findReactFiber(el);
+    if (!fiber) {
+      return null;
+    }
+    const names = [];
+    let debugSource = null;
+    let debugStack = null;
+
+    let ownerCursor = fiber;
+    let guard = 0;
+    const useOwnerChain = Boolean(fiber._debugOwner);
+    while (ownerCursor && guard < 120) {
+      guard += 1;
+      if (
+        !debugSource &&
+        ownerCursor._debugSource &&
+        ownerCursor._debugSource.fileName
+      ) {
+        debugSource = ownerCursor._debugSource;
+      }
+      if (!debugStack && ownerCursor._debugStack) {
+        debugStack = ownerCursor._debugStack;
+      }
+      const compName = getFiberComponentName(ownerCursor);
+      if (
+        compName &&
+        !/^(Fragment|Suspense|StrictMode|Profiler|Context\.Provider|Provider|Consumer)$/.test(
+          compName,
+        ) &&
+        names[names.length - 1] !== compName
+      ) {
+        names.push(compName);
+      }
+      ownerCursor = useOwnerChain
+        ? ownerCursor._debugOwner || ownerCursor.return
+        : ownerCursor.return;
+    }
+
+    if (!debugSource && !debugStack) {
+      let returnCursor = fiber;
+      let rGuard = 0;
+      while (returnCursor && rGuard < 120) {
+        rGuard += 1;
+        if (
+          !debugSource &&
+          returnCursor._debugSource &&
+          returnCursor._debugSource.fileName
+        ) {
+          debugSource = returnCursor._debugSource;
+          break;
+        }
+        if (!debugStack && returnCursor._debugStack) {
+          debugStack = returnCursor._debugStack;
+          break;
+        }
+        returnCursor = returnCursor.return;
+      }
+    }
+
+    names.reverse();
+    const reactComponents = names
+      .map(function (n) {
+        return "<" + n + ">";
+      })
+      .join(" ");
+    return {
+      fiber,
+      componentNames: names,
+      reactComponents,
+      debugSource,
+      debugStack,
+    };
+  }
+
+  function resolveTier1CompilerMeta(el) {
+    let node = el;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      const explicitSource =
+        node.getAttribute("data-source") ||
+        (node.dataset && node.dataset.source);
+      if (explicitSource) {
+        return {
+          tier: 1,
+          framework: "data-source",
+          sourceFile: cleanSourcePath(explicitSource, ""),
+          components: "",
+        };
+      }
+      const astroFile = node.getAttribute("data-astro-source-file");
+      if (astroFile) {
+        const astroLoc = node.getAttribute("data-astro-source-loc") || "1:1";
+        const clean = cleanSourcePath(astroFile, "");
+        return {
+          tier: 1,
+          framework: "astro",
+          sourceFile: clean + ":" + astroLoc,
+          components:
+            "<" +
+            clean
+              .split("/")
+              .pop()
+              .replace(/\.astro$/i, "") +
+            ">",
+        };
+      }
+      if (
+        node.__svelte_meta &&
+        node.__svelte_meta.loc &&
+        node.__svelte_meta.loc.file
+      ) {
+        const loc = node.__svelte_meta.loc;
+        const clean = cleanSourcePath(loc.file, "");
+        const line = Number(loc.line) || 1;
+        const col = loc.column !== undefined ? Number(loc.column) + 1 : 1;
+        const compName = clean
+          .split("/")
+          .pop()
+          .replace(/\.svelte$/i, "");
+        return {
+          tier: 1,
+          framework: "svelte",
+          sourceFile: clean + ":" + line + ":" + col,
+          components: compName ? "<" + compName + ">" : "",
+        };
+      }
+      const vueComp =
+        node.__vueParentComponent || (node.__vnode && node.__vnode.component);
+      if (vueComp) {
+        const vueNames = [];
+        let vueFile = "";
+        let curr = vueComp;
+        let guard = 0;
+        while (curr && guard < 60) {
+          guard += 1;
+          const vType = curr.type || {};
+          const vName =
+            vType.name ||
+            vType.__name ||
+            (vType.__file
+              ? vType.__file
+                  .split("/")
+                  .pop()
+                  .replace(/\.vue$/i, "")
+              : "");
+          if (vName && vueNames[vueNames.length - 1] !== vName) {
+            vueNames.push(vName);
+          }
+          if (!vueFile && vType.__file) {
+            vueFile = cleanSourcePath(vType.__file, "");
+          }
+          curr = curr.parent;
+        }
+        if (vueFile) {
+          vueNames.reverse();
+          return {
+            tier: 1,
+            framework: "vue",
+            sourceFile: vueFile,
+            components: vueNames
+              .map(function (n) {
+                return "<" + n + ">";
+              })
+              .join(" "),
+          };
+        }
+      }
+      node = node.parentElement;
+    }
+    return null;
+  }
+
+  function extractVarDeclarationsFromCssText(
+    cssText,
+    activeTokens,
+    varsInRule,
+  ) {
+    if (!cssText || !cssText.includes("var(--")) {
+      return;
+    }
+    const declRe =
+      /(?:^|;)\s*([a-z-]+)\s*:\s*([^;]*var\(--[^;]+?)(?:\s*!important)?\s*(?=;|$)/gi;
+    let match = null;
+    while ((match = declRe.exec(cssText)) !== null) {
+      const prop = match[1].trim().toLowerCase();
+      const val = match[2].trim();
+      if (prop && val) {
+        activeTokens[prop] = val;
+        if (varsInRule) {
+          varsInRule.push({ property: prop, value: val });
+        }
+      }
+    }
+  }
+
+  function walkCssRules(ruleList, sheetHref, el, matchedRules, activeTokens) {
+    if (!ruleList) {
+      return;
+    }
+    for (let i = 0; i < ruleList.length; i += 1) {
+      const rule = ruleList[i];
+      if (!rule) {
+        continue;
+      }
+      if (rule.type === 1 && rule.selectorText) {
+        let matches = false;
+        try {
+          matches = el.matches(rule.selectorText);
+        } catch (_err) {
+          matches = false;
+        }
+        if (matches) {
+          const cssText = rule.style ? rule.style.cssText : "";
+          const varsInRule = [];
+          extractVarDeclarationsFromCssText(cssText, activeTokens, varsInRule);
+          if (rule.style) {
+            for (let p = 0; p < rule.style.length; p += 1) {
+              const prop = rule.style[p];
+              const val = rule.style.getPropertyValue(prop).trim();
+              if (val.includes("var(--") && !activeTokens[prop]) {
+                activeTokens[prop] = val;
+                varsInRule.push({ property: prop, value: val });
+              }
+            }
+          }
+          matchedRules.push({
+            selector: rule.selectorText,
+            stylesheet: sheetHref,
+            tokens: varsInRule,
+            cssText: cssText.slice(0, 240),
+          });
+        }
+      } else if (rule.type === 4 && rule.cssRules) {
+        let mediaOk = true;
+        if (rule.conditionText && typeof window.matchMedia === "function") {
+          try {
+            mediaOk = window.matchMedia(rule.conditionText).matches;
+          } catch (_err) {
+            mediaOk = true;
+          }
+        }
+        if (mediaOk) {
+          walkCssRules(
+            rule.cssRules,
+            sheetHref,
+            el,
+            matchedRules,
+            activeTokens,
+          );
+        }
+      } else if (rule.cssRules) {
+        walkCssRules(rule.cssRules, sheetHref, el, matchedRules, activeTokens);
+      }
+    }
+  }
+
+  function resolveTier3Stylesheets(el) {
+    const matchedRules = [];
+    const activeTokens = {};
+    if (!el || typeof document === "undefined" || !document.styleSheets) {
+      return { matchedRules, activeTokens, primaryStylesheet: null };
+    }
+    const inlineStyle = el.getAttribute("style") || "";
+    if (inlineStyle.includes("var(--")) {
+      extractVarDeclarationsFromCssText(inlineStyle, activeTokens, null);
+    }
+    const sheets = document.styleSheets;
+    for (let s = 0; s < sheets.length; s += 1) {
+      const sheet = sheets[s];
+      const owner = sheet.ownerNode;
+      if (
+        owner &&
+        owner.nodeType === 1 &&
+        (owner.hasAttribute(IGNORE_ATTR) || owner.hasAttribute(TWEAK_ATTR))
+      ) {
+        continue;
+      }
+      let rules = null;
+      try {
+        rules = sheet.cssRules;
+      } catch (_err) {
+        continue;
+      }
+      const href = sheet.href
+        ? cleanSourcePath(sheet.href.split("?")[0], "")
+        : "<inline-style>";
+      walkCssRules(rules, href, el, matchedRules, activeTokens);
+    }
+    let primaryStylesheet = null;
+    for (let i = matchedRules.length - 1; i >= 0; i -= 1) {
+      if (
+        matchedRules[i].stylesheet &&
+        matchedRules[i].stylesheet !== "<inline-style>"
+      ) {
+        primaryStylesheet = matchedRules[i].stylesheet;
+        break;
+      }
+    }
+    return { matchedRules, activeTokens, primaryStylesheet };
+  }
+
+  function resolveTier4CodeConnect(el, componentNames) {
+    const primitives = state.config.primitives || {};
+    const keys = Object.keys(primitives);
+    if (keys.length === 0) {
+      return null;
+    }
+    const extractImport = function (entry) {
+      if (typeof entry === "string") {
+        return entry;
+      }
+      if (entry && typeof entry === "object") {
+        return entry.import || entry.snippet || entry.path || null;
+      }
+      return null;
+    };
+    if (Array.isArray(componentNames)) {
+      for (let i = componentNames.length - 1; i >= 0; i -= 1) {
+        const comp = componentNames[i];
+        if (primitives[comp]) {
+          return extractImport(primitives[comp]);
+        }
+        const ciKey = keys.find(function (k) {
+          return k.toLowerCase() === comp.toLowerCase();
+        });
+        if (ciKey) {
+          return extractImport(primitives[ciKey]);
+        }
+      }
+    }
+    if (el && el.nodeType === 1) {
+      for (let i = 0; i < keys.length; i += 1) {
+        const key = keys[i];
+        const entry = primitives[key];
+        const selector =
+          entry && typeof entry === "object" && entry.selector
+            ? entry.selector
+            : /^[.#\[]/.test(key) || /^[a-z]+(\.[a-z0-9_-]+)?$/i.test(key)
+              ? key
+              : null;
+        if (selector) {
+          try {
+            if (el.matches(selector)) {
+              return extractImport(entry);
+            }
+          } catch (_err) {
+            /* ignore non-selector primitive key */
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function formatDebugSource(ds) {
+    const clean = cleanSourcePath(ds.fileName, "");
+    const line = Number(ds.lineNumber) || 1;
+    const col = Number(ds.columnNumber) || 1;
+    return clean + ":" + line + ":" + col;
+  }
+
+  function resolveElementSync(el) {
+    if (!el || el.nodeType !== 1) {
+      return null;
+    }
+    const tier1 = resolveTier1CompilerMeta(el);
+    const reactInfo = inspectReactChain(el);
+    const tier3 = resolveTier3Stylesheets(el);
+
+    let sourceFile = tier1 ? tier1.sourceFile : null;
+    let sourceTier = tier1 ? "tier1:" + tier1.framework : null;
+    let reactComponents =
+      (reactInfo && reactInfo.reactComponents) ||
+      (tier1 && tier1.components) ||
+      "";
+    const componentNames = (reactInfo && reactInfo.componentNames) || [];
+
+    if (!sourceFile && reactInfo) {
+      if (reactInfo.debugSource) {
+        sourceFile = formatDebugSource(reactInfo.debugSource);
+        sourceTier = "tier2:react-debug-source";
+      } else if (reactInfo.debugStack) {
+        const frames = parseStackFrames(reactInfo.debugStack);
+        const frame = selectAuthoringReactFrame(frames);
+        const resolved = resolveFrameSync(frame);
+        if (resolved) {
+          sourceFile = resolved.formatted;
+          sourceTier = "tier2:react19-debug-stack-vlq";
+        }
+      }
+    }
+
+    if (!sourceFile && tier3.primaryStylesheet) {
+      sourceFile = tier3.primaryStylesheet;
+      sourceTier = "tier3:stylesheet";
+    }
+
+    const primitive = resolveTier4CodeConnect(el, componentNames);
+
+    return {
+      sourceFile: sourceFile || null,
+      sourceTier: sourceTier || "dom-only",
+      reactComponents,
+      componentNames,
+      activeTokens: tier3.activeTokens,
+      matchedRules: tier3.matchedRules.slice(-6),
+      primitive,
+    };
+  }
+
+  async function resolveElement(el) {
+    if (!el || el.nodeType !== 1) {
+      return null;
+    }
+    const tier1 = resolveTier1CompilerMeta(el);
+    const reactInfo = inspectReactChain(el);
+    const tier3 = resolveTier3Stylesheets(el);
+
+    let sourceFile = tier1 ? tier1.sourceFile : null;
+    let sourceTier = tier1 ? "tier1:" + tier1.framework : null;
+    const reactComponents =
+      (reactInfo && reactInfo.reactComponents) ||
+      (tier1 && tier1.components) ||
+      "";
+    const componentNames = (reactInfo && reactInfo.componentNames) || [];
+
+    if (!sourceFile && reactInfo) {
+      if (reactInfo.debugSource) {
+        sourceFile = formatDebugSource(reactInfo.debugSource);
+        sourceTier = "tier2:react-debug-source";
+      } else if (reactInfo.debugStack) {
+        const frames = parseStackFrames(reactInfo.debugStack);
+        const frame = selectAuthoringReactFrame(frames);
+        const resolved = await resolveFrameAsync(frame);
+        if (resolved) {
+          sourceFile = resolved.formatted;
+          sourceTier = resolved.mapped
+            ? "tier2:react19-debug-stack-vlq"
+            : "tier2:react19-debug-stack";
+        }
+      }
+    }
+
+    if (!sourceFile && tier3.primaryStylesheet) {
+      sourceFile = tier3.primaryStylesheet;
+      sourceTier = "tier3:stylesheet";
+    }
+
+    const primitive = resolveTier4CodeConnect(el, componentNames);
+
+    return {
+      sourceFile: sourceFile || null,
+      sourceTier: sourceTier || "dom-only",
+      reactComponents,
+      componentNames,
+      activeTokens: tier3.activeTokens,
+      matchedRules: tier3.matchedRules.slice(-6),
+      primitive,
+    };
+  }
+
+  /* ==========================================================================
+   * 3. TOKEN HARVEST & PAPER/PENCIL TOKEN-SNAPPED LIVE DOM SCRUBBER
+   * ========================================================================== */
+
+  let measureProbeEl = null;
+
+  function ensureMeasureProbe() {
+    if (measureProbeEl && measureProbeEl.isConnected) {
+      return measureProbeEl;
+    }
+    if (!document.body) {
+      return null;
+    }
+    measureProbeEl = document.createElement("div");
+    measureProbeEl.setAttribute(IGNORE_ATTR, "true");
+    measureProbeEl.style.cssText =
+      "position:fixed;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;contain:strict;width:0;height:0;";
+    document.body.appendChild(measureProbeEl);
+    return measureProbeEl;
+  }
+
+  function resolveCssLengthToPx(rawVal) {
+    const str = String(rawVal || "").trim();
+    if (!str) {
+      return null;
+    }
+    if (/^-?\d+(?:\.\d+)?px$/i.test(str)) {
+      return parseFloat(str);
+    }
+    if (str === "0") {
+      return 0;
+    }
+    if (/^-?\d+(?:\.\d+)?rem$/i.test(str)) {
+      const rootFont =
+        parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      return parseFloat(str) * rootFont;
+    }
+    const probe = ensureMeasureProbe();
+    if (!probe) {
+      return null;
+    }
+    probe.style.paddingLeft = "";
+    probe.style.paddingLeft = str;
+    if (!probe.style.paddingLeft) {
+      return null;
+    }
+    const px = parseFloat(getComputedStyle(probe).paddingLeft);
+    return Number.isFinite(px) ? px : null;
+  }
+
+  function resolveCssColorRgb(rawVal) {
+    const str = String(rawVal || "").trim();
+    if (!str) {
+      return null;
+    }
+    const probe = ensureMeasureProbe();
+    if (!probe) {
+      return null;
+    }
+    probe.style.color = "";
+    probe.style.color = str;
+    if (!probe.style.color) {
+      return null;
+    }
+    const computed = getComputedStyle(probe).color;
+    const nums = computed.match(/[\d.]+/g);
+    if (!nums || nums.length < 3) {
+      return null;
+    }
+    return {
+      computed,
+      r: parseFloat(nums[0]),
+      g: parseFloat(nums[1]),
+      b: parseFloat(nums[2]),
+    };
+  }
+
+  function classifyTokenName(name) {
+    const lower = name.toLowerCase();
+    if (/^--(space|spacing|gap|pad|padding|inset|gutter)(-|$)/.test(lower)) {
+      return "space";
+    }
+    if (/^--(text|font-size|type-size|fs)(-|$)/.test(lower)) {
+      return "text";
+    }
+    if (/^--(leading|line-height|lh)(-|$)/.test(lower)) {
+      return "leading";
+    }
+    if (/^--(radius|rounded|corner)(-|$)/.test(lower)) {
+      return "radius";
+    }
+    if (
+      /^--(color|surface|ink|bg|fg|accent|border|brand|primary|secondary|muted|canvas|paper)(-|$)/.test(
+        lower,
+      )
+    ) {
+      return "color";
+    }
+    return "other";
+  }
+
+  function harvestSheetCustomProps(ruleList, rawMap) {
+    if (!ruleList) {
+      return;
+    }
+    for (let r = 0; r < ruleList.length; r += 1) {
+      const rule = ruleList[r];
+      if (!rule) {
+        continue;
+      }
+      if (
+        rule.style &&
+        (!rule.selectorText ||
+          rule.selectorText === ":root" ||
+          rule.selectorText === ":root, :host" ||
+          rule.selectorText === ":host" ||
+          rule.selectorText === "html")
+      ) {
+        for (let p = 0; p < rule.style.length; p += 1) {
+          const prop = rule.style[p];
+          if (prop.startsWith("--")) {
+            rawMap[prop] = rule.style.getPropertyValue(prop).trim();
+          }
+        }
+      }
+      if (rule.cssRules) {
+        harvestSheetCustomProps(rule.cssRules, rawMap);
+      }
+    }
+  }
+
+  function harvestTokens(forceRefresh) {
+    if (state.tokens && !forceRefresh) {
+      return state.tokens;
+    }
+    const rawMap = Object.create(null);
+    const cfgTokens = state.config.tokens || {};
+    const cfgKeys = Object.keys(cfgTokens);
+    for (let i = 0; i < cfgKeys.length; i += 1) {
+      const k = cfgKeys[i];
+      const normKey = k.startsWith("--") ? k : "--" + k;
+      rawMap[normKey] = String(cfgTokens[k]).trim();
+    }
+
+    if (typeof document !== "undefined" && document.documentElement) {
+      if (document.styleSheets) {
+        for (let s = 0; s < document.styleSheets.length; s += 1) {
+          const sheet = document.styleSheets[s];
+          const owner = sheet.ownerNode;
+          if (
+            owner &&
+            owner.nodeType === 1 &&
+            (owner.hasAttribute(IGNORE_ATTR) || owner.hasAttribute(TWEAK_ATTR))
+          ) {
+            continue;
+          }
+          let rules = null;
+          try {
+            rules = sheet.cssRules;
+          } catch (_err) {
+            continue;
+          }
+          if (!rules) {
+            continue;
+          }
+          harvestSheetCustomProps(rules, rawMap);
+        }
+      }
+
+      const rootComputed = getComputedStyle(document.documentElement);
+      for (let i = 0; i < rootComputed.length; i += 1) {
+        const prop = rootComputed[i];
+        if (prop.startsWith("--") && !rawMap[prop]) {
+          const val = rootComputed.getPropertyValue(prop).trim();
+          if (val) {
+            rawMap[prop] = val;
+          }
+        }
+      }
+    }
+
+    const scales = {
+      space: [],
+      text: [],
+      leading: [],
+      radius: [],
+      color: [],
+      alignItems: ["flex-start", "center", "flex-end", "stretch", "baseline"],
+      justifyContent: [
+        "flex-start",
+        "center",
+        "flex-end",
+        "space-between",
+        "space-around",
+        "space-evenly",
+      ],
+      rawMap,
+    };
+
+    const rootComputed =
+      typeof document !== "undefined" && document.documentElement
+        ? getComputedStyle(document.documentElement)
+        : null;
+
+    const names = Object.keys(rawMap);
+    for (let i = 0; i < names.length; i += 1) {
+      const token = names[i];
+      const authored = rawMap[token];
+      const resolvedRaw =
+        (rootComputed && rootComputed.getPropertyValue(token).trim()) ||
+        authored;
+      const bucket = classifyTokenName(token);
+
+      if (bucket === "space" || bucket === "text" || bucket === "radius") {
+        const px = resolveCssLengthToPx(resolvedRaw);
+        if (px !== null && px >= 0) {
+          scales[bucket].push({
+            token,
+            cssVar: "var(" + token + ")",
+            raw: resolvedRaw,
+            px,
+          });
+        }
+      } else if (bucket === "leading") {
+        const num = parseFloat(resolvedRaw);
+        const px =
+          resolvedRaw.endsWith("px") || resolvedRaw.endsWith("rem")
+            ? resolveCssLengthToPx(resolvedRaw)
+            : null;
+        if (Number.isFinite(num)) {
+          scales.leading.push({
+            token,
+            cssVar: "var(" + token + ")",
+            raw: resolvedRaw,
+            numeric: num,
+            px,
+          });
+        }
+      } else if (bucket === "color") {
+        const rgb = resolveCssColorRgb(resolvedRaw);
+        scales.color.push({
+          token,
+          cssVar: "var(" + token + ")",
+          raw: resolvedRaw,
+          rgb,
+        });
+      }
+    }
+
+    const byPx = function (a, b) {
+      return a.px - b.px;
+    };
+    scales.space.sort(byPx);
+    scales.text.sort(byPx);
+    scales.radius.sort(byPx);
+    scales.leading.sort(function (a, b) {
+      return a.numeric - b.numeric;
+    });
+
+    state.tokens = scales;
+    return scales;
+  }
+
+  function tokenToTailwind(property, tokenName, discreteValue) {
+    const prop = property.toLowerCase();
+    if (prop === "align-items") {
+      const map = {
+        "flex-start": "items-start",
+        center: "items-center",
+        "flex-end": "items-end",
+        stretch: "items-stretch",
+        baseline: "items-baseline",
+      };
+      return map[discreteValue] || "items-[" + discreteValue + "]";
+    }
+    if (prop === "justify-content") {
+      const map = {
+        "flex-start": "justify-start",
+        center: "justify-center",
+        "flex-end": "justify-end",
+        "space-between": "justify-between",
+        "space-around": "justify-around",
+        "space-evenly": "justify-evenly",
+      };
+      return map[discreteValue] || "justify-[" + discreteValue + "]";
+    }
+    if (!tokenName) {
+      return "";
+    }
+    const suffix = tokenName.replace(
+      /^--(space|spacing|gap|pad|padding|text|font-size|leading|line-height|radius|rounded|color)-/,
+      "",
+    );
+    if (prop === "gap" || prop === "row-gap" || prop === "column-gap") {
+      const prefix =
+        prop === "row-gap"
+          ? "gap-y-"
+          : prop === "column-gap"
+            ? "gap-x-"
+            : "gap-";
+      return prefix + suffix;
+    }
+    if (prop === "padding") return "p-" + suffix;
+    if (prop === "padding-inline") return "px-" + suffix;
+    if (prop === "padding-block") return "py-" + suffix;
+    if (prop === "padding-top") return "pt-" + suffix;
+    if (prop === "padding-right") return "pr-" + suffix;
+    if (prop === "padding-bottom") return "pb-" + suffix;
+    if (prop === "padding-left") return "pl-" + suffix;
+    if (prop === "font-size") return "text-" + suffix;
+    if (prop === "line-height") return "leading-" + suffix;
+    if (prop === "border-radius") return "rounded-" + suffix;
+    if (prop === "color") return "text-" + suffix.replace(/^color-/, "");
+    if (prop === "background-color")
+      return "bg-" + suffix.replace(/^color-/, "");
+    return prop + "-" + suffix;
+  }
+
+  function snapValueToToken(property, desiredInput, el) {
+    const scales = harvestTokens(false);
+    const prop = property.toLowerCase();
+
+    if (prop === "align-items" || prop === "justify-content") {
+      const legal =
+        prop === "align-items" ? scales.alignItems : scales.justifyContent;
+      const str = String(desiredInput || "").trim();
+      const chosen = legal.includes(str) ? str : legal[0];
+      return {
+        property: prop,
+        token: chosen,
+        cssValue: chosen,
+        resolvedValue: chosen,
+        tailwind: tokenToTailwind(prop, null, chosen),
+      };
+    }
+
+    if (prop === "color" || prop === "background-color") {
+      if (
+        typeof desiredInput === "string" &&
+        desiredInput.startsWith("--") &&
+        scales.rawMap[desiredInput]
+      ) {
+        return {
+          property: prop,
+          token: desiredInput,
+          cssValue: "var(" + desiredInput + ")",
+          resolvedValue: scales.rawMap[desiredInput],
+          tailwind: tokenToTailwind(prop, desiredInput),
+        };
+      }
+      if (
+        typeof desiredInput === "string" &&
+        desiredInput.startsWith("var(--")
+      ) {
+        const extracted = desiredInput.slice(4, -1).trim();
+        if (scales.rawMap[extracted]) {
+          return {
+            property: prop,
+            token: extracted,
+            cssValue: "var(" + extracted + ")",
+            resolvedValue: scales.rawMap[extracted],
+            tailwind: tokenToTailwind(prop, extracted),
+          };
+        }
+      }
+      const targetRgb = resolveCssColorRgb(desiredInput);
+      if (targetRgb && scales.color.length > 0) {
+        let best = scales.color[0];
+        let bestDist = Infinity;
+        for (let i = 0; i < scales.color.length; i += 1) {
+          const cand = scales.color[i];
+          if (!cand.rgb) continue;
+          const dr = cand.rgb.r - targetRgb.r;
+          const dg = cand.rgb.g - targetRgb.g;
+          const db = cand.rgb.b - targetRgb.b;
+          const dist = dr * dr + dg * dg + db * db;
+          if (dist < bestDist) {
+            bestDist = dist;
+            best = cand;
+          }
+        }
+        return {
+          property: prop,
+          token: best.token,
+          cssValue: best.cssVar,
+          resolvedValue: best.raw,
+          tailwind: tokenToTailwind(prop, best.token),
+        };
+      }
+      if (scales.color.length > 0) {
+        const first = scales.color[0];
+        return {
+          property: prop,
+          token: first.token,
+          cssValue: first.cssVar,
+          resolvedValue: first.raw,
+          tailwind: tokenToTailwind(prop, first.token),
+        };
+      }
+      return null;
+    }
+
+    if (prop === "line-height") {
+      const scale = scales.leading;
+      if (scale.length === 0) {
+        return null;
+      }
+      if (typeof desiredInput === "string" && desiredInput.startsWith("--")) {
+        const exact = scale.find(function (s) {
+          return s.token === desiredInput;
+        });
+        if (exact) {
+          return {
+            property: prop,
+            token: exact.token,
+            cssValue: exact.cssVar,
+            resolvedValue: exact.raw,
+            tailwind: tokenToTailwind(prop, exact.token),
+          };
+        }
+      }
+      const rawNum =
+        typeof desiredInput === "number"
+          ? desiredInput
+          : parseFloat(String(desiredInput));
+      const fontSize = el
+        ? parseFloat(getComputedStyle(el).fontSize) || 16
+        : 16;
+      const isPxInput =
+        typeof desiredInput === "string" && /px$/i.test(desiredInput.trim());
+      let best = scale[0];
+      let bestDelta = Infinity;
+      for (let i = 0; i < scale.length; i += 1) {
+        const cand = scale[i];
+        const candPx = cand.px !== null ? cand.px : cand.numeric * fontSize;
+        const targetComparable = isPxInput
+          ? rawNum
+          : cand.px !== null && rawNum < 5
+            ? rawNum * fontSize
+            : rawNum;
+        const candComparable =
+          isPxInput || (cand.px !== null && rawNum >= 5)
+            ? candPx
+            : cand.numeric;
+        const delta = Math.abs(candComparable - targetComparable);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          best = cand;
+        }
+      }
+      return {
+        property: prop,
+        token: best.token,
+        cssValue: best.cssVar,
+        resolvedValue: best.raw,
+        tailwind: tokenToTailwind(prop, best.token),
+      };
+    }
+
+    let bucket = "space";
+    if (prop === "font-size") {
+      bucket = "text";
+    } else if (prop === "border-radius") {
+      bucket = "radius";
+    }
+    const scale =
+      scales[bucket] && scales[bucket].length > 0
+        ? scales[bucket]
+        : scales.space;
+    if (!scale || scale.length === 0) {
+      return null;
+    }
+
+    if (
+      typeof desiredInput === "string" &&
+      desiredInput.startsWith("--") &&
+      scales.rawMap[desiredInput]
+    ) {
+      const exact = scale.find(function (s) {
+        return s.token === desiredInput;
+      });
+      if (exact) {
+        return {
+          property: prop,
+          token: exact.token,
+          cssValue: exact.cssVar,
+          resolvedValue: exact.px + "px",
+          px: exact.px,
+          tailwind: tokenToTailwind(prop, exact.token),
+        };
+      }
+    }
+
+    const desiredPx =
+      typeof desiredInput === "number"
+        ? desiredInput
+        : (resolveCssLengthToPx(desiredInput) ??
+          parseFloat(String(desiredInput)));
+    if (!Number.isFinite(desiredPx)) {
+      return null;
+    }
+
+    let best = scale[0];
+    let bestDist = Math.abs(best.px - desiredPx);
+    for (let i = 1; i < scale.length; i += 1) {
+      const dist = Math.abs(scale[i].px - desiredPx);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = scale[i];
+      }
+    }
+    return {
+      property: prop,
+      token: best.token,
+      cssValue: best.cssVar,
+      resolvedValue: best.px + "px",
+      px: best.px,
+      tailwind: tokenToTailwind(prop, best.token),
+    };
+  }
+
+  function ensureTweakStyleSheet() {
+    let styleEl = document.querySelector("style[" + TWEAK_ATTR + "]");
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.setAttribute(TWEAK_ATTR, "true");
+      styleEl.setAttribute(IGNORE_ATTR, "true");
+      (document.head || document.documentElement).appendChild(styleEl);
+    }
+    return styleEl;
+  }
+
+  function renderTweakStyleSheet() {
+    const styleEl = ensureTweakStyleSheet();
+    const blocks = [];
+    tweakRecords.forEach(function (propMap, selector) {
+      const decls = [];
+      propMap.forEach(function (entry) {
+        decls.push("  " + entry.property + ": " + entry.to + " !important;");
+      });
+      if (decls.length > 0) {
+        blocks.push(selector + " {\n" + decls.join("\n") + "\n}");
+      }
+    });
+    styleEl.textContent = blocks.join("\n");
+  }
+
+  function applyTokenScrub(el, property, desiredValue, options) {
+    const opts = options || {};
+    if (!el || el.nodeType !== 1) {
+      return null;
+    }
+    harvestTokens(true);
+    const prop = property.toLowerCase();
+    const selector = buildElementPath(el);
+    let selectorMap = tweakRecords.get(selector);
+    if (!selectorMap) {
+      selectorMap = new Map();
+      tweakRecords.set(selector, selectorMap);
+    }
+
+    const existing = selectorMap.get(prop);
+    let baselineFrom = existing ? existing.from : null;
+    let baselineFromValue = existing ? existing.fromValue : null;
+    if (!baselineFrom) {
+      const syncMeta = resolveElementSync(el);
+      const authoredToken =
+        syncMeta && syncMeta.activeTokens && syncMeta.activeTokens[prop];
+      const computedBefore = getComputedStyle(el).getPropertyValue(prop).trim();
+      baselineFrom = authoredToken || computedBefore || "initial";
+      baselineFromValue = computedBefore || baselineFrom;
+    }
+
+    const snapped = snapValueToToken(prop, desiredValue, el);
+    if (!snapped) {
+      return null;
+    }
+
+    const diffEntry = {
+      property: prop,
+      from: baselineFrom,
+      fromValue: baselineFromValue,
+      to: snapped.cssValue,
+      toValue: snapped.resolvedValue,
+      token: snapped.token,
+      tailwind: snapped.tailwind,
+    };
+    selectorMap.set(prop, diffEntry);
+    renderTweakStyleSheet();
+
+    if (opts.emit !== false) {
+      emitTokenTweakPacket(el, [diffEntry]);
+    }
+    return diffEntry;
+  }
+
+  function getActiveTokenDiffsForElement(el) {
+    const selector = buildElementPath(el);
+    const selectorMap = tweakRecords.get(selector);
+    if (!selectorMap) {
+      return [];
+    }
+    return Array.from(selectorMap.values());
+  }
+
+  /* ==========================================================================
+   * 4. FORENSIC AFS PACKET BUILDER & BINDING TRANSPORT
+   * ========================================================================== */
+
+  function cssEscapeIdent(ident) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+      return CSS.escape(ident);
+    }
+    return String(ident).replace(/([^a-zA-Z0-9_-])/g, "\\$1");
+  }
+
+  function buildElementLabel(el) {
+    if (!el || el.nodeType !== 1) {
+      return "";
+    }
+    const tag = el.tagName.toLowerCase();
+    const id = el.id ? "#" + cssEscapeIdent(el.id) : "";
+    const classes = Array.from(el.classList || [])
+      .slice(0, 3)
+      .map(function (c) {
+        return "." + cssEscapeIdent(c);
+      })
+      .join("");
+    return tag + id + classes;
+  }
+
+  function buildElementPath(el) {
+    if (!el || el.nodeType !== 1) {
+      return "";
+    }
+    if (el.id) {
+      const byId = "#" + cssEscapeIdent(el.id);
+      try {
+        if (document.querySelectorAll(byId).length === 1) {
+          return byId;
+        }
+      } catch (_err) {
+        /* continue building full path */
+      }
+    }
+    const parts = [];
+    let curr = el;
+    let depth = 0;
+    while (
+      curr &&
+      curr.nodeType === 1 &&
+      curr !== document.documentElement &&
+      depth < 8
+    ) {
+      depth += 1;
+      const tag = curr.tagName.toLowerCase();
+      if (tag === "body") {
+        parts.unshift("body");
+        break;
+      }
+      let seg = tag;
+      if (curr.id) {
+        seg += "#" + cssEscapeIdent(curr.id);
+        parts.unshift(seg);
+        break;
+      }
+      const clsList = Array.from(curr.classList || [])
+        .filter(function (c) {
+          return c && !c.startsWith("__");
+        })
+        .slice(0, 2);
+      if (clsList.length > 0) {
+        seg += clsList
+          .map(function (c) {
+            return "." + cssEscapeIdent(c);
+          })
+          .join("");
+      }
+      const parent = curr.parentElement;
+      if (parent) {
+        const sameSiblings = Array.from(parent.children).filter(function (sib) {
+          return sib.tagName === curr.tagName;
+        });
+        if (sameSiblings.length > 1) {
+          let uniqueWithSeg = false;
+          try {
+            uniqueWithSeg =
+              parent.querySelectorAll(":scope > " + seg).length === 1;
+          } catch (_err) {
+            uniqueWithSeg = false;
+          }
+          if (!uniqueWithSeg) {
+            const nth = Array.from(parent.children).indexOf(curr) + 1;
+            seg += ":nth-child(" + nth + ")";
+          }
+        }
+      }
+      parts.unshift(seg);
+      curr = parent;
+    }
+    return parts.join(" > ");
+  }
+
+  function extractComputedStyleSnapshot(el) {
+    const cs = getComputedStyle(el);
+    return {
+      display: cs.display,
+      position: cs.position,
+      flexDirection: cs.flexDirection,
+      alignItems: cs.alignItems,
+      justifyContent: cs.justifyContent,
+      gap: cs.gap,
+      padding: cs.padding,
+      margin: cs.margin,
+      fontFamily: cs.fontFamily,
+      fontSize: cs.fontSize,
+      fontWeight: cs.fontWeight,
+      lineHeight: cs.lineHeight,
+      letterSpacing: cs.letterSpacing,
+      color: cs.color,
+      backgroundColor: cs.backgroundColor,
+      borderRadius: cs.borderRadius,
+      border: cs.border,
+    };
+  }
+
+  function extractAccessibilitySnapshot(el) {
+    const implicitRoles = {
+      button: "button",
+      a: el.hasAttribute("href") ? "link" : "generic",
+      input: "textbox",
+      select: "combobox",
+      textarea: "textbox",
+      nav: "navigation",
+      main: "main",
+      header: "banner",
+      footer: "contentinfo",
+      section: "region",
+      img: "img",
+      h1: "heading",
+      h2: "heading",
+      h3: "heading",
+    };
+    const tag = el.tagName.toLowerCase();
+    return {
+      role: el.getAttribute("role") || implicitRoles[tag] || "generic",
+      ariaLabel: el.getAttribute("aria-label") || null,
+      name: (
+        el.getAttribute("aria-label") ||
+        el.innerText ||
+        el.getAttribute("alt") ||
+        ""
+      )
+        .trim()
+        .slice(0, 120),
+    };
+  }
+
+  async function buildForensicElementRecord(el) {
+    const rect = el.getBoundingClientRect();
+    const resolved = await resolveElement(el);
+    const textSample = (el.innerText || el.textContent || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 160);
+    return {
+      element: buildElementLabel(el),
+      elementPath: buildElementPath(el),
+      sourceFile: resolved ? resolved.sourceFile : null,
+      sourceTier: resolved ? resolved.sourceTier : "dom-only",
+      reactComponents: resolved ? resolved.reactComponents : "",
+      primitive: resolved ? resolved.primitive : null,
+      activeTokens: resolved ? resolved.activeTokens : {},
+      matchedRules: resolved ? resolved.matchedRules : [],
+      boundingBox: {
+        x: Math.round(rect.x * 100) / 100,
+        y: Math.round(rect.y * 100) / 100,
+        width: Math.round(rect.width * 100) / 100,
+        height: Math.round(rect.height * 100) / 100,
+      },
+      cssClasses: Array.from(el.classList || []),
+      computedStyles: extractComputedStyleSnapshot(el),
+      accessibility: extractAccessibilitySnapshot(el),
+      nearbyText: textSample,
+      tokenDiff: getActiveTokenDiffsForElement(el),
+    };
+  }
+
+  async function emitPacket(packet) {
+    const enriched = {
+      schema: "agent-do.design.canvas.v2",
+      verbosity: "Forensic",
+      url: window.location.href,
+      pathname: window.location.pathname,
+      viewport: {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        display: window.innerWidth + "x" + window.innerHeight,
+      },
+      animationsFrozen: state.frozen,
+      activeProto: state.activeProto,
+      ...packet,
+    };
+    state.emittedCount += 1;
+    state.lastEvent = enriched;
+    const fn = window[state.config.bindingName] || window[BINDING_NAME];
+    if (typeof fn === "function") {
+      await fn(enriched);
+    }
+    return enriched;
+  }
+
+  async function emitTokenTweakPacket(el, diffs) {
+    const record = await buildForensicElementRecord(el);
+    return await emitPacket({
+      kind: "token_tweak",
+      captureMode: "token_scrub",
+      ...record,
+      tokenDiff: diffs,
+    });
+  }
+
+  /* ==========================================================================
+   * 5. AGENTATION 2.0 6-MODE CAPTURE & EVOLUTIONARY PROTO ROUTE ENGINE
+   * ========================================================================== */
+
+  function detectProtoRoutes() {
+    const routeSet = new Set(state.config.protoRoutes || []);
+    const pathname = window.location.pathname || "/";
+    const match = pathname.match(/^(.*\/proto-)(\d+)(\/.*)?$/);
+    let activeNum = null;
+    if (match) {
+      const prefix = match[1];
+      activeNum = parseInt(match[2], 10);
+      const suffix = match[3] || "";
+      const count = Math.max(3, activeNum);
+      for (let i = 1; i <= count; i += 1) {
+        routeSet.add(prefix + i + suffix);
+      }
+    }
+    if (typeof document !== "undefined") {
+      const anchors = document.querySelectorAll('a[href*="/proto-"]');
+      for (let i = 0; i < anchors.length; i += 1) {
+        const href = anchors[i].getAttribute("href") || "";
+        try {
+          const parsed = new URL(href, window.location.origin);
+          if (
+            parsed.origin === window.location.origin &&
+            /\/proto-\d+\b/.test(parsed.pathname)
+          ) {
+            routeSet.add(parsed.pathname);
+          }
+        } catch (_err) {
+          /* ignore malformed href */
+        }
+      }
+    }
+    const sorted = Array.from(routeSet).sort(function (a, b) {
+      const na = parseInt((a.match(/\/proto-(\d+)/) || [])[1] || "0", 10);
+      const nb = parseInt((b.match(/\/proto-(\d+)/) || [])[1] || "0", 10);
+      return na - nb;
+    });
+    state.protoRoutes = sorted;
+    state.activeProto = activeNum;
+    return sorted;
+  }
+
+  function navigateWithViewTransition(route) {
+    const go = function () {
+      if (window.location.pathname !== route) {
+        window.location.assign(route);
+      }
+    };
+    if (typeof document.startViewTransition === "function") {
+      try {
+        document.startViewTransition(go);
+        return;
+      } catch (_err) {
+        /* fallback to standard navigation */
+      }
+    }
+    go();
+  }
+
+  async function triggerProtoAction(action, targetProto) {
+    detectProtoRoutes();
+    const protoNum = targetProto || state.activeProto || 1;
+    const activeRoute =
+      state.protoRoutes.find(function (r) {
+        return new RegExp("/proto-" + protoNum + "(?:$|/)").test(r);
+      }) || window.location.pathname;
+    return await emitPacket({
+      kind: "proto_action",
+      proto_action: action,
+      activeProto: protoNum,
+      activeRoute,
+      routes: state.protoRoutes.slice(),
+    });
+  }
+
+  function toggleAnimationFreeze(explicitState) {
+    const nextFrozen =
+      typeof explicitState === "boolean" ? explicitState : !state.frozen;
+    state.frozen = nextFrozen;
+    const summaries = [];
+
+    if (nextFrozen) {
+      let freezeStyle = document.querySelector("style[" + FREEZE_ATTR + "]");
+      if (!freezeStyle) {
+        freezeStyle = document.createElement("style");
+        freezeStyle.setAttribute(FREEZE_ATTR, "true");
+        freezeStyle.setAttribute(IGNORE_ATTR, "true");
+        freezeStyle.textContent =
+          "*:not(" +
+          HOST_TAG +
+          "), *:not(" +
+          HOST_TAG +
+          ")::before, *:not(" +
+          HOST_TAG +
+          ")::after { animation-play-state: paused !important; }";
+        (document.head || document.documentElement).appendChild(freezeStyle);
+      }
+      state.pausedAnimations = [];
+      if (typeof document.getAnimations === "function") {
+        const anims = document.getAnimations({ subtree: true });
+        for (let i = 0; i < anims.length; i += 1) {
+          const anim = anims[i];
+          const target = anim.effect && anim.effect.target;
+          if (target && target.closest && target.closest(HOST_TAG)) {
+            continue;
+          }
+          try {
+            anim.pause();
+            state.pausedAnimations.push(anim);
+            summaries.push({
+              id:
+                anim.id ||
+                anim.animationName ||
+                anim.transitionProperty ||
+                "animation-" + i,
+              currentTime:
+                typeof anim.currentTime === "number"
+                  ? Math.round(anim.currentTime)
+                  : null,
+              target:
+                target && target.nodeType === 1
+                  ? buildElementPath(target)
+                  : null,
+            });
+          } catch (_err) {
+            /* ignore finished animation */
+          }
+        }
+      }
+    } else {
+      const freezeStyle = document.querySelector("style[" + FREEZE_ATTR + "]");
+      if (freezeStyle) {
+        freezeStyle.remove();
+      }
+      for (let i = 0; i < state.pausedAnimations.length; i += 1) {
+        try {
+          state.pausedAnimations[i].play();
+        } catch (_err) {
+          /* ignore */
+        }
+      }
+      state.pausedAnimations = [];
+    }
+
+    renderHud();
+    emitPacket({
+      kind: "animation_freeze",
+      captureMode: "animation_freeze",
+      frozen: state.frozen,
+      pausedCount: summaries.length,
+      animations: summaries,
+    });
+    return {
+      frozen: state.frozen,
+      pausedCount: summaries.length,
+      animations: summaries,
+    };
+  }
+
+  function computeBoundingUnion(boxes) {
+    if (!boxes || boxes.length === 0) {
+      return { x: 0, y: 0, width: 0, height: 0 };
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < boxes.length; i += 1) {
+      const b = boxes[i];
+      if (b.x < minX) minX = b.x;
+      if (b.y < minY) minY = b.y;
+      if (b.x + b.width > maxX) maxX = b.x + b.width;
+      if (b.y + b.height > maxY) maxY = b.y + b.height;
+    }
+    return {
+      x: Math.round(minX * 100) / 100,
+      y: Math.round(minY * 100) / 100,
+      width: Math.round((maxX - minX) * 100) / 100,
+      height: Math.round((maxY - minY) * 100) / 100,
+    };
+  }
+
+  function isHudOrIgnoredElement(el) {
+    if (!el || el.nodeType !== 1) {
+      return true;
+    }
+    if (el.tagName.toLowerCase() === HOST_TAG) {
+      return true;
+    }
+    if (el.closest && el.closest("[" + IGNORE_ATTR + "]")) {
+      return true;
+    }
+    return false;
+  }
+
+  function findIntersectingElements(region) {
+    const rx1 = Math.min(region.x1, region.x2);
+    const ry1 = Math.min(region.y1, region.y2);
+    const rx2 = Math.max(region.x1, region.x2);
+    const ry2 = Math.max(region.y1, region.y2);
+    const rw = rx2 - rx1;
+    const rh = ry2 - ry1;
+    if (rw < 4 || rh < 4) {
+      return [];
+    }
+    const regionArea = rw * rh;
+    const all = document.body ? document.body.querySelectorAll("*") : [];
+    const hits = [];
+    for (let i = 0; i < all.length; i += 1) {
+      const el = all[i];
+      if (isHudOrIgnoredElement(el)) {
+        continue;
+      }
+      const tag = el.tagName.toLowerCase();
+      if (
+        tag === "script" ||
+        tag === "style" ||
+        tag === "noscript" ||
+        (tag === "svg" && el.ownerSVGElement)
+      ) {
+        continue;
+      }
+      const cs = getComputedStyle(el);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        parseFloat(cs.opacity) === 0
+      ) {
+        continue;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        continue;
+      }
+      const ix1 = Math.max(rx1, rect.left);
+      const iy1 = Math.max(ry1, rect.top);
+      const ix2 = Math.min(rx2, rect.right);
+      const iy2 = Math.min(ry2, rect.bottom);
+      if (ix2 > ix1 && iy2 > iy1) {
+        const elArea = rect.width * rect.height;
+        if (elArea <= regionArea * 6 || el.children.length === 0) {
+          hits.push(el);
+        }
+      }
+    }
+    const pruned = hits.filter(function (el) {
+      return !hits.some(function (other) {
+        return other !== el && el.contains(other) && el.children.length === 1;
+      });
+    });
+    return (pruned.length > 0 ? pruned : hits).slice(0, 24);
+  }
+
+  function computeElementCharOffsets(hostEl, textNode, startOffset, endOffset) {
+    let charCursor = 0;
+    let elemStart = 0;
+    let elemEnd = 0;
+    let found = false;
+    const walker = document.createTreeWalker(
+      hostEl,
+      NodeFilter.SHOW_TEXT,
+      null,
+    );
+    let current = walker.nextNode();
+    while (current) {
+      const len = (current.nodeValue || "").length;
+      if (current === textNode) {
+        elemStart = charCursor + startOffset;
+        elemEnd = charCursor + endOffset;
+        found = true;
+        break;
+      }
+      charCursor += len;
+      current = walker.nextNode();
+    }
+    if (!found) {
+      const full = hostEl.textContent || "";
+      const sub = (textNode.nodeValue || "").slice(startOffset, endOffset);
+      const idx = sub ? full.indexOf(sub) : 0;
+      elemStart = Math.max(0, idx);
+      elemEnd = elemStart + sub.length;
+    }
+    return [elemStart, elemEnd];
+  }
+
+  async function annotateElement(el, comment) {
+    if (!el || el.nodeType !== 1) {
+      return null;
+    }
+    const record = await buildForensicElementRecord(el);
+    return await emitPacket({
+      kind: "annotation",
+      captureMode: "click",
+      comment: String(comment || "").trim(),
+      ...record,
+    });
+  }
+
+  async function selectTextRange(nodeOrEl, startOffset, endOffset, comment) {
+    let textNode = nodeOrEl;
+    if (textNode && textNode.nodeType === 1) {
+      const walker = document.createTreeWalker(
+        textNode,
+        NodeFilter.SHOW_TEXT,
+        null,
+      );
+      textNode = walker.nextNode();
+    }
+    if (!textNode || textNode.nodeType !== 3) {
+      return null;
+    }
+    const hostEl = textNode.parentElement;
+    if (!hostEl) {
+      return null;
+    }
+    const rawText = textNode.nodeValue || "";
+    const s = Math.max(0, Math.min(rawText.length, Number(startOffset) || 0));
+    const e = Math.max(
+      s,
+      Math.min(rawText.length, Number(endOffset) || rawText.length),
+    );
+    const quote = rawText.slice(s, e);
+    const [elementCharStart, elementCharEnd] = computeElementCharOffsets(
+      hostEl,
+      textNode,
+      s,
+      e,
+    );
+    const fullHostText = hostEl.textContent || "";
+    const ctxStart = Math.max(0, elementCharStart - 32);
+    const ctxEnd = Math.min(fullHostText.length, elementCharEnd + 32);
+    const record = await buildForensicElementRecord(hostEl);
+
+    return await emitPacket({
+      kind: "annotation",
+      captureMode: "text_range",
+      comment: String(comment || "").trim(),
+      ...record,
+      textRange: {
+        quote,
+        startOffset: s,
+        endOffset: e,
+        elementCharStart,
+        elementCharEnd,
+        surroundingText: fullHostText.slice(ctxStart, ctxEnd),
+      },
+    });
+  }
+
+  async function marqueeSelect(rectInput, comment) {
+    const region = {
+      x1: Number(rectInput.x ?? rectInput.x1 ?? 0),
+      y1: Number(rectInput.y ?? rectInput.y1 ?? 0),
+      x2: Number(rectInput.x2 ?? (rectInput.x ?? 0) + (rectInput.width ?? 0)),
+      y2: Number(rectInput.y2 ?? (rectInput.y ?? 0) + (rectInput.height ?? 0)),
+    };
+    const matchedEls = findIntersectingElements(region);
+    const records = [];
+    for (let i = 0; i < matchedEls.length; i += 1) {
+      records.push(await buildForensicElementRecord(matchedEls[i]));
+    }
+    const boundingUnion = computeBoundingUnion(
+      records.map(function (r) {
+        return r.boundingBox;
+      }),
+    );
+    const primary = records[0] || {};
+    return await emitPacket({
+      kind: "annotation",
+      captureMode: "marquee",
+      comment: String(comment || "").trim(),
+      region: {
+        x: Math.min(region.x1, region.x2),
+        y: Math.min(region.y1, region.y2),
+        width: Math.abs(region.x2 - region.x1),
+        height: Math.abs(region.y2 - region.y1),
+      },
+      boundingUnion,
+      elementCount: records.length,
+      element: primary.element || null,
+      elementPath: primary.elementPath || null,
+      sourceFile: primary.sourceFile || null,
+      reactComponents: primary.reactComponents || "",
+      elements: records,
+    });
+  }
+
+  async function multiSelectCapture(elements, comment) {
+    const valid = Array.from(elements || []).filter(function (el) {
+      return el && el.nodeType === 1 && !isHudOrIgnoredElement(el);
+    });
+    const records = [];
+    for (let i = 0; i < valid.length; i += 1) {
+      records.push(await buildForensicElementRecord(valid[i]));
+    }
+    const boundingUnion = computeBoundingUnion(
+      records.map(function (r) {
+        return r.boundingBox;
+      }),
+    );
+    const primary = records[0] || {};
+    return await emitPacket({
+      kind: "annotation",
+      captureMode: "multi_select",
+      comment: String(comment || "").trim(),
+      elementCount: records.length,
+      boundingUnion,
+      element: primary.element || null,
+      elementPath: primary.elementPath || null,
+      sourceFile: primary.sourceFile || null,
+      reactComponents: primary.reactComponents || "",
+      elements: records,
+    });
+  }
+
+  async function reorderChild(childEl, toIndex, comment) {
+    if (!childEl || !childEl.parentElement) {
+      return null;
+    }
+    const parent = childEl.parentElement;
+    if (!originalParentOrder.has(parent)) {
+      originalParentOrder.set(parent, Array.from(parent.children));
+    }
+    const siblingsBefore = Array.from(parent.children);
+    const fromIndex = siblingsBefore.indexOf(childEl);
+    if (fromIndex < 0) {
+      return null;
+    }
+    const beforeOrder = siblingsBefore.map(buildElementLabel);
+    const clampedTo = Math.max(
+      0,
+      Math.min(siblingsBefore.length - 1, Number(toIndex)),
+    );
+    if (clampedTo !== fromIndex) {
+      const remaining = siblingsBefore.filter(function (c) {
+        return c !== childEl;
+      });
+      const refNode = remaining[clampedTo] || null;
+      parent.insertBefore(childEl, refNode);
+    }
+    const afterOrder = Array.from(parent.children).map(buildElementLabel);
+    const parentRecord = await buildForensicElementRecord(parent);
+    const movedSelector = buildElementPath(childEl);
+
+    return await emitPacket({
+      kind: "layout_reorder",
+      captureMode: "layout_reorder",
+      comment: String(comment || "").trim(),
+      ...parentRecord,
+      orderDiff: {
+        containerSelector: parentRecord.elementPath,
+        containerSourceFile: parentRecord.sourceFile,
+        movedElement: buildElementLabel(childEl),
+        movedSelector,
+        fromIndex,
+        toIndex: clampedTo,
+        beforeOrder,
+        afterOrder,
+      },
+    });
+  }
+
+  /* ==========================================================================
+   * 6. CLOSED SHADOW-DOM STUDIO HUD RENDERER & INTERACTION LOOP
+   * ========================================================================== */
+
+  let hostEl = null;
+  let shadowRootRef = null;
+  let els = null;
+
+  const HUD_CSS = [
+    ":host { all: initial; position: fixed !important; inset: 0 !important; pointer-events: none !important; z-index: 2147483646 !important; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important; color: #f4f4f6 !important; }",
+    "*, *::before, *::after { box-sizing: border-box; }",
+    ".hud-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }",
+    ".hover-box { position: fixed; border: 1.5px solid #22d3ee; background: rgba(34, 211, 238, 0.07); pointer-events: none; border-radius: 3px; transition: none; display: none; }",
+    ".select-box { position: fixed; border: 2px solid #f59e0b; background: rgba(245, 158, 11, 0.08); pointer-events: none; border-radius: 3px; display: none; }",
+    ".marquee-box { position: fixed; border: 1.5px dashed #38bdf8; background: rgba(56, 189, 248, 0.12); pointer-events: none; display: none; }",
+    ".hover-tag { position: fixed; background: #0d1017; color: #e2e8f0; border: 1px solid rgba(34, 211, 238, 0.45); border-radius: 4px; padding: 3px 7px; font-size: 11px; line-height: 1.35; white-space: nowrap; pointer-events: none; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36); display: none; gap: 6px; align-items: center; }",
+    ".hover-tag .comp { color: #67e8f9; font-weight: 600; }",
+    ".hover-tag .dims { color: #94a3b8; }",
+    ".hover-tag .tok { color: #fcd34d; background: rgba(251, 191, 36, 0.14); padding: 1px 4px; border-radius: 3px; }",
+    ".multi-badges { position: fixed; inset: 0; pointer-events: none; }",
+    ".multi-badge { position: fixed; border: 1.5px solid #a855f7; background: rgba(168, 85, 247, 0.09); pointer-events: none; border-radius: 3px; }",
+    ".multi-badge span { position: absolute; top: -18px; left: -1px; background: #9333ea; color: #fff; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; }",
+    ".dock { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: calc(100vw - 24px); }",
+    ".proto-bar, .mode-bar { display: flex; align-items: center; gap: 4px; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); backdrop-filter: blur(10px); flex-wrap: wrap; }",
+    ".proto-bar[hidden] { display: none !important; }",
+    ".brand { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; padding: 0 6px; border-right: 1px solid rgba(148, 163, 184, 0.2); }",
+    "button.btn { appearance: none; border: 1px solid transparent; background: transparent; color: #cbd5e1; font: inherit; font-size: 11px; line-height: 1.2; padding: 5px 8px; border-radius: 5px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; }",
+    "button.btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }",
+    'button.btn[data-active="true"] { background: rgba(34, 211, 238, 0.18); color: #67e8f9; border-color: rgba(34, 211, 238, 0.45); font-weight: 600; }',
+    "button.btn.action-branch { color: #fcd34d; border-color: rgba(252, 211, 77, 0.3); }",
+    "button.btn.action-lock { color: #4ade80; border-color: rgba(74, 222, 128, 0.35); font-weight: 600; }",
+    "button.btn.freeze-on { background: rgba(244, 63, 94, 0.22); color: #fda4af; border-color: rgba(244, 63, 94, 0.5); }",
+    ".sep { width: 1px; height: 15px; background: rgba(148, 163, 184, 0.22); margin: 0 2px; }",
+    ".popover { position: fixed; width: 320px; max-width: calc(100vw - 20px); background: rgba(13, 16, 23, 0.97); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px; padding: 10px; pointer-events: auto; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); display: none; flex-direction: column; gap: 8px; }",
+    ".pop-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; font-size: 11px; }",
+    ".pop-source { color: #67e8f9; word-break: break-all; font-weight: 600; }",
+    ".pop-comp { color: #94a3b8; font-size: 10px; }",
+    ".pop-close { appearance: none; border: 0; background: transparent; color: #94a3b8; cursor: pointer; font: inherit; font-size: 13px; padding: 0 4px; }",
+    ".note-row { display: flex; gap: 5px; }",
+    ".note-input { flex: 1; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.32); color: #f8fafc; border-radius: 5px; padding: 6px 8px; font: inherit; font-size: 11px; outline: none; }",
+    ".note-input:focus { border-color: #22d3ee; }",
+    ".send-btn { appearance: none; background: #0891b2; color: #fff; border: 0; border-radius: 5px; padding: 6px 10px; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }",
+    ".send-btn:hover { background: #06b6d4; }",
+    ".scrub-grid { display: grid; grid-template-columns: 76px 1fr; gap: 4px 6px; align-items: center; font-size: 10px; color: #94a3b8; border-top: 1px solid rgba(148, 163, 184, 0.16); padding-top: 7px; }",
+    ".scrub-select { width: 100%; background: #161b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 3px 5px; font: inherit; font-size: 10px; }",
+    ".scrub-pill { position: fixed; background: #0d1017; color: #fcd34d; border: 1px solid rgba(252, 211, 77, 0.55); border-radius: 4px; padding: 3px 7px; font-size: 11px; font-weight: 600; pointer-events: none; display: none; }",
+  ].join("\n");
+
+  function positionBox(boxEl, rect) {
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      boxEl.style.display = "none";
+      return;
+    }
+    boxEl.style.display = "block";
+    boxEl.style.left = Math.round(rect.left) + "px";
+    boxEl.style.top = Math.round(rect.top) + "px";
+    boxEl.style.width = Math.round(rect.width) + "px";
+    boxEl.style.height = Math.round(rect.height) + "px";
+  }
+
+  function updateHoverOverlay(el) {
+    if (!els) return;
+    if (!el || isHudOrIgnoredElement(el)) {
+      els.hoverBox.style.display = "none";
+      els.hoverTag.style.display = "none";
+      return;
+    }
+    const rect = el.getBoundingClientRect();
+    positionBox(els.hoverBox, rect);
+
+    const meta = resolveElementSync(el);
+    const label = buildElementLabel(el);
+    const comp =
+      meta && meta.reactComponents
+        ? meta.reactComponents.split(" ").slice(-1)[0] + " "
+        : "";
+    const tokenKeys =
+      meta && meta.activeTokens ? Object.keys(meta.activeTokens) : [];
+    const firstTok =
+      tokenKeys.length > 0
+        ? tokenKeys[0] + ": " + meta.activeTokens[tokenKeys[0]]
+        : "";
+
+    els.hoverComp.textContent = comp + label;
+    els.hoverDims.textContent =
+      Math.round(rect.width) + "×" + Math.round(rect.height);
+    if (firstTok) {
+      els.hoverTok.textContent = firstTok;
+      els.hoverTok.style.display = "inline-block";
+    } else {
+      els.hoverTok.style.display = "none";
+    }
+    els.hoverTag.style.display = "flex";
+    const tagTop =
+      rect.top >= 28
+        ? rect.top - 25
+        : Math.min(window.innerHeight - 26, rect.bottom + 4);
+    const tagLeft = Math.max(6, Math.min(window.innerWidth - 260, rect.left));
+    els.hoverTag.style.left = Math.round(tagLeft) + "px";
+    els.hoverTag.style.top = Math.round(tagTop) + "px";
+  }
+
+  function renderMultiBadges() {
+    if (!els) return;
+    els.multiBadges.textContent = "";
+    for (let i = 0; i < state.multiSelected.length; i += 1) {
+      const target = state.multiSelected[i];
+      if (!target || !target.isConnected) continue;
+      const r = target.getBoundingClientRect();
+      const badge = document.createElement("div");
+      badge.className = "multi-badge";
+      badge.style.left = Math.round(r.left) + "px";
+      badge.style.top = Math.round(r.top) + "px";
+      badge.style.width = Math.round(r.width) + "px";
+      badge.style.height = Math.round(r.height) + "px";
+      const num = document.createElement("span");
+      num.textContent = String(i + 1);
+      badge.appendChild(num);
+      els.multiBadges.appendChild(badge);
+    }
+  }
+
+  function populateScrubControls(el) {
+    if (!els) return;
+    els.scrubGrid.textContent = "";
+    if (!el || el.nodeType !== 1) {
+      els.scrubGrid.style.display = "none";
+      return;
+    }
+    const scales = harvestTokens(true);
+    const cs = getComputedStyle(el);
+    const rows = [
+      {
+        prop: "gap",
+        options: scales.space.map(function (t) {
+          return { label: t.token + " (" + t.px + "px)", val: t.token };
+        }),
+        current: cs.gap,
+      },
+      {
+        prop: "padding",
+        options: scales.space.map(function (t) {
+          return { label: t.token + " (" + t.px + "px)", val: t.token };
+        }),
+        current: cs.padding,
+      },
+      {
+        prop: "font-size",
+        options: scales.text.map(function (t) {
+          return { label: t.token + " (" + t.px + "px)", val: t.token };
+        }),
+        current: cs.fontSize,
+      },
+      {
+        prop: "line-height",
+        options: scales.leading.map(function (t) {
+          return {
+            label: t.token + " (" + t.raw + ")",
+            val: t.token,
+          };
+        }),
+        current: cs.lineHeight,
+      },
+      {
+        prop: "color",
+        options: scales.color.map(function (t) {
+          return { label: t.token, val: t.token };
+        }),
+        current: cs.color,
+      },
+      {
+        prop: "align-items",
+        options: scales.alignItems.map(function (v) {
+          return { label: v, val: v };
+        }),
+        current: cs.alignItems,
+      },
+      {
+        prop: "justify-content",
+        options: scales.justifyContent.map(function (v) {
+          return { label: v, val: v };
+        }),
+        current: cs.justifyContent,
+      },
+    ];
+
+    let rendered = 0;
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      if (!row.options || row.options.length === 0) continue;
+      rendered += 1;
+      const lbl = document.createElement("label");
+      lbl.textContent = row.prop;
+      const sel = document.createElement("select");
+      sel.className = "scrub-select";
+      sel.setAttribute("data-prop", row.prop);
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = String(row.current || "current").slice(0, 26);
+      sel.appendChild(placeholder);
+      for (let o = 0; o < row.options.length; o += 1) {
+        const opt = document.createElement("option");
+        opt.value = String(row.options[o].val);
+        opt.textContent = row.options[o].label;
+        sel.appendChild(opt);
+      }
+      sel.addEventListener("change", function () {
+        if (sel.value && state.selectedEl) {
+          applyTokenScrub(state.selectedEl, row.prop, sel.value, {
+            emit: true,
+          });
+        }
+      });
+      els.scrubGrid.appendChild(lbl);
+      els.scrubGrid.appendChild(sel);
+    }
+    els.scrubGrid.style.display = rendered > 0 ? "grid" : "none";
+  }
+
+  async function openNotePopover(anchorRect, captureDescriptor) {
+    if (!els) return;
+    state.pendingCapture = captureDescriptor;
+    els.popSource.textContent = captureDescriptor.title || "Selected target";
+    els.popComp.textContent = captureDescriptor.subtitle || "";
+    if (captureDescriptor.targetEl) {
+      positionBox(
+        els.selectBox,
+        captureDescriptor.targetEl.getBoundingClientRect(),
+      );
+      populateScrubControls(captureDescriptor.targetEl);
+      resolveElement(captureDescriptor.targetEl).then(function (resolved) {
+        if (resolved && state.pendingCapture === captureDescriptor) {
+          els.popSource.textContent =
+            resolved.sourceFile || buildElementPath(captureDescriptor.targetEl);
+          els.popComp.textContent = [
+            resolved.reactComponents,
+            resolved.primitive,
+          ]
+            .filter(Boolean)
+            .join(" · ");
+        }
+      });
+    } else {
+      els.selectBox.style.display = "none";
+      els.scrubGrid.style.display = "none";
+    }
+
+    els.popover.style.display = "flex";
+    const left = Math.max(
+      10,
+      Math.min(window.innerWidth - 332, anchorRect.left),
+    );
+    const top =
+      anchorRect.bottom + 240 < window.innerHeight
+        ? Math.max(10, anchorRect.bottom + 8)
+        : Math.max(10, anchorRect.top - 220);
+    els.popover.style.left = Math.round(left) + "px";
+    els.popover.style.top = Math.round(top) + "px";
+    els.noteInput.value = "";
+    setTimeout(function () {
+      if (els && els.noteInput) {
+        els.noteInput.focus();
+      }
+    }, 0);
+  }
+
+  function closePopover() {
+    state.pendingCapture = null;
+    state.selectedEl = null;
+    if (els) {
+      els.popover.style.display = "none";
+      els.selectBox.style.display = "none";
+      els.marqueeBox.style.display = "none";
+    }
+  }
+
+  async function submitPendingCapture() {
+    if (!state.pendingCapture || !els) {
+      return null;
+    }
+    const comment = els.noteInput.value.trim();
+    const pending = state.pendingCapture;
+    closePopover();
+    if (pending.type === "click" && pending.targetEl) {
+      return await annotateElement(pending.targetEl, comment);
+    }
+    if (pending.type === "text_range") {
+      return await selectTextRange(
+        pending.textNode,
+        pending.startOffset,
+        pending.endOffset,
+        comment,
+      );
+    }
+    if (pending.type === "marquee") {
+      return await marqueeSelect(pending.region, comment);
+    }
+    if (pending.type === "multi_select") {
+      const targets = state.multiSelected.slice();
+      state.multiSelected = [];
+      renderMultiBadges();
+      return await multiSelectCapture(targets, comment);
+    }
+    return null;
+  }
+
+  function renderHud() {
+    if (!els) return;
+    const routes = detectProtoRoutes();
+    if (routes.length > 0 || state.config.showProtoBar) {
+      els.protoBar.hidden = false;
+      els.protoBar.textContent = "";
+      const displayRoutes =
+        routes.length > 0 ? routes : ["/proto-1", "/proto-2", "/proto-3"];
+      for (let i = 0; i < displayRoutes.length; i += 1) {
+        const r = displayRoutes[i];
+        const numMatch = r.match(/\/proto-(\d+)/);
+        const idx = numMatch ? parseInt(numMatch[1], 10) : i + 1;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn";
+        btn.textContent = "Proto " + idx;
+        btn.setAttribute("data-proto-route", r);
+        if (window.location.pathname === r || state.activeProto === idx) {
+          btn.setAttribute("data-active", "true");
+        }
+        btn.addEventListener("click", function (ev) {
+          ev.stopPropagation();
+          navigateWithViewTransition(r);
+        });
+        els.protoBar.appendChild(btn);
+      }
+      const sep = document.createElement("div");
+      sep.className = "sep";
+      els.protoBar.appendChild(sep);
+
+      const branchBtn = document.createElement("button");
+      branchBtn.type = "button";
+      branchBtn.className = "btn action-branch";
+      branchBtn.textContent = "Branch Winner";
+      branchBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        triggerProtoAction("branch");
+      });
+      els.protoBar.appendChild(branchBtn);
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "btn action-lock";
+      lockBtn.textContent = "Lock Winner";
+      lockBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        triggerProtoAction("lock");
+      });
+      els.protoBar.appendChild(lockBtn);
+    } else {
+      els.protoBar.hidden = true;
+    }
+
+    const modeButtons = els.modeBar.querySelectorAll("button[data-mode]");
+    for (let i = 0; i < modeButtons.length; i += 1) {
+      const b = modeButtons[i];
+      b.setAttribute(
+        "data-active",
+        b.getAttribute("data-mode") === state.mode ? "true" : "false",
+      );
+    }
+    if (state.frozen) {
+      els.freezeBtn.classList.add("freeze-on");
+      els.freezeBtn.textContent =
+        "Resume (" + state.pausedAnimations.length + ")";
+    } else {
+      els.freezeBtn.classList.remove("freeze-on");
+      els.freezeBtn.textContent = "Freeze";
+    }
+  }
+
+  function eventHitsHud(ev) {
+    if (!hostEl) return false;
+    if (ev.target === hostEl) return true;
+    if (typeof ev.composedPath === "function") {
+      const path = ev.composedPath();
+      for (let i = 0; i < path.length; i += 1) {
+        if (path[i] === hostEl) return true;
+      }
+    }
+    return false;
+  }
+
+  function elementAtPointIgnoringHud(clientX, clientY) {
+    const stack =
+      typeof document.elementsFromPoint === "function"
+        ? document.elementsFromPoint(clientX, clientY)
+        : [document.elementFromPoint(clientX, clientY)];
+    for (let i = 0; i < stack.length; i += 1) {
+      const cand = stack[i];
+      if (cand && !isHudOrIgnoredElement(cand)) {
+        return cand;
+      }
+    }
+    return null;
+  }
+
+  function bindGlobalEvents() {
+    window.addEventListener(
+      "pointermove",
+      function (ev) {
+        if (eventHitsHud(ev)) {
+          updateHoverOverlay(null);
+          return;
+        }
+        if (state.altScrub) {
+          const scrub = state.altScrub;
+          const dx = ev.clientX - scrub.startX;
+          const dy = ev.clientY - scrub.startY;
+          const delta = Math.abs(dx) >= Math.abs(dy) ? dx : -dy;
+          const desiredPx = Math.max(0, Math.round(scrub.startPx + delta));
+          const diff = applyTokenScrub(scrub.el, scrub.property, desiredPx, {
+            emit: false,
+          });
+          if (diff && els) {
+            scrub.lastDiff = diff;
+            els.scrubPill.textContent =
+              diff.property + ": " + diff.to + " (" + diff.toValue + ")";
+            els.scrubPill.style.display = "block";
+            els.scrubPill.style.left =
+              Math.min(window.innerWidth - 220, ev.clientX + 12) + "px";
+            els.scrubPill.style.top = Math.max(8, ev.clientY - 26) + "px";
+          }
+          return;
+        }
+
+        if (state.marquee && els) {
+          state.marquee.x2 = ev.clientX;
+          state.marquee.y2 = ev.clientY;
+          positionBox(els.marqueeBox, {
+            left: Math.min(state.marquee.x1, state.marquee.x2),
+            top: Math.min(state.marquee.y1, state.marquee.y2),
+            width: Math.abs(state.marquee.x2 - state.marquee.x1),
+            height: Math.abs(state.marquee.y2 - state.marquee.y1),
+          });
+          return;
+        }
+
+        if (state.reorderDrag) {
+          const drag = state.reorderDrag;
+          const siblings = Array.from(drag.parent.children);
+          let targetIdx = drag.currentIndex;
+          for (let i = 0; i < siblings.length; i += 1) {
+            const r = siblings[i].getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            if (drag.isRow ? ev.clientX < cx : ev.clientY < cy) {
+              targetIdx = i;
+              break;
+            }
+            targetIdx = i;
+          }
+          if (targetIdx !== drag.currentIndex) {
+            const remaining = siblings.filter(function (c) {
+              return c !== drag.child;
+            });
+            drag.parent.insertBefore(drag.child, remaining[targetIdx] || null);
+            drag.currentIndex = Array.from(drag.parent.children).indexOf(
+              drag.child,
+            );
+          }
+          positionBox(els.selectBox, drag.child.getBoundingClientRect());
+          return;
+        }
+
+        if (state.mode === "text") {
+          updateHoverOverlay(null);
+          return;
+        }
+        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+        state.hoveredEl = target;
+        updateHoverOverlay(target);
+      },
+      true,
+    );
+
+    window.addEventListener(
+      "pointerdown",
+      function (ev) {
+        if (eventHitsHud(ev) || ev.button !== 0) {
+          return;
+        }
+        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+        if (!target) {
+          return;
+        }
+
+        if (ev.altKey) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          const cs = getComputedStyle(target);
+          const isFlexOrGrid = /flex|grid/.test(cs.display);
+          const rect = target.getBoundingClientRect();
+          const nearEdge =
+            ev.clientX - rect.left < 14 ||
+            rect.right - ev.clientX < 14 ||
+            ev.clientY - rect.top < 14 ||
+            rect.bottom - ev.clientY < 14;
+          const prop = isFlexOrGrid && !nearEdge ? "gap" : "padding";
+          const startPx =
+            parseFloat(
+              cs.getPropertyValue(
+                prop === "gap" ? "column-gap" : "padding-top",
+              ),
+            ) ||
+            parseFloat(cs.getPropertyValue(prop)) ||
+            0;
+          state.altScrub = {
+            el: target,
+            property: prop,
+            startX: ev.clientX,
+            startY: ev.clientY,
+            startPx,
+            lastDiff: null,
+          };
+          return;
+        }
+
+        if (state.mode === "marquee") {
+          ev.preventDefault();
+          ev.stopPropagation();
+          state.marquee = {
+            x1: ev.clientX,
+            y1: ev.clientY,
+            x2: ev.clientX,
+            y2: ev.clientY,
+          };
+          return;
+        }
+
+        if (state.mode === "reorder") {
+          let child = target;
+          while (
+            child &&
+            child.parentElement &&
+            child.parentElement !== document.documentElement
+          ) {
+            const pcs = getComputedStyle(child.parentElement);
+            if (
+              /flex|grid/.test(pcs.display) &&
+              child.parentElement.children.length > 1
+            ) {
+              break;
+            }
+            child = child.parentElement;
+          }
+          if (
+            child &&
+            child.parentElement &&
+            child.parentElement.children.length > 1
+          ) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const parent = child.parentElement;
+            if (!originalParentOrder.has(parent)) {
+              originalParentOrder.set(parent, Array.from(parent.children));
+            }
+            const pcs = getComputedStyle(parent);
+            const siblings = Array.from(parent.children);
+            const startIdx = siblings.indexOf(child);
+            state.reorderDrag = {
+              parent,
+              child,
+              fromIndex: startIdx,
+              currentIndex: startIdx,
+              beforeOrder: siblings.map(buildElementLabel),
+              isRow: pcs.flexDirection !== "column",
+            };
+          }
+        }
+      },
+      true,
+    );
+
+    window.addEventListener(
+      "pointerup",
+      function (ev) {
+        if (state.altScrub) {
+          const scrub = state.altScrub;
+          state.altScrub = null;
+          if (els) {
+            els.scrubPill.style.display = "none";
+          }
+          if (scrub.lastDiff) {
+            emitTokenTweakPacket(scrub.el, [scrub.lastDiff]);
+          }
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
+
+        if (state.marquee) {
+          const region = state.marquee;
+          state.marquee = null;
+          if (
+            Math.abs(region.x2 - region.x1) >= 6 &&
+            Math.abs(region.y2 - region.y1) >= 6
+          ) {
+            openNotePopover(
+              {
+                left: Math.min(region.x1, region.x2),
+                top: Math.min(region.y1, region.y2),
+                bottom: Math.max(region.y1, region.y2),
+              },
+              {
+                type: "marquee",
+                region,
+                title: "Marquee Region Selection",
+                subtitle:
+                  Math.round(Math.abs(region.x2 - region.x1)) +
+                  "×" +
+                  Math.round(Math.abs(region.y2 - region.y1)) +
+                  "px",
+              },
+            );
+          } else if (els) {
+            els.marqueeBox.style.display = "none";
+          }
+          return;
+        }
+
+        if (state.reorderDrag) {
+          const drag = state.reorderDrag;
+          state.reorderDrag = null;
+          const afterOrder = Array.from(drag.parent.children).map(
+            buildElementLabel,
+          );
+          buildForensicElementRecord(drag.parent).then(function (parentRecord) {
+            emitPacket({
+              kind: "layout_reorder",
+              captureMode: "layout_reorder",
+              comment: "",
+              ...parentRecord,
+              orderDiff: {
+                containerSelector: parentRecord.elementPath,
+                containerSourceFile: parentRecord.sourceFile,
+                movedElement: buildElementLabel(drag.child),
+                movedSelector: buildElementPath(drag.child),
+                fromIndex: drag.fromIndex,
+                toIndex: drag.currentIndex,
+                beforeOrder: drag.beforeOrder,
+                afterOrder,
+              },
+            });
+          });
+          return;
+        }
+
+        if (state.mode === "text" && !eventHitsHud(ev)) {
+          const sel = window.getSelection ? window.getSelection() : null;
+          if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+            const range = sel.getRangeAt(0);
+            const quote = sel.toString();
+            if (
+              quote.trim().length > 0 &&
+              range.startContainer &&
+              range.startContainer.nodeType === 3
+            ) {
+              const rect = range.getBoundingClientRect();
+              const host = range.startContainer.parentElement;
+              if (host && !isHudOrIgnoredElement(host)) {
+                openNotePopover(rect, {
+                  type: "text_range",
+                  textNode: range.startContainer,
+                  startOffset: range.startOffset,
+                  endOffset:
+                    range.startContainer === range.endContainer
+                      ? range.endOffset
+                      : (range.startContainer.nodeValue || "").length,
+                  targetEl: host,
+                  title: 'Text Pinpoint: "' + quote.trim().slice(0, 32) + '"',
+                  subtitle: buildElementPath(host),
+                });
+              }
+            }
+          }
+        }
+      },
+      true,
+    );
+
+    window.addEventListener(
+      "click",
+      function (ev) {
+        if (eventHitsHud(ev)) {
+          return;
+        }
+        if (
+          state.mode === "text" ||
+          state.mode === "marquee" ||
+          state.mode === "reorder"
+        ) {
+          if (state.mode !== "text") {
+            ev.preventDefault();
+            ev.stopPropagation();
+          }
+          return;
+        }
+        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+        if (!target) {
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+
+        if (state.mode === "multi" || ev.shiftKey) {
+          const existingIdx = state.multiSelected.indexOf(target);
+          if (existingIdx >= 0) {
+            state.multiSelected.splice(existingIdx, 1);
+          } else {
+            state.multiSelected.push(target);
+          }
+          renderMultiBadges();
+          if (state.multiSelected.length > 0) {
+            openNotePopover(target.getBoundingClientRect(), {
+              type: "multi_select",
+              title:
+                "Multi-Select (" + state.multiSelected.length + " elements)",
+              subtitle: state.multiSelected
+                .map(buildElementLabel)
+                .join(", ")
+                .slice(0, 80),
+            });
+          } else {
+            closePopover();
+          }
+          return;
+        }
+
+        state.selectedEl = target;
+        const syncMeta = resolveElementSync(target);
+        openNotePopover(target.getBoundingClientRect(), {
+          type: "click",
+          targetEl: target,
+          title: (syncMeta && syncMeta.sourceFile) || buildElementPath(target),
+          subtitle:
+            (syncMeta && syncMeta.reactComponents) || buildElementLabel(target),
+        });
+      },
+      true,
+    );
+
+    window.addEventListener(
+      "keydown",
+      function (ev) {
+        if (ev.key === "Escape") {
+          closePopover();
+          return;
+        }
+        const activeTag =
+          document.activeElement && document.activeElement.tagName;
+        if (
+          eventHitsHud(ev) ||
+          activeTag === "INPUT" ||
+          activeTag === "TEXTAREA"
+        ) {
+          return;
+        }
+        if (ev.code === "Space" && ev.shiftKey) {
+          ev.preventDefault();
+          toggleAnimationFreeze();
+        }
+      },
+      true,
+    );
+
+    window.addEventListener("popstate", renderHud);
+    window.addEventListener("hashchange", renderHud);
+  }
+
+  function mountHud() {
+    if (hostEl && hostEl.isConnected) {
+      renderHud();
+      return;
+    }
+    if (!document.documentElement) {
+      document.addEventListener("DOMContentLoaded", mountHud, { once: true });
+      return;
+    }
+    const stale = document.querySelectorAll(HOST_TAG);
+    for (let i = 0; i < stale.length; i += 1) {
+      stale[i].remove();
+    }
+
+    hostEl = document.createElement(HOST_TAG);
+    hostEl.setAttribute(IGNORE_ATTR, "true");
+    shadowRootRef = hostEl.attachShadow({ mode: "closed" });
+
+    const style = document.createElement("style");
+    style.textContent = HUD_CSS;
+    shadowRootRef.appendChild(style);
+
+    const layer = document.createElement("div");
+    layer.className = "hud-layer";
+
+    const hoverBox = document.createElement("div");
+    hoverBox.className = "hover-box";
+    const selectBox = document.createElement("div");
+    selectBox.className = "select-box";
+    const marqueeBox = document.createElement("div");
+    marqueeBox.className = "marquee-box";
+    const multiBadges = document.createElement("div");
+    multiBadges.className = "multi-badges";
+
+    const hoverTag = document.createElement("div");
+    hoverTag.className = "hover-tag";
+    const hoverComp = document.createElement("span");
+    hoverComp.className = "comp";
+    const hoverDims = document.createElement("span");
+    hoverDims.className = "dims";
+    const hoverTok = document.createElement("span");
+    hoverTok.className = "tok";
+    hoverTag.appendChild(hoverComp);
+    hoverTag.appendChild(hoverDims);
+    hoverTag.appendChild(hoverTok);
+
+    const scrubPill = document.createElement("div");
+    scrubPill.className = "scrub-pill";
+
+    const popover = document.createElement("div");
+    popover.className = "popover";
+    const popHead = document.createElement("div");
+    popHead.className = "pop-head";
+    const popMeta = document.createElement("div");
+    const popSource = document.createElement("div");
+    popSource.className = "pop-source";
+    const popComp = document.createElement("div");
+    popComp.className = "pop-comp";
+    popMeta.appendChild(popSource);
+    popMeta.appendChild(popComp);
+    const popClose = document.createElement("button");
+    popClose.type = "button";
+    popClose.className = "pop-close";
+    popClose.textContent = "×";
+    popClose.addEventListener("click", closePopover);
+    popHead.appendChild(popMeta);
+    popHead.appendChild(popClose);
+
+    const noteRow = document.createElement("div");
+    noteRow.className = "note-row";
+    const noteInput = document.createElement("input");
+    noteInput.type = "text";
+    noteInput.className = "note-input";
+    noteInput.placeholder = "4-word surgical note (Enter)…";
+    noteInput.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        submitPendingCapture();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        closePopover();
+      }
+    });
+    const sendBtn = document.createElement("button");
+    sendBtn.type = "button";
+    sendBtn.className = "send-btn";
+    sendBtn.textContent = "Send";
+    sendBtn.addEventListener("click", function () {
+      submitPendingCapture();
+    });
+    noteRow.appendChild(noteInput);
+    noteRow.appendChild(sendBtn);
+
+    const scrubGrid = document.createElement("div");
+    scrubGrid.className = "scrub-grid";
+
+    popover.appendChild(popHead);
+    popover.appendChild(noteRow);
+    popover.appendChild(scrubGrid);
+
+    const dock = document.createElement("div");
+    dock.className = "dock";
+    const protoBar = document.createElement("div");
+    protoBar.className = "proto-bar";
+    protoBar.hidden = true;
+
+    const modeBar = document.createElement("div");
+    modeBar.className = "mode-bar";
+    const brand = document.createElement("span");
+    brand.className = "brand";
+    brand.textContent = "Canvas";
+    modeBar.appendChild(brand);
+
+    const modes = [
+      { id: "click", label: "Annotate" },
+      { id: "text", label: "Text" },
+      { id: "marquee", label: "Marquee" },
+      { id: "multi", label: "Multi" },
+      { id: "reorder", label: "Reorder" },
+    ];
+    for (let i = 0; i < modes.length; i += 1) {
+      const m = modes[i];
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn";
+      b.setAttribute("data-mode", m.id);
+      b.textContent = m.label;
+      b.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        state.mode = m.id;
+        closePopover();
+        renderHud();
+      });
+      modeBar.appendChild(b);
+    }
+
+    const sep = document.createElement("div");
+    sep.className = "sep";
+    modeBar.appendChild(sep);
+
+    const freezeBtn = document.createElement("button");
+    freezeBtn.type = "button";
+    freezeBtn.className = "btn";
+    freezeBtn.textContent = "Freeze";
+    freezeBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      toggleAnimationFreeze();
+    });
+    modeBar.appendChild(freezeBtn);
+
+    dock.appendChild(protoBar);
+    dock.appendChild(modeBar);
+
+    layer.appendChild(hoverBox);
+    layer.appendChild(selectBox);
+    layer.appendChild(marqueeBox);
+    layer.appendChild(multiBadges);
+    layer.appendChild(hoverTag);
+    layer.appendChild(scrubPill);
+    layer.appendChild(popover);
+    layer.appendChild(dock);
+    shadowRootRef.appendChild(layer);
+
+    document.documentElement.appendChild(hostEl);
+
+    els = {
+      hoverBox,
+      selectBox,
+      marqueeBox,
+      multiBadges,
+      hoverTag,
+      hoverComp,
+      hoverDims,
+      hoverTok,
+      scrubPill,
+      popover,
+      popSource,
+      popComp,
+      noteInput,
+      scrubGrid,
+      protoBar,
+      modeBar,
+      freezeBtn,
+    };
+
+    renderHud();
+  }
+
+  bindGlobalEvents();
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mountHud, { once: true });
+  } else {
+    mountHud();
+  }
+
+  const controller = {
+    mounted: true,
+    updateConfig: function (nextCfg) {
+      const normalized = normalizeConfig(nextCfg);
+      state.config = {
+        ...state.config,
+        ...normalized,
+        tokens: { ...state.config.tokens, ...normalized.tokens },
+        primitives: { ...state.config.primitives, ...normalized.primitives },
+        sourceMaps: { ...state.config.sourceMaps, ...normalized.sourceMaps },
+        protoRoutes:
+          normalized.protoRoutes.length > 0
+            ? normalized.protoRoutes
+            : state.config.protoRoutes,
+      };
+      state.tokens = null;
+      mountHud();
+      return controller.getState();
+    },
+    getState: function () {
+      detectProtoRoutes();
+      return {
+        mounted: Boolean(hostEl && hostEl.isConnected),
+        shadowClosed: Boolean(hostEl && hostEl.shadowRoot === null),
+        mode: state.mode,
+        frozen: state.frozen,
+        protoRoutes: state.protoRoutes.slice(),
+        activeProto: state.activeProto,
+        emittedCount: state.emittedCount,
+        lastEvent: state.lastEvent,
+      };
+    },
+    setMode: function (mode) {
+      state.mode = String(mode);
+      renderHud();
+      return state.mode;
+    },
+    harvestTokens: function () {
+      return harvestTokens(true);
+    },
+    decodeSourceMapPosition,
+    parseStackFrames,
+    resolveElementSync,
+    resolveElement,
+    scrubProperty: function (target, property, desiredValue, options) {
+      const el =
+        typeof target === "string" ? document.querySelector(target) : target;
+      return applyTokenScrub(el, property, desiredValue, options);
+    },
+    annotateElement: function (target, comment) {
+      const el =
+        typeof target === "string" ? document.querySelector(target) : target;
+      return annotateElement(el, comment);
+    },
+    selectTextRange: function (target, startOffset, endOffset, comment) {
+      const node =
+        typeof target === "string" ? document.querySelector(target) : target;
+      return selectTextRange(node, startOffset, endOffset, comment);
+    },
+    marqueeSelect,
+    multiSelect: function (targets, comment) {
+      const resolved = Array.from(targets || []).map(function (t) {
+        return typeof t === "string" ? document.querySelector(t) : t;
+      });
+      return multiSelectCapture(resolved, comment);
+    },
+    toggleFreeze: toggleAnimationFreeze,
+    reorderChild: function (target, toIndex, comment) {
+      const el =
+        typeof target === "string" ? document.querySelector(target) : target;
+      return reorderChild(el, toIndex, comment);
+    },
+    triggerProtoAction,
+  };
+
+  Object.defineProperty(window, "__AGENT_DO_CANVAS__", {
+    value: controller,
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
+
+  return controller;
+})();
