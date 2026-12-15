@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
-from base64 import b64encode
+import time
+from base64 import b64decode, b64encode
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,7 +25,15 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - exercised through fallbacks
     openai = None
 
-from models import candidates, generation_params, load_config, model_record, resolve
+from models import (
+    ROOT_DIR,
+    candidates,
+    generation_params,
+    load_config,
+    model_record,
+    parse_model_ref,
+    resolve,
+)
 
 DEFAULT_MAX_TOKENS = 64000
 DEFAULT_CLIENT_TIMEOUT_SECONDS = 30.0
@@ -112,22 +122,34 @@ def _plain_content(content: Any) -> str:
     return "\n".join(texts)
 
 
+_SUFFIX_MIMES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+}
+
+
 def _image_payload(image: Any) -> tuple[str, str]:
+    if isinstance(image, (bytes, bytearray)):
+        return "image/png", b64encode(bytes(image)).decode("ascii")
     if isinstance(image, (str, Path)):
         path = Path(image)
-        suffix = path.suffix.lower()
-        mime = "image/jpeg" if suffix in {".jpg", ".jpeg"} else "image/png"
+        mime = _SUFFIX_MIMES.get(path.suffix.lower(), "image/png")
         return mime, b64encode(path.read_bytes()).decode("ascii")
     if not isinstance(image, dict):
-        raise ValueError("images must be paths or mappings")
+        raise ValueError("images must be paths, bytes, or mappings")
     if image.get("path"):
         return _image_payload(image["path"])
-    data = image.get("data") or image.get("base64")
+    data = image.get("data") if image.get("data") is not None else image.get("base64")
     if not data:
         raise ValueError("image mapping requires path, data, or base64")
-    return str(image.get("mime_type") or image.get("media_type") or "image/png"), str(
-        data
-    )
+    mime = str(image.get("mime_type") or image.get("media_type") or "image/png")
+    if isinstance(data, (bytes, bytearray)):
+        return mime, b64encode(bytes(data)).decode("ascii")
+    return mime, str(data)
 
 
 def _cap_tokens(provider: str, model: str, requested: int) -> int:
@@ -392,6 +414,7 @@ def _google_call(
     gen_config.update(generation_params(model, "google", role, effort_override=effort))
     if json_schema:
         gen_config["responseMimeType"] = "application/json"
+        gen_config["responseJsonSchema"] = json_schema
     body: dict[str, Any] = {
         "contents": contents,
         "generationConfig": gen_config,
@@ -419,6 +442,177 @@ def _google_call(
         if isinstance(part, dict) and part.get("text") and not part.get("thought")
     ]
     return LLMResponse("\n".join(texts), "google", model, response)
+
+
+def _run_creds_reveal(secret_name: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(ROOT_DIR / "agent-do"), "creds", "get", secret_name, "--reveal"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=5,
+    )
+
+
+def _hydrate_google_api_key() -> str | None:
+    env_key = (os.environ.get("GOOGLE_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    agent_do_bin = ROOT_DIR / "agent-do"
+    if not agent_do_bin.is_file():
+        return None
+    try:
+        completed = _run_creds_reveal("GOOGLE_API_KEY")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    revealed = (completed.stdout or "").strip()
+    return revealed or None
+
+
+def media_call(
+    role: str = "media",
+    *,
+    prompt: str,
+    image_config: dict[str, Any] | None = None,
+    response_modalities: list[str] | None = None,
+    images: list[Any] | None = None,
+    thinking_level: str | None = None,
+    timeout: int = 300,
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Call Google multimodal generation (`generateContent`) as a unary request and return text + binary inlineData parts."""
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise ValueError("media_call requires a non-empty prompt")
+    if timeout <= 0:
+        raise ValueError("media_call timeout must be positive")
+
+    config = load_config()
+    if model and model.strip():
+        raw_ref = model.strip()
+        provider, model_name = (
+            parse_model_ref(raw_ref) if "/" in raw_ref else ("google", raw_ref)
+        )
+        chain = [
+            {
+                "provider": provider,
+                "model": model_name,
+                "role": role,
+                "capabilities": model_record(config, provider, model_name),
+            }
+        ]
+    else:
+        chain = candidates(role)
+
+    google_chain = [item for item in chain if item.get("provider") == "google"]
+    if not google_chain:
+        raise RuntimeError(f"no Google media model configured for role '{role}'")
+
+    key = _hydrate_google_api_key()
+    if not key:
+        raise RuntimeError(
+            "GOOGLE_API_KEY is unavailable; export GOOGLE_API_KEY or run `agent-do creds store GOOGLE_API_KEY --stdin`"
+        )
+
+    user_parts: list[dict[str, Any]] = [
+        {"inlineData": {"mimeType": mime, "data": b64_data}}
+        for mime, b64_data in (_image_payload(image) for image in (images or []))
+    ]
+    user_parts.append({"text": prompt})
+
+    modalities = [
+        str(item).upper()
+        for item in (response_modalities if response_modalities else ["TEXT", "IMAGE"])
+    ]
+    gen_config: dict[str, Any] = {
+        "responseModalities": modalities,
+    }
+    if image_config:
+        gen_config["imageConfig"] = dict(image_config)
+    if thinking_level:
+        gen_config["thinkingConfig"] = {
+            "thinkingLevel": str(thinking_level).strip().upper()
+        }
+
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": user_parts}],
+        "generationConfig": gen_config,
+    }
+
+    last_error: Exception | None = None
+    failed: dict[str, Any] | None = None
+    for selected in google_chain:
+        if failed is not None:
+            _report_fallback(role, failed, selected)
+            failed = None
+        caps = selected.get("capabilities")
+        record = (
+            caps
+            if isinstance(caps, dict) and caps
+            else model_record(config, "google", selected["model"])
+        )
+        api_id = str((record or {}).get("api_id") or selected["model"]).strip()
+        started = time.monotonic()
+        try:
+            response = _http_json_post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{quote(api_id, safe='')}:generateContent",
+                {"x-goog-api-key": key, "Content-Type": "application/json"},
+                body,
+                timeout_seconds=float(timeout),
+                max_retries=DEFAULT_CLIENT_RETRIES,
+            )
+        except Exception as exc:
+            if not _model_not_found(exc):
+                raise
+            last_error = exc
+            failed = selected
+            continue
+
+        elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+        candidates_list = response.get("candidates") or []
+        raw_parts = (
+            candidates_list[0].get("content", {}).get("parts") or []
+            if candidates_list and isinstance(candidates_list[0], dict)
+            else []
+        )
+        texts: list[str] = []
+        inline_data: list[dict[str, Any]] = []
+        ordered_parts: list[dict[str, Any]] = []
+        for part in raw_parts:
+            if not isinstance(part, dict) or part.get("thought"):
+                continue
+            if part.get("text"):
+                text_val = str(part["text"])
+                texts.append(text_val)
+                ordered_parts.append({"kind": "text", "text": text_val})
+            inline = part.get("inlineData") or part.get("inline_data")
+            if isinstance(inline, dict) and inline.get("data") is not None:
+                mime_val = str(
+                    inline.get("mimeType")
+                    or inline.get("mime_type")
+                    or "application/octet-stream"
+                )
+                decoded = b64decode(str(inline["data"]))
+                entry = {"mime_type": mime_val, "data": decoded}
+                inline_data.append(entry)
+                ordered_parts.append({"kind": "inline_data", **entry})
+
+        return {
+            "provider": "google",
+            "role": role,
+            "model": api_id,
+            "text": "\n".join(texts),
+            "texts": texts,
+            "inline_data": inline_data,
+            "images": inline_data,
+            "parts": ordered_parts,
+            "usage": response.get("usageMetadata") or {},
+            "elapsed_ms": elapsed_ms,
+            "raw": response,
+        }
+
+    raise RuntimeError(f"media model chain exhausted for role '{role}'") from last_error
 
 
 def _model_not_found(exc: Exception) -> bool:

@@ -58,6 +58,10 @@ roles:
     generation:
       effort: medium
       thinking: adaptive
+  media:
+    chain:
+      - google/gemini-nano-banana-3
+    env: AGENT_DO_MODEL_MEDIA
 
 # Capability records below were verified against Anthropic /v1/models,
 # OpenRouter /api/v1/models, and Google /v1beta/models on 2026-12-03.
@@ -531,6 +535,31 @@ models:
       thinking_level:
         supported: true
         values: [low, medium, high]
+  google/gemini-nano-banana-3:
+    provider: google
+    api_id: gemini-nano-banana-3
+    endpoint: generateContent
+    modalities: [text, image]
+    output_modalities: [text, image, svg]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    pricing:
+      currency: USD
+      image_1k: 0.0336
+      image_2k: 0.0672
+      image_4k: 0.1344
+      image_8k: 0.3402
+      billing_basis: per_generated_layer
+    verified: '2026-12-14'
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-nano-banana-3'
+    capabilities:
+      image_input: {supported: true}
+      image_output: {supported: true}
+      svg_layering: {supported: true}
+      layer_decomposition: {supported: true}
+      thinking_level:
+        supported: true
+        values: [low, medium, high]
 
 # Published ceilings that are not per-model: API page limits, quotas, caps.
 # Read them with `agent-do harness quantity lookup <provider>.<subject>.<name>`
@@ -555,6 +584,23 @@ limits:
       unit: records
       source: 'https://ai.google.dev/api/models#method:-models.list — pageSize maximum is 1000'
       verified: '2026-11-30'
+  google/nano_banana_3:
+    provider: google
+    min_plates:
+      value: 3
+      unit: plates
+      source: 'https://ai.google.dev/gemini-api/docs/image-generation#layer-decomposition — LAYER_DECOMPOSITION emits 3 to 6 registered RGBA plates'
+      verified: '2026-12-14'
+    max_plates:
+      value: 6
+      unit: plates
+      source: 'https://ai.google.dev/gemini-api/docs/image-generation#layer-decomposition — LAYER_DECOMPOSITION emits 3 to 6 registered RGBA plates'
+      verified: '2026-12-14'
+    timeout_s:
+      value: 300
+      unit: seconds
+      source: 'https://ai.google.dev/gemini-api/docs/image-generation — 2K-4K spatial layering and amodal background inpainting timeout ceiling'
+      verified: '2026-12-14'
 
 retired:
   anthropic:

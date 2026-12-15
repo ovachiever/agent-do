@@ -21,7 +21,15 @@ except ModuleNotFoundError:  # pragma: no cover - depends on host Python package
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MODELS_FILE = ROOT_DIR / "models.yaml"
-VALID_ROLES = ("fast", "vision", "deep", "corpus_audit", "steward_intake", "steward_board")
+VALID_ROLES = (
+    "fast",
+    "vision",
+    "deep",
+    "corpus_audit",
+    "steward_intake",
+    "steward_board",
+    "media",
+)
 PROVIDER_KEYS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
