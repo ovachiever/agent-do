@@ -776,6 +776,23 @@ class ProseTurnLedgerAndStopGateTests(unittest.TestCase):
         )
         self.assertEqual(r4, {})
 
+    def test_session_key_parity_across_five_runtimes(self):
+        """The prose ledger keys a turn by the same session id the touch ledger uses,
+        so an OpenCode 2.x session (OPENCODE_SESSION_ID) gets its own watermark."""
+        runtime_vars = (
+            "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID", "CURSOR_SESSION_ID", "CURSOR_TRACE_ID",
+            "OPENCODE_SESSION_ID", "AGENT_DO_COORD_SESSION",
+        )
+        clean = {k: v for k, v in os.environ.items() if k not in runtime_vars}
+        with patch.dict(os.environ, clean, clear=True):
+            self.assertEqual(ledger.session_key({"session_id": "ses_abc123"}), "ses_abc123")
+            for name in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "ANTIGRAVITY_CONVERSATION_ID",
+                         "CURSOR_SESSION_ID", "OPENCODE_SESSION_ID"):
+                with self.subTest(runtime=name), patch.dict(os.environ, {name: f"{name.lower()}-1"}):
+                    self.assertEqual(ledger.session_key({"cwd": str(self.project)}), f"{name.lower()}-1")
+            self.assertTrue(ledger.session_key({"cwd": str(self.project)}).startswith("cwd-"))
+
 
 if __name__ == "__main__":
     unittest.main()

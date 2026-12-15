@@ -1,6 +1,6 @@
 # OpenCode plugin for agent-do
 
-Gives an OpenCode session what Claude Code and Codex sessions get from agent-do's hooks: its identity in Manna and coord, the session-start context, prompt and command guidance, the edit ledger, the Stop bell, and clean retirement when the session is deleted.
+Gives an OpenCode session what Claude Code and Codex sessions get from agent-do's hooks: its identity in Manna and coord, the session-start context, prompt and command guidance, the edit ledger, the `deai` prose ledger and its Stop gate, the Stop bell, and clean retirement when the session is deleted.
 
 OpenCode 2.0.0 or later. Version 1's plugin interface is not supported. Behavior below was measured on OpenCode 2.5.1.
 
@@ -35,8 +35,8 @@ Running it again updates both. A file at the plugin's path that agent-do did not
 | first prompt or model step of a session | SessionStart | added to the system text of every step |
 | `session` hook `prompt` | UserPromptSubmit | added to the system text until the next prompt |
 | `tool` hook `execute.before` | PreToolUse, for `shell` and `read` | guidance on the next step, or a refusal: the tool call fails with the reason |
-| `tool` hook `execute.after` | PostToolUse, for `edit`, `write` and `patch` | guidance on the next step |
-| `session.execution.succeeded` | Stop | at most one continuation, then the turn is over |
+| `tool` hook `execute.after` | PostToolUse, for `edit`, `write` and `patch` (edit hooks), and `shell` (the prose ledger records documents the command wrote) | guidance on the next step |
+| `session.execution.succeeded` | Stop (coord bell, design gate, prose gate) | at most one continuation, and only when a hook answers `decision: "block"`; a receipt alone never continues the turn |
 | `session.execution.failed`, `interrupted` | pulse only | none |
 | `session.deleted` | SessionEnd, which retires the coord presence | none |
 
