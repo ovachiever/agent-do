@@ -185,6 +185,49 @@ def test_identity(tmp_path: Path, env_base: dict[str, str]) -> None:
     require(who_e["runtime"] == "codex", f"expected detected runtime: {who_e}")
 
 
+def test_explicit_pin_without_runtime(tmp_path: Path, env_base: dict[str, str]) -> None:
+    project = make_project(tmp_path, "pin-without-runtime")
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    globals_ = module["process_anchor"].__globals__
+    env = clean_env(env_base)
+    env.update(MANNA_SESSION_ID="detached-lead", MANNA_SESSION_TOKEN="fixture-detached-lead-secret-32-chars",
+               ANTIGRAVITY_CONVERSATION_ID="fixture-leak", CODEX_THREAD_ID="foreign-thread")
+    # Only the ancestry result is simulated. Manna authenticates the real
+    # fixture pin, and Coord must register a nonempty, proof-bound Lead.
+    with patch.dict(globals_, find_runtime_anchor=lambda: (os.getpid(), "session-leader", None, None)):
+        with patch.dict(os.environ, env, clear=True):
+            store = module["CoordStore"](project)
+            record = store.register_self(bind=True)
+            require(bool(store.agent_id), "a dispatching Lead must never register as an empty key")
+            require(record["manna"]["session"] == "detached-lead", "explicit pin owns the registration")
+            require(record["manna"]["proof"] == "sha256:" + hashlib.sha256(env["MANNA_SESSION_TOKEN"].encode()).hexdigest(), "Manna authenticates the pin")
+            require(record["identity_source"] == module["PIN_IDENTITY_SOURCE"], "ambient markers cannot name the Lead")
+        pristine = store.agents_path.read_bytes()
+        clean_pin = dict(env)
+        clean_pin.pop("ANTIGRAVITY_CONVERSATION_ID")
+        clean_pin.pop("CODEX_THREAD_ID")
+        with patch.dict(os.environ, clean_pin, clear=True):
+            require(module["CoordStore"](project).agent_id == store.agent_id, "the proof names the same Lead without leaked markers")
+        for absent in (("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN"), ("MANNA_SESSION_ID",), ("MANNA_SESSION_TOKEN",)):
+            unpinned = {key: value for key, value in env.items() if key not in absent}
+            with patch.dict(os.environ, unpinned, clear=True):
+                try:
+                    module["CoordStore"](project)
+                    raise AssertionError("an unpinned or incomplete pin cannot excuse a leaked agy marker")
+                except module["IdentityRefused"]:
+                    pass
+            require(store.agents_path.read_bytes() == pristine, "refused caller must not alter Lead registration")
+        # Authenticated pins still cannot take over an arbitrary named session.
+        with patch.dict(os.environ, dict(env, AGENT_DO_COORD_SESSION="foreign-lead"), clear=True):
+            try:
+                module["CoordStore"](project)
+                raise AssertionError("an explicit pin is not authority over another Coord session")
+            except module["IdentityRefused"]:
+                pass
+        require(store.agents_path.read_bytes() == pristine, "takeover refusal preserves the store")
+    print("  ok: detached explicit pin outranks leaked markers; unpinned, partial and takeover cases refuse", flush=True)
+
+
 def test_presence(tmp_path: Path, env_base: dict[str, str]) -> None:
     project = make_project(tmp_path, "presence")
 
@@ -4265,6 +4308,7 @@ def main() -> int:
         test_canonical_migration_recovery(tmp_path, env_base)
 
         test_identity(tmp_path, env_base)
+        test_explicit_pin_without_runtime(tmp_path, env_base)
         test_presence(tmp_path, env_base)
         test_roles_territory(tmp_path, env_base)
         test_guard(tmp_path, env_base)

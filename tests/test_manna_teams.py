@@ -184,6 +184,92 @@ class TeamsTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture(self.addCleanup)
 
+    def test_causal_dispatch_routing_and_appointment_precedence(self):
+        f = self.f
+        f.save('coordinators.json', {'version': 2, 'grants': []})
+        recipients = {actor: f.coord(actor, ['whoami'])['agent_id'] for actor in ('lead', 'successor')}
+        # A question recorded before the launch binding must catch up on sync.
+        early = f.coord('worker', ['work', 'ask', f.item, '--operation', 'early', '--note', 'Before binding'])['drop']
+        self.assertIsNone(early['for_work']['principal'])
+        for actor, item in [('lead', f.item), ('successor', f.other)]:
+            bound = f.coord(actor, ['work', 'dispatch-bind', item, '--parent-lead', 'ses_' + actor])
+            self.assertEqual(bound['dispatched_by']['principal'], f.principal(actor))
+        f.coord('worker', ['work', 'sync'])
+        directory = f.coord('worker', ['lead', 'directory'])
+        for actor, item in [('lead', f.item), ('successor', f.other)]:
+            row = directory['work'][item]
+            self.assertFalse((row.get('appointment') or {}).get('principal'))
+            self.assertEqual(row['appointment_source'], 'dispatched_by')
+            self.assertEqual(row['routing_principal'], f.principal(actor))
+            self.assertEqual(row['recipient']['agent_id'], recipients[actor])
+            question = f.coord('worker', ['work', 'ask', item, '--operation', 'question-' + item, '--note', 'Ruling?'])['drop']
+            self.assertEqual(question['for_work']['principal'], f.principal(actor))
+            self.assertEqual(question['for_agent_id'], recipients[actor])
+            self.assertEqual(question['delivery']['bell']['state'], 'queued')
+            pointer = f.coord('worker', ['drop', 'add', 'source.txt', '--for', 'lead:' + item,
+                                        '--action', '--note', 'Read this'])['drop']
+            self.assertEqual(pointer['for_lead']['principal'], f.principal(actor))
+            self.assertEqual(pointer['for_agent_id'], recipients[actor])
+        wake = f.coord('fixture-host-consumer', ['drops', '--wake'])
+        questions = [r for r in wake['demands'] if r['drop']['id'] in
+                     {d['id'] for d in f.coord('worker', ['drops', '--all'])['drops'] if (d.get('for_work') or {}).get('action') == 'question'}]
+        self.assertTrue(questions)
+        self.assertEqual({q['recipient']['agent_id'] for q in questions}, set(recipients.values()))
+        self.assertEqual(f.load('coordinators.json')['grants'], [])
+        # Restore only the fixture operator grant, then explicitly appoint a
+        # different Lead. The causal record confers no coordinator capabilities.
+        f.save('coordinators.json', f.grants)
+        f.lead('successor')
+        question = f.coord('worker', ['work', 'ask', f.item, '--operation', 'appointed', '--note', 'Appointed ruling'])['drop']
+        self.assertEqual(question['for_work']['principal'], f.principal('successor'))
+        directory = f.coord('worker', ['lead', 'directory'])
+        self.assertNotEqual(directory['work'][f.item]['appointment_source'], 'dispatched_by')
+        self.assertEqual(directory['work'][f.item]['routing_principal'], f.principal('successor'))
+        pointer = f.coord('worker', ['drop', 'add', 'source.txt', '--for', 'lead:' + f.item, '--note', 'After appointment'])['drop']
+        self.assertEqual(pointer['for_lead']['principal'], f.principal('successor'))
+        f.coord('worker', ['work', 'sync'])
+        routed = [d for d in f.coord('worker', ['drops', '--all'])['drops']
+                  if (d.get('for_work') or {}).get('event_id') == 'question:early']
+        self.assertEqual({d['for_work']['principal']['session'] for d in routed if d['for_work']['principal']}, {'lead', 'successor'})
+
+    def test_dispatch_bind_rejects_invalid_and_does_not_grant_authority(self):
+        f = self.f
+        f.save('coordinators.json', {'version': 2, 'grants': []})
+        f.coord('lead', ['work', 'dispatch-bind', f.item, '--parent-lead', 'ses_parent'])
+        refused = f.manna('lead', ['lead', 'apply', '--request', '-'], body={
+            'contract': 'manna-responsibility/1', 'board_id': f.project['board_id'], 'authority_id': f.project['authority_id'],
+            'operation_id': 'no-grant', 'action': 'appoint', 'mode': 'lead', 'principal': f.principal('lead'),
+            'selections': [{'scope': 'project', 'expected_generation': 0}], 'reason': 'must refuse', 'briefs': []}, ok=False)
+        self.assertFalse(refused['success'])
+        for item, token in [('mn-000000', 'valid'), (f.item, 'bad token')]:
+            refused = f.coord('lead', ['work', 'dispatch-bind', item, '--parent-lead', token], ok=False)
+            self.assertFalse(refused['success'])
+        store = Path(f.coord('worker', ['whoami'])['coord_root'])
+        (store / 'dispatched.json').write_text(json.dumps({'dispatched_by': {f.item: {'item': f.item, 'principal': 'not-a-principal'}}}))
+        refused = f.coord('worker', ['work', 'ask', f.item, '--operation', 'corrupt', '--note', 'Must refuse'], ok=False)
+        self.assertEqual(refused['reason'], 'invalid_state')
+
+    def test_dispatch_binding_from_worktree_uses_canonical_store(self):
+        f = self.f
+        checkout = f.base / 'worker-checkout'
+        f.git('worktree', 'add', '-b', 'worker-checkout', str(checkout))
+        # The calling Lead has not registered in this project's Coord store.
+        # A dispatcher arriving from another workspace must register its own
+        # process anchor here, never choose a Lead already in the destination.
+        caller = 'external-lead'
+        result = subprocess.run([str(COORD), 'work', 'dispatch-bind', f.item, '--parent-lead', 'ses_external', '--json'],
+            cwd=checkout, env=f.env(caller, {'PWD': str(f.base / 'umbrella')}), capture_output=True, text=True, timeout=25)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)['dispatched_by']['principal'], f.principal(caller))
+        directory = f.coord('worker', ['lead', 'directory'])
+        self.assertEqual(directory['work'][f.item]['routing_principal'], f.principal(caller))
+        recipient = directory['work'][f.item]['recipient']['agent_id']
+        question = f.coord('worker', ['work', 'ask', f.item, '--operation', 'cross-workspace', '--note', 'Which scope?'])['drop']
+        self.assertEqual(question['for_agent_id'], recipient)
+        self.assertEqual(question['for_work']['principal'], f.principal(caller))
+        store = Path(f.coord('worker', ['whoami'])['coord_root'])
+        self.assertEqual(json.loads((store / 'dispatched.json').read_text())['dispatched_by'][f.item]['parent_lead'], 'ses_external')
+
     def assert_interruption_demand(self, requests, active):
         """Check both host intents and real Coord wake drops, retaining history."""
         view = self.f.view()
