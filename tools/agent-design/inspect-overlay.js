@@ -32,7 +32,7 @@
 
   const state = {
     config: normalizeConfig(incomingConfig),
-    mode: "click",
+    mode: "interact",
     frozen: false,
     pausedAnimations: [],
     hoveredEl: null,
@@ -47,6 +47,26 @@
     activeProto: null,
     emittedCount: 0,
     lastEvent: null,
+    suppressClickUntil: 0,
+    lastScrubPill: "",
+    live: { state: "idle", message: "", canUndo: false },
+  };
+
+  const CANVAS_MODES = [
+    "interact",
+    "click",
+    "text",
+    "marquee",
+    "multi",
+    "reorder",
+  ];
+  const DRAG_DEADZONE_PX = 6;
+  const CLICK_SUPPRESS_MS = 280;
+  const LIVE_STATUS_LABELS = {
+    idle: "LIVE",
+    applying: "Editing\u2026",
+    saved: "Saved \u2713",
+    error: "Error",
   };
 
   function normalizeConfig(raw) {
@@ -71,6 +91,7 @@
           : {},
       repoRoot: typeof cfg.repoRoot === "string" ? cfg.repoRoot : "",
       showProtoBar: Boolean(cfg.showProtoBar),
+      liveEdit: Boolean(cfg.liveEdit),
     };
   }
 
@@ -238,6 +259,19 @@
     return compileSingleV3Map(rawMap);
   }
 
+  function stripBundlerLayerPrefixes(pathText) {
+    let out = String(pathText || "");
+    let prev = null;
+    while (prev !== out) {
+      prev = out;
+      out = out.replace(/^(?:\([^)]+\)\/)+/, "");
+      while (out.startsWith("./")) {
+        out = out.slice(2);
+      }
+    }
+    return out;
+  }
+
   function cleanSourcePath(sourcePath, sourceRoot) {
     let joined = String(sourcePath || "").trim();
     if (!joined) {
@@ -257,6 +291,7 @@
       .replace(/^https?:\/\/[^/]+\/@fs\//i, "/")
       .replace(/^https?:\/\/[^/]+\//i, "")
       .replace(/^\/@fs\//, "/");
+    joined = stripBundlerLayerPrefixes(joined);
 
     const repoRoot = state.config.repoRoot
       ? state.config.repoRoot.replace(/\/+$/, "")
@@ -264,11 +299,9 @@
     if (repoRoot && joined.startsWith(repoRoot + "/")) {
       joined = joined.slice(repoRoot.length + 1);
     }
-    while (joined.startsWith("./")) {
-      joined = joined.slice(2);
-    }
+    joined = stripBundlerLayerPrefixes(joined);
     while (joined.startsWith("../")) {
-      joined = joined.slice(3);
+      joined = stripBundlerLayerPrefixes(joined.slice(3));
     }
     const srcMatch = joined.match(
       /(?:^|\/)(src\/.+|app\/.+|pages\/.+|components\/.+)$/,
@@ -572,6 +605,9 @@
   const INTERNAL_REACT_FRAME_RE =
     /(?:react-stack-top-frame|react[-_.]jsx[-_.]dev[-_.]runtime|react[-_.]jsx[-_.]runtime|react-dom(?:\.development|\.client)?|node_modules\/react(?:-dom)?\/|jsxDEV|createFiberFrom|renderWithHooks|beginWork)/i;
 
+  const BUNDLER_RUNTIME_FRAME_RE =
+    /_next\/static\/chunks\/(?:webpack|main|polyfills|framework|app-pages-internals)|__webpack_require__|options\.factory|react-server-dom|\[turbopack\]|\/@vite\/|node_modules\//i;
+
   function parseStackFrames(stackInput) {
     const rawStack =
       typeof stackInput === "string"
@@ -632,6 +668,16 @@
     return frames;
   }
 
+  function isBundlerRuntimeFrame(frame) {
+    if (!frame) {
+      return false;
+    }
+    return (
+      BUNDLER_RUNTIME_FRAME_RE.test(frame.url || "") ||
+      BUNDLER_RUNTIME_FRAME_RE.test(frame.fnName || "")
+    );
+  }
+
   function selectAuthoringReactFrame(frames) {
     for (let i = 0; i < frames.length; i += 1) {
       const frame = frames[i];
@@ -642,6 +688,9 @@
       ) {
         continue;
       }
+      if (isBundlerRuntimeFrame(frame)) {
+        continue;
+      }
       if (
         INTERNAL_REACT_FRAME_RE.test(frame.fnName) ||
         INTERNAL_REACT_FRAME_RE.test(frame.url)
@@ -650,7 +699,12 @@
       }
       return frame;
     }
-    return frames[0] || null;
+    for (let j = 0; j < frames.length; j += 1) {
+      if (frames[j] && !isBundlerRuntimeFrame(frames[j])) {
+        return frames[j];
+      }
+    }
+    return null;
   }
 
   function resolveFrameSync(frame) {
@@ -1526,6 +1580,20 @@
       };
       return map[discreteValue] || "justify-[" + discreteValue + "]";
     }
+    if (prop === "white-space") {
+      return discreteValue === "nowrap"
+        ? "whitespace-nowrap"
+        : "whitespace-" + (discreteValue || "normal");
+    }
+    if (prop === "min-width" && discreteValue) {
+      const minMap = {
+        auto: "min-w-auto",
+        "max-content": "min-w-max",
+        "min-content": "min-w-min",
+        "0px": "min-w-0",
+      };
+      return minMap[discreteValue] || "min-w-[" + discreteValue + "]";
+    }
     if (!tokenName) {
       return "";
     }
@@ -1555,6 +1623,7 @@
     if (prop === "color") return "text-" + suffix.replace(/^color-/, "");
     if (prop === "background-color")
       return "bg-" + suffix.replace(/^color-/, "");
+    if (prop === "min-width") return "min-w-" + suffix;
     return prop + "-" + suffix;
   }
 
@@ -1574,6 +1643,45 @@
         resolvedValue: chosen,
         tailwind: tokenToTailwind(prop, null, chosen),
       };
+    }
+
+    if (prop === "white-space") {
+      const wsLegal = ["normal", "nowrap"];
+      const wsStr = String(desiredInput || "")
+        .trim()
+        .toLowerCase();
+      const wsChosen = wsLegal.includes(wsStr) ? wsStr : wsLegal[0];
+      return {
+        property: prop,
+        token: wsChosen,
+        cssValue: wsChosen,
+        resolvedValue: wsChosen,
+        tailwind: tokenToTailwind(prop, null, wsChosen),
+      };
+    }
+
+    if (prop === "min-width") {
+      const mwStr = String(desiredInput === undefined ? "" : desiredInput)
+        .trim()
+        .toLowerCase();
+      const mwKeywords = {
+        auto: "auto",
+        "max-content": "max-content",
+        "min-content": "min-content",
+        0: "0px",
+        "0px": "0px",
+      };
+      if (Object.prototype.hasOwnProperty.call(mwKeywords, mwStr)) {
+        const kw = mwKeywords[mwStr];
+        return {
+          property: prop,
+          token: kw,
+          cssValue: kw,
+          resolvedValue: kw,
+          px: kw === "0px" ? 0 : undefined,
+          tailwind: tokenToTailwind(prop, null, kw),
+        };
+      }
     }
 
     if (prop === "color" || prop === "background-color") {
@@ -2567,6 +2675,12 @@
     ".scrub-grid { display: grid; grid-template-columns: 76px 1fr; gap: 4px 6px; align-items: center; font-size: 10px; color: #94a3b8; border-top: 1px solid rgba(148, 163, 184, 0.16); padding-top: 7px; }",
     ".scrub-select { width: 100%; background: #161b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 3px 5px; font: inherit; font-size: 10px; }",
     ".scrub-pill { position: fixed; background: #0d1017; color: #fcd34d; border: 1px solid rgba(252, 211, 77, 0.55); border-radius: 4px; padding: 3px 7px; font-size: 11px; font-weight: 600; pointer-events: none; display: none; }",
+    ".live-pill { display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; padding: 3px 8px; margin-right: 2px; border-radius: 999px; white-space: nowrap; color: #4ade80; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.42); }",
+    '.live-pill[data-state="applying"] { color: #fcd34d; background: rgba(252, 211, 77, 0.14); border-color: rgba(252, 211, 77, 0.45); }',
+    '.live-pill[data-state="saved"] { color: #67e8f9; background: rgba(34, 211, 238, 0.14); border-color: rgba(34, 211, 238, 0.45); }',
+    '.live-pill[data-state="error"] { color: #fda4af; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.5); }',
+    "button.btn.undo-btn { color: #fcd34d; border-color: rgba(252, 211, 77, 0.35); font-weight: 600; }",
+    ".live-pill[hidden], button.btn[hidden] { display: none !important; }",
   ].join("\n");
 
   function positionBox(boxEl, rect) {
@@ -2643,6 +2757,124 @@
     }
   }
 
+  function spaceTokenOptions(scales) {
+    return scales.space.map(function (t) {
+      return { label: t.token + " (" + t.px + "px)", val: t.token };
+    });
+  }
+
+  function isTableCellOrFlexGridChild(el) {
+    if (!el || el.nodeType !== 1) {
+      return false;
+    }
+    const tag = el.tagName.toLowerCase();
+    if (tag === "th" || tag === "td") {
+      return true;
+    }
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    if (
+      role === "columnheader" ||
+      role === "rowheader" ||
+      role === "cell" ||
+      role === "gridcell"
+    ) {
+      return true;
+    }
+    const parent = el.parentElement;
+    if (parent && parent.nodeType === 1) {
+      return /flex|grid/.test(getComputedStyle(parent).display);
+    }
+    return false;
+  }
+
+  function buildScrubRows(el) {
+    const scales = harvestTokens(true);
+    const cs = getComputedStyle(el);
+    const isFlexOrGrid = /flex|grid/.test(cs.display);
+    const rows = [];
+    if (isFlexOrGrid && el.children.length >= 2) {
+      rows.push({
+        prop: "gap",
+        options: spaceTokenOptions(scales),
+        current: cs.gap,
+      });
+    }
+    rows.push({
+      prop: "padding",
+      options: spaceTokenOptions(scales),
+      current: cs.padding,
+    });
+    rows.push({
+      prop: "font-size",
+      options: scales.text.map(function (t) {
+        return { label: t.token + " (" + t.px + "px)", val: t.token };
+      }),
+      current: cs.fontSize,
+    });
+    rows.push({
+      prop: "line-height",
+      options: scales.leading.map(function (t) {
+        return {
+          label: t.token + " (" + t.raw + ")",
+          val: t.token,
+        };
+      }),
+      current: cs.lineHeight,
+    });
+    rows.push({
+      prop: "color",
+      options: scales.color.map(function (t) {
+        return { label: t.token, val: t.token };
+      }),
+      current: cs.color,
+    });
+    rows.push({
+      prop: "background-color",
+      options: scales.color.map(function (t) {
+        return { label: t.token, val: t.token };
+      }),
+      current: cs.backgroundColor,
+    });
+    if (isFlexOrGrid) {
+      rows.push({
+        prop: "align-items",
+        options: scales.alignItems.map(function (v) {
+          return { label: v, val: v };
+        }),
+        current: cs.alignItems,
+      });
+      rows.push({
+        prop: "justify-content",
+        options: scales.justifyContent.map(function (v) {
+          return { label: v, val: v };
+        }),
+        current: cs.justifyContent,
+      });
+    }
+    if (isTableCellOrFlexGridChild(el)) {
+      rows.push({
+        prop: "white-space",
+        options: [
+          { label: "normal", val: "normal" },
+          { label: "nowrap", val: "nowrap" },
+        ],
+        current: cs.whiteSpace,
+      });
+      rows.push({
+        prop: "min-width",
+        options: [
+          { label: "auto", val: "auto" },
+          { label: "max-content", val: "max-content" },
+          { label: "0px", val: "0px" },
+        ].concat(spaceTokenOptions(scales)),
+        current: cs.minWidth,
+      });
+    }
+    return rows.filter(function (row) {
+      return row.options && row.options.length > 0;
+    });
+  }
+
   function populateScrubControls(el) {
     if (!els) return;
     els.scrubGrid.textContent = "";
@@ -2650,62 +2882,7 @@
       els.scrubGrid.style.display = "none";
       return;
     }
-    const scales = harvestTokens(true);
-    const cs = getComputedStyle(el);
-    const rows = [
-      {
-        prop: "gap",
-        options: scales.space.map(function (t) {
-          return { label: t.token + " (" + t.px + "px)", val: t.token };
-        }),
-        current: cs.gap,
-      },
-      {
-        prop: "padding",
-        options: scales.space.map(function (t) {
-          return { label: t.token + " (" + t.px + "px)", val: t.token };
-        }),
-        current: cs.padding,
-      },
-      {
-        prop: "font-size",
-        options: scales.text.map(function (t) {
-          return { label: t.token + " (" + t.px + "px)", val: t.token };
-        }),
-        current: cs.fontSize,
-      },
-      {
-        prop: "line-height",
-        options: scales.leading.map(function (t) {
-          return {
-            label: t.token + " (" + t.raw + ")",
-            val: t.token,
-          };
-        }),
-        current: cs.lineHeight,
-      },
-      {
-        prop: "color",
-        options: scales.color.map(function (t) {
-          return { label: t.token, val: t.token };
-        }),
-        current: cs.color,
-      },
-      {
-        prop: "align-items",
-        options: scales.alignItems.map(function (v) {
-          return { label: v, val: v };
-        }),
-        current: cs.alignItems,
-      },
-      {
-        prop: "justify-content",
-        options: scales.justifyContent.map(function (v) {
-          return { label: v, val: v };
-        }),
-        current: cs.justifyContent,
-      },
-    ];
+    const rows = buildScrubRows(el);
 
     let rendered = 0;
     for (let i = 0; i < rows.length; i += 1) {
@@ -2896,6 +3073,7 @@
       els.freezeBtn.classList.remove("freeze-on");
       els.freezeBtn.textContent = "Freeze";
     }
+    renderLiveStatus();
   }
 
   function eventHitsHud(ev) {
@@ -2924,32 +3102,376 @@
     return null;
   }
 
+  function isEditableFormControl(el) {
+    if (!el || el.nodeType !== 1) {
+      return false;
+    }
+    const tag = el.tagName;
+    if (tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") {
+      return true;
+    }
+    if (el.isContentEditable) {
+      return true;
+    }
+    if (tag === "INPUT") {
+      const type = String(el.getAttribute("type") || "text").toLowerCase();
+      return !/^(?:button|submit|reset|image)$/.test(type);
+    }
+    const label =
+      tag === "LABEL" ? el : el.closest ? el.closest("label") : null;
+    if (label) {
+      let control = null;
+      try {
+        control = label.control || null;
+      } catch (_err) {
+        control = null;
+      }
+      if (!control && label.htmlFor) {
+        control = document.getElementById(label.htmlFor);
+      }
+      if (!control) {
+        control = label.querySelector("input, textarea, select");
+      }
+      if (control && control !== label && control.tagName !== "LABEL") {
+        return isEditableFormControl(control);
+      }
+    }
+    return false;
+  }
+
+  function isTypingContext(el) {
+    if (!el || el.nodeType !== 1) {
+      return false;
+    }
+    const tag = el.tagName;
+    return (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      Boolean(el.isContentEditable)
+    );
+  }
+
+  function isMultiChildFlexGrid(el) {
+    if (!el || el.nodeType !== 1 || isHudOrIgnoredElement(el)) {
+      return false;
+    }
+    if (!el.children || el.children.length < 2) {
+      return false;
+    }
+    return /flex|grid/.test(getComputedStyle(el).display);
+  }
+
+  function pickAltScrubTarget(target) {
+    if (isMultiChildFlexGrid(target)) {
+      return { el: target, property: "gap" };
+    }
+    const childCount = target.children ? target.children.length : 0;
+    if (childCount === 0) {
+      let anc = target.parentElement;
+      for (let hop = 0; hop < 2 && anc; hop += 1) {
+        if (anc === document.documentElement || anc === document.body) {
+          break;
+        }
+        if (isMultiChildFlexGrid(anc)) {
+          return { el: anc, property: "gap" };
+        }
+        anc = anc.parentElement;
+      }
+    }
+    return { el: target, property: "padding" };
+  }
+
+  function describeScrubTarget(el) {
+    if (!el || el.nodeType !== 1) {
+      return "";
+    }
+    const meta = resolveElementSync(el);
+    if (meta && meta.reactComponents) {
+      const parts = String(meta.reactComponents).trim().split(/\s+/);
+      const last = parts[parts.length - 1];
+      if (last) {
+        return last;
+      }
+    }
+    return "<" + el.tagName.toLowerCase() + ">";
+  }
+
+  let dragSelectLock = null;
+
+  function beginDragSelectLock() {
+    if (dragSelectLock || !document.documentElement) {
+      return;
+    }
+    const rootStyle = document.documentElement.style;
+    dragSelectLock = {
+      userSelect: rootStyle.userSelect,
+      webkitUserSelect: rootStyle.webkitUserSelect,
+    };
+    rootStyle.userSelect = "none";
+    rootStyle.webkitUserSelect = "none";
+    try {
+      const sel = window.getSelection ? window.getSelection() : null;
+      if (sel && !sel.isCollapsed) {
+        sel.removeAllRanges();
+      }
+    } catch (_err) {
+      /* ignore selection reset failures */
+    }
+  }
+
+  function endDragSelectLock() {
+    if (!dragSelectLock || !document.documentElement) {
+      dragSelectLock = null;
+      return;
+    }
+    const rootStyle = document.documentElement.style;
+    rootStyle.userSelect = dragSelectLock.userSelect || "";
+    rootStyle.webkitUserSelect = dragSelectLock.webkitUserSelect || "";
+    dragSelectLock = null;
+  }
+
+  function isPopoverOpen() {
+    return Boolean(
+      state.pendingCapture ||
+        (els && els.popover && els.popover.style.display === "flex"),
+    );
+  }
+
+  function openClickAnnotation(target) {
+    if (!target || target.nodeType !== 1 || isHudOrIgnoredElement(target)) {
+      return;
+    }
+    state.selectedEl = target;
+    const syncMeta = resolveElementSync(target);
+    openNotePopover(target.getBoundingClientRect(), {
+      type: "click",
+      targetEl: target,
+      title: (syncMeta && syncMeta.sourceFile) || buildElementPath(target),
+      subtitle:
+        (syncMeta && syncMeta.reactComponents) || buildElementLabel(target),
+    });
+  }
+
+  function setCanvasMode(nextMode) {
+    const wanted = String(nextMode || "");
+    state.mode = CANVAS_MODES.indexOf(wanted) >= 0 ? wanted : "interact";
+    closePopover();
+    state.hoveredEl = null;
+    updateHoverOverlay(null);
+    renderHud();
+    return state.mode;
+  }
+
+  function getLiveSnapshot() {
+    return {
+      state: state.live.state,
+      label: LIVE_STATUS_LABELS[state.live.state] || LIVE_STATUS_LABELS.idle,
+      message: state.live.message,
+      canUndo: Boolean(state.live.canUndo),
+      pillVisible: Boolean(els && els.livePill && !els.livePill.hidden),
+      undoVisible: Boolean(els && els.undoBtn && !els.undoBtn.hidden),
+    };
+  }
+
+  function renderLiveStatus() {
+    if (!els || !els.livePill || !els.undoBtn) {
+      return;
+    }
+    const liveState = Object.prototype.hasOwnProperty.call(
+      LIVE_STATUS_LABELS,
+      state.live.state,
+    )
+      ? state.live.state
+      : "idle";
+    els.livePill.hidden = !state.config.liveEdit;
+    els.livePill.setAttribute("data-state", liveState);
+    els.livePill.textContent = LIVE_STATUS_LABELS[liveState];
+    els.livePill.title = state.live.message || "";
+    els.undoBtn.hidden = !state.live.canUndo;
+  }
+
+  function setLiveStatus(status) {
+    const opts = status && typeof status === "object" ? status : {};
+    if (Object.prototype.hasOwnProperty.call(LIVE_STATUS_LABELS, opts.state)) {
+      state.live.state = opts.state;
+    }
+    state.live.message =
+      opts.message === undefined || opts.message === null
+        ? ""
+        : String(opts.message);
+    if (typeof opts.canUndo === "boolean") {
+      state.live.canUndo = opts.canUndo;
+    }
+    renderLiveStatus();
+    return getLiveSnapshot();
+  }
+
+  function clearTweaksForSelector(selectorInput) {
+    const selectors = Array.isArray(selectorInput)
+      ? selectorInput
+      : [selectorInput];
+    let removed = 0;
+    for (let i = 0; i < selectors.length; i += 1) {
+      const selector = selectors[i] ? String(selectors[i]) : "";
+      if (!selector) {
+        continue;
+      }
+      if (tweakRecords.delete(selector)) {
+        removed += 1;
+      }
+      try {
+        const el = document.querySelector(selector);
+        if (el) {
+          const livePath = buildElementPath(el);
+          if (livePath !== selector && tweakRecords.delete(livePath)) {
+            removed += 1;
+          }
+        }
+      } catch (_err) {
+        /* selector not queryable; exact-key removal already attempted */
+      }
+    }
+    if (removed > 0 || document.querySelector("style[" + TWEAK_ATTR + "]")) {
+      renderTweakStyleSheet();
+    }
+    return removed;
+  }
+
+  function onLiveApplied(info) {
+    const opts = info && typeof info === "object" ? info : {};
+    const cleared = opts.clearSelector
+      ? clearTweaksForSelector(opts.clearSelector)
+      : 0;
+    const file = opts.file ? String(opts.file) : "";
+    const summary = opts.summary ? String(opts.summary) : "";
+    state.live.state = "saved";
+    state.live.message = [file, summary].filter(Boolean).join(": ");
+    state.live.canUndo =
+      typeof opts.canUndo === "boolean" ? opts.canUndo : true;
+    renderLiveStatus();
+    const snapshot = getLiveSnapshot();
+    snapshot.clearedRules = cleared;
+    return snapshot;
+  }
+
+  function requestLiveUndo() {
+    state.live.state = "applying";
+    state.live.message = "Reverting last edit";
+    renderLiveStatus();
+    return emitPacket({ kind: "undo_edit" });
+  }
+
+  function getHudButtonRect(name) {
+    if (!els) {
+      return null;
+    }
+    let btn = null;
+    if (name === "undo") {
+      btn = els.undoBtn;
+    } else if (name === "freeze") {
+      btn = els.freezeBtn;
+    } else if (name === "live") {
+      btn = els.livePill;
+    } else {
+      btn = els.modeBar.querySelector(
+        'button[data-mode="' + String(name).replace(/[^a-z]/gi, "") + '"]',
+      );
+    }
+    if (!btn || btn.hidden) {
+      return null;
+    }
+    const r = btn.getBoundingClientRect();
+    return {
+      x: r.left,
+      y: r.top,
+      width: r.width,
+      height: r.height,
+      cx: Math.round(r.left + r.width / 2),
+      cy: Math.round(r.top + r.height / 2),
+    };
+  }
+
+  function finishAltScrub(ev, commit) {
+    const scrub = state.altScrub;
+    state.altScrub = null;
+    endDragSelectLock();
+    if (els) {
+      els.scrubPill.style.display = "none";
+      if (scrub && scrub.active) {
+        const pendingTarget =
+          state.pendingCapture && state.pendingCapture.targetEl;
+        if (pendingTarget && pendingTarget.isConnected) {
+          positionBox(els.selectBox, pendingTarget.getBoundingClientRect());
+        } else if (!state.pendingCapture) {
+          els.selectBox.style.display = "none";
+        }
+      }
+    }
+    if (!scrub || !commit) {
+      return;
+    }
+    state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
+    if (scrub.active) {
+      if (scrub.lastDiff) {
+        emitTokenTweakPacket(scrub.el, [scrub.lastDiff]);
+      }
+      return;
+    }
+    openClickAnnotation(scrub.originEl);
+  }
+
   function bindGlobalEvents() {
     window.addEventListener(
       "pointermove",
       function (ev) {
-        if (eventHitsHud(ev)) {
-          updateHoverOverlay(null);
-          return;
-        }
         if (state.altScrub) {
           const scrub = state.altScrub;
           const dx = ev.clientX - scrub.startX;
           const dy = ev.clientY - scrub.startY;
-          const delta = Math.abs(dx) >= Math.abs(dy) ? dx : -dy;
+          if (!scrub.active) {
+            if (Math.hypot(dx, dy) < DRAG_DEADZONE_PX) {
+              return;
+            }
+            scrub.active = true;
+            scrub.axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
+            scrub.label = describeScrubTarget(scrub.el);
+            beginDragSelectLock();
+            state.hoveredEl = null;
+            updateHoverOverlay(null);
+          }
+          ev.preventDefault();
+          const delta = scrub.axis === "x" ? dx : -dy;
           const desiredPx = Math.max(0, Math.round(scrub.startPx + delta));
           const diff = applyTokenScrub(scrub.el, scrub.property, desiredPx, {
             emit: false,
           });
-          if (diff && els) {
+          if (els && scrub.el.isConnected) {
+            positionBox(els.selectBox, scrub.el.getBoundingClientRect());
+          }
+          if (diff) {
             scrub.lastDiff = diff;
-            els.scrubPill.textContent =
-              diff.property + ": " + diff.to + " (" + diff.toValue + ")";
+            state.lastScrubPill =
+              scrub.label +
+              " " +
+              diff.property +
+              ": " +
+              diff.from +
+              " -> " +
+              diff.to;
+          }
+          if (diff && els) {
+            els.scrubPill.textContent = state.lastScrubPill;
             els.scrubPill.style.display = "block";
             els.scrubPill.style.left =
-              Math.min(window.innerWidth - 220, ev.clientX + 12) + "px";
+              Math.min(window.innerWidth - 260, ev.clientX + 12) + "px";
             els.scrubPill.style.top = Math.max(8, ev.clientY - 26) + "px";
           }
+          return;
+        }
+
+        if (eventHitsHud(ev)) {
+          updateHoverOverlay(null);
           return;
         }
 
@@ -2988,11 +3510,17 @@
               drag.child,
             );
           }
-          positionBox(els.selectBox, drag.child.getBoundingClientRect());
+          if (els) {
+            positionBox(els.selectBox, drag.child.getBoundingClientRect());
+          }
           return;
         }
 
-        if (state.mode === "text") {
+        if (
+          state.mode === "text" ||
+          (state.mode === "interact" && !ev.altKey)
+        ) {
+          state.hoveredEl = null;
           updateHoverOverlay(null);
           return;
         }
@@ -3017,37 +3545,46 @@
         if (ev.altKey) {
           ev.preventDefault();
           ev.stopPropagation();
-          const cs = getComputedStyle(target);
-          const isFlexOrGrid = /flex|grid/.test(cs.display);
-          const rect = target.getBoundingClientRect();
-          const nearEdge =
-            ev.clientX - rect.left < 14 ||
-            rect.right - ev.clientX < 14 ||
-            ev.clientY - rect.top < 14 ||
-            rect.bottom - ev.clientY < 14;
-          const prop = isFlexOrGrid && !nearEdge ? "gap" : "padding";
+          const pick = pickAltScrubTarget(target);
+          const cs = getComputedStyle(pick.el);
           const startPx =
             parseFloat(
               cs.getPropertyValue(
-                prop === "gap" ? "column-gap" : "padding-top",
+                pick.property === "gap" ? "column-gap" : "padding-top",
               ),
             ) ||
-            parseFloat(cs.getPropertyValue(prop)) ||
+            parseFloat(
+              cs.getPropertyValue(
+                pick.property === "gap" ? "row-gap" : pick.property,
+              ),
+            ) ||
             0;
           state.altScrub = {
-            el: target,
-            property: prop,
+            el: pick.el,
+            originEl: target,
+            property: pick.property,
             startX: ev.clientX,
             startY: ev.clientY,
             startPx,
+            active: false,
+            axis: null,
+            label: "",
             lastDiff: null,
           };
+          return;
+        }
+
+        if (state.mode === "interact") {
+          return;
+        }
+        if (isEditableFormControl(target) && !ev.shiftKey) {
           return;
         }
 
         if (state.mode === "marquee") {
           ev.preventDefault();
           ev.stopPropagation();
+          beginDragSelectLock();
           state.marquee = {
             x1: ev.clientX,
             y1: ev.clientY,
@@ -3080,6 +3617,7 @@
           ) {
             ev.preventDefault();
             ev.stopPropagation();
+            beginDragSelectLock();
             const parent = child.parentElement;
             if (!originalParentOrder.has(parent)) {
               originalParentOrder.set(parent, Array.from(parent.children));
@@ -3105,22 +3643,17 @@
       "pointerup",
       function (ev) {
         if (state.altScrub) {
-          const scrub = state.altScrub;
-          state.altScrub = null;
-          if (els) {
-            els.scrubPill.style.display = "none";
-          }
-          if (scrub.lastDiff) {
-            emitTokenTweakPacket(scrub.el, [scrub.lastDiff]);
-          }
           ev.preventDefault();
           ev.stopPropagation();
+          finishAltScrub(ev, true);
           return;
         }
 
         if (state.marquee) {
           const region = state.marquee;
           state.marquee = null;
+          endDragSelectLock();
+          state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
           if (
             Math.abs(region.x2 - region.x1) >= 6 &&
             Math.abs(region.y2 - region.y1) >= 6
@@ -3137,7 +3670,7 @@
                 title: "Marquee Region Selection",
                 subtitle:
                   Math.round(Math.abs(region.x2 - region.x1)) +
-                  "×" +
+                  "\u00d7" +
                   Math.round(Math.abs(region.y2 - region.y1)) +
                   "px",
               },
@@ -3151,6 +3684,11 @@
         if (state.reorderDrag) {
           const drag = state.reorderDrag;
           state.reorderDrag = null;
+          endDragSelectLock();
+          state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
+          if (els && !state.pendingCapture) {
+            els.selectBox.style.display = "none";
+          }
           const afterOrder = Array.from(drag.parent.children).map(
             buildElementLabel,
           );
@@ -3209,11 +3747,61 @@
     );
 
     window.addEventListener(
+      "pointercancel",
+      function (ev) {
+        if (state.altScrub) {
+          finishAltScrub(ev, false);
+        }
+        if (state.marquee) {
+          state.marquee = null;
+          if (els) {
+            els.marqueeBox.style.display = "none";
+          }
+        }
+        if (state.reorderDrag) {
+          state.reorderDrag = null;
+        }
+        endDragSelectLock();
+      },
+      true,
+    );
+
+    window.addEventListener(
       "click",
       function (ev) {
         if (eventHitsHud(ev)) {
           return;
         }
+        if (state.suppressClickUntil && Date.now() < state.suppressClickUntil) {
+          state.suppressClickUntil = 0;
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
+        state.suppressClickUntil = 0;
+
+        if (ev.altKey) {
+          const altTarget = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+          if (altTarget) {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openClickAnnotation(altTarget);
+          }
+          return;
+        }
+
+        if (state.mode === "interact") {
+          return;
+        }
+
+        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+        if (target && isEditableFormControl(target) && !ev.shiftKey) {
+          if (isPopoverOpen()) {
+            closePopover();
+          }
+          return;
+        }
+
         if (
           state.mode === "text" ||
           state.mode === "marquee" ||
@@ -3225,7 +3813,6 @@
           }
           return;
         }
-        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
         if (!target) {
           return;
         }
@@ -3256,15 +3843,7 @@
           return;
         }
 
-        state.selectedEl = target;
-        const syncMeta = resolveElementSync(target);
-        openNotePopover(target.getBoundingClientRect(), {
-          type: "click",
-          targetEl: target,
-          title: (syncMeta && syncMeta.sourceFile) || buildElementPath(target),
-          subtitle:
-            (syncMeta && syncMeta.reactComponents) || buildElementLabel(target),
-        });
+        openClickAnnotation(target);
       },
       true,
     );
@@ -3273,16 +3852,16 @@
       "keydown",
       function (ev) {
         if (ev.key === "Escape") {
-          closePopover();
+          if (isPopoverOpen()) {
+            closePopover();
+            return;
+          }
+          if (state.mode !== "interact") {
+            setCanvasMode("interact");
+          }
           return;
         }
-        const activeTag =
-          document.activeElement && document.activeElement.tagName;
-        if (
-          eventHitsHud(ev) ||
-          activeTag === "INPUT" ||
-          activeTag === "TEXTAREA"
-        ) {
+        if (eventHitsHud(ev) || isTypingContext(document.activeElement)) {
           return;
         }
         if (ev.code === "Space" && ev.shiftKey) {
@@ -3293,10 +3872,20 @@
       true,
     );
 
+    window.addEventListener(
+      "keyup",
+      function (ev) {
+        if (ev.key === "Alt" && state.mode === "interact" && !state.altScrub) {
+          state.hoveredEl = null;
+          updateHoverOverlay(null);
+        }
+      },
+      true,
+    );
+
     window.addEventListener("popstate", renderHud);
     window.addEventListener("hashchange", renderHud);
   }
-
   function mountHud() {
     if (hostEl && hostEl.isConnected) {
       renderHud();
@@ -3408,10 +3997,18 @@
     modeBar.className = "mode-bar";
     const brand = document.createElement("span");
     brand.className = "brand";
-    brand.textContent = "Canvas";
+    brand.textContent = "CANVAS";
     modeBar.appendChild(brand);
 
+    const livePill = document.createElement("span");
+    livePill.className = "live-pill";
+    livePill.setAttribute("data-state", "idle");
+    livePill.textContent = LIVE_STATUS_LABELS.idle;
+    livePill.hidden = true;
+    modeBar.appendChild(livePill);
+
     const modes = [
+      { id: "interact", label: "Interact" },
       { id: "click", label: "Annotate" },
       { id: "text", label: "Text" },
       { id: "marquee", label: "Marquee" },
@@ -3427,9 +4024,11 @@
       b.textContent = m.label;
       b.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        state.mode = m.id;
-        closePopover();
-        renderHud();
+        if (m.id !== "interact" && state.mode === m.id) {
+          setCanvasMode("interact");
+        } else {
+          setCanvasMode(m.id);
+        }
       });
       modeBar.appendChild(b);
     }
@@ -3448,6 +4047,17 @@
     });
     modeBar.appendChild(freezeBtn);
 
+    const undoBtn = document.createElement("button");
+    undoBtn.type = "button";
+    undoBtn.className = "btn undo-btn";
+    undoBtn.textContent = "Undo";
+    undoBtn.title = "Revert the last live source edit";
+    undoBtn.hidden = true;
+    undoBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      requestLiveUndo();
+    });
+    modeBar.appendChild(undoBtn);
     dock.appendChild(protoBar);
     dock.appendChild(modeBar);
 
@@ -3481,6 +4091,8 @@
       protoBar,
       modeBar,
       freezeBtn,
+      livePill,
+      undoBtn,
     };
 
     renderHud();
@@ -3496,6 +4108,7 @@
   const controller = {
     mounted: true,
     updateConfig: function (nextCfg) {
+      const previousLiveEdit = Boolean(state.config.liveEdit);
       const normalized = normalizeConfig(nextCfg);
       state.config = {
         ...state.config,
@@ -3508,8 +4121,16 @@
             ? normalized.protoRoutes
             : state.config.protoRoutes,
       };
+      if (
+        !nextCfg ||
+        typeof nextCfg !== "object" ||
+        !Object.prototype.hasOwnProperty.call(nextCfg, "liveEdit")
+      ) {
+        state.config.liveEdit = previousLiveEdit;
+      }
       state.tokens = null;
       mountHud();
+      renderLiveStatus();
       return controller.getState();
     },
     getState: function () {
@@ -3523,13 +4144,53 @@
         activeProto: state.activeProto,
         emittedCount: state.emittedCount,
         lastEvent: state.lastEvent,
+        liveEdit: Boolean(state.config.liveEdit),
+        live: getLiveSnapshot(),
+        popoverOpen: isPopoverOpen(),
+        hoverTarget: state.hoveredEl ? buildElementPath(state.hoveredEl) : null,
+        selectedPath: state.selectedEl
+          ? buildElementPath(state.selectedEl)
+          : null,
+        altScrubActive: Boolean(state.altScrub && state.altScrub.active),
+        altScrubPending: Boolean(state.altScrub),
+        lastScrubPill: state.lastScrubPill,
       };
     },
     setMode: function (mode) {
-      state.mode = String(mode);
-      renderHud();
-      return state.mode;
+      return setCanvasMode(mode);
     },
+    setLiveStatus: function (status) {
+      return setLiveStatus(status);
+    },
+    onLiveApplied: function (info) {
+      return onLiveApplied(info);
+    },
+    requestUndo: function () {
+      return requestLiveUndo();
+    },
+    getHudButtonRect: getHudButtonRect,
+    scrubRowsFor: function (target) {
+      const el =
+        typeof target === "string" ? document.querySelector(target) : target;
+      if (!el || el.nodeType !== 1) {
+        return [];
+      }
+      return buildScrubRows(el).map(function (row) {
+        return row.prop;
+      });
+    },
+    isEditableFormControl: function (target) {
+      const el =
+        typeof target === "string" ? document.querySelector(target) : target;
+      return isEditableFormControl(el);
+    },
+    selectAuthoringReactFrame: function (framesOrStack) {
+      const frames = Array.isArray(framesOrStack)
+        ? framesOrStack
+        : parseStackFrames(framesOrStack);
+      return selectAuthoringReactFrame(frames);
+    },
+    cleanSourcePath: cleanSourcePath,
     harvestTokens: function () {
       return harvestTokens(true);
     },

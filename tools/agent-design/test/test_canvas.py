@@ -466,6 +466,15 @@ primitives:
         self.assertTrue(dom_check["exists"])
         self.assertEqual(dom_check["ignoreAttr"], "true")
         self.assertTrue(dom_check["shadowRootIsNull"])
+        # The HUD mounts in non-intercepting Interact mode; capture modes are opt-in.
+        self.assertEqual(dom_check["state"]["mode"], "interact")
+        self.assertFalse(dom_check["state"]["popoverOpen"])
+        client.request(
+            {
+                "action": "evaluate",
+                "script": "window.__AGENT_DO_CANVAS__.setMode('click')",
+            }
+        )
 
         # Verify dom_line_math.js completely ignores the mounted HUD
         line_math_source = (TOOL / "dom_line_math.js").read_text(encoding="utf-8")
@@ -1050,6 +1059,643 @@ primitives:
         self.assertEqual(
             res["indexedPos"]["formatted"], "src/features/Diffuser.tsx:10:5"
         )
+
+    # ------------------------------------------------------------------
+    # mn-a7dcfa: Interact default, native form passthrough, intentional
+    # Alt gestures, context-aware dropdowns, Next.js frames, live HUD.
+    # ------------------------------------------------------------------
+
+    PROBE_FIXTURE_JS = """(() => {
+        const old = document.getElementById('probe-zone');
+        if (old) old.remove();
+        const zone = document.createElement('section');
+        zone.id = 'probe-zone';
+        zone.style.cssText = 'position:fixed;top:8px;right:8px;width:340px;margin:0;background:#fff;z-index:5';
+        zone.innerHTML = [
+          '<label id="probe-label" for="probe-email">Email</label>',
+          '<input id="probe-email" type="email" style="display:block;width:260px;height:30px">',
+          '<input id="probe-submit" type="submit" value="Go">',
+          '<select id="probe-select"><option>One</option><option>Two</option></select>',
+          '<div id="probe-editable" contenteditable="true">Editable</div>',
+          '<div id="pad-wrap" style="display:inline-block;padding:8px;border:1px solid #cbd5e1"><span id="pad-inner">Single child</span></div>',
+          '<table id="probe-table"><thead><tr><th id="probe-th">Name</th></tr></thead>',
+          '<tbody><tr><td id="probe-td"><span>Alpha</span></td></tr></tbody></table>',
+          '<div id="probe-grid" style="display:grid"><div id="one-child-flex" style="display:flex"><span>only</span></div></div>'
+        ].join('');
+        document.querySelector('main').appendChild(zone);
+        window.__ctaClicks = 0;
+        document.getElementById('hero-cta').addEventListener('click', () => { window.__ctaClicks += 1; });
+        return true;
+    })()"""
+
+    POINTER_HELPERS_JS = """
+        const fire = (type, x, y, extra) => window.dispatchEvent(new PointerEvent(type, Object.assign({
+          bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y
+        }, extra || {})));
+        const clickAt = (x, y, extra) => {
+          const el = document.elementFromPoint(x, y) || document.body;
+          el.dispatchEvent(new MouseEvent('click', Object.assign({
+            bubbles: true, cancelable: true, button: 0, clientX: x, clientY: y
+          }, extra || {})));
+        };
+        const centerOf = (sel) => {
+          const r = document.querySelector(sel).getBoundingClientRect();
+          return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+        };
+        const api = window.__AGENT_DO_CANVAS__;
+    """
+
+    def _client(self) -> BrowseDaemonClient:
+        return BrowseDaemonClient(self.session)
+
+    def _eval(self, script: str):
+        return self._client().request({"action": "evaluate", "script": script})[
+            "result"
+        ]
+
+    def _ensure_canvas(self, route: str = "/proto-1") -> BrowseDaemonClient:
+        client = self._client()
+        mounted = False
+        if client.ping() is not None:
+            client.request(
+                {
+                    "action": "navigate",
+                    "url": f"{self.server.base_url}{route}",
+                    "waitUntil": "load",
+                }
+            )
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                state = client.request(
+                    {
+                        "action": "evaluate",
+                        "script": "window.__AGENT_DO_CANVAS__ ? window.__AGENT_DO_CANVAS__.getState() : null",
+                    }
+                )["result"]
+                if state and state.get("mounted"):
+                    mounted = True
+                    break
+                time.sleep(0.05)
+        if not mounted:
+            proc = subprocess.run(
+                [
+                    str(ROOT / "agent-do"),
+                    "design",
+                    "canvas",
+                    f"{self.server.base_url}{route}",
+                    "--session",
+                    self.session,
+                    "--design",
+                    str(self.design_md),
+                    "--json",
+                ],
+                cwd=self.project_dir,
+                env=self._canvas_env(),
+                text=True,
+                capture_output=True,
+                timeout=45,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self._eval(self.PROBE_FIXTURE_JS)
+        return client
+
+    def _real_click(self, x: int, y: int) -> None:
+        client = self._client()
+        client.request({"action": "mousemove", "x": x, "y": y})
+        client.request({"action": "mousedown", "button": "left"})
+        client.request({"action": "mouseup", "button": "left"})
+
+    def _center(self, selector: str) -> dict:
+        return self._eval(
+            f"""(() => {{
+                const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect();
+                return {{ x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }};
+            }})()"""
+        )
+
+    def _state(self) -> dict:
+        return self._eval("window.__AGENT_DO_CANVAS__.getState()")
+
+    def _payloads(self) -> list[dict]:
+        return [e.get("payload", {}) for e in read_jsonl(self.sink_path)]
+
+    def _wait_for_payload(self, predicate, timeout: float = 5.0) -> dict | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for pkt in reversed(self._payloads()):
+                if predicate(pkt):
+                    return pkt
+            time.sleep(0.05)
+        return None
+
+    def test_08_interact_is_default_and_passes_native_clicks_hover_and_typing(
+        self,
+    ) -> None:
+        client = self._ensure_canvas("/proto-1")
+        state = self._state()
+        self.assertEqual(state["mode"], "interact")
+        self.assertFalse(state["popoverOpen"])
+        self.assertEqual(state["live"]["pillVisible"], state["liveEdit"])
+        self.assertFalse(state["live"]["undoVisible"])
+        click_packets_before = len(
+            [p for p in self._payloads() if p.get("captureMode") == "click"]
+        )
+
+        # A real hardware click on a page button reaches the app, opens nothing.
+        cta = self._center("#hero-cta")
+        self._real_click(cta["x"], cta["y"])
+        self.assertEqual(self._eval("window.__ctaClicks"), 1)
+        self.assertFalse(self._state()["popoverOpen"])
+
+        # No hover box in Interact mode unless Alt is held.
+        copy = self._center("#hero-copy")
+        client.request({"action": "mousemove", "x": copy["x"], "y": copy["y"] + 1})
+        self.assertIsNone(self._state()["hoverTarget"])
+        hovered = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const c = centerOf('#hero-copy');
+                fire('pointermove', c.x, c.y, { altKey: true });
+                return api.getState().hoverTarget;
+            })()"""
+        )
+        self.assertEqual(hovered, "#hero-copy")
+
+        # Native typing into a real <input> works untouched.
+        email = self._center("#probe-email")
+        self._real_click(email["x"], email["y"])
+        client.request({"action": "inserttext", "text": "studio@example.test"})
+        typed = self._eval(
+            "({ value: document.getElementById('probe-email').value, active: document.activeElement.id })"
+        )
+        self.assertEqual(typed["value"], "studio@example.test")
+        self.assertEqual(typed["active"], "probe-email")
+        self.assertFalse(self._state()["popoverOpen"])
+        click_packets_after = len(
+            [p for p in self._payloads() if p.get("captureMode") == "click"]
+        )
+        self.assertEqual(click_packets_after, click_packets_before)
+
+    def test_09_annotate_mode_never_hijacks_form_controls_and_escape_returns_to_interact(
+        self,
+    ) -> None:
+        client = self._ensure_canvas("/proto-1")
+        controls = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                return {
+                  email: api.isEditableFormControl('#probe-email'),
+                  select: api.isEditableFormControl('#probe-select'),
+                  label: api.isEditableFormControl('#probe-label'),
+                  editable: api.isEditableFormControl('#probe-editable'),
+                  submit: api.isEditableFormControl('#probe-submit'),
+                  button: api.isEditableFormControl('#hero-cta'),
+                  paragraph: api.isEditableFormControl('#hero-copy')
+                };
+            })()"""
+        )
+        self.assertEqual(
+            controls,
+            {
+                "email": True,
+                "select": True,
+                "label": True,
+                "editable": True,
+                "submit": False,
+                "button": False,
+                "paragraph": False,
+            },
+        )
+
+        # Mode buttons inside the closed shadow root: click Annotate, then click it again to toggle back.
+        annotate_btn = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('click')")
+        self.assertIsNotNone(annotate_btn)
+        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
+        self.assertEqual(self._state()["mode"], "click")
+        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
+        self.assertEqual(self._state()["mode"], "interact")
+        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
+        self.assertEqual(self._state()["mode"], "click")
+
+        # Annotate a paragraph, then click into the input: popover closes, typing passes through.
+        copy = self._center("#hero-copy")
+        self._real_click(copy["x"], copy["y"])
+        self.assertTrue(self._state()["popoverOpen"])
+        email = self._center("#probe-email")
+        self._real_click(email["x"], email["y"])
+        self.assertFalse(self._state()["popoverOpen"])
+        client.request({"action": "inserttext", "text": "typed in annotate"})
+        typed = self._eval(
+            "({ value: document.getElementById('probe-email').value, active: document.activeElement.id, mode: window.__AGENT_DO_CANVAS__.getState().mode })"
+        )
+        self.assertEqual(typed["value"], "typed in annotate")
+        self.assertEqual(typed["active"], "probe-email")
+        self.assertEqual(typed["mode"], "click")
+
+        # Shift+Space must not freeze animations while a <select> is focused.
+        self._eval("document.getElementById('probe-select').focus(); true")
+        client.request({"action": "press", "key": "Shift+Space"})
+        self.assertFalse(self._state()["frozen"])
+
+        # Escape closes the open popover first, then returns to Interact.
+        self._real_click(copy["x"], copy["y"])
+        self.assertTrue(self._state()["popoverOpen"])
+        client.request({"action": "press", "key": "Escape"})
+        state = self._state()
+        self.assertFalse(state["popoverOpen"])
+        self.assertEqual(state["mode"], "click")
+        client.request({"action": "press", "key": "Escape"})
+        self.assertEqual(self._state()["mode"], "interact")
+
+    def test_10_alt_click_annotates_an_input_even_in_interact_mode(self) -> None:
+        client = self._ensure_canvas("/proto-1")
+        self.assertEqual(self._state()["mode"], "interact")
+        opened = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const c = centerOf('#probe-email');
+                fire('pointerdown', c.x, c.y, { altKey: true });
+                fire('pointerup', c.x, c.y, { altKey: true });
+                clickAt(c.x, c.y, { altKey: true });
+                const s = api.getState();
+                return { popoverOpen: s.popoverOpen, selectedPath: s.selectedPath, mode: s.mode };
+            })()"""
+        )
+        self.assertTrue(opened["popoverOpen"])
+        self.assertEqual(opened["selectedPath"], "#probe-email")
+        self.assertEqual(opened["mode"], "interact")
+        time.sleep(0.1)
+        focus = self._eval(
+            "({ active: document.activeElement ? document.activeElement.tagName : null, value: document.getElementById('probe-email').value })"
+        )
+        self.assertEqual(focus["active"], "AGENT-DO-CANVAS")
+        self.assertEqual(focus["value"], "")
+
+        client.request({"action": "inserttext", "text": "Label the email field"})
+        client.request({"action": "press", "key": "Enter"})
+        pkt = self._wait_for_payload(
+            lambda p: p.get("captureMode") == "click"
+            and p.get("comment") == "Label the email field"
+        )
+        self.assertIsNotNone(pkt, "Alt+Click input annotation never reached the sink")
+        self.assertTrue(pkt["element"].startswith("input#probe-email"))
+        self.assertEqual(pkt["elementPath"], "#probe-email")
+        self.assertFalse(self._state()["popoverOpen"])
+
+    def test_11_alt_drag_deadzone_gap_vs_padding_axis_lock_and_no_trailing_popover(
+        self,
+    ) -> None:
+        self._ensure_canvas("/proto-1")
+
+        # Under 6px is not a drag: nothing scrubs, and release is a short Alt+Click annotation.
+        deadzone = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const c = centerOf('#feat-b');
+                fire('pointerdown', c.x, c.y, { altKey: true });
+                fire('pointermove', c.x + 4, c.y + 2, { altKey: true });
+                const mid = api.getState();
+                const gapMid = getComputedStyle(document.getElementById('feature-list')).gap;
+                fire('pointerup', c.x + 4, c.y + 2, { altKey: true });
+                const after = api.getState();
+                return {
+                  pendingMid: mid.altScrubPending, activeMid: mid.altScrubActive, gapMid,
+                  popoverOpen: after.popoverOpen, selectedPath: after.selectedPath
+                };
+            })()"""
+        )
+        self.assertTrue(deadzone["pendingMid"])
+        self.assertFalse(deadzone["activeMid"])
+        self.assertEqual(deadzone["gapMid"], "16px")
+        self.assertTrue(deadzone["popoverOpen"])
+        self.assertEqual(deadzone["selectedPath"], "#feat-b")
+        self._client().request({"action": "press", "key": "Escape"})
+        self.assertFalse(self._state()["popoverOpen"])
+
+        # Text leaf inside a multi-child flex row -> scrubs the row gap; trailing click never annotates.
+        gap = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const c = centerOf('#feat-b');
+                fire('pointerdown', c.x, c.y, { altKey: true });
+                fire('pointermove', c.x + 15, c.y + 3, { altKey: true });
+                const during = {
+                  userSelect: document.documentElement.style.userSelect,
+                  active: api.getState().altScrubActive,
+                  pill: api.getState().lastScrubPill
+                };
+                fire('pointerup', c.x + 15, c.y + 3, { altKey: true });
+                clickAt(c.x + 15, c.y + 3, { altKey: true });
+                const s = api.getState();
+                return {
+                  during,
+                  userSelectAfter: document.documentElement.style.userSelect,
+                  gap: getComputedStyle(document.getElementById('feature-list')).gap,
+                  popoverOpen: s.popoverOpen
+                };
+            })()"""
+        )
+        self.assertEqual(gap["during"]["userSelect"], "none")
+        self.assertTrue(gap["during"]["active"])
+        self.assertEqual(
+            gap["during"]["pill"], "<section> gap: var(--space-md) -> var(--space-xl)"
+        )
+        self.assertEqual(gap["userSelectAfter"], "")
+        self.assertEqual(gap["gap"], "32px")
+        self.assertFalse(gap["popoverOpen"])
+        gap_pkt = self._wait_for_payload(
+            lambda p: p.get("kind") == "token_tweak"
+            and p.get("elementPath") == "#feature-list"
+        )
+        self.assertIsNotNone(gap_pkt)
+        self.assertEqual(gap_pkt["tokenDiff"][0]["property"], "gap")
+        self.assertEqual(gap_pkt["tokenDiff"][0]["to"], "var(--space-xl)")
+
+        # A 1-child element scrubs its own padding (8px + 9px -> snaps to --space-md 16px).
+        pad = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const r = document.getElementById('pad-wrap').getBoundingClientRect();
+                const x = Math.round(r.left + 3), y = Math.round(r.top + 3);
+                fire('pointerdown', x, y, { altKey: true });
+                fire('pointermove', x + 9, y, { altKey: true });
+                fire('pointerup', x + 9, y, { altKey: true });
+                clickAt(x + 9, y, { altKey: true });
+                return {
+                  padding: getComputedStyle(document.getElementById('pad-wrap')).paddingTop,
+                  popoverOpen: api.getState().popoverOpen,
+                  pill: api.getState().lastScrubPill
+                };
+            })()"""
+        )
+        self.assertEqual(pad["padding"], "16px")
+        self.assertFalse(pad["popoverOpen"])
+        self.assertTrue(pad["pill"].startswith("<div> padding: "))
+        pad_pkt = self._wait_for_payload(
+            lambda p: p.get("kind") == "token_tweak"
+            and p.get("elementPath") == "#pad-wrap"
+        )
+        self.assertIsNotNone(pad_pkt)
+        self.assertEqual(pad_pkt["tokenDiff"][0]["property"], "padding")
+        self.assertEqual(pad_pkt["tokenDiff"][0]["to"], "var(--space-md)")
+
+        # Axis lock: the first 6px+ move is vertical, so later horizontal travel is ignored.
+        axis = self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                const r = document.getElementById('pad-wrap').getBoundingClientRect();
+                const x = Math.round(r.left + 3), y = Math.round(r.top + 3);
+                fire('pointerdown', x, y, { altKey: true });
+                fire('pointermove', x + 1, y - 8, { altKey: true });
+                fire('pointermove', x + 30, y - 8, { altKey: true });
+                fire('pointerup', x + 30, y - 8, { altKey: true });
+                return getComputedStyle(document.getElementById('pad-wrap')).paddingTop;
+            })()"""
+        )
+        self.assertEqual(axis, "24px")
+
+    def test_12_context_aware_scrub_dropdowns_and_new_token_properties(self) -> None:
+        self._ensure_canvas("/proto-1")
+        rows = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                return {
+                  td: api.scrubRowsFor('#probe-td'),
+                  th: api.scrubRowsFor('#probe-th'),
+                  actions: api.scrubRowsFor('#hero-actions'),
+                  oneChildFlex: api.scrubRowsFor('#one-child-flex'),
+                  copy: api.scrubRowsFor('#hero-copy'),
+                  padWrap: api.scrubRowsFor('#pad-wrap')
+                };
+            })()"""
+        )
+        self.assertNotIn("gap", rows["td"])
+        self.assertNotIn("align-items", rows["td"])
+        self.assertNotIn("justify-content", rows["td"])
+        for prop in ("padding", "background-color", "white-space", "min-width"):
+            self.assertIn(prop, rows["td"])
+        self.assertIn("white-space", rows["th"])
+        self.assertIn("min-width", rows["th"])
+        for prop in ("gap", "align-items", "justify-content", "background-color"):
+            self.assertIn(prop, rows["actions"])
+        self.assertNotIn("gap", rows["oneChildFlex"])
+        self.assertIn("align-items", rows["oneChildFlex"])
+        self.assertIn("white-space", rows["oneChildFlex"])
+        self.assertNotIn("gap", rows["copy"])
+        self.assertNotIn("align-items", rows["copy"])
+        self.assertNotIn("gap", rows["padWrap"])
+        self.assertNotIn("white-space", rows["padWrap"])
+
+        snaps = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                const ws = api.scrubProperty('#probe-td', 'white-space', 'nowrap', { emit: false });
+                const mw = api.scrubProperty('#probe-td', 'min-width', 'max-content', { emit: false });
+                const mwTok = api.scrubProperty('#probe-th', 'min-width', '--space-lg', { emit: false });
+                const mwZero = api.scrubProperty('#probe-th', 'min-width', '0', { emit: false });
+                const bg = api.scrubProperty('#probe-td', 'background-color', '#0f766e', { emit: false });
+                return {
+                  ws, mw, mwTok, mwZero, bg,
+                  tdWhiteSpace: getComputedStyle(document.getElementById('probe-td')).whiteSpace
+                };
+            })()"""
+        )
+        self.assertEqual(snaps["ws"]["to"], "nowrap")
+        self.assertEqual(snaps["ws"]["tailwind"], "whitespace-nowrap")
+        self.assertEqual(snaps["tdWhiteSpace"], "nowrap")
+        self.assertEqual(snaps["mw"]["to"], "max-content")
+        self.assertEqual(snaps["mw"]["tailwind"], "min-w-max")
+        self.assertEqual(snaps["mwTok"]["to"], "var(--space-lg)")
+        self.assertEqual(snaps["mwTok"]["tailwind"], "min-w-lg")
+        self.assertEqual(snaps["mwZero"]["to"], "0px")
+        self.assertEqual(snaps["mwZero"]["tailwind"], "min-w-0")
+        self.assertEqual(snaps["bg"]["to"], "var(--color-accent)")
+        self.assertEqual(snaps["bg"]["tailwind"], "bg-accent")
+
+    def test_13_nextjs_webpack_frames_skipped_and_bundler_layer_paths_stripped(
+        self,
+    ) -> None:
+        self._ensure_canvas("/proto-1")
+        seg = encode_vlq_segment([0, 0, 4, 2])
+        res = self._eval(
+            f"""(() => {{
+                const api = window.__AGENT_DO_CANVAS__;
+                const origin = 'http://localhost:3000';
+                const nextStack = [
+                  'Error: react-stack-top-frame',
+                  '    at jsxDEV (' + origin + '/_next/static/chunks/node_modules_react_jsx-dev-runtime.js:120:5)',
+                  '    at eval (' + origin + '/_next/static/chunks/webpack.js?v=1734:704:31)',
+                  '    at options.factory (' + origin + '/_next/static/chunks/webpack.js?v=1734:712:31)',
+                  '    at __webpack_require__ (' + origin + '/_next/static/chunks/webpack.js?v=1734:37:33)',
+                  '    at fn (' + origin + '/_next/static/chunks/main-app.js?v=1734:12:9)',
+                  '    at LoginActions (' + origin + '/_next/static/chunks/app/login/page.js:44:9)'
+                ].join('\\n');
+                const onlyRuntime = [
+                  'Error: react-stack-top-frame',
+                  '    at eval (' + origin + '/_next/static/chunks/webpack.js:704:31)',
+                  '    at __webpack_require__ (' + origin + '/_next/static/chunks/webpack.js:37:33)'
+                ].join('\\n');
+                const map = {{
+                  version: 3,
+                  sources: ['webpack://_N_E/(app-pages-browser)/./app/login/login-actions.tsx'],
+                  names: [],
+                  mappings: {json.dumps(seg)}
+                }};
+                return {{
+                  picked: api.selectAuthoringReactFrame(nextStack),
+                  onlyRuntime: api.selectAuthoringReactFrame(onlyRuntime),
+                  paths: [
+                    api.cleanSourcePath('(app-pages-browser)/./app/login/login-actions.tsx'),
+                    api.cleanSourcePath('webpack-internal:///(app-pages-browser)/./app/login/login-actions.tsx'),
+                    api.cleanSourcePath('webpack://_N_E/(rsc)/(app-pages-browser)/././app/login/login-actions.tsx'),
+                    api.cleanSourcePath('./src/components/Hero.tsx')
+                  ],
+                  mapped: api.decodeSourceMapPosition(map, 1, 1)
+                }};
+            }})()"""
+        )
+        self.assertIsNotNone(res["picked"])
+        self.assertEqual(res["picked"]["fnName"], "LoginActions")
+        self.assertIn("/_next/static/chunks/app/login/page.js", res["picked"]["url"])
+        self.assertIsNone(res["onlyRuntime"])
+        self.assertEqual(
+            res["paths"],
+            [
+                "app/login/login-actions.tsx",
+                "app/login/login-actions.tsx",
+                "app/login/login-actions.tsx",
+                "src/components/Hero.tsx",
+            ],
+        )
+        self.assertEqual(res["mapped"]["formatted"], "app/login/login-actions.tsx:5:3")
+
+    def test_14_live_status_pill_on_live_applied_and_undo_emits_undo_edit(
+        self,
+    ) -> None:
+        self._ensure_canvas("/proto-1")
+        enabled = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.updateConfig({ liveEdit: true });
+                return api.getState();
+            })()"""
+        )
+        self.assertTrue(enabled["liveEdit"])
+        self.assertTrue(enabled["live"]["pillVisible"])
+        self.assertEqual(enabled["live"]["label"], "LIVE")
+        self.assertFalse(enabled["live"]["undoVisible"])
+        self.assertIsNone(self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('undo')"))
+
+        applying = self._eval(
+            "window.__AGENT_DO_CANVAS__.setLiveStatus({ state: 'applying', message: 'Editing app/page.tsx...' })"
+        )
+        self.assertEqual(applying["state"], "applying")
+        self.assertEqual(applying["label"], "Editing\u2026")
+        self.assertEqual(applying["message"], "Editing app/page.tsx...")
+
+        applied = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.scrubProperty('#hero-actions', 'gap', '--space-lg', { emit: false });
+                api.scrubProperty('#feat-a', 'padding', '--space-lg', { emit: false });
+                const before = document.querySelector('style[data-agent-do-tweaks]').textContent;
+                const snap = api.onLiveApplied({
+                  file: 'app/page.tsx',
+                  summary: 'Widen hero action gap',
+                  clearSelector: '#hero-actions',
+                  canUndo: true
+                });
+                const after = document.querySelector('style[data-agent-do-tweaks]').textContent;
+                return { before, after, snap };
+            })()"""
+        )
+        self.assertIn("#hero-actions", applied["before"])
+        self.assertNotIn("#hero-actions", applied["after"])
+        self.assertIn("#feat-a", applied["after"])
+        self.assertEqual(applied["snap"]["state"], "saved")
+        self.assertEqual(applied["snap"]["label"], "Saved \u2713")
+        self.assertEqual(applied["snap"]["message"], "app/page.tsx: Widen hero action gap")
+        self.assertEqual(applied["snap"]["clearedRules"], 1)
+        self.assertTrue(applied["snap"]["canUndo"])
+        self.assertTrue(applied["snap"]["undoVisible"])
+
+        errored = self._eval(
+            "window.__AGENT_DO_CANVAS__.setLiveStatus({ state: 'error', message: 'No source file resolved' })"
+        )
+        self.assertEqual(errored["label"], "Error")
+        self.assertTrue(errored["undoVisible"])
+
+        # Real hardware click on the Undo button inside the closed shadow root emits undo_edit.
+        undo_rect = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('undo')")
+        self.assertIsNotNone(undo_rect)
+        marker = len(self._payloads())
+        self._real_click(undo_rect["cx"], undo_rect["cy"])
+        deadline = time.monotonic() + 5.0
+        undo_pkts: list[dict] = []
+        while time.monotonic() < deadline:
+            undo_pkts = [
+                p for p in self._payloads()[marker:] if p.get("kind") == "undo_edit"
+            ]
+            if undo_pkts:
+                break
+            time.sleep(0.05)
+        self.assertEqual(len(undo_pkts), 1, self._payloads()[marker:])
+        self.assertEqual(undo_pkts[0]["schema"], "agent-do.design.canvas.v2")
+        self.assertEqual(self._state()["live"]["state"], "applying")
+
+        reverted = self._eval(
+            """(() => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.setLiveStatus({ state: 'saved', message: 'Reverted app/page.tsx', canUndo: false });
+                const keep = api.updateConfig({});
+                const off = api.updateConfig({ liveEdit: false });
+                return { keep, off };
+            })()"""
+        )
+        self.assertTrue(reverted["keep"]["live"]["pillVisible"])
+        self.assertFalse(reverted["keep"]["live"]["undoVisible"])
+        self.assertFalse(reverted["off"]["live"]["pillVisible"])
+
+    def test_15_live_hud_methods_are_safe_before_mount(self) -> None:
+        self._ensure_canvas("/proto-1")
+        overlay_src = (TOOL / "inspect-overlay.js").read_text(encoding="utf-8").rstrip()
+        if overlay_src.endswith(";"):
+            overlay_src = overlay_src[:-1]
+        script = (
+            "(() => {\n"
+            "  const saved = window.__AGENT_DO_CANVAS__;\n"
+            "  delete window.__AGENT_DO_CANVAS__;\n"
+            "  Object.defineProperty(document, 'readyState', { get: () => 'loading', configurable: true });\n"
+            "  let out;\n"
+            "  try {\n"
+            "    const ctl = " + overlay_src + ";\n"
+            "    const status = ctl.setLiveStatus({ state: 'applying', message: 'pre-mount' });\n"
+            "    const applied = ctl.onLiveApplied({ file: 'app/page.tsx', summary: 'x', clearSelector: '#nope', canUndo: true });\n"
+            "    out = { mounted: ctl.getState().mounted, status, applied, undoRect: ctl.getHudButtonRect('undo') };\n"
+            "  } finally {\n"
+            "    delete document.readyState;\n"
+            "    Object.defineProperty(window, '__AGENT_DO_CANVAS__', { value: saved, configurable: true, enumerable: false, writable: false });\n"
+            "  }\n"
+            "  return out;\n"
+            "})()"
+        )
+        res = self._eval(script)
+        self.assertFalse(res["mounted"])
+        self.assertEqual(res["status"]["state"], "applying")
+        self.assertFalse(res["status"]["pillVisible"])
+        self.assertEqual(res["applied"]["state"], "saved")
+        self.assertTrue(res["applied"]["canUndo"])
+        self.assertEqual(res["applied"]["clearedRules"], 0)
+        self.assertIsNone(res["undoRect"])
+        # Drop the probe instance's listeners with a fresh navigation.
+        self._ensure_canvas("/proto-1")
+        self.assertEqual(self._state()["mode"], "interact")
 
 
 if __name__ == "__main__":
