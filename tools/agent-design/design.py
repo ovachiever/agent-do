@@ -142,7 +142,18 @@ def build_parser() -> argparse.ArgumentParser:
     canvas_cmd.add_argument(
         "--watch",
         action="store_true",
-        help="Stream forensic annotations and tokenDiff JSONL",
+        help="Stream forensic annotations and tokenDiff JSONL; live-edits source by default",
+    )
+    live_mode = canvas_cmd.add_mutually_exclusive_group()
+    live_mode.add_argument(
+        "--apply",
+        action="store_true",
+        help="Live-edit source files from canvas notes, token tweaks, and reorders (default with --watch)",
+    )
+    live_mode.add_argument(
+        "--passive",
+        action="store_true",
+        help="With --watch, only log canvas events; never write source files",
     )
     canvas_cmd.add_argument(
         "--cdp",

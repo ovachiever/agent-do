@@ -1,0 +1,566 @@
+"""Live hot-reload source editing for `design canvas --watch` plus the 150s vision role timeout."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import uuid
+
+TOOL = Path(__file__).resolve().parents[1]
+ROOT = TOOL.parents[1]
+sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(ROOT / "lib"))
+
+import design  # noqa: E402
+import design_canvas as dc  # noqa: E402
+
+HERO_TSX = """import React from "react";
+
+export function Hero() {
+  return (
+    <section className="hero">
+      <h1 className="text-xl">Acoustic Studio</h1>
+      <div className="gap-4 flex">
+        <a className="cta">Book</a>
+      </div>
+    </section>
+  );
+}
+"""
+
+TSCONFIG = """{
+  // JSONC comments and trailing commas are legal in tsconfig.json
+  "compilerOptions": {
+    "baseUrl": ".",
+    /* alias */
+    "paths": {
+      "@/*": ["./src/*"],
+    },
+  },
+}
+"""
+
+
+def _plan(search: str, replace: str, summary: str = "Tightened hero gap") -> dict:
+    return {"edits": [{"search": search, "replace": replace}], "summary": summary}
+
+
+class LiveProject:
+    """A throwaway project tree with DESIGN.md, tsconfig, and a few source files."""
+
+    def __init__(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="canvas-live-")
+        self.root = Path(self._tmp.name).resolve()
+        (self.root / "DESIGN.md").write_text(
+            "---\nspacing:\n  sm: 8px\n  lg: 24px\n---\n\n# Test system\n", encoding="utf-8"
+        )
+        (self.root / "tsconfig.json").write_text(TSCONFIG, encoding="utf-8")
+        self.hero = self.write("src/components/Hero.tsx", HERO_TSX)
+        self.write("src/components/Card/index.tsx", "export const Card = () => null;\n")
+        self.write("src/components/pricing-card.tsx", "export default function X() { return null; }\n")
+        self.write(
+            "src/widgets/misc.tsx",
+            "import React from 'react';\n\nexport function PlanBadge() {\n  return null;\n}\n",
+        )
+        self.write("app/login/page.tsx", "export default function Login() { return null; }\n")
+        self.write("node_modules/pkg/index.js", "module.exports = 1;\n")
+        self.write(".next/static/chunks/webpack.js", "/* runtime */\n")
+        self.write("dist/bundle.js", "/* built */\n")
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def cleanup(self) -> None:
+        self._tmp.cleanup()
+
+
+class RecordingSession:
+    """Builds a LiveEditSession that records HUD scripts, emitted lines, and patcher calls."""
+
+    def __init__(self, project: LiveProject, plans: list | None = None, patcher=None) -> None:
+        self.hud: list[str] = []
+        self.lines: list[tuple[str, bool]] = []
+        self.requests: list[dict] = []
+        queue = list(plans or [])
+
+        def _default_patcher(request: dict) -> dict:
+            self.requests.append(request)
+            if not queue:
+                raise AssertionError("patcher called more often than planned")
+            return queue.pop(0)
+
+        self.session = dc.LiveEditSession(
+            project_root=project.root,
+            cwd=project.root,
+            tokens={"--space-lg": "24px"},
+            patcher=patcher or _default_patcher,
+            browser_eval=self.hud.append,
+            emit=lambda line, err: self.lines.append((line, err)),
+        )
+
+    def hud_calls(self, method: str) -> list[dict]:
+        calls = []
+        for script in self.hud:
+            self_check = "window.__AGENT_DO_CANVAS__ && "
+            assert script.startswith(self_check), script
+            marker = "window.__AGENT_DO_CANVAS__." + method + "("
+            if marker in script:
+                calls.append(json.loads(script.split(marker, 1)[1].rsplit(");", 1)[0]))
+        return calls
+
+
+def tweak(prop: str, frm: str, to: str, *, element: str = "section.hero > div", source: str = "src/components/Hero.tsx:7:7") -> dict:
+    return {
+        "kind": "token_tweak",
+        "captureMode": "token_scrub",
+        "elementPath": element,
+        "sourceFile": source,
+        "reactComponents": "<App> <Hero>",
+        "tokenDiff": [{"property": prop, "from": frm, "to": to, "token": "--space-lg", "tailwind": "gap-6"}],
+    }
+
+
+class SourceResolutionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.project = LiveProject()
+
+    def tearDown(self) -> None:
+        self.project.cleanup()
+
+    def resolve(self, payload: dict):
+        return dc.resolve_target_source_file(payload, self.project.root, self.project.root)
+
+    def test_tsconfig_at_alias_primitive_resolution(self) -> None:
+        hit = self.resolve({"primitive": "import { Hero } from '@/components/Hero'"})
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.path, self.project.hero)
+        self.assertEqual(hit.tier, "primitive")
+        card = self.resolve({"primitive": {"import": 'import { Card } from "@/components/Card"'}})
+        self.assertEqual(card.path, self.project.root / "src/components/Card/index.tsx")
+        # Without tsconfig, `@/` still falls back to src/ then the project root.
+        (self.project.root / "tsconfig.json").unlink()
+        again = self.resolve({"primitive": "import { Hero } from '@/components/Hero'"})
+        self.assertEqual(again.path, self.project.hero)
+
+    def test_source_file_line_col_stripping_and_bundler_prefixes(self) -> None:
+        hit = self.resolve({"sourceFile": "src/components/Hero.tsx:42:9"})
+        self.assertEqual((hit.path, hit.line, hit.tier), (self.project.hero, 42, "sourceFile"))
+        nextjs = self.resolve({"sourceFile": "(app-pages-browser)/./app/login/page.tsx:3"})
+        self.assertEqual(nextjs.path, self.project.root / "app/login/page.tsx")
+        self.assertEqual(nextjs.line, 3)
+        self.assertEqual(dc.split_source_location("webpack-internal:///./src/a.tsx:5:2"), ("src/a.tsx", 5))
+        absolute = self.resolve({"sourceFile": str(self.project.hero) + ":7"})
+        self.assertEqual((absolute.path, absolute.line), (self.project.hero, 7))
+        marquee = self.resolve(
+            {"sourceFile": None, "elements": [{"sourceFile": None}, {"sourceFile": "components/Hero.tsx:6:1"}]}
+        )
+        self.assertEqual(marquee.path, self.project.hero, "src/ base must resolve elements[*].sourceFile")
+
+    def test_containment_and_build_output_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as outside:
+            stray = Path(outside) / "Stray.tsx"
+            stray.write_text("export {}\n", encoding="utf-8")
+            self.assertIsNone(self.resolve({"sourceFile": str(stray) + ":1:1"}))
+            rel_escape = os.path.relpath(stray, self.project.root)
+            self.assertIsNone(self.resolve({"sourceFile": rel_escape}))
+        for rejected in (
+            "node_modules/pkg/index.js:1",
+            ".next/static/chunks/webpack.js:10:2",
+            "dist/bundle.js",
+        ):
+            self.assertIsNone(self.resolve({"sourceFile": rejected}), rejected)
+        self.assertIsNone(self.resolve({"primitive": "import x from 'pkg'"}))
+
+    def test_component_and_route_fallbacks(self) -> None:
+        kebab = self.resolve({"reactComponents": "<App> <Layout> <PricingCard>"})
+        self.assertEqual(kebab.path, self.project.root / "src/components/pricing-card.tsx")
+        defined = self.resolve({"reactComponents": "<App> <PlanBadge>"})
+        self.assertEqual((defined.path.name, defined.line, defined.tier), ("misc.tsx", 3, "component-definition"))
+        route = self.resolve({"reactComponents": "<Unknown>", "pathname": "/login"})
+        self.assertEqual((route.path, route.tier), (self.project.root / "app/login/page.tsx", "route"))
+        self.assertIsNone(self.resolve({"pathname": "/nowhere"}))
+
+
+class LiveEditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.project = LiveProject()
+        os.chmod(self.project.hero, 0o640)
+        self.original = self.project.hero.read_bytes()
+
+    def tearDown(self) -> None:
+        self.project.cleanup()
+
+    def test_live_patch_on_disk_via_env_test_patcher(self) -> None:
+        plan_file = self.project.root / "plan.json"
+        plan_file.write_text(json.dumps(_plan('className="gap-4 flex"', 'className="gap-6 flex"')), encoding="utf-8")
+        rec = RecordingSession(self.project)
+        rec.session.patcher = dc._env_test_patcher(str(plan_file))
+        result = dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
+        self.assertEqual(result["ok"], True, result)
+        self.assertEqual(result["file"], "src/components/Hero.tsx")
+        text = self.project.hero.read_text(encoding="utf-8")
+        self.assertIn('className="gap-6 flex"', text)
+        self.assertNotIn('className="gap-4 flex"', text)
+        self.assertEqual(stat.S_IMODE(self.project.hero.stat().st_mode), 0o640)
+        self.assertEqual(len(rec.session.undo_stack), 1)
+        self.assertEqual(rec.lines, [("[live_edit] Updated src/components/Hero.tsx: Tightened hero gap", False)])
+        states = [c["state"] for c in rec.hud_calls("setLiveStatus")]
+        self.assertEqual(states, ["applying", "saved"])
+        self.assertEqual(rec.hud_calls("setLiveStatus")[0]["message"], "Editing src/components/Hero.tsx...")
+        applied = rec.hud_calls("onLiveApplied")
+        self.assertEqual(
+            applied,
+            [{"file": "src/components/Hero.tsx", "summary": "Tightened hero gap", "clearSelector": "section.hero > div", "canUndo": True}],
+        )
+        leftovers = [p.name for p in self.project.hero.parent.iterdir() if p.name.endswith(".agent-do-tmp")]
+        self.assertEqual(leftovers, [])
+
+    def test_prompt_carries_tokens_file_and_line(self) -> None:
+        rec = RecordingSession(self.project, [_plan('<a className="cta">Book</a>', '<a className="cta px-6">Book</a>')])
+        dc.apply_live_canvas_event(
+            {"kind": "annotation", "comment": "  pad the CTA  ", "sourceFile": "src/components/Hero.tsx:8:9", "elementPath": "a.cta"},
+            rec.session,
+        )
+        request = rec.requests[0]
+        self.assertEqual((request["file"], request["line"]), ("src/components/Hero.tsx", 8))
+        user = request["messages"][1]["content"]
+        self.assertIn("--space-lg: 24px", user)
+        self.assertIn("pad the CTA", user)
+        self.assertIn("near line 8", user)
+        self.assertIn(HERO_TSX, user)
+
+    def test_verbatim_match_picks_occurrence_nearest_line(self) -> None:
+        dup = "<p>x</p>\n<p>x</p>\n<p>x</p>\n"
+        self.assertEqual(dc.apply_search_replace(dup, [{"search": "<p>x</p>", "replace": "<p>y</p>"}], 3), "<p>x</p>\n<p>x</p>\n<p>y</p>\n")
+        self.assertEqual(dc.apply_search_replace(dup, [{"search": "<p>x</p>", "replace": "<p>y</p>"}], None), "<p>y</p>\n<p>x</p>\n<p>x</p>\n")
+        with self.assertRaises(dc.LiveEditError):
+            dc.apply_search_replace(dup, [{"search": "<p>z</p>", "replace": "q"}], 1)
+        with self.assertRaises(dc.LiveEditError):
+            dc.apply_search_replace(dup, [], 1)
+
+    def test_token_tweak_coalescing(self) -> None:
+        batch = [
+            tweak("gap", "16px", "20px"),
+            tweak("gap", "20px", "24px"),
+            {"kind": "proto_action", "proto_action": "branch"},
+            tweak("gap", "24px", "32px", element="h1.text-xl"),
+            tweak("padding", "0px", "8px"),
+        ]
+        merged = dc.coalesce_live_events(batch)
+        self.assertEqual(len(merged), 2)
+        first = merged[0]
+        self.assertEqual(first["coalesced"], 3)
+        by_prop = {d["property"]: d for d in first["tokenDiff"]}
+        self.assertEqual((by_prop["gap"]["from"], by_prop["gap"]["to"]), ("16px", "24px"))
+        self.assertEqual((by_prop["padding"]["from"], by_prop["padding"]["to"]), ("0px", "8px"))
+        self.assertEqual(merged[1]["elementPath"], "h1.text-xl")
+        barrier = dc.coalesce_live_events([tweak("gap", "16px", "20px"), {"kind": "undo_edit"}, tweak("gap", "20px", "24px")])
+        self.assertEqual([p["kind"] for p in barrier], ["token_tweak", "undo_edit", "token_tweak"])
+
+        rec = RecordingSession(self.project, [_plan('className="gap-4 flex"', 'className="gap-6 flex"')])
+        results = dc.apply_live_canvas_batch(
+            [{"seq": i + 1, "payload": p} for i, p in enumerate(batch[:3])], rec.session
+        )
+        self.assertEqual(len(rec.requests), 1, "rapid tweaks on one element must cost one model call")
+        self.assertEqual([r["ok"] for r in results], [True])
+
+    def test_undo_restores_bytes_and_mode(self) -> None:
+        rec = RecordingSession(
+            self.project,
+            [
+                _plan('className="gap-4 flex"', 'className="gap-6 flex"'),
+                _plan('className="text-xl"', 'className="text-2xl"', "Bigger title"),
+            ],
+        )
+        os.chmod(self.project.hero, 0o751)
+        dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
+        after_first = self.project.hero.read_bytes()
+        dc.apply_live_canvas_event(
+            {"kind": "annotation", "comment": "bigger", "sourceFile": "src/components/Hero.tsx:6"}, rec.session
+        )
+        self.assertEqual(len(rec.session.undo_stack), 2)
+        undo1 = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual((undo1["ok"], undo1["canUndo"]), (True, True))
+        self.assertEqual(self.project.hero.read_bytes(), after_first)
+        undo2 = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual((undo2["ok"], undo2["canUndo"]), (True, False))
+        self.assertEqual(self.project.hero.read_bytes(), self.original)
+        self.assertEqual(stat.S_IMODE(self.project.hero.stat().st_mode), 0o751)
+        last_status = rec.hud_calls("setLiveStatus")[-1]
+        self.assertEqual(last_status, {"state": "saved", "message": "Reverted src/components/Hero.tsx", "canUndo": False})
+        self.assertIn(("[live_edit] Reverted src/components/Hero.tsx", False), rec.lines)
+        empty = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual(empty["ok"], False)
+        self.assertEqual(self.project.hero.read_bytes(), self.original)
+
+    def test_non_edit_packets_never_touch_files(self) -> None:
+        rec = RecordingSession(self.project, [])
+        before = self.project.hero.stat().st_mtime_ns
+        packets = [
+            {"kind": "proto_action", "proto_action": "lock", "sourceFile": "src/components/Hero.tsx"},
+            {"kind": "animation_freeze", "frozen": True, "sourceFile": "src/components/Hero.tsx"},
+            {"kind": "annotation", "comment": "   ", "sourceFile": "src/components/Hero.tsx"},
+            {"kind": "annotation", "sourceFile": "src/components/Hero.tsx"},
+            {"kind": "token_tweak", "tokenDiff": [], "sourceFile": "src/components/Hero.tsx"},
+            {"kind": "layout_reorder", "orderDiff": {"fromIndex": 1, "toIndex": 1}, "sourceFile": "src/components/Hero.tsx"},
+        ]
+        for packet in packets:
+            self.assertIsNone(dc.apply_live_canvas_event(packet, rec.session), packet)
+        self.assertEqual(dc.apply_live_canvas_batch([{"seq": 1, "payload": p} for p in packets], rec.session), [])
+        self.assertEqual(rec.requests, [])
+        self.assertEqual(rec.hud, [])
+        self.assertEqual(self.project.hero.read_bytes(), self.original)
+        self.assertEqual(self.project.hero.stat().st_mtime_ns, before)
+
+    def test_errors_never_raise_or_write(self) -> None:
+        def boom(_request: dict) -> dict:
+            raise RuntimeError("provider exploded")
+
+        cases = [
+            (tweak("gap", "16px", "24px"), boom, "provider exploded"),
+            (tweak("gap", "16px", "24px"), lambda _r: _plan("not in file", "x"), "not found verbatim"),
+            (tweak("gap", "16px", "24px"), lambda _r: "garbage", "JSON object"),
+            ({"kind": "annotation", "comment": "x", "sourceFile": "nope/Missing.tsx"}, boom, "could not resolve"),
+        ]
+        for packet, patcher, needle in cases:
+            rec = RecordingSession(self.project, patcher=patcher)
+            result = dc.apply_live_canvas_event(packet, rec.session)
+            self.assertEqual(result["ok"], False)
+            self.assertIn(needle, result["error"])
+            self.assertEqual(rec.hud_calls("setLiveStatus")[-1]["state"], "error")
+            self.assertTrue(rec.lines[-1][0].startswith("[live_edit] Error: "))
+            self.assertTrue(rec.lines[-1][1])
+            self.assertEqual(rec.session.undo_stack, [])
+            self.assertEqual(self.project.hero.read_bytes(), self.original)
+
+    def test_default_patcher_calls_code_role_with_schema(self) -> None:
+        import ai_router
+
+        captured: dict = {}
+
+        def fake_llm_call(role, messages, **kwargs):
+            captured.update(role=role, messages=messages, **kwargs)
+            text = json.dumps(_plan('className="gap-4 flex"', 'className="gap-6 flex"', "Gap to space-lg"))
+            return ai_router.LLMResponse(text=text, provider="anthropic", model="test", raw=None)
+
+        original = ai_router.llm_call
+        ai_router.llm_call = fake_llm_call
+        try:
+            rec = RecordingSession(self.project)
+            rec.session.patcher = None
+            rec.session.creds_hydrated = True
+            result = dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
+        finally:
+            ai_router.llm_call = original
+        self.assertEqual(result["ok"], True, result)
+        self.assertEqual(captured["role"], "code")
+        self.assertIs(captured["json_schema"], dc.LIVE_EDIT_SCHEMA)
+        self.assertNotIn("timeout_seconds", captured, "code role timeout must come from models.yaml")
+        self.assertIn('className="gap-6 flex"', self.project.hero.read_text(encoding="utf-8"))
+
+    def test_creds_hydration_skips_present_keys_and_never_openai(self) -> None:
+        keys = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+        saved = {k: os.environ.get(k) for k in keys}
+        asked: list[str] = []
+
+        def runner(key: str):
+            asked.append(key)
+            return subprocess.CompletedProcess([key], 0, stdout=f"secret-{key}\n", stderr="")
+
+        try:
+            for k in keys:
+                os.environ.pop(k, None)
+            os.environ["GOOGLE_API_KEY"] = "already-set"
+            hydrated = dc.hydrate_live_edit_credentials(runner)
+            self.assertEqual(asked, ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"])
+            self.assertEqual(hydrated, asked)
+            self.assertEqual(os.environ["GOOGLE_API_KEY"], "already-set")
+            self.assertEqual(os.environ["ANTHROPIC_API_KEY"], "secret-ANTHROPIC_API_KEY")
+            self.assertNotIn("OPENAI_API_KEY", os.environ)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+class RoleTimeoutAndCliTests(unittest.TestCase):
+    def test_vision_role_timeout_resolves_to_150s(self) -> None:
+        import ai_router
+
+        saved = os.environ.pop("AGENT_DO_MODELS_FILE", None)
+        try:
+            self.assertEqual(ai_router.role_timeout_seconds("vision"), 150.0)
+            self.assertEqual(ai_router.role_timeout_seconds("code"), 90.0)
+            self.assertEqual(ai_router.role_timeout_seconds("fast"), ai_router.DEFAULT_CLIENT_TIMEOUT_SECONDS)
+        finally:
+            if saved is not None:
+                os.environ["AGENT_DO_MODELS_FILE"] = saved
+
+    def test_apply_and_passive_flags(self) -> None:
+        parser = design.build_parser()
+        args = parser.parse_args(["canvas", "http://x", "--watch"])
+        self.assertEqual((args.watch, args.apply, args.passive), (True, False, False))
+        args = parser.parse_args(["canvas", "http://x", "--watch", "--passive"])
+        self.assertTrue(args.passive)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["canvas", "http://x", "--watch", "--apply", "--passive"])
+        self.assertEqual(design.main(["canvas", "http://127.0.0.1:9", "--apply"]), 2)
+
+
+class FakeBrowseDaemon:
+    """Minimal agent-browse daemon speaking the newline-JSON Unix-socket protocol."""
+
+    def __init__(self, session: str, drain_batches: list[list[dict]]) -> None:
+        self.session = session
+        self.path = Path(tempfile.gettempdir()) / f"agent-browser-{session}.sock"
+        self.batches = list(drain_batches)
+        self.requests: list[dict] = []
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(str(self.path))
+        self.sock.listen(16)
+        self._stop = False
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _reply(self, req: dict) -> dict:
+        action = req.get("action")
+        base = {"id": req.get("id"), "success": True}
+        if action == "ping":
+            return {**base, "session": self.session}
+        if action == "expose" and req.get("mode") == "drain":
+            events = self.batches.pop(0) if self.batches else []
+            return {**base, "data": {"events": events}}
+        if action == "expose":
+            return {**base, "data": {"lastSeq": 0}}
+        if action == "evaluate":
+            return {**base, "data": {"result": {"mounted": True, "shadowClosed": True}}}
+        if action in ("navigate", "url"):
+            return {**base, "data": {"url": req.get("url") or "http://fake.test/"}}
+        return {**base, "data": {}}
+
+    def _serve(self) -> None:
+        while not self._stop:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                buf = b""
+                while b"\n" not in buf:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                if not buf.strip():
+                    continue
+                req = json.loads(buf.split(b"\n", 1)[0])
+                self.requests.append(req)
+                conn.sendall((json.dumps(self._reply(req)) + "\n").encode("utf-8"))
+
+    def scripts(self) -> list[str]:
+        return [str(r.get("script") or "") for r in self.requests if r.get("action") in ("evaluate", "addinitscript")]
+
+    def hud_pushes(self) -> list[str]:
+        """Scripts the watcher sent to drive the HUD (not the overlay source itself)."""
+        return [s for s in self.scripts() if s.startswith("window.__AGENT_DO_CANVAS__ && typeof")]
+
+    def close(self) -> None:
+        self._stop = True
+        try:
+            self.sock.close()
+        finally:
+            self.path.unlink(missing_ok=True)
+
+
+class WatchLoopEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.project = LiveProject()
+        self.original = self.project.hero.read_bytes()
+        self.plan = self.project.root / "plan.json"
+        self.plan.write_text(json.dumps(_plan('className="gap-4 flex"', 'className="gap-6 flex"')), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.project.cleanup()
+
+    def _run(self, *extra: str) -> tuple[subprocess.CompletedProcess, FakeBrowseDaemon]:
+        session = "cvl-" + uuid.uuid4().hex[:8]
+        batches = [
+            [
+                {"seq": 1, "payload": tweak("gap", "16px", "20px")},
+                {"seq": 2, "payload": tweak("gap", "20px", "24px")},
+            ],
+            [{"seq": 3, "payload": {"kind": "proto_action", "proto_action": "lock"}}],
+        ]
+        daemon = FakeBrowseDaemon(session, batches)
+        env = os.environ.copy()
+        env.update(
+            {
+                "AGENT_BROWSER_HEADED": "0",
+                "AGENT_DO_CANVAS_SINK": str(self.project.root / "events.jsonl"),
+                dc.TEST_PATCHER_ENV: str(self.plan),
+            }
+        )
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOL / "design.py"),
+                    "canvas",
+                    "http://fake.test/",
+                    "--session",
+                    session,
+                    "--design",
+                    str(self.project.root / "DESIGN.md"),
+                    "--watch",
+                    "--json",
+                    *extra,
+                ],
+                cwd=self.project.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        finally:
+            daemon.close()
+        return proc, daemon
+
+    def test_watch_json_live_patches_source_and_keeps_jsonl_intact(self) -> None:
+        proc, daemon = self._run()
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        streamed = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([e["seq"] for e in streamed], [1, 2, 3])
+        self.assertIn('className="gap-6 flex"', self.project.hero.read_text(encoding="utf-8"))
+        self.assertIn("[live_edit] Updated src/components/Hero.tsx: Tightened hero gap", proc.stderr)
+        scripts = daemon.scripts()
+        self.assertTrue(any('"liveEdit":true' in s for s in scripts))
+        pushes = daemon.hud_pushes()
+        self.assertTrue(any("onLiveApplied(" in s for s in pushes))
+        self.assertTrue(any('"state":"applying"' in s for s in pushes))
+
+    def test_watch_passive_only_logs(self) -> None:
+        proc, daemon = self._run("--passive")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len([line for line in proc.stdout.splitlines() if line.strip()]), 3)
+        self.assertEqual(self.project.hero.read_bytes(), self.original)
+        self.assertNotIn("[live_edit]", proc.stderr)
+        scripts = daemon.scripts()
+        self.assertTrue(any('"liveEdit":false' in s for s in scripts))
+        self.assertEqual(daemon.hud_pushes(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

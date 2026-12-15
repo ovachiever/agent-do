@@ -42,7 +42,7 @@ agent-do design init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetyp
 agent-do design asset <svg|layers|photo> <query> [--out <dir>] [--design <path>] [--aspect <ratio>] [--plates <n>] [--pure-vector] [--from <dir>] [--json]
 
 # 3. canvas: Closed Shadow-DOM live canvas HUD, React 18/19 V3 SourceMap click-to-source, token-snapped drags
-agent-do design canvas <url> [--watch] [--cdp <port>] [--session <name>] [--design <path>] [--json]
+agent-do design canvas <url> [--watch] [--apply|--passive] [--cdp <port>] [--session <name>] [--design <path>] [--json]
 
 # 4. audit: <100ms offline AST check (--fast) or 3-pass rendered DOM physics + spatial vision audit
 agent-do design audit [<url>] [--fast <files...>] [--routes <csv>] [--bolder <selector>] [--design <path>] [--viewports <csv>] [--no-vision] [--json]
@@ -57,11 +57,22 @@ Frontend enforcement runs automatically across **Claude Code, Codex, Cursor, and
 3. **`PostToolUse` / `afterFileEdit`** (`hooks/claude/agent-do-design-check.py` + `agent-do-touch-ledger.py`): Records touched UI paths in `lib/touch_ledger.py` under `fcntl.flock` and runs `agent-do design audit --fast <file>` in under 100ms after every UI file write.
 4. **`Stop`** (`hooks/claude/agent-do-design-stop-gate.py`): Reads `touch_ledger.peek(session_key)`. When UI files were modified without a fresh clean audit receipt (`~/.agent-do/design/receipts/<session_key>.json` newer than `latest_ui_touch_mtime`), issues a single-bounce continuation (`stop_hook_active` / `loop_count` guarded) instructing the agent to run `agent-do design audit <live_url> --json` and fix any findings before stopping.
 
+## Live source editing
+
+`design canvas --watch` edits the running app's source by default; `--apply` states that explicitly and `--passive` turns it off so the watcher only logs. The overlay receives `liveEdit` in its config.
+
+- **What edits.** An annotation with a non-empty note, a `token_tweak`, or a `layout_reorder` whose index changed. `proto_action`, `animation_freeze`, and empty annotations never touch files, and the JSONL event stream is unchanged.
+- **Which file.** `resolve_target_source_file` tries, in order: the packet's `sourceFile` (or `elements[*].sourceFile`; `:line:col` and bundler prefixes such as `(app-pages-browser)/./` are stripped), the Code-Connect `primitive` import resolved through `tsconfig.json`/`jsconfig.json` `baseUrl` + `paths` (with `@/` falling back to `src/`), the innermost PascalCase component in `reactComponents`, then the route file for `pathname`. A hit must sit inside the project root, the working directory, or the git toplevel, and never under `node_modules/`, `.next/`, `dist/`, or a `webpack.js` runtime.
+- **How it edits.** One `ai_router.llm_call("code", ..., json_schema=LIVE_EDIT_SCHEMA)` returns verbatim `search`/`replace` pairs and a summary, using the `DESIGN.md` tokens. Each `search` must match exactly (the occurrence nearest the resolved line wins). The file is replaced atomically with its mode preserved, so Next.js and Vite Fast Refresh fire at once. Rapid tweaks to the same element in one drain batch merge into a single call. The `code` role carries a 90s timeout in `models.yaml`.
+- **Feedback and undo.** The watcher prints `[live_edit] Updated <file>: <summary>` (to stderr under `--json`) and drives the HUD through `setLiveStatus` and `onLiveApplied`. The HUD Undo button sends `undo_edit`, which restores the previous bytes and mode. Resolution, model, and match failures show an error status and leave the watch loop running.
+- **Credentials.** Missing `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, and `OPENROUTER_API_KEY` are filled from `agent-do creds get <KEY> --reveal` on the first edit; `OPENAI_API_KEY` is never exported implicitly.
+- **Test seam.** `AGENT_DO_CANVAS_TEST_PATCHER=<plan.json>` replaces the model with a fixed edit plan (one object, or a list consumed in order).
+
 ## Module Map
 
 - `design.py` / `agent-design`: CLI router for `init`, `asset`, `canvas`, and `audit`.
 - `design_init.py` + `design_spec.py` + `archetypes.json`: Canonical `DESIGN.md` specification parser, cycle-safe DTCG resolver, CSS Color 4 OKLCH WCAG 2.1 contrast engine, 14-rule contract linter, Tailwind v4 `@theme` compiler, and 50-archetype x 21-macrostructure dealer.
 - `design_asset.py`: Media-role multimodal vector/plate generator, RFC 2083 PNG RGBA inspector (`>= 99.9%` Layer 0 inpainting gate + tight `focal_bbox`), OKLab token-bound SVG optimizer, and Wikimedia Commons CC0/CC-BY importer.
-- `design_canvas.py` + `inspect-overlay.js`: Closed Shadow-DOM `<agent-do-canvas data-agent-do-ignore="true">` live canvas HUD injected via CSP-immune `agent-browse` CDP `addInitScript` + `exposeBinding`, 6-mode forensic JSONL capture, 4-tier React 18/19 Base64-VLQ V3 SourceMap resolver, and token-snapped Alt+drag CSS tweaks.
+- `design_canvas.py` + `inspect-overlay.js`: Closed Shadow-DOM `<agent-do-canvas data-agent-do-ignore="true">` live canvas HUD injected via CSP-immune `agent-browse` CDP `addInitScript` + `exposeBinding`, 6-mode forensic JSONL capture, 4-tier React 18/19 Base64-VLQ V3 SourceMap resolver, and token-snapped Alt+drag CSS tweaks. Under `--watch`, `design_canvas.py` also live-edits source (see "Live source editing" below).
 - `design_audit.py` + `audit-probe.js`: Sub-100ms `--fast` static checker + 3-pass live multi-viewport rendered DOM physics (29 template-cliche rules + 34 layout/typography/contrast/occlusion quality rules, `--bolder` focal hierarchy check) + per-route parallel chunked multimodal `box_2d` spatial vision join + atomic session receipt writer.
 - `design_browser.py` + `dom_line_math.js`: Bounded `agent-browse` readiness orchestration (`settle()`) and `Range.getClientRects()` word-box, orphan, clipping, alignment, and scrollport overflow geometry.
