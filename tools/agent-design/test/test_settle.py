@@ -196,6 +196,7 @@ class CliSkeletonTests(unittest.TestCase):
             self.assertNotIn(f"  {dead} ", help_text)
 
     def test_all_four_verbs_parse_contract_flags_and_dispatch(self) -> None:
+        parser = design.build_parser()
         invocations = [
             (
                 [
@@ -203,7 +204,7 @@ class CliSkeletonTests(unittest.TestCase):
                     "--explore",
                     "3",
                     "--archetype",
-                    "swiss-grid",
+                    "almanac",
                     "--lint",
                     "--dir",
                     ".",
@@ -256,16 +257,108 @@ class CliSkeletonTests(unittest.TestCase):
         ]
         for argv, expected_verb in invocations:
             with self.subTest(argv=argv):
-                stdout, stderr = io.StringIO(), io.StringIO()
-                with (
-                    contextlib.redirect_stdout(stdout),
-                    contextlib.redirect_stderr(stderr),
+                parsed = parser.parse_args(argv)
+                self.assertEqual(parsed.verb, expected_verb)
+
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            project = Path(tmpdir)
+            history_file = project / "history.json"
+            with patch.dict(
+                os.environ,
+                {"AGENT_DO_DESIGN_HISTORY": str(history_file)},
+                clear=False,
+            ):
+                # 1. init --explore 3 + --lint
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = design.main(
+                        ["init", "--explore", "3", "--dir", str(project), "--json"]
+                    )
+                self.assertEqual(code, 0, err.getvalue())
+                init_payload = json.loads(out.getvalue())
+                self.assertEqual(len(init_payload["prototypes"]), 3)
+                self.assertTrue((project / "DESIGN.md").is_file())
+                self.assertTrue((project / ".design" / "tokens.css").is_file())
+
+                # 2. audit --fast against a clean token-bound component
+                comp = project / "Hero.tsx"
+                comp.write_text(
+                    "export function Hero() {\n"
+                    "  return (\n"
+                    '    <section style={{ background: "var(--color-paper)", color: "var(--color-ink)" }}>\n'
+                    "      <h1>Precision Material Field</h1>\n"
+                    "    </section>\n"
+                    "  );\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = design.main(
+                        [
+                            "audit",
+                            "--fast",
+                            str(comp),
+                            "--design",
+                            str(project / "DESIGN.md"),
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(code, 0, err.getvalue())
+                audit_payload = json.loads(out.getvalue())
+                self.assertTrue(audit_payload["clean"])
+
+                # 3. asset svg dispatch (pure-vector mocked media_call)
+                svg_bytes = (
+                    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
+                    '<g id="bg"><rect width="120" height="120" fill="#111111"/></g>'
+                    '<g id="fg"><circle cx="60" cy="60" r="36" fill="#d95d39"/></g>'
+                    "</svg>"
+                )
+                with patch(
+                    "design_asset.media_call",
+                    return_value={"text": svg_bytes, "images": []},
                 ):
-                    code = design.main(argv)
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        code = design.main(
+                            [
+                                "asset",
+                                "svg",
+                                "calibration reticle",
+                                "--pure-vector",
+                                "--design",
+                                str(project / "DESIGN.md"),
+                                "--out",
+                                str(project / "public" / "mark"),
+                                "--json",
+                            ]
+                        )
+                self.assertEqual(code, 0, err.getvalue())
+                asset_payload = json.loads(out.getvalue())
+                self.assertEqual(asset_payload["kind"], "svg-layered")
+
+                # 4. canvas dispatch (fail-closed validation on missing scheme without Stage 2 stub)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = design.main(
+                        [
+                            "canvas",
+                            "not-a-valid-url",
+                            "--design",
+                            str(project / "DESIGN.md"),
+                            "--json",
+                        ]
+                    )
                 self.assertEqual(code, 2)
-                payload = json.loads(stderr.getvalue())
-                self.assertEqual(payload["verb"], expected_verb)
-                self.assertIn("Stage 2", payload["error"])
+                canvas_err = json.loads(err.getvalue())
+                self.assertEqual(canvas_err["verb"], "canvas")
+                self.assertNotIn("Stage 2", canvas_err["error"])
 
 
 class WaitCommandTests(unittest.TestCase):

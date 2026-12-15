@@ -237,11 +237,16 @@ def load_design_context(
     primitives: dict[str, Any] = {}
     yaml_docs: list[dict[str, Any]] = []
 
-    tokens_css = project_root / "tokens.css"
-    if tokens_css.is_file():
-        tokens.update(
-            _extract_css_custom_properties(tokens_css.read_text(encoding="utf-8"))
-        )
+    for candidate_css in (
+        project_root / ".design" / "tokens.css",
+        project_root / "tokens.css",
+    ):
+        if candidate_css.is_file():
+            tokens.update(
+                _extract_css_custom_properties(
+                    candidate_css.read_text(encoding="utf-8")
+                )
+            )
 
     if design_path is not None and design_path.is_file():
         raw_md = design_path.read_text(encoding="utf-8")
@@ -610,6 +615,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         {
             "action": "evaluate",
             "script": configured_script
+            + (";\nwindow.__AGENT_DO_CANVAS_WATCH_READY__ = true;" if watch else "")
             + ";\nwindow.__AGENT_DO_CANVAS__ ? window.__AGENT_DO_CANVAS__.getState() : null;",
         }
     )

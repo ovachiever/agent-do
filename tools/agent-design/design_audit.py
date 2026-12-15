@@ -1429,6 +1429,76 @@ def _format_human_live(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _extract_probe_tokens_from_dict(merged: dict[str, Any]) -> dict[str, Any] | None:
+    colors_raw = merged.get("colors") if isinstance(merged.get("colors"), dict) else {}
+    typo_raw = (
+        merged.get("typography") if isinstance(merged.get("typography"), dict) else {}
+    )
+    rounded_raw = (
+        merged.get("rounded") if isinstance(merged.get("rounded"), dict) else {}
+    )
+    resolved_colors: list[str] = []
+    for cval in colors_raw.values():
+        if isinstance(cval, dict) and "$value" in cval:
+            cval = cval["$value"]
+        final_val, ok = _resolve_dtcg_ref(cval, merged)
+        if ok and isinstance(final_val, str):
+            resolved_colors.append(final_val)
+    fonts: list[str] = []
+    font_sizes: list[str] = []
+    for role_cfg in typo_raw.values():
+        if isinstance(role_cfg, dict):
+            fam, ok = _resolve_dtcg_ref(role_cfg.get("fontFamily"), merged)
+            if ok and isinstance(fam, str) and fam.strip():
+                fonts.append(fam.strip())
+            fsize, ok_s = _resolve_dtcg_ref(role_cfg.get("fontSize"), merged)
+            if ok_s and isinstance(fsize, str) and fsize.strip():
+                font_sizes.append(fsize.strip())
+    radii: list[str] = []
+    for rval in rounded_raw.values():
+        if isinstance(rval, dict) and "$value" in rval:
+            rval = rval["$value"]
+        res_r, ok = _resolve_dtcg_ref(rval, merged)
+        if ok and isinstance(res_r, (str, int, float)):
+            radii.append(str(res_r))
+    if not (resolved_colors or fonts or radii or font_sizes):
+        return None
+    return {
+        "colors": resolved_colors,
+        "fonts": list(dict.fromkeys(fonts)),
+        "radii": radii,
+        "fontSizes": font_sizes,
+    }
+
+
+def _probe_config_for_route(
+    base_config: dict[str, Any],
+    located_design: Path | None,
+    route_url: str,
+) -> dict[str, Any]:
+    """During Gear 1 (`status: exploring`), match `/proto-K` routes to `.design/protos/proto-K.json` tokens."""
+    if located_design is None:
+        return base_config
+    m = re.search(r"/proto-(\d+)(?:$|[/?#])", route_url)
+    if not m:
+        return base_config
+    proto_json = (
+        located_design.parent / ".design" / "protos" / f"proto-{m.group(1)}.json"
+    )
+    if not proto_json.is_file():
+        return base_config
+    try:
+        record = json.loads(proto_json.read_text(encoding="utf-8"))
+        arch = record.get("archetype_data") if isinstance(record, dict) else None
+        if isinstance(arch, dict):
+            proto_tokens = _extract_probe_tokens_from_dict(arch)
+            if proto_tokens:
+                return {**base_config, "designTokens": proto_tokens}
+    except (OSError, json.JSONDecodeError):
+        pass
+    return base_config
+
+
 def run_audit(args: argparse.Namespace) -> int:
     if getattr(args, "fast", None):
         report = fast_audit_files(
@@ -1491,6 +1561,9 @@ def run_audit(args: argparse.Namespace) -> int:
             ] = {}
 
             for route_idx, route_url in enumerate(route_urls):
+                route_probe_config = _probe_config_for_route(
+                    probe_config, located_design, route_url
+                )
                 for vp_w, vp_h in primary_viewports:
                     vp_label = f"{vp_w}x{vp_h}"
                     browser.open(route_url, (vp_w, vp_h))
@@ -1514,7 +1587,9 @@ def run_audit(args: argparse.Namespace) -> int:
                                 }
                             )
 
-                    probe_out = _safe_eval_probe(browser, probe_source, probe_config)
+                    probe_out = _safe_eval_probe(
+                        browser, probe_source, route_probe_config
+                    )
                     element_indices[(route_url, vp_label)] = (
                         probe_out.get("element_index") or [],
                         (vp_w, vp_h),
@@ -1549,7 +1624,7 @@ def run_audit(args: argparse.Namespace) -> int:
                     browser.open(route_url, (nw, nh))
                     browser.settle(settle_cfg)
                     narrow_cfg = {
-                        k: v for k, v in probe_config.items() if k != "bolder"
+                        k: v for k, v in route_probe_config.items() if k != "bolder"
                     }
                     narrow_out = _safe_eval_probe(browser, probe_source, narrow_cfg)
                     narrow_kept = [

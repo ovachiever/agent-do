@@ -223,7 +223,7 @@ The example above shows selected registrations; `CLAUDE_SETTINGS_SPECS` in
 for the linter inside its five-second registration, leaving time to report a
 failure before the host deadline.
 
-agent-do registers nothing at `Stop`. Claude Code fires `Stop` every turn; session retirement belongs on `SessionEnd`. Auto-commit, formatters, notifications, and other turn-end behavior are personal workflow for your own dotfiles.
+Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEnd`. On `Stop`, `install.sh` registers only single-bounce turn continuations (`agent-do-coord-doorbell.py` for pending coord bells and `agent-do-design-stop-gate.py` when UI files in `touch_ledger` lack a fresh clean `agent-do design audit` receipt) plus pulse recording. Auto-commit, formatters, notifications, and other turn-end behavior remain personal workflow for your own dotfiles.
 
 ## Prose feedback after writing
 
@@ -279,9 +279,9 @@ Existing files are backed up before atomic replacement; invalid JSON is refused.
 settings file and `CODEX_HOOKS_DIR` relocates installed wrappers. Without
 registration approval, the installer prints the corresponding snippet.
 
-Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s), PreToolUse (`matcher: Bash`, 10s), and Stop (`stop-quality-gate.sh`, 30s). The Codex wrappers under `~/.codex/hooks/` delegate exactly like the Claude ones.
+Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s), PreToolUse (`matcher: Bash`, 10s), PostToolUse (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-pulse-record.sh`, 5s), and Stop (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py`, `agent-do-pulse-record.sh`, 5s). The Codex wrappers under `~/.codex/hooks/` delegate to the canonical repo hooks just like the Claude and Cursor wrappers.
 
-Codex supports `hookSpecificOutput.additionalContext` on PreToolUse (May 2026 hooks release), so the same PreToolUse hook serves both runtimes. Codex parses but does not enforce `permissionDecision: "deny"`, so block mode is effectively Claude-only. The Codex Stop hook is advisory DPT scoring of the active `agent-do browse` session; no Claude equivalent ships, though nothing in the script is Codex-specific beyond its install path.
+Codex supports `hookSpecificOutput.additionalContext` on PreToolUse and PostToolUse, so the same tool-preference and sub-100ms `design audit --fast` hooks serve all runtimes. Codex parses but does not enforce `permissionDecision: "deny"` on PreToolUse, while `Stop` supports single-bounce `decision: "block"` continuations guarded by `stop_hook_active`.
 
 ## Antigravity registration (hooks.json)
 
@@ -342,7 +342,7 @@ The hooks decide what to inject by looking at the repo, not configuration:
 | `$CWD/.manna/` exists | SessionStart injects the Manna board (`manna context --max-tokens 1500`) and, when `.manna/drift.yaml` contains findings, the drift greeting; SessionEnd runs `manna reconcile --fix --only dead_claim,blocker_desync --write-drift` (the only two repairs `--fix` has: claims coord positively verified dead or stopped abandoned, resolved blockers cleared; `landed_open` is advisory in every path, so a landed row is only ever reported with its next step; mn-880173) |
 | `<git-dir>/agent-do/coord/` exists | SessionEnd runs `coord stop`; SessionStart injects coord interrupts or a focus reminder when active peers exist |
 | `$CWD/.zpc/` exists | SessionStart mentions the experience journal and its status commands |
-| Frontend markers (package.json frameworks, `.tsx`/`.vue`/`.svelte` files, Flutter) | SessionStart injects the design-toolkit workflow |
+| Frontend markers (`DESIGN.md`, package.json frameworks, `.tsx`/`.vue`/`.svelte` files, Flutter) | SessionStart injects the 4-verb `agent-do design` v2 invariant (`init`, `asset`, `canvas`, `audit`) and root `DESIGN.md` lock state |
 | `bootstrap --recommend` reports pending setup | SessionStart raises the bootstrap prompt (native macOS dialog by default, context ask otherwise; `AGENT_DO_BOOTSTRAP_PROMPT_MODE=native|context|disabled` overrides). A nonempty board without strict identity/config surfaces `legacy board: run agent-do manna migrate` |
 
 A repo with none of these gets the tooling reminder and project-scoped suggestions only.

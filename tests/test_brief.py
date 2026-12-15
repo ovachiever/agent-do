@@ -186,6 +186,9 @@ def run_brief(
     if drop_model_keys:
         env.pop("ANTHROPIC_API_KEY", None)
         env.pop("OPENAI_API_KEY", None)
+        env.pop("GOOGLE_API_KEY", None)
+        env.pop("OPENROUTER_API_KEY", None)
+        env["AGENT_DO_CREDS_PLATFORM"] = "unknown"
     return subprocess.run(
         [str(TOOL), *argv], capture_output=True, text=True, env=env, cwd=str(home)
     )

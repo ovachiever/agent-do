@@ -2784,8 +2784,10 @@ async function runDesignAuditProbe(config = {}) {
       for (const img of visibleElements) {
         if (img.localName !== "img" || el.contains(img)) continue;
         if (
-          img.hasAttribute("data-depth-layer") &&
-          img.getAttribute("data-depth-layer") === "fg"
+          (img.hasAttribute("data-depth-layer") &&
+            img.getAttribute("data-depth-layer") === "fg") ||
+          (img.hasAttribute("data-plate-role") &&
+            img.getAttribute("data-plate-role") === "fg")
         )
           continue;
         if (img.classList && img.classList.contains("nb-plate-fg")) continue;
@@ -2916,7 +2918,7 @@ async function runDesignAuditProbe(config = {}) {
     /(?:placehold\.co|via\.placeholder\.com|placekitten\.com|picsum\.photos|dummyimage\.com|unsplash\.com\/random)/i;
   const hasCreditFooter = Boolean(
     document.querySelector(
-      "[data-photo-credits],.photo-credits,footer [data-credit-id]",
+      "[data-photo-credits],[data-asset-credits],.photo-credits,footer [data-credit-id]",
     ) ||
       /wikimedia|cc-by|cc0|photograph by|photo credit/i.test(
         document.querySelector("footer")?.textContent || "",
@@ -3075,14 +3077,24 @@ async function runDesignAuditProbe(config = {}) {
   for (const stage of depthStages) {
     const sr = stage.getBoundingClientRect();
     const sst = getComputedStyle(stage);
-    const bleedVar =
-      parseFloat(sst.getPropertyValue("--bleed")) ||
-      parseFloat(stage.getAttribute("data-bleed") || "0") ||
-      0;
     const maxShiftVar =
       parseFloat(sst.getPropertyValue("--max-shift")) ||
       parseFloat(stage.getAttribute("data-max-shift") || "0") ||
       0;
+    const rawBleedProp = (sst.getPropertyValue("--bleed") || "").trim();
+    let bleedVar =
+      parseFloat(rawBleedProp) ||
+      parseFloat(stage.getAttribute("data-bleed") || "0") ||
+      0;
+    if (!bleedVar && rawBleedProp.startsWith("calc(")) {
+      const multMatch = rawBleedProp.match(/\*\s*([0-9]+(?:\.[0-9]+)?)/);
+      const addMatch = rawBleedProp.match(/\+\s*([0-9]+(?:\.[0-9]+)?)px/);
+      if (multMatch && maxShiftVar > 0) {
+        bleedVar = maxShiftVar * parseFloat(multMatch[1]);
+      } else if (addMatch && maxShiftVar > 0) {
+        bleedVar = maxShiftVar + parseFloat(addMatch[1]);
+      }
+    }
 
     if (maxShiftVar > 0 && bleedVar < maxShiftVar) {
       emitForEl(
@@ -3130,7 +3142,10 @@ async function runDesignAuditProbe(config = {}) {
       }
     }
 
-    const focalRaw = stage.getAttribute("data-focal-bbox");
+    const focalEl = stage.hasAttribute("data-focal-bbox")
+      ? stage
+      : stage.querySelector("[data-focal-bbox]");
+    const focalRaw = focalEl ? focalEl.getAttribute("data-focal-bbox") : null;
     if (focalRaw && vw <= 480 && sr.width > 0) {
       try {
         const bbox = JSON.parse(focalRaw);
@@ -3160,7 +3175,7 @@ async function runDesignAuditProbe(config = {}) {
     /* 34. foreground-plate-text-occlusion: offscreen <canvas> alpha > 32 overlap against overlaid hero H1/H2/CTA words */
     const fgPlates = [
       ...stage.querySelectorAll(
-        'img[data-depth-layer="fg"],img[data-plate="fg"],img[src*="-fg."],.nb-plate-fg,img.fg-plate,[data-depth-layer="fg"] img,[data-layer="fg"] img',
+        'img[data-depth-layer="fg"],img[data-plate-role="fg"],img[data-plate="fg"],img[src*="-fg."],.nb-plate-fg,img.fg-plate,[data-depth-layer="fg"] img,[data-plate-role="fg"] img,[data-layer="fg"] img',
       ),
     ].filter((el) => el.localName === "img" && isVisible(el));
 

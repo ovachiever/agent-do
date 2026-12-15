@@ -36,7 +36,7 @@ Three checks keep the declarations honest. No tool enters the registry without a
 
 `browse wait --stable` blocks until the network is quiet and the page has stopped moving. `namecheap` reads a DNS record back from the provider after writing it and compares the bytes. `manna lint` grades the work board's grammar and exits nonzero on findings.
 
-Design is checked the same way. Two earlier design tools were retired on 2026-09-18, and their results were written down. `dpt` scored live pages 0–100 and turned out to be a floor check, not taste: a ratified design and a banned neon template scored one point apart. `aphrodite` generated pages from relational briefs and lost every blind trial it entered. What replaced them is `agent-do design`, the method that won a controlled trial on the Palingenesis home page. A top image model renders looks from the owner's copy, the owner picks a picture, a builder reproduces the pick in HTML under a copy contract, and a measured polish audit runs in the live page before anything is shown. Every judged round is kept in `corpus/design/`.
+Design is checked the same way. `agent-do design` holds every frontend build to a committed `DESIGN.md` contract in the repository root: `init` compiles perceptual tokens into CSS variables and Tailwind `@theme` rules or deals orthogonal human archetypes across live `/proto-1..3` routes, `asset` builds token-bound SVGs, RGBA depth plates, and credited photography, `canvas` mounts a Shadow-DOM HUD mapped back to source lines, and `audit` joins rendered DOM physics with multimodal spatial vision across responsive viewports before writing a turn receipt.
 
 ### Credentials (creds)
 

@@ -699,6 +699,12 @@ primitives:
         self.assertEqual(after_reload["activeProto"], 2)
 
         # Spawn `agent-do design canvas --watch --json` and verify live streaming + clean exit 0 on `proto_action == "lock"`
+        client.request(
+            {
+                "action": "evaluate",
+                "script": "window.__AGENT_DO_CANVAS_WATCH_READY__ = false; true;",
+            }
+        )
         watch_proc = subprocess.Popen(
             [
                 str(ROOT / "agent-do"),
@@ -719,7 +725,17 @@ primitives:
             text=True,
         )
         try:
-            time.sleep(0.6)
+            ready_deadline = time.monotonic() + 10.0
+            while time.monotonic() < ready_deadline:
+                ready_resp = client.request(
+                    {
+                        "action": "evaluate",
+                        "script": "Boolean(window.__AGENT_DO_CANVAS_WATCH_READY__)",
+                    }
+                )
+                if ready_resp.get("result") is True:
+                    break
+                time.sleep(0.05)
             client.request(
                 {
                     "action": "evaluate",
@@ -735,6 +751,10 @@ primitives:
             if watch_proc.poll() is None:
                 watch_proc.terminate()
                 watch_proc.wait(timeout=5)
+            if watch_proc.stdout is not None:
+                watch_proc.stdout.close()
+            if watch_proc.stderr is not None:
+                watch_proc.stderr.close()
 
         self.assertEqual(watch_proc.returncode, 0, stderr)
         streamed = [json.loads(line) for line in stdout.splitlines() if line.strip()]

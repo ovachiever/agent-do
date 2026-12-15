@@ -25,6 +25,8 @@ describe("provider-aware browser model calls", () => {
 		process.env.AGENT_DO_HOME = isolatedHome;
 		process.env.ANTHROPIC_API_KEY = "fake-anthropic";
 		process.env.OPENAI_API_KEY = "fake-openai";
+		delete process.env.GOOGLE_API_KEY;
+		delete process.env.OPENROUTER_API_KEY;
 		mocks.create.mockReset();
 	});
 

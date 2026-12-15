@@ -12,9 +12,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import unittest
 from pathlib import Path
 
-import pytest
+try:
+    import pytest
+except ModuleNotFoundError:  # pragma: no cover - stdlib unittest fallback
+    pytest = None  # type: ignore[assignment]
 
 REPO = Path(__file__).resolve().parents[1]
 LIB = REPO / "lib"
@@ -29,21 +34,23 @@ def _load(name: str, path: Path):
     return module
 
 
-@pytest.fixture
-def ledger(tmp_path, monkeypatch):
-    monkeypatch.setenv("AGENT_DO_HOME", str(tmp_path / "home"))
-    for env in (
-        "CLAUDE_SESSION_ID",
-        "CODEX_THREAD_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
-        "CURSOR_SESSION_ID",
-        "CURSOR_TRACE_ID",
-        "AGENT_DO_COORD_SESSION",
-    ):
-        monkeypatch.delenv(env, raising=False)
-    sys.modules.pop("touch_ledger", None)
-    return _load("touch_ledger", LIB / "touch_ledger.py")
+if pytest is not None:
+
+    @pytest.fixture
+    def ledger(tmp_path, monkeypatch):
+        monkeypatch.setenv("AGENT_DO_HOME", str(tmp_path / "home"))
+        for env in (
+            "CLAUDE_SESSION_ID",
+            "CODEX_THREAD_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+            "CURSOR_SESSION_ID",
+            "CURSOR_TRACE_ID",
+            "AGENT_DO_COORD_SESSION",
+        ):
+            monkeypatch.delenv(env, raising=False)
+        sys.modules.pop("touch_ledger", None)
+        return _load("touch_ledger", LIB / "touch_ledger.py")
 
 
 def test_claude_edit_payload_is_recorded(ledger, tmp_path):
@@ -242,3 +249,91 @@ def test_hook_registered_supports_all_four_runtimes(ledger, tmp_path, monkeypatc
 
     for rt in ("antigravity", "cursor", "codex", "claude"):
         assert ledger.hook_registered(rt) is True
+
+
+class _MonkeyPatch:
+    def __init__(self) -> None:
+        self._saved: dict[str, str | None] = {}
+
+    def setenv(self, key: str, value: str) -> None:
+        if key not in self._saved:
+            self._saved[key] = os.environ.get(key)
+        os.environ[key] = value
+
+    def delenv(self, key: str, raising: bool = False) -> None:
+        if key not in self._saved:
+            self._saved[key] = os.environ.get(key)
+        if key in os.environ:
+            del os.environ[key]
+        elif raising:
+            raise KeyError(key)
+
+    def undo(self) -> None:
+        for key, val in self._saved.items():
+            if val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = val
+
+
+class TouchLedgerUnittestBridge(unittest.TestCase):
+    """Allows `python3 tests/test_touch_ledger.py` and `python3 -m unittest` to run without pytest."""
+
+    def _run_case(self, fn, needs_monkeypatch: bool = False) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            mp = _MonkeyPatch()
+            try:
+                mp.setenv("AGENT_DO_HOME", str(tmp_path / "home"))
+                for env in (
+                    "CLAUDE_SESSION_ID",
+                    "CODEX_THREAD_ID",
+                    "ANTIGRAVITY_CONVERSATION_ID",
+                    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+                    "CURSOR_SESSION_ID",
+                    "CURSOR_TRACE_ID",
+                    "AGENT_DO_COORD_SESSION",
+                ):
+                    mp.delenv(env, raising=False)
+                sys.modules.pop("touch_ledger", None)
+                mod = _load("touch_ledger", LIB / "touch_ledger.py")
+                if needs_monkeypatch:
+                    fn(mod, tmp_path, mp)
+                else:
+                    fn(mod, tmp_path)
+            finally:
+                mp.undo()
+
+    def test_01_claude_edit_payload(self) -> None:
+        self._run_case(test_claude_edit_payload_is_recorded)
+
+    def test_02_codex_apply_patch(self) -> None:
+        self._run_case(test_codex_apply_patch_paths_are_parsed)
+
+    def test_03_shell_redirect(self) -> None:
+        self._run_case(test_shell_redirect_targets_are_recorded_but_devnull_is_not)
+
+    def test_04_non_edit_tools(self) -> None:
+        self._run_case(test_non_edit_tools_record_nothing)
+
+    def test_05_session_key_degradation(self) -> None:
+        self._run_case(test_session_key_degrades_identically_without_ids)
+
+    def test_06_hook_script_end_to_end(self) -> None:
+        self._run_case(test_hook_script_writes_ledger_end_to_end)
+
+    def test_07_peek_non_destructive(self) -> None:
+        self._run_case(test_peek_is_non_destructive_until_consumed)
+
+    def test_08_antigravity_and_cursor_session_keys(self) -> None:
+        self._run_case(test_antigravity_and_cursor_session_keys, True)
+
+    def test_09_cursor_after_file_edit(self) -> None:
+        self._run_case(test_cursor_after_file_edit_payload_records_top_level_path)
+
+    def test_10_hook_registered_all_four_runtimes(self) -> None:
+        self._run_case(test_hook_registered_supports_all_four_runtimes, True)
+
+
+if __name__ == "__main__":
+    unittest.main()

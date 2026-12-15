@@ -1,13 +1,23 @@
+import http from 'node:http';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { BrowserManager } from './browser.js';
 describe('BrowserManager', () => {
     let browser;
+    let server;
+    let baseUrl;
     beforeAll(async () => {
+        server = http.createServer((_req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end('<!doctype html><html lang="en"><head><title>Example Domain</title></head><body><h1>Example Domain</h1><p>Local deterministic fixture.</p></body></html>');
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        baseUrl = `http://127.0.0.1:${server.address().port}/`;
         browser = new BrowserManager();
         await browser.launch({ headless: true });
     });
     afterAll(async () => {
         await browser.close();
+        await new Promise((resolve) => server.close(resolve));
     });
     describe('launch and close', () => {
         it('should report as launched', () => {
@@ -21,8 +31,8 @@ describe('BrowserManager', () => {
     describe('navigation', () => {
         it('should navigate to URL', async () => {
             const page = browser.getPage();
-            await page.goto('https://example.com');
-            expect(page.url()).toBe('https://example.com/');
+            await page.goto(baseUrl);
+            expect(page.url()).toBe(baseUrl);
         });
         it('should get page title', async () => {
             const page = browser.getPage();
@@ -96,7 +106,7 @@ describe('BrowserManager', () => {
         it('should set and get cookies', async () => {
             const page = browser.getPage();
             const context = page.context();
-            await context.addCookies([{ name: 'test', value: 'value', url: 'https://example.com' }]);
+            await context.addCookies([{ name: 'test', value: 'value', url: baseUrl }]);
             const cookies = await context.cookies();
             const testCookie = cookies.find((c) => c.name === 'test');
             expect(testCookie?.value).toBe('value');
