@@ -758,9 +758,12 @@ def leaked_environment(parent_env: dict[str, str], parent: Runtime, parent_name:
     values = {
         "CODEX_THREAD_ID": parent_env.get("CODEX_THREAD_ID", "019f0000-0000-7000-8000-00000000c0de"),
         "CLAUDE_THREAD_ID": parent_env.get("CLAUDE_SESSION_ID", "leaked-claude-thread"),
-        "CLAUDE_SESSION_ID": parent_env.get("CLAUDE_SESSION_ID", "leaked-claude-session"),
+        "CLAUDE_SESSION_ID": parent_env.get("CLAUDE_SESSION_ID", "leaked-claude-sid"),
         "CLAUDE_AGENT_ID": "leaked-claude-agent",
         "CLAUDE_CODE_SESSION_ID": parent_env.get("CLAUDE_SESSION_ID", "leaked-claude-code-session"),
+        "OPENCODE_SESSION_ID": parent_env.get("OPENCODE_SESSION_ID", "ses_leakedopencodeparent"),
+        "OPENCODE": "1",
+        "OPENCODE_CLIENT": "cli",
         "AGENT_DO_COORD_SESSION": parent_env.get("AGENT_DO_COORD_SESSION", "leaked-coord-session"),
         "AGENT_DO_COORD_PID": str(anchor["pid"]),
         "AGENT_DO_COORD_PID_START": anchor["lstart"],
@@ -1286,7 +1289,7 @@ def terminal_sandbox(estate: fx.Estate, root: Path, base: dict[str, str]) -> Non
     require(estate.row(item)["status"] == "open", f"{label}: nothing was claimed: {estate.row(item)}")
 
     # The premise: the same detached shapes without the marker are what they always were.
-    code, text = run_detached(root, [MANNA, "identity", "--json"], cwd=estate.primary, env={**base, "CLAUDE_SESSION_ID": "unmarked-claude-session"}, label="control-env")
+    code, text = run_detached(root, [MANNA, "identity", "--json"], cwd=estate.primary, env={**base, "CLAUDE_SESSION_ID": "unmarked-claude-sessid"}, label="control-env")
     require(code == 0 and json.loads(text)["session"] == "claude-unmarkedclaudese", f"{label}: without the marker a detached shell resolves from its environment as before: {code} {text}")
     code, text = run_detached(root, [COORD, "whoami", "--json"], cwd=estate.primary, env={**base, "AGENT_DO_COORD_SESSION": "unmarked-coord"}, label="control-coord")
     require(code == 0 and json.loads(text)["agent_id"] == "session-unmarkedcoor", f"{label}: and coord likewise: {code} {text}")
