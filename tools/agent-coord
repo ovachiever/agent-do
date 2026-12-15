@@ -1387,7 +1387,22 @@ def process_anchor() -> dict[str, Any]:
     # beneath it, and only an explicit pin identifies it.
     nested = host_runtime is not None and runtime != host_runtime
     native: dict[str, Any] | None = None
-    if runtime is None and os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip():
+    pinned: dict[str, Any] | None = None
+    if runtime is None and any(os.environ.get(key, "").strip() for key in ("MANNA_SESSION_ID", "MANNA_SESSION_TOKEN")):
+        # A detached scripted lane can hold its own authenticated pin too.
+        # Resolve it before interpreting inherited runtime markers, and keep
+        # the same proof-bound registration and takeover checks as native lanes.
+        code, answer, _ = manna_answer(["identity", "--json"], cwd=Path.cwd())
+        binding = manna_binding(answer)
+        resolution = (answer or {}).get("resolution") or {}
+        if (code != 0 or not answer or answer.get("success") is not True or not binding
+                or binding.get("operator") or resolution.get("contract") != MANNA_IDENTITY_CONTRACT
+                or resolution.get("source") != "explicit"
+                or not os.environ.get("MANNA_SESSION_TOKEN", "").strip()
+                or binding["session"] != os.environ.get("MANNA_SESSION_ID", "")):
+            raise IdentityRefused("Manna could not authenticate this detached caller's explicit pin; nothing was registered")
+        pinned = binding
+    if runtime is None and pinned is None and os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip():
         # agy's marker with no runtime visible above this call: the terminal
         # sandbox (no process table) or a detached job. Unverifiable.
         host_runtime = "antigravity"
@@ -1406,7 +1421,6 @@ def process_anchor() -> dict[str, Any]:
         }
     elif host_runtime:
         native = host_bound_identity(host_runtime, None if nested else walked_pid, nested=nested)
-    pinned: dict[str, Any] | None = None
     if host_runtime and (native or {}).get("status") == "pinned":
         # A scripted lane holding its own secret Manna pin, which Manna
         # itself resolved: its environment is its own, here as under any
@@ -1445,7 +1459,7 @@ def process_anchor() -> dict[str, Any]:
         "host_runtime": host_runtime,
         "nearest_runtime": runtime,
         "native": native if host_runtime else None,
-        # A pin resolved beneath a host-bound runtime: the Manna session and
+        # An authenticated explicit pin: the Manna session and
         # proof it is, so the coord session it names can be held to them.
         "pinned": pinned,
     }
@@ -1806,7 +1820,7 @@ def derive_identity(
 
 
 def pinned_identity(coord_root: Path, pinned: dict[str, Any], *, payload_session: str | None) -> dict[str, Any]:
-    """Who a caller holding an explicit Manna pin is beneath agy or Codex.
+    """Who a caller holding an authenticated explicit Manna pin is.
 
     Beneath agy nothing a caller says names a coord session. A pin is an id
     and a token of the caller's own choosing, and the id is only a word: what
@@ -2379,7 +2393,7 @@ class CoordStore:
         # The Manna identity that same read returned, so a bind in this call
         # does not ask Manna twice.
         self._manna_identity: dict[str, Any] | None = None
-        # The explicit pin a caller beneath a host-bound runtime resolved as
+        # The authenticated explicit pin this caller resolved as
         # (its Manna session and proof), when it is one, and how it named the
         # coord session it says it is (None: it named none, and the session
         # is the one minted for its proof). Both None everywhere else.
@@ -2608,7 +2622,7 @@ class CoordStore:
         )
 
     def _hold_pin(self) -> None:
-        """Refuse a pinned caller beneath a host-bound runtime that is not the session it would act as.
+        """Refuse a pinned caller that is not the session it would act as.
 
         Fails closed. The session's record must carry the pin's own proof. A
         record bound to another proof, a record with no proof to compare,
