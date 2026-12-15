@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-lab - JupyterLab management
@@ -47,11 +71,13 @@ cmd_start() {
         return 1
     fi
 
-    local cmd="jupyter lab --port=$port --notebook-dir=\"$notebook_dir\""
-    $no_browser && cmd="$cmd --no-browser"
+    local -a cmd=(jupyter lab "--port=$port" "--notebook-dir=$notebook_dir")
+    if $no_browser; then
+        cmd+=(--no-browser)
+    fi
 
     echo "Starting JupyterLab on port $port..."
-    eval "$cmd"
+    "${cmd[@]}"
 }
 
 cmd_stop() {
@@ -62,7 +88,6 @@ cmd_stop() {
             jupyter notebook stop "$port" 2>/dev/null || \
             echo "No server found on port $port"
     else
-        # Stop all servers
         jupyter server list 2>/dev/null | grep -oE 'localhost:[0-9]+' | while read -r addr; do
             local p="${addr#*:}"
             echo "Stopping server on port $p..."
@@ -86,26 +111,29 @@ cmd_list() {
 cmd_open() {
     local notebook="${1:-}"
 
-    # Check for running server
     local server_url
-    server_url=$(jupyter server list 2>/dev/null | grep -oE 'http://[^ ]+' | head -1)
+    server_url=$(jupyter server list 2>/dev/null | grep -oE 'http://[^ ]+' | head -1 || true)
 
     if [[ -z "$server_url" ]]; then
         echo "No running JupyterLab server. Starting one..."
         cmd_start --no-browser &
         sleep 3
-        server_url=$(jupyter server list 2>/dev/null | grep -oE 'http://[^ ]+' | head -1)
+        server_url=$(jupyter server list 2>/dev/null | grep -oE 'http://[^ ]+' | head -1 || true)
     fi
 
     if [[ -n "$server_url" ]]; then
         local url="$server_url"
         if [[ -n "$notebook" ]]; then
-            # Get relative path
-            local rel_path="$(realpath --relative-to="$(pwd)" "$notebook" 2>/dev/null || echo "$notebook")"
+            local rel_path
+            rel_path=$("$PYTHON_BIN" -c 'import os, sys; print(os.path.relpath(sys.argv[1]))' "$notebook" 2>/dev/null || printf '%s' "$notebook")
             url="${server_url}lab/tree/${rel_path}"
         fi
         echo "Opening: $url"
-        open "$url" 2>/dev/null || xdg-open "$url"
+        if [[ "$(uname -s)" == "Darwin" ]] && command -v open &> /dev/null; then
+            open "$url"
+        elif command -v xdg-open &> /dev/null; then
+            xdg-open "$url"
+        fi
     else
         echo "Error: Could not start JupyterLab"
         return 1
@@ -123,8 +151,7 @@ cmd_install() {
     if jupyter labextension install "$extension" 2>/dev/null; then
         echo "Installed: $extension"
     else
-        # Try pip install for newer extensions
-        pip install "$extension"
+        "$PYTHON_BIN" -m pip install "$extension"
         echo "Installed via pip: $extension"
     fi
 }
@@ -140,7 +167,7 @@ cmd_extensions() {
 
     if $json_output; then
         if ! command -v jupyter &> /dev/null; then
-            python3 -c "import json,sys; print(json.dumps({'ok': False, 'error': 'JupyterLab not installed', 'hint': 'pip install jupyterlab'})); sys.exit(1)"
+            "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"ok": False, "error": "JupyterLab not installed", "hint": "pip install jupyterlab"})); sys.exit(1)'
             return 1
         fi
 
@@ -155,8 +182,10 @@ cmd_extensions() {
             source="none"
         fi
 
-        EXT_RAW="$ext_raw" EXT_SOURCE="$source" python3 -c "
-import json, os, re, sys
+        EXT_RAW="$ext_raw" EXT_SOURCE="$source" "$PYTHON_BIN" - <<'PYTHON'
+import json
+import os
+import re
 
 raw = os.environ.get('EXT_RAW', '')
 source = os.environ.get('EXT_SOURCE', 'none')
@@ -167,15 +196,19 @@ for line in raw.splitlines():
     if not stripped:
         continue
     low = stripped.lower()
-    if low.endswith(':') or low.startswith('jupyterlab v') or 'config dir' in low \
-            or low.startswith('valid ') or low.startswith('known labextensions'):
+    if (
+        low.endswith(':')
+        or low.startswith('jupyterlab v')
+        or 'config dir' in low
+        or low.startswith('valid ')
+        or low.startswith('known labextensions')
+    ):
         continue
-    # Lines like '        @jupyterlab/git v0.50.0 enabled OK'
     m = re.match(r'^(\S+)(?:\s+v?([0-9][^\s]*))?(?:\s+(\w+))?(?:\s+(\w+))?', stripped)
     if not m:
         continue
     name = m.group(1)
-    if name.startswith('-') or '/' not in name and not name.startswith('@') and not name[0].isalpha():
+    if name.startswith('-') or ('/' not in name and not name.startswith('@') and not name[0].isalpha()):
         continue
     extensions.append({
         'name': name,
@@ -189,7 +222,7 @@ print(json.dumps({
     'count': len(extensions),
     'extensions': extensions,
 }))
-"
+PYTHON
         return 0
     fi
 
@@ -204,9 +237,11 @@ cmd_new() {
     local name="${1:-Untitled}"
     local kernel="${2:-python3}"
 
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$name" "$kernel" <<'PYTHON'
 import json
+import sys
 
+name, kernel = sys.argv[1], sys.argv[2]
 notebook = {
     "cells": [
         {
@@ -214,26 +249,26 @@ notebook = {
             "execution_count": None,
             "metadata": {},
             "outputs": [],
-            "source": []
+            "source": [],
         }
     ],
     "metadata": {
         "kernelspec": {
             "display_name": "Python 3",
             "language": "python",
-            "name": "$kernel"
+            "name": kernel,
         },
         "language_info": {
             "name": "python",
-            "version": "3.9"
-        }
+            "version": f"{sys.version_info.major}.{sys.version_info.minor}",
+        },
     },
     "nbformat": 4,
-    "nbformat_minor": 4
+    "nbformat_minor": 4,
 }
 
-filename = "${name}.ipynb"
-with open(filename, 'w') as f:
+filename = f"{name}.ipynb"
+with open(filename, 'w', encoding='utf-8') as f:
     json.dump(notebook, f, indent=2)
 print(f"Created: {filename}")
 PYTHON
@@ -275,7 +310,7 @@ cmd_export() {
 # Main
 case "${1:-help}" in
     start|run|serve)
-        shift
+        shift || true
         cmd_start "$@"
         ;;
     stop|kill)
@@ -297,11 +332,11 @@ case "${1:-help}" in
         cmd_install "$@"
         ;;
     extensions|ext)
-        shift
+        shift || true
         cmd_extensions "$@"
         ;;
     new|create)
-        shift
+        shift || true
         cmd_new "$@"
         ;;
     kernels)

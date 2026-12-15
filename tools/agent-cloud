@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 JSON_MODE=0
 
 # Strip a trailing/standalone --json flag from the arg list without disturbing
@@ -24,14 +48,14 @@ parse_json_flag() {
 # only when JSON_MODE=1 so plain-mode callers keep their existing output.
 json_err() {
     local message="$1" code="${2:-1}"
-    python3 -c 'import json,sys; print(json.dumps({"tool":"cloud","ok":False,"error":sys.argv[1]}))' "$message"
+    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"tool":"cloud","ok":False,"error":sys.argv[1]}))' "$message"
     return "$code"
 }
 
 # Wrap raw provider output as a single valid JSON document on stdout.
 json_ok() {
     local resource="$1" provider="$2" payload="$3"
-    python3 -c 'import json,sys; print(json.dumps({"tool":"cloud","ok":True,"resource":sys.argv[1],"provider":sys.argv[2],"output":sys.argv[3]}))' \
+    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"tool":"cloud","ok":True,"resource":sys.argv[1],"provider":sys.argv[2],"output":sys.argv[3]}))' \
         "$resource" "$provider" "$payload"
 }
 

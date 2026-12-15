@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# agent-vector - Acme Vector portfolio command center
+# agent-vector - Vector portfolio command center
 
 set -euo pipefail
 
-VECTOR_REPO="${VECTOR_REPO:-$HOME/acme-vector}"
+VECTOR_REPO="${VECTOR_REPO:-$HOME/vector}"
 VECTOR_ENV_FILE="${VECTOR_ENV_FILE:-$HOME/.config/vector/sync.env}"
 
 if [[ -f "$VECTOR_ENV_FILE" ]]; then
@@ -15,7 +15,7 @@ fi
 
 show_help() {
     cat <<'EOF'
-agent-vector - Acme Vector portfolio command center
+agent-vector - Vector portfolio command center
 
 TODAY
   today [--engineer <email>]       Show owned projects, open work, and commits

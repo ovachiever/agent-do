@@ -401,7 +401,7 @@ def contracts_audit(args: Any) -> dict[str, Any]:
         out_path.write_text(render_report(payload, payload["generated_at"]), encoding="utf-8")
         payload["out"] = str(out_path)
     if args.notify and payload["summary"]["fail"] > 0:
-        # Silent when clean — Erik only hears about tools breaking contracts.
+        # Silent when clean; notify only when tools violate declared contracts.
         agent_do_cmd(
             "notify", "emit", "contracts_audit",
             "--fact", f"failures={payload['summary']['fail']}",
@@ -412,6 +412,17 @@ def contracts_audit(args: Any) -> dict[str, Any]:
 
 
 def contracts_audit_schedule(install: str | None, uninstall: bool) -> dict[str, Any]:
+    import platform
+    import shutil
+
+    if platform.system() != "Darwin" or not shutil.which("launchctl"):
+        return {
+            "ok": False,
+            "action": "unsupported_platform",
+            "platform": platform.system(),
+            "error": "launchd schedule management requires macOS (`launchctl`); use cron or systemd timers on Linux.",
+        }
+
     sys.path.insert(0, str(REPO_ROOT / "lib"))
     from contracts_audit import build_launchd_plist  # noqa: WPS433
 
@@ -1247,7 +1258,7 @@ Examples:
   agent-do harness contracts validate --json
   agent-do harness contracts propose --out .handoff/contracts-inventory-v2.md
   agent-do harness bounds drift
-  agent-do harness bounds scan ~/Custom-Coding/some-project
+  agent-do harness bounds scan ~/workspace/some-project
   agent-do harness quantity lookup anthropic.claude-sonnet-5.max_tokens
   agent-do harness quantity keys --prefix anthropic --json
   agent-do harness census lines registry.yaml

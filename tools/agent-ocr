@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-ocr - OCR and screen text extraction
@@ -32,29 +56,28 @@ EOF
 macos_ocr() {
     local image_path="$1"
 
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$image_path" <<'PYTHON'
+import sys
 import Vision
 import Quartz
 from Foundation import NSURL
 
-def perform_ocr(image_path):
-    # Load image
+
+def perform_ocr(image_path: str) -> None:
     image_url = NSURL.fileURLWithPath_(image_path)
     image_source = Quartz.CGImageSourceCreateWithURL(image_url, None)
     if not image_source:
-        print(f"Error: Could not load image: {image_path}")
-        return
+        print(f"Error: Could not load image: {image_path}", file=sys.stderr)
+        sys.exit(1)
 
     cg_image = Quartz.CGImageSourceCreateImageAtIndex(image_source, 0, None)
     if not cg_image:
-        print("Error: Could not create image")
-        return
+        print("Error: Could not create image", file=sys.stderr)
+        sys.exit(1)
 
-    # Create request
     request = Vision.VNRecognizeTextRequest.alloc().init()
     request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
 
-    # Create handler and perform
     handler = Vision.VNImageRequestHandler.alloc().initWithCGImage_options_(cg_image, None)
     success = handler.performRequests_error_([request], None)
 
@@ -63,7 +86,8 @@ def perform_ocr(image_path):
             text = observation.topCandidates_(1)[0].string()
             print(text)
 
-perform_ocr("$image_path")
+
+perform_ocr(sys.argv[1])
 PYTHON
 }
 
@@ -84,7 +108,7 @@ linux_ocr() {
 take_screenshot() {
     local output="${1:-/tmp/ocr-screen.png}"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         screencapture -x "$output"
     elif command -v scrot &> /dev/null; then
         scrot "$output"
@@ -106,7 +130,7 @@ take_region_screenshot() {
     local h="$4"
     local output="${5:-/tmp/ocr-region.png}"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         screencapture -x -R "${x},${y},${w},${h}" "$output"
     elif command -v scrot &> /dev/null; then
         scrot -a "${x},${y},${w},${h}" "$output"
@@ -115,6 +139,23 @@ take_region_screenshot() {
     else
         echo "Error: No screenshot tool found"
         return 1
+    fi
+}
+
+emit_ocr_output() {
+    local text="$1"
+    local json="$2"
+    if [[ -n "$json" ]]; then
+        "$PYTHON_BIN" - "$text" <<'PYTHON'
+import json
+import sys
+
+raw = sys.argv[1]
+lines = [line for line in raw.splitlines() if line.strip()]
+print(json.dumps({"ok": True, "text": raw, "lines": lines}, indent=2))
+PYTHON
+    else
+        printf '%s\n' "$text"
     fi
 }
 
@@ -133,13 +174,15 @@ cmd_screen() {
     local tmp_file="/tmp/ocr-screen-$$.png"
     take_screenshot "$tmp_file"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        macos_ocr "$tmp_file"
+    local out=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        out="$(macos_ocr "$tmp_file")"
     else
-        linux_ocr "$tmp_file" "$lang"
+        out="$(linux_ocr "$tmp_file" "$lang")"
     fi
 
     rm -f "$tmp_file"
+    emit_ocr_output "$out" "$json"
 }
 
 cmd_region() {
@@ -148,11 +191,13 @@ cmd_region() {
     local w="${3:-}"
     local h="${4:-}"
     local lang="eng"
+    local json=""
 
     shift 4 || true
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --lang) lang="$2"; shift 2 ;;
+            --json) json=1; shift ;;
             *) shift ;;
         esac
     done
@@ -166,23 +211,27 @@ cmd_region() {
     local tmp_file="/tmp/ocr-region-$$.png"
     take_region_screenshot "$x" "$y" "$w" "$h" "$tmp_file"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        macos_ocr "$tmp_file"
+    local out=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        out="$(macos_ocr "$tmp_file")"
     else
-        linux_ocr "$tmp_file" "$lang"
+        out="$(linux_ocr "$tmp_file" "$lang")"
     fi
 
     rm -f "$tmp_file"
+    emit_ocr_output "$out" "$json"
 }
 
 cmd_file() {
     local file="${1:-}"
     local lang="eng"
+    local json=""
 
     shift || true
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --lang) lang="$2"; shift 2 ;;
+            --json) json=1; shift ;;
             *) shift ;;
         esac
     done
@@ -192,11 +241,13 @@ cmd_file() {
         return 1
     fi
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        macos_ocr "$file"
+    local out=""
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        out="$(macos_ocr "$file")"
     else
-        linux_ocr "$file" "$lang"
+        out="$(linux_ocr "$file" "$lang")"
     fi
+    emit_ocr_output "$out" "$json"
 }
 
 cmd_find() {
@@ -207,15 +258,13 @@ cmd_find() {
         return 1
     fi
 
-    # This is a simplified version - full implementation would need
-    # bounding box information from the OCR
     echo "Searching for '$text' on screen..."
 
     local tmp_file="/tmp/ocr-find-$$.png"
     take_screenshot "$tmp_file"
 
     local result
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         result=$(macos_ocr "$tmp_file")
     else
         result=$(linux_ocr "$tmp_file")
@@ -223,9 +272,8 @@ cmd_find() {
 
     rm -f "$tmp_file"
 
-    if echo "$result" | grep -qi "$text"; then
+    if printf '%s\n' "$result" | grep -Fqi -- "$text"; then
         echo "Found: '$text'"
-        echo "Note: Exact coordinates require Vision/tesseract bounding box API"
     else
         echo "Not found: '$text'"
         return 1

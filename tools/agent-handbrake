@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# agent-handbrake - Convert ripped video (MKV) to Plex-ready MP4 via HandBrakeCLI
+# agent-handbrake - Transcode production/camera footage to MP4 via HandBrakeCLI
 #
 # Wraps HandBrakeCLI, whose --json scan output is purpose-built for automation.
 # Follows the universal Connect -> Snapshot -> Interact -> Verify:
@@ -27,7 +27,7 @@ PRESET="${AGENT_HANDBRAKE_PRESET:-Fast 1080p30}"
 
 show_help() {
     cat << 'EOF'
-agent-handbrake - Convert ripped video to Plex-ready MP4 (wraps HandBrakeCLI)
+agent-handbrake - Transcode production and camera footage to MP4 (wraps HandBrakeCLI)
 
 Commands:
   presets                                List available encode presets
@@ -54,11 +54,11 @@ Environment:
 
 Examples:
   agent-handbrake presets
-  agent-handbrake scan ~/rips/title_t00.mkv --json
-  agent-handbrake convert ~/rips/title_t00.mkv
-  agent-handbrake convert ~/rips/title_t00.mkv ~/plex/movie.mp4 --preset "HQ 1080p30 Surround"
-  agent-handbrake batch ~/rips ~/plex
-  agent-handbrake verify ~/plex
+  agent-handbrake scan ~/footage/raw_clip.mov --json
+  agent-handbrake convert ~/footage/raw_clip.mov
+  agent-handbrake convert ~/footage/raw_clip.mov ~/renders/master.mp4 --preset "HQ 1080p30 Surround"
+  agent-handbrake batch ~/footage ~/renders
+  agent-handbrake verify ~/renders
   agent-handbrake snapshot --json
 EOF
 }

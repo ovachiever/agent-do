@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-meet - Google Meet control
@@ -32,40 +56,56 @@ EOF
 
 MEET_BASE="https://meet.google.com"
 
-# Open URL in browser
 open_url() {
     local url="$1"
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         open -a "Google Chrome" "$url" 2>/dev/null || open "$url"
+    elif command -v google-chrome &> /dev/null; then
+        google-chrome "$url" >/dev/null 2>&1 &
+    elif command -v chromium-browser &> /dev/null; then
+        chromium-browser "$url" >/dev/null 2>&1 &
+    elif command -v xdg-open &> /dev/null; then
+        xdg-open "$url"
     else
-        google-chrome "$url" 2>/dev/null || \
-            chromium-browser "$url" 2>/dev/null || \
-            xdg-open "$url"
+        echo "Open URL: $url"
     fi
 }
 
-# Send keystrokes to Chrome (macOS)
+require_desktop_automation() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if ! command -v osascript &> /dev/null; then
+            echo "Error: macOS osascript is unavailable" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if command -v xdotool &> /dev/null && [[ -n "${DISPLAY:-}" ]]; then
+        return 0
+    fi
+    echo "Error: Google Meet UI automation requires macOS (osascript) or Linux X11 with xdotool and DISPLAY" >&2
+    return 1
+}
+
 send_keystroke() {
     local key="$1"
     local modifiers="${2:-}"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << EOF
-tell application "Google Chrome"
-    activate
-end tell
-tell application "System Events"
-    keystroke "$key" using {$modifiers}
-end tell
-EOF
+    require_desktop_automation || return 1
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if [[ -n "$modifiers" ]]; then
+            osascript -e 'tell application "Google Chrome" to activate' \
+                      -e "tell application \"System Events\" to keystroke \"$key\" using {$modifiers}"
+        else
+            osascript -e 'tell application "Google Chrome" to activate' \
+                      -e "tell application \"System Events\" to keystroke \"$key\""
+        fi
     else
-        if command -v xdotool &> /dev/null; then
-            xdotool search --name "Meet" windowactivate --sync 2>/dev/null || true
-            if [[ -n "$modifiers" ]]; then
-                xdotool key "$modifiers+$key"
-            else
-                xdotool key "$key"
-            fi
+        xdotool search --name "Meet" windowactivate --sync 2>/dev/null || true
+        if [[ -n "$modifiers" ]]; then
+            xdotool key "$modifiers+$key"
+        else
+            xdotool key "$key"
         fi
     fi
 }
@@ -84,9 +124,13 @@ cmd_join() {
         return 1
     fi
 
-    # Clean meeting code
-    code="${code//[^a-zA-Z-]/}"
+    if [[ "$code" == http://* || "$code" == https://* ]]; then
+        echo "Joining meeting: $code"
+        open_url "$code"
+        return 0
+    fi
 
+    code="${code//[^a-zA-Z-]/}"
     echo "Joining meeting: $code"
     open_url "$MEET_BASE/$code"
 }
@@ -103,19 +147,19 @@ cmd_schedule() {
         esac
     done
 
-    # Open Google Calendar with Meet
-    local cal_url="https://calendar.google.com/calendar/render?action=TEMPLATE"
-    cal_url="$cal_url&text=$(echo "$topic" | sed 's/ /%20/g')"
-    cal_url="$cal_url&add=meet"
+    local encoded_topic
+    encoded_topic=$("$PYTHON_BIN" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$topic")
+    local cal_url="https://calendar.google.com/calendar/render?action=TEMPLATE&text=${encoded_topic}&add=meet"
 
     echo "Opening Google Calendar to schedule..."
     echo "Topic: $topic"
+    [[ -n "$time" ]] && echo "Requested time: $time"
     open_url "$cal_url"
 }
 
 cmd_mute() {
-    echo "Toggling microphone (Ctrl+D)..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    echo "Toggling microphone..."
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "d" "command down"
     else
         send_keystroke "d" "ctrl"
@@ -123,8 +167,8 @@ cmd_mute() {
 }
 
 cmd_video() {
-    echo "Toggling camera (Ctrl+E)..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    echo "Toggling camera..."
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "e" "command down"
     else
         send_keystroke "e" "ctrl"
@@ -132,47 +176,61 @@ cmd_video() {
 }
 
 cmd_share() {
+    require_desktop_automation || return 1
     echo "Starting screen share..."
-    # Note: Meet requires clicking through the share dialog
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         osascript << 'EOF'
 tell application "Google Chrome" to activate
 tell application "System Events"
-    -- Open present menu
     keystroke "d" using {command down, option down}
 end tell
 EOF
     else
-        echo "Click 'Present now' in the Meet interface"
+        send_keystroke "d" "ctrl+alt"
     fi
 }
 
 cmd_chat() {
     local message="$*"
+    require_desktop_automation || return 1
 
     echo "Opening chat..."
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << EOF
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if [[ -n "$message" ]]; then
+            osascript - "$message" << 'EOF'
+on run argv
+    set msg to item 1 of argv
+    tell application "Google Chrome" to activate
+    tell application "System Events"
+        keystroke "c" using {command down, option down}
+        delay 0.5
+        keystroke msg
+        keystroke return
+    end tell
+end run
+EOF
+            echo "Sent: $message"
+        else
+            osascript << 'EOF'
 tell application "Google Chrome" to activate
 tell application "System Events"
-    -- Open chat panel (may vary)
     keystroke "c" using {command down, option down}
-    delay 0.5
 end tell
 EOF
-        if [[ -n "$message" ]]; then
-            osascript -e "tell application \"System Events\" to keystroke \"$message\""
-            osascript -e "tell application \"System Events\" to keystroke return"
-            echo "Sent: $message"
         fi
     else
-        echo "Use Ctrl+Alt+C to open chat"
+        send_keystroke "c" "ctrl+alt"
+        if [[ -n "$message" ]]; then
+            xdotool type --delay 20 -- "$message"
+            xdotool key Return
+            echo "Sent: $message"
+        fi
     fi
 }
 
 cmd_captions() {
-    echo "Toggling captions (Ctrl+C on Mac)..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    echo "Toggling captions..."
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "c" "command down"
     else
         send_keystroke "c" "ctrl"
@@ -180,29 +238,28 @@ cmd_captions() {
 }
 
 cmd_end() {
+    require_desktop_automation || return 1
     echo "Leaving meeting..."
-    # The leave button needs to be clicked
-    echo "Click the red 'Leave call' button or close the tab"
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         osascript << 'EOF'
 tell application "Google Chrome" to activate
 tell application "System Events"
     keystroke "w" using {command down}
 end tell
 EOF
+    else
+        send_keystroke "w" "ctrl"
     fi
 }
 
 cmd_reactions() {
-    local reaction="${1:-thumbsup}"
-
     echo "Note: Reactions require clicking in the Meet UI"
     echo "Available: thumbsup, heart, clap, laugh, surprise"
 }
 
 cmd_hand() {
     echo "Toggling hand raise..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "h" "command down, option down"
     else
         send_keystroke "h" "ctrl+alt"
@@ -222,7 +279,6 @@ cmd_info() {
     echo "Meet URL: $MEET_BASE"
 }
 
-# Main
 case "${1:-help}" in
     new|create|start)
         cmd_new

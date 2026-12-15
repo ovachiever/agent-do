@@ -68,10 +68,10 @@ Environment:
 
 Examples:
   agent-betterstack monitors
-  agent-betterstack show vms-web
+  agent-betterstack show api-gateway
   agent-betterstack incidents --active
-  agent-betterstack availability acme-chat
-  agent-betterstack pause vms-web
+  agent-betterstack availability web-console
+  agent-betterstack pause api-gateway
   agent-betterstack snapshot
 EOF
 }

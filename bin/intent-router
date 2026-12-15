@@ -308,7 +308,7 @@ def execute(
         return 0
 
     # Mode-aware destructive gate: natural-language routes to destructive or
-    # sensitive verbs ask first unless auto mode is on (Erik decision #3).
+    # sensitive verbs ask first unless auto mode is on.
     dangerous = {"destructive", "sensitive"} & set(result.get("attributes") or [])
     if dangerous and os.environ.get("AGENT_DO_AUTO_DESTRUCTIVE") != "1":
         question = (

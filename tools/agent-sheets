@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-sheets - Google Sheets operations
@@ -42,20 +66,23 @@ read_with_api_key() {
         return 1
     fi
 
-    local encoded_range=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$range'))")
+    local encoded_range
+    encoded_range=$("$PYTHON_BIN" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$range")
 
     curl -s "${SHEETS_API}/${sheet_id}/values/${encoded_range}?key=${api_key}" | \
-        python3 -c "
-import sys, json
+        "$PYTHON_BIN" - <<'PYTHON'
+import json
+import sys
+
 r = json.load(sys.stdin)
 if 'values' in r:
     for row in r['values']:
         print('\t'.join(str(cell) for cell in row))
 elif 'error' in r:
-    print(f\"Error: {r['error']['message']}\")
+    print(f"Error: {r['error']['message']}")
 else:
     print('No data')
-"
+PYTHON
 }
 
 # Read using service account
@@ -69,18 +96,19 @@ read_with_service_account() {
         return 1
     fi
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$creds" "$sheet_id" "$range" <<'PYTHON'
+import sys
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
+creds_path, sheet_id, cell_range = sys.argv[1:4]
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets.readonly']
-creds = service_account.Credentials.from_service_account_file('$creds', scopes=SCOPES)
+creds = service_account.Credentials.from_service_account_file(creds_path, scopes=SCOPES)
 service = build('sheets', 'v4', credentials=creds)
 
 result = service.spreadsheets().values().get(
-    spreadsheetId='$sheet_id',
-    range='$range'
+    spreadsheetId=sheet_id,
+    range=cell_range
 ).execute()
 
 values = result.get('values', [])
@@ -98,7 +126,6 @@ cmd_read() {
         return 1
     fi
 
-    # Try API key first, then service account
     if [[ -n "${GOOGLE_API_KEY:-}" ]]; then
         read_with_api_key "$sheet_id" "$range"
     elif [[ -n "${GOOGLE_CREDENTIALS_FILE:-}" ]]; then
@@ -126,7 +153,7 @@ cmd_write() {
         return 1
     fi
 
-    python3 - "$creds" "$sheet_id" "$range" "$values" << 'PYTHON'
+    "$PYTHON_BIN" - "$creds" "$sheet_id" "$range" "$values" <<'PYTHON'
 import sys
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -164,21 +191,21 @@ cmd_append() {
         return 1
     fi
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$creds" "$sheet_id" "$values" <<'PYTHON'
+import sys
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
+creds_path, sheet_id, raw_values = sys.argv[1:4]
 SCOPES = ['https://www.googleapis.com/auth/spreadsheets']
-creds = service_account.Credentials.from_service_account_file('$creds', scopes=SCOPES)
+creds = service_account.Credentials.from_service_account_file(creds_path, scopes=SCOPES)
 service = build('sheets', 'v4', credentials=creds)
 
-# Parse values (comma-separated)
-values = [['$values'.replace("'", "").split(',')]]
+values = [raw_values.split(',')]
 
 body = {'values': values}
 result = service.spreadsheets().values().append(
-    spreadsheetId='$sheet_id',
+    spreadsheetId=sheet_id,
     range='Sheet1!A1',
     valueInputOption='USER_ENTERED',
     insertDataOption='INSERT_ROWS',
@@ -201,7 +228,7 @@ cmd_create() {
         echo "Error: GOOGLE_CREDENTIALS_FILE required for creating"
         return 1
     fi
-    python3 - "$title" "$creds" << 'PYTHON'
+    "$PYTHON_BIN" - "$title" "$creds" <<'PYTHON'
 import sys
 from google.oauth2 import service_account
 from googleapiclient.discovery import build
@@ -227,15 +254,17 @@ cmd_list() {
     local api_key="${GOOGLE_API_KEY:-}"
     if [[ -n "$api_key" ]]; then
         curl -s "${SHEETS_API}/${sheet_id}?key=${api_key}&fields=sheets.properties.title" | \
-            python3 -c "
-import sys, json
+            "$PYTHON_BIN" - <<'PYTHON'
+import json
+import sys
+
 r = json.load(sys.stdin)
 if 'sheets' in r:
     for sheet in r['sheets']:
         print(sheet['properties']['title'])
 else:
-    print(f'Error: {r}')
-"
+    print(f"Error: {r}")
+PYTHON
     else
         echo "Error: GOOGLE_API_KEY required"
         return 1

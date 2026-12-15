@@ -304,8 +304,7 @@ def markdown_to_doc(md_text: str, *, image_resolver=None) -> dict[str, Any]:
             content.append({"type": "horizontal_rule"})
             i += 1
             continue
-        # Substack button widgets; node shapes copied verbatim from a
-        # hand-formatted draft (post 213632223), the layout Erik builds manually.
+        # Substack button widgets matching the ProseMirror editor schema.
         if line.strip().lower() == "[subscribe]":
             content.append({"type": "button", "attrs": {
                 "url": "%%checkout_url%%", "text": "Subscribe now",

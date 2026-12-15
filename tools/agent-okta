@@ -74,12 +74,12 @@ Environment:
 
 Examples:
   agent-okta apps
-  agent-okta app "Acme Align"
+  agent-okta app "Acme Portal"
   agent-okta app-create-oidc "My App" --type web --redirect-uris "http://localhost:3000/callback"
-  agent-okta app-creds "Acme Align"
-  agent-okta app-update "Acme Align" --redirect-uris "http://localhost:3000/cb,https://app.example.com/cb"
-  agent-okta app-assign-group "Acme Align" "Everyone"
-  agent-okta users --search "erik"
+  agent-okta app-creds "Acme Portal"
+  agent-okta app-update "Acme Portal" --redirect-uris "http://localhost:3000/cb,https://app.example.com/cb"
+  agent-okta app-assign-group "Acme Portal" "Everyone"
+  agent-okta users --search "alex"
   agent-okta auth-server default
   agent-okta logs --since 1h
   agent-okta snapshot
@@ -202,7 +202,7 @@ resolve_app() {
     fi
 
     local result
-    result=$(okta_request GET "/apps?q=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$name_or_id'))")&limit=1")
+    result=$(okta_request GET "/apps?q=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name_or_id")&limit=1")
 
     local app_id
     app_id=$(echo "$result" | python3 -c "
@@ -230,7 +230,7 @@ resolve_user() {
 
     # Okta accepts login (email) directly in the URL path
     local result
-    result=$(okta_request GET "/users/$(python3 -c "import urllib.parse; print(urllib.parse.quote('$name_or_id'))")")
+    result=$(okta_request GET "/users/$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name_or_id")")
 
     local user_id
     user_id=$(echo "$result" | python3 -c "
@@ -256,7 +256,7 @@ resolve_group() {
     fi
 
     local result
-    result=$(okta_request GET "/groups?q=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$name_or_id'))")&limit=1")
+    result=$(okta_request GET "/groups?q=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name_or_id")&limit=1")
 
     local group_id
     group_id=$(echo "$result" | python3 -c "
@@ -865,7 +865,7 @@ cmd_users() {
     local endpoint="/users"
     if [[ -n "$search" ]]; then
         local encoded
-        encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$search'))")
+        encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$search")
         # Use q= for simple searches, search= for expressions with operators
         if [[ "$search" == *" eq "* || "$search" == *" sw "* || "$search" == *" co "* ]]; then
             endpoint="/users?search=$encoded"
@@ -934,7 +934,7 @@ cmd_groups() {
     local endpoint="/groups"
     if [[ -n "$search" ]]; then
         local encoded
-        encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$search'))")
+        encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$search")
         endpoint="/groups?q=$encoded"
     fi
 
@@ -1167,7 +1167,7 @@ cmd_logs() {
     local endpoint="/logs?since=$start_time&limit=50&sortOrder=DESCENDING"
     if [[ -n "$filter" ]]; then
         local encoded_filter
-        encoded_filter=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$filter'))")
+        encoded_filter=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$filter")
         endpoint="${endpoint}&filter=$encoded_filter"
     fi
 

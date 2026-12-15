@@ -36,11 +36,36 @@ except ModuleNotFoundError:  # pragma: no cover
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "lib"))
-    from ai_router import call_json_model  # type: ignore
+    from ai_router import call_json_model, llm_call  # type: ignore
+    from models import PROVIDER_KEYS as _CORE_PROVIDER_KEYS, candidates as _core_model_candidates  # type: ignore
 except Exception:  # pragma: no cover
     call_json_model = None
+    llm_call = None
+    _CORE_PROVIDER_KEYS = {}
+    _core_model_candidates = None
 
 import canvas as canvas_mod  # noqa: E402
+
+
+def _resolve_default_synthesis_model() -> dict[str, Any]:
+    """Resolve synthesis model via lib/models.py with a public GA fallback."""
+    if _core_model_candidates is not None:
+        try:
+            deep_candidates = _core_model_candidates("deep")
+            for cand in deep_candidates:
+                if cand.get("provider") == "openai":
+                    return {
+                        "provider": "openai",
+                        "model": str(cand["model"]),
+                        "env": _CORE_PROVIDER_KEYS.get("openai", "OPENAI_API_KEY"),
+                    }
+        except Exception:
+            pass
+    return {
+        "provider": "openai",
+        "model": "gpt-4.1",
+        "env": "OPENAI_API_KEY",
+    }
 
 
 NO_LOCAL_VAULT = 3
@@ -60,14 +85,16 @@ EXCLUDED_DIRS = {
 }
 
 
+_DEFAULT_SYNTHESIS = _resolve_default_synthesis_model()
+
 MODEL_REGISTRY: dict[str, dict[str, Any]] = {
     "synthesis": {
-        "provider": "openai",
-        "model": "gpt-5.5",
-        "env": "OPENAI_API_KEY",
+        "provider": _DEFAULT_SYNTHESIS["provider"],
+        "model": _DEFAULT_SYNTHESIS["model"],
+        "env": _DEFAULT_SYNTHESIS["env"],
         "reasoning_effort": "high",
         "source": "https://developers.openai.com/api/docs/guides/latest-model",
-        "reason": "current OpenAI latest-model guidance for complex grounded assistants",
+        "reason": "resolved from models.yaml deep role with public GA fallback",
     },
     "embedding": {
         "provider": "voyage",
@@ -2864,14 +2891,17 @@ def extract_openai_text(payload: dict[str, Any]) -> str:
 
 def call_synthesis_model(profile: dict[str, Any], question: str, context: str) -> dict[str, Any]:
     provider = str(profile.get("provider") or "")
-    if provider != "openai":
-        raise AgentObsidianError(f"unsupported synthesis provider: {provider}", code=NEEDS_CLARIFICATION)
-    key = require_api_key(profile)
     prompt = (
         "Answer the question using only the Obsidian vault context below. "
         "Cite source brackets exactly as provided. If the context is insufficient, say what is missing.\n\n"
         f"Question:\n{question}\n\nVault context:\n{context}"
     )
+    if provider != "openai":
+        if llm_call is not None and provider in ("anthropic", "google", "openrouter"):
+            resp = llm_call("deep", [{"role": "user", "content": prompt}])
+            return {"model": resp.model, "raw": resp.raw, "answer": resp.text.strip()}
+        raise AgentObsidianError(f"unsupported synthesis provider: {provider}", code=NEEDS_CLARIFICATION)
+    key = require_api_key(profile)
     payload = {
         "model": profile.get("model"),
         "input": prompt,

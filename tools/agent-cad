@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-cad - CAD file operations
@@ -32,6 +56,10 @@ Examples:
 EOF
 }
 
+lower_ext() {
+    printf '%s' "${1##*.}" | tr '[:upper:]' '[:lower:]'
+}
+
 cmd_view() {
     local file="${1:-}"
 
@@ -40,8 +68,8 @@ cmd_view() {
         return 1
     fi
 
-    local ext="${file##*.}"
-    ext="${ext,,}"  # lowercase
+    local ext
+    ext="$(lower_ext "$file")"
 
     case "$ext" in
         dxf|dwg)
@@ -49,7 +77,7 @@ cmd_view() {
                 librecad "$file" &
             elif command -v freecad &> /dev/null; then
                 freecad "$file" &
-            elif [[ "$(uname)" == "Darwin" ]]; then
+            elif [[ "$(uname -s)" == "Darwin" ]]; then
                 open "$file"
             else
                 echo "Error: No CAD viewer available (install FreeCAD or LibreCAD)"
@@ -59,7 +87,7 @@ cmd_view() {
         step|stp|iges|igs|fcstd)
             if command -v freecad &> /dev/null; then
                 freecad "$file" &
-            elif [[ "$(uname)" == "Darwin" ]]; then
+            elif [[ "$(uname -s)" == "Darwin" ]]; then
                 open "$file"
             else
                 echo "Error: FreeCAD required for STEP/IGES files"
@@ -89,52 +117,48 @@ cmd_convert() {
         return 1
     fi
 
-    local in_ext="${input##*.}"
-    local out_ext="${output##*.}"
-    in_ext="${in_ext,,}"
-    out_ext="${out_ext,,}"
+    local in_ext out_ext
+    in_ext="$(lower_ext "$input")"
+    out_ext="$(lower_ext "$output")"
 
-    # Use FreeCAD for most conversions
     if command -v freecad &> /dev/null || command -v freecadcmd &> /dev/null; then
         local freecad_cmd="freecadcmd"
         command -v freecadcmd &> /dev/null || freecad_cmd="freecad"
 
-        $freecad_cmd -c "
-import FreeCAD
-import Part
-import Mesh
+        AGENT_CAD_INPUT="$input" AGENT_CAD_OUTPUT="$output" AGENT_CAD_IN_EXT="$in_ext" AGENT_CAD_OUT_EXT="$out_ext" \
+            "$freecad_cmd" -c '
+import os, FreeCAD, Part, Mesh
+inp = os.environ["AGENT_CAD_INPUT"]
+out = os.environ["AGENT_CAD_OUTPUT"]
+in_ext = os.environ["AGENT_CAD_IN_EXT"]
+out_ext = os.environ["AGENT_CAD_OUT_EXT"]
 
 doc = FreeCAD.newDocument()
-
-# Import
-if '$in_ext' in ['step', 'stp']:
-    Part.insert('$input', doc.Name)
-elif '$in_ext' in ['iges', 'igs']:
-    Part.insert('$input', doc.Name)
-elif '$in_ext' == 'dxf':
+if in_ext in ("step", "stp", "iges", "igs"):
+    Part.insert(inp, doc.Name)
+elif in_ext == "dxf":
     import importDXF
-    importDXF.insert('$input', doc.Name)
+    importDXF.insert(inp, doc.Name)
 
-# Export
-if '$out_ext' in ['step', 'stp']:
-    Part.export(doc.Objects, '$output')
-elif '$out_ext' in ['stl']:
-    Mesh.export(doc.Objects, '$output')
-elif '$out_ext' in ['obj']:
-    Mesh.export(doc.Objects, '$output')
-elif '$out_ext' == 'dxf':
+if out_ext in ("step", "stp"):
+    Part.export(doc.Objects, out)
+elif out_ext in ("stl", "obj"):
+    Mesh.export(doc.Objects, out)
+elif out_ext == "dxf":
     import importDXF
-    importDXF.export(doc.Objects, '$output')
+    importDXF.export(doc.Objects, out)
 
-print('Converted: $input → $output')
-" 2>/dev/null
-    elif python3 -c "import ezdxf" 2>/dev/null && [[ "$in_ext" == "dxf" || "$out_ext" == "dxf" ]]; then
-        python3 << PYTHON
+print(f"Converted: {inp} -> {out}")
+' 2>/dev/null
+    elif "$PYTHON_BIN" -c "import ezdxf" 2>/dev/null && [[ "$in_ext" == "dxf" && "$out_ext" == "dxf" ]]; then
+        "$PYTHON_BIN" - "$input" "$output" <<'PYTHON'
+import sys
 import ezdxf
-# Basic DXF operations
-doc = ezdxf.readfile('$input')
-doc.saveas('$output')
-print(f"Converted: $input → $output")
+
+inp, out = sys.argv[1], sys.argv[2]
+doc = ezdxf.readfile(inp)
+doc.saveas(out)
+print(f"Converted: {inp} -> {out}")
 PYTHON
     else
         echo "Error: FreeCAD required for CAD conversion"
@@ -156,22 +180,23 @@ cmd_info() {
     echo "Format: ${file##*.}"
     echo
 
-    local ext="${file##*.}"
-    ext="${ext,,}"
+    local ext
+    ext="$(lower_ext "$file")"
 
     case "$ext" in
         dxf)
-            if python3 -c "import ezdxf" 2>/dev/null; then
-                python3 << PYTHON
+            if "$PYTHON_BIN" -c "import ezdxf" 2>/dev/null; then
+                "$PYTHON_BIN" - "$file" <<'PYTHON'
+from collections import Counter
+import sys
 import ezdxf
-doc = ezdxf.readfile('$file')
+
+doc = ezdxf.readfile(sys.argv[1])
 print(f"DXF Version: {doc.dxfversion}")
 print(f"Layers: {len(doc.layers)}")
 msp = doc.modelspace()
 entities = list(msp)
 print(f"Entities: {len(entities)}")
-# Count by type
-from collections import Counter
 types = Counter(e.dxftype() for e in entities)
 for t, c in types.most_common(10):
     print(f"  {t}: {c}")
@@ -181,7 +206,6 @@ PYTHON
             fi
             ;;
         step|stp)
-            # Basic STEP header parsing
             head -50 "$file" | grep -E "FILE_DESCRIPTION|FILE_NAME|FILE_SCHEMA" || true
             ;;
         *)
@@ -217,23 +241,20 @@ cmd_measure() {
         local freecad_cmd="freecadcmd"
         command -v freecadcmd &> /dev/null || freecad_cmd="freecad"
 
-        $freecad_cmd -c "
-import FreeCAD
-import Part
-
+        AGENT_CAD_INPUT="$file" "$freecad_cmd" -c '
+import os, FreeCAD, Part
 doc = FreeCAD.newDocument()
-Part.insert('$file', doc.Name)
-
+Part.insert(os.environ["AGENT_CAD_INPUT"], doc.Name)
 for obj in doc.Objects:
-    if hasattr(obj, 'Shape'):
+    if hasattr(obj, "Shape"):
         shape = obj.Shape
-        print(f'Object: {obj.Name}')
-        print(f'  Bounding Box: {shape.BoundBox}')
-        print(f'  Volume: {shape.Volume:.2f} mm³')
-        print(f'  Area: {shape.Area:.2f} mm²')
-        if hasattr(shape, 'CenterOfMass'):
-            print(f'  Center of Mass: {shape.CenterOfMass}')
-" 2>/dev/null
+        print(f"Object: {obj.Name}")
+        print(f"  Bounding Box: {shape.BoundBox}")
+        print(f"  Volume: {shape.Volume:.2f} mm^3")
+        print(f"  Area: {shape.Area:.2f} mm^2")
+        if hasattr(shape, "CenterOfMass"):
+            print(f"  Center of Mass: {shape.CenterOfMass}")
+' 2>/dev/null
     else
         echo "Error: FreeCAD required for measurements"
         return 1
@@ -248,10 +269,12 @@ cmd_layers() {
         return 1
     fi
 
-    if python3 -c "import ezdxf" 2>/dev/null; then
-        python3 << PYTHON
+    if "$PYTHON_BIN" -c "import ezdxf" 2>/dev/null; then
+        "$PYTHON_BIN" - "$file" <<'PYTHON'
+import sys
 import ezdxf
-doc = ezdxf.readfile('$file')
+
+doc = ezdxf.readfile(sys.argv[1])
 print("Layers:")
 for layer in doc.layers:
     print(f"  {layer.dxf.name}")

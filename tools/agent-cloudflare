@@ -60,10 +60,10 @@ Environment:
 
 Examples:
   agent-cloudflare zones
-  agent-cloudflare visitors oracle.example --since 7d
-  agent-cloudflare top-pages oracle.example
-  agent-cloudflare dns oracle.example
-  agent-cloudflare analytics oracle.example '{ viewer { zones(filter:{zoneTag:"ZONE_ID"}) { httpRequests1dGroups(limit:7) { sum { requests } } } } }'
+  agent-cloudflare visitors example.com --since 7d
+  agent-cloudflare top-pages example.com
+  agent-cloudflare dns example.com
+  agent-cloudflare analytics example.com '{ viewer { zones(filter:{zoneTag:"ZONE_ID"}) { httpRequests1dGroups(limit:7) { sum { requests } } } } }'
   agent-cloudflare snapshot
 EOF
 }

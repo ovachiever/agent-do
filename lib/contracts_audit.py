@@ -1,6 +1,6 @@
 """Behavioral audit of the declared read surface — bounded, tri-state, safe.
 
-Policy (Erik-approved 2026-06-12): only verbs whose beat-union is a subset
+Policy (2026-06-12): only verbs whose beat-union is a subset
 of {snapshot, verify} with NO attributes are invoked, and only when they
 need no arguments. Credentialed tools make live network calls when creds
 are present, so they sit behind include_network (default off). Outcomes

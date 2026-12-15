@@ -1,10 +1,36 @@
 #!/usr/bin/env bash
-# agent-learn - Learning and pattern improvement
+# agent-learn - Learning and outcome-driven routing improvement
 
 set -euo pipefail
 
-LEARN_DIR="${AGENT_DO_HOME:-$HOME/.agent-do}/learning"
-mkdir -p "$LEARN_DIR"
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
+AGENT_HOME="${AGENT_DO_HOME:-$HOME/.agent-do}"
+LEARN_DIR="$AGENT_HOME/learning"
+CACHE_DIR="$AGENT_HOME/cache"
+mkdir -p "$LEARN_DIR" "$CACHE_DIR"
 
 show_help() {
     cat << 'EOF'
@@ -12,21 +38,31 @@ agent-learn - Learning and pattern improvement
 
 Commands:
   correct <intent>         Correct a routing mistake
-  feedback <rating>        Rate last response (1-5)
+  feedback <rating>        Rate last response (1-5) or tool outcome
   patterns                 Show learned patterns
   stats                    Show learning statistics
   export                   Export learned data
   reset                    Reset learning data
 
+Options:
+  --should <command>       Target command for `correct` (e.g. "agent-do ios screenshot")
+  --instead <command>      Incorrect tool/command to demote for `correct`
+  --tool <name>            Explicit tool name for `feedback`
+  --intent <query>         Query/intent context for `feedback`
+  --command <cmd>          Executed command for `feedback`
+  --outcome <status>       Outcome label (`success` or `failure`)
+  --comment <text>         Optional feedback note
+  --json                   Output structured JSON
+
 Learning improves:
   - Intent routing accuracy
-  - Tool selection
+  - Tool selection in `agent-do suggest`
   - Parameter inference
   - User preference adaptation
 
 Examples:
-  agent-learn correct "screenshot ios" --should "agent-ios screenshot"
-  agent-learn feedback 5 --comment "Perfect!"
+  agent-learn correct "screenshot ios" --should "agent-do ios screenshot"
+  agent-learn feedback 5 --tool ios --intent "screenshot ios" --comment "Worked cleanly"
   agent-learn patterns
   agent-learn stats
 EOF
@@ -36,12 +72,19 @@ cmd_correct() {
     local intent=""
     local should=""
     local instead=""
+    local want_json=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --should|-s) should="$2"; shift 2 ;;
-            --instead|-i) instead="$2"; shift 2 ;;
-            *) intent="$1"; shift ;;
+            --should|-s) should="${2:-}"; shift 2 ;;
+            --instead|-i) instead="${2:-}"; shift 2 ;;
+            --json) want_json=1; shift ;;
+            *)
+                if [[ -z "$intent" ]]; then
+                    intent="$1"
+                fi
+                shift
+                ;;
         esac
     done
 
@@ -51,135 +94,300 @@ cmd_correct() {
     fi
 
     if [[ -z "$should" ]]; then
-        read -p "What should this run? " should
+        if [[ -t 0 ]]; then
+            read -r -p "What should this run? " should
+        else
+            echo "Error: --should <command> required"
+            return 1
+        fi
     fi
 
-    python3 << PYTHON
+    LEARN_DIR="$LEARN_DIR" CACHE_DIR="$CACHE_DIR" WANT_JSON="$want_json" \
+        "$PYTHON_BIN" - "$intent" "$should" "$instead" <<'PYTHON'
+from datetime import datetime
 import json
 import os
-from datetime import datetime
+import shlex
+import sqlite3
+import sys
 
-corrections_file = "$LEARN_DIR/corrections.json"
+intent, should_raw, instead_raw = sys.argv[1], sys.argv[2], sys.argv[3]
+learn_dir = os.environ["LEARN_DIR"]
+cache_dir = os.environ["CACHE_DIR"]
+want_json = os.environ.get("WANT_JSON") == "1"
 
+
+def parse_tool_cmd(raw: str) -> tuple[str, str, list[str]]:
+    text = (raw or "").strip()
+    if not text:
+        return "", "", []
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+    if not parts:
+        return "", "", []
+    first = os.path.basename(parts[0])
+    if first == "agent-do":
+        parts = parts[1:]
+        if not parts:
+            return "", "", []
+        tool = parts[0].removeprefix("agent-")
+        cmd = parts[1] if len(parts) > 1 else ""
+        args = parts[2:] if len(parts) > 2 else []
+        return tool, cmd, args
+    if first.startswith("agent-"):
+        tool = first[len("agent-"):]
+        cmd = parts[1] if len(parts) > 1 else ""
+        args = parts[2:] if len(parts) > 2 else []
+        return tool, cmd, args
+    return parts[0], (parts[1] if len(parts) > 1 else ""), (parts[2:] if len(parts) > 2 else [])
+
+
+tool, command, args = parse_tool_cmd(should_raw)
+instead_tool, _, _ = parse_tool_cmd(instead_raw)
+canonical_should = (
+    f"agent-do {tool}" + (f" {command}" if command else "") + (f" {' '.join(args)}" if args else "")
+    if tool
+    else should_raw
+)
+
+corrections_file = os.path.join(learn_dir, "corrections.json")
 if os.path.exists(corrections_file):
-    with open(corrections_file) as f:
+    with open(corrections_file, encoding="utf-8") as f:
         corrections = json.load(f)
 else:
     corrections = []
 
-corrections.append({
-    'intent': '''$intent''',
-    'should': '''$should''',
-    'instead': '''$instead''' or None,
-    'timestamp': datetime.now().isoformat()
-})
+entry = {
+    "intent": intent,
+    "should": canonical_should,
+    "raw_should": should_raw,
+    "tool": tool or None,
+    "command": command or None,
+    "instead": instead_raw or None,
+    "instead_tool": instead_tool or None,
+    "timestamp": datetime.now().isoformat(),
+}
+corrections.append(entry)
 
-with open(corrections_file, 'w') as f:
+with open(corrections_file, "w", encoding="utf-8") as f:
     json.dump(corrections, f, indent=2)
 
-# Also add to pattern cache for immediate effect
-cache_dir = os.path.expanduser("~/.agent-do/cache")
-os.makedirs(cache_dir, exist_ok=True)
+outcomes_file = os.path.join(learn_dir, "outcomes.jsonl")
+with open(outcomes_file, "a", encoding="utf-8") as out:
+    if tool:
+        out.write(json.dumps({
+            "kind": "correction",
+            "intent": intent,
+            "tool": tool,
+            "command": canonical_should,
+            "outcome": "success",
+            "rating": 5,
+            "timestamp": entry["timestamp"],
+        }) + "\n")
+    if instead_tool and instead_tool != tool:
+        out.write(json.dumps({
+            "kind": "correction_demote",
+            "intent": intent,
+            "tool": instead_tool,
+            "command": instead_raw,
+            "outcome": "failure",
+            "rating": 1,
+            "timestamp": entry["timestamp"],
+        }) + "\n")
 
-# Parse the command
-parts = '''$should'''.split()
-if parts and parts[0].startswith('agent-'):
-    tool = parts[0].replace('agent-', '')
-    command = parts[1] if len(parts) > 1 else ''
-    args = parts[2:] if len(parts) > 2 else []
-
-    # Update pattern cache
-    import sqlite3
+if tool:
+    os.makedirs(cache_dir, exist_ok=True)
     db_path = os.path.join(cache_dir, "patterns.db")
     conn = sqlite3.connect(db_path)
-    conn.execute('''CREATE TABLE IF NOT EXISTS patterns
-                    (intent TEXT PRIMARY KEY, result TEXT, hits INTEGER DEFAULT 1)''')
-
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS patterns "
+        "(intent TEXT PRIMARY KEY, result TEXT, hits INTEGER DEFAULT 1)"
+    )
     result = json.dumps({
-        'tool': tool,
-        'command': command,
-        'args': args,
-        'flags': {},
-        'confidence': 1.0,
-        'explanation': 'User correction'
+        "tool": tool,
+        "command": command,
+        "args": args,
+        "flags": {},
+        "confidence": 1.0,
+        "explanation": "User correction",
     })
-
-    conn.execute('''INSERT OR REPLACE INTO patterns (intent, result, hits)
-                    VALUES (?, ?, COALESCE((SELECT hits FROM patterns WHERE intent = ?) + 1, 1))''',
-                 ('''$intent'''.lower(), result, '''$intent'''.lower()))
+    norm_intent = intent.strip().lower()
+    conn.execute(
+        "INSERT OR REPLACE INTO patterns (intent, result, hits) "
+        "VALUES (?, ?, COALESCE((SELECT hits FROM patterns WHERE intent = ?) + 1, 1))",
+        (norm_intent, result, norm_intent),
+    )
     conn.commit()
     conn.close()
 
-print(f"Learned: '{intent}' → '{should}'")
-print("This correction will be used for future similar requests.")
+if want_json:
+    print(json.dumps({"ok": True, "learned": entry}, indent=2))
+else:
+    print(f"Learned: '{intent}' -> '{should_raw}'")
+    print("This correction will be used for future similar requests.")
 PYTHON
 }
 
 cmd_feedback() {
-    local rating="${1:-}"
+    local rating=""
     local comment=""
+    local tool=""
+    local intent=""
+    local command_str=""
+    local outcome=""
+    local want_json=0
 
-    shift || true
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --comment|-c) comment="$2"; shift 2 ;;
-            *) shift ;;
+            --comment|-c) comment="${2:-}"; shift 2 ;;
+            --tool|-t) tool="${2:-}"; shift 2 ;;
+            --intent|-i) intent="${2:-}"; shift 2 ;;
+            --command) command_str="${2:-}"; shift 2 ;;
+            --outcome|-o) outcome="${2:-}"; shift 2 ;;
+            --json) want_json=1; shift ;;
+            *)
+                if [[ -z "$rating" ]]; then
+                    rating="$1"
+                fi
+                shift
+                ;;
         esac
     done
+
+    if [[ -z "$rating" && -n "$outcome" ]]; then
+        case "$outcome" in
+            success|ok|pass|passed) rating="5" ;;
+            failure|fail|failed|error) rating="1" ;;
+        esac
+    fi
 
     if [[ -z "$rating" ]] || [[ ! "$rating" =~ ^[1-5]$ ]]; then
         echo "Error: Rating required (1-5)"
         return 1
     fi
 
-    python3 << PYTHON
+    AGENT_HOME="$AGENT_HOME" LEARN_DIR="$LEARN_DIR" WANT_JSON="$want_json" \
+        "$PYTHON_BIN" - "$rating" "$comment" "$tool" "$intent" "$command_str" "$outcome" <<'PYTHON'
+from datetime import datetime
 import json
 import os
-from datetime import datetime
+import shlex
+import sys
 
-feedback_file = "$LEARN_DIR/feedback.json"
+try:
+    import yaml
+except ModuleNotFoundError:
+    yaml = None
 
+rating = int(sys.argv[1])
+comment, tool, intent, command_str, outcome = sys.argv[2:7]
+agent_home = os.environ["AGENT_HOME"]
+learn_dir = os.environ["LEARN_DIR"]
+want_json = os.environ.get("WANT_JSON") == "1"
+
+
+def infer_tool_from_command(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or text == "unknown":
+        return ""
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+    if not parts:
+        return ""
+    first = os.path.basename(parts[0])
+    if first == "agent-do" and len(parts) > 1:
+        return parts[1].removeprefix("agent-")
+    if first.startswith("agent-"):
+        return first[len("agent-"):]
+    return first
+
+
+last_command = command_str
+if not last_command:
+    history_file = os.path.join(agent_home, "state.yaml")
+    if os.path.exists(history_file) and yaml is not None:
+        with open(history_file, encoding="utf-8") as f:
+            state = yaml.safe_load(f) or {}
+        last_command = str(state.get("last_command") or "unknown")
+    else:
+        last_command = "unknown"
+
+resolved_tool = (tool or infer_tool_from_command(last_command)).strip()
+if not outcome:
+    if rating >= 4:
+        outcome = "success"
+    elif rating <= 2:
+        outcome = "failure"
+    else:
+        outcome = "neutral"
+
+now = datetime.now().isoformat()
+record = {
+    "rating": rating,
+    "outcome": outcome,
+    "tool": resolved_tool or None,
+    "intent": intent or None,
+    "comment": comment or None,
+    "command": last_command,
+    "timestamp": now,
+}
+
+feedback_file = os.path.join(learn_dir, "feedback.json")
 if os.path.exists(feedback_file):
-    with open(feedback_file) as f:
+    with open(feedback_file, encoding="utf-8") as f:
         feedback = json.load(f)
 else:
     feedback = []
-
-# Get last command from history if available
-history_file = os.path.expanduser("~/.agent-do/state.yaml")
-last_command = "unknown"
-if os.path.exists(history_file):
-    import yaml
-    with open(history_file) as f:
-        state = yaml.safe_load(f) or {}
-    last_command = state.get('last_command', 'unknown')
-
-feedback.append({
-    'rating': int('$rating'),
-    'comment': '''$comment''' or None,
-    'command': last_command,
-    'timestamp': datetime.now().isoformat()
-})
-
-with open(feedback_file, 'w') as f:
+feedback.append(record)
+with open(feedback_file, "w", encoding="utf-8") as f:
     json.dump(feedback, f, indent=2)
 
-print(f"Feedback recorded: {$rating}/5")
-if '''$comment''':
-    print(f"Comment: $comment")
+if resolved_tool:
+    outcomes_file = os.path.join(learn_dir, "outcomes.jsonl")
+    with open(outcomes_file, "a", encoding="utf-8") as out:
+        out.write(json.dumps({
+            "kind": "feedback",
+            "tool": resolved_tool,
+            "intent": intent or None,
+            "command": last_command if last_command != "unknown" else None,
+            "outcome": outcome,
+            "rating": rating,
+            "timestamp": now,
+        }) + "\n")
+
+if want_json:
+    print(json.dumps({"ok": True, "feedback": record}, indent=2))
+else:
+    print(f"Feedback recorded: {rating}/5")
+    if comment:
+        print(f"Comment: {comment}")
 PYTHON
+}
+
+cmd_record() {
+    local tool="${1:-}"
+    local outcome="${2:-}"
+    shift 2 || true
+    if [[ -z "$tool" || -z "$outcome" ]]; then
+        echo "Usage: agent-learn record <tool> <success|failure> [--intent <query>] [--command <cmd>]"
+        return 1
+    fi
+    cmd_feedback --tool "$tool" --outcome "$outcome" "$@"
 }
 
 cmd_patterns() {
     local want_json="${WANT_JSON:-0}"
-    WANT_JSON="$want_json" python3 << 'PYTHON'
-import sqlite3
-import os
+    WANT_JSON="$want_json" CACHE_DIR="$CACHE_DIR" "$PYTHON_BIN" - <<'PYTHON'
 import json
+import os
+import sqlite3
 
 want_json = os.environ.get("WANT_JSON") == "1"
-
-cache_dir = os.path.expanduser("~/.agent-do/cache")
+cache_dir = os.environ["CACHE_DIR"]
 db_path = os.path.join(cache_dir, "patterns.db")
 
 rows = []
@@ -198,8 +406,8 @@ if want_json:
             result = {}
         patterns.append({
             "intent": intent,
-            "tool": result.get('tool', '?'),
-            "command": result.get('command', ''),
+            "tool": result.get("tool", "?"),
+            "command": result.get("command", ""),
             "result": result,
             "hits": hits,
         })
@@ -214,27 +422,27 @@ print("Learned patterns (top 20 by usage):")
 print()
 for intent, result_json, hits in rows:
     result = json.loads(result_json)
-    tool = result.get('tool', '?')
-    command = result.get('command', '')
-    print(f"  \"{intent}\" → agent-{tool} {command}")
+    tool = result.get("tool", "?")
+    command = result.get("command", "")
+    print(f'  "{intent}" -> agent-do {tool} {command}'.rstrip())
     print(f"    (used {hits} times)")
 PYTHON
 }
 
 cmd_stats() {
     local want_json="${WANT_JSON:-0}"
-    WANT_JSON="$want_json" LEARN_DIR="$LEARN_DIR" python3 << 'PYTHON'
+    WANT_JSON="$want_json" LEARN_DIR="$LEARN_DIR" CACHE_DIR="$CACHE_DIR" "$PYTHON_BIN" - <<'PYTHON'
+from datetime import datetime, timedelta
 import json
 import os
 import sqlite3
-from datetime import datetime, timedelta
 
 want_json = os.environ.get("WANT_JSON") == "1"
 learn_dir = os.environ["LEARN_DIR"]
+cache_dir = os.environ["CACHE_DIR"]
 
 corrections_file = os.path.join(learn_dir, "corrections.json")
 feedback_file = os.path.join(learn_dir, "feedback.json")
-cache_dir = os.path.expanduser("~/.agent-do/cache")
 db_path = os.path.join(cache_dir, "patterns.db")
 
 if want_json:
@@ -248,18 +456,20 @@ if want_json:
 
     corrections = []
     if os.path.exists(corrections_file):
-        with open(corrections_file) as f:
+        with open(corrections_file, encoding="utf-8") as f:
             corrections = json.load(f)
         payload["corrections"]["total"] = len(corrections)
-        recent = [c for c in corrections
-                  if datetime.fromisoformat(c['timestamp']) > datetime.now() - timedelta(days=7)]
+        recent = [
+            c for c in corrections
+            if datetime.fromisoformat(c["timestamp"]) > datetime.now() - timedelta(days=7)
+        ]
         payload["corrections"]["last_7_days"] = len(recent)
 
     feedback = []
     if os.path.exists(feedback_file):
-        with open(feedback_file) as f:
+        with open(feedback_file, encoding="utf-8") as f:
             feedback = json.load(f)
-        ratings = [f['rating'] for f in feedback]
+        ratings = [f["rating"] for f in feedback]
         avg = sum(ratings) / len(ratings) if ratings else 0
         payload["feedback"]["total"] = len(feedback)
         payload["feedback"]["average_rating"] = round(avg, 1)
@@ -274,11 +484,13 @@ if want_json:
         payload["patterns"]["total_hits"] = total_hits or 0
 
     if os.path.exists(corrections_file) and os.path.exists(feedback_file):
-        recent_feedback = [f for f in feedback
-                           if datetime.fromisoformat(f['timestamp']) > datetime.now() - timedelta(days=30)]
+        recent_feedback = [
+            f for f in feedback
+            if datetime.fromisoformat(f["timestamp"]) > datetime.now() - timedelta(days=30)
+        ]
         if len(recent_feedback) >= 5:
-            recent_avg = sum(f['rating'] for f in recent_feedback[-10:]) / min(10, len(recent_feedback))
-            old_avg = sum(f['rating'] for f in recent_feedback[:10]) / min(10, len(recent_feedback))
+            recent_avg = sum(f["rating"] for f in recent_feedback[-10:]) / min(10, len(recent_feedback))
+            old_avg = sum(f["rating"] for f in recent_feedback[:10]) / min(10, len(recent_feedback))
             payload["trend"] = {
                 "recent_average": round(recent_avg, 1),
                 "earlier_average": round(old_avg, 1),
@@ -291,52 +503,49 @@ if want_json:
 print("Learning Statistics")
 print("=" * 40)
 
-# Corrections
 if os.path.exists(corrections_file):
-    with open(corrections_file) as f:
+    with open(corrections_file, encoding="utf-8") as f:
         corrections = json.load(f)
     print(f"\nCorrections: {len(corrections)}")
-
-    # Recent corrections
-    recent = [c for c in corrections
-              if datetime.fromisoformat(c['timestamp']) > datetime.now() - timedelta(days=7)]
+    recent = [
+        c for c in corrections
+        if datetime.fromisoformat(c["timestamp"]) > datetime.now() - timedelta(days=7)
+    ]
     print(f"  Last 7 days: {len(recent)}")
 
-# Feedback
+feedback = []
 if os.path.exists(feedback_file):
-    with open(feedback_file) as f:
+    with open(feedback_file, encoding="utf-8") as f:
         feedback = json.load(f)
-
-    ratings = [f['rating'] for f in feedback]
+    ratings = [f["rating"] for f in feedback]
     avg = sum(ratings) / len(ratings) if ratings else 0
     print(f"\nFeedback entries: {len(feedback)}")
     print(f"  Average rating: {avg:.1f}/5")
-    print(f"  Distribution: ", end="")
+    print("  Distribution: ", end="")
     for i in range(1, 6):
         count = ratings.count(i)
-        print(f"{i}★:{count} ", end="")
+        print(f"{i}*:{count} ", end="")
     print()
 
-# Pattern cache
 if os.path.exists(db_path):
     conn = sqlite3.connect(db_path)
     cursor = conn.execute("SELECT COUNT(*), SUM(hits) FROM patterns")
     count, total_hits = cursor.fetchone()
     conn.close()
-
     print(f"\nCached patterns: {count or 0}")
     print(f"  Total cache hits: {total_hits or 0}")
 
-# Improvement metrics
 print("\n" + "=" * 40)
 if os.path.exists(corrections_file) and os.path.exists(feedback_file):
-    recent_feedback = [f for f in feedback
-                       if datetime.fromisoformat(f['timestamp']) > datetime.now() - timedelta(days=30)]
+    recent_feedback = [
+        f for f in feedback
+        if datetime.fromisoformat(f["timestamp"]) > datetime.now() - timedelta(days=30)
+    ]
     if len(recent_feedback) >= 5:
-        recent_avg = sum(f['rating'] for f in recent_feedback[-10:]) / min(10, len(recent_feedback))
-        old_avg = sum(f['rating'] for f in recent_feedback[:10]) / min(10, len(recent_feedback))
+        recent_avg = sum(f["rating"] for f in recent_feedback[-10:]) / min(10, len(recent_feedback))
+        old_avg = sum(f["rating"] for f in recent_feedback[:10]) / min(10, len(recent_feedback))
         if recent_avg > old_avg:
-            print(f"📈 Improving! Recent: {recent_avg:.1f} vs Earlier: {old_avg:.1f}")
+            print(f"Improving: Recent {recent_avg:.1f} vs Earlier {old_avg:.1f}")
         else:
             print(f"Steady performance: {recent_avg:.1f}/5")
 PYTHON
@@ -345,47 +554,48 @@ PYTHON
 cmd_export() {
     local output="${1:-learning_data.json}"
 
-    python3 << PYTHON
+    LEARN_DIR="$LEARN_DIR" CACHE_DIR="$CACHE_DIR" "$PYTHON_BIN" - "$output" <<'PYTHON'
 import json
 import os
 import sqlite3
+import sys
+
+out_path = sys.argv[1]
+learn_dir = os.environ["LEARN_DIR"]
+cache_dir = os.environ["CACHE_DIR"]
 
 data = {
-    'corrections': [],
-    'feedback': [],
-    'patterns': []
+    "corrections": [],
+    "feedback": [],
+    "patterns": [],
 }
 
-# Corrections
-corrections_file = "$LEARN_DIR/corrections.json"
+corrections_file = os.path.join(learn_dir, "corrections.json")
 if os.path.exists(corrections_file):
-    with open(corrections_file) as f:
-        data['corrections'] = json.load(f)
+    with open(corrections_file, encoding="utf-8") as f:
+        data["corrections"] = json.load(f)
 
-# Feedback
-feedback_file = "$LEARN_DIR/feedback.json"
+feedback_file = os.path.join(learn_dir, "feedback.json")
 if os.path.exists(feedback_file):
-    with open(feedback_file) as f:
-        data['feedback'] = json.load(f)
+    with open(feedback_file, encoding="utf-8") as f:
+        data["feedback"] = json.load(f)
 
-# Patterns from cache
-cache_dir = os.path.expanduser("~/.agent-do/cache")
 db_path = os.path.join(cache_dir, "patterns.db")
 if os.path.exists(db_path):
     conn = sqlite3.connect(db_path)
     cursor = conn.execute("SELECT intent, result, hits FROM patterns")
     for intent, result, hits in cursor.fetchall():
-        data['patterns'].append({
-            'intent': intent,
-            'result': json.loads(result),
-            'hits': hits
+        data["patterns"].append({
+            "intent": intent,
+            "result": json.loads(result),
+            "hits": hits,
         })
     conn.close()
 
-with open('$output', 'w') as f:
+with open(out_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 
-print(f"Exported to: $output")
+print(f"Exported to: {out_path}")
 print(f"  Corrections: {len(data['corrections'])}")
 print(f"  Feedback: {len(data['feedback'])}")
 print(f"  Patterns: {len(data['patterns'])}")
@@ -402,8 +612,8 @@ cmd_reset() {
         [[ ! $REPLY =~ ^[Yy]$ ]] && return 0
     fi
 
-    rm -f "$LEARN_DIR"/*.json
-    rm -f "$HOME/.agent-do/cache/patterns.db"
+    rm -f "$LEARN_DIR"/*.json "$LEARN_DIR"/*.jsonl
+    rm -f "$CACHE_DIR/patterns.db"
     echo "Learning data reset"
 }
 
@@ -415,56 +625,60 @@ cmd_import() {
         return 1
     fi
 
-    python3 << PYTHON
+    LEARN_DIR="$LEARN_DIR" CACHE_DIR="$CACHE_DIR" "$PYTHON_BIN" - "$input" <<'PYTHON'
 import json
 import os
 import sqlite3
+import sys
 
-with open('$input') as f:
+input_path = sys.argv[1]
+learn_dir = os.environ["LEARN_DIR"]
+cache_dir = os.environ["CACHE_DIR"]
+
+with open(input_path, encoding="utf-8") as f:
     data = json.load(f)
 
-# Import corrections
-if data.get('corrections'):
-    corrections_file = "$LEARN_DIR/corrections.json"
+if data.get("corrections"):
+    corrections_file = os.path.join(learn_dir, "corrections.json")
     existing = []
     if os.path.exists(corrections_file):
-        with open(corrections_file) as f:
+        with open(corrections_file, encoding="utf-8") as f:
             existing = json.load(f)
-    existing.extend(data['corrections'])
-    with open(corrections_file, 'w') as f:
+    existing.extend(data["corrections"])
+    with open(corrections_file, "w", encoding="utf-8") as f:
         json.dump(existing, f, indent=2)
     print(f"Imported {len(data['corrections'])} corrections")
 
-# Import feedback
-if data.get('feedback'):
-    feedback_file = "$LEARN_DIR/feedback.json"
+if data.get("feedback"):
+    feedback_file = os.path.join(learn_dir, "feedback.json")
     existing = []
     if os.path.exists(feedback_file):
-        with open(feedback_file) as f:
+        with open(feedback_file, encoding="utf-8") as f:
             existing = json.load(f)
-    existing.extend(data['feedback'])
-    with open(feedback_file, 'w') as f:
+    existing.extend(data["feedback"])
+    with open(feedback_file, "w", encoding="utf-8") as f:
         json.dump(existing, f, indent=2)
     print(f"Imported {len(data['feedback'])} feedback entries")
 
-# Import patterns
-if data.get('patterns'):
-    cache_dir = os.path.expanduser("~/.agent-do/cache")
+if data.get("patterns"):
     os.makedirs(cache_dir, exist_ok=True)
     db_path = os.path.join(cache_dir, "patterns.db")
     conn = sqlite3.connect(db_path)
-    conn.execute('''CREATE TABLE IF NOT EXISTS patterns
-                    (intent TEXT PRIMARY KEY, result TEXT, hits INTEGER DEFAULT 1)''')
-    for p in data['patterns']:
-        conn.execute('''INSERT OR REPLACE INTO patterns (intent, result, hits) VALUES (?, ?, ?)''',
-                     (p['intent'], json.dumps(p['result']), p.get('hits', 1)))
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS patterns "
+        "(intent TEXT PRIMARY KEY, result TEXT, hits INTEGER DEFAULT 1)"
+    )
+    for p in data["patterns"]:
+        conn.execute(
+            "INSERT OR REPLACE INTO patterns (intent, result, hits) VALUES (?, ?, ?)",
+            (p["intent"], json.dumps(p["result"]), p.get("hits", 1)),
+        )
     conn.commit()
     conn.close()
     print(f"Imported {len(data['patterns'])} patterns")
 PYTHON
 }
 
-# Main
 case "${1:-help}" in
     correct|fix)
         shift
@@ -474,8 +688,12 @@ case "${1:-help}" in
         shift
         cmd_feedback "$@"
         ;;
-    patterns|learned)
+    record|outcome)
         shift
+        cmd_record "$@"
+        ;;
+    patterns|learned)
+        shift || true
         WANT_JSON=0
         for arg in "$@"; do
             [[ "$arg" == "--json" ]] && WANT_JSON=1
@@ -484,7 +702,7 @@ case "${1:-help}" in
         cmd_patterns
         ;;
     stats|statistics)
-        shift
+        shift || true
         WANT_JSON=0
         for arg in "$@"; do
             [[ "$arg" == "--json" ]] && WANT_JSON=1

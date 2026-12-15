@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-pdf - PDF operations
@@ -26,17 +50,6 @@ Examples:
 EOF
 }
 
-# Check for PDF tools
-check_tools() {
-    if command -v pdftotext &> /dev/null; then
-        echo "poppler"
-    elif command -v pdf2txt.py &> /dev/null; then
-        echo "pdfminer"
-    else
-        echo ""
-    fi
-}
-
 cmd_read() {
     local file="${1:-}"
 
@@ -49,17 +62,28 @@ cmd_read() {
         pdftotext -layout "$file" -
     elif command -v pdf2txt.py &> /dev/null; then
         pdf2txt.py "$file"
-    elif command -v python3 &> /dev/null; then
-        # Try with PyMuPDF
-        python3 << PYTHON
+    elif [[ -n "$PYTHON_BIN" ]]; then
+        "$PYTHON_BIN" - "$file" <<'PYTHON'
+import sys
+
+pdf_path = sys.argv[1]
 try:
     import fitz
-    doc = fitz.open("$file")
+    doc = fitz.open(pdf_path)
     for page in doc:
         print(page.get_text())
 except ImportError:
-    print("Error: Install poppler-utils, pdfminer, or PyMuPDF")
-    exit(1)
+    try:
+        from pypdf import PdfReader
+    except ImportError:
+        try:
+            from PyPDF2 import PdfReader
+        except ImportError:
+            print("Error: Install poppler-utils, pdfminer, pypdf, or PyMuPDF", file=sys.stderr)
+            sys.exit(1)
+    reader = PdfReader(pdf_path)
+    for page in reader.pages:
+        print(page.extract_text() or "")
 PYTHON
     else
         echo "Error: No PDF reader found (install poppler-utils)"
@@ -82,14 +106,16 @@ cmd_info() {
     else
         echo "File: $file"
         echo "Size: $(stat -f%z "$file" 2>/dev/null || stat -c%s "$file") bytes"
-        # Try to get page count with python
-        if command -v python3 &> /dev/null; then
-            python3 << PYTHON
+        if [[ -n "$PYTHON_BIN" ]]; then
+            "$PYTHON_BIN" - "$file" <<'PYTHON'
+import sys
+
+pdf_path = sys.argv[1]
 try:
     import fitz
-    doc = fitz.open("$file")
+    doc = fitz.open(pdf_path)
     print(f"Pages: {doc.page_count}")
-except:
+except Exception:
     pass
 PYTHON
         fi
@@ -169,8 +195,10 @@ cmd_compress() {
            -dPDFSETTINGS=/ebook -dNOPAUSE -dQUIET -dBATCH \
            -sOutputFile="$output" "$file"
 
-        local orig_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file")
-        local new_size=$(stat -f%z "$output" 2>/dev/null || stat -c%s "$output")
+        local orig_size
+        orig_size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file")
+        local new_size
+        new_size=$(stat -f%z "$output" 2>/dev/null || stat -c%s "$output")
         echo "Compressed: $orig_size -> $new_size bytes"
         echo "Output: $output"
     else
@@ -207,15 +235,18 @@ cmd_pages() {
 
     if command -v pdfinfo &> /dev/null; then
         pdfinfo "$file" | grep "Pages:" | awk '{print $2}'
-    elif command -v python3 &> /dev/null; then
-        python3 << PYTHON
+    elif [[ -n "$PYTHON_BIN" ]]; then
+        "$PYTHON_BIN" - "$file" <<'PYTHON'
+import sys
+
+pdf_path = sys.argv[1]
 try:
     import fitz
-    doc = fitz.open("$file")
+    doc = fitz.open(pdf_path)
     print(doc.page_count)
 except ImportError:
-    print("Error: Install poppler-utils or PyMuPDF")
-    exit(1)
+    print("Error: Install poppler-utils or PyMuPDF", file=sys.stderr)
+    sys.exit(1)
 PYTHON
     else
         echo "Error: pdfinfo required"
@@ -224,14 +255,16 @@ PYTHON
 }
 
 cmd_snapshot() {
-    python3 -c "
-import json, os, shutil
+    "$PYTHON_BIN" - <<'PYTHON'
+import json
+import os
+import shutil
+import subprocess
 
 tools = {}
 for t in ['pdftotext', 'pdftk', 'qpdf', 'gs', 'pdfinfo']:
     tools[t] = shutil.which(t) is not None
 
-# Python PDF libs
 for mod in ['PyPDF2', 'pdfplumber', 'reportlab']:
     try:
         __import__(mod)
@@ -245,20 +278,20 @@ for f in sorted(os.listdir('.')):
         size = os.path.getsize(f)
         pages = ''
         if tools.get('pdfinfo'):
-            import subprocess
             try:
                 r = subprocess.run(['pdfinfo', f], capture_output=True, text=True, timeout=5)
                 for line in r.stdout.split('\n'):
                     if line.startswith('Pages:'):
-                        pages = line.split(':')[1].strip()
-            except: pass
+                        pages = line.split(':', 1)[1].strip()
+            except Exception:
+                pass
         pdfs.append({'name': f, 'size': size, 'pages': pages})
 
 print(json.dumps({
     'tools': tools,
     'pdfs': {'count': len(pdfs), 'items': pdfs[:20]},
 }, indent=2))
-"
+PYTHON
 }
 
 # Main

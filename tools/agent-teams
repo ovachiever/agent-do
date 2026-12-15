@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-teams - Microsoft Teams control
@@ -24,14 +48,13 @@ Requirements:
 Examples:
   agent-teams join "https://teams.microsoft.com/l/meetup-join/..."
   agent-teams new
-  agent-teams call "john@company.com"
+  agent-teams call "alex@example.com"
   agent-teams status busy
 EOF
 }
 
-# Check if Teams is running
 check_teams() {
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         pgrep -x "Microsoft Teams" > /dev/null 2>&1 || \
             pgrep -x "Teams" > /dev/null 2>&1
     else
@@ -39,42 +62,79 @@ check_teams() {
     fi
 }
 
-# Launch Teams if not running
-launch_teams() {
-    if ! check_teams; then
-        echo "Starting Microsoft Teams..."
-        if [[ "$(uname)" == "Darwin" ]]; then
-            open -a "Microsoft Teams" 2>/dev/null || open -a "Teams"
-        else
-            teams &
+require_desktop_automation() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if ! command -v osascript &> /dev/null; then
+            echo "Error: macOS osascript is unavailable" >&2
+            return 1
         fi
-        sleep 3
+        return 0
+    fi
+    if command -v xdotool &> /dev/null && [[ -n "${DISPLAY:-}" ]]; then
+        return 0
+    fi
+    echo "Error: Microsoft Teams UI automation requires macOS (osascript) or Linux X11 with xdotool and DISPLAY" >&2
+    return 1
+}
+
+open_deep_link() {
+    local url="$1"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        open "$url"
+    elif command -v xdg-open &> /dev/null; then
+        xdg-open "$url"
+    else
+        echo "Open: $url"
     fi
 }
 
-# Send keystrokes to Teams (macOS)
+launch_teams() {
+    if ! check_teams; then
+        echo "Starting Microsoft Teams..."
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            open -a "Microsoft Teams" 2>/dev/null || open -a "Teams"
+        elif command -v teams &> /dev/null; then
+            teams &
+        else
+            echo "Error: Microsoft Teams desktop app not found" >&2
+            return 1
+        fi
+        sleep 2
+    fi
+}
+
 send_keystroke() {
     local key="$1"
     local modifiers="${2:-}"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << EOF
-tell application "Microsoft Teams"
-    activate
-end tell
-delay 0.3
-tell application "System Events"
-    keystroke "$key" using {$modifiers}
-end tell
+    require_desktop_automation || return 1
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        osascript - "$key" "$modifiers" << 'EOF'
+on run argv
+    set k to item 1 of argv
+    set mods to item 2 of argv
+    tell application "Microsoft Teams" to activate
+    delay 0.3
+    tell application "System Events"
+        if mods is "command down, shift down" then
+            keystroke k using {command down, shift down}
+        else if mods is "control down, shift down" then
+            keystroke k using {control down, shift down}
+        else if mods is "command down" then
+            keystroke k using {command down}
+        else
+            keystroke k
+        end if
+    end tell
+end run
 EOF
     else
-        if command -v xdotool &> /dev/null; then
-            xdotool search --name "Teams" windowactivate --sync 2>/dev/null || true
-            if [[ -n "$modifiers" ]]; then
-                xdotool key "$modifiers+$key"
-            else
-                xdotool key "$key"
-            fi
+        xdotool search --name "Teams" windowactivate --sync 2>/dev/null || true
+        if [[ -n "$modifiers" ]]; then
+            xdotool key "$modifiers+$key"
+        else
+            xdotool key "$key"
         fi
     fi
 }
@@ -88,26 +148,14 @@ cmd_join() {
     fi
 
     echo "Joining meeting..."
-    if [[ "$(uname)" == "Darwin" ]]; then
-        open "$url"
-    else
-        xdg-open "$url"
-    fi
+    open_deep_link "$url"
 }
 
 cmd_new() {
-    launch_teams
-
+    launch_teams || return 1
     echo "Starting new meeting..."
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << 'EOF'
-tell application "Microsoft Teams" to activate
-delay 0.5
-tell application "System Events"
-    -- Ctrl+Shift+M to start instant meeting
-    keystroke "m" using {control down, shift down}
-end tell
-EOF
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        send_keystroke "m" "control down, shift down"
     else
         send_keystroke "m" "ctrl+shift"
     fi
@@ -121,25 +169,11 @@ cmd_call() {
         return 1
     fi
 
-    launch_teams
-
-    echo "Initiating call to: $user"
-    # Open search and type user
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << EOF
-tell application "Microsoft Teams" to activate
-delay 0.5
-tell application "System Events"
-    -- Ctrl+E to open search
-    keystroke "e" using {command down}
-    delay 0.5
-    keystroke "$user"
-    delay 1
-    keystroke return
-end tell
-EOF
-    fi
-    echo "Note: Select the user and click 'Call' to initiate"
+    local encoded_user
+    encoded_user=$("$PYTHON_BIN" -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$user")
+    local deep_link="msteams:/l/call/0/0?users=${encoded_user}"
+    echo "Initiating Teams call to: $user"
+    open_deep_link "$deep_link"
 }
 
 cmd_chat() {
@@ -152,32 +186,29 @@ cmd_chat() {
         return 1
     fi
 
-    launch_teams
+    local deep_link
+    deep_link=$("$PYTHON_BIN" - "$user" "$message" <<'PYTHON'
+import sys
+import urllib.parse
 
-    echo "Opening chat with: $user"
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << EOF
-tell application "Microsoft Teams" to activate
-delay 0.5
+user, msg = sys.argv[1], sys.argv[2]
+params = {"users": user}
+if msg:
+    params["message"] = msg
+print("msteams:/l/chat/0/0?" + urllib.parse.urlencode(params))
+PYTHON
+)
+    echo "Opening Teams chat with: $user"
+    open_deep_link "$deep_link"
+
+    if [[ -n "$message" && "$(uname -s)" == "Darwin" ]] && check_teams; then
+        osascript << 'EOF' 2>/dev/null || true
+delay 0.8
 tell application "System Events"
-    -- Ctrl+N for new chat
-    keystroke "n" using {command down}
-    delay 0.5
-    keystroke "$user"
-    delay 1
-    keystroke return
-    delay 0.5
-end tell
-EOF
-        if [[ -n "$message" ]]; then
-            osascript << EOF
-tell application "System Events"
-    keystroke "$message"
     keystroke return
 end tell
 EOF
-            echo "Sent: $message"
-        fi
+        echo "Prepared message: $message"
     fi
 }
 
@@ -188,7 +219,7 @@ cmd_mute() {
     fi
 
     echo "Toggling microphone..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "m" "command down, shift down"
     else
         send_keystroke "m" "ctrl+shift"
@@ -202,7 +233,7 @@ cmd_video() {
     fi
 
     echo "Toggling camera..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "o" "command down, shift down"
     else
         send_keystroke "o" "ctrl+shift"
@@ -216,7 +247,7 @@ cmd_share() {
     fi
 
     echo "Starting screen share..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "e" "command down, shift down"
     else
         send_keystroke "e" "ctrl+shift"
@@ -227,17 +258,7 @@ cmd_status() {
     local status="${1:-}"
 
     case "$status" in
-        available|online)
-            echo "Setting status to Available..."
-            ;;
-        busy|dnd)
-            echo "Setting status to Busy..."
-            ;;
-        away)
-            echo "Setting status to Away..."
-            ;;
-        offline|invisible)
-            echo "Setting status to Appear Offline..."
+        available|online|busy|dnd|away|offline|invisible)
             ;;
         *)
             echo "Available statuses: available, busy, away, offline"
@@ -245,19 +266,27 @@ cmd_status() {
             ;;
     esac
 
-    # Status requires clicking through the UI
-    launch_teams
-    if [[ "$(uname)" == "Darwin" ]]; then
-        osascript << 'EOF'
-tell application "Microsoft Teams" to activate
-delay 0.5
-tell application "System Events"
-    -- Click on profile picture area (varies by version)
-    keystroke "," using {command down}
-end tell
+    require_desktop_automation || return 1
+    launch_teams || return 1
+    echo "Opening Teams status controls for '$status'..."
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        send_keystroke "e" "command down"
+        osascript - "/$status" << 'EOF'
+on run argv
+    set slashCmd to item 1 of argv
+    delay 0.4
+    tell application "System Events"
+        keystroke slashCmd
+        delay 0.3
+        keystroke return
+    end tell
+end run
 EOF
+    else
+        send_keystroke "e" "ctrl"
+        xdotool type --delay 20 -- "/$status"
+        xdotool key Return
     fi
-    echo "Note: Select '$status' from the status dropdown in Settings"
 }
 
 cmd_end() {
@@ -267,7 +296,7 @@ cmd_end() {
     fi
 
     echo "Ending call..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "h" "command down, shift down"
     else
         send_keystroke "h" "ctrl+shift"
@@ -281,7 +310,7 @@ cmd_raise() {
     fi
 
     echo "Toggling hand raise..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "k" "command down, shift down"
     else
         send_keystroke "k" "ctrl+shift"
@@ -301,12 +330,10 @@ cmd_shortcuts() {
     echo "  Cmd/Ctrl + Shift + E    Share screen"
     echo "  Cmd/Ctrl + Shift + K    Raise/lower hand"
     echo "  Cmd/Ctrl + Shift + H    Hang up"
-    echo "  Cmd/Ctrl + E            Search"
+    echo "  Cmd/Ctrl + E            Search / slash commands"
     echo "  Cmd/Ctrl + N            New chat"
-    echo "  Cmd/Ctrl + ,            Settings"
 }
 
-# Main
 case "${1:-help}" in
     join)
         shift

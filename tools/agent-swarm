@@ -1,21 +1,66 @@
 #!/usr/bin/env bash
-# agent-swarm - Multi-agent orchestration
+# agent-swarm - Multi-agent task orchestration with bounded concurrency
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+AGENT_DO_BIN="$ROOT_DIR/agent-do"
+
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    if [[ -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+        printf '%s\n' "$ROOT_DIR/.venv/bin/python3"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
 
 SWARM_DIR="${AGENT_DO_HOME:-$HOME/.agent-do}/swarm"
 mkdir -p "$SWARM_DIR"
 
-# Parse a global --json flag (accepted anywhere, including as a trailing arg)
-# and strip it from the argument list so command handlers see only their args.
 JSON_OUTPUT=0
+DRY_RUN=0
+TIMEOUT_SECS="${AGENT_SWARM_TIMEOUT:-300}"
+MAX_CONCURRENCY="${AGENT_SWARM_CONCURRENCY:-4}"
+
 _filtered_args=()
-for _arg in "$@"; do
-    if [[ "$_arg" == "--json" ]]; then
-        JSON_OUTPUT=1
-    else
-        _filtered_args+=("$_arg")
-    fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --json)
+            JSON_OUTPUT=1
+            shift
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --timeout)
+            TIMEOUT_SECS="${2:-300}"
+            shift 2
+            ;;
+        --concurrency|--max-workers)
+            MAX_CONCURRENCY="${2:-4}"
+            shift 2
+            ;;
+        *)
+            _filtered_args+=("$1")
+            shift
+            ;;
+    esac
 done
 set -- ${_filtered_args+"${_filtered_args[@]}"}
 
@@ -32,494 +77,646 @@ Commands:
   kill <id>                Kill agent or swarm
   coordinate <file>        Run coordination spec
 
+Options:
+  --concurrency <n>        Maximum concurrent workers (default: 4)
+  --timeout <seconds>      Per-task execution timeout (default: 300)
+  --dry-run                Preview resolved commands without executing workers
+  --json                   Structured JSON output
+
 Coordination spec (YAML):
   agents:
     - name: researcher
-      task: "Find information about {{topic}}"
+      task: "context search 'authentication'"
     - name: writer
-      task: "Write summary based on research"
+      task: "memory store summary '{{researcher}}'"
       depends_on: researcher
-    - name: reviewer
-      task: "Review and improve the summary"
-      depends_on: writer
 
 Examples:
-  agent-swarm spawn 3 "search for Python best practices"
-  agent-swarm parallel "test api" "lint code" "build docs"
-  agent-swarm pipeline "design" "implement" "test"
+  agent-swarm spawn 3 "memory list --json"
+  agent-swarm parallel "memory stats" "prompt list"
+  agent-swarm pipeline "memory store step1 ok" "memory recall step1"
   agent-swarm coordinate workflow.yaml
 EOF
 }
 
-cmd_spawn() {
-    local count="${1:-1}"
-    local task="${2:-}"
-
-    if [[ -z "$task" ]]; then
-        echo "Error: Task required"
-        return 1
-    fi
-
-    if ! [[ "$count" =~ ^[0-9]+$ ]] || [[ "$count" -lt 1 ]]; then
-        echo "Error: Count must be a positive integer"
-        return 1
-    fi
-
-    local swarm_id="swarm_$(date +%s)"
-    local swarm_file="$SWARM_DIR/${swarm_id}.json"
-
-    echo "Spawning $count agents for: $task"
-    echo "Swarm ID: $swarm_id"
-
-    python3 << PYTHON
-import json
-import subprocess
-import os
-import threading
-from datetime import datetime
-
-swarm = {
-    'id': '$swarm_id',
-    'task': '''$task''',
-    'count': $count,
-    'started': datetime.now().isoformat(),
-    'status': 'running',
-    'agents': []
-}
-
-def run_agent(agent_id, task):
-    """Run a single agent"""
-    try:
-        # Use agent-do to run the task
-        script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        agent_do = os.path.join(script_dir, 'agent-do')
-
-        if not os.path.exists(agent_do):
-            agent_do = 'agent-do'
-
-        result = subprocess.run(
-            [agent_do, '--dry-run', task],
-            capture_output=True,
-            text=True,
-            timeout=300
-        )
-
-        return {
-            'id': agent_id,
-            'status': 'completed' if result.returncode == 0 else 'failed',
-            'output': result.stdout,
-            'error': result.stderr,
-            'returncode': result.returncode
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            'id': agent_id,
-            'status': 'timeout',
-            'output': '',
-            'error': 'Task timed out',
-            'returncode': -1
-        }
-    except Exception as e:
-        return {
-            'id': agent_id,
-            'status': 'error',
-            'output': '',
-            'error': str(e),
-            'returncode': -1
-        }
-
-threads = []
-results = []
-
-for i in range($count):
-    agent_id = f"agent_{i+1}"
-    swarm['agents'].append({
-        'id': agent_id,
-        'status': 'running',
-        'started': datetime.now().isoformat()
-    })
-    print(f"  Starting {agent_id}...")
-
-# Save initial state
-with open('$swarm_file', 'w') as f:
-    json.dump(swarm, f, indent=2)
-
-# Run agents in parallel
-from concurrent.futures import ThreadPoolExecutor, as_completed
-
-with ThreadPoolExecutor(max_workers=$count) as executor:
-    futures = {executor.submit(run_agent, f"agent_{i+1}", '''$task'''): i
-               for i in range($count)}
-
-    for future in as_completed(futures):
-        result = future.result()
-        idx = futures[future]
-        swarm['agents'][idx].update(result)
-        swarm['agents'][idx]['completed'] = datetime.now().isoformat()
-        print(f"  {result['id']}: {result['status']}")
-
-        # Update file
-        with open('$swarm_file', 'w') as f:
-            json.dump(swarm, f, indent=2)
-
-# Final status
-completed = sum(1 for a in swarm['agents'] if a['status'] == 'completed')
-swarm['status'] = 'completed'
-swarm['completed'] = datetime.now().isoformat()
-swarm['summary'] = f"{completed}/{$count} agents completed successfully"
-
-with open('$swarm_file', 'w') as f:
-    json.dump(swarm, f, indent=2)
-
-print()
-print(f"Swarm complete: {completed}/{$count} succeeded")
-print(f"Results: agent-swarm results $swarm_id")
-PYTHON
-}
-
-cmd_parallel() {
-    if [[ $# -lt 2 ]]; then
-        echo "Error: At least 2 tasks required"
-        return 1
-    fi
-
-    local swarm_id="parallel_$(date +%s)"
-    echo "Running ${#@} tasks in parallel"
-    echo "ID: $swarm_id"
-
-    # Run all tasks in background
-    local pids=()
-    local tasks=("$@")
-
-    for task in "${tasks[@]}"; do
-        (
-            # Get the directory of this script
-            SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-            "$SCRIPT_DIR/../agent-do" --dry-run "$task" 2>&1
-        ) &
-        pids+=($!)
-        echo "  Started: $task (PID: ${pids[-1]})"
-    done
-
-    # Wait for all
-    local failed=0
-    for i in "${!pids[@]}"; do
-        if wait "${pids[$i]}"; then
-            echo "  ✓ Completed: ${tasks[$i]}"
-        else
-            echo "  ✗ Failed: ${tasks[$i]}"
-            ((failed++))
-        fi
-    done
-
-    echo
-    echo "Parallel execution complete: $((${#tasks[@]} - failed))/${#tasks[@]} succeeded"
-}
-
-cmd_pipeline() {
-    if [[ $# -lt 2 ]]; then
-        echo "Error: At least 2 tasks required"
-        return 1
-    fi
-
-    local swarm_id="pipeline_$(date +%s)"
-    echo "Running ${#@} tasks in sequence"
-    echo "ID: $swarm_id"
-
-    local tasks=("$@")
-    local step=1
-    local failed=false
-
-    for task in "${tasks[@]}"; do
-        echo
-        echo "Step $step/${#tasks[@]}: $task"
-
-        SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-        if "$SCRIPT_DIR/../agent-do" --dry-run "$task"; then
-            echo "  ✓ Completed"
-        else
-            echo "  ✗ Failed"
-            failed=true
-            break
-        fi
-
-        ((step++))
-    done
-
-    echo
-    if $failed; then
-        echo "Pipeline failed at step $step"
-        return 1
-    else
-        echo "Pipeline complete: all ${#tasks[@]} steps succeeded"
-    fi
-}
-
-cmd_status() {
-    if [[ "$JSON_OUTPUT" == "1" ]]; then
-        SWARM_DIR="$SWARM_DIR" python3 << 'PYTHON'
-import json
-import os
-import glob
-
-swarm_dir = os.environ['SWARM_DIR']
-swarms = []
-for f in sorted(glob.glob(os.path.join(swarm_dir, '*.json'))):
-    try:
-        with open(f) as file:
-            swarm = json.load(file)
-    except (ValueError, OSError):
-        continue
-    agents = swarm.get('agents', [])
-    completed = sum(1 for a in agents if a.get('status') == 'completed')
-    swarms.append({
-        'id': swarm.get('id'),
-        'task': swarm.get('task'),
-        'status': swarm.get('status'),
-        'agents_total': len(agents),
-        'agents_completed': completed,
-        'started': swarm.get('started'),
-        'completed': swarm.get('completed'),
-    })
-
-print(json.dumps({'count': len(swarms), 'swarms': swarms}))
-PYTHON
-        return
-    fi
-
-    echo "Swarm Status"
-    echo "============"
-
-    local found=false
-    for f in "$SWARM_DIR"/*.json; do
-        [[ -f "$f" ]] || continue
-        found=true
-
-        python3 << PYTHON
-import json
-with open('$f') as file:
-    swarm = json.load(file)
-
-status_icon = "🏃" if swarm['status'] == 'running' else "✓" if swarm['status'] == 'completed' else "✗"
-print(f"\n{status_icon} {swarm['id']}")
-print(f"   Task: {swarm.get('task', 'N/A')[:50]}...")
-print(f"   Status: {swarm['status']}")
-if 'agents' in swarm:
-    completed = sum(1 for a in swarm['agents'] if a.get('status') == 'completed')
-    print(f"   Agents: {completed}/{len(swarm['agents'])}")
-PYTHON
-    done
-
-    if ! $found; then
-        echo "No active swarms"
-    fi
-}
-
-cmd_results() {
-    local swarm_id="${1:-}"
-
-    if [[ -z "$swarm_id" ]]; then
-        # Show all results
-        cmd_status
-        return
-    fi
-
-    local swarm_file="$SWARM_DIR/${swarm_id}.json"
-    if [[ ! -f "$swarm_file" ]]; then
-        # Try partial match
-        swarm_file=$(ls "$SWARM_DIR"/*"$swarm_id"*.json 2>/dev/null | head -1)
-    fi
-
-    if [[ ! -f "$swarm_file" ]]; then
-        echo "Error: Swarm not found: $swarm_id"
-        return 1
-    fi
-
-    python3 << PYTHON
-import json
-with open('$swarm_file') as f:
-    swarm = json.load(f)
-
-print(f"Swarm: {swarm['id']}")
-print(f"Task: {swarm.get('task', 'N/A')}")
-print(f"Status: {swarm['status']}")
-print(f"Started: {swarm.get('started', 'N/A')}")
-if 'completed' in swarm:
-    print(f"Completed: {swarm['completed']}")
-print()
-
-for agent in swarm.get('agents', []):
-    status_icon = "✓" if agent.get('status') == 'completed' else "✗"
-    print(f"{status_icon} {agent['id']}: {agent.get('status', 'unknown')}")
-    if agent.get('output'):
-        print(f"   Output: {agent['output'][:200]}")
-    if agent.get('error'):
-        print(f"   Error: {agent['error'][:100]}")
-PYTHON
-}
-
-cmd_kill() {
-    local swarm_id="${1:-}"
-
-    if [[ -z "$swarm_id" ]]; then
-        echo "Error: Swarm ID required"
-        return 1
-    fi
-
-    local swarm_file="$SWARM_DIR/${swarm_id}.json"
-    if [[ ! -f "$swarm_file" ]]; then
-        swarm_file=$(ls "$SWARM_DIR"/*"$swarm_id"*.json 2>/dev/null | head -1)
-    fi
-
-    if [[ -f "$swarm_file" ]]; then
-        python3 << PYTHON
-import json
-with open('$swarm_file') as f:
-    swarm = json.load(f)
-swarm['status'] = 'killed'
-with open('$swarm_file', 'w') as f:
-    json.dump(swarm, f, indent=2)
-print(f"Killed swarm: {swarm['id']}")
-PYTHON
-    else
-        echo "Swarm not found: $swarm_id"
-        return 1
-    fi
-}
-
-cmd_coordinate() {
-    local spec_file="${1:-}"
-
-    if [[ -z "$spec_file" ]] || [[ ! -f "$spec_file" ]]; then
-        echo "Error: Valid specification file required"
-        return 1
-    fi
-
-    echo "Running coordination spec: $spec_file"
-
-    python3 << PYTHON
-import yaml
-import json
-import subprocess
-import os
-from datetime import datetime
+run_swarm_engine() {
+    AGENT_SWARM_DIR="$SWARM_DIR" \
+    AGENT_SWARM_SCRIPT_DIR="$SCRIPT_DIR" \
+    AGENT_SWARM_AGENT_DO="$AGENT_DO_BIN" \
+    AGENT_SWARM_JSON="$JSON_OUTPUT" \
+    AGENT_SWARM_DRY_RUN="$DRY_RUN" \
+    AGENT_SWARM_TIMEOUT="$TIMEOUT_SECS" \
+    AGENT_SWARM_CONCURRENCY="$MAX_CONCURRENCY" \
+    "$PYTHON_BIN" - "$@" <<'PYTHON'
+from __future__ import annotations
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+import glob
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
 
-with open('$spec_file') as f:
-    spec = yaml.safe_load(f)
+try:
+    import yaml
+except ModuleNotFoundError:
+    yaml = None
 
-agents = spec.get('agents', [])
-variables = spec.get('variables', {})
+SWARM_DIR = Path(os.environ["AGENT_SWARM_DIR"])
+SCRIPT_DIR = Path(os.environ["AGENT_SWARM_SCRIPT_DIR"])
+AGENT_DO_BIN = os.environ["AGENT_SWARM_AGENT_DO"]
+JSON_OUT = os.environ.get("AGENT_SWARM_JSON") == "1"
+DRY_RUN = os.environ.get("AGENT_SWARM_DRY_RUN") == "1"
+TIMEOUT = max(1, int(float(os.environ.get("AGENT_SWARM_TIMEOUT", "300"))))
+CONCURRENCY = max(1, int(os.environ.get("AGENT_SWARM_CONCURRENCY", "4")))
 
-# Build dependency graph
-deps = defaultdict(list)
-for agent in agents:
-    if 'depends_on' in agent:
-        dep = agent['depends_on']
-        if isinstance(dep, str):
-            deps[agent['name']].append(dep)
-        else:
-            deps[agent['name']].extend(dep)
+if not os.path.exists(AGENT_DO_BIN):
+    AGENT_DO_BIN = "agent-do"
 
-results = {}
-completed = set()
+BUILTIN_COMMANDS = {
+    "suggest",
+    "find",
+    "notify",
+    "nudges",
+    "bootstrap",
+    "creds",
+    "--list",
+    "-l",
+    "--status",
+    "--health",
+    "--help",
+    "-h",
+    "-n",
+    "--natural",
+    "--offline",
+    "--raw",
+    "--json",
+    "--dry-run",
+}
 
-def can_run(agent_name):
-    return all(d in completed for d in deps[agent_name])
 
-def run_agent(agent):
-    task = agent['task']
-    # Substitute variables and results
-    for var, val in variables.items():
-        task = task.replace(f'{{{{{var}}}}}', str(val))
-    for name, result in results.items():
-        task = task.replace(f'{{{{{name}}}}}', str(result.get('output', '')))
+def resolve_task_argv(task: str, dry_run: bool = False) -> list[str]:
+    """Resolve a task string into a concrete agent-do subprocess argv."""
+    raw = (task or "").strip()
+    if not raw:
+        raise ValueError("Task cannot be empty")
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
 
-    print(f"  Running {agent['name']}: {task[:50]}...")
+    if not tokens:
+        raise ValueError("Task cannot be empty")
 
-    script_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    agent_do = os.path.join(script_dir, 'agent-do')
+    if tokens[0] in ("agent-do", "./agent-do") or os.path.basename(tokens[0]) == "agent-do":
+        tokens = tokens[1:]
+    elif tokens[0].startswith("agent-") and (SCRIPT_DIR / tokens[0]).exists():
+        tokens = [tokens[0][len("agent-"):], *tokens[1:]]
+
+    if not tokens:
+        return [AGENT_DO_BIN, "--help"]
+
+    first = tokens[0]
+    is_structured = (
+        first in BUILTIN_COMMANDS
+        or first.startswith("+live")
+        or (SCRIPT_DIR / f"agent-{first}").exists()
+    )
+    if is_structured:
+        return [AGENT_DO_BIN, *tokens]
+
+    has_ai_key = any(
+        bool(os.environ.get(k))
+        for k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY")
+    )
+    if dry_run:
+        return [AGENT_DO_BIN, "-n" if has_ai_key else "--offline", raw]
+    if has_ai_key:
+        return [AGENT_DO_BIN, "-n", raw]
+    return [AGENT_DO_BIN, "--offline", raw]
+
+
+def execute_worker(agent_id: str, task: str, timeout_secs: int, dry_run: bool) -> dict:
+    started_iso = datetime.now().isoformat()
+    started_mono = time.monotonic()
+    argv = resolve_task_argv(task, dry_run=dry_run)
+
+    if dry_run:
+        return {
+            "id": agent_id,
+            "task": task,
+            "command": argv,
+            "dry_run": True,
+            "status": "completed",
+            "started": started_iso,
+            "completed": datetime.now().isoformat(),
+            "duration_ms": 0,
+            "output": f"[dry-run] {' '.join(shlex.quote(part) for part in argv)}",
+            "error": "",
+            "returncode": 0,
+            "pid": None,
+        }
 
     try:
-        result = subprocess.run(
-            [agent_do, '--dry-run', task],
-            capture_output=True,
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=300
         )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_secs)
+            rc = proc.returncode
+            status = "completed" if rc == 0 else "failed"
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+            rc = 124
+            status = "timeout"
+            stderr = (stderr or "") + f"\nTask timed out after {timeout_secs}s"
         return {
-            'status': 'completed' if result.returncode == 0 else 'failed',
-            'output': result.stdout,
-            'error': result.stderr
+            "id": agent_id,
+            "task": task,
+            "command": argv,
+            "dry_run": False,
+            "status": status,
+            "started": started_iso,
+            "completed": datetime.now().isoformat(),
+            "duration_ms": max(0, round((time.monotonic() - started_mono) * 1000)),
+            "output": stdout or "",
+            "error": (stderr or "").strip(),
+            "returncode": rc,
+            "pid": proc.pid,
         }
-    except Exception as e:
+    except Exception as exc:
         return {
-            'status': 'error',
-            'output': '',
-            'error': str(e)
+            "id": agent_id,
+            "task": task,
+            "command": argv,
+            "dry_run": False,
+            "status": "error",
+            "started": started_iso,
+            "completed": datetime.now().isoformat(),
+            "duration_ms": max(0, round((time.monotonic() - started_mono) * 1000)),
+            "output": "",
+            "error": str(exc),
+            "returncode": 1,
+            "pid": None,
         }
 
-# Execute in dependency order
-max_iterations = len(agents) * 2
-iteration = 0
 
-while len(completed) < len(agents) and iteration < max_iterations:
-    iteration += 1
-    for agent in agents:
-        if agent['name'] in completed:
-            continue
-        if can_run(agent['name']):
-            results[agent['name']] = run_agent(agent)
-            completed.add(agent['name'])
-            status = results[agent['name']]['status']
-            print(f"    → {status}")
+def atomic_write_json(path: Path, data: dict) -> None:
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
 
-            if status != 'completed':
-                print(f"Error: {agent['name']} failed, stopping pipeline")
+
+def make_swarm_id(prefix: str) -> str:
+    return f"{prefix}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+
+
+def run_batch(mode: str, tasks: list[tuple[str, str]], sequential: bool = False) -> int:
+    swarm_id = make_swarm_id(mode)
+    swarm_file = SWARM_DIR / f"{swarm_id}.json"
+    workers = 1 if sequential else min(CONCURRENCY, max(1, len(tasks)))
+    swarm = {
+        "id": swarm_id,
+        "mode": mode,
+        "task": tasks[0][1] if mode == "swarm" and tasks else f"{mode} ({len(tasks)} tasks)",
+        "count": len(tasks),
+        "concurrency": workers,
+        "timeout_seconds": TIMEOUT,
+        "dry_run": DRY_RUN,
+        "started": datetime.now().isoformat(),
+        "status": "running",
+        "agents": [
+            {
+                "id": agent_id,
+                "task": task,
+                "status": "pending",
+            }
+            for agent_id, task in tasks
+        ],
+    }
+    atomic_write_json(swarm_file, swarm)
+
+    if not JSON_OUT:
+        if mode == "swarm":
+            print(f"Spawning {len(tasks)} agents for: {tasks[0][1]}")
+        elif sequential:
+            print(f"Running {len(tasks)} tasks in sequence")
+        else:
+            print(f"Running {len(tasks)} tasks in parallel (concurrency={workers})")
+        print(f"Swarm ID: {swarm_id}")
+
+    lock = threading.Lock()
+    failed_step = None
+
+    if sequential:
+        for idx, (agent_id, task) in enumerate(tasks):
+            if not JSON_OUT:
+                print(f"\nStep {idx + 1}/{len(tasks)} ({agent_id}): {task}")
+            swarm["agents"][idx]["status"] = "running"
+            atomic_write_json(swarm_file, swarm)
+            res = execute_worker(agent_id, task, TIMEOUT, DRY_RUN)
+            swarm["agents"][idx] = res
+            atomic_write_json(swarm_file, swarm)
+            if not JSON_OUT:
+                marker = "OK" if res["status"] == "completed" else "FAIL"
+                print(f"  [{marker}] {agent_id}: {res['status']}")
+            if res["status"] != "completed":
+                failed_step = idx + 1
                 break
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            future_to_idx = {}
+            for idx, (agent_id, task) in enumerate(tasks):
+                swarm["agents"][idx]["status"] = "running"
+                future = executor.submit(execute_worker, agent_id, task, TIMEOUT, DRY_RUN)
+                future_to_idx[future] = idx
+            atomic_write_json(swarm_file, swarm)
 
-print()
-print(f"Coordination complete: {len(completed)}/{len(agents)} agents finished")
+            for future in as_completed(future_to_idx):
+                idx = future_to_idx[future]
+                res = future.result()
+                with lock:
+                    swarm["agents"][idx] = res
+                    atomic_write_json(swarm_file, swarm)
+                if not JSON_OUT:
+                    print(f"  {res['id']}: {res['status']}")
+
+    completed_count = sum(1 for a in swarm["agents"] if a.get("status") == "completed")
+    all_ok = completed_count == len(tasks)
+    swarm["status"] = "completed" if all_ok else "failed"
+    swarm["completed"] = datetime.now().isoformat()
+    swarm["summary"] = f"{completed_count}/{len(tasks)} agents completed successfully"
+    swarm["receipt_file"] = str(swarm_file)
+    atomic_write_json(swarm_file, swarm)
+
+    if JSON_OUT:
+        print(json.dumps(swarm, indent=2))
+    else:
+        print()
+        if sequential and failed_step is not None:
+            print(f"Pipeline failed at step {failed_step}")
+        else:
+            print(f"Execution complete: {completed_count}/{len(tasks)} succeeded")
+        print(f"Results: agent-swarm results {swarm_id}")
+
+    return 0 if all_ok else 1
+
+
+def load_spec(spec_path: Path) -> dict:
+    raw = spec_path.read_text(encoding="utf-8")
+    if spec_path.suffix.lower() == ".json":
+        return json.loads(raw)
+    if yaml is not None:
+        return yaml.safe_load(raw) or {}
+    return json.loads(raw)
+
+
+def run_coordinate(spec_file: str) -> int:
+    spec_path = Path(spec_file)
+    if not spec_path.is_file():
+        msg = f"Valid specification file required: {spec_file}"
+        if JSON_OUT:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"Error: {msg}")
+        return 1
+
+    spec = load_spec(spec_path)
+    agents = spec.get("agents") or []
+    variables = spec.get("variables") or {}
+    if not isinstance(agents, list) or not agents:
+        msg = "Coordination spec must define a non-empty 'agents' list"
+        if JSON_OUT:
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            print(f"Error: {msg}")
+        return 1
+
+    agent_by_name = {}
+    deps: dict[str, list[str]] = defaultdict(list)
+    order: list[str] = []
+    for item in agents:
+        name = str(item["name"])
+        order.append(name)
+        agent_by_name[name] = item
+        raw_dep = item.get("depends_on")
+        if isinstance(raw_dep, str) and raw_dep:
+            deps[name].append(raw_dep)
+        elif isinstance(raw_dep, list):
+            deps[name].extend(str(d) for d in raw_dep if str(d))
+
+    for name, reqs in deps.items():
+        for req in reqs:
+            if req not in agent_by_name:
+                msg = f"Agent '{name}' depends on unknown agent '{req}'"
+                if JSON_OUT:
+                    print(json.dumps({"ok": False, "error": msg}))
+                else:
+                    print(f"Error: {msg}")
+                return 1
+
+    swarm_id = make_swarm_id("coord")
+    swarm_file = SWARM_DIR / f"{swarm_id}.json"
+    swarm = {
+        "id": swarm_id,
+        "mode": "coordinate",
+        "spec_file": str(spec_path),
+        "task": f"coordinate:{spec_path.name}",
+        "count": len(order),
+        "concurrency": CONCURRENCY,
+        "timeout_seconds": TIMEOUT,
+        "dry_run": DRY_RUN,
+        "started": datetime.now().isoformat(),
+        "status": "running",
+        "agents": [
+            {"id": name, "task": agent_by_name[name].get("task", ""), "status": "pending"}
+            for name in order
+        ],
+    }
+    atomic_write_json(swarm_file, swarm)
+
+    if not JSON_OUT:
+        print(f"Running coordination spec: {spec_file}")
+        print(f"Swarm ID: {swarm_id}")
+
+    idx_by_name = {name: i for i, name in enumerate(order)}
+    results: dict[str, dict] = {}
+    completed: set[str] = set()
+    aborted = False
+
+    while len(completed) < len(order) and not aborted:
+        ready = [
+            name
+            for name in order
+            if name not in completed and all(d in completed for d in deps[name])
+        ]
+        if not ready:
+            msg = "Dependency cycle detected in coordination spec"
+            swarm["status"] = "failed"
+            swarm["error"] = msg
+            atomic_write_json(swarm_file, swarm)
+            if JSON_OUT:
+                print(json.dumps(swarm, indent=2))
+            else:
+                print(f"Error: {msg}")
+            return 1
+
+        batch_workers = min(CONCURRENCY, len(ready))
+        with ThreadPoolExecutor(max_workers=batch_workers) as executor:
+            futs = {}
+            for name in ready:
+                agent_cfg = agent_by_name[name]
+                raw_task = str(agent_cfg["task"])
+                for var, val in variables.items():
+                    raw_task = raw_task.replace(f"{{{{{var}}}}}", str(val))
+                for dep_name, dep_res in results.items():
+                    raw_task = raw_task.replace(f"{{{{{dep_name}}}}}", dep_res.get("output", "").strip())
+                timeout_override = int(agent_cfg.get("timeout", TIMEOUT))
+                if not JSON_OUT:
+                    print(f"  Running {name}: {raw_task[:60]}...")
+                futs[executor.submit(execute_worker, name, raw_task, timeout_override, DRY_RUN)] = name
+
+            for fut in as_completed(futs):
+                name = futs[fut]
+                res = fut.result()
+                results[name] = res
+                swarm["agents"][idx_by_name[name]] = res
+                atomic_write_json(swarm_file, swarm)
+                if not JSON_OUT:
+                    print(f"    -> {name}: {res['status']}")
+                if res["status"] == "completed":
+                    completed.add(name)
+                else:
+                    aborted = True
+
+    all_ok = len(completed) == len(order) and not aborted
+    swarm["status"] = "completed" if all_ok else "failed"
+    swarm["completed"] = datetime.now().isoformat()
+    swarm["summary"] = f"{len(completed)}/{len(order)} agents completed successfully"
+    swarm["receipt_file"] = str(swarm_file)
+    atomic_write_json(swarm_file, swarm)
+
+    if JSON_OUT:
+        print(json.dumps(swarm, indent=2))
+    else:
+        print()
+        print(f"Coordination complete: {len(completed)}/{len(order)} agents finished")
+    return 0 if all_ok else 1
+
+
+def find_swarm_file(swarm_id: str) -> Path | None:
+    exact = SWARM_DIR / f"{swarm_id}.json"
+    if exact.is_file():
+        return exact
+    matches = sorted(
+        (Path(p) for p in glob.glob(str(SWARM_DIR / "*.json")) if swarm_id in os.path.basename(p)),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return matches[0] if matches else None
+
+
+def cmd_status() -> int:
+    files = sorted(glob.glob(str(SWARM_DIR / "*.json")))
+    swarms = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (ValueError, OSError):
+            continue
+        agents = data.get("agents", [])
+        done = sum(1 for a in agents if a.get("status") == "completed")
+        swarms.append({
+            "id": data.get("id"),
+            "task": data.get("task"),
+            "status": data.get("status"),
+            "dry_run": data.get("dry_run", False),
+            "agents_total": len(agents),
+            "agents_completed": done,
+            "started": data.get("started"),
+            "completed": data.get("completed"),
+        })
+
+    if JSON_OUT:
+        print(json.dumps({"count": len(swarms), "swarms": swarms}, indent=2))
+        return 0
+
+    print("Swarm Status")
+    print("============")
+    if not swarms:
+        print("No active swarms")
+        return 0
+    for s in swarms:
+        icon = "RUN" if s["status"] == "running" else "OK" if s["status"] == "completed" else "FAIL"
+        print(f"\n[{icon}] {s['id']}")
+        print(f"   Task: {(s.get('task') or 'N/A')[:60]}")
+        print(f"   Status: {s['status']}")
+        print(f"   Agents: {s['agents_completed']}/{s['agents_total']}")
+    return 0
+
+
+def cmd_results(swarm_id: str) -> int:
+    if not swarm_id:
+        return cmd_status()
+    target = find_swarm_file(swarm_id)
+    if target is None:
+        if JSON_OUT:
+            print(json.dumps({"ok": False, "error": f"Swarm not found: {swarm_id}"}))
+        else:
+            print(f"Error: Swarm not found: {swarm_id}")
+        return 1
+    swarm = json.loads(target.read_text(encoding="utf-8"))
+    if JSON_OUT:
+        print(json.dumps(swarm, indent=2))
+        return 0
+
+    print(f"Swarm: {swarm['id']}")
+    print(f"Task: {swarm.get('task', 'N/A')}")
+    print(f"Status: {swarm['status']}")
+    print(f"Started: {swarm.get('started', 'N/A')}")
+    if "completed" in swarm:
+        print(f"Completed: {swarm['completed']}")
+    print()
+    for agent in swarm.get("agents", []):
+        marker = "OK" if agent.get("status") == "completed" else "FAIL"
+        print(f"[{marker}] {agent['id']}: {agent.get('status', 'unknown')}")
+        if agent.get("output"):
+            print(f"   Output: {agent['output'].strip()[:200]}")
+        if agent.get("error"):
+            print(f"   Error: {agent['error'].strip()[:120]}")
+    return 0
+
+
+def cmd_kill(swarm_id: str) -> int:
+    if not swarm_id:
+        if JSON_OUT:
+            print(json.dumps({"ok": False, "error": "Swarm ID required"}))
+        else:
+            print("Error: Swarm ID required")
+        return 1
+    target = find_swarm_file(swarm_id)
+    if target is None:
+        if JSON_OUT:
+            print(json.dumps({"ok": False, "error": f"Swarm not found: {swarm_id}"}))
+        else:
+            print(f"Swarm not found: {swarm_id}")
+        return 1
+    swarm = json.loads(target.read_text(encoding="utf-8"))
+    terminated_pids = []
+    for agent in swarm.get("agents", []):
+        pid = agent.get("pid")
+        if isinstance(pid, int) and agent.get("status") == "running":
+            try:
+                os.kill(pid, signal.SIGTERM)
+                terminated_pids.append(pid)
+            except OSError:
+                pass
+            agent["status"] = "killed"
+    swarm["status"] = "killed"
+    swarm["completed"] = datetime.now().isoformat()
+    atomic_write_json(target, swarm)
+    if JSON_OUT:
+        print(json.dumps({"ok": True, "id": swarm["id"], "status": "killed", "terminated_pids": terminated_pids}))
+    else:
+        print(f"Killed swarm: {swarm['id']}")
+    return 0
+
+
+verb = sys.argv[1]
+args = sys.argv[2:]
+
+if verb == "spawn":
+    if len(args) < 2:
+        print("Error: Count and task required")
+        sys.exit(1)
+    try:
+        count = int(args[0])
+    except ValueError:
+        count = 0
+    if count < 1:
+        print("Error: Count must be a positive integer")
+        sys.exit(1)
+    task_str = " ".join(args[1:]).strip()
+    if not task_str:
+        print("Error: Task required")
+        sys.exit(1)
+    tasks = [(f"agent_{i + 1}", task_str) for i in range(count)]
+    sys.exit(run_batch("swarm", tasks, sequential=False))
+elif verb == "parallel":
+    if len(args) < 2:
+        print("Error: At least 2 tasks required")
+        sys.exit(1)
+    tasks = [(f"task_{i + 1}", t) for i, t in enumerate(args)]
+    sys.exit(run_batch("parallel", tasks, sequential=False))
+elif verb == "pipeline":
+    if len(args) < 2:
+        print("Error: At least 2 tasks required")
+        sys.exit(1)
+    tasks = [(f"step_{i + 1}", t) for i, t in enumerate(args)]
+    sys.exit(run_batch("pipeline", tasks, sequential=True))
+elif verb == "status":
+    sys.exit(cmd_status())
+elif verb == "results":
+    sys.exit(cmd_results(args[0] if args else ""))
+elif verb == "kill":
+    sys.exit(cmd_kill(args[0] if args else ""))
+elif verb == "coordinate":
+    if not args:
+        print("Error: Valid specification file required")
+        sys.exit(1)
+    sys.exit(run_coordinate(args[0]))
+else:
+    print(f"Unknown internal verb: {verb}", file=sys.stderr)
+    sys.exit(1)
 PYTHON
 }
 
 cmd_clean() {
     local days="${1:-7}"
-
     echo "Cleaning swarms older than $days days..."
-
     find "$SWARM_DIR" -name "*.json" -mtime +"$days" -delete
     echo "Done"
 }
 
-# Main
 case "${1:-help}" in
     spawn|start)
         shift
-        cmd_spawn "$@"
+        run_swarm_engine spawn "$@"
         ;;
     parallel|par)
         shift
-        cmd_parallel "$@"
+        run_swarm_engine parallel "$@"
         ;;
     pipeline|pipe|seq)
         shift
-        cmd_pipeline "$@"
+        run_swarm_engine pipeline "$@"
         ;;
     status|ps)
-        cmd_status
+        run_swarm_engine status
         ;;
     results|show)
         shift || true
-        cmd_results "$@"
+        run_swarm_engine results "$@"
         ;;
     kill|stop)
-        shift
-        cmd_kill "$@"
+        shift || true
+        run_swarm_engine kill "$@"
         ;;
     coordinate|coord|run)
         shift
-        cmd_coordinate "$@"
+        run_swarm_engine coordinate "$@"
         ;;
     clean)
         shift || true

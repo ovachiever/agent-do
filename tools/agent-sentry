@@ -77,7 +77,7 @@ ISSUES
     --query <query>             Sentry search query (default: is:unresolved)
     --sort <sort>               Sort: date|freq|new|priority (default: date)
     --limit <n>                 Max results (default: 25)
-  issue <id>                    Detailed issue info (short ID e.g. ACME-CHAT-B)
+  issue <id>                    Detailed issue info (short ID e.g. WEB-CONSOLE-42)
   resolve <id>                  Resolve an issue
   unresolve <id>                Reopen a resolved issue
   ignore <id>                   Mark an issue as ignored
@@ -111,10 +111,10 @@ Minimum token scopes by capability:
 
 Examples:
   agent-sentry projects
-  agent-sentry issues --project acme-chat
+  agent-sentry issues --project web-console
   agent-sentry issues --query "is:unresolved level:error"
-  agent-sentry issue ACME-CHAT-B
-  agent-sentry resolve ACME-CHAT-B
+  agent-sentry issue WEB-CONSOLE-42
+  agent-sentry resolve WEB-CONSOLE-42
   agent-sentry alerts
   agent-sentry snapshot
 EOF
@@ -237,7 +237,7 @@ sentry_put() {
 
 # --- Resolvers ---
 
-# Resolve a short ID (e.g. ACME-CHAT-B) to a numeric issue ID.
+# Resolve a short ID (e.g. WEB-CONSOLE-42) to a numeric issue ID.
 # If input is already numeric, return it directly.
 resolve_issue_id() {
     local id_or_short="$1"

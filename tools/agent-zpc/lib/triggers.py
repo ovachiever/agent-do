@@ -5,8 +5,8 @@ A global lesson rides into every session on the machine, so the bar for one is
 the bar for interrupting every future piece of work. Before this module the bar
 was nothing: `promote --to global` copied any row, and a transcript miner wrote
 "try again" into the store as a ruling. After the prune of 2026-08-24 the store
-held two lessons, and Erik's ruling was that global lessons must earn their
-weight in gold and saffron.
+held two lessons, establishing the rule that global lessons must earn their
+place across multiple repositories.
 
 Three things a global lesson has to carry, or `promote` refuses and writes
 nothing (exit 2, the same refusal `position add` makes without a falsifier):

@@ -47,7 +47,8 @@ agent-do zpc harvest --archive-legacy --archive-root /path/to/projects --dry-run
 agent-do zpc harvest --archive-legacy --archive-root /path/to/projects
 ```
 
-The default estate root is `~/Custom-Coding`. Original stores are saved under
+The default workspace root resolves from `AGENT_DO_WORKSPACE_ROOT` (or the parent
+directory of the active git checkout). Original stores are saved under
 each project's `.zpc/archive/` before legacy rows are removed. Retained sensor
 and correction rows keep their original bytes. Repeated archival is idempotent;
 malformed repositories are reported without stopping other repositories.

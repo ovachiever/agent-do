@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-audio - Audio processing
@@ -36,6 +60,22 @@ check_ffmpeg() {
     if ! command -v ffmpeg &> /dev/null; then
         echo "Error: ffmpeg not found"
         exit 1
+    fi
+}
+
+play_audio_file() {
+    local file="$1"
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v afplay &> /dev/null; then
+        afplay "$file"
+    elif command -v ffplay &> /dev/null; then
+        ffplay -nodisp -autoexit -loglevel quiet "$file"
+    elif command -v aplay &> /dev/null; then
+        aplay "$file"
+    elif command -v play &> /dev/null; then
+        play "$file"
+    else
+        echo "Error: No audio player available (install ffmpeg or sox)" >&2
+        return 1
     fi
 }
 
@@ -138,10 +178,13 @@ cmd_merge() {
 
     check_ffmpeg
 
-    # Create concat file
     local concat_file="/tmp/audio-concat-$$.txt"
+    : > "$concat_file"
     for f in "${files[@]}"; do
-        echo "file '$(realpath "$f")'" >> "$concat_file"
+        local abs_path
+        abs_path="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$f")"
+        local escaped="${abs_path//\'/\'\\\'\'}"
+        printf "file '%s'\n" "$escaped" >> "$concat_file"
     done
 
     ffmpeg -f concat -safe 0 -i "$concat_file" -y "$output" 2>/dev/null
@@ -172,7 +215,6 @@ cmd_volume() {
 
     [[ -z "$output" ]] && output="${file%.*}-vol.${file##*.}"
 
-    # Handle dB notation
     local filter="volume=$level"
     if [[ "$level" =~ dB$ ]]; then
         filter="volume=${level}"
@@ -210,11 +252,14 @@ cmd_transcribe() {
 
     if command -v whisper &> /dev/null; then
         whisper "$file" --model "$model" --output_format txt
-    elif python3 -c "import whisper" 2>/dev/null; then
-        python3 << PYTHON
+    elif "$PYTHON_BIN" -c "import whisper" 2>/dev/null; then
+        "$PYTHON_BIN" - "$model" "$file" <<'PYTHON'
+import sys
 import whisper
-model = whisper.load_model("$model")
-result = model.transcribe("$file")
+
+model_name, audio_path = sys.argv[1], sys.argv[2]
+model = whisper.load_model(model_name)
+result = model.transcribe(audio_path)
 print(result["text"])
 PYTHON
     else
@@ -225,12 +270,22 @@ PYTHON
 }
 
 cmd_snapshot() {
-    python3 -c "
-import json, os, shutil
+    local os_name
+    os_name="$(uname -s)"
+    "$PYTHON_BIN" - "$os_name" <<'PYTHON'
+import json
+import os
+import shutil
+import sys
 
-tools = {}
-for t in ['ffmpeg', 'ffprobe', 'sox', 'play', 'rec', 'afplay', 'arecord']:
-    tools[t] = shutil.which(t) is not None
+os_name = sys.argv[1]
+candidates = ['ffmpeg', 'ffprobe', 'sox', 'play', 'rec']
+if os_name == 'Darwin':
+    candidates.append('afplay')
+else:
+    candidates.extend(['aplay', 'arecord'])
+
+tools = {t: shutil.which(t) is not None for t in candidates}
 
 audio = []
 exts = {'.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.wma', '.aiff'}
@@ -239,10 +294,11 @@ for f in sorted(os.listdir('.')):
         audio.append({'name': f, 'size': os.path.getsize(f)})
 
 print(json.dumps({
+    'platform': os_name,
     'tools': tools,
     'audio_files': {'count': len(audio), 'items': audio[:20]},
 }, indent=2))
-"
+PYTHON
 }
 
 # Main
@@ -277,6 +333,10 @@ case "${1:-help}" in
     transcribe|speech|stt)
         shift
         cmd_transcribe "$@"
+        ;;
+    play)
+        shift
+        play_audio_file "${1:-}"
         ;;
     help|--help|-h)
         show_help

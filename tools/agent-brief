@@ -1543,7 +1543,7 @@ Commands:
             last commit <-> claim state
   ask       Answer a question over the estate (sessions, git, board, zpc);
             every claim carries a receipt id
-  holy      The full composite contract as JSON (versioned; consumers fail
+  holy      Composite workspace panel contract JSON (versioned; consumers fail
             closed on drift)
   pin       Pin a thread (rank boost, survives restarts)
   unpin     Remove a pin
@@ -1605,7 +1605,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ask.add_argument("question")
     add_context_flags(p_ask)
 
-    p_holy = sub.add_parser("holy", help="composite contract JSON for the Holy panel")
+    p_holy = sub.add_parser("holy", help="composite workspace panel contract JSON")
     add_context_flags(p_holy)
 
     p_pin = sub.add_parser("pin", help="pin a thread")

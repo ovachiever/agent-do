@@ -96,7 +96,7 @@ Environment:
   CLERK_SECRET_KEY               Secret key (sk_test_... or sk_live_...)
 
 Examples:
-  agent-clerk users --query "erik"
+  agent-clerk users --query "alex"
   agent-clerk user user_2abc123
   agent-clerk user-create --email "user@example.com" --first "John" --last "Doe"
   agent-clerk orgs
@@ -264,7 +264,7 @@ resolve_user() {
 
     # Search by email
     local encoded
-    encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$name_or_id'))")
+    encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$name_or_id")
     local result
     result=$(clerk_request GET "/users?email_address[]=$encoded&limit=1" 2>/dev/null)
 
@@ -322,7 +322,7 @@ cmd_users() {
     local endpoint="/users"
     if [[ -n "$query" ]]; then
         local encoded
-        encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$query'))")
+        encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$query")
         endpoint="/users?query=$encoded"
     fi
 
@@ -505,7 +505,7 @@ cmd_user_count() {
     local endpoint="/users/count"
     if [[ -n "$query" ]]; then
         local encoded
-        encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$query'))")
+        encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$query")
         endpoint="/users/count?query=$encoded"
     fi
 
@@ -557,15 +557,14 @@ cmd_user_metadata() {
     user_id=$(resolve_user "$name_or_id") || return 1
 
     local body
-    body=$(python3 -c "
-import json
+    body=$(python3 -c '
+import json, sys
 data = {}
-pub = '$pub'
-priv = '$priv'
-if pub: data['public_metadata'] = json.loads(pub)
-if priv: data['private_metadata'] = json.loads(priv)
+pub, priv = sys.argv[1], sys.argv[2]
+if pub: data["public_metadata"] = json.loads(pub)
+if priv: data["private_metadata"] = json.loads(priv)
 print(json.dumps(data))
-")
+' "$pub" "$priv")
 
     clerk_request PATCH "/users/$user_id/metadata" "$body" > /dev/null || return 1
     echo "Metadata updated: $user_id"
@@ -586,7 +585,7 @@ cmd_orgs() {
     local endpoint="/organizations"
     if [[ -n "$query" ]]; then
         local encoded
-        encoded=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$query'))")
+        encoded=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$query")
         endpoint="/organizations?query=$encoded"
     fi
 

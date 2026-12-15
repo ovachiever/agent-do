@@ -75,8 +75,8 @@ agent-vision faces --identify            # Match against known faces
 agent-vision faces --emotions            # Detect emotions
 agent-vision faces --landmarks           # Include facial landmarks
 
-agent-vision face learn "Erik" face.jpg  # Add face to known set
-agent-vision face forget "Erik"          # Remove from known set
+agent-vision face learn "Alex" face.jpg  # Add face to known set
+agent-vision face forget "Alex"          # Remove from known set
 agent-vision face list                   # List known faces
 ```
 
@@ -116,7 +116,7 @@ agent-vision watch --motion              # Wait for any motion
 agent-vision watch --motion 0.3          # Motion threshold (0-1)
 
 agent-vision watch --face                # Wait for face detected
-agent-vision watch --face "Erik"         # Wait for specific person
+agent-vision watch --face "Alex"         # Wait for specific person
 
 agent-vision watch --text "READY"        # Wait for text to appear (OCR)
 agent-vision watch --text-gone "Loading" # Wait for text to disappear
@@ -248,7 +248,7 @@ State persisted in `~/.agent-vision/session.json`:
   "connected_at": "2026-01-28T15:30:00Z",
   "frame_count": 47,
   "last_snapshot": "/tmp/agent-vision/frame_047.png",
-  "known_faces": ["Erik", "Sarah"],
+  "known_faces": ["Alex", "Jordan"],
   "recording": false
 }
 ```
@@ -301,7 +301,7 @@ agent-vision source window "Zoom"
 
 # Count participants
 agent-vision faces
-# → {"face_count": 8, "identified": ["Erik", "Sarah"], "unknown": 6}
+# → {"face_count": 8, "identified": ["Alex", "Jordan"], "unknown": 6}
 
 # Check if specific person joined
 agent-vision watch --face "Bob" --timeout 300

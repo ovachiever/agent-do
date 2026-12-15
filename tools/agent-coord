@@ -476,15 +476,15 @@ Environment:
 Examples:
   agent-coord touch
   agent-coord whoami
-  agent-coord role set builder --territory dm-ephemeris --territory shared/schema.json
-  agent-coord focus set "lane 14 packaging" --path dm-ck --phase building
+  agent-coord role set builder --territory services/api --territory shared/schema.json
+  agent-coord focus set "lane 14 packaging" --path services/auth --phase building
   agent-coord focus set "lane 14 packaging" --phase quiet --note "QUIET while tmux-30 audits"
   agent-coord focus set "lane 14 packaging" --branch feat/packaging
-  agent-coord claim recognition-oracle/render.yaml --reason "private Render blueprint wiring"
-  agent-coord need add dm-sdk@1.2.2 --why "switch off tarball dependency"
-  agent-coord publish add dm-sdk@1.2.2 --status ready --summary "private package published"
-  agent-coord drop add .dev/research-drops/report.md --for builder-a --note "ephemeris findings"
-  agent-coord drop add .dev/mn-261c29/approval.md --for-item mn-261c29 --allows "write the migration file; local build and test" --excludes "applying it to staging or production" --authorized-by "Erik, 2026-10-30 16:20 CDT, via Claude"
+  agent-coord claim deploy/render.yaml --reason "production Render blueprint wiring"
+  agent-coord need add acme-sdk@1.2.2 --why "switch off tarball dependency"
+  agent-coord publish add acme-sdk@1.2.2 --status ready --summary "internal package published"
+  agent-coord drop add .dev/research-drops/report.md --for builder-a --note "latency profiling findings"
+  agent-coord drop add .dev/mn-261c29/approval.md --for-item mn-261c29 --allows "write the migration file; local build and test" --excludes "applying it to staging or production" --authorized-by "release-lead, 2026-10-30 16:20 UTC, via Claude"
   agent-coord worker mn-261c29
   agent-coord drops --wake --json
   agent-coord drop wake drp-1a2b3c4d5e6f

@@ -128,7 +128,7 @@ ENVIRONMENT VARIABLES
   OBSIDIAN_BIN               Override path to the obsidian executable
   AGENT_OBSIDIAN_VAULT_PATH  Filesystem path to local Obsidian vault
   VOYAGE_API_KEY             Required for default voyage-4-large embeddings
-  OPENAI_API_KEY             Required for GPT-5.5 chat and OpenAI embedding fallback
+  OPENAI_API_KEY             Required for OpenAI synthesis chat and embedding fallback
   COHERE_API_KEY             Optional future multimodal embedding provider
   AGENT_OBSIDIAN_EMBED_MODEL Override embedding model
   AGENT_OBSIDIAN_SYNTHESIS_MODEL
@@ -155,7 +155,7 @@ EXAMPLES
   agent-obsidian doctor --json
   agent-obsidian read "Daily/2026-05-10"
   agent-obsidian create "Inbox/Idea" --content "Pricing experiment"
-  agent-obsidian append "Inbox/Idea" "Follow-up: talk to Erik"
+  agent-obsidian append "Inbox/Idea" "Follow-up: review API migration plan"
   agent-obsidian search "review" --limit 5
   agent-obsidian embed status --json
   agent-obsidian embed refresh --json

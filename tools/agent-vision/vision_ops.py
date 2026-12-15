@@ -4,6 +4,8 @@ agent-vision - AI-first visual perception.
 Capture, detect, describe, react.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys
@@ -22,9 +24,20 @@ if str(LIB_DIR) not in sys.path:
 
 from ai_router import llm_call
 
-import cv2
-import numpy as np
-from PIL import Image
+try:
+    import cv2
+except ImportError:  # pragma: no cover - optional on clean CI hosts
+    cv2 = None
+
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - optional on clean CI hosts
+    np = None
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional on clean CI hosts
+    Image = None
 
 # Bounded-capture ceiling. macOS ships no timeout(1) and a stalled camera,
 # blocked screen-recording permission, or an unresponsive osascript/agent-ios
@@ -80,15 +93,22 @@ def get_face_recognition():
 class VisionSession:
     """Manages video source and session state."""
     
-    CONFIG_DIR = Path.home() / '.agent-vision'
+    CONFIG_DIR = Path(os.environ.get('AGENT_VISION_HOME', str(Path.home() / '.agent-vision')))
     SESSION_FILE = CONFIG_DIR / 'session.json'
     FRAME_DIR = CONFIG_DIR / 'frames'
     KNOWN_FACES_DIR = CONFIG_DIR / 'known_faces'
     
-    def __init__(self):
-        self.CONFIG_DIR.mkdir(exist_ok=True)
-        self.FRAME_DIR.mkdir(exist_ok=True)
-        self.KNOWN_FACES_DIR.mkdir(exist_ok=True)
+    def __init__(self, config_dir: Optional[Path] = None):
+        if config_dir is not None:
+            self.CONFIG_DIR = Path(config_dir)
+        else:
+            self.CONFIG_DIR = Path(os.environ.get('AGENT_VISION_HOME', str(Path.home() / '.agent-vision')))
+        self.SESSION_FILE = self.CONFIG_DIR / 'session.json'
+        self.FRAME_DIR = self.CONFIG_DIR / 'frames'
+        self.KNOWN_FACES_DIR = self.CONFIG_DIR / 'known_faces'
+        self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        self.FRAME_DIR.mkdir(parents=True, exist_ok=True)
+        self.KNOWN_FACES_DIR.mkdir(parents=True, exist_ok=True)
         
         self.capture = None
         self.source_type = None
@@ -220,18 +240,22 @@ class VisionSession:
         if sys.platform != 'darwin':
             return None
         
-        # Get window ID using AppleScript
-        script = f'''
-        tell application "System Events"
-            set windowId to id of first window of (first process whose name is "{window_name}")
-            return windowId
-        end tell
+        # Get window ID using AppleScript via argv (no string interpolation)
+        script = '''
+        on run argv
+            set winName to item 1 of argv
+            tell application "System Events"
+                set windowId to id of first window of (first process whose name is winName)
+                return windowId
+            end tell
+        end run
         '''
         
         try:
             # Bound both subprocesses: osascript can block on a stuck System
             # Events query and screencapture on a blocked permission prompt.
-            result = subprocess.run(['osascript', '-e', script],
+            result = subprocess.run(['osascript', '-', window_name],
+                                  input=script,
                                   capture_output=True, text=True,
                                   timeout=CAPTURE_TIMEOUT)
             if result.returncode != 0:
@@ -293,6 +317,29 @@ class VisionSession:
         except Exception as e:
             return None
     
+    FACE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.npy', '.json')
+
+    @staticmethod
+    def _validate_face_name(name: Optional[str]) -> Optional[str]:
+        cleaned = (name or '').strip()
+        if not cleaned:
+            return "Face name is required"
+        if '/' in cleaned or '\\' in cleaned or '..' in cleaned or cleaned.startswith('.'):
+            return f"Invalid face name: {cleaned}"
+        return None
+
+    def _stored_face_names(self) -> list[str]:
+        names = set()
+        for entry in sorted(self.KNOWN_FACES_DIR.iterdir()):
+            if entry.is_file() and entry.suffix.lower() in self.FACE_EXTENSIONS:
+                names.add(entry.stem)
+        return sorted(names)
+
+    def _reset_known_faces_cache(self):
+        self._known_faces = {}
+        self._known_encodings = []
+        self._known_names = []
+
     def _load_known_faces(self):
         """Load known faces for recognition."""
         if self._known_faces:
@@ -301,16 +348,21 @@ class VisionSession:
         try:
             face_recognition = get_face_recognition()
             
-            for face_file in self.KNOWN_FACES_DIR.glob('*.jpg'):
-                name = face_file.stem
-                image = face_recognition.load_image_file(str(face_file))
-                encodings = face_recognition.face_encodings(image)
-                if encodings:
-                    self._known_faces[name] = encodings[0]
-                    self._known_encodings.append(encodings[0])
-                    self._known_names.append(name)
+            for ext in ('.jpg', '.jpeg', '.png'):
+                for face_file in sorted(self.KNOWN_FACES_DIR.glob(f'*{ext}')):
+                    name = face_file.stem
+                    if name in self._known_faces:
+                        continue
+                    image = face_recognition.load_image_file(str(face_file))
+                    encodings = face_recognition.face_encodings(image)
+                    if encodings:
+                        self._known_faces[name] = encodings[0]
+                        self._known_encodings.append(encodings[0])
+                        self._known_names.append(name)
         except ImportError:
-            pass
+            for name in self._stored_face_names():
+                self._known_faces[name] = None
+                self._known_names.append(name)
     
     # ==================== Commands ====================
     
@@ -715,6 +767,12 @@ class VisionSession:
     
     def cmd_face_learn(self, name: str, image_path: str) -> dict:
         """Learn a face for recognition."""
+        err = self._validate_face_name(name)
+        if err:
+            return {"ok": False, "error": err, "exit_code": 1}
+        name = name.strip()
+        if not image_path:
+            return {"ok": False, "error": "Image path is required", "exit_code": 1}
         try:
             face_recognition = get_face_recognition()
         except ImportError:
@@ -739,24 +797,64 @@ class VisionSession:
         img.save(dest_path, 'JPEG')
         
         # Reload known faces
-        self._known_faces = {}
-        self._known_encodings = []
-        self._known_names = []
+        self._reset_known_faces_cache()
         self._load_known_faces()
         
         return {
             "ok": True,
             "message": f"Learned face: {name}",
-            "known_faces": list(self._known_faces.keys())
+            "known_faces": self._stored_face_names()
+        }
+
+    def cmd_face_forget(self, name: Optional[str]) -> dict:
+        """Remove a named face profile and cached embeddings from the local face store."""
+        err = self._validate_face_name(name)
+        if err:
+            return {"ok": False, "error": err, "exit_code": 1}
+        target = name.strip()
+
+        matching_files = [
+            entry
+            for entry in sorted(self.KNOWN_FACES_DIR.iterdir())
+            if entry.is_file()
+            and entry.suffix.lower() in self.FACE_EXTENSIONS
+            and entry.stem == target
+        ]
+        if not matching_files:
+            return {
+                "ok": False,
+                "error": f"Known face not found: {target}",
+                "known_faces": self._stored_face_names(),
+                "exit_code": 1,
+            }
+
+        removed_paths = []
+        for path in matching_files:
+            path.unlink()
+            removed_paths.append(str(path))
+
+        self._reset_known_faces_cache()
+        self._load_known_faces()
+        remaining = self._stored_face_names()
+
+        return {
+            "ok": True,
+            "forgotten": target,
+            "message": f"Forgot face: {target}",
+            "removed_files": removed_paths,
+            "known_faces": remaining,
+            "count": len(remaining),
         }
     
     def cmd_face_list(self) -> dict:
         """List known faces."""
+        self._reset_known_faces_cache()
         self._load_known_faces()
+        known = self._stored_face_names()
         return {
             "ok": True,
-            "known_faces": list(self._known_faces.keys()),
-            "count": len(self._known_faces)
+            "known_faces": known,
+            "count": len(known)
         }
     
     def cmd_describe(self, detail: str = 'medium', focus: str = None) -> dict:
@@ -1341,10 +1439,12 @@ def _dispatch(session, args):
     elif args.command == 'face':
         if args.action == 'learn':
             result = session.cmd_face_learn(args.name, args.image)
+        elif args.action == 'forget':
+            result = session.cmd_face_forget(args.name)
         elif args.action == 'list':
             result = session.cmd_face_list()
         else:
-            result = {"ok": False, "error": "Not implemented"}
+            result = {"ok": False, "error": f"Unknown face action: {args.action}", "exit_code": 1}
     elif args.command == 'describe':
         result = session.cmd_describe(detail=args.detail, focus=args.focus)
     elif args.command == 'ask':

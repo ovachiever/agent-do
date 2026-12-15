@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 PROMPT_DIR="${AGENT_DO_HOME:-$HOME/.agent-do}/prompts"
 mkdir -p "$PROMPT_DIR"
 
@@ -33,8 +57,16 @@ Examples:
 EOF
 }
 
+validate_prompt_name() {
+    local name="$1"
+    if [[ -z "$name" ]] || [[ "$name" == *"/"* ]] || [[ "$name" == *".."* ]]; then
+        echo "Error: Invalid prompt name: $name" >&2
+        return 1
+    fi
+}
+
 cmd_list_json() {
-    python3 - "$PROMPT_DIR" << 'PYTHON'
+    "$PYTHON_BIN" - "$PROMPT_DIR" <<'PYTHON'
 import glob
 import json
 import os
@@ -48,7 +80,7 @@ for f in sorted(glob.glob(os.path.join(prompt_dir, "*.txt"))):
     name = os.path.splitext(os.path.basename(f))[0]
     preview = ""
     try:
-        with open(f) as fh:
+        with open(f, encoding="utf-8") as fh:
             preview = fh.readline().rstrip("\n")[:60]
     except OSError:
         preview = ""
@@ -74,27 +106,27 @@ cmd_list() {
     echo
     for f in "$PROMPT_DIR"/*.txt; do
         [[ -f "$f" ]] || continue
-        local name=$(basename "$f" .txt)
-        local preview=$(head -1 "$f" | cut -c1-60)
+        local name
+        name=$(basename "$f" .txt)
+        local preview
+        preview=$(head -1 "$f" | cut -c1-60)
         printf "  %-20s %s\n" "$name" "$preview..."
     done
 }
 
 cmd_save() {
     local name="${1:-}"
-
     if [[ -z "$name" ]]; then
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
 
     if [[ -t 0 ]]; then
-        # Interactive mode - open editor
-        ${EDITOR:-nano} "$file"
+        "${EDITOR:-nano}" "$file"
     else
-        # Pipe mode - read from stdin
         cat > "$file"
     fi
 
@@ -103,14 +135,13 @@ cmd_save() {
 
 cmd_load() {
     local name="${1:-}"
-
     if [[ -z "$name" ]]; then
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
-
     if [[ ! -f "$file" ]]; then
         echo "Error: Prompt not found: $name"
         return 1
@@ -127,74 +158,79 @@ cmd_run() {
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
-
     if [[ ! -f "$file" ]]; then
         echo "Error: Prompt not found: $name"
         return 1
     fi
 
-    local content
-    content=$(cat "$file")
+    "$PYTHON_BIN" - "$file" "$@" <<'PYTHON'
+import re
+import sys
 
-    # Replace variables
-    for arg in "$@"; do
-        if [[ "$arg" == *=* ]]; then
-            local key="${arg%%=*}"
-            local value="${arg#*=}"
-            content="${content//\{\{$key\}\}/$value}"
-        fi
-    done
+file_path = sys.argv[1]
+pairs = sys.argv[2:]
 
-    # Check for unreplaced variables
-    local missing
-    missing=$(echo "$content" | grep -oE '\{\{[^}]+\}\}' | sort -u)
-    if [[ -n "$missing" ]]; then
-        echo "Warning: Unreplaced variables:"
-        echo "$missing"
-        echo
-    fi
+with open(file_path, encoding="utf-8") as fh:
+    content = fh.read()
 
-    echo "$content"
+values = {}
+for arg in pairs:
+    if "=" in arg:
+        key, val = arg.split("=", 1)
+        values[key] = val
+
+for key, val in values.items():
+    content = content.replace(f"{{{{{key}}}}}", val)
+
+missing = sorted(set(re.findall(r"\{\{[^}]+\}\}", content)))
+if missing:
+    print("Warning: Unreplaced variables:")
+    for item in missing:
+        print(item)
+    print()
+
+sys.stdout.write(content)
+if not content.endswith("\n"):
+    sys.stdout.write("\n")
+PYTHON
 }
 
 cmd_edit() {
     local name="${1:-}"
-
     if [[ -z "$name" ]]; then
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
-
-    ${EDITOR:-nano} "$file"
+    "${EDITOR:-nano}" "$file"
     echo "Edited: $name"
 }
 
 cmd_delete() {
     local name="${1:-}"
-
     if [[ -z "$name" ]]; then
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
-
     if [[ ! -f "$file" ]]; then
         echo "Error: Prompt not found: $name"
         return 1
     fi
 
-    rm "$file"
+    rm -f "$file"
     echo "Deleted: $name"
 }
 
 cmd_search() {
     local term="${1:-}"
-
     if [[ -z "$term" ]]; then
         echo "Error: Search term required"
         return 1
@@ -202,12 +238,26 @@ cmd_search() {
 
     echo "Prompts containing '$term':"
     echo
-    grep -l -i "$term" "$PROMPT_DIR"/*.txt 2>/dev/null | while read -r f; do
-        local name=$(basename "$f" .txt)
-        echo "  $name:"
-        grep -i --color=always "$term" "$f" | head -3 | sed 's/^/    /'
-        echo
-    done
+    "$PYTHON_BIN" - "$PROMPT_DIR" "$term" <<'PYTHON'
+import glob
+import os
+import sys
+
+prompt_dir, term = sys.argv[1], sys.argv[2]
+term_low = term.lower()
+for f in sorted(glob.glob(os.path.join(prompt_dir, "*.txt"))):
+    if not os.path.isfile(f):
+        continue
+    with open(f, encoding="utf-8", errors="replace") as fh:
+        lines = fh.readlines()
+    matches = [line.rstrip("\n") for line in lines if term_low in line.lower()]
+    if matches:
+        name = os.path.splitext(os.path.basename(f))[0]
+        print(f"  {name}:")
+        for m in matches[:3]:
+            print(f"    {m}")
+        print()
+PYTHON
 }
 
 cmd_import() {
@@ -219,39 +269,53 @@ cmd_import() {
     fi
 
     local ext="${file##*.}"
+    ext="$(printf '%s' "$ext" | tr '[:upper:]' '[:lower:]')"
 
     case "$ext" in
         json)
-            # Import from JSON: {"name": "content", ...}
-            python3 << PYTHON
+            "$PYTHON_BIN" - "$file" "$PROMPT_DIR" <<'PYTHON'
 import json
 import os
-with open('$file') as f:
+import sys
+
+src_file, prompt_dir = sys.argv[1], sys.argv[2]
+with open(src_file, encoding="utf-8") as f:
     data = json.load(f)
 for name, content in data.items():
-    path = os.path.join('$PROMPT_DIR', f'{name}.txt')
-    with open(path, 'w') as f:
-        f.write(content)
-    print(f'Imported: {name}')
+    safe_name = os.path.basename(str(name))
+    if not safe_name or ".." in safe_name:
+        continue
+    path = os.path.join(prompt_dir, f"{safe_name}.txt")
+    text = content if isinstance(content, str) else str((content or {}).get("content", ""))
+    with open(path, "w", encoding="utf-8") as out:
+        out.write(text)
+    print(f"Imported: {safe_name}")
 PYTHON
             ;;
         yaml|yml)
-            # Import from YAML
-            python3 << PYTHON
-import yaml
+            "$PYTHON_BIN" - "$file" "$PROMPT_DIR" <<'PYTHON'
 import os
-with open('$file') as f:
-    data = yaml.safe_load(f)
+import sys
+import yaml
+
+src_file, prompt_dir = sys.argv[1], sys.argv[2]
+with open(src_file, encoding="utf-8") as f:
+    data = yaml.safe_load(f) or {}
 for name, content in data.items():
-    path = os.path.join('$PROMPT_DIR', f'{name}.txt')
-    with open(path, 'w') as f:
-        f.write(content if isinstance(content, str) else content.get('content', ''))
-    print(f'Imported: {name}')
+    safe_name = os.path.basename(str(name))
+    if not safe_name or ".." in safe_name:
+        continue
+    path = os.path.join(prompt_dir, f"{safe_name}.txt")
+    text = content if isinstance(content, str) else str((content or {}).get("content", ""))
+    with open(path, "w", encoding="utf-8") as out:
+        out.write(text)
+    print(f"Imported: {safe_name}")
 PYTHON
             ;;
         *)
-            # Single prompt file
-            local name=$(basename "$file" ".$ext")
+            local name
+            name=$(basename "$file" ".$ext")
+            validate_prompt_name "$name"
             cp "$file" "$PROMPT_DIR/${name}.txt"
             echo "Imported: $name"
             ;;
@@ -263,22 +327,25 @@ cmd_export() {
     local output="${2:-}"
 
     if [[ -z "$name" ]]; then
-        # Export all
         output="${output:-prompts.json}"
-        python3 << PYTHON
+        "$PYTHON_BIN" - "$PROMPT_DIR" "$output" <<'PYTHON'
+import glob
 import json
 import os
-import glob
+import sys
+
+prompt_dir, out_path = sys.argv[1], sys.argv[2]
 prompts = {}
-for f in glob.glob('$PROMPT_DIR/*.txt'):
-    name = os.path.splitext(os.path.basename(f))[0]
-    with open(f) as file:
-        prompts[name] = file.read()
-with open('$output', 'w') as f:
-    json.dump(prompts, f, indent=2)
-print(f'Exported {len(prompts)} prompts to: $output')
+for f in sorted(glob.glob(os.path.join(prompt_dir, "*.txt"))):
+    pname = os.path.splitext(os.path.basename(f))[0]
+    with open(f, encoding="utf-8") as fh:
+        prompts[pname] = fh.read()
+with open(out_path, "w", encoding="utf-8") as out:
+    json.dump(prompts, out, indent=2)
+print(f"Exported {len(prompts)} prompts to: {out_path}")
 PYTHON
     else
+        validate_prompt_name "$name"
         local file="$PROMPT_DIR/${name}.txt"
         if [[ ! -f "$file" ]]; then
             echo "Error: Prompt not found: $name"
@@ -297,19 +364,23 @@ cmd_copy() {
         echo "Error: Prompt name required"
         return 1
     fi
+    validate_prompt_name "$name"
 
     local file="$PROMPT_DIR/${name}.txt"
-
     if [[ ! -f "$file" ]]; then
         echo "Error: Prompt not found: $name"
         return 1
     fi
 
-    if [[ "$(uname)" == "Darwin" ]]; then
-        cat "$file" | pbcopy
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        pbcopy < "$file"
+    elif command -v xclip &> /dev/null; then
+        xclip -selection clipboard < "$file"
+    elif command -v xsel &> /dev/null; then
+        xsel --clipboard < "$file"
     else
-        cat "$file" | xclip -selection clipboard 2>/dev/null || \
-            cat "$file" | xsel --clipboard
+        echo "Error: No clipboard utility found (pbcopy, xclip, or xsel)"
+        return 1
     fi
 
     echo "Copied to clipboard: $name"
@@ -318,7 +389,7 @@ cmd_copy() {
 # Main
 case "${1:-help}" in
     list|ls)
-        shift
+        shift || true
         cmd_list "$@"
         ;;
     save|add|create)
@@ -350,7 +421,7 @@ case "${1:-help}" in
         cmd_import "$@"
         ;;
     export)
-        shift
+        shift || true
         cmd_export "$@"
         ;;
     copy|cp|clipboard)

@@ -47,6 +47,7 @@ FACE DETECTION
   faces                      Detect faces
   faces --identify           Match against known faces
   face learn "Name" img.jpg  Learn a face
+  face forget "Name"         Remove a known face
   face list                  List known faces
 
 VISION LLM
@@ -59,7 +60,7 @@ EVENT DETECTION (watch)
   watch "person" --enter     Wait for person to enter frame
   watch "person" --exit      Wait for person to exit
   watch --motion             Wait for motion
-  watch --face "Erik"        Wait for specific person
+  watch --face "Alex"        Wait for specific person
   watch --text "READY"       Wait for text to appear
   watch --timeout 60         Set timeout (seconds)
 

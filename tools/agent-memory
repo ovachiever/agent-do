@@ -3,12 +3,35 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 MEMORY_DIR="${AGENT_DO_HOME:-$HOME/.agent-do}/memory"
 mkdir -p "$MEMORY_DIR"
 
 JSON_OUTPUT=0
 
-# Strip --json from args (anywhere), set JSON_OUTPUT; remaining args in CLEAN_ARGS
 parse_json_flag() {
     CLEAN_ARGS=()
     local arg
@@ -21,10 +44,17 @@ parse_json_flag() {
     done
 }
 
-# Emit a structured JSON error to stdout and return nonzero
 json_err() {
-    python3 -c "import json,sys; print(json.dumps({'error': sys.argv[1]}))" "$1"
+    "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"error": sys.argv[1]}))' "$1"
     return 1
+}
+
+validate_mem_type() {
+    local t="$1"
+    if [[ -z "$t" ]] || [[ "$t" == *"/"* ]] || [[ "$t" == *".."* ]]; then
+        echo "Error: Invalid memory type: $t" >&2
+        return 1
+    fi
 }
 
 show_help() {
@@ -52,7 +82,7 @@ Examples:
   agent-memory store project "E-commerce app using React"
   agent-memory recall project
   agent-memory search "react"
-  agent-memory store --type facts user_name "Erik"
+  agent-memory store --type facts user_name "Alex"
 EOF
 }
 
@@ -69,53 +99,66 @@ cmd_store() {
             *)
                 if [[ -z "$key" ]]; then
                     key="$1"
+                    shift
                 else
                     value="$*"
                     break
                 fi
-                shift
                 ;;
         esac
     done
 
     if [[ -z "$key" ]] || [[ -z "$value" ]]; then
+        if [[ "$JSON_OUTPUT" == "1" ]]; then
+            json_err "Key and value required"
+            return 1
+        fi
         echo "Error: Key and value required"
         return 1
     fi
+    validate_mem_type "$mem_type"
 
     local store="$MEMORY_DIR/${mem_type}.json"
 
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$store" "$key" "$value" "$mem_type" "$ttl" "$JSON_OUTPUT" <<'PYTHON'
+from datetime import datetime
 import json
 import os
-from datetime import datetime
+import sys
 
-store_path = '$store'
+store_path, key, value, mem_type, ttl, json_out = sys.argv[1:7]
+
 if os.path.exists(store_path):
-    with open(store_path) as f:
+    with open(store_path, encoding="utf-8") as f:
         data = json.load(f)
 else:
     data = {}
 
-data['$key'] = {
-    'value': '''$value''',
-    'created': datetime.now().isoformat(),
-    'updated': datetime.now().isoformat(),
-    'type': '$mem_type'
+now = datetime.now().isoformat()
+created = data.get(key, {}).get("created", now) if isinstance(data.get(key), dict) else now
+entry = {
+    "value": value,
+    "created": created,
+    "updated": now,
+    "type": mem_type,
 }
+if ttl:
+    entry["ttl"] = ttl
 
-if '$ttl':
-    data['$key']['ttl'] = '$ttl'
+data[key] = entry
 
-with open(store_path, 'w') as f:
+with open(store_path, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
 
-print(f"Stored: $key")
+if json_out == "1":
+    print(json.dumps({"stored": True, "key": key, "type": mem_type, "value": value}))
+else:
+    print(f"Stored: {key}")
 PYTHON
 }
 
 cmd_recall() {
-    local key="${1:-}"
+    local key=""
     local mem_type=""
 
     while [[ $# -gt 0 ]]; do
@@ -133,67 +176,48 @@ cmd_recall() {
         echo "Error: Key required"
         return 1
     fi
-
-    if [[ "$JSON_OUTPUT" == "1" ]]; then
-        python3 << PYTHON
-import json
-import glob
-import os
-
-key = '$key'
-mem_type = '$mem_type'
-
-if mem_type:
-    stores = [f"$MEMORY_DIR/{mem_type}.json"]
-else:
-    stores = glob.glob("$MEMORY_DIR/*.json")
-
-for store in sorted(stores):
-    if os.path.exists(store):
-        store_type = os.path.splitext(os.path.basename(store))[0]
-        with open(store) as f:
-            data = json.load(f)
-        if key in data:
-            mem = data[key]
-            print(json.dumps({
-                'found': True,
-                'key': key,
-                'value': mem.get('value', ''),
-                'type': mem.get('type', store_type),
-                'created': mem.get('created'),
-                'updated': mem.get('updated'),
-            }))
-            exit(0)
-
-print(json.dumps({'found': False, 'key': key, 'error': f'Memory not found: {key}'}))
-exit(1)
-PYTHON
-        return
+    if [[ -n "$mem_type" ]]; then
+        validate_mem_type "$mem_type"
     fi
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$key" "$mem_type" "$JSON_OUTPUT" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
-key = '$key'
-mem_type = '$mem_type'
+memory_dir, key, mem_type, json_out = sys.argv[1:5]
 
 if mem_type:
-    stores = [f"$MEMORY_DIR/{mem_type}.json"]
+    stores = [os.path.join(memory_dir, f"{mem_type}.json")]
 else:
-    stores = glob.glob("$MEMORY_DIR/*.json")
+    stores = sorted(glob.glob(os.path.join(memory_dir, "*.json")))
 
 for store in stores:
     if os.path.exists(store):
-        with open(store) as f:
+        store_type = os.path.splitext(os.path.basename(store))[0]
+        with open(store, encoding="utf-8") as f:
             data = json.load(f)
         if key in data:
-            print(data[key]['value'])
-            exit(0)
+            mem = data[key]
+            if json_out == "1":
+                print(json.dumps({
+                    "found": True,
+                    "key": key,
+                    "value": mem.get("value", ""),
+                    "type": mem.get("type", store_type),
+                    "created": mem.get("created"),
+                    "updated": mem.get("updated"),
+                }))
+            else:
+                print(mem["value"])
+            sys.exit(0)
 
-print(f"Memory not found: {key}")
-exit(1)
+if json_out == "1":
+    print(json.dumps({"found": False, "key": key, "error": f"Memory not found: {key}"}))
+else:
+    print(f"Memory not found: {key}")
+sys.exit(1)
 PYTHON
 }
 
@@ -209,132 +233,98 @@ cmd_search() {
         return 1
     fi
 
-    if [[ "$JSON_OUTPUT" == "1" ]]; then
-        python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$query" "$JSON_OUTPUT" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
-query = '''$query'''.lower()
+memory_dir, raw_query, json_out = sys.argv[1:4]
+query = raw_query.lower()
 results = []
 
-for store in sorted(glob.glob("$MEMORY_DIR/*.json")):
+for store in sorted(glob.glob(os.path.join(memory_dir, "*.json"))):
     store_type = os.path.splitext(os.path.basename(store))[0]
-    with open(store) as f:
+    with open(store, encoding="utf-8") as f:
         data = json.load(f)
 
     for key, mem in data.items():
-        value = mem.get('value', '')
+        value = mem.get("value", "") if isinstance(mem, dict) else str(mem)
         if query in key.lower() or query in value.lower():
             results.append({
-                'key': key,
-                'value': value,
-                'type': mem.get('type', store_type),
+                "key": key,
+                "value": value,
+                "type": (mem.get("type", store_type) if isinstance(mem, dict) else store_type),
             })
 
-print(json.dumps({'count': len(results), 'query': '''$query''', 'results': results}))
-PYTHON
-        return
-    fi
-
-    python3 << PYTHON
-import json
-import glob
-import os
-
-query = '$query'.lower()
-results = []
-
-for store in glob.glob("$MEMORY_DIR/*.json"):
-    store_type = os.path.splitext(os.path.basename(store))[0]
-    with open(store) as f:
-        data = json.load(f)
-
-    for key, mem in data.items():
-        value = mem.get('value', '')
-        if query in key.lower() or query in value.lower():
-            results.append({
-                'key': key,
-                'value': value[:100] + ('...' if len(value) > 100 else ''),
-                'type': store_type
-            })
-
-if results:
-    print(f"Found {len(results)} memories:")
-    for r in results:
-        print(f"  [{r['type']}] {r['key']}: {r['value']}")
+if json_out == "1":
+    print(json.dumps({"count": len(results), "query": raw_query, "results": results}))
 else:
-    print("No memories found")
+    if results:
+        print(f"Found {len(results)} memories:")
+        for r in results:
+            val = r["value"]
+            preview = val[:100] + ("..." if len(val) > 100 else "")
+            print(f"  [{r['type']}] {r['key']}: {preview}")
+    else:
+        print("No memories found")
 PYTHON
 }
 
 cmd_list() {
     local mem_type="${1:-}"
-
-    if [[ "$JSON_OUTPUT" == "1" ]]; then
-        python3 << PYTHON
-import json
-import glob
-import os
-
-mem_type = '$mem_type'
-
-if mem_type:
-    stores = [f"$MEMORY_DIR/{mem_type}.json"]
-else:
-    stores = glob.glob("$MEMORY_DIR/*.json")
-
-groups = []
-total = 0
-for store in sorted(stores):
-    if not os.path.exists(store):
-        continue
-    store_type = os.path.splitext(os.path.basename(store))[0]
-    with open(store) as f:
-        data = json.load(f)
-    items = []
-    for key, mem in data.items():
-        items.append({
-            'key': key,
-            'value': mem.get('value', ''),
-            'type': mem.get('type', store_type),
-            'created': mem.get('created'),
-            'updated': mem.get('updated'),
-        })
-    total += len(items)
-    groups.append({'type': store_type, 'count': len(items), 'items': items})
-
-print(json.dumps({'count': total, 'groups': groups}))
-PYTHON
-        return
+    if [[ -n "$mem_type" ]]; then
+        validate_mem_type "$mem_type"
     fi
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$mem_type" "$JSON_OUTPUT" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
-mem_type = '$mem_type'
+memory_dir, mem_type, json_out = sys.argv[1:4]
 
 if mem_type:
-    stores = [f"$MEMORY_DIR/{mem_type}.json"]
+    stores = [os.path.join(memory_dir, f"{mem_type}.json")]
 else:
-    stores = glob.glob("$MEMORY_DIR/*.json")
+    stores = sorted(glob.glob(os.path.join(memory_dir, "*.json")))
+
+if json_out == "1":
+    groups = []
+    total = 0
+    for store in stores:
+        if not os.path.exists(store):
+            continue
+        store_type = os.path.splitext(os.path.basename(store))[0]
+        with open(store, encoding="utf-8") as f:
+            data = json.load(f)
+        items = []
+        for key, mem in data.items():
+            items.append({
+                "key": key,
+                "value": mem.get("value", ""),
+                "type": mem.get("type", store_type),
+                "created": mem.get("created"),
+                "updated": mem.get("updated"),
+            })
+        total += len(items)
+        groups.append({"type": store_type, "count": len(items), "items": items})
+    print(json.dumps({"count": total, "groups": groups}))
+    sys.exit(0)
 
 printed = False
 for store in stores:
     if not os.path.exists(store):
         continue
-
     store_type = os.path.splitext(os.path.basename(store))[0]
-    with open(store) as f:
+    with open(store, encoding="utf-8") as f:
         data = json.load(f)
-
     if data:
         print(f"\n{store_type.upper()} ({len(data)} items):")
         for key, mem in list(data.items())[:10]:
-            value = mem.get('value', '')
-            preview = value[:60] + ('...' if len(value) > 60 else '')
+            value = mem.get("value", "")
+            preview = value[:60] + ("..." if len(value) > 60 else "")
             print(f"  {key}: {preview}")
         if len(data) > 10:
             print(f"  ... and {len(data) - 10} more")
@@ -350,67 +340,91 @@ cmd_delete() {
     local mem_type="${2:-}"
 
     if [[ -z "$key" ]]; then
+        if [[ "$JSON_OUTPUT" == "1" ]]; then
+            json_err "Key required"
+            return 1
+        fi
         echo "Error: Key required"
         return 1
     fi
+    if [[ -n "$mem_type" ]]; then
+        validate_mem_type "$mem_type"
+    fi
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$key" "$mem_type" "$JSON_OUTPUT" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
-key = '$key'
-mem_type = '$mem_type'
+memory_dir, key, mem_type, json_out = sys.argv[1:5]
 deleted = False
 
 if mem_type:
-    stores = [f"$MEMORY_DIR/{mem_type}.json"]
+    stores = [os.path.join(memory_dir, f"{mem_type}.json")]
 else:
-    stores = glob.glob("$MEMORY_DIR/*.json")
+    stores = sorted(glob.glob(os.path.join(memory_dir, "*.json")))
 
 for store in stores:
     if os.path.exists(store):
-        with open(store) as f:
+        with open(store, encoding="utf-8") as f:
             data = json.load(f)
         if key in data:
             del data[key]
-            with open(store, 'w') as f:
+            with open(store, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
-            print(f"Deleted: {key}")
+            if json_out != "1":
+                print(f"Deleted: {key}")
             deleted = True
 
-if not deleted:
+if json_out == "1":
+    print(json.dumps({"deleted": deleted, "key": key}))
+elif not deleted:
     print(f"Memory not found: {key}")
 PYTHON
 }
 
 cmd_context() {
+    if [[ "$JSON_OUTPUT" == "1" ]]; then
+        "$PYTHON_BIN" - "$MEMORY_DIR" <<'PYTHON'
+import json
+import os
+import sys
+
+memory_dir = sys.argv[1]
+context_file = os.path.join(memory_dir, "context.json")
+facts_file = os.path.join(memory_dir, "facts.json")
+context = json.load(open(context_file, encoding="utf-8")) if os.path.exists(context_file) else {}
+facts = json.load(open(facts_file, encoding="utf-8")) if os.path.exists(facts_file) else {}
+print(json.dumps({"context": context, "facts": facts}, indent=2))
+PYTHON
+        return 0
+    fi
+
     echo "Current context:"
     echo
 
-    # Show recent memories
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$MEMORY_DIR" <<'PYTHON'
 import json
 import os
-from datetime import datetime, timedelta
+import sys
 
-context_file = "$MEMORY_DIR/context.json"
+memory_dir = sys.argv[1]
+context_file = os.path.join(memory_dir, "context.json")
 if os.path.exists(context_file):
-    with open(context_file) as f:
+    with open(context_file, encoding="utf-8") as f:
         context = json.load(f)
-
     print("Context memories:")
     for key, mem in context.items():
-        updated = mem.get('updated', '')
+        updated = mem.get("updated", "")
         print(f"  {key}: {mem.get('value', '')[:60]}")
         print(f"    (updated: {updated[:10]})")
 else:
     print("No context memories")
 
-# Show recent facts
-facts_file = "$MEMORY_DIR/facts.json"
+facts_file = os.path.join(memory_dir, "facts.json")
 if os.path.exists(facts_file):
-    with open(facts_file) as f:
+    with open(facts_file, encoding="utf-8") as f:
         facts = json.load(f)
     print(f"\nFacts ({len(facts)} total):")
     for key in list(facts.keys())[:5]:
@@ -419,10 +433,19 @@ PYTHON
 }
 
 cmd_clear() {
-    local mem_type="${1:-all}"
+    local mem_type="all"
     local force=false
 
-    [[ "$2" == "--force" ]] && force=true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --force|-f) force=true; shift ;;
+            *) mem_type="$1"; shift ;;
+        esac
+    done
+
+    if [[ "$mem_type" != "all" ]]; then
+        validate_mem_type "$mem_type"
+    fi
 
     if ! $force; then
         read -p "Clear ${mem_type} memories? [y/N] " -n 1 -r
@@ -442,23 +465,25 @@ cmd_clear() {
 cmd_export() {
     local output="${1:-memories.json}"
 
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$output" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
+memory_dir, out_path = sys.argv[1], sys.argv[2]
 all_memories = {}
 
-for store in glob.glob("$MEMORY_DIR/*.json"):
+for store in sorted(glob.glob(os.path.join(memory_dir, "*.json"))):
     store_type = os.path.splitext(os.path.basename(store))[0]
-    with open(store) as f:
+    with open(store, encoding="utf-8") as f:
         all_memories[store_type] = json.load(f)
 
-with open('$output', 'w') as f:
+with open(out_path, "w", encoding="utf-8") as f:
     json.dump(all_memories, f, indent=2)
 
 total = sum(len(v) for v in all_memories.values())
-print(f"Exported {total} memories to: $output")
+print(f"Exported {total} memories to: {out_path}")
 PYTHON
 }
 
@@ -470,25 +495,29 @@ cmd_import() {
         return 1
     fi
 
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$input" <<'PYTHON'
 import json
 import os
+import sys
 
-with open('$input') as f:
+memory_dir, input_path = sys.argv[1], sys.argv[2]
+with open(input_path, encoding="utf-8") as f:
     data = json.load(f)
 
 total = 0
 for mem_type, memories in data.items():
-    store_path = f"$MEMORY_DIR/{mem_type}.json"
+    safe_type = os.path.basename(str(mem_type))
+    if not safe_type or ".." in safe_type or not isinstance(memories, dict):
+        continue
+    store_path = os.path.join(memory_dir, f"{safe_type}.json")
 
-    # Merge with existing
     if os.path.exists(store_path):
-        with open(store_path) as f:
+        with open(store_path, encoding="utf-8") as f:
             existing = json.load(f)
         existing.update(memories)
         memories = existing
 
-    with open(store_path, 'w') as f:
+    with open(store_path, "w", encoding="utf-8") as f:
         json.dump(memories, f, indent=2)
 
     total += len(memories)
@@ -498,37 +527,41 @@ PYTHON
 }
 
 cmd_stats() {
-    python3 << PYTHON
-import json
+    "$PYTHON_BIN" - "$MEMORY_DIR" "$JSON_OUTPUT" <<'PYTHON'
 import glob
+import json
 import os
+import sys
 
-print("Memory Statistics:")
-print()
-
+memory_dir, json_out = sys.argv[1], sys.argv[2]
+stores_summary = []
 total_memories = 0
 total_size = 0
 
-for store in glob.glob("$MEMORY_DIR/*.json"):
+for store in sorted(glob.glob(os.path.join(memory_dir, "*.json"))):
     store_type = os.path.splitext(os.path.basename(store))[0]
     size = os.path.getsize(store)
     total_size += size
-
-    with open(store) as f:
+    with open(store, encoding="utf-8") as f:
         data = json.load(f)
-
     count = len(data)
     total_memories += count
-    print(f"  {store_type}: {count} items ({size / 1024:.1f} KB)")
+    stores_summary.append({"type": store_type, "count": count, "bytes": size})
 
-print()
-print(f"Total: {total_memories} memories ({total_size / 1024:.1f} KB)")
+if json_out == "1":
+    print(json.dumps({"total": total_memories, "total_bytes": total_size, "stores": stores_summary}, indent=2))
+else:
+    print("Memory Statistics:")
+    print()
+    for item in stores_summary:
+        print(f"  {item['type']}: {item['count']} items ({item['bytes'] / 1024:.1f} KB)")
+    print()
+    print(f"Total: {total_memories} memories ({total_size / 1024:.1f} KB)")
 PYTHON
 }
 
-# Main — strip --json globally so it works as a trailing arg on any verb
 parse_json_flag "$@"
-set -- "${CLEAN_ARGS[@]:-}"
+set -- "${CLEAN_ARGS[@]+"${CLEAN_ARGS[@]}"}"
 
 case "${1:-help}" in
     store|set|save)
@@ -559,7 +592,7 @@ case "${1:-help}" in
         cmd_clear "$@"
         ;;
     export)
-        shift
+        shift || true
         cmd_export "$@"
         ;;
     import)

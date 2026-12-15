@@ -1,19 +1,43 @@
 #!/usr/bin/env bash
-# agent-homekit - HomeKit/smart home control (macOS)
+# agent-homekit - macOS Shortcuts HomeKit bridge
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
-agent-homekit - HomeKit/smart home control
+agent-homekit - HomeKit/smart home control via macOS Shortcuts bridge
 
 Commands:
-  list                       List accessories
-  rooms                      List rooms
-  scenes                     List scenes
-  run <scene>                Run a scene
+  list                       List accessories via HomeKit Shortcuts bridge
+  rooms                      List rooms via HomeKit Shortcuts bridge
+  scenes                     List scenes via HomeKit Shortcuts bridge
+  run <scene>                Run a scene via macOS Shortcuts
   scene <name>               Run a scene (alias of run)
-  set <accessory> <state>    Set accessory state
+  set <accessory> <state>    Set accessory state via macOS Shortcuts
   snapshot                   HomeKit state as JSON (accessories, rooms, scenes)
 
 States:
@@ -21,9 +45,12 @@ States:
   brightness <0-100>         For dimmable lights
   temperature <value>        For thermostats
 
+Environment:
+  AGENT_DO_HOMEKIT_PREFIX    Shortcut naming prefix (default: "HomeKit")
+  AGENT_DO_SHORTCUTS_BIN     Override `shortcuts` binary path
+
 Requirements:
-  - macOS with HomeKit configured
-  - Shortcuts app for some commands
+  - macOS with Shortcuts CLI (`/usr/bin/shortcuts`) and HomeKit configured
 
 Examples:
   agent-homekit list
@@ -34,239 +61,387 @@ Examples:
 EOF
 }
 
-# Note: HomeKit API is not directly accessible via command line
-# We use AppleScript/Shortcuts as a bridge
+run_homekit_bridge() {
+    "$PYTHON_BIN" - "$@" <<'PYTHON'
+from __future__ import annotations
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
 
-cmd_list_json() {
-    if [[ "$(uname)" != "Darwin" ]]; then
-        python3 -c "import json; print(json.dumps({'success': False, 'error': 'HomeKit requires macOS'}, indent=2))"
-        return 1
-    fi
+PREFIX = (os.environ.get("AGENT_DO_HOMEKIT_PREFIX") or "HomeKit").strip()
+SHORTCUTS_BIN = (os.environ.get("AGENT_DO_SHORTCUTS_BIN") or shutil.which("shortcuts") or "").strip()
+OS_OVERRIDE = os.environ.get("AGENT_DO_HOMEKIT_OS") or platform.system()
 
-    python3 -c "
-import subprocess, json
 
-def run(args):
+def parse_flags(argv: list[str]) -> tuple[bool, list[str]]:
+    as_json = False
+    rest: list[str] = []
+    for item in argv:
+        if item == "--json":
+            as_json = True
+        else:
+            rest.append(item)
+    return as_json, rest
+
+
+def emit_error(msg: str, as_json: bool, setup: list[str] | None = None, code: int = 1) -> None:
+    if as_json:
+        payload: dict = {"success": False, "ok": False, "error": msg}
+        if setup:
+            payload["setup"] = setup
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"Error: {msg}", file=sys.stderr)
+        if setup:
+            print("\nSetup instructions:", file=sys.stderr)
+            for idx, step in enumerate(setup, 1):
+                print(f"  {idx}. {step}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ensure_platform(as_json: bool) -> None:
+    if OS_OVERRIDE != "Darwin":
+        emit_error(
+            f"HomeKit requires macOS Shortcuts CLI (detected platform: {OS_OVERRIDE})",
+            as_json,
+        )
+    if not SHORTCUTS_BIN or not os.path.exists(SHORTCUTS_BIN):
+        emit_error(
+            "macOS `shortcuts` CLI not found (requires macOS 12+ with `/usr/bin/shortcuts`)",
+            as_json,
+        )
+
+
+def list_all_shortcuts() -> list[str]:
     try:
-        r = subprocess.run(args, capture_output=True, text=True, timeout=10)
-        return r.stdout.strip()
+        res = subprocess.run(
+            [SHORTCUTS_BIN, "list"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
     except Exception:
-        return ''
+        return []
+    if res.returncode != 0:
+        return []
+    return [line.strip() for line in res.stdout.splitlines() if line.strip()]
 
-shortcuts_path = run(['which', 'shortcuts'])
-result = {
-    'platform': 'macOS HomeKit',
-    'shortcuts_available': bool(shortcuts_path),
-    'note': 'HomeKit accessories require the Home app or Shortcuts. Create Shortcuts and run them via: shortcuts run \"Your Shortcut Name\"',
-}
 
-home_shortcuts = []
-if shortcuts_path:
-    listing = run(['shortcuts', 'list'])
-    if listing:
-        for line in listing.split('\n'):
-            name = line.strip()
-            if name and 'home' in name.lower():
-                home_shortcuts.append(name)
-result['home_shortcuts'] = home_shortcuts
-
-print(json.dumps({'success': True, 'result': result}, indent=2))
-"
-}
-
-cmd_list() {
-    # Use AppleScript to get Home app data
-    osascript << 'EOF' 2>/dev/null || echo "Error: Could not access Home app"
-tell application "System Events"
-    tell application "Home" to activate
-    delay 1
-    -- Note: Home app doesn't have good AppleScript support
-    -- This is a placeholder
-end tell
-return "HomeKit accessories require the Home app or Shortcuts."
-EOF
-
-    echo ""
-    echo "For better HomeKit control, create Shortcuts and use:"
-    echo "  shortcuts run 'Your Shortcut Name'"
-    echo ""
-    echo "Available shortcuts with 'home' in name:"
-    shortcuts list 2>/dev/null | grep -i home || echo "  (none found)"
-}
-
-cmd_rooms() {
-    echo "Rooms require Home app access."
-    echo "Create a Shortcut to list rooms, then run:"
-    echo "  shortcuts run 'List Rooms'"
-}
-
-cmd_scenes() {
-    # List shortcuts that might be HomeKit scenes
-    echo "HomeKit Scenes (via Shortcuts):"
-    echo ""
-    shortcuts list 2>/dev/null | head -20 || echo "Error: Could not list shortcuts"
-    echo ""
-    echo "To run: agent-homekit run 'Scene Name'"
-}
-
-cmd_run() {
-    local scene="$*"
-
-    if [[ -z "$scene" ]]; then
-        echo "Error: Scene name required"
-        return 1
-    fi
-
-    # Try running as a Shortcut first
-    if shortcuts run "$scene" 2>/dev/null; then
-        echo "Ran scene: $scene"
-    else
-        # Try via AppleScript/Home app
-        osascript << EOF
-tell application "Home"
-    -- Note: Home app has limited AppleScript support
-    -- This may not work directly
-end tell
-EOF
-        echo "Note: Direct HomeKit scene triggering requires Shortcuts."
-        echo "Create a Shortcut named '$scene' that triggers the scene."
-    fi
-}
-
-cmd_set() {
-    local accessory="${1:-}"
-    local state="${2:-}"
-    local value="${3:-}"
-
-    if [[ -z "$accessory" ]] || [[ -z "$state" ]]; then
-        echo "Error: Accessory and state required"
-        echo "Usage: agent-homekit set <accessory> <on|off|brightness N>"
-        return 1
-    fi
-
-    # Create and run a temporary shortcut-like command
-    # This requires pre-configured shortcuts for each accessory
-    local shortcut_name=""
-
-    case "$state" in
-        on)
-            shortcut_name="${accessory} On"
-            ;;
-        off)
-            shortcut_name="${accessory} Off"
-            ;;
-        brightness)
-            shortcut_name="Set ${accessory} Brightness"
-            ;;
-        *)
-            echo "Unknown state: $state"
-            return 1
-            ;;
-    esac
-
-    if shortcuts run "$shortcut_name" 2>/dev/null; then
-        echo "Set $accessory to $state"
-    else
-        echo "Error: Shortcut '$shortcut_name' not found"
-        echo ""
-        echo "To control HomeKit devices, create Shortcuts:"
-        echo "  1. Open Shortcuts app"
-        echo "  2. Create new shortcut"
-        echo "  3. Add 'Control Home' action"
-        echo "  4. Name it '$shortcut_name'"
-    fi
-}
-
-cmd_shortcuts() {
-    echo "Available Shortcuts:"
-    shortcuts list 2>/dev/null || echo "Error: Could not list shortcuts"
-}
-
-cmd_snapshot() {
-    if [[ "$(uname)" != "Darwin" ]]; then
-        echo '{"error": "HomeKit requires macOS"}'
-        return 1
-    fi
-
-    python3 -c "
-import subprocess, json
-
-def run(cmd):
+def run_shortcut(name: str, payload: dict | None = None) -> tuple[bool, str, str]:
+    in_path = None
+    out_fd, out_path = tempfile.mkstemp(prefix="homekit-out-", suffix=".txt")
+    os.close(out_fd)
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
-        return r.stdout.strip()
-    except:
-        return ''
+        cmd = [SHORTCUTS_BIN, "run", name, "--output-path", out_path]
+        if payload is not None:
+            in_fd, in_path = tempfile.mkstemp(prefix="homekit-in-", suffix=".json")
+            with os.fdopen(in_fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            cmd.extend(["--input-path", in_path])
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        out_text = ""
+        if os.path.exists(out_path):
+            with open(out_path, encoding="utf-8", errors="replace") as fh:
+                out_text = fh.read().strip()
+        if not out_text:
+            out_text = (res.stdout or "").strip()
+        return res.returncode == 0, out_text, (res.stderr or "").strip()
+    finally:
+        for p in (in_path, out_path):
+            if p and os.path.exists(p):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
-def osascript(script):
-    r = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=10)
-    return r.stdout.strip()
 
-snapshot = {
-    'platform': 'macOS HomeKit',
-    'home_app_available': True,
-    'shortcuts_available': bool(run('which shortcuts')),
+def parse_shortcut_items(raw: str) -> list:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict):
+            for k in ("items", "accessories", "rooms", "scenes", "result"):
+                if isinstance(parsed.get(k), list):
+                    return parsed[k]
+            return [parsed]
+    except json.JSONDecodeError:
+        pass
+    return [line.strip() for line in raw.splitlines() if line.strip()]
+
+
+def filter_homekit_shortcuts(all_names: list[str]) -> list[str]:
+    p_low = PREFIX.lower()
+    keywords = (p_low, "homekit", "home", "scene", "light", "room", "thermostat", "lock", "blinds")
+    matched = []
+    for name in all_names:
+        low = name.lower()
+        if low.startswith(p_low) or any(k in low for k in keywords):
+            matched.append(name)
+    return matched
+
+
+def find_first_matching(all_names: list[str], candidates: list[str]) -> str | None:
+    by_lower = {n.lower(): n for n in all_names}
+    for cand in candidates:
+        hit = by_lower.get(cand.lower())
+        if hit:
+            return hit
+    return None
+
+
+def setup_guide_for(kind: str, target_shortcut: str) -> list[str]:
+    return [
+        "Open the macOS Shortcuts app.",
+        f"Create a Shortcut named '{target_shortcut}' (prefix configurable via AGENT_DO_HOMEKIT_PREFIX='{PREFIX}').",
+        f"Add the Home app '{kind}' action (accepting optional JSON input and returning text or JSON).",
+        "Re-run the agent-homekit command.",
+    ]
+
+
+verb = sys.argv[1] if len(sys.argv) > 1 else "snapshot"
+as_json, args = parse_flags(sys.argv[2:])
+ensure_platform(as_json)
+all_shortcuts = list_all_shortcuts()
+hk_shortcuts = filter_homekit_shortcuts(all_shortcuts)
+
+if verb == "snapshot":
+    rooms_sc = find_first_matching(all_shortcuts, [f"{PREFIX} List Rooms", f"{PREFIX}: List Rooms", "List Rooms"])
+    scenes_sc = find_first_matching(all_shortcuts, [f"{PREFIX} List Scenes", f"{PREFIX}: List Scenes", "List Scenes"])
+    acc_sc = find_first_matching(all_shortcuts, [f"{PREFIX} List Accessories", f"{PREFIX}: List Accessories", "List Accessories"])
+
+    rooms = parse_shortcut_items(run_shortcut(rooms_sc)[1]) if rooms_sc else []
+    scenes = parse_shortcut_items(run_shortcut(scenes_sc)[1]) if scenes_sc else []
+    accessories = parse_shortcut_items(run_shortcut(acc_sc)[1]) if acc_sc else []
+
+    payload = {
+        "platform": "macOS HomeKit (Shortcuts Bridge)",
+        "prefix": PREFIX,
+        "shortcuts_available": True,
+        "bridge_configured": bool(hk_shortcuts),
+        "rooms": rooms,
+        "scenes": scenes,
+        "accessories": accessories,
+        "homekit_shortcuts": hk_shortcuts[:50],
+    }
+    if not hk_shortcuts:
+        payload["setup"] = setup_guide_for("Get State of Home", f"{PREFIX} List Accessories")
+    print(json.dumps(payload, indent=2))
+    sys.exit(0)
+
+if verb in ("list", "rooms", "scenes"):
+    label_map = {
+        "list": ("Accessories", [f"{PREFIX} List Accessories", f"{PREFIX}: List Accessories", f"{PREFIX} List", "List Accessories"]),
+        "rooms": ("Rooms", [f"{PREFIX} List Rooms", f"{PREFIX}: List Rooms", "List Rooms"]),
+        "scenes": ("Scenes", [f"{PREFIX} List Scenes", f"{PREFIX}: List Scenes", "List Scenes"]),
+    }
+    label, candidates = label_map[verb]
+    bridge_sc = find_first_matching(all_shortcuts, candidates)
+    items: list = []
+    source_shortcut = bridge_sc
+
+    if bridge_sc:
+        ok, out_text, err_text = run_shortcut(bridge_sc, {"action": verb})
+        if not ok:
+            emit_error(f"Shortcut '{bridge_sc}' failed: {err_text}", as_json)
+        items = parse_shortcut_items(out_text)
+    elif verb == "scenes" and hk_shortcuts:
+        p_prefixes = (f"{PREFIX} Scene:", f"{PREFIX} Scene ", f"{PREFIX}:", f"{PREFIX} ")
+        for sc in hk_shortcuts:
+            for pfx in p_prefixes:
+                if sc.lower().startswith(pfx.lower()):
+                    items.append(sc[len(pfx):].strip())
+                    break
+            else:
+                items.append(sc)
+    elif verb == "list" and hk_shortcuts:
+        items = hk_shortcuts
+
+    result = {
+        "platform": "macOS HomeKit",
+        "prefix": PREFIX,
+        "shortcuts_available": True,
+        "source_shortcut": source_shortcut,
+        "kind": label.lower(),
+        "items": items,
+        "home_shortcuts": hk_shortcuts,
+    }
+    if not items and not hk_shortcuts:
+        setup = setup_guide_for(f"List {label}", candidates[0])
+        result["setup"] = setup
+        if as_json:
+            print(json.dumps({"success": True, "ok": True, "configured": False, "result": result}, indent=2))
+        else:
+            print(f"No HomeKit Shortcuts found (prefix: '{PREFIX}').")
+            print("\nTo enable HomeKit CLI control via macOS Shortcuts:")
+            for idx, step in enumerate(setup, 1):
+                print(f"  {idx}. {step}")
+        sys.exit(0)
+
+    if as_json:
+        print(json.dumps({"success": True, "ok": True, "configured": True, "result": result}, indent=2))
+    else:
+        print(f"HomeKit {label} (via Shortcuts bridge):")
+        for item in items:
+            print(f"  - {item if isinstance(item, str) else json.dumps(item)}")
+    sys.exit(0)
+
+if verb == "run":
+    scene = " ".join(args).strip()
+    if not scene:
+        emit_error("Scene name required (Usage: agent-homekit run <scene>)", as_json)
+
+    candidates = [
+        scene,
+        f"{PREFIX} {scene}",
+        f"{PREFIX}: {scene}",
+        f"{PREFIX} Scene: {scene}",
+        f"{PREFIX} Run Scene",
+    ]
+    matched = find_first_matching(all_shortcuts, candidates)
+    if not matched:
+        emit_error(
+            f"No HomeKit Shortcut found for scene '{scene}'",
+            as_json,
+            setup=setup_guide_for("Control Home (Scene)", f"{PREFIX} {scene}"),
+        )
+
+    payload = {"action": "scene", "scene": scene}
+    ok, out_text, err_text = run_shortcut(matched, payload)
+    if not ok:
+        emit_error(f"Failed running Shortcut '{matched}': {err_text}", as_json)
+
+    if as_json:
+        print(json.dumps({"success": True, "ok": True, "scene": scene, "shortcut": matched, "output": out_text}, indent=2))
+    else:
+        print(f"Ran scene: {scene} (via Shortcut '{matched}')")
+        if out_text:
+            print(out_text)
+    sys.exit(0)
+
+if verb == "set":
+    if len(args) < 2:
+        emit_error(
+            "Accessory and state required (Usage: agent-homekit set <accessory> <on|off|brightness|temperature> [value])",
+            as_json,
+        )
+    accessory = args[0].strip()
+    state = args[1].strip().lower()
+    value = args[2].strip() if len(args) > 2 else None
+
+    if state not in ("on", "off", "brightness", "temperature"):
+        emit_error(f"Unknown state '{state}' (expected: on, off, brightness, temperature)", as_json)
+    if state in ("brightness", "temperature") and value is None:
+        emit_error(f"State '{state}' requires a numeric value", as_json)
+    if state == "brightness":
+        try:
+            b_val = int(float(value))
+            if not (0 <= b_val <= 100):
+                raise ValueError
+        except ValueError:
+            emit_error(f"Brightness must be 0-100, got '{value}'", as_json)
+
+    specific_candidates = []
+    if state in ("on", "off"):
+        title_state = state.capitalize()
+        specific_candidates.extend([
+            f"{PREFIX} {accessory} {title_state}",
+            f"{accessory} {title_state}",
+        ])
+    elif state == "brightness":
+        specific_candidates.extend([
+            f"{PREFIX} Set {accessory} Brightness",
+            f"Set {accessory} Brightness",
+        ])
+    elif state == "temperature":
+        specific_candidates.extend([
+            f"{PREFIX} Set {accessory} Temperature",
+            f"Set {accessory} Temperature",
+        ])
+    specific_candidates.extend([
+        f"{PREFIX} Set {accessory}",
+        f"{PREFIX} Set",
+        f"{PREFIX} Control",
+    ])
+
+    matched = find_first_matching(all_shortcuts, specific_candidates)
+    if not matched:
+        emit_error(
+            f"No HomeKit Shortcut found to set '{accessory}' -> {state}" + (f" {value}" if value else ""),
+            as_json,
+            setup=setup_guide_for("Control Home", specific_candidates[0]),
+        )
+
+    payload = {"action": "set", "accessory": accessory, "state": state, "value": value}
+    ok, out_text, err_text = run_shortcut(matched, payload)
+    if not ok:
+        emit_error(f"Shortcut '{matched}' failed: {err_text}", as_json)
+
+    if as_json:
+        print(json.dumps({
+            "success": True,
+            "ok": True,
+            "accessory": accessory,
+            "state": state,
+            "value": value,
+            "shortcut": matched,
+            "output": out_text,
+        }, indent=2))
+    else:
+        suffix = f" {value}" if value is not None else ""
+        print(f"Set {accessory} to {state}{suffix} (via Shortcut '{matched}')")
+        if out_text:
+            print(out_text)
+    sys.exit(0)
+
+if verb == "shortcuts":
+    if as_json:
+        print(json.dumps({"ok": True, "shortcuts": all_shortcuts, "homekit_shortcuts": hk_shortcuts}, indent=2))
+    else:
+        print("Available Shortcuts:")
+        for sc in all_shortcuts:
+            print(f"  - {sc}")
+    sys.exit(0)
+
+emit_error(f"Unknown internal command: {verb}", as_json)
+PYTHON
 }
 
-# Try to get data via Home app AppleScript
-try:
-    rooms_raw = osascript('''
-    tell application \"Home\"
-        set output to \"\"
-        repeat with r in rooms of current home
-            set output to output & name of r & \"\n\"
-        end repeat
-        return output
-    end tell
-    ''')
-    snapshot['rooms'] = [r.strip() for r in rooms_raw.split('\n') if r.strip()]
-except:
-    snapshot['rooms'] = []
-    snapshot['note'] = 'Could not access Home app. May need to open it first.'
-
-# List available shortcuts related to HomeKit
-shortcuts_raw = run('shortcuts list 2>/dev/null')
-hk_shortcuts = []
-if shortcuts_raw:
-    for line in shortcuts_raw.split('\n'):
-        lower = line.strip().lower()
-        if any(k in lower for k in ['light', 'home', 'scene', 'room', 'thermostat', 'lock', 'blinds']):
-            hk_shortcuts.append(line.strip())
-snapshot['homekit_shortcuts'] = hk_shortcuts[:20]
-
-print(json.dumps(snapshot, indent=2))
-"
-}
-
-# Main
 case "${1:-help}" in
     snapshot|snap)
-        cmd_snapshot
+        shift || true
+        run_homekit_bridge snapshot "$@"
         ;;
     list|devices|accessories)
-        shift
-        if [[ "${1:-}" == "--json" ]] || [[ "${2:-}" == "--json" ]]; then
-            cmd_list_json
-        else
-            cmd_list
-        fi
+        shift || true
+        run_homekit_bridge list "$@"
         ;;
     rooms)
-        cmd_rooms
+        shift || true
+        run_homekit_bridge rooms "$@"
         ;;
     scenes)
-        cmd_scenes
+        shift || true
+        run_homekit_bridge scenes "$@"
         ;;
     run|scene|trigger)
         shift
-        cmd_run "$@"
+        run_homekit_bridge run "$@"
         ;;
     set|control)
         shift
-        cmd_set "$@"
+        run_homekit_bridge set "$@"
         ;;
     shortcuts)
-        cmd_shortcuts
+        shift || true
+        run_homekit_bridge shortcuts "$@"
         ;;
     help|--help|-h)
         show_help

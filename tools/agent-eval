@@ -1,10 +1,33 @@
 #!/usr/bin/env bash
-# agent-eval - LLM output evaluation and testing
+# agent-eval - LLM output evaluation and testing with safe AST/declarative validation
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    if [[ -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+        printf '%s\n' "$ROOT_DIR/.venv/bin/python3"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 EVAL_DIR="${AGENT_DO_HOME:-$HOME/.agent-do}/evals"
 mkdir -p "$EVAL_DIR"
 
@@ -20,18 +43,26 @@ Commands:
   compare <a> <b>          Compare two runs
   export <name>            Export results
 
+Options (run):
+  --mock                   Explicit offline mock run (never implicit)
+  --mock-output <text>     Response returned in --mock mode (default: "[Mock response]")
+  --json                   Structured JSON output
+
 Evaluation format (YAML):
   name: "My Evaluation"
-  model: "optional explicit provider model; defaults to agent-do's deep role"
+  model: "optional explicit provider/model; defaults to agent-do deep role"
   cases:
     - input: "What is 2+2?"
       expected: "4"
       type: contains
-    - input: "Write a haiku"
-      criteria: "Has 3 lines, 5-7-5 syllables"
-      type: rubric
+    - input: "Return JSON status"
+      validator: 'json_schema:{"type": "object", "required": ["ok"]}'
+      type: code
+    - input: "Write a short greeting"
+      validator: "len(output.strip()) > 0 and 'hello' in output.lower()"
+      type: code
 
-Types: exact, contains, regex, rubric, code
+Types: exact, equals, contains, regex, json_schema, rubric, code
 
 Examples:
   agent-eval create math-test
@@ -41,147 +72,573 @@ Examples:
 EOF
 }
 
+hydrate_llm_creds() {
+    if [[ -f "$ROOT_DIR/lib/creds-helper.sh" ]]; then
+        # shellcheck source=lib/creds-helper.sh
+        source "$ROOT_DIR/lib/creds-helper.sh"
+        local key val
+        for key in ANTHROPIC_API_KEY GOOGLE_API_KEY OPENROUTER_API_KEY; do
+            if [[ -z "${!key:-}" ]]; then
+                val="$(creds_get_from_store "$key" 2>/dev/null || true)"
+                if [[ -n "$val" ]]; then
+                    export "$key=$val"
+                fi
+            fi
+        done
+        if [[ -z "${OPENAI_API_KEY:-}" && "${AGENT_DO_ALLOW_OPENAI_KEY:-0}" == "1" ]]; then
+            val="$(creds_get_from_store OPENAI_API_KEY explicit 2>/dev/null || true)"
+            if [[ -n "$val" ]]; then
+                export OPENAI_API_KEY="$val"
+            fi
+        fi
+    fi
+}
+
 cmd_run() {
-    local eval_file="${1:-}"
+    local eval_file=""
+    local use_mock=0
+    local mock_output="[Mock response]"
+    local as_json=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --mock) use_mock=1; shift ;;
+            --mock-output) mock_output="${2:-[Mock response]}"; shift 2 ;;
+            --json) as_json=1; shift ;;
+            *)
+                if [[ -z "$eval_file" ]]; then
+                    eval_file="$1"
+                fi
+                shift
+                ;;
+        esac
+    done
 
     if [[ -z "$eval_file" ]]; then
-        echo "Error: Evaluation file required"
+        echo "Error: Evaluation file required" >&2
         return 1
     fi
 
-    # Handle both paths and names
     if [[ ! -f "$eval_file" ]]; then
         eval_file="$EVAL_DIR/${eval_file}.yaml"
     fi
 
     if [[ ! -f "$eval_file" ]]; then
-        echo "Error: Evaluation not found: $eval_file"
+        if [[ "$as_json" -eq 1 ]]; then
+            "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"ok": False, "error": "Evaluation not found: " + sys.argv[1]}))' "$eval_file"
+        else
+            echo "Error: Evaluation not found: $eval_file" >&2
+        fi
         return 1
     fi
 
-    echo "Running evaluation: $(basename "$eval_file" .yaml)"
-    echo
+    if [[ "$use_mock" -eq 0 ]]; then
+        hydrate_llm_creds
+    fi
 
-    python3 << PYTHON
-import yaml
+    AGENT_EVAL_ROOT="$ROOT_DIR" \
+    AGENT_EVAL_DIR="$EVAL_DIR" \
+    AGENT_EVAL_FILE="$eval_file" \
+    AGENT_EVAL_MOCK="$use_mock" \
+    AGENT_EVAL_MOCK_OUTPUT="$mock_output" \
+    AGENT_EVAL_JSON="$as_json" \
+    "$PYTHON_BIN" - <<'PYTHON'
+import ast
+from datetime import datetime
 import json
+import operator
 import os
 import re
 import sys
-from datetime import datetime
+import yaml
 
-sys.path.insert(0, '$ROOT_DIR/lib')
+root_dir = os.environ["AGENT_EVAL_ROOT"]
+eval_dir = os.environ["AGENT_EVAL_DIR"]
+eval_file = os.environ["AGENT_EVAL_FILE"]
+use_mock = os.environ.get("AGENT_EVAL_MOCK") == "1"
+mock_output = os.environ.get("AGENT_EVAL_MOCK_OUTPUT", "[Mock response]")
+as_json = os.environ.get("AGENT_EVAL_JSON") == "1"
+
+sys.path.insert(0, os.path.join(root_dir, "lib"))
+import ai_router
 from ai_router import llm_call
-from models import resolve
+from models import candidates, resolve
 
-with open('$eval_file') as f:
-    eval_config = yaml.safe_load(f)
 
-name = eval_config.get('name', 'Unnamed')
-explicit_model = eval_config.get('model')
+class SafeValidationError(ValueError):
+    """Raised when a validator contains unsafe or invalid syntax."""
+
+
+SAFE_FUNCTIONS = {
+    "len": len,
+    "int": int,
+    "float": float,
+    "str": str,
+    "bool": bool,
+    "abs": abs,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "any": any,
+    "all": all,
+    "sorted": sorted,
+    "set": set,
+    "list": list,
+    "tuple": tuple,
+    "dict": dict,
+    "json_loads": json.loads,
+}
+
+SAFE_STRING_METHODS = {
+    "strip",
+    "lstrip",
+    "rstrip",
+    "lower",
+    "upper",
+    "title",
+    "startswith",
+    "endswith",
+    "split",
+    "splitlines",
+    "replace",
+    "count",
+    "find",
+    "isdigit",
+    "isalpha",
+    "isalnum",
+}
+
+SAFE_CONTAINER_METHODS = {
+    "get",
+    "keys",
+    "values",
+    "items",
+    "count",
+}
+
+FORBIDDEN_NAMES = {
+    "exec",
+    "eval",
+    "compile",
+    "open",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "dir",
+    "type",
+    "input",
+    "breakpoint",
+    "help",
+    "memoryview",
+    "object",
+    "super",
+}
+
+BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+}
+
+UNARY_OPS = {
+    ast.Not: operator.not_,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+CMP_OPS = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.In: lambda a, b: a in b,
+    ast.NotIn: lambda a, b: a not in b,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
+
+
+def validate_json_schema_value(instance, schema: dict, path: str = "$") -> tuple[bool, str]:
+    if not isinstance(schema, dict):
+        return False, f"Invalid schema at {path}"
+    expected_type = schema.get("type")
+    if expected_type:
+        allowed = [expected_type] if isinstance(expected_type, str) else list(expected_type)
+        type_ok = False
+        for t in allowed:
+            if t == "object" and isinstance(instance, dict):
+                type_ok = True
+            elif t == "array" and isinstance(instance, list):
+                type_ok = True
+            elif t == "string" and isinstance(instance, str):
+                type_ok = True
+            elif t == "integer" and isinstance(instance, int) and not isinstance(instance, bool):
+                type_ok = True
+            elif t == "number" and isinstance(instance, (int, float)) and not isinstance(instance, bool):
+                type_ok = True
+            elif t == "boolean" and isinstance(instance, bool):
+                type_ok = True
+            elif t == "null" and instance is None:
+                type_ok = True
+        if not type_ok:
+            return False, f"{path}: expected type {expected_type}, got {type(instance).__name__}"
+
+    if "enum" in schema and instance not in schema["enum"]:
+        return False, f"{path}: value {instance!r} not in enum {schema['enum']!r}"
+
+    if isinstance(instance, str):
+        if "minLength" in schema and len(instance) < int(schema["minLength"]):
+            return False, f"{path}: length {len(instance)} < minLength {schema['minLength']}"
+        if "maxLength" in schema and len(instance) > int(schema["maxLength"]):
+            return False, f"{path}: length {len(instance)} > maxLength {schema['maxLength']}"
+        if "pattern" in schema and not re.search(schema["pattern"], instance):
+            return False, f"{path}: string did not match pattern {schema['pattern']!r}"
+
+    if isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if "minimum" in schema and instance < schema["minimum"]:
+            return False, f"{path}: {instance} < minimum {schema['minimum']}"
+        if "maximum" in schema and instance > schema["maximum"]:
+            return False, f"{path}: {instance} > maximum {schema['maximum']}"
+
+    if isinstance(instance, dict):
+        for req in schema.get("required") or []:
+            if req not in instance:
+                return False, f"{path}: missing required key '{req}'"
+        props = schema.get("properties") or {}
+        for k, subschema in props.items():
+            if k in instance:
+                ok, reason = validate_json_schema_value(instance[k], subschema, f"{path}.{k}")
+                if not ok:
+                    return False, reason
+
+    if isinstance(instance, list) and isinstance(schema.get("items"), dict):
+        for idx, elem in enumerate(instance):
+            ok, reason = validate_json_schema_value(elem, schema["items"], f"{path}[{idx}]")
+            if not ok:
+                return False, reason
+
+    return True, "Validates against JSON schema"
+
+
+def _eval_ast_node(node: ast.AST, env: dict) -> object:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, env)
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id.startswith("_") or node.id in FORBIDDEN_NAMES:
+            raise SafeValidationError(f"Forbidden identifier '{node.id}'")
+        if node.id in env:
+            return env[node.id]
+        if node.id in SAFE_FUNCTIONS:
+            return SAFE_FUNCTIONS[node.id]
+        raise SafeValidationError(f"Unknown identifier '{node.id}'")
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        items = [_eval_ast_node(elt, env) for elt in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(items)
+        if isinstance(node, ast.Set):
+            return set(items)
+        return items
+    if isinstance(node, ast.Dict):
+        return {
+            _eval_ast_node(k, env): _eval_ast_node(v, env)
+            for k, v in zip(node.keys, node.values)
+            if k is not None
+        }
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            for val in node.values:
+                if not _eval_ast_node(val, env):
+                    return False
+            return True
+        if isinstance(node.op, ast.Or):
+            for val in node.values:
+                if _eval_ast_node(val, env):
+                    return True
+            return False
+        raise SafeValidationError("Unsupported boolean operator")
+    if isinstance(node, ast.UnaryOp):
+        op_fn = UNARY_OPS.get(type(node.op))
+        if op_fn is None:
+            raise SafeValidationError(f"Unsupported unary operator {type(node.op).__name__}")
+        return op_fn(_eval_ast_node(node.operand, env))
+    if isinstance(node, ast.BinOp):
+        op_fn = BIN_OPS.get(type(node.op))
+        if op_fn is None:
+            raise SafeValidationError(f"Unsupported binary operator {type(node.op).__name__}")
+        left = _eval_ast_node(node.left, env)
+        right = _eval_ast_node(node.right, env)
+        if isinstance(node.op, ast.Mult) and isinstance(left, (str, list, tuple)) and isinstance(right, int) and right > 10000:
+            raise SafeValidationError("Sequence multiplication exceeds bound")
+        return op_fn(left, right)
+    if isinstance(node, ast.Compare):
+        left = _eval_ast_node(node.left, env)
+        for op, comparator in zip(node.ops, node.comparators):
+            op_fn = CMP_OPS.get(type(op))
+            if op_fn is None:
+                raise SafeValidationError(f"Unsupported comparison {type(op).__name__}")
+            right = _eval_ast_node(comparator, env)
+            if not op_fn(left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, ast.Subscript):
+        target = _eval_ast_node(node.value, env)
+        if not isinstance(target, (str, list, tuple, dict)):
+            raise SafeValidationError("Subscript only allowed on str, list, tuple, dict")
+        if isinstance(node.slice, ast.Slice):
+            lower = _eval_ast_node(node.slice.lower, env) if node.slice.lower else None
+            upper = _eval_ast_node(node.slice.upper, env) if node.slice.upper else None
+            step = _eval_ast_node(node.slice.step, env) if node.slice.step else None
+            return target[slice(lower, upper, step)]
+        key = _eval_ast_node(node.slice, env)
+        return target[key]
+    if isinstance(node, ast.IfExp):
+        return (
+            _eval_ast_node(node.body, env)
+            if _eval_ast_node(node.test, env)
+            else _eval_ast_node(node.orelse, env)
+        )
+    if isinstance(node, ast.Call):
+        if node.keywords:
+            raise SafeValidationError("Keyword arguments are not permitted in safe validator expressions")
+        args = [_eval_ast_node(arg, env) for arg in node.args]
+        if isinstance(node.func, ast.Name):
+            fname = node.func.id
+            if fname.startswith("_") or fname in FORBIDDEN_NAMES or fname not in SAFE_FUNCTIONS:
+                raise SafeValidationError(f"Forbidden function call '{fname}'")
+            return SAFE_FUNCTIONS[fname](*args)
+        if isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if attr.startswith("_"):
+                raise SafeValidationError(f"Dunder/private attribute '{attr}' is forbidden")
+            receiver = _eval_ast_node(node.func.value, env)
+            if isinstance(receiver, str) and attr in SAFE_STRING_METHODS:
+                return getattr(receiver, attr)(*args)
+            if isinstance(receiver, (dict, list, tuple)) and attr in SAFE_CONTAINER_METHODS:
+                return getattr(receiver, attr)(*args)
+            raise SafeValidationError(f"Method '{attr}' is not permitted on {type(receiver).__name__}")
+        raise SafeValidationError("Arbitrary callable expressions are forbidden")
+    if isinstance(node, ast.Attribute):
+        if node.attr.startswith("_"):
+            raise SafeValidationError(f"Dunder/private attribute '{node.attr}' is forbidden")
+        raise SafeValidationError(f"Direct attribute access '{node.attr}' is forbidden")
+    raise SafeValidationError(f"Disallowed AST construct '{type(node).__name__}'")
+
+
+def evaluate_safe_validator(spec: str, output: str) -> tuple[bool, str]:
+    raw = (spec or "").strip()
+    if not raw:
+        return False, "Validator is empty"
+
+    for prefix in ("contains:", "equals:", "regex:", "json_schema:"):
+        if raw.startswith(prefix):
+            arg = raw[len(prefix):]
+            if prefix == "contains:":
+                ok = arg.lower() in output.lower()
+                return ok, f"Declarative contains: {arg[:60]}"
+            if prefix == "equals:":
+                ok = output.strip() == arg.strip()
+                return ok, f"Declarative equals: {arg[:60]}"
+            if prefix == "regex:":
+                ok = bool(re.search(arg, output, re.IGNORECASE | re.MULTILINE))
+                return ok, f"Declarative regex: {arg[:60]}"
+            if prefix == "json_schema:":
+                try:
+                    schema = json.loads(arg)
+                except json.JSONDecodeError as exc:
+                    return False, f"Invalid json_schema definition: {exc}"
+                try:
+                    parsed = json.loads(output)
+                except json.JSONDecodeError as exc:
+                    return False, f"Output is not valid JSON: {exc}"
+                return validate_json_schema_value(parsed, schema)
+
+    try:
+        tree = ast.parse(raw, mode="eval")
+    except SyntaxError as exc:
+        raise SafeValidationError(f"Validator must be a declarative rule or pure expression (statements/exec forbidden): {exc.msg}") from exc
+
+    for sub in ast.walk(tree):
+        if isinstance(sub, (ast.Import, ast.ImportFrom, ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+            raise SafeValidationError(f"Forbidden syntax '{type(sub).__name__}'")
+        if isinstance(sub, ast.Attribute) and sub.attr.startswith("_"):
+            raise SafeValidationError(f"Dunder/private attribute '{sub.attr}' is forbidden")
+        if isinstance(sub, ast.Name) and (sub.id.startswith("_") or sub.id in FORBIDDEN_NAMES):
+            raise SafeValidationError(f"Forbidden identifier '{sub.id}'")
+
+    value = bool(_eval_ast_node(tree, {"output": output, "True": True, "False": False, "None": None}))
+    return value, f"Expression evaluated to {value}"
+
+
+def has_usable_role_credentials(role: str) -> bool:
+    for selected in candidates(role):
+        p = selected["provider"]
+        if p == "anthropic" and ai_router.anthropic is not None and os.environ.get("ANTHROPIC_API_KEY"):
+            return True
+        if p == "openai" and ai_router.openai is not None and os.environ.get("OPENAI_API_KEY"):
+            return True
+        if p == "openrouter" and os.environ.get("OPENROUTER_API_KEY"):
+            return True
+        if p == "google" and os.environ.get("GOOGLE_API_KEY"):
+            return True
+    return False
+
+
+with open(eval_file, encoding="utf-8") as f:
+    eval_config = yaml.safe_load(f) or {}
+
+name = str(eval_config.get("name") or os.path.splitext(os.path.basename(eval_file))[0])
+explicit_model = eval_config.get("model")
 if explicit_model:
-    os.environ['AGENT_DO_MODEL_DEEP'] = explicit_model
-model = explicit_model or resolve('deep')['model']
-client_available = bool(os.environ.get('ANTHROPIC_API_KEY') or os.environ.get('OPENAI_API_KEY'))
-cases = eval_config.get('cases', [])
+    os.environ["AGENT_DO_MODEL_DEEP"] = str(explicit_model)
+
+if not use_mock and not has_usable_role_credentials("deep"):
+    err_msg = (
+        "No configured LLM credentials available for role 'deep' "
+        "(configure ANTHROPIC_API_KEY, GOOGLE_API_KEY, OPENROUTER_API_KEY, or OPENAI_API_KEY via env or `agent-do creds`, "
+        "or pass `--mock` explicitly for offline mock evaluation)."
+    )
+    if as_json:
+        print(json.dumps({"ok": False, "error": err_msg}, indent=2))
+    else:
+        print(f"Error: {err_msg}", file=sys.stderr)
+    sys.exit(1)
+
+resolved_model = str(explicit_model or resolve("deep")["model"])
+cases = eval_config.get("cases") or []
+
+if not as_json:
+    print(f"Running evaluation: {os.path.splitext(os.path.basename(eval_file))[0]}")
+    print()
 
 results = {
-    'name': name,
-    'model': model,
-    'timestamp': datetime.now().isoformat(),
-    'cases': [],
-    'summary': {'passed': 0, 'failed': 0, 'total': len(cases)}
+    "ok": True,
+    "name": name,
+    "model": "mock" if use_mock else resolved_model,
+    "mock": use_mock,
+    "timestamp": datetime.now().isoformat(),
+    "cases": [],
+    "summary": {"passed": 0, "failed": 0, "total": len(cases)},
 }
 
 for i, case in enumerate(cases, 1):
-    print(f"Case {i}/{len(cases)}: {case.get('input', '')[:50]}...")
+    prompt_input = str(case.get("input", ""))
+    if not as_json:
+        print(f"Case {i}/{len(cases)}: {prompt_input[:50]}...")
 
-    # Get LLM response
-    if client_available:
+    if use_mock:
+        output = str(case.get("mock_output", mock_output))
+    else:
         response = llm_call(
-            'deep',
-            [{"role": "user", "content": case['input']}],
+            "deep",
+            [{"role": "user", "content": prompt_input}],
             max_tokens=1024,
         )
         output = response.text
-        results['model'] = response.model
-        results['provider'] = response.provider
-    else:
-        output = "[Mock response]"
+        results["model"] = response.model
+        results["provider"] = response.provider
 
-    # Evaluate
-    eval_type = case.get('type', 'contains')
+    eval_type = str(case.get("type", "contains"))
     passed = False
     reason = ""
 
-    if eval_type == 'exact':
-        expected = case.get('expected', '')
+    if eval_type in ("exact", "equals"):
+        expected = str(case.get("expected", ""))
         passed = output.strip() == expected.strip()
         reason = f"Expected exact: {expected[:50]}"
-
-    elif eval_type == 'contains':
-        expected = case.get('expected', '')
+    elif eval_type == "contains":
+        expected = str(case.get("expected", ""))
         passed = expected.lower() in output.lower()
         reason = f"Should contain: {expected}"
-
-    elif eval_type == 'regex':
-        pattern = case.get('pattern', case.get('expected', ''))
-        passed = bool(re.search(pattern, output, re.IGNORECASE))
+    elif eval_type == "regex":
+        pattern = str(case.get("pattern", case.get("expected", "")))
+        passed = bool(re.search(pattern, output, re.IGNORECASE | re.MULTILINE))
         reason = f"Should match: {pattern}"
-
-    elif eval_type == 'rubric':
-        criteria = case.get('criteria', '')
-        # Use LLM to evaluate against rubric
-        if client_available:
+    elif eval_type == "json_schema":
+        raw_schema = case.get("schema") or case.get("expected") or {}
+        if isinstance(raw_schema, str):
+            raw_schema = json.loads(raw_schema)
+        try:
+            parsed_out = json.loads(output)
+            passed, reason = validate_json_schema_value(parsed_out, raw_schema)
+        except Exception as exc:
+            passed, reason = False, f"JSON schema validation error: {exc}"
+    elif eval_type == "rubric":
+        criteria = str(case.get("criteria", ""))
+        if use_mock:
+            expected_sub = str(case.get("expected", ""))
+            passed = (expected_sub.lower() in output.lower()) if expected_sub else bool(output.strip())
+            reason = "Explicit --mock rubric check"
+        else:
             eval_response = llm_call(
-                'deep',
+                "deep",
                 [{
                     "role": "user",
-                    "content": f"Evaluate this response against the criteria. Reply PASS or FAIL with brief reason.\n\nCriteria: {criteria}\n\nResponse: {output}"
+                    "content": (
+                        "Evaluate this response against the criteria. Reply PASS or FAIL on the first word "
+                        f"with a brief reason.\n\nCriteria: {criteria}\n\nResponse: {output}"
+                    ),
                 }],
                 max_tokens=256,
             )
-            eval_text = eval_response.text
-            passed = 'PASS' in eval_text.upper()
+            eval_text = eval_response.text.strip()
+            first_token = (eval_text.split() or [""])[0].upper().strip(".:,")
+            passed = first_token == "PASS" or ("PASS" in eval_text.upper() and "FAIL" not in eval_text.upper())
             reason = eval_text
-        else:
-            passed = True
-            reason = "Mock evaluation"
-
-    elif eval_type == 'code':
-        # Execute code validation
-        validator = case.get('validator', '')
-        if validator:
-            try:
-                exec(validator)
-                passed = validate(output)  # validator should define validate()
-            except Exception as e:
-                passed = False
-                reason = str(e)
-
-    status = "✓ PASS" if passed else "✗ FAIL"
-    print(f"  {status}: {reason[:60]}")
-
-    results['cases'].append({
-        'input': case['input'],
-        'output': output,
-        'passed': passed,
-        'reason': reason
-    })
-
-    if passed:
-        results['summary']['passed'] += 1
+    elif eval_type in ("code", "expression", "validator"):
+        validator_spec = str(case.get("validator") or case.get("expected") or "")
+        try:
+            passed, reason = evaluate_safe_validator(validator_spec, output)
+        except SafeValidationError as exc:
+            passed = False
+            reason = f"Unsafe validator rejected: {exc}"
+        except Exception as exc:
+            passed = False
+            reason = f"Validator error: {exc}"
     else:
-        results['summary']['failed'] += 1
+        passed = False
+        reason = f"Unknown evaluation type: {eval_type}"
 
-# Save results
-result_file = f"$EVAL_DIR/{name.replace(' ', '_')}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-with open(result_file, 'w') as f:
+    if not as_json:
+        status_label = "PASS" if passed else "FAIL"
+        print(f"  [{status_label}]: {reason[:80]}")
+
+    results["cases"].append({
+        "input": prompt_input,
+        "output": output,
+        "passed": passed,
+        "reason": reason,
+    })
+    if passed:
+        results["summary"]["passed"] += 1
+    else:
+        results["summary"]["failed"] += 1
+
+safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "eval"
+result_file = os.path.join(eval_dir, f"{safe_slug}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+with open(result_file, "w", encoding="utf-8") as f:
     json.dump(results, f, indent=2)
+results["result_file"] = result_file
 
-print()
-print(f"Results: {results['summary']['passed']}/{results['summary']['total']} passed")
-print(f"Saved to: {result_file}")
+if as_json:
+    print(json.dumps(results, indent=2))
+else:
+    print()
+    print(f"Results: {results['summary']['passed']}/{results['summary']['total']} passed")
+    print(f"Saved to: {result_file}")
+
+sys.exit(0 if results["summary"]["failed"] == 0 else 1)
 PYTHON
 }
 
@@ -200,11 +657,14 @@ cmd_create() {
         return 1
     fi
 
-    cat > "$file" << YAML
-name: "$name"
-description: ""
-cases: []
-YAML
+    "$PYTHON_BIN" - "$file" "$name" <<'PYTHON'
+import sys
+import yaml
+
+path, name = sys.argv[1], sys.argv[2]
+with open(path, "w", encoding="utf-8") as f:
+    yaml.safe_dump({"name": name, "description": "", "cases": []}, f, sort_keys=False)
+PYTHON
 
     echo "Created: $file"
     echo "Add test cases with: agent-eval add $name \"input\" --expected \"output\""
@@ -222,6 +682,7 @@ cmd_add() {
     local expected=""
     local eval_type="contains"
     local criteria=""
+    local validator=""
 
     shift 2
     while [[ $# -gt 0 ]]; do
@@ -229,6 +690,7 @@ cmd_add() {
             --expected|-e) expected="$2"; shift 2 ;;
             --type|-t) eval_type="$2"; shift 2 ;;
             --criteria|-c) criteria="$2"; shift 2 ;;
+            --validator|-v) validator="$2"; shift 2 ;;
             *) shift ;;
         esac
     done
@@ -239,30 +701,33 @@ cmd_add() {
         cmd_create "$name"
     fi
 
-    # Add case using Python (for proper YAML handling)
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$file" "$name" "$input" "$eval_type" "$expected" "$criteria" "$validator" <<'PYTHON'
+import sys
 import yaml
 
-with open('$file') as f:
-    config = yaml.safe_load(f)
+file_path, name, inp, eval_type, expected, criteria, validator = sys.argv[1:8]
+with open(file_path, encoding="utf-8") as f:
+    config = yaml.safe_load(f) or {}
 
-case = {'input': '''$input''', 'type': '$eval_type'}
-if '$expected':
-    case['expected'] = '''$expected'''
-if '$criteria':
-    case['criteria'] = '''$criteria'''
+config.setdefault("cases", [])
+case = {"input": inp, "type": eval_type}
+if expected:
+    case["expected"] = expected
+if criteria:
+    case["criteria"] = criteria
+if validator:
+    case["validator"] = validator
 
-config['cases'].append(case)
+config["cases"].append(case)
 
-with open('$file', 'w') as f:
-    yaml.dump(config, f, default_flow_style=False)
+with open(file_path, "w", encoding="utf-8") as f:
+    yaml.safe_dump(config, f, default_flow_style=False, sort_keys=False)
 
-print(f"Added case {len(config['cases'])} to $name")
+print(f"Added case {len(config['cases'])} to {name}")
 PYTHON
 }
 
 cmd_results() {
-    # Strip --json flag from args; remaining args carry the optional name.
     local as_json=0
     local args=()
     for arg in "$@"; do
@@ -277,49 +742,66 @@ cmd_results() {
 
     if [[ -z "$name" ]]; then
         if [[ "$as_json" -eq 1 ]]; then
-            # Emit a single JSON document listing all result summaries.
-            AGENT_EVAL_DIR="$EVAL_DIR" python3 << 'PYTHON'
-import json, os, glob
-eval_dir = os.environ['AGENT_EVAL_DIR']
+            AGENT_EVAL_DIR="$EVAL_DIR" "$PYTHON_BIN" - <<'PYTHON'
+import glob
+import json
+import os
+
+eval_dir = os.environ["AGENT_EVAL_DIR"]
 results = []
-for f in sorted(glob.glob(os.path.join(eval_dir, '*.json'))):
+for f in sorted(glob.glob(os.path.join(eval_dir, "*.json"))):
     try:
-        with open(f) as fh:
+        with open(f, encoding="utf-8") as fh:
             r = json.load(fh)
     except (ValueError, OSError):
         continue
-    summary = r.get('summary', {}) or {}
+    summary = r.get("summary", {}) or {}
     results.append({
-        'name': r.get('name', 'Unknown'),
-        'model': r.get('model', 'Unknown'),
-        'timestamp': r.get('timestamp', None),
-        'passed': summary.get('passed', 0),
-        'failed': summary.get('failed', 0),
-        'total': summary.get('total', 0),
-        'file': os.path.basename(f),
+        "name": r.get("name", "Unknown"),
+        "model": r.get("model", "Unknown"),
+        "timestamp": r.get("timestamp"),
+        "passed": summary.get("passed", 0),
+        "failed": summary.get("failed", 0),
+        "total": summary.get("total", 0),
+        "file": os.path.basename(f),
     })
-print(json.dumps({'success': True, 'count': len(results), 'results': results}, indent=2))
+print(json.dumps({"success": True, "count": len(results), "results": results}, indent=2))
 PYTHON
             return 0
         fi
-        # List all results
         echo "Evaluation results:"
         echo
         for f in "$EVAL_DIR"/*.json; do
             [[ -f "$f" ]] || continue
-            python3 << PYTHON
+            "$PYTHON_BIN" - "$f" <<'PYTHON'
 import json
-with open('$f') as f:
-    r = json.load(f)
-print(f"  {r.get('name', 'Unknown')}: {r['summary']['passed']}/{r['summary']['total']} ({r.get('timestamp', 'N/A')[:10]})")
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as fh:
+    r = json.load(fh)
+summary = r.get("summary", {})
+print(f"  {r.get('name', 'Unknown')}: {summary.get('passed', 0)}/{summary.get('total', 0)} ({str(r.get('timestamp', 'N/A'))[:10]})")
 PYTHON
         done
     else
-        # Show specific results
-        local result_file=$(ls -t "$EVAL_DIR"/${name}*.json 2>/dev/null | head -1)
+        local result_file
+        result_file=$("$PYTHON_BIN" - "$EVAL_DIR" "$name" <<'PYTHON'
+import glob
+import os
+import sys
+
+eval_dir, name = sys.argv[1], sys.argv[2]
+candidates = [
+    p for p in glob.glob(os.path.join(eval_dir, "*.json"))
+    if os.path.basename(p).startswith(name)
+]
+candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+print(candidates[0] if candidates else "")
+PYTHON
+)
         if [[ -z "$result_file" ]]; then
             if [[ "$as_json" -eq 1 ]]; then
-                python3 -c "import json,sys; print(json.dumps({'success': False, 'error': 'No results found for: '+sys.argv[1]}, indent=2))" "$name"
+                "$PYTHON_BIN" -c 'import json,sys; print(json.dumps({"success": False, "error": "No results found for: " + sys.argv[1]}, indent=2))' "$name"
                 return 1
             fi
             echo "Error: No results found for: $name"
@@ -327,18 +809,22 @@ PYTHON
         fi
 
         if [[ "$as_json" -eq 1 ]]; then
-            AGENT_EVAL_RESULT_FILE="$result_file" python3 << 'PYTHON'
-import json, os
-with open(os.environ['AGENT_EVAL_RESULT_FILE']) as f:
+            AGENT_EVAL_RESULT_FILE="$result_file" "$PYTHON_BIN" - <<'PYTHON'
+import json
+import os
+
+with open(os.environ["AGENT_EVAL_RESULT_FILE"], encoding="utf-8") as f:
     r = json.load(f)
-print(json.dumps({'success': True, 'result': r}, indent=2))
+print(json.dumps({"success": True, "result": r}, indent=2))
 PYTHON
             return 0
         fi
 
-        python3 << PYTHON
+        "$PYTHON_BIN" - "$result_file" <<'PYTHON'
 import json
-with open('$result_file') as f:
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as f:
     r = json.load(f)
 
 print(f"Evaluation: {r['name']}")
@@ -347,10 +833,10 @@ print(f"Date: {r.get('timestamp', 'Unknown')}")
 print(f"Results: {r['summary']['passed']}/{r['summary']['total']} passed")
 print()
 
-for i, case in enumerate(r['cases'], 1):
-    status = "✓" if case['passed'] else "✗"
-    print(f"{status} Case {i}: {case['input'][:50]}...")
-    print(f"  Output: {case['output'][:100]}...")
+for i, case in enumerate(r.get("cases", []), 1):
+    status = "PASS" if case.get("passed") else "FAIL"
+    print(f"[{status}] Case {i}: {case.get('input', '')[:50]}...")
+    print(f"  Output: {case.get('output', '')[:100]}...")
     print(f"  Reason: {case.get('reason', 'N/A')[:80]}")
     print()
 PYTHON
@@ -366,12 +852,13 @@ cmd_compare() {
         return 1
     fi
 
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$a" "$b" <<'PYTHON'
 import json
+import sys
 
-with open('$a') as f:
+with open(sys.argv[1], encoding="utf-8") as f:
     ra = json.load(f)
-with open('$b') as f:
+with open(sys.argv[2], encoding="utf-8") as f:
     rb = json.load(f)
 
 print(f"Comparing: {ra['name']} vs {rb['name']}")
@@ -380,15 +867,14 @@ print(f"  A: {ra['summary']['passed']}/{ra['summary']['total']} passed ({ra.get(
 print(f"  B: {rb['summary']['passed']}/{rb['summary']['total']} passed ({rb.get('model', 'Unknown')})")
 print()
 
-# Compare case by case
 diff_count = 0
-for i, (ca, cb) in enumerate(zip(ra['cases'], rb['cases'])):
-    if ca['passed'] != cb['passed']:
+for i, (ca, cb) in enumerate(zip(ra.get("cases", []), rb.get("cases", []))):
+    if ca.get("passed") != cb.get("passed"):
         diff_count += 1
-        print(f"Case {i+1} differs:")
-        print(f"  Input: {ca['input'][:50]}...")
-        print(f"  A: {'PASS' if ca['passed'] else 'FAIL'}")
-        print(f"  B: {'PASS' if cb['passed'] else 'FAIL'}")
+        print(f"Case {i + 1} differs:")
+        print(f"  Input: {ca.get('input', '')[:50]}...")
+        print(f"  A: {'PASS' if ca.get('passed') else 'FAIL'}")
+        print(f"  B: {'PASS' if cb.get('passed') else 'FAIL'}")
         print()
 
 print(f"Total differences: {diff_count}")
@@ -404,7 +890,21 @@ cmd_export() {
         return 1
     fi
 
-    local result_file=$(ls -t "$EVAL_DIR"/${name}*.json 2>/dev/null | head -1)
+    local result_file
+    result_file=$("$PYTHON_BIN" - "$EVAL_DIR" "$name" <<'PYTHON'
+import glob
+import os
+import sys
+
+eval_dir, name = sys.argv[1], sys.argv[2]
+candidates = [
+    p for p in glob.glob(os.path.join(eval_dir, "*.json"))
+    if os.path.basename(p).startswith(name)
+]
+candidates.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+print(candidates[0] if candidates else "")
+PYTHON
+)
     if [[ -z "$result_file" ]]; then
         echo "Error: No results found for: $name"
         return 1
@@ -415,7 +915,6 @@ cmd_export() {
     echo "Exported: $output"
 }
 
-# Main
 case "${1:-help}" in
     run|exec)
         shift

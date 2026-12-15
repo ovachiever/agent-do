@@ -46,7 +46,7 @@ cmd_lookup() {
                 if [[ -z "$domain" ]]; then
                     domain="$1"
                 else
-                    record_type="${1^^}"
+                    record_type="$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')"
                 fi
                 shift
                 ;;
@@ -156,18 +156,32 @@ cmd_trace() {
 }
 
 cmd_flush() {
-    if [[ "$(uname)" == "Darwin" ]]; then
+    local os_name
+    os_name="$(uname -s)"
+    if [[ "$os_name" == "Darwin" ]]; then
+        if ! command -v dscacheutil &> /dev/null; then
+            echo "Error: dscacheutil not found on macOS" >&2
+            return 1
+        fi
         sudo dscacheutil -flushcache
-        sudo killall -HUP mDNSResponder
-        echo "DNS cache flushed"
-    elif [[ -f /etc/debian_version ]]; then
-        sudo systemd-resolve --flush-caches
-        echo "DNS cache flushed"
-    elif [[ -f /etc/redhat-release ]]; then
-        sudo systemctl restart nscd
-        echo "DNS cache flushed (nscd restarted)"
+        sudo killall -HUP mDNSResponder 2>/dev/null || true
+        echo "DNS cache flushed (macOS)"
+    elif [[ "$os_name" == "Linux" ]]; then
+        if command -v resolvectl &> /dev/null; then
+            sudo resolvectl flush-caches
+            echo "DNS cache flushed (resolvectl)"
+        elif command -v systemd-resolve &> /dev/null; then
+            sudo systemd-resolve --flush-caches
+            echo "DNS cache flushed (systemd-resolve)"
+        elif command -v nscd &> /dev/null; then
+            sudo nscd -i hosts 2>/dev/null || sudo systemctl restart nscd
+            echo "DNS cache flushed (nscd)"
+        else
+            echo "No active local DNS cache daemon found (resolvectl, systemd-resolve, or nscd)"
+            return 1
+        fi
     else
-        echo "DNS flush not implemented for this system"
+        echo "DNS flush not supported on platform: $os_name"
         return 1
     fi
 }

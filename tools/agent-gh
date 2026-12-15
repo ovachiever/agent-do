@@ -2772,21 +2772,21 @@ Commands:
 
 Examples:
   agent-do gh inbox
-  agent-do gh issue list --repo ovachiever/agent-do --assignee @me --json
-  agent-do gh issue assign ovachiever/agent-do#12
+  agent-do gh issue list --repo acme-cloud/platform-api --assignee @me --json
+  agent-do gh issue assign acme-cloud/platform-api#12
   agent-do gh pr create --title "Fix issue" --base main --body-file pr.md --declare --dry-run --json
   agent-do gh inbox --ceremony-only
-  agent-do gh portfolio add Acme-Intelligence-Division/*
-  agent-do gh awaiting --owner Acme-Intelligence-Division --author christyrrell
-  agent-do gh awaiting --owner Acme-Intelligence-Division --author christyrrell --audit --replies --probe-deploys
+  agent-do gh portfolio add acme-cloud/*
+  agent-do gh awaiting --owner acme-cloud --author jordan-acme
+  agent-do gh awaiting --owner acme-cloud --author jordan-acme --audit --replies --probe-deploys
   agent-do gh prs --review-requested
-  agent-do gh audit ovachiever/agent-do#3 --reply
-  agent-do gh pr ovachiever/agent-do#3 --json
-  agent-do gh threads ovachiever/agent-do#3
-  agent-do gh approve ovachiever/agent-do#2 --body "LGTM"
-  agent-do gh close ovachiever/agent-do#4 --delete-branch --comment "Closing accidental PR"
-  agent-do gh edit ovachiever/agent-do#5 --add-label review-needed --add-reviewer @me
-  agent-do gh checkout ovachiever/agent-do#5 --branch review/pr-5
+  agent-do gh audit acme-cloud/platform-api#3 --reply
+  agent-do gh pr acme-cloud/platform-api#3 --json
+  agent-do gh threads acme-cloud/platform-api#3
+  agent-do gh approve acme-cloud/platform-api#2 --body "LGTM"
+  agent-do gh close acme-cloud/platform-api#4 --delete-branch --comment "Closing accidental PR"
+  agent-do gh edit acme-cloud/platform-api#5 --add-label review-needed --add-reviewer @me
+  agent-do gh checkout acme-cloud/platform-api#5 --branch review/pr-5
 """
     )
 

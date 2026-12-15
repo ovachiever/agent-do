@@ -4,6 +4,8 @@ agent-db v2 - AI-first database exploration and querying.
 See the schema, understand the shape, then act.
 """
 
+from __future__ import annotations
+
 import json
 import os
 import sys
@@ -13,6 +15,7 @@ from datetime import datetime
 from pathlib import Path
 from difflib import get_close_matches
 from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
 # Bounded connect window. A dead or unreachable host must fail fast rather than
 # block forever; macOS ships no timeout(1), so the connect is bounded in-process
@@ -84,20 +87,126 @@ def _connect_bounded(connector, **kwargs):
     return result['conn']
 
 
+_SCHEME_ALIASES = {
+    'postgres': 'postgresql',
+    'postgresql': 'postgresql',
+    'pg': 'postgresql',
+    'postgresql+psycopg2': 'postgresql',
+    'mysql': 'mysql',
+    'mariadb': 'mysql',
+    'mysql+pymysql': 'mysql',
+    'mssql': 'mssql',
+    'sqlserver': 'mssql',
+    'mssql+pymssql': 'mssql',
+    'mssql+pyodbc': 'mssql',
+    'sqlite': 'sqlite',
+    'sqlite3': 'sqlite',
+}
+
+_DEFAULT_PORTS = {
+    'postgresql': 5432,
+    'mysql': 3306,
+    'mssql': 1433,
+    'sqlite': None,
+}
+
+
+def parse_connection_uri(uri: str) -> dict[str, Any]:
+    """Parse a standard database connection URI into normalized driver parameters.
+
+    Supports postgresql:// (or postgres://), mysql:// (or mariadb://),
+    sqlite:// (sqlite:///:memory:, sqlite:////abs/path.db, sqlite:///path.db),
+    and mssql:// (or sqlserver://).
+    """
+    raw = (uri or '').strip()
+    if '://' not in raw:
+        raise ValueError(f"Invalid connection URI: {uri!r}")
+
+    scheme_raw, remainder = raw.split('://', 1)
+    db_type = _SCHEME_ALIASES.get(scheme_raw.lower())
+    if not db_type:
+        supported = "postgresql://, mysql://, sqlite://, mssql://"
+        raise ValueError(f"Unsupported database URI scheme '{scheme_raw}://' (supported: {supported})")
+
+    if db_type == 'sqlite':
+        path_part, _, query_str = remainder.partition('?')
+        options = {k: v[-1] for k, v in parse_qs(query_str).items() if v}
+        if path_part in ('', '/', '/:memory:', ':memory:'):
+            database = ':memory:'
+        elif path_part.startswith('//'):
+            # sqlite:////abs/path.db -> remainder starts with '//abs/path.db'
+            database = unquote(path_part[1:])
+        elif path_part.startswith('/'):
+            # sqlite:///path.db -> absolute if root segment exists on disk (e.g. /tmp/x.db, /Users/...), else relative
+            candidate = unquote(path_part)
+            parts = [seg for seg in candidate.split('/') if seg]
+            top_dir = Path('/') / parts[0] if len(parts) > 1 else None
+            if top_dir is not None and top_dir.exists():
+                database = candidate
+            else:
+                database = candidate.lstrip('/')
+        else:
+            database = unquote(path_part)
+        if not database:
+            raise ValueError("SQLite connection URI requires a database path or :memory:")
+        return {
+            'type': 'sqlite',
+            'host': None,
+            'port': None,
+            'database': database,
+            'user': None,
+            'password': None,
+            'options': options,
+        }
+
+    parsed = urlparse(raw)
+    try:
+        port = parsed.port if parsed.port is not None else _DEFAULT_PORTS[db_type]
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in connection URI: {exc}") from exc
+
+    options = {k: v[-1] for k, v in parse_qs(parsed.query).items() if v}
+    host = unquote(parsed.hostname) if parsed.hostname else (options.get('host') or 'localhost')
+    user = unquote(parsed.username) if parsed.username is not None else options.get('user')
+    password = unquote(parsed.password) if parsed.password is not None else options.get('password')
+    database = unquote(parsed.path.lstrip('/')) if parsed.path else ''
+    if not database:
+        database = options.get('dbname') or options.get('database') or ''
+    if not database:
+        raise ValueError(f"Database name is required in {db_type} connection URI")
+
+    return {
+        'type': db_type,
+        'host': host,
+        'port': port,
+        'database': database,
+        'user': user,
+        'password': password,
+        'options': options,
+    }
+
+
 class DatabaseSession:
     """Manages database connection and session state."""
     
-    CONFIG_DIR = Path.home() / '.agent-db'
+    CONFIG_DIR = Path(os.environ.get('AGENT_DB_HOME', str(Path.home() / '.agent-db')))
     PROFILES_FILE = CONFIG_DIR / 'profiles.json'
     SESSION_FILE = CONFIG_DIR / 'session.json'
     
-    def __init__(self):
-        self.CONFIG_DIR.mkdir(exist_ok=True)
+    def __init__(self, config_dir: Optional[Path] = None):
+        if config_dir is not None:
+            self.CONFIG_DIR = Path(config_dir)
+        else:
+            self.CONFIG_DIR = Path(os.environ.get('AGENT_DB_HOME', str(Path.home() / '.agent-db')))
+        self.PROFILES_FILE = self.CONFIG_DIR / 'profiles.json'
+        self.SESSION_FILE = self.CONFIG_DIR / 'session.json'
+        self.CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         self.connection = None
         self.cursor = None
         self.db_type = None
         self.profile_name = None
         self.database_name = None
+        self.connection_params: Optional[dict[str, Any]] = None
         self.in_transaction = False
         self.history = []
         self._load_session()
@@ -110,13 +219,14 @@ class DatabaseSession:
                 self.profile_name = data.get('profile')
                 self.database_name = data.get('database')
                 self.db_type = data.get('db_type')
+                self.connection_params = data.get('connection_params')
                 self.in_transaction = data.get('in_transaction', False)
                 self.history = data.get('history', [])[-50:]  # Keep last 50
-            except:
+            except Exception:
                 pass
     
     def _save_session(self):
-        """Save session state to file."""
+        """Save session state to file (0600 permissions)."""
         data = {
             'profile': self.profile_name,
             'database': self.database_name,
@@ -125,7 +235,13 @@ class DatabaseSession:
             'in_transaction': self.in_transaction,
             'history': self.history[-50:]
         }
+        if self.connection_params:
+            data['connection_params'] = self.connection_params
         self.SESSION_FILE.write_text(json.dumps(data, indent=2))
+        try:
+            os.chmod(self.SESSION_FILE, 0o600)
+        except OSError:
+            pass
     
     def _clear_session(self):
         """Clear session state."""
@@ -135,6 +251,7 @@ class DatabaseSession:
         self.cursor = None
         self.profile_name = None
         self.database_name = None
+        self.connection_params = None
         self.in_transaction = False
     
     def _load_profiles(self) -> dict:
@@ -190,18 +307,6 @@ class DatabaseSession:
         if self.connection:
             return self.connection
         
-        if not self.profile_name:
-            return None
-        
-        profiles = self._load_profiles()
-        if self.profile_name not in profiles:
-            return None
-        
-        profile = profiles[self.profile_name]
-        password = self._get_password(self.profile_name)
-        
-        self.db_type = profile.get('type', 'postgres')
-        
         connectors = {
             'postgres': get_postgres_connection,
             'postgresql': get_postgres_connection,
@@ -212,7 +317,20 @@ class DatabaseSession:
             'sqlserver': get_mssql_connection,
             'sqlite': get_sqlite_connection,
         }
+
+        if self.connection_params:
+            profile = self.connection_params
+            password = profile.get('password')
+        else:
+            if not self.profile_name:
+                return None
+            profiles = self._load_profiles()
+            if self.profile_name not in profiles:
+                return None
+            profile = profiles[self.profile_name]
+            password = self._get_password(self.profile_name)
         
+        self.db_type = profile.get('type', 'postgres')
         connector = connectors.get(self.db_type)
         if not connector:
             raise ValueError(f"Unknown database type: {self.db_type}")
@@ -276,14 +394,36 @@ class DatabaseSession:
     # ==================== Commands ====================
     
     def cmd_connect(self, profile_or_conn: str) -> dict:
-        """Connect to database."""
+        """Connect to database via profile name or standard connection URI."""
         try:
-            # Check if it's a connection string
             if '://' in profile_or_conn:
-                # Parse connection string
-                # Format: type://user:pass@host:port/database
-                return {"ok": False, "error": "Connection strings not yet implemented. Use profile name."}
+                parsed = parse_connection_uri(profile_or_conn)
+                if self.connection:
+                    try:
+                        self.connection.close()
+                    except Exception:
+                        pass
+                    self.connection = None
+                self.connection_params = parsed
+                self.db_type = parsed['type']
+                self.database_name = parsed['database']
+                host_label = parsed['host'] or 'local'
+                self.profile_name = f"uri:{parsed['type']}:{host_label}/{parsed['database']}"
+                conn = self._get_connection()
+                if conn:
+                    self._save_session()
+                    return {
+                        "ok": True,
+                        "message": f"Connected to {self.database_name}",
+                        "database": self.database_name,
+                        "type": self.db_type,
+                        "host": parsed['host'],
+                        "port": parsed['port'],
+                        "profile": self.profile_name,
+                    }
+                return {"ok": False, "error": "Failed to connect", "exit_code": 1}
             
+            self.connection_params = None
             profiles = self._load_profiles()
             if profile_or_conn not in profiles:
                 return {

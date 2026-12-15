@@ -59,14 +59,14 @@ Environment:
 
 Examples:
   agent-namecheap domains
-  agent-namecheap domain oracle.example
+  agent-namecheap domain example.com
   agent-namecheap domain-check coolstartup.com coolstartup.io
-  agent-namecheap dns oracle.example
-  agent-namecheap dns-add oracle.example A www 1.2.3.4
-  agent-namecheap dns-add oracle.example TXT @ "v=spf1 include:_spf.google.com ~all"
-  agent-namecheap dns-verify oracle.example TXT resend._domainkey "p=..."
-  agent-namecheap dns-del oracle.example www A
-  agent-namecheap nameservers oracle.example
+  agent-namecheap dns example.com
+  agent-namecheap dns-add example.com A www 1.2.3.4
+  agent-namecheap dns-add example.com TXT @ "v=spf1 include:_spf.google.com ~all"
+  agent-namecheap dns-verify example.com TXT resend._domainkey "p=..."
+  agent-namecheap dns-del example.com www A
+  agent-namecheap nameservers example.com
   agent-namecheap snapshot
 EOF
 }
@@ -186,25 +186,25 @@ if root.get('Status', '') == 'ERROR':
 split_domain() {
     # Split domain.com into SLD=domain TLD=com
     # Split sub.domain.co.uk into SLD=sub.domain TLD=co.uk
-    python3 -c "
-domain = '$1'
-# Known multi-part TLDs
-multi_tlds = ['co.uk', 'co.nz', 'co.za', 'com.au', 'com.br', 'org.uk', 'net.au', 'co.in', 'co.jp']
+    python3 -c '
+import sys
+domain = sys.argv[1]
+multi_tlds = ["co.uk", "co.nz", "co.za", "com.au", "com.br", "org.uk", "net.au", "co.in", "co.jp"]
 for mt in multi_tlds:
-    if domain.endswith('.' + mt):
+    if domain.endswith("." + mt):
         sld = domain[:-(len(mt) + 1)]
-        print(f'{sld} {mt}')
-        exit()
-parts = domain.rsplit('.', 1)
+        print(f"{sld} {mt}")
+        raise SystemExit(0)
+parts = domain.rsplit(".", 1)
 if len(parts) == 2:
-    print(f'{parts[0]} {parts[1]}')
+    print(f"{parts[0]} {parts[1]}")
 else:
-    print(f'{domain} com')
-"
+    print(f"{domain} com")
+' "$1"
 }
 
 urlencode() {
-    python3 -c "import urllib.parse; print(urllib.parse.quote('$1', safe=''))"
+    python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"
 }
 
 parse_dns_write_flags() {

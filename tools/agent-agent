@@ -8,6 +8,28 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TUI="$SCRIPT_DIR/agent-tui"
 PREFIX="agent-agent-"
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    if [[ -x "$SCRIPT_DIR/../.venv/bin/python3" ]]; then
+        printf '%s\n' "$SCRIPT_DIR/../.venv/bin/python3"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 # Agent configurations: command, ready_pattern, busy_pattern
 declare -A AGENT_CMD=(
     [claude]="claude"
@@ -270,8 +292,10 @@ cmd_list() {
                 rows+="${user_name}"$'\t'"${agent_type}"$'\t'"${status}"$'\0'
             done <<< "$sessions"
         fi
-        printf '%s' "$rows" | python3 -c "
-import json, sys
+        printf '%s' "$rows" | "$PYTHON_BIN" - <<'PYTHON'
+import json
+import sys
+
 data = sys.stdin.buffer.read()
 sessions = []
 for row in data.split(b'\0'):
@@ -283,7 +307,7 @@ for row in data.split(b'\0'):
     status = parts[2] if len(parts) > 2 else 'unknown'
     sessions.append({'session': name, 'agent_type': agent_type, 'status': status})
 print(json.dumps(sessions, indent=2))
-"
+PYTHON
         return
     fi
 
@@ -384,16 +408,22 @@ cmd_snapshot() {
         width=$(tmux display -t "$tmux_session" -p '#{window_width}')
         height=$(tmux display -t "$tmux_session" -p '#{window_height}')
 
-        python3 -c "
-import json, sys
-content = sys.stdin.read()
+        local sess_label
+        sess_label="$(user_session_name "$tmux_session")"
+        AGENT_SNAP_CONTENT="$content" "$PYTHON_BIN" - "$sess_label" "$agent_type" "$width" "$height" <<'PYTHON'
+import json
+import os
+import sys
+
+sess, agent_type, width, height = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+content = os.environ.get("AGENT_SNAP_CONTENT", "")
 print(json.dumps({
-    'session': '$(user_session_name "$tmux_session")',
-    'agent_type': '$agent_type',
-    'dimensions': {'width': $width, 'height': $height},
-    'content': content
+    "session": sess,
+    "agent_type": agent_type,
+    "dimensions": {"width": width, "height": height},
+    "content": content,
 }, indent=2))
-" <<< "$content"
+PYTHON
     elif $lines; then
         local i=1
         while IFS= read -r line; do
@@ -477,8 +507,7 @@ cmd_send() {
 
     # Wait for agent to start processing, then wait for it to finish
     local elapsed=0
-    local poll_sec
-    poll_sec=$(echo "scale=3; $POLL_INTERVAL / 1000" | bc)
+    local poll_sec="0.5"
 
     # First, wait a moment for the agent to start
     sleep 0.5
@@ -589,8 +618,7 @@ cmd_wait() {
     agent_type=$(detect_agent_type "$tmux_session")
 
     local elapsed=0
-    local poll_sec
-    poll_sec=$(echo "scale=3; $POLL_INTERVAL / 1000" | bc)
+    local poll_sec="0.5"
 
     echo -n "Waiting for agent..." >&2
     while [[ $elapsed -lt $timeout ]]; do
@@ -646,7 +674,7 @@ cmd_extract() {
     content=$(echo "$content" | sed 's/\x1b\[[0-9;]*m//g')
 
     # Extract code blocks using Python for robust multiline regex
-    python3 << 'PYEOF' - "$content" "$lang" "$all"
+    "$PYTHON_BIN" - "$content" "$lang" "$all" << 'PYEOF'
 import sys
 import re
 import json

@@ -38,13 +38,30 @@ detect_ide() {
         echo "cursor"
     elif command -v code &> /dev/null; then
         echo "code"
-    elif [[ -d "/Applications/Cursor.app" ]]; then
+    elif [[ "$(uname -s)" == "Darwin" && -d "/Applications/Cursor.app" ]]; then
         echo "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
-    elif [[ -d "/Applications/Visual Studio Code.app" ]]; then
+    elif [[ "$(uname -s)" == "Darwin" && -d "/Applications/Visual Studio Code.app" ]]; then
         echo "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+    elif [[ -x "/usr/share/code/bin/code" ]]; then
+        echo "/usr/share/code/bin/code"
     else
         echo ""
     fi
+}
+
+require_macos_ui_or_xdotool() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        if ! command -v osascript &> /dev/null; then
+            echo "Error: macOS osascript is unavailable" >&2
+            return 1
+        fi
+        return 0
+    fi
+    if command -v xdotool &> /dev/null && [[ -n "${DISPLAY:-}" ]]; then
+        return 0
+    fi
+    echo "Error: IDE GUI command automation requires macOS (`osascript`) or Linux X11 (`xdotool` with DISPLAY)" >&2
+    return 1
 }
 
 get_ide_cmd() {
@@ -131,26 +148,37 @@ cmd_run() {
         return 1
     fi
 
-    # Use AppleScript to run command in VS Code/Cursor
+    require_macos_ui_or_xdotool || return 1
+
     local app_name="Visual Studio Code"
-    if [[ "$ide" == "cursor" ]] || [[ "$(detect_ide)" == "cursor" ]]; then
+    if [[ "$ide" == "cursor" ]] || [[ "$(detect_ide)" == *cursor* ]]; then
         app_name="Cursor"
     fi
 
-    osascript << EOF
-tell application "$app_name"
-    activate
-end tell
-tell application "System Events"
-    tell process "$app_name"
-        keystroke "p" using {command down, shift down}
-        delay 0.3
-        keystroke ">$command"
-        delay 0.2
-        keystroke return
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        osascript - "$app_name" "$command" << 'EOF'
+on run argv
+    set appName to item 1 of argv
+    set cmdText to item 2 of argv
+    tell application appName to activate
+    tell application "System Events"
+        tell process appName
+            keystroke "p" using {command down, shift down}
+            delay 0.3
+            keystroke ">" & cmdText
+            delay 0.2
+            keystroke return
+        end tell
     end tell
-end tell
+end run
 EOF
+    else
+        xdotool search --name "$app_name" windowactivate --sync 2>/dev/null || true
+        xdotool key "ctrl+shift+p"
+        sleep 0.3
+        xdotool type --delay 20 -- ">$command"
+        xdotool key Return
+    fi
     echo "Ran command: $command"
 }
 
@@ -171,55 +199,75 @@ cmd_search() {
         return 1
     fi
 
+    require_macos_ui_or_xdotool || return 1
+
     local app_name="Visual Studio Code"
-    if [[ "$ide" == "cursor" ]] || [[ "$(detect_ide)" == "cursor" ]]; then
+    if [[ "$ide" == "cursor" ]] || [[ "$(detect_ide)" == *cursor* ]]; then
         app_name="Cursor"
     fi
 
-    osascript << EOF
-tell application "$app_name"
-    activate
-end tell
-tell application "System Events"
-    tell process "$app_name"
-        keystroke "f" using {command down, shift down}
-        delay 0.3
-        keystroke "$query"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        osascript - "$app_name" "$query" << 'EOF'
+on run argv
+    set appName to item 1 of argv
+    set searchText to item 2 of argv
+    tell application appName to activate
+    tell application "System Events"
+        tell process appName
+            keystroke "f" using {command down, shift down}
+            delay 0.3
+            keystroke searchText
+        end tell
     end tell
-end tell
+end run
 EOF
+    else
+        xdotool search --name "$app_name" windowactivate --sync 2>/dev/null || true
+        xdotool key "ctrl+shift+f"
+        sleep 0.3
+        xdotool type --delay 20 -- "$query"
+    fi
     echo "Searching for: $query"
 }
 
 cmd_terminal() {
     local command="$*"
-    local ide=""
 
     if [[ -z "$command" ]]; then
         echo "Error: Command required"
         return 1
     fi
 
+    require_macos_ui_or_xdotool || return 1
+
     local app_name="Visual Studio Code"
-    if [[ "$(detect_ide)" == "cursor" ]]; then
+    if [[ "$(detect_ide)" == *cursor* ]]; then
         app_name="Cursor"
     fi
 
-    osascript << EOF
-tell application "$app_name"
-    activate
-end tell
-tell application "System Events"
-    tell process "$app_name"
-        -- Open terminal
-        keystroke "\`" using {control down}
-        delay 0.5
-        -- Type command
-        keystroke "$command"
-        keystroke return
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        osascript - "$app_name" "$command" << 'EOF'
+on run argv
+    set appName to item 1 of argv
+    set termCmd to item 2 of argv
+    tell application appName to activate
+    tell application "System Events"
+        tell process appName
+            keystroke "`" using {control down}
+            delay 0.5
+            keystroke termCmd
+            keystroke return
+        end tell
     end tell
-end tell
+end run
 EOF
+    else
+        xdotool search --name "$app_name" windowactivate --sync 2>/dev/null || true
+        xdotool key "ctrl+grave"
+        sleep 0.4
+        xdotool type --delay 20 -- "$command"
+        xdotool key Return
+    fi
     echo "Ran in terminal: $command"
 }
 

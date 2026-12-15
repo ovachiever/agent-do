@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
-import shlex
-import sys
+import os
 from pathlib import Path
 import re
+import shlex
+import sqlite3
+import sys
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "lib"))
 
@@ -45,6 +47,270 @@ DOCS_RETRIEVAL_PATTERNS = [
     re.compile(r"\b(docs?|documentation|api|sdk|reference)\b.{0,80}\b(latest|current|up.to.date|recent|official)\b", re.I),
     re.compile(r"\b(v\d+|migration|upgrade|breaking changes?)\b.{0,80}\b(docs?|documentation|api|sdk|reference|library|framework|package)\b", re.I),
 ]
+
+_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "at",
+    "by",
+    "for",
+    "from",
+    "in",
+    "into",
+    "is",
+    "it",
+    "my",
+    "of",
+    "on",
+    "or",
+    "the",
+    "this",
+    "to",
+    "use",
+    "using",
+    "with",
+}
+
+
+def _agent_do_home() -> Path:
+    raw = os.environ.get("AGENT_DO_HOME")
+    return Path(raw).expanduser() if raw else (Path.home() / ".agent-do")
+
+
+def _tokenize_intent(text: str) -> set[str]:
+    tokens = set(re.findall(r"[a-z0-9][a-z0-9_-]*", (text or "").lower()))
+    filtered = tokens - _STOPWORDS
+    return filtered or tokens
+
+
+def _intent_similarity(query: str, recorded: str) -> float:
+    q_norm = " ".join((query or "").lower().split())
+    r_norm = " ".join((recorded or "").lower().split())
+    if not q_norm or not r_norm:
+        return 0.0
+    if q_norm == r_norm:
+        return 1.0
+    q_tokens = _tokenize_intent(q_norm)
+    r_tokens = _tokenize_intent(r_norm)
+    if not q_tokens or not r_tokens:
+        return 0.0
+    overlap = len(q_tokens & r_tokens)
+    if overlap == 0:
+        return 0.0
+    if r_tokens.issubset(q_tokens) or q_tokens.issubset(r_tokens):
+        return max(0.75, overlap / max(len(q_tokens), len(r_tokens)))
+    return overlap / len(q_tokens | r_tokens)
+
+
+def _extract_tool_and_primary(raw_cmd: str) -> tuple[str, str]:
+    text = (raw_cmd or "").strip()
+    if not text or text == "unknown":
+        return "", ""
+    try:
+        parts = shlex.split(text)
+    except ValueError:
+        parts = text.split()
+    if not parts:
+        return "", ""
+    first = os.path.basename(parts[0])
+    if first == "agent-do":
+        if len(parts) < 2:
+            return "", ""
+        tool = parts[1].removeprefix("agent-")
+        rest = parts[2:]
+    elif first.startswith("agent-"):
+        tool = first[len("agent-"):]
+        rest = parts[1:]
+    else:
+        tool = first
+        rest = parts[1:]
+    canonical = f"agent-do {tool}" + (f" {' '.join(rest)}" if rest else "")
+    return tool, canonical
+
+
+def compute_learning_adjustments(query: str) -> tuple[dict[str, float], dict[str, str]]:
+    """Aggregate tool boost/demote deltas and learned primary commands from ~/.agent-do/learning."""
+    home = _agent_do_home()
+    learn_dir = home / "learning"
+    cache_db = home / "cache" / "patterns.db"
+
+    deltas: dict[str, float] = {}
+    primaries: dict[str, str] = {}
+    best_sim: dict[str, float] = {}
+
+    def record_primary(tool: str, cmd: str, sim: float) -> None:
+        if tool and cmd and command_is_safe_for_tool(cmd, tool):
+            if sim >= best_sim.get(tool, 0.0):
+                best_sim[tool] = sim
+                primaries[tool] = cmd
+
+    # 1. Explicit routing corrections (~/.agent-do/learning/corrections.json)
+    corrections_file = learn_dir / "corrections.json"
+    if corrections_file.is_file():
+        try:
+            corrections = json.loads(corrections_file.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            corrections = []
+        if isinstance(corrections, list):
+            for entry in corrections:
+                if not isinstance(entry, dict):
+                    continue
+                sim = _intent_similarity(query, str(entry.get("intent") or ""))
+                if sim < 0.35:
+                    continue
+                tool = str(entry.get("tool") or "").strip()
+                primary_cmd = str(entry.get("should") or "").strip()
+                parsed_tool, parsed_cmd = _extract_tool_and_primary(primary_cmd)
+                tool = tool or parsed_tool
+                if tool:
+                    boost = 25.0 if sim >= 0.99 else round(18.0 * sim, 2)
+                    deltas[tool] = deltas.get(tool, 0.0) + boost
+                    record_primary(tool, parsed_cmd or primary_cmd, sim)
+
+                instead_tool = str(entry.get("instead_tool") or "").strip()
+                if not instead_tool and entry.get("instead"):
+                    instead_tool, _ = _extract_tool_and_primary(str(entry["instead"]))
+                if instead_tool and instead_tool != tool:
+                    penalty = 15.0 if sim >= 0.99 else round(12.0 * sim, 2)
+                    deltas[instead_tool] = deltas.get(instead_tool, 0.0) - penalty
+
+    # 2. Pattern cache (~/.agent-do/cache/patterns.db)
+    if cache_db.is_file():
+        try:
+            conn = sqlite3.connect(str(cache_db))
+            rows = conn.execute("SELECT intent, result, hits FROM patterns").fetchall()
+            conn.close()
+        except sqlite3.Error:
+            rows = []
+        for rec_intent, result_json, hits in rows:
+            sim = _intent_similarity(query, str(rec_intent or ""))
+            if sim < 0.4:
+                continue
+            try:
+                parsed = json.loads(result_json)
+            except (ValueError, TypeError):
+                continue
+            tool = str(parsed.get("tool") or "").strip()
+            if not tool:
+                continue
+            cmd_verb = str(parsed.get("command") or "").strip()
+            cmd_args = [str(a) for a in (parsed.get("args") or []) if str(a)]
+            cmd_str = f"agent-do {tool}" + (f" {cmd_verb}" if cmd_verb else "") + (f" {' '.join(cmd_args)}" if cmd_args else "")
+            hit_bonus = min(5.0, max(0.0, float(hits or 1) - 1.0))
+            deltas[tool] = deltas.get(tool, 0.0) + round(10.0 * sim + hit_bonus * sim, 2)
+            record_primary(tool, cmd_str, sim)
+
+    # 3. Outcome & rating records (outcomes.jsonl + feedback.json)
+    outcome_rows: list[dict] = []
+    outcomes_file = learn_dir / "outcomes.jsonl"
+    if outcomes_file.is_file():
+        try:
+            for line in outcomes_file.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                row = json.loads(line)
+                if isinstance(row, dict):
+                    outcome_rows.append(row)
+        except (ValueError, OSError):
+            pass
+
+    feedback_file = learn_dir / "feedback.json"
+    if feedback_file.is_file() and not outcome_rows:
+        try:
+            fb_list = json.loads(feedback_file.read_text(encoding="utf-8"))
+            if isinstance(fb_list, list):
+                outcome_rows.extend(r for r in fb_list if isinstance(r, dict))
+        except (ValueError, OSError):
+            pass
+
+    global_tally: dict[str, float] = {}
+    contextual_tally: dict[str, float] = {}
+    for row in outcome_rows:
+        if row.get("kind") in ("correction", "correction_demote") and corrections_file.is_file():
+            # Already accounted for via corrections.json above.
+            continue
+        tool = str(row.get("tool") or "").strip()
+        cmd_raw = str(row.get("command") or "").strip()
+        parsed_tool, parsed_cmd = _extract_tool_and_primary(cmd_raw)
+        tool = tool or parsed_tool
+        if not tool:
+            continue
+
+        outcome_str = str(row.get("outcome") or "").lower()
+        rating_val = row.get("rating")
+        unit = 0.0
+        if isinstance(rating_val, (int, float)):
+            unit = float(rating_val - 3)
+        elif outcome_str in ("success", "ok", "pass", "passed"):
+            unit = 2.0
+        elif outcome_str in ("failure", "fail", "failed", "error"):
+            unit = -2.0
+        if unit == 0.0:
+            continue
+
+        rec_intent = str(row.get("intent") or "")
+        sim = _intent_similarity(query, rec_intent) if rec_intent else 0.0
+        if sim >= 0.35:
+            contextual_tally[tool] = contextual_tally.get(tool, 0.0) + (unit * 3.0 * sim)
+            if unit > 0 and parsed_cmd:
+                record_primary(tool, parsed_cmd, sim)
+        else:
+            global_tally[tool] = global_tally.get(tool, 0.0) + (unit * 1.5)
+
+    for tool, val in global_tally.items():
+        clamped = max(-12.0, min(12.0, val))
+        deltas[tool] = deltas.get(tool, 0.0) + clamped
+    for tool, val in contextual_tally.items():
+        clamped = max(-25.0, min(25.0, val))
+        deltas[tool] = deltas.get(tool, 0.0) + clamped
+
+    return {t: round(v, 2) for t, v in deltas.items() if abs(v) >= 0.01}, primaries
+
+
+def apply_learning_ranking(
+    registry: dict,
+    query: str,
+    items: list[dict],
+) -> list[dict]:
+    deltas, primaries = compute_learning_adjustments(query)
+    if not deltas and not primaries:
+        return items
+
+    tools_map = registry.get("tools", {}) if isinstance(registry, dict) else {}
+    seen_tools = {item["tool"] for item in items}
+
+    augmented = [dict(item) for item in items]
+    for tool, delta in deltas.items():
+        if delta > 0 and tool not in seen_tools and tool in tools_map:
+            info = tools_map[tool]
+            injected = build_item(tool, info, query, "learned", 0)
+            injected["_info"] = info
+            augmented.append(injected)
+            seen_tools.add(tool)
+
+    indexed: list[tuple[int, dict]] = []
+    for idx, item in enumerate(augmented):
+        tool = item["tool"]
+        delta = deltas.get(tool, 0.0)
+        base_score = float(item.get("score") or 0.0)
+        new_score = round(base_score + delta, 2)
+        item["score"] = int(new_score) if new_score == int(new_score) else new_score
+        if delta != 0.0:
+            item["learning_delta"] = delta
+        if tool in primaries:
+            learned_cmd = primaries[tool]
+            if command_is_safe_for_tool(learned_cmd, tool):
+                item["primary"] = learned_cmd
+                existing_eps = [ep for ep in item.get("entrypoints", []) if ep != learned_cmd]
+                item["entrypoints"] = [learned_cmd, *existing_eps][:4]
+        if delta >= 4.0 and item.get("source") in ("routing", "search", "learned"):
+            item["source"] = "learned"
+        indexed.append((idx, item))
+
+    indexed.sort(key=lambda pair: (-float(pair[1].get("score") or 0.0), pair[0]))
+    return [pair[1] for pair in indexed]
 
 
 def looks_like_context_retrieval_query(query: str) -> bool:
@@ -340,12 +606,14 @@ def suggest(query: str, limit: int, ai_mode: str | None = None) -> list[dict]:
         ]
         for item, match in zip(items, shared_matches):
             item["_info"] = match["info"]
+        items = apply_learning_ranking(registry, query, items)
         return [public_item(item) for item in apply_ai_suggestion(query, items, ai_mode)[:limit]]
 
     search_matches = search_tools(registry, query)[:candidate_limit]
     items = [build_item(tool, info, query, "search", 0) for tool, info in search_matches]
     for item, (_tool, info) in zip(items, search_matches):
         item["_info"] = info
+    items = apply_learning_ranking(registry, query, items)
     return [public_item(item) for item in apply_ai_suggestion(query, items, ai_mode)[:limit]]
 
 
@@ -359,13 +627,16 @@ def suggest_for_project(cwd: str, limit: int) -> tuple[Path, list[str], list[dic
     registry = load_registry()
     project_root = find_project_root(cwd)
     signals = infer_project_signals(project_root)
-    ranked = rank_tools_for_project_signals(registry, signals, limit=limit)
+    ranked = rank_tools_for_project_signals(registry, signals, limit=max(limit, 8))
 
     items = [
         build_item(item["tool"], item["info"], " ".join(signals), "project", item["score"])
         for item in ranked
     ]
-    return project_root, signals, items
+    for entry, match in zip(items, ranked):
+        entry["_info"] = match["info"]
+    items = apply_learning_ranking(registry, " ".join(signals), items)
+    return project_root, signals, [public_item(item) for item in items[:limit]]
 
 
 def render_text(mode: str, query: str, items: list[dict]) -> None:

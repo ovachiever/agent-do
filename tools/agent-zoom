@@ -1,7 +1,32 @@
 #!/usr/bin/env bash
-# agent-zoom - Zoom meeting control
+# agent-zoom - Zoom meeting control & REST API v2 (Server-to-Server OAuth)
 
 set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    if [[ -x "$ROOT_DIR/.venv/bin/python3" ]]; then
+        printf '%s\n' "$ROOT_DIR/.venv/bin/python3"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
 
 show_help() {
     cat << 'EOF'
@@ -10,8 +35,10 @@ agent-zoom - Zoom meeting control
 Commands:
   join <meeting-id>        Join a meeting
   start                    Start instant meeting
-  schedule <topic>         Schedule a meeting
-  list                     List scheduled meetings
+  schedule <topic>         Schedule a meeting via Zoom REST API v2
+  list                     List scheduled meetings via Zoom REST API v2
+  get <meeting-id>         Fetch meeting details via Zoom REST API v2
+  delete <meeting-id>      Delete a scheduled meeting via Zoom REST API v2
   end                      End current meeting
   mute                     Toggle mute
   video                    Toggle video
@@ -19,55 +46,397 @@ Commands:
   record                   Start/stop recording
   chat <message>           Send chat message
 
+Options (API commands: schedule, list, get, delete):
+  --time <datetime>        Start time (ISO-8601 or "YYYY-MM-DD HH:MM")
+  --duration <minutes>     Duration in minutes (default: 60)
+  --timezone <tz>          IANA timezone (e.g. America/New_York, UTC)
+  --agenda <text>          Meeting agenda description
+  --type <filter>          List filter: scheduled, upcoming, live (default: upcoming)
+  --dry-run                Construct and output OAuth/REST request plan without network calls
+  --json                   Structured JSON output
+
 Requirements:
-  - Zoom desktop app
-  - Zoom API credentials (for scheduling)
+  - Zoom desktop app (for desktop UI controls)
+  - Zoom Server-to-Server OAuth credentials or access token (for REST API v2)
 
 Environment:
-  ZOOM_API_KEY             API key for scheduling
-  ZOOM_API_SECRET          API secret
+  ZOOM_ACCOUNT_ID          Server-to-Server OAuth account ID
+  ZOOM_CLIENT_ID           Server-to-Server OAuth client ID
+  ZOOM_CLIENT_SECRET       Server-to-Server OAuth client secret
+  ZOOM_ACCESS_TOKEN        Pre-issued OAuth bearer token (optional alternative)
 
 Examples:
   agent-zoom join 123-456-789
   agent-zoom start
-  agent-zoom schedule "Team Meeting" --time "2024-01-15 10:00"
+  agent-zoom schedule "Team Meeting" --time "2026-05-01 10:00" --duration 45
+  agent-zoom list --json
+  agent-zoom get 81234567890 --json
+  agent-zoom delete 81234567890
   agent-zoom mute
 EOF
 }
 
-ZOOM_API_BASE="https://api.zoom.us/v2"
+hydrate_zoom_creds() {
+    if [[ -f "$ROOT_DIR/lib/creds-helper.sh" ]]; then
+        # shellcheck source=lib/creds-helper.sh
+        source "$ROOT_DIR/lib/creds-helper.sh"
+        local key val
+        for key in ZOOM_ACCESS_TOKEN ZOOM_ACCOUNT_ID ZOOM_CLIENT_ID ZOOM_CLIENT_SECRET; do
+            if [[ -z "${!key:-}" ]]; then
+                val="$(creds_get_from_store "$key" 2>/dev/null || true)"
+                if [[ -n "$val" ]]; then
+                    export "$key=$val"
+                fi
+            fi
+        done
+    fi
+}
 
-# Check if Zoom is running
+zoom_api_call() {
+    hydrate_zoom_creds
+    "$PYTHON_BIN" - "$@" <<'PYTHON'
+from __future__ import annotations
+from base64 import b64encode
+from datetime import datetime, timezone
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+OAUTH_URL = os.environ.get("ZOOM_OAUTH_URL", "https://zoom.us/oauth/token")
+API_BASE = os.environ.get("ZOOM_API_BASE", "https://api.zoom.us/v2").rstrip("/")
+
+
+def normalize_start_time(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}", text):
+        return text.replace(" ", "T") + ":00"
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(Z|[+-]\d{2}:?\d{2})?", text):
+        return text.replace(" ", "T")
+    return text
+
+
+def build_oauth_token_request(account_id: str, client_id: str, client_secret: str) -> urllib.request.Request:
+    query = urllib.parse.urlencode({
+        "grant_type": "account_credentials",
+        "account_id": account_id,
+    })
+    url = f"{OAUTH_URL}?{query}"
+    basic = b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+    return urllib.request.Request(
+        url,
+        data=b"",
+        method="POST",
+        headers={
+            "Authorization": f"Basic {basic}",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "User-Agent": "agent-do-zoom/2.0",
+        },
+    )
+
+
+def build_api_request(method: str, path: str, token: str, body: dict | None = None, params: dict | None = None) -> urllib.request.Request:
+    url = f"{API_BASE}{path}"
+    if params:
+        url = f"{url}?{urllib.parse.urlencode(params)}"
+    payload_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+        "User-Agent": "agent-do-zoom/2.0",
+    }
+    if payload_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    return urllib.request.Request(url, data=payload_bytes, method=method.upper(), headers=headers)
+
+
+def fail(msg: str, as_json: bool, code: int = 1) -> None:
+    if as_json:
+        print(json.dumps({"ok": False, "error": msg}, indent=2))
+    else:
+        print(f"Error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def obtain_access_token(as_json: bool) -> str:
+    direct = (os.environ.get("ZOOM_ACCESS_TOKEN") or "").strip()
+    if direct:
+        return direct
+
+    account_id = (os.environ.get("ZOOM_ACCOUNT_ID") or "").strip()
+    client_id = (os.environ.get("ZOOM_CLIENT_ID") or "").strip()
+    client_secret = (os.environ.get("ZOOM_CLIENT_SECRET") or "").strip()
+
+    missing = [
+        name
+        for name, val in (
+            ("ZOOM_ACCOUNT_ID", account_id),
+            ("ZOOM_CLIENT_ID", client_id),
+            ("ZOOM_CLIENT_SECRET", client_secret),
+        )
+        if not val
+    ]
+    if missing:
+        fail(
+            "Zoom Server-to-Server OAuth credentials not configured "
+            f"(missing {', '.join(missing)}; set ZOOM_ACCOUNT_ID, ZOOM_CLIENT_ID, and ZOOM_CLIENT_SECRET "
+            "or ZOOM_ACCESS_TOKEN via environment or `agent-do creds store <KEY> --stdin`).",
+            as_json,
+        )
+
+    req = build_oauth_token_request(account_id, client_id, client_secret)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            payload = json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        fail(f"Zoom OAuth token exchange failed (HTTP {exc.code}): {detail}", as_json)
+    except urllib.error.URLError as exc:
+        fail(f"Zoom OAuth token exchange network error: {exc.reason}", as_json)
+
+    token = str(payload.get("access_token") or "").strip()
+    if not token:
+        fail("Zoom OAuth token response did not include access_token", as_json)
+    return token
+
+
+def execute_rest(req: urllib.request.Request, as_json: bool) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(detail)
+            msg = parsed.get("message") or detail
+        except Exception:
+            msg = detail
+        fail(f"Zoom API {req.get_method()} {req.full_url} failed (HTTP {exc.code}): {msg}", as_json)
+    except urllib.error.URLError as exc:
+        fail(f"Zoom API network error: {exc.reason}", as_json)
+    return 500, {}
+
+
+action = sys.argv[1]
+raw_args = sys.argv[2:]
+
+as_json = False
+dry_run = False
+cleaned: list[str] = []
+for a in raw_args:
+    if a == "--json":
+        as_json = True
+    elif a == "--dry-run":
+        dry_run = True
+    else:
+        cleaned.append(a)
+
+
+def emit_dry_run(method: str, path: str, body: dict | None = None, params: dict | None = None) -> None:
+    account_id = (os.environ.get("ZOOM_ACCOUNT_ID") or "<ZOOM_ACCOUNT_ID>").strip()
+    has_direct_token = bool((os.environ.get("ZOOM_ACCESS_TOKEN") or "").strip())
+    auth_mode = "bearer_token" if has_direct_token else "server_to_server_oauth"
+    oauth_req = build_oauth_token_request(account_id, "REDACTED", "REDACTED")
+    api_req = build_api_request(method, path, "<REDACTED_BEARER_TOKEN>", body=body, params=params)
+    plan = {
+        "ok": True,
+        "dry_run": True,
+        "auth_mode": auth_mode,
+        "oauth_token_endpoint": oauth_req.full_url if not has_direct_token else None,
+        "request": {
+            "method": api_req.get_method(),
+            "url": api_req.full_url,
+            "headers": {k: v for k, v in api_req.header_items() if k.lower() != "authorization"},
+            "body": body,
+        },
+    }
+    if as_json:
+        print(json.dumps(plan, indent=2))
+    else:
+        print(f"[dry-run] {api_req.get_method()} {api_req.full_url}")
+        if not has_direct_token:
+            print(f"[dry-run] OAuth token exchange: POST {oauth_req.full_url}")
+        if body is not None:
+            print(json.dumps(body, indent=2))
+    sys.exit(0)
+
+
+if action == "schedule":
+    topic = "Meeting"
+    start_time = ""
+    duration = 60
+    tz_name = os.environ.get("TZ", "UTC")
+    agenda = ""
+    idx = 0
+    if cleaned and not cleaned[0].startswith("-"):
+        topic = cleaned[0]
+        idx = 1
+    while idx < len(cleaned):
+        flag = cleaned[idx]
+        if flag in ("--time", "-t") and idx + 1 < len(cleaned):
+            start_time = cleaned[idx + 1]
+            idx += 2
+        elif flag in ("--duration", "-d") and idx + 1 < len(cleaned):
+            duration = int(cleaned[idx + 1])
+            idx += 2
+        elif flag in ("--timezone", "--tz") and idx + 1 < len(cleaned):
+            tz_name = cleaned[idx + 1]
+            idx += 2
+        elif flag in ("--agenda",) and idx + 1 < len(cleaned):
+            agenda = cleaned[idx + 1]
+            idx += 2
+        else:
+            idx += 1
+
+    iso_start = normalize_start_time(start_time)
+    body: dict = {
+        "topic": topic,
+        "type": 2 if iso_start else 1,
+        "duration": duration,
+        "timezone": tz_name,
+        "settings": {
+            "join_before_host": False,
+            "waiting_room": True,
+        },
+    }
+    if iso_start:
+        body["start_time"] = iso_start
+    if agenda:
+        body["agenda"] = agenda
+
+    if dry_run:
+        emit_dry_run("POST", "/users/me/meetings", body=body)
+
+    token = obtain_access_token(as_json)
+    req = build_api_request("POST", "/users/me/meetings", token, body=body)
+    _, created = execute_rest(req, as_json)
+    result = {
+        "ok": True,
+        "id": created.get("id"),
+        "topic": created.get("topic", topic),
+        "start_time": created.get("start_time", iso_start),
+        "duration": created.get("duration", duration),
+        "timezone": created.get("timezone", tz_name),
+        "join_url": created.get("join_url"),
+        "start_url": created.get("start_url"),
+        "password": created.get("password"),
+    }
+    if as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Scheduled meeting: {result['topic']} (ID: {result['id']})")
+        if result.get("start_time"):
+            print(f"Start: {result['start_time']} ({result['duration']} min)")
+        if result.get("join_url"):
+            print(f"Join URL: {result['join_url']}")
+
+elif action == "list":
+    list_type = "upcoming"
+    page_size = 30
+    idx = 0
+    while idx < len(cleaned):
+        flag = cleaned[idx]
+        if flag == "--type" and idx + 1 < len(cleaned):
+            list_type = cleaned[idx + 1]
+            idx += 2
+        elif flag == "--page-size" and idx + 1 < len(cleaned):
+            page_size = int(cleaned[idx + 1])
+            idx += 2
+        else:
+            idx += 1
+    params = {"type": list_type, "page_size": page_size}
+    if dry_run:
+        emit_dry_run("GET", "/users/me/meetings", params=params)
+
+    token = obtain_access_token(as_json)
+    req = build_api_request("GET", "/users/me/meetings", token, params=params)
+    _, data = execute_rest(req, as_json)
+    meetings = data.get("meetings") or []
+    if as_json:
+        print(json.dumps({"ok": True, "total_records": data.get("total_records", len(meetings)), "meetings": meetings}, indent=2))
+    else:
+        if not meetings:
+            print("No scheduled Zoom meetings.")
+        else:
+            for m in meetings:
+                print(f"{m.get('id')}\t{m.get('start_time', 'instant')}\t{m.get('topic', '')}\t{m.get('join_url', '')}")
+
+elif action == "get":
+    if not cleaned:
+        fail("Meeting ID required (Usage: agent-zoom get <meeting-id>)", as_json)
+    meeting_id = re.sub(r"[-\s]+", "", cleaned[0])
+    path = f"/meetings/{urllib.parse.quote(meeting_id, safe='')}"
+    if dry_run:
+        emit_dry_run("GET", path)
+
+    token = obtain_access_token(as_json)
+    req = build_api_request("GET", path, token)
+    _, meeting = execute_rest(req, as_json)
+    if as_json:
+        print(json.dumps({"ok": True, "meeting": meeting}, indent=2))
+    else:
+        print(f"Meeting ID: {meeting.get('id')}")
+        print(f"Topic:      {meeting.get('topic')}")
+        print(f"Start:      {meeting.get('start_time', 'N/A')}")
+        print(f"Duration:   {meeting.get('duration', 'N/A')} min")
+        print(f"Join URL:   {meeting.get('join_url', 'N/A')}")
+
+elif action == "delete":
+    if not cleaned:
+        fail("Meeting ID required (Usage: agent-zoom delete <meeting-id>)", as_json)
+    meeting_id = re.sub(r"[-\s]+", "", cleaned[0])
+    path = f"/meetings/{urllib.parse.quote(meeting_id, safe='')}"
+    if dry_run:
+        emit_dry_run("DELETE", path)
+
+    token = obtain_access_token(as_json)
+    req = build_api_request("DELETE", path, token)
+    status_code, _ = execute_rest(req, as_json)
+    if as_json:
+        print(json.dumps({"ok": True, "deleted": True, "id": meeting_id, "status_code": status_code}, indent=2))
+    else:
+        print(f"Deleted Zoom meeting: {meeting_id}")
+PYTHON
+}
+
 check_zoom() {
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         pgrep -x "zoom.us" > /dev/null
     else
         pgrep -x "zoom" > /dev/null
     fi
 }
 
-# Send keystrokes to Zoom (macOS)
 send_keystroke() {
     local key="$1"
     local modifiers="${2:-}"
 
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         if [[ -n "$modifiers" ]]; then
-            osascript -e "tell application \"zoom.us\" to activate" \
+            osascript -e 'tell application "zoom.us" to activate' \
                       -e "tell application \"System Events\" to keystroke \"$key\" using {$modifiers}"
         else
-            osascript -e "tell application \"zoom.us\" to activate" \
+            osascript -e 'tell application "zoom.us" to activate' \
                       -e "tell application \"System Events\" to keystroke \"$key\""
         fi
     else
-        # Linux - use xdotool
-        if command -v xdotool &> /dev/null; then
+        if command -v xdotool &> /dev/null && [[ -n "${DISPLAY:-}" ]]; then
             xdotool search --name "Zoom" windowactivate --sync
             if [[ -n "$modifiers" ]]; then
                 xdotool key "$modifiers+$key"
             else
                 xdotool key "$key"
             fi
+        else
+            echo "Error: UI keystroke automation on Linux requires X11 DISPLAY and xdotool" >&2
+            return 1
         fi
     fi
 }
@@ -81,69 +450,29 @@ cmd_join() {
         return 1
     fi
 
-    # Clean meeting ID (remove dashes/spaces)
-    meeting_id="${meeting_id//[-[:space:]]/}"
-
-    local url="zoommtg://zoom.us/join?confno=$meeting_id"
-    [[ -n "$password" ]] && url="$url&pwd=$password"
+    if [[ "$meeting_id" == http://* || "$meeting_id" == https://* || "$meeting_id" == zoommtg://* ]]; then
+        local url="$meeting_id"
+    else
+        meeting_id="${meeting_id//[-[:space:]]/}"
+        local url="zoommtg://zoom.us/join?confno=$meeting_id"
+        [[ -n "$password" ]] && url="$url&pwd=$password"
+    fi
 
     echo "Joining meeting: $meeting_id"
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         open "$url"
     else
-        xdg-open "$url" 2>/dev/null || \
-            echo "Open: $url"
+        xdg-open "$url" 2>/dev/null || echo "Open: $url"
     fi
 }
 
 cmd_start() {
     echo "Starting instant meeting..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         open "zoommtg://zoom.us/start?confno=&zc=0"
     else
-        xdg-open "zoommtg://zoom.us/start" 2>/dev/null || \
-            echo "Open Zoom and click 'New Meeting'"
+        xdg-open "zoommtg://zoom.us/start" 2>/dev/null || echo "Open Zoom and click 'New Meeting'"
     fi
-}
-
-cmd_schedule() {
-    local topic="${1:-Meeting}"
-    local start_time=""
-    local duration="60"
-
-    shift || true
-    while [[ $# -gt 0 ]]; do
-        case "$1" in
-            --time|-t) start_time="$2"; shift 2 ;;
-            --duration|-d) duration="$2"; shift 2 ;;
-            *) shift ;;
-        esac
-    done
-
-    if [[ -z "${ZOOM_API_KEY:-}" ]] || [[ -z "${ZOOM_API_SECRET:-}" ]]; then
-        echo "Error: ZOOM_API_KEY and ZOOM_API_SECRET required"
-        echo "Get credentials at: https://marketplace.zoom.us/"
-        return 1
-    fi
-
-    # Generate JWT token
-    local header='{"alg":"HS256","typ":"JWT"}'
-    local payload="{\"iss\":\"$ZOOM_API_KEY\",\"exp\":$(($(date +%s) + 3600))}"
-
-    # This is simplified - real implementation needs proper JWT signing
-    echo "Scheduling: $topic"
-    echo "Note: Full scheduling requires JWT implementation"
-    echo "Visit: https://zoom.us/meeting/schedule"
-}
-
-cmd_list() {
-    if [[ -z "${ZOOM_API_KEY:-}" ]]; then
-        echo "List upcoming meetings at: https://zoom.us/meeting"
-        return
-    fi
-
-    # API call would go here
-    echo "Scheduled meetings require API access"
 }
 
 cmd_end() {
@@ -153,7 +482,7 @@ cmd_end() {
     fi
 
     echo "Ending meeting..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         osascript << 'EOF'
 tell application "zoom.us"
     activate
@@ -176,7 +505,7 @@ cmd_mute() {
     fi
 
     echo "Toggling mute..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "a" "command down, shift down"
     else
         send_keystroke "a" "alt"
@@ -190,7 +519,7 @@ cmd_video() {
     fi
 
     echo "Toggling video..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "v" "command down, shift down"
     else
         send_keystroke "v" "alt"
@@ -204,7 +533,7 @@ cmd_share() {
     fi
 
     echo "Starting screen share..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "s" "command down, shift down"
     else
         send_keystroke "s" "alt"
@@ -218,7 +547,7 @@ cmd_record() {
     fi
 
     echo "Toggling recording..."
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         send_keystroke "r" "command down, shift down"
     else
         send_keystroke "r" "alt"
@@ -234,33 +563,42 @@ cmd_chat() {
     fi
 
     if [[ -z "$message" ]]; then
-        # Just open chat panel
         echo "Opening chat..."
-        if [[ "$(uname)" == "Darwin" ]]; then
+        if [[ "$(uname -s)" == "Darwin" ]]; then
             send_keystroke "h" "command down, shift down"
+        else
+            send_keystroke "h" "alt"
         fi
     else
-        # Type message
         echo "Sending: $message"
-        if [[ "$(uname)" == "Darwin" ]]; then
-            osascript << EOF
-tell application "zoom.us" to activate
-tell application "System Events"
-    keystroke "h" using {command down, shift down}
-    delay 0.3
-    keystroke "$message"
-    keystroke return
-end tell
+        if [[ "$(uname -s)" == "Darwin" ]]; then
+            osascript - "$message" << 'EOF'
+on run argv
+    set msg to item 1 of argv
+    tell application "zoom.us" to activate
+    tell application "System Events"
+        keystroke "h" using {command down, shift down}
+        delay 0.3
+        keystroke msg
+        keystroke return
+    end tell
+end run
 EOF
+        else
+            echo "Error: Direct chat typing requires macOS System Events" >&2
+            return 1
         fi
     fi
 }
 
 cmd_launch() {
-    if [[ "$(uname)" == "Darwin" ]]; then
+    if [[ "$(uname -s)" == "Darwin" ]]; then
         open -a "zoom.us"
-    else
+    elif command -v zoom &> /dev/null; then
         zoom &
+    else
+        echo "Error: Zoom desktop binary not found" >&2
+        return 1
     fi
     echo "Launching Zoom..."
 }
@@ -268,8 +606,7 @@ cmd_launch() {
 cmd_status() {
     if check_zoom; then
         echo "Zoom is running"
-        # Try to get meeting status
-        if [[ "$(uname)" == "Darwin" ]]; then
+        if [[ "$(uname -s)" == "Darwin" ]]; then
             osascript -e 'tell application "zoom.us" to get name of windows' 2>/dev/null || true
         fi
     else
@@ -277,7 +614,6 @@ cmd_status() {
     fi
 }
 
-# Main
 case "${1:-help}" in
     join)
         shift
@@ -288,10 +624,19 @@ case "${1:-help}" in
         ;;
     schedule)
         shift
-        cmd_schedule "$@"
+        zoom_api_call schedule "$@"
         ;;
     list|meetings)
-        cmd_list
+        shift || true
+        zoom_api_call list "$@"
+        ;;
+    get|info|meeting)
+        shift
+        zoom_api_call get "$@"
+        ;;
+    delete|cancel|rm)
+        shift
+        zoom_api_call delete "$@"
         ;;
     end|leave)
         cmd_end
@@ -309,7 +654,7 @@ case "${1:-help}" in
         cmd_record
         ;;
     chat|message)
-        shift
+        shift || true
         cmd_chat "$@"
         ;;
     launch|open)

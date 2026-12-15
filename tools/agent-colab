@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-colab - Google Colab notebook management
@@ -30,30 +54,35 @@ EOF
 
 COLAB_BASE="https://colab.research.google.com"
 
+open_browser() {
+    local url="$1"
+    if [[ "$(uname -s)" == "Darwin" ]] && command -v open &> /dev/null; then
+        open "$url"
+    elif command -v xdg-open &> /dev/null; then
+        xdg-open "$url"
+    else
+        echo "URL: $url"
+    fi
+}
+
 cmd_open() {
     local notebook="${1:-}"
 
     if [[ -z "$notebook" ]]; then
-        # Open Colab home
-        open "$COLAB_BASE" 2>/dev/null || xdg-open "$COLAB_BASE"
+        open_browser "$COLAB_BASE"
         return
     fi
 
     if [[ "$notebook" == http* ]]; then
-        # Already a URL
-        open "$notebook" 2>/dev/null || xdg-open "$notebook"
+        open_browser "$notebook"
     elif [[ -f "$notebook" ]]; then
-        # Local file - upload to Colab
-        # For now, open Colab upload page
         echo "To open a local notebook in Colab:"
         echo "1. Go to colab.research.google.com"
         echo "2. File > Upload notebook"
         echo "3. Select: $notebook"
-        open "$COLAB_BASE/#create=true" 2>/dev/null || xdg-open "$COLAB_BASE/#create=true"
+        open_browser "$COLAB_BASE/#create=true"
     else
-        # Try as GitHub path
-        local github_url="$COLAB_BASE/github/$notebook"
-        open "$github_url" 2>/dev/null || xdg-open "$github_url"
+        open_browser "$COLAB_BASE/github/$notebook"
     fi
 }
 
@@ -66,7 +95,6 @@ cmd_download() {
         return 1
     fi
 
-    # Extract notebook ID from URL
     local notebook_id=""
     if [[ "$url" =~ drive/([a-zA-Z0-9_-]+) ]]; then
         notebook_id="${BASH_REMATCH[1]}"
@@ -81,7 +109,6 @@ cmd_download() {
 
     [[ -z "$output" ]] && output="notebook_${notebook_id}.ipynb"
 
-    # Try using gcloud/gdrive
     if command -v gdown &> /dev/null; then
         gdown "https://drive.google.com/uc?id=$notebook_id" -O "$output"
         echo "Downloaded: $output"
@@ -104,7 +131,7 @@ cmd_upload() {
         gdrive upload "$file"
         echo "Uploaded to Google Drive: $file"
     elif command -v rclone &> /dev/null; then
-        rclone copy "$file" gdrive:Colab\ Notebooks/
+        rclone copy "$file" "gdrive:Colab Notebooks/"
         echo "Uploaded to Google Drive: $file"
     else
         echo "Install gdrive or rclone for uploads"
@@ -135,7 +162,6 @@ cmd_convert() {
 
     case "$ext" in
         py)
-            # Python to notebook
             if command -v jupytext &> /dev/null; then
                 jupytext --to notebook "$file"
                 echo "Created: ${base}.ipynb"
@@ -143,10 +169,12 @@ cmd_convert() {
                 p2j "$file"
                 echo "Created: ${base}.ipynb"
             else
-                # Manual conversion
-                python3 << PYTHON
+                "$PYTHON_BIN" - "$file" "${base}.ipynb" <<'PYTHON'
 import json
-with open('$file', 'r') as f:
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, 'r', encoding='utf-8') as f:
     code = f.read()
 
 cells = []
@@ -157,7 +185,7 @@ for block in code.split('\n# %%'):
             "execution_count": None,
             "metadata": {},
             "outputs": [],
-            "source": block.strip().split('\n')
+            "source": [line + '\n' for line in block.strip().split('\n')],
         })
 
 notebook = {
@@ -166,21 +194,20 @@ notebook = {
         "kernelspec": {
             "display_name": "Python 3",
             "language": "python",
-            "name": "python3"
+            "name": "python3",
         }
     },
     "nbformat": 4,
-    "nbformat_minor": 4
+    "nbformat_minor": 4,
 }
 
-with open('${base}.ipynb', 'w') as f:
+with open(dst_path, 'w', encoding='utf-8') as f:
     json.dump(notebook, f, indent=2)
-print(f"Created: ${base}.ipynb")
+print(f"Created: {dst_path}")
 PYTHON
             fi
             ;;
         ipynb)
-            # Notebook to Python
             if command -v jupytext &> /dev/null; then
                 jupytext --to py "$file"
                 echo "Created: ${base}.py"
@@ -188,25 +215,28 @@ PYTHON
                 jupyter nbconvert --to script "$file"
                 echo "Created: ${base}.py"
             else
-                python3 << PYTHON
+                "$PYTHON_BIN" - "$file" "${base}.py" <<'PYTHON'
 import json
-with open('$file', 'r') as f:
+import sys
+
+src_path, dst_path = sys.argv[1], sys.argv[2]
+with open(src_path, 'r', encoding='utf-8') as f:
     nb = json.load(f)
 
 code_lines = []
 for cell in nb.get('cells', []):
-    if cell['cell_type'] == 'code':
+    if cell.get('cell_type') == 'code':
         code_lines.append('# %%')
         source = cell.get('source', [])
         if isinstance(source, list):
-            code_lines.extend(source)
+            code_lines.extend(line.rstrip('\n') for line in source)
         else:
-            code_lines.append(source)
+            code_lines.append(str(source))
         code_lines.append('')
 
-with open('${base}.py', 'w') as f:
+with open(dst_path, 'w', encoding='utf-8') as f:
     f.write('\n'.join(code_lines))
-print(f"Created: ${base}.py")
+print(f"Created: {dst_path}")
 PYTHON
             fi
             ;;
@@ -248,7 +278,7 @@ cmd_list() {
         gdrive list --query "mimeType='application/vnd.google.colaboratory'" 2>/dev/null || \
             echo "(Install gdrive for listing)"
     elif command -v rclone &> /dev/null; then
-        rclone ls gdrive:Colab\ Notebooks/ 2>/dev/null || \
+        rclone ls "gdrive:Colab Notebooks/" 2>/dev/null || \
             echo "(Configure rclone with Google Drive)"
     fi
 }
@@ -256,41 +286,42 @@ cmd_list() {
 cmd_new() {
     local name="${1:-Untitled}"
 
-    # Create a basic notebook
-    python3 << PYTHON
+    "$PYTHON_BIN" - "$name" <<'PYTHON'
 import json
+import sys
 
+name = sys.argv[1]
 notebook = {
     "cells": [
         {
             "cell_type": "markdown",
             "metadata": {},
-            "source": ["# $name\n", "\n", "Created with agent-colab"]
+            "source": [f"# {name}\n", "\n", "Created with agent-colab"],
         },
         {
             "cell_type": "code",
             "execution_count": None,
             "metadata": {},
             "outputs": [],
-            "source": ["# Your code here\n"]
-        }
+            "source": ["# Your code here\n"],
+        },
     ],
     "metadata": {
         "colab": {
-            "name": "$name",
-            "provenance": []
+            "name": name,
+            "provenance": [],
         },
         "kernelspec": {
             "display_name": "Python 3",
-            "name": "python3"
-        }
+            "name": "python3",
+        },
     },
     "nbformat": 4,
-    "nbformat_minor": 0
+    "nbformat_minor": 0,
 }
 
-filename = "${name}.ipynb".replace(" ", "_")
-with open(filename, 'w') as f:
+filename = f"{name}.ipynb".replace(" ", "_")
+with open(filename, 'w', encoding='utf-8') as f:
     json.dump(notebook, f, indent=2)
 print(f"Created: {filename}")
 PYTHON
@@ -322,7 +353,7 @@ case "${1:-help}" in
         cmd_list
         ;;
     new|create)
-        shift
+        shift || true
         cmd_new "$@"
         ;;
     help|--help|-h)

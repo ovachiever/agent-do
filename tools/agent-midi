@@ -3,6 +3,30 @@
 
 set -euo pipefail
 
+resolve_python_bin() {
+    local candidate="${AGENT_DO_PYTHON:-}"
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+    fi
+    local home_dir="${AGENT_DO_HOME:-$HOME/.agent-do}"
+    if [[ -f "$home_dir/python-path" ]]; then
+        candidate="$(tr -d '\r\n' < "$home_dir/python-path")"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    local repo_venv
+    repo_venv="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.venv/bin/python3"
+    if [[ -x "$repo_venv" ]]; then
+        printf '%s\n' "$repo_venv"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+PYTHON_BIN="$(resolve_python_bin)"
+
 show_help() {
     cat << 'EOF'
 agent-midi - MIDI device control
@@ -33,18 +57,19 @@ EOF
 
 # Python-based MIDI operations (cross-platform)
 python_midi() {
-    python3 << 'PYTHON'
+    "$PYTHON_BIN" - "$@" <<'PYTHON'
+from __future__ import annotations
 import sys
+
 try:
     import mido
 except ImportError:
-    print("Error: mido not installed")
-    print("Install with: pip install mido python-rtmidi")
+    print("Error: mido not installed", file=sys.stderr)
+    print("Install with: pip install mido python-rtmidi", file=sys.stderr)
     sys.exit(1)
 
-import argparse
 
-def list_devices():
+def list_devices() -> None:
     print("Input devices:")
     for name in mido.get_input_names():
         print(f"  - {name}")
@@ -52,49 +77,51 @@ def list_devices():
     for name in mido.get_output_names():
         print(f"  - {name}")
 
-def send_message(device, msg_type, *args):
-    args = [int(a) for a in args]
+
+def send_message(device: str, msg_type: str, *raw_args: str) -> None:
+    args = [int(a) for a in raw_args]
 
     if msg_type == "note":
-        channel, note, velocity = args[0]-1, args[1], args[2]
+        if len(args) < 3:
+            raise SystemExit("Usage: agent-midi send <device> note <channel> <note> <velocity>")
+        channel, note, velocity = args[0] - 1, args[1], args[2]
         if velocity > 0:
             msg = mido.Message('note_on', channel=channel, note=note, velocity=velocity)
         else:
             msg = mido.Message('note_off', channel=channel, note=note)
     elif msg_type == "cc":
-        channel, control, value = args[0]-1, args[1], args[2]
+        if len(args) < 3:
+            raise SystemExit("Usage: agent-midi send <device> cc <channel> <controller> <value>")
+        channel, control, value = args[0] - 1, args[1], args[2]
         msg = mido.Message('control_change', channel=channel, control=control, value=value)
     elif msg_type == "pc":
-        channel, program = args[0]-1, args[1]
+        if len(args) < 2:
+            raise SystemExit("Usage: agent-midi send <device> pc <channel> <program>")
+        channel, program = args[0] - 1, args[1]
         msg = mido.Message('program_change', channel=channel, program=program)
     else:
-        print(f"Unknown message type: {msg_type}")
-        return
+        raise SystemExit(f"Unknown message type: {msg_type}")
 
     with mido.open_output(device) as output:
         output.send(msg)
         print(f"Sent: {msg}")
 
-def monitor(device=None):
-    if device:
-        inputs = [device]
-    else:
-        inputs = mido.get_input_names()
 
+def monitor(device: str | None = None) -> None:
+    inputs = [device] if device else mido.get_input_names()
     print("Monitoring MIDI input (Ctrl+C to stop)...")
-
     for port_name in inputs:
         try:
             with mido.open_input(port_name) as port:
                 print(f"Listening on: {port_name}")
                 for msg in port:
                     print(f"[{port_name}] {msg}")
-        except:
+        except Exception:
             pass
 
-def play_file(filename):
-    mid = mido.MidiFile(filename)
 
+def play_file(filename: str) -> None:
+    mid = mido.MidiFile(filename)
     outputs = mido.get_output_names()
     if not outputs:
         print("No MIDI output devices available")
@@ -106,16 +133,17 @@ def play_file(filename):
             output.send(msg)
         print("Done")
 
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        list_devices()
-    elif sys.argv[1] == "list":
+    if len(sys.argv) < 2 or sys.argv[1] == "list":
         list_devices()
     elif sys.argv[1] == "send":
+        if len(sys.argv) < 4:
+            raise SystemExit("Usage: agent-midi send <device> <note|cc|pc> <args...>")
         send_message(sys.argv[2], sys.argv[3], *sys.argv[4:])
     elif sys.argv[1] == "monitor":
-        device = sys.argv[2] if len(sys.argv) > 2 else None
-        monitor(device)
+        dev = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else None
+        monitor(dev)
     elif sys.argv[1] == "play":
         play_file(sys.argv[2])
 PYTHON
@@ -129,18 +157,12 @@ cmd_send() {
     local device="${1:-}"
     shift || true
 
-    if [[ -z "$device" ]]; then
+    if [[ -z "$device" ]] || [[ $# -lt 1 ]]; then
         echo "Error: Device and message required"
         echo "Usage: agent-midi send <device> <note|cc|pc> <args...>"
         return 1
     fi
 
-    python3 << PYTHON
-import sys
-sys.argv = ['midi', 'send', '$device', $@]
-PYTHON
-
-    # Actually run it properly
     python_midi send "$device" "$@"
 }
 
@@ -161,23 +183,27 @@ cmd_play() {
 }
 
 cmd_snapshot() {
-    python3 -c "
-import subprocess, json, shutil, os
+    "$PYTHON_BIN" - <<'PYTHON'
+import json
+import os
+import platform
+import shutil
+import subprocess
 
-def run(cmd):
+
+def run(args: list[str]) -> str:
     try:
-        r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=10)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=10)
         return r.stdout.strip()
-    except:
+    except Exception:
         return ''
+
 
 snapshot = {'platform': '', 'devices': [], 'tools': {}}
 
-# Check tools
 for t in ['fluidsynth', 'timidity', 'aplaymidi']:
     snapshot['tools'][t] = shutil.which(t) is not None
 
-# Check Python MIDI libs
 for mod in ['mido', 'rtmidi', 'pygame.midi']:
     try:
         __import__(mod.split('.')[0])
@@ -185,9 +211,9 @@ for mod in ['mido', 'rtmidi', 'pygame.midi']:
     except ImportError:
         snapshot['tools'][f'python:{mod}'] = False
 
-if os.uname().sysname == 'Darwin':
+if platform.system() == 'Darwin':
     snapshot['platform'] = 'macOS (Core MIDI)'
-    raw = run('system_profiler SPMIDIDataType 2>/dev/null')
+    raw = run(['system_profiler', 'SPMIDIDataType'])
     if raw:
         current = None
         for line in raw.split('\n'):
@@ -196,21 +222,21 @@ if os.uname().sysname == 'Darwin':
                 current = {'name': line.rstrip(':'), 'type': ''}
                 snapshot['devices'].append(current)
             elif current and 'Manufacturer' in line:
-                current['manufacturer'] = line.split(':',1)[1].strip()
+                current['manufacturer'] = line.split(':', 1)[1].strip()
 else:
     snapshot['platform'] = 'Linux/Other'
-    raw = run('aplaymidi -l 2>/dev/null')
-    if raw:
-        for line in raw.split('\n')[1:]:
-            if line.strip():
-                snapshot['devices'].append({'raw': line.strip()})
+    if shutil.which('aplaymidi'):
+        raw = run(['aplaymidi', '-l'])
+        if raw:
+            for line in raw.split('\n')[1:]:
+                if line.strip():
+                    snapshot['devices'].append({'raw': line.strip()})
 
-# MIDI files in current dir
 midi_files = [f for f in os.listdir('.') if f.lower().endswith(('.mid', '.midi'))]
 snapshot['midi_files'] = {'count': len(midi_files), 'items': midi_files[:20]}
 
 print(json.dumps(snapshot, indent=2))
-"
+PYTHON
 }
 
 # Main
