@@ -154,6 +154,7 @@ check_cmd "design live browser readiness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools
 check_cmd "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
 check_cmd "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
 check_cmd "design v2 live Shadow-DOM canvas HUD and V3 SourceMap tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas.py"
+check_cmd "design canvas live source editing, undo, and source resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas_live.py"
 check_cmd "design v2 63-rule rendered DOM audit and 4-runtime hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_audit.py"
 check_cmd "design v2 end-to-end cross-verb dogfood tests" env -u GOOGLE_API_KEY "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_e2e_v2.py"
 check_cmd "AI router structured schema and Nano Banana 3 media tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ai_router_media.py"
