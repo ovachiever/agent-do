@@ -36,7 +36,7 @@ Once `DESIGN.md` is locked (or initialized directly via `agent-do design init --
 
 ```bash
 # 1. init: Scaffold or lint DESIGN.md, compile CSS/Tailwind @theme tokens, deal/lock /proto-1..3
-agent-do design init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetype <slug>] [--lint] [--dir <path>] [--json]
+agent-do design init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetype <slug>] [--mode <operate|persuade|read|experience>] [--brief <text>] [--lint] [--dir <path>] [--json]
 
 # 2. asset: Composable layered SVGs, RGBA depth-decomposed plates, and credited photography
 agent-do design asset <svg|layers|photo> <query> [--out <dir>] [--design <path>] [--aspect <ratio>] [--plates <n>] [--pure-vector] [--from <dir>] [--json]
@@ -63,5 +63,5 @@ Frontend enforcement runs automatically across **Claude Code, Codex, Cursor, and
 - `design_init.py` + `design_spec.py` + `archetypes.json`: Canonical `DESIGN.md` specification parser, cycle-safe DTCG resolver, CSS Color 4 OKLCH WCAG 2.1 contrast engine, 14-rule contract linter, Tailwind v4 `@theme` compiler, and 50-archetype x 21-macrostructure dealer.
 - `design_asset.py`: Media-role multimodal vector/plate generator, RFC 2083 PNG RGBA inspector (`>= 99.9%` Layer 0 inpainting gate + tight `focal_bbox`), OKLab token-bound SVG optimizer, and Wikimedia Commons CC0/CC-BY importer.
 - `design_canvas.py` + `inspect-overlay.js`: Closed Shadow-DOM `<agent-do-canvas data-agent-do-ignore="true">` live canvas HUD injected via CSP-immune `agent-browse` CDP `addInitScript` + `exposeBinding`, 6-mode forensic JSONL capture, 4-tier React 18/19 Base64-VLQ V3 SourceMap resolver, and token-snapped Alt+drag CSS tweaks.
-- `design_audit.py` + `audit-probe.js`: Sub-100ms `--fast` static checker + 3-pass live multi-viewport rendered DOM physics (29 template-cliche rules + 34 layout/typography/contrast/occlusion quality rules, `--bolder` focal hierarchy check) + multimodal `box_2d` spatial vision join + atomic session receipt writer.
+- `design_audit.py` + `audit-probe.js`: Sub-100ms `--fast` static checker + 3-pass live multi-viewport rendered DOM physics (29 template-cliche rules + 34 layout/typography/contrast/occlusion quality rules, `--bolder` focal hierarchy check) + per-route parallel chunked multimodal `box_2d` spatial vision join + atomic session receipt writer.
 - `design_browser.py` + `dom_line_math.js`: Bounded `agent-browse` readiness orchestration (`settle()`) and `Range.getClientRects()` word-box, orphan, clipping, alignment, and scrollport overflow geometry.

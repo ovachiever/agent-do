@@ -824,6 +824,205 @@ class LiveBrowserAuditTests(unittest.TestCase):
             self.assertGreaterEqual(len(bs["conviction_gaps"]), 1)
             self.assertIn("Scope is sovereign", bs["recommendation"])
 
+    def test_per_route_chunked_vision_proto_context_and_fail_closed_gate(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory(dir=REPO_ROOT) as tmp:
+            work = Path(tmp)
+            home = work / "agent-do-home"
+            design_md = work / "DESIGN.md"
+            design_md.write_text(AUTHENTIC_DESIGN_MD, encoding="utf-8")
+
+            protos_dir = work / ".design" / "protos"
+            protos_dir.mkdir(parents=True)
+            proto_archetypes = {
+                1: ("werkstatt", "05-workbench", "light/neo-grotesk/warm-vermilion"),
+                2: ("ledger", "04-stat-led", "mid/monospace-technical/warm-amber"),
+                3: ("oscilloscope", "19-map-diagram", "dark/geometric-sharp/cool-cyan"),
+            }
+            shot_list: list[dict] = []
+            for k, (slug, macro, triple) in proto_archetypes.items():
+                (protos_dir / f"proto-{k}.json").write_text(
+                    json.dumps(
+                        {
+                            "round": 1,
+                            "project_name": "Acme Dispatch",
+                            "project_summary": "Warehouse parcel dispatch workbench.",
+                            "archetype": slug,
+                            "triple": triple,
+                            "macrostructure": macro,
+                            "grid": "12-column",
+                            "section_sequence": ["toolbar", "ledger"],
+                            "archetype_data": {
+                                "slug": slug,
+                                "mode": "operate",
+                                "colors": {"surface": "oklch(94% 0.01 240)"},
+                                "typography": {
+                                    "body": {"fontFamily": "Georgia, serif"}
+                                },
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                for vp in ("375x812", "768x1024", "1440x900"):
+                    png_file = work / f"p{k}-{vp}.png"
+                    png_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+                    shot_list.append(
+                        {
+                            "route": f"http://127.0.0.1:3000/proto-{k}",
+                            "viewport": vp,
+                            "size": tuple(int(x) for x in vp.split("x")),
+                            "path": png_file,
+                        }
+                    )
+
+            # 1. 3 routes x 3 viewports = 9 images -> 3 parallel calls of 3 images each (never 1 call of 9!),
+            #    each receiving its own proto-K archetype summary, with 1 automatic retry on transient timeout.
+            lock = threading.Lock()
+            calls: list[dict] = []
+            proto2_attempts = 0
+
+            def _chunked_llm_call(
+                role, messages, *, json_schema=None, images=None, **kwargs
+            ):
+                nonlocal proto2_attempts
+                prompt_text = json.dumps(messages)
+                with lock:
+                    calls.append(
+                        {
+                            "role": role,
+                            "image_count": len(images or []),
+                            "prompt": prompt_text,
+                        }
+                    )
+                    if "/proto-2" in prompt_text:
+                        proto2_attempts += 1
+                        if proto2_attempts == 1:
+                            raise TimeoutError("transient 504 gateway timeout")
+                payload = {
+                    "specificity_verdict": "authored",
+                    "specificity_score": 88,
+                    "holistic_critique": "Crisp operational density.",
+                    "findings": [],
+                }
+                return ai_router.LLMResponse(
+                    text=json.dumps(payload),
+                    provider="google",
+                    model="gemini-4-neon",
+                    raw=payload,
+                )
+
+            with mock.patch.object(ai_router, "ai_requested", return_value=True):
+                with mock.patch.object(
+                    ai_router, "llm_call", side_effect=_chunked_llm_call
+                ):
+                    vis = design_audit.run_spatial_vision_pass(
+                        shot_list,
+                        "Root DESIGN.md fallback summary",
+                        located_design=design_md,
+                    )
+
+            self.assertEqual(vis["status"], "completed")
+            # 3 routes + 1 retry on /proto-2 = 4 calls, every call <= 3 images!
+            self.assertEqual(len(calls), 4)
+            self.assertTrue(all(c["image_count"] == 3 for c in calls), calls)
+            self.assertEqual(len(vis["by_route"]), 3)
+            for k, (slug, macro, _triple) in proto_archetypes.items():
+                route_key = f"http://127.0.0.1:3000/proto-{k}"
+                self.assertEqual(vis["by_route"][route_key]["status"], "completed")
+                matching_prompts = [
+                    c["prompt"] for c in calls if f"/proto-{k}" in c["prompt"]
+                ]
+                self.assertTrue(matching_prompts)
+                self.assertIn(f"archetype={slug}", matching_prompts[0])
+                self.assertIn(f"macrostructure={macro}", matching_prompts[0])
+
+            # 2. Live audit: credentialed vision timeout after retry fails closed (clean == False, exit 1, P1 vision-pass-failed)
+            clean_page = work / "clean_vision_gate.html"
+            clean_page.write_text(
+                """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root {
+    --c-bg: oklch(94% 0.008 245);
+    --c-ink: oklch(17% 0.020 245);
+    --c-primary: oklch(45% 0.165 28);
+    --c-on-primary: oklch(98% 0.004 245);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; background: var(--c-bg); color: var(--c-ink); font-family: Georgia, serif; font-size: 16px; line-height: 1.55; }
+  main { max-width: 960px; margin: 0 auto; }
+  h1 { margin: 0 0 16px; font-size: clamp(1.8rem, 4vw, 3rem); line-height: 1.1; text-wrap: balance; }
+  p { margin: 0 0 20px; max-width: 52ch; }
+  button { min-height: 48px; min-width: 180px; padding: 12px 20px; border: none; border-radius: 2px; background: var(--c-primary); color: var(--c-on-primary); font-family: Menlo, monospace; font-size: 14px; white-space: nowrap; }
+</style>
+</head>
+<body>
+  <main>
+    <h1>Harbor Tariff&nbsp;Ledger</h1>
+    <p>Settle port demurrage vouchers against live berth timestamps before vessel&nbsp;departure.</p>
+    <button type="button">Settle Voucher</button>
+  </main>
+</body>
+</html>
+""",
+                encoding="utf-8",
+            )
+
+            timeout_calls = 0
+
+            def _always_timeout(*_a, **_kw):
+                nonlocal timeout_calls
+                timeout_calls += 1
+                raise TimeoutError("vision provider request timed out")
+
+            with mock.patch.object(ai_router, "ai_requested", return_value=True):
+                with mock.patch.object(
+                    ai_router, "llm_call", side_effect=_always_timeout
+                ):
+                    code_fail, rep_fail = self._run_cli_audit(
+                        clean_page,
+                        design_path=design_md,
+                        no_vision=False,
+                        agent_do_home=home,
+                    )
+
+            self.assertEqual(timeout_calls, 2)  # initial attempt + 1 automatic retry
+            self.assertEqual(code_fail, 1)
+            self.assertFalse(rep_fail["clean"])
+            v_defects = [
+                d for d in rep_fail["defects"] if d["rule_id"] == "vision-pass-failed"
+            ]
+            self.assertEqual(len(v_defects), 1)
+            self.assertEqual(v_defects[0]["severity"], "error")
+            self.assertEqual(v_defects[0]["priority"], "P1")
+            fail_receipt = json.loads(
+                Path(rep_fail["receipt_path"]).read_text(encoding="utf-8")
+            )
+            self.assertFalse(fail_receipt["clean"])
+
+            # 3. Missing credentials (`no_credentials`) stays non-blocking (`clean == True`, exit 0)
+            def _no_creds(*_a, **_kw):
+                raise RuntimeError("no configured provider credential for role vision")
+
+            with mock.patch.object(ai_router, "ai_requested", return_value=True):
+                with mock.patch.object(ai_router, "llm_call", side_effect=_no_creds):
+                    code_skip, rep_skip = self._run_cli_audit(
+                        clean_page,
+                        design_path=design_md,
+                        no_vision=False,
+                        agent_do_home=home,
+                    )
+
+            self.assertEqual(code_skip, 0, rep_skip["defects"])
+            self.assertTrue(rep_skip["clean"])
+            self.assertEqual(rep_skip["vision"]["status"], "skipped")
+            self.assertEqual(rep_skip["vision"]["reason"], "no_credentials")
+
 
 class HookIntegrationTests(unittest.TestCase):
     def _clean_env(self, home: Path, session_id: str) -> dict[str, str]:

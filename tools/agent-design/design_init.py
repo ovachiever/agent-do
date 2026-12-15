@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 from datetime import datetime, timezone
+import hashlib
 import itertools
 import json
 import math
@@ -14,6 +15,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover
+    tomllib = None  # type: ignore[assignment]
 from typing import Any
 
 from design_browser import DesignError
@@ -252,13 +258,242 @@ def _tokenize_words(text: str) -> list[str]:
 
 
 def _humanize_project_name(raw: str) -> str:
-    cleaned = re.sub(r"^@[a-z0-9_-]+/", "", raw.strip())
-    parts = [p for p in re.split(r"[-_.\s]+", cleaned) if p]
+    stripped = raw.strip()
+    scope_match = re.match(r"^@([a-z0-9_-]+)/(.+)$", stripped, flags=re.IGNORECASE)
+    if scope_match:
+        scope_raw, pkg_raw = scope_match.group(1), scope_match.group(2)
+        if pkg_raw.strip().lower() in GENERIC_SUBPACKAGE_STEMS:
+            cleaned = f"{scope_raw} {pkg_raw}"
+        else:
+            cleaned = pkg_raw
+    else:
+        cleaned = stripped
+    parts = [p for p in re.split(r"[-_.\s/]+", cleaned) if p]
     if not parts:
         return "Workspace System"
     return " ".join(
         p.upper() if len(p) <= 2 and p.isalpha() else p.capitalize() for p in parts
     )
+
+
+VALID_MODES: tuple[str, ...] = ("operate", "persuade", "read", "experience")
+
+GENERIC_SUBPACKAGE_STEMS: frozenset[str] = frozenset(
+    {
+        "web",
+        "app",
+        "frontend",
+        "client",
+        "ui",
+        "site",
+        "portal",
+        "www",
+        "packages",
+        "apps",
+    }
+)
+
+ROUTE_SCAN_DIRS: tuple[str, ...] = (
+    "app",
+    "src/app",
+    "pages",
+    "src/pages",
+    "src/routes",
+    "routes",
+    "src/components",
+    "components",
+)
+
+ROUTE_SCAN_MAX_ENTRIES = 120
+
+ROUTE_NOISE_STEMS: frozenset[str] = frozenset(
+    {
+        "page",
+        "layout",
+        "loading",
+        "error",
+        "not-found",
+        "template",
+        "default",
+        "route",
+        "index",
+        "app",
+        "main",
+        "root",
+        "providers",
+        "provider",
+        "client",
+        "server",
+        "types",
+        "utils",
+        "hooks",
+        "styles",
+        "globals",
+        "shared",
+        "common",
+        "ui",
+        "lib",
+        "api",
+        "icons",
+        "icon",
+        "button",
+        "input",
+        "modal",
+        "card",
+    }
+)
+
+OPERATE_SIGNALS: frozenset[str] = frozenset(
+    {
+        "operate",
+        "operational",
+        "workbench",
+        "dashboard",
+        "console",
+        "terminal",
+        "admin",
+        "portal",
+        "erp",
+        "crm",
+        "wms",
+        "tms",
+        "mes",
+        "pos",
+        "runsheet",
+        "dispatch",
+        "shipping",
+        "shipment",
+        "shipments",
+        "logistics",
+        "warehouse",
+        "inventory",
+        "fulfillment",
+        "manifest",
+        "orders",
+        "order",
+        "invoices",
+        "invoice",
+        "billing",
+        "ledger",
+        "reconciliation",
+        "accounting",
+        "telemetry",
+        "monitoring",
+        "observability",
+        "metrics",
+        "analytics",
+        "logs",
+        "traces",
+        "incidents",
+        "queues",
+        "queue",
+        "pipeline",
+        "pipelines",
+        "scheduler",
+        "schedule",
+        "roster",
+        "triage",
+        "patients",
+        "ehr",
+        "tickets",
+        "kanban",
+        "inspector",
+        "settings",
+        "audit",
+        "compliance",
+        "fleet",
+        "routing",
+        "customs",
+        "freight",
+        "receiving",
+        "picking",
+        "packing",
+        "dock",
+        "berth",
+        "demurrage",
+    }
+)
+
+READ_SIGNALS: frozenset[str] = frozenset(
+    {
+        "essay",
+        "essays",
+        "journal",
+        "magazine",
+        "article",
+        "articles",
+        "blog",
+        "documentation",
+        "docs",
+        "handbook",
+        "manual",
+        "treatise",
+        "monograph",
+        "publication",
+        "reader",
+        "newsletter",
+        "editorial",
+        "longform",
+        "syllabus",
+        "encyclopedia",
+        "lexicon",
+        "archive",
+    }
+)
+
+PERSUADE_SIGNALS: frozenset[str] = frozenset(
+    {
+        "landing",
+        "marketing",
+        "campaign",
+        "waitlist",
+        "pricing",
+        "testimonials",
+        "brochure",
+        "launch",
+        "signup",
+        "subscribe",
+        "conversion",
+        "promo",
+        "storefront",
+        "checkout",
+        "shop",
+        "boutique",
+    }
+)
+
+EXPERIENCE_SIGNALS: frozenset[str] = frozenset(
+    {
+        "gallery",
+        "exhibition",
+        "museum",
+        "lookbook",
+        "cinema",
+        "soundscape",
+        "installation",
+        "immersive",
+        "portfolio",
+        "film",
+        "album",
+        "festival",
+        "theatre",
+    }
+)
+
+OPERATE_PREFERRED_MACROS: frozenset[str] = frozenset(
+    {
+        "05-workbench",
+        "04-stat-led",
+        "13-index-first",
+        "19-map-diagram",
+        "21-component-playground",
+    }
+)
+
+OPERATE_INCOMPATIBLE_SLUGS: frozenset[str] = frozenset({"vellum", "overprint"})
+OPERATE_INCOMPATIBLE_MACROS: frozenset[str] = frozenset(
+    {"02-long-document", "03-marquee-hero"}
+)
 
 
 def _sanitize_project_text(text: str) -> str:
@@ -286,84 +521,388 @@ def _sanitize_project_text(text: str) -> str:
     return re.sub(r"\s+", " ", out).strip()
 
 
-def discover_project_context(target_dir: Path) -> dict[str, Any]:
-    """Inspect local manifests/README in target_dir to anchor domain scoring and Voice copy."""
-    resolved = target_dir.resolve()
-    name = _humanize_project_name(resolved.name)
-    summary = ""
-    framework = "web"
-    keywords: list[str] = _tokenize_words(resolved.name)
+def _is_generic_subpackage_name(raw_name: str) -> bool:
+    unscoped = re.sub(r"^@[a-z0-9_-]+/", "", raw_name.strip().lower())
+    return not unscoped or unscoped in GENERIC_SUBPACKAGE_STEMS
 
-    pkg_path = resolved / "package.json"
-    if pkg_path.is_file():
-        try:
-            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-            if isinstance(pkg, dict):
-                if isinstance(pkg.get("name"), str) and pkg["name"].strip():
-                    name = _humanize_project_name(pkg["name"])
-                    keywords.extend(_tokenize_words(pkg["name"]))
-                if (
-                    isinstance(pkg.get("description"), str)
-                    and pkg["description"].strip()
-                ):
-                    summary = _sanitize_project_text(pkg["description"])
-                    keywords.extend(_tokenize_words(summary))
-                if isinstance(pkg.get("keywords"), list):
-                    for kw in pkg["keywords"]:
-                        if isinstance(kw, str):
-                            keywords.extend(_tokenize_words(kw))
-                deps = {
-                    **(
-                        pkg.get("dependencies")
-                        if isinstance(pkg.get("dependencies"), dict)
-                        else {}
-                    ),
-                    **(
-                        pkg.get("devDependencies")
-                        if isinstance(pkg.get("devDependencies"), dict)
-                        else {}
-                    ),
-                }
-                if "next" in deps:
-                    framework = "nextjs"
-                elif "@sveltejs/kit" in deps or "svelte" in deps:
-                    framework = "sveltekit"
-                elif "astro" in deps:
-                    framework = "astro"
-                elif "vue" in deps or "nuxt" in deps:
-                    framework = "vue"
-                elif "react" in deps:
-                    framework = "react"
-        except (OSError, json.JSONDecodeError):
-            pass
 
-    readme_path = resolved / "README.md"
-    if readme_path.is_file():
+def _ancestor_context_dirs(resolved: Path, max_parents: int = 4) -> list[Path]:
+    """Walk upward from `resolved` to the enclosing `.git` root (or at most `max_parents` levels)."""
+    if (resolved / ".git").exists():
+        return []
+    stop_roots = {Path("/")}
+    for candidate_stop in (Path.home(), Path(tempfile.gettempdir()), Path("/tmp")):
         try:
-            readme_lines = readme_path.read_text(
-                encoding="utf-8", errors="ignore"
-            ).splitlines()[:40]
-            para_lines: list[str] = []
-            for rline in readme_lines:
-                s = rline.strip()
-                if not s or s.startswith(("![", "[![", "<", "```", "---")):
-                    if para_lines:
-                        break
-                    continue
-                if s.startswith("# "):
-                    h1 = _sanitize_project_text(s[2:].strip())
-                    if h1 and len(h1) <= 60:
-                        name = h1
-                        keywords.extend(_tokenize_words(h1))
-                    continue
-                if s.startswith("#"):
-                    continue
-                para_lines.append(s)
-            if para_lines and not summary:
-                summary = _sanitize_project_text(" ".join(para_lines)[:220])
-                keywords.extend(_tokenize_words(summary))
+            stop_roots.add(candidate_stop.resolve())
         except OSError:
             pass
+    ancestors: list[Path] = []
+    cur = resolved
+    for _ in range(max_parents):
+        parent = cur.parent
+        if parent == cur or parent in stop_roots:
+            break
+        ancestors.append(parent)
+        if (parent / ".git").exists():
+            break
+        cur = parent
+    return ancestors
+
+
+def _extract_markdown_summary(doc_path: Path) -> tuple[str, str, list[str]]:
+    """Extract `(h1_title, first_paragraph_summary, heading_tokens)` from a Markdown doc."""
+    if not doc_path.is_file():
+        return "", "", []
+    try:
+        lines = doc_path.read_text(encoding="utf-8", errors="ignore").splitlines()[:60]
+    except OSError:
+        return "", "", []
+    h1 = ""
+    para_lines: list[str] = []
+    extra_tokens: list[str] = []
+    in_fence = False
+    for rline in lines:
+        s = rline.strip()
+        if s.startswith("```"):
+            in_fence = not in_fence
+            if para_lines:
+                break
+            continue
+        if in_fence:
+            continue
+        if not s or s.startswith(("![", "[![", "<", "---")):
+            if para_lines:
+                break
+            continue
+        if s.startswith("# "):
+            cand = _sanitize_project_text(s[2:].strip())
+            if cand and len(cand) <= 60 and not h1:
+                h1 = cand
+                extra_tokens.extend(_tokenize_words(cand))
+            continue
+        if s.startswith("#"):
+            heading_text = _sanitize_project_text(s.lstrip("#").strip())
+            if heading_text:
+                extra_tokens.extend(_tokenize_words(heading_text))
+            continue
+        cleaned_line = re.sub(r"^[-*+]\s+", "", s)
+        para_lines.append(cleaned_line)
+    para = _sanitize_project_text(" ".join(para_lines)[:220]) if para_lines else ""
+    if para:
+        extra_tokens.extend(_tokenize_words(para))
+    return h1, para, extra_tokens
+
+
+def _extract_toml_manifest(directory: Path) -> tuple[str, str, list[str]]:
+    """Extract `(name, description, tokens)` from `pyproject.toml` or `Cargo.toml` when present."""
+    if tomllib is None:
+        return "", "", []
+    found_name = ""
+    found_desc = ""
+    tokens: list[str] = []
+    pyproject = directory / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            data = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="ignore"))
+            proj = data.get("project") if isinstance(data.get("project"), dict) else {}
+            if not proj and isinstance(data.get("tool"), dict):
+                poetry = data["tool"].get("poetry")
+                if isinstance(poetry, dict):
+                    proj = poetry
+            if isinstance(proj.get("name"), str) and proj["name"].strip():
+                found_name = proj["name"].strip()
+                tokens.extend(_tokenize_words(found_name))
+            if isinstance(proj.get("description"), str) and proj["description"].strip():
+                found_desc = _sanitize_project_text(proj["description"])
+                tokens.extend(_tokenize_words(found_desc))
+            if isinstance(proj.get("keywords"), list):
+                for kw in proj["keywords"]:
+                    if isinstance(kw, str):
+                        tokens.extend(_tokenize_words(kw))
+        except Exception:
+            pass
+    cargo = directory / "Cargo.toml"
+    if cargo.is_file():
+        try:
+            data = tomllib.loads(cargo.read_text(encoding="utf-8", errors="ignore"))
+            pkg = data.get("package") if isinstance(data.get("package"), dict) else {}
+            if not pkg and isinstance(data.get("workspace"), dict):
+                wpkg = data["workspace"].get("package")
+                if isinstance(wpkg, dict):
+                    pkg = wpkg
+            if not found_name and isinstance(pkg.get("name"), str) and pkg["name"].strip():
+                found_name = pkg["name"].strip()
+                tokens.extend(_tokenize_words(found_name))
+            if not found_desc and isinstance(pkg.get("description"), str) and pkg["description"].strip():
+                found_desc = _sanitize_project_text(pkg["description"])
+                tokens.extend(_tokenize_words(found_desc))
+            if isinstance(pkg.get("keywords"), list):
+                for kw in pkg["keywords"]:
+                    if isinstance(kw, str):
+                        tokens.extend(_tokenize_words(kw))
+        except Exception:
+            pass
+    return found_name, found_desc, tokens
+
+
+def _discover_route_stems(resolved: Path) -> list[str]:
+    """Bounded shallow scan of app route/component stems to harvest domain & operational signals."""
+    ignored_dirs = {
+        "node_modules",
+        ".next",
+        ".git",
+        ".svelte-kit",
+        "dist",
+        "build",
+        "coverage",
+        "__pycache__",
+        "(protos)",
+    }
+    stems: list[str] = []
+    entries_seen = 0
+    for rel_root in ROUTE_SCAN_DIRS:
+        scan_root = resolved / rel_root
+        if not scan_root.is_dir():
+            continue
+        for cur_root, dirnames, filenames in os.walk(scan_root):
+            rel_depth = len(Path(cur_root).relative_to(scan_root).parts)
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if not d.startswith((".", "_", "proto-"))
+                and d not in ignored_dirs
+                and rel_depth < 3
+            )
+            for dname in dirnames:
+                entries_seen += 1
+                if entries_seen > ROUTE_SCAN_MAX_ENTRIES:
+                    return stems
+                if dname.startswith("(") and dname.endswith(")"):
+                    continue
+                if dname.startswith("[") and dname.endswith("]"):
+                    continue
+                decamel_dir = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", dname)
+                for tok in _tokenize_words(re.sub(r"[-_]+", " ", decamel_dir)):
+                    if tok not in ROUTE_NOISE_STEMS and not tok.isdigit():
+                        stems.append(tok)
+            for fname in sorted(filenames):
+                entries_seen += 1
+                if entries_seen > ROUTE_SCAN_MAX_ENTRIES:
+                    return stems
+                if fname.startswith((".", "_", "+", "proto-")):
+                    continue
+                p = Path(fname)
+                if p.suffix.lower() not in ROUTE_FILE_EXTENSIONS:
+                    continue
+                stem = p.stem
+                if stem.endswith((".test", ".spec", ".stories", ".d")):
+                    continue
+                if stem.startswith("[") and stem.endswith("]"):
+                    continue
+                # Split PascalCase / camelCase / kebab-case component names (e.g. RunsheetTable -> runsheet, table)
+                decamel = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", stem)
+                for tok in _tokenize_words(re.sub(r"[-_]+", " ", decamel)):
+                    if tok not in ROUTE_NOISE_STEMS and not tok.isdigit():
+                        stems.append(tok)
+    return stems
+
+
+def _infer_target_mode(
+    *,
+    mode_override: str | None,
+    brief_tokens: list[str],
+    route_tokens: list[str],
+    keywords: list[str],
+    site_kind: str | None,
+    framework: str,
+) -> str | None:
+    if mode_override is not None:
+        cleaned = mode_override.strip().lower()
+        if cleaned not in VALID_MODES:
+            raise DesignError(
+                f"Invalid --mode '{mode_override}'. Expected one of: {', '.join(VALID_MODES)}"
+            )
+        return cleaned
+
+    buckets: dict[str, int] = {
+        "operate": 0,
+        "persuade": 0,
+        "read": 0,
+        "experience": 0,
+    }
+
+    def _accumulate(tokens: list[str], weight: int) -> None:
+        for tok in tokens:
+            if tok in OPERATE_SIGNALS:
+                buckets["operate"] += weight
+            if tok in PERSUADE_SIGNALS:
+                buckets["persuade"] += weight
+            if tok in READ_SIGNALS:
+                buckets["read"] += weight
+            if tok in EXPERIENCE_SIGNALS:
+                buckets["experience"] += weight
+
+    _accumulate(brief_tokens, 3)
+    _accumulate(route_tokens, 2)
+    _accumulate(keywords, 1)
+
+    top_score = max(buckets.values())
+    if top_score > 0:
+        if buckets["operate"] == top_score:
+            return "operate"
+        if buckets["read"] == top_score and buckets["read"] >= 2:
+            return "read"
+        if buckets["experience"] == top_score and buckets["experience"] >= 2:
+            return "experience"
+        if buckets["persuade"] == top_score:
+            return "persuade"
+
+    # App-framework repositories (Next.js, React, SvelteKit, Vue, or software manifests)
+    # without marketing-landing or longform-essay signals default to operational UI (`operate`)
+    # rather than falling through to catalog index 0 (`vellum` / `overprint`).
+    if site_kind == "software" or framework in ("nextjs", "react", "sveltekit", "vue"):
+        return "operate"
+    return None
+
+
+def discover_project_context(
+    target_dir: Path,
+    mode_override: str | None = None,
+    brief_override: str | None = None,
+) -> dict[str, Any]:
+    """Inspect local & monorepo ancestor manifests/docs + route stems to anchor domain scoring and Voice copy."""
+    resolved = target_dir.resolve()
+    raw_pkg_name = resolved.name
+    name = _humanize_project_name(resolved.name)
+    name_is_generic = _is_generic_subpackage_name(resolved.name)
+    summary = ""
+    framework = "web"
+    keywords: list[str] = [
+        t for t in _tokenize_words(resolved.name) if t not in GENERIC_SUBPACKAGE_STEMS
+    ]
+
+    def _harvest_package_json(pkg_file: Path, *, is_local: bool) -> None:
+        nonlocal raw_pkg_name, name, name_is_generic, summary, framework
+        if not pkg_file.is_file():
+            return
+        try:
+            pkg = json.loads(pkg_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(pkg, dict):
+            return
+        pkg_name = pkg.get("name")
+        if isinstance(pkg_name, str) and pkg_name.strip():
+            if is_local:
+                raw_pkg_name = pkg_name.strip()
+                name = _humanize_project_name(raw_pkg_name)
+                name_is_generic = _is_generic_subpackage_name(raw_pkg_name)
+            elif name_is_generic and not _is_generic_subpackage_name(pkg_name):
+                name = _humanize_project_name(pkg_name)
+                name_is_generic = False
+            keywords.extend(
+                t
+                for t in _tokenize_words(pkg_name)
+                if t not in GENERIC_SUBPACKAGE_STEMS
+            )
+        if isinstance(pkg.get("description"), str) and pkg["description"].strip():
+            cleaned_desc = _sanitize_project_text(pkg["description"])
+            if cleaned_desc:
+                if not summary:
+                    summary = cleaned_desc
+                keywords.extend(_tokenize_words(cleaned_desc))
+        if isinstance(pkg.get("keywords"), list):
+            for kw in pkg["keywords"]:
+                if isinstance(kw, str):
+                    keywords.extend(_tokenize_words(kw))
+        workspaces = pkg.get("workspaces")
+        if isinstance(workspaces, list):
+            for ws in workspaces:
+                if isinstance(ws, str):
+                    keywords.extend(
+                        t
+                        for t in _tokenize_words(ws)
+                        if t not in GENERIC_SUBPACKAGE_STEMS
+                    )
+        deps = {
+            **(
+                pkg.get("dependencies")
+                if isinstance(pkg.get("dependencies"), dict)
+                else {}
+            ),
+            **(
+                pkg.get("devDependencies")
+                if isinstance(pkg.get("devDependencies"), dict)
+                else {}
+            ),
+        }
+        if framework == "web":
+            if "next" in deps:
+                framework = "nextjs"
+            elif "@sveltejs/kit" in deps or "svelte" in deps:
+                framework = "sveltekit"
+            elif "astro" in deps:
+                framework = "astro"
+            elif "vue" in deps or "nuxt" in deps:
+                framework = "vue"
+            elif "react" in deps:
+                framework = "react"
+
+    _harvest_package_json(resolved / "package.json", is_local=True)
+
+    local_toml_name, local_toml_desc, local_toml_tokens = _extract_toml_manifest(resolved)
+    if local_toml_name and name_is_generic:
+        name = _humanize_project_name(local_toml_name)
+        name_is_generic = _is_generic_subpackage_name(local_toml_name)
+    if local_toml_desc and not summary:
+        summary = local_toml_desc
+    keywords.extend(local_toml_tokens)
+
+    for doc_name in ("README.md", "AGENTS.md", "CLAUDE.md"):
+        h1, para, doc_tokens = _extract_markdown_summary(resolved / doc_name)
+        if doc_name == "README.md" and h1:
+            name = h1
+            name_is_generic = False
+        elif h1 and name_is_generic and doc_name in ("AGENTS.md", "CLAUDE.md"):
+            if not h1.lower().endswith(("guide", "instructions")):
+                name = h1
+                name_is_generic = False
+        if para and not summary:
+            summary = para
+        keywords.extend(doc_tokens)
+
+    # Monorepo ancestor walk when local subpackage lacks description/README or carries a generic stem
+    if not summary or name_is_generic:
+        for anc in _ancestor_context_dirs(resolved):
+            was_generic_before_anc = name_is_generic
+            _harvest_package_json(anc / "package.json", is_local=False)
+            anc_toml_name, anc_toml_desc, anc_toml_tokens = _extract_toml_manifest(anc)
+            if anc_toml_name and name_is_generic and not _is_generic_subpackage_name(anc_toml_name):
+                name = _humanize_project_name(anc_toml_name)
+                name_is_generic = False
+            if anc_toml_desc and not summary:
+                summary = anc_toml_desc
+            keywords.extend(anc_toml_tokens)
+            for doc_name in ("README.md", "AGENTS.md", "CLAUDE.md"):
+                h1, para, doc_tokens = _extract_markdown_summary(anc / doc_name)
+                if doc_name == "README.md" and h1 and (name_is_generic or was_generic_before_anc):
+                    name = h1
+                    name_is_generic = False
+                    was_generic_before_anc = False
+                if para and not summary:
+                    summary = para
+                keywords.extend(doc_tokens)
+
+    route_tokens = _discover_route_stems(resolved)
+    keywords.extend(route_tokens)
+
+    brief_tokens: list[str] = []
+    if brief_override is not None and brief_override.strip():
+        cleaned_brief = _sanitize_project_text(brief_override)
+        if cleaned_brief:
+            summary = cleaned_brief
+            brief_tokens = _tokenize_words(cleaned_brief)
+            keywords = brief_tokens * 2 + keywords
 
     # Classify site_kind by token overlap
     kind_scores: dict[str, int] = {k: 0 for k in SITE_KIND_KEYWORDS}
@@ -385,6 +924,15 @@ def discover_project_context(target_dir: Path) -> dict[str, Any]:
         else ("software" if framework != "web" else None)
     )
 
+    target_mode = _infer_target_mode(
+        mode_override=mode_override,
+        brief_tokens=brief_tokens,
+        route_tokens=route_tokens,
+        keywords=keywords,
+        site_kind=site_kind,
+        framework=framework,
+    )
+
     if not summary:
         summary = f"{name} operational interface and structured domain workspace."
 
@@ -393,6 +941,8 @@ def discover_project_context(target_dir: Path) -> dict[str, Any]:
         "summary": summary,
         "framework": framework,
         "site_kind": site_kind,
+        "target_mode": target_mode,
+        "route_tokens": route_tokens,
         "tokens": keywords,
     }
 
@@ -404,6 +954,8 @@ def score_archetypes_tfidf(
     """Compute first-principles TF-IDF domain fit scores for all 50 archetypes."""
     query_tokens = context.get("tokens", [])
     site_kind = context.get("site_kind")
+    target_mode = context.get("target_mode") or context.get("mode")
+    seed_name = str(context.get("name") or "")
 
     docs: dict[str, list[str]] = {}
     doc_freq: dict[str, int] = {}
@@ -424,7 +976,7 @@ def score_archetypes_tfidf(
             doc_freq[unique_tok] = doc_freq.get(unique_tok, 0) + 1
 
     scores: dict[str, float] = {}
-    for idx, arch in enumerate(archetypes):
+    for arch in archetypes:
         slug = arch["slug"]
         bag = docs[slug]
         bag_len = max(1, len(bag))
@@ -443,8 +995,33 @@ def score_archetypes_tfidf(
             else:
                 score -= 0.75
 
-        # Subtle deterministic spread across catalog order so zero-keyword dirs stay well-distributed
-        score += (50 - idx) * 1e-4
+        if target_mode:
+            arch_mode = arch.get("mode")
+            if arch_mode == target_mode:
+                score += 2.50
+            else:
+                score -= 1.50
+
+            if target_mode == "operate":
+                pref_macros = arch.get("preferred_macrostructures") or []
+                if pref_macros and pref_macros[0] in OPERATE_PREFERRED_MACROS:
+                    score += 0.65
+                elif any(m in OPERATE_PREFERRED_MACROS for m in pref_macros):
+                    score += 0.35
+                if slug in OPERATE_INCOMPATIBLE_SLUGS or arch_mode in (
+                    "read",
+                    "experience",
+                ):
+                    score -= 2.50
+                elif all(m in OPERATE_INCOMPATIBLE_MACROS for m in pref_macros if m):
+                    score -= 1.50
+
+        # Deterministic hash tie-breaker across catalog slugs so index 0 never gets positional bias
+        tie_hash = int(
+            hashlib.sha256(f"{seed_name}:{slug}".encode("utf-8")).hexdigest()[:8],
+            16,
+        )
+        score += (tie_hash / 0xFFFFFFFF) * 1e-3
         scores[slug] = score
 
     return scores
@@ -487,13 +1064,29 @@ def _select_macrostructure(
     macro_by_id: dict[str, dict[str, Any]],
     macrostructures: list[dict[str, Any]],
     used_macro_ids: set[str],
+    *,
+    target_mode: str | None = None,
 ) -> dict[str, Any]:
+    disallowed = (
+        OPERATE_INCOMPATIBLE_MACROS if target_mode == "operate" else frozenset()
+    )
+    effective_mode = target_mode or archetype.get("mode", "persuade")
     for pref_id in archetype.get("preferred_macrostructures", []):
-        if pref_id in macro_by_id and pref_id not in used_macro_ids:
+        if (
+            pref_id in macro_by_id
+            and pref_id not in used_macro_ids
+            and pref_id not in disallowed
+        ):
             return macro_by_id[pref_id]
-    arch_mode = archetype.get("mode", "persuade")
     for macro in macrostructures:
-        if macro["id"] not in used_macro_ids and arch_mode in macro.get("modes", []):
+        if (
+            macro["id"] not in used_macro_ids
+            and macro["id"] not in disallowed
+            and effective_mode in macro.get("modes", [])
+        ):
+            return macro
+    for macro in macrostructures:
+        if macro["id"] not in used_macro_ids and macro["id"] not in disallowed:
             return macro
     for macro in macrostructures:
         if macro["id"] not in used_macro_ids:
@@ -535,11 +1128,18 @@ def deal_single_brief(
 
     if explicit_slug is not None:
         chosen = lookup_archetype(catalog, explicit_slug)
-        macro = _select_macrostructure(chosen, macro_by_id, macrostructures, set())
+        macro = _select_macrostructure(
+            chosen,
+            macro_by_id,
+            macrostructures,
+            set(),
+            target_mode=context.get("target_mode"),
+        )
         return chosen, macro
 
     scores = score_archetypes_tfidf(archetypes, context)
     blocked_slugs, blocked_triples, last_axes = _extract_history_blocks(history)
+    target_mode = context.get("target_mode")
 
     eligible = [
         a
@@ -547,11 +1147,17 @@ def deal_single_brief(
         if a["slug"] not in blocked_slugs
         and (a["paper_band"], a["display_class"], a["accent_band"])
         not in blocked_triples
+        and (target_mode != "operate" or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS)
     ]
     if not eligible:
-        eligible = [a for a in archetypes if a["slug"] not in blocked_slugs] or list(
-            archetypes
-        )
+        eligible = [
+            a
+            for a in archetypes
+            if a["slug"] not in blocked_slugs
+            and (
+                target_mode != "operate" or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+            )
+        ] or list(archetypes)
 
     if last_axes is not None:
         strictly_shifted = [
@@ -566,7 +1172,13 @@ def deal_single_brief(
 
     eligible.sort(key=lambda a: scores[a["slug"]], reverse=True)
     chosen = eligible[0]
-    macro = _select_macrostructure(chosen, macro_by_id, macrostructures, recent_macros)
+    macro = _select_macrostructure(
+        chosen,
+        macro_by_id,
+        macrostructures,
+        recent_macros,
+        target_mode=target_mode,
+    )
     return chosen, macro
 
 
@@ -600,6 +1212,7 @@ def deal_orthogonal_briefs(
         return [(arch, macro)]
 
     blocked_slugs, blocked_triples, _ = _extract_history_blocks(history)
+    mode_hint = context.get("target_mode")
     pool = [
         a
         for a in archetypes
@@ -608,10 +1221,17 @@ def deal_orthogonal_briefs(
             a["slug"] not in blocked_slugs
             and (a["paper_band"], a["display_class"], a["accent_band"])
             not in blocked_triples
+            and (mode_hint != "operate" or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS)
         )
     ]
     if len(pool) < count:
-        pool = list(archetypes)
+        pool = [
+            a
+            for a in archetypes
+            if (pinned is not None and a["slug"] == pinned["slug"])
+            or mode_hint != "operate"
+            or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+        ] or list(archetypes)
     pool.sort(key=lambda a: scores[a["slug"]], reverse=True)
 
     picked_archetypes: list[dict[str, Any]] = []
@@ -625,11 +1245,26 @@ def deal_orthogonal_briefs(
         # Fallback if a paper band was completely exhausted by synthetic history
         for band in ("light", "mid", "dark"):
             if not by_paper[band]:
-                by_paper[band] = [
+                fallback_band = [
                     a
                     for a in archetypes
-                    if a["paper_band"] == band and a["slug"] not in blocked_slugs
+                    if a["paper_band"] == band
+                    and a["slug"] not in blocked_slugs
+                    and (
+                        mode_hint != "operate"
+                        or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+                    )
+                ] or [
+                    a
+                    for a in archetypes
+                    if a["paper_band"] == band
+                    and (
+                        mode_hint != "operate"
+                        or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+                    )
                 ] or [a for a in archetypes if a["paper_band"] == band]
+                fallback_band.sort(key=lambda a: scores[a["slug"]], reverse=True)
+                by_paper[band] = fallback_band
 
         band_combos = (
             [("light", "mid", "dark")]
@@ -723,10 +1358,16 @@ def deal_orthogonal_briefs(
 
     used_macros: set[str] = set()
     used_navs: set[str] = set()
+    target_mode = context.get("target_mode")
+    disallowed_macros = (
+        OPERATE_INCOMPATIBLE_MACROS if target_mode == "operate" else frozenset()
+    )
     dealt: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for arch in picked_archetypes:
         macro = None
         for pref_id in arch.get("preferred_macrostructures", []):
+            if pref_id in disallowed_macros:
+                continue
             cand_m = macro_by_id.get(pref_id)
             if (
                 cand_m
@@ -737,7 +1378,11 @@ def deal_orthogonal_briefs(
                 break
         if macro is None:
             macro = _select_macrostructure(
-                arch, macro_by_id, macrostructures, used_macros
+                arch,
+                macro_by_id,
+                macrostructures,
+                used_macros,
+                target_mode=target_mode,
             )
         used_macros.add(macro["id"])
         used_navs.add(macro["nav_archetype"]["id"])
@@ -1473,6 +2118,8 @@ def run_init(args: argparse.Namespace) -> int:
     branch_idx: int | None = getattr(args, "branch", None)
     lock_idx: int | None = getattr(args, "lock", None)
     explicit_archetype: str | None = getattr(args, "archetype", None)
+    mode_override: str | None = getattr(args, "mode", None)
+    brief_override: str | None = getattr(args, "brief", None)
 
     if lint_only:
         return _run_lint_mode(target_dir, as_json)
@@ -1483,7 +2130,11 @@ def run_init(args: argparse.Namespace) -> int:
         raise DesignError(f"Target path is not a directory: {target_dir}")
 
     catalog = load_catalog()
-    context = discover_project_context(target_dir)
+    context = discover_project_context(
+        target_dir,
+        mode_override=mode_override,
+        brief_override=brief_override,
+    )
 
     # Gear 1a: --explore N
     if explore_n is not None:
@@ -1711,7 +2362,12 @@ def run_init(args: argparse.Namespace) -> int:
     design_path = target_dir / "DESIGN.md"
     tokens_path = target_dir / ".design" / "tokens.css"
 
-    if design_path.is_file() and explicit_archetype is None:
+    if (
+        design_path.is_file()
+        and explicit_archetype is None
+        and mode_override is None
+        and brief_override is None
+    ):
         findings = lint_design_md(design_path)
         errors = [f for f in findings if f["severity"] == "error"]
         if errors:

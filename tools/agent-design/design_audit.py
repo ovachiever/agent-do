@@ -18,6 +18,7 @@ Tier 2 (`<url|html>`): Single-session headless responsive audit across 375x812,
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -49,6 +50,8 @@ import touch_ledger  # noqa: E402
 
 PROBE_PATH = TOOL_DIR / "audit-probe.js"
 PROBE_RULE_COUNT = 63
+MAX_VISION_IMAGES_PER_CALL = 3
+MAX_VISION_PARALLEL_ROUTES = 3
 
 # DTCG curly token reference cycle ceiling matching DESIGN.md specification.
 DTCG_REF_RESOLUTION_CEILING = MAX_REF_DEPTH
@@ -355,6 +358,7 @@ def load_design_spec(path: Path) -> dict[str, Any]:
         if (resolved_colors or fonts or radii or font_sizes)
         else None,
         "design_copy": design_copy,
+        "craft": craft_raw,
         "summary": "\n".join(line for line in summary_lines if line),
     }
 
@@ -807,11 +811,225 @@ def _resolve_target_urls(
     return base_url, (urls or [base_url])
 
 
+def _proto_vision_summary(
+    located_design: Path | None,
+    route_url: str,
+    fallback_summary: str,
+) -> str:
+    """Resolve prototype-specific `.design/protos/proto-K.json` context for `/proto-K` vision calls."""
+    if located_design is None:
+        return fallback_summary
+    m = re.search(r"/proto-(\d+)(?:$|[/?#])", route_url)
+    if not m:
+        return fallback_summary
+    proto_json = (
+        located_design.parent / ".design" / "protos" / f"proto-{m.group(1)}.json"
+    )
+    if not proto_json.is_file():
+        return fallback_summary
+    try:
+        record = json.loads(proto_json.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return fallback_summary
+    if not isinstance(record, dict):
+        return fallback_summary
+
+    arch = (
+        record.get("archetype_data")
+        if isinstance(record.get("archetype_data"), dict)
+        else {}
+    )
+    colors = arch.get("colors") if isinstance(arch.get("colors"), dict) else {}
+    typo = arch.get("typography") if isinstance(arch.get("typography"), dict) else {}
+    fonts = [
+        str(rcfg.get("fontFamily")).strip()
+        for rcfg in typo.values()
+        if isinstance(rcfg, dict)
+        and isinstance(rcfg.get("fontFamily"), str)
+        and rcfg.get("fontFamily").strip()
+    ]
+    lines = [
+        f"Project: {record.get('project_name', '')} — {record.get('project_summary', '')}".strip(),
+        (
+            f"Prototype Route: /proto-{m.group(1)} (Round {record.get('round', 1)}) — "
+            f"archetype={record.get('archetype', arch.get('slug', ''))}, "
+            f"triple={record.get('triple', arch.get('triple', ''))}, "
+            f"mode={arch.get('mode', '')}, "
+            f"macrostructure={record.get('macrostructure', '')}, "
+            f"grid={record.get('grid', arch.get('grid', ''))}"
+        ),
+    ]
+    sec_seq = record.get("section_sequence")
+    if isinstance(sec_seq, list) and sec_seq:
+        lines.append("Sections: " + " -> ".join(str(s) for s in sec_seq))
+    if colors:
+        lines.append(
+            "Colors: " + ", ".join(f"{k}={v}" for k, v in list(colors.items())[:8])
+        )
+    if fonts:
+        lines.append("Fonts: " + ", ".join(dict.fromkeys(fonts)))
+    return "\n".join(line for line in lines if line)
+
+
+def _run_vision_route_group(
+    route_url: str,
+    route_shots: list[dict[str, Any]],
+    route_summary: str,
+) -> dict[str, Any]:
+    """Run Pass 1 vision for a single route in <=3-image chunks with 1 automatic retry on transient failure."""
+    import ai_router
+
+    chunks = [
+        route_shots[i : i + MAX_VISION_IMAGES_PER_CALL]
+        for i in range(0, len(route_shots), MAX_VISION_IMAGES_PER_CALL)
+    ]
+    if not chunks:
+        return {
+            "status": "skipped",
+            "route": route_url,
+            "reason": "no_screenshots",
+            "findings": [],
+        }
+
+    verdict_rank = {"authored": 0, "generic": 1, "template-cliche": 2}
+    merged_findings: list[dict[str, Any]] = []
+    critiques: list[str] = []
+    scores: list[int] = []
+    worst_verdict = "authored"
+    provider_used: str | None = None
+    model_used: str | None = None
+
+    for chunk in chunks:
+        vp_labels = ", ".join(s["viewport"] for s in chunk)
+        system_prompt = (
+            "You are a senior human Art Director and perceptual UI physicist performing an "
+            "UNANCHORED Pass-1 visual critique across responsive viewports ("
+            + vp_labels
+            + "). Evaluate holistic Design Specificity (authored for this domain vs interchangeable "
+            "stock template cliches) and pinpoint concrete perceptual defects that only eyes see: "
+            "optical crowding, text colliding with foreground cutout subjects or SVG illustrations, "
+            "awkward baseline/grid misalignment, visual hierarchy inversion, or broken mobile stacking. "
+            "Return strict JSON matching the schema with normalized 0..1000 box_2d: [ymin, xmin, ymax, xmax] "
+            "coordinates in the named viewport screenshot."
+        )
+        user_prompt = (
+            "DESIGN.md context:\n"
+            + (
+                route_summary
+                or "(No DESIGN.md present; judge domain specificity and craft from first principles.)"
+            )
+            + "\n\nAttached screenshots in order:\n"
+            + "\n".join(
+                f"{idx + 1}. viewport={s['viewport']} route={s['route']}"
+                for idx, s in enumerate(chunk)
+            )
+        )
+
+        last_err: dict[str, Any] | None = None
+        chunk_parsed: dict[str, Any] | None = None
+        chunk_resp: Any = None
+        for attempt in range(2):
+            try:
+                chunk_resp = ai_router.llm_call(
+                    "vision",
+                    [
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    json_schema=VISION_RESPONSE_SCHEMA,
+                    images=[s["path"] for s in chunk],
+                )
+            except RuntimeError as exc:
+                if "no configured provider credential" in str(exc):
+                    return {
+                        "status": "skipped",
+                        "route": route_url,
+                        "reason": "no_credentials",
+                        "findings": [],
+                    }
+                last_err = {
+                    "status": "error",
+                    "route": route_url,
+                    "reason": str(exc),
+                    "attempts": attempt + 1,
+                    "findings": [],
+                }
+                if attempt == 0:
+                    continue
+                return last_err
+            except Exception as exc:
+                last_err = {
+                    "status": "error",
+                    "route": route_url,
+                    "reason": str(exc),
+                    "attempts": attempt + 1,
+                    "findings": [],
+                }
+                if attempt == 0:
+                    continue
+                return last_err
+
+            extracted = ai_router._extract_json(chunk_resp.text)
+            if isinstance(extracted, dict):
+                chunk_parsed = extracted
+                break
+            last_err = {
+                "status": "error",
+                "route": route_url,
+                "reason": "unparseable_vision_json",
+                "model": chunk_resp.model,
+                "provider": chunk_resp.provider,
+                "attempts": attempt + 1,
+                "findings": [],
+            }
+            if attempt == 0:
+                continue
+            return last_err
+
+        if chunk_parsed is None or chunk_resp is None:
+            return last_err or {
+                "status": "error",
+                "route": route_url,
+                "reason": "vision_call_failed",
+                "findings": [],
+            }
+
+        provider_used = chunk_resp.provider
+        model_used = chunk_resp.model
+        cand_verdict = str(chunk_parsed.get("specificity_verdict") or "authored")
+        if verdict_rank.get(cand_verdict, 0) > verdict_rank.get(worst_verdict, 0):
+            worst_verdict = cand_verdict
+        sc = chunk_parsed.get("specificity_score")
+        if isinstance(sc, (int, float)) and not isinstance(sc, bool):
+            scores.append(int(sc))
+        crit = chunk_parsed.get("holistic_critique")
+        if isinstance(crit, str) and crit.strip():
+            critiques.append(crit.strip())
+        raw_findings = chunk_parsed.get("findings")
+        if isinstance(raw_findings, list):
+            for f_item in raw_findings:
+                if isinstance(f_item, dict):
+                    merged_findings.append({"route": route_url, **f_item})
+
+    return {
+        "status": "completed",
+        "route": route_url,
+        "provider": provider_used,
+        "model": model_used,
+        "specificity_verdict": worst_verdict,
+        "specificity_score": min(scores) if scores else None,
+        "holistic_critique": " ".join(critiques),
+        "findings": merged_findings,
+    }
+
+
 def run_spatial_vision_pass(
     screenshots: list[dict[str, Any]],
     design_summary: str,
+    *,
+    located_design: Path | None = None,
 ) -> dict[str, Any]:
-    """Pass 1: Unanchored Gemini 4 Neon spatial vision critique BEFORE Pass 2 lint bias."""
+    """Pass 1: Per-route parallel chunked (<=3 PNGs/call) unanchored spatial vision critique."""
     import ai_router
 
     if not ai_router.ai_requested("AGENT_DO_DESIGN_VISION"):
@@ -819,82 +1037,113 @@ def run_spatial_vision_pass(
             "status": "skipped",
             "reason": "no_credentials",
             "findings": [],
+            "by_route": {},
+        }
+    if not screenshots:
+        return {
+            "status": "skipped",
+            "reason": "no_screenshots",
+            "findings": [],
+            "by_route": {},
         }
 
-    vp_labels = ", ".join(s["viewport"] for s in screenshots)
-    system_prompt = (
-        "You are a senior human Art Director and perceptual UI physicist performing an "
-        "UNANCHORED Pass-1 visual critique across responsive viewports ("
-        + vp_labels
-        + "). Evaluate holistic Design Specificity (authored for this domain vs interchangeable "
-        "stock template cliches) and pinpoint concrete perceptual defects that only eyes see: "
-        "optical crowding, text colliding with foreground cutout subjects or SVG illustrations, "
-        "awkward baseline/grid misalignment, visual hierarchy inversion, or broken mobile stacking. "
-        "Return strict JSON matching the schema with normalized 0..1000 box_2d: [ymin, xmin, ymax, xmax] "
-        "coordinates in the named viewport screenshot."
-    )
-    user_prompt = (
-        "DESIGN.md context:\n"
-        + (
-            design_summary
-            or "(No DESIGN.md present; judge domain specificity and craft from first principles.)"
-        )
-        + "\n\nAttached screenshots in order:\n"
-        + "\n".join(
-            f"{idx + 1}. viewport={s['viewport']} route={s['route']}"
-            for idx, s in enumerate(screenshots)
-        )
-    )
+    routes_in_order = list(dict.fromkeys(str(s["route"]) for s in screenshots))
+    shots_by_route: dict[str, list[dict[str, Any]]] = {r: [] for r in routes_in_order}
+    for shot in screenshots:
+        shots_by_route[str(shot["route"])].append(shot)
 
-    try:
-        response = ai_router.llm_call(
-            "vision",
-            [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            json_schema=VISION_RESPONSE_SCHEMA,
-            images=[s["path"] for s in screenshots],
+    summaries_by_route = {
+        r: _proto_vision_summary(located_design, r, design_summary)
+        for r in routes_in_order
+    }
+
+    by_route: dict[str, dict[str, Any]] = {}
+    if len(routes_in_order) == 1:
+        only_route = routes_in_order[0]
+        by_route[only_route] = _run_vision_route_group(
+            only_route,
+            shots_by_route[only_route],
+            summaries_by_route[only_route],
         )
-    except RuntimeError as exc:
-        if "no configured provider credential" in str(exc):
-            return {
-                "status": "skipped",
-                "reason": "no_credentials",
-                "findings": [],
+    else:
+        max_workers = min(MAX_VISION_PARALLEL_ROUTES, len(routes_in_order))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {
+                r: pool.submit(
+                    _run_vision_route_group,
+                    r,
+                    shots_by_route[r],
+                    summaries_by_route[r],
+                )
+                for r in routes_in_order
             }
+            for r in routes_in_order:
+                by_route[r] = futures[r].result()
+
+    statuses = [by_route[r].get("status") for r in routes_in_order]
+    if all(st == "skipped" for st in statuses):
+        first_reason = next(
+            (str(by_route[r].get("reason") or "no_credentials") for r in routes_in_order),
+            "no_credentials",
+        )
         return {
-            "status": "error",
-            "reason": str(exc),
+            "status": "skipped",
+            "reason": first_reason,
             "findings": [],
-        }
-    except Exception as exc:
-        return {
-            "status": "error",
-            "reason": str(exc),
-            "findings": [],
+            "by_route": by_route,
         }
 
-    parsed = ai_router._extract_json(response.text)
-    if not isinstance(parsed, dict):
+    verdict_rank = {"authored": 0, "generic": 1, "template-cliche": 2}
+    all_findings: list[dict[str, Any]] = []
+    critiques: list[str] = []
+    scores: list[int] = []
+    errors: list[str] = []
+    worst_verdict = "authored"
+    provider_used: str | None = None
+    model_used: str | None = None
+
+    for r in routes_in_order:
+        r_rep = by_route[r]
+        if r_rep.get("provider") and not provider_used:
+            provider_used = r_rep.get("provider")
+        if r_rep.get("model") and not model_used:
+            model_used = r_rep.get("model")
+        if r_rep.get("status") == "error":
+            errors.append(f"{r}: {r_rep.get('reason', 'vision_error')}")
+        if r_rep.get("status") == "completed":
+            v = str(r_rep.get("specificity_verdict") or "authored")
+            if verdict_rank.get(v, 0) > verdict_rank.get(worst_verdict, 0):
+                worst_verdict = v
+            sc = r_rep.get("specificity_score")
+            if isinstance(sc, int):
+                scores.append(sc)
+            crit = str(r_rep.get("holistic_critique") or "").strip()
+            if crit:
+                critiques.append(
+                    f"[{r}] {crit}" if len(routes_in_order) > 1 else crit
+                )
+        for f_item in r_rep.get("findings") or []:
+            all_findings.append(f_item)
+
+    if errors:
         return {
             "status": "error",
-            "reason": "unparseable_vision_json",
-            "model": response.model,
-            "provider": response.provider,
-            "findings": [],
+            "reason": "; ".join(errors),
+            "provider": provider_used,
+            "model": model_used,
+            "findings": all_findings,
+            "by_route": by_route,
         }
 
     return {
         "status": "completed",
-        "provider": response.provider,
-        "model": response.model,
-        "specificity_verdict": parsed.get("specificity_verdict", "authored"),
-        "specificity_score": parsed.get("specificity_score"),
-        "holistic_critique": parsed.get("holistic_critique", ""),
-        "findings": parsed.get("findings")
-        if isinstance(parsed.get("findings"), list)
-        else [],
+        "provider": provider_used,
+        "model": model_used,
+        "specificity_verdict": worst_verdict,
+        "specificity_score": min(scores) if scores else None,
+        "holistic_critique": " ".join(critiques),
+        "findings": all_findings,
+        "by_route": by_route,
     }
 
 
@@ -1242,9 +1491,24 @@ def _probe_config_for_route(
         record = json.loads(proto_json.read_text(encoding="utf-8"))
         arch = record.get("archetype_data") if isinstance(record, dict) else None
         if isinstance(arch, dict):
+            updated = dict(base_config)
             proto_tokens = _extract_probe_tokens_from_dict(arch)
             if proto_tokens:
-                return {**base_config, "designTokens": proto_tokens}
+                updated["designTokens"] = proto_tokens
+            existing_craft = (
+                dict(base_config["designCraft"])
+                if isinstance(base_config.get("designCraft"), dict)
+                else {}
+            )
+            if isinstance(arch.get("mode"), str) and arch["mode"]:
+                existing_craft["mode"] = arch["mode"]
+            if isinstance(record.get("archetype"), str):
+                existing_craft["archetype"] = record["archetype"]
+            if isinstance(record.get("macrostructure"), str):
+                existing_craft["macrostructure"] = record["macrostructure"]
+            if existing_craft:
+                updated["designCraft"] = existing_craft
+            return updated
     except (OSError, json.JSONDecodeError):
         pass
     return base_config
@@ -1294,6 +1558,8 @@ def run_audit(args: argparse.Namespace) -> int:
         probe_config["designTokens"] = spec_info["probe_tokens"]
     if spec_info and spec_info["design_copy"]:
         probe_config["designCopy"] = spec_info["design_copy"]
+    if spec_info and spec_info.get("craft"):
+        probe_config["designCraft"] = spec_info["craft"]
     if getattr(args, "bolder", None):
         probe_config["bolder"] = args.bolder
 
@@ -1399,30 +1665,93 @@ def run_audit(args: argparse.Namespace) -> int:
                         }
                     )
 
-            # Pass 1: Unanchored Gemini 4 Neon Spatial Vision (receives ONLY screenshots + DESIGN.md summary, zero Pass 2 lint!)
+            # Pass 1: Per-route parallel chunked unanchored spatial vision (receives ONLY screenshots + DESIGN.md/proto summary, zero Pass 2 lint!)
             if getattr(args, "no_vision", False):
                 vision_report: dict[str, Any] = {
                     "status": "skipped",
                     "reason": "no_vision_flag",
                     "findings": [],
+                    "by_route": {},
                 }
             else:
                 vision_report = run_spatial_vision_pass(
                     screenshots,
                     spec_info["summary"] if spec_info else "",
+                    located_design=located_design,
                 )
+                by_route_map = vision_report.get("by_route")
+                if isinstance(by_route_map, dict) and by_route_map:
+                    for v_route, v_rep in by_route_map.items():
+                        if isinstance(v_rep, dict) and v_rep.get("status") == "error":
+                            raw_defects.append(
+                                {
+                                    "rule_id": "vision-pass-failed",
+                                    "category": "vision",
+                                    "severity": "error",
+                                    "route": v_route,
+                                    "viewport": "vision",
+                                    "selector": "document",
+                                    "source": None,
+                                    "component": None,
+                                    "rect": None,
+                                    "measured": {
+                                        "reason": v_rep.get("reason", "vision_error")
+                                    },
+                                    "message": (
+                                        f"Pass 1 spatial vision critique failed on {v_route} after retry: "
+                                        f"{v_rep.get('reason', 'unknown error')}."
+                                    ),
+                                    "fix_hint": (
+                                        "Re-run `agent-do design audit` once the vision provider responds, "
+                                        "or pass `--no-vision` explicitly only when offline audit is intended."
+                                    ),
+                                }
+                            )
+                elif vision_report.get("status") == "error":
+                    raw_defects.append(
+                        {
+                            "rule_id": "vision-pass-failed",
+                            "category": "vision",
+                            "severity": "error",
+                            "route": base_url,
+                            "viewport": "vision",
+                            "selector": "document",
+                            "source": None,
+                            "component": None,
+                            "rect": None,
+                            "measured": {
+                                "reason": vision_report.get("reason", "vision_error")
+                            },
+                            "message": (
+                                f"Pass 1 spatial vision critique failed after retry: "
+                                f"{vision_report.get('reason', 'unknown error')}."
+                            ),
+                            "fix_hint": (
+                                "Re-run `agent-do design audit` once the vision provider responds, "
+                                "or pass `--no-vision` explicitly only when offline audit is intended."
+                            ),
+                        }
+                    )
 
             # Pass 3: Pixel-to-Source Fusion (box_2d -> Pass 2 element_index IoU + center containment)
-            if vision_report.get("status") == "completed" and vision_report.get(
-                "findings"
-            ):
+            if vision_report.get("findings"):
                 default_key = next(iter(element_indices.keys()), None)
                 for vf in vision_report["findings"]:
                     vp_str = str(vf.get("viewport") or "")
-                    matched_key = next(
-                        (k for k in element_indices if k[1] == vp_str),
-                        default_key,
-                    )
+                    vf_route = str(vf.get("route") or "")
+                    matched_key = None
+                    if vf_route and (vf_route, vp_str) in element_indices:
+                        matched_key = (vf_route, vp_str)
+                    if matched_key is None and vf_route:
+                        matched_key = next(
+                            (k for k in element_indices if k[0] == vf_route),
+                            None,
+                        )
+                    if matched_key is None:
+                        matched_key = next(
+                            (k for k in element_indices if k[1] == vp_str),
+                            default_key,
+                        )
                     if matched_key is None:
                         continue
                     el_idx, vp_dims = element_indices[matched_key]

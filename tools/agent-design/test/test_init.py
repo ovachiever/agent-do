@@ -886,6 +886,142 @@ typography:
             self.assertEqual(locked["status"], "locked")
             self.assertIn("app/proto-1", locked["deleted"])
 
+    def test_monorepo_ancestor_walk_route_stems_and_operate_mode_zero_score_fallback(
+        self,
+    ) -> None:
+        from design_init import discover_project_context
+
+        catalog = load_catalog()
+        arch_mode_by_slug = {a["slug"]: a["mode"] for a in catalog["archetypes"]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # Case 1: Empty monorepo subpackage apps/web with ZERO root README and ZERO description
+            bare_mono = root / "bare-monorepo"
+            (bare_mono / ".git").mkdir(parents=True)
+            bare_web = bare_mono / "apps" / "web"
+            bare_web.mkdir(parents=True)
+            (bare_web / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "@acme/web",
+                        "dependencies": {"next": "15.0.0", "react": "19.0.0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bare_ctx = discover_project_context(bare_web)
+            self.assertEqual(bare_ctx["target_mode"], "operate")
+
+            code_bare, out_bare, err_bare = _invoke_design(
+                ["init", "--explore", "3", "--dir", str(bare_web), "--json"],
+                root / "hist-bare.json",
+            )
+            self.assertEqual(code_bare, 0, err_bare)
+            bare_protos = json.loads(out_bare)["prototypes"]
+            bare_slugs = {p["archetype"] for p in bare_protos}
+            bare_macros = {p["macrostructure"] for p in bare_protos}
+            self.assertNotIn("vellum", bare_slugs)
+            self.assertNotIn("overprint", bare_slugs)
+            self.assertNotIn("02-long-document", bare_macros)
+            self.assertNotIn("03-marquee-hero", bare_macros)
+            for p in bare_protos:
+                self.assertEqual(
+                    arch_mode_by_slug[p["archetype"]],
+                    "operate",
+                    f"Expected mode=operate for {p['archetype']}, got {arch_mode_by_slug[p['archetype']]}",
+                )
+
+            # Case 2: Monorepo subpackage apps/web harvesting root README.md + package.json + route stems
+            rich_mono = root / "acme-monorepo"
+            (rich_mono / ".git").mkdir(parents=True)
+            (rich_mono / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "acme-logistics-suite",
+                        "workspaces": ["apps/*", "packages/*"],
+                        "keywords": ["warehouse", "fulfillment"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (rich_mono / "README.md").write_text(
+                "# Acme Warehouse Dispatch\n\n"
+                "Operational warehouse runsheet, dock receiving, and parcel shipping workbench.\n",
+                encoding="utf-8",
+            )
+            rich_web = rich_mono / "apps" / "web"
+            for route_seg in ("runsheet", "shipping", "inventory", "orders"):
+                rdir = rich_web / "src" / "app" / route_seg
+                rdir.mkdir(parents=True)
+                (rdir / "page.tsx").write_text(
+                    "export default function View() { return null; }\n",
+                    encoding="utf-8",
+                )
+            comp_dir = rich_web / "src" / "components"
+            comp_dir.mkdir(parents=True)
+            (comp_dir / "LogisticsWorkbench.tsx").write_text(
+                "export function LogisticsWorkbench() { return null; }\n",
+                encoding="utf-8",
+            )
+            (rich_web / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "@acme/web",
+                        "dependencies": {"next": "15.0.0", "react": "19.0.0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            rich_ctx = discover_project_context(rich_web)
+            self.assertEqual(rich_ctx["name"], "Acme Warehouse Dispatch")
+            self.assertIn("runsheet", rich_ctx["summary"].lower())
+            self.assertTrue(
+                {"runsheet", "shipping", "inventory", "orders", "logistics", "workbench"}.issubset(
+                    set(rich_ctx["route_tokens"])
+                ),
+                f"Missing route tokens: {rich_ctx['route_tokens']}",
+            )
+            self.assertEqual(rich_ctx["target_mode"], "operate")
+
+            code_rich, out_rich, err_rich = _invoke_design(
+                ["init", "--explore", "3", "--dir", str(rich_web), "--json"],
+                root / "hist-rich.json",
+            )
+            self.assertEqual(code_rich, 0, err_rich)
+            rich_protos = json.loads(out_rich)["prototypes"]
+            rich_slugs = {p["archetype"] for p in rich_protos}
+            self.assertNotIn("vellum", rich_slugs)
+            self.assertNotIn("overprint", rich_slugs)
+            for p in rich_protos:
+                self.assertEqual(arch_mode_by_slug[p["archetype"]], "operate")
+
+            # Case 3: Explicit --mode and --brief CLI flags anchor summary and mode
+            custom_dir = root / "custom-brief-app"
+            code_custom, out_custom, err_custom = _invoke_design(
+                [
+                    "init",
+                    "--mode",
+                    "read",
+                    "--brief",
+                    "Quarterly maritime law review and archival admiralty case monograph.",
+                    "--dir",
+                    str(custom_dir),
+                    "--json",
+                ],
+                root / "hist-custom.json",
+            )
+            self.assertEqual(code_custom, 0, err_custom)
+            custom_payload = json.loads(out_custom)
+            self.assertEqual(
+                arch_mode_by_slug[custom_payload["archetype"]],
+                "read",
+            )
+            design_text = (custom_dir / "DESIGN.md").read_text(encoding="utf-8").lower()
+            self.assertIn("admiralty case monograph", design_text)
+
 
 if __name__ == "__main__":
     unittest.main()

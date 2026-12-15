@@ -61,6 +61,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicitly seed DESIGN.md from a named human material archetype slug",
     )
     init_cmd.add_argument(
+        "--mode",
+        choices=("operate", "persuade", "read", "experience"),
+        help="Pin primary interaction mode when dealing archetypes (operate, persuade, read, or experience)",
+    )
+    init_cmd.add_argument(
+        "--brief",
+        metavar="TEXT",
+        help="Explicit domain brief text to anchor archetype scoring and voice copy",
+    )
+    init_cmd.add_argument(
         "--lint",
         action="store_true",
         help="Validate DESIGN.md against canonical section, token, contrast, and craft rules without writing",
