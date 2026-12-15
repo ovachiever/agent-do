@@ -1542,13 +1542,14 @@ Concurrency: `mixed`
 - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
 - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
 - inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
+- live-edit resolved source files from canvas notes, token tweaks, and reorders during --watch (atomic writes for Fast Refresh, HUD undo, --passive to only log)
 - run sub-100ms offline AST template-cliche checks (--fast) and 63 rendered DOM physics, quality, and template-cliche rules across 375/768/1440 viewports joined with per-route parallel spatial vision critique
 
 **Commands**
 
 - `init`: init [--explore \<n>] [--branch \<idx>] [--lock \<idx>] [--archetype \<slug>] [--mode \<operate|persuade|read|experience>] [--brief \<text>] [--lint] [--dir \<path>] [--json]
 - `asset`: asset \<svg|layers|photo> \<query> [--out \<dir>] [--design \<path>] [--aspect \<ratio>] [--plates \<n>] [--pure-vector] [--from \<dir>] [--json]
-- `canvas`: canvas \<url> [--watch] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
+- `canvas`: canvas \<url> [--watch] [--apply|--passive] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
 - `audit`: audit [\<url>] [--fast \<files...>] [--routes \<csv>] [--bolder \<selector>] [--design \<path>] [--viewports \<csv>] [--no-vision] [--json]
 
 **Examples**
@@ -1560,6 +1561,8 @@ agent-do design init --explore 3 --json
 agent-do design asset layers "architectural travertine studio" --out public/assets/hero --plates 3 --json
 # open the Shadow-DOM live canvas HUD with source-mapped forensic annotations
 agent-do design canvas http://localhost:3000 --watch
+# watch canvas annotations without writing any source files
+agent-do design canvas http://localhost:3000 --watch --passive --json
 # audit a live app across mobile, tablet, and desktop viewports for DOM physics, template cliches, and spatial layout defects
 agent-do design audit http://localhost:3000 --json
 ```
@@ -3057,7 +3060,7 @@ Concurrency: `mixed`
 
 **Capabilities**
 
-- resolve fast, steward_intake, steward_board, vision, deep, corpus_audit, and media internal model roles
+- resolve fast, steward_intake, steward_board, vision, code, deep, corpus_audit, and media internal model roles
 - expose provider, endpoint, modality, and generation capability records
 - preserve explicit user-selected models outside agent-do internals
 
