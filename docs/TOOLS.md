@@ -50,7 +50,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [db](#db) | Control database clients | mixed | 5 |
 | [deai](#deai) | Offline prose-tell linter with measured ceilings and explicit register policies | mixed | 5 |
 | [debug](#debug) | Control debuggers | read | 5 |
-| [design](#design) | Local design loop with optional images, interactive HTML and recorded human feedback | mixed | 6 |
+| [design](#design) | Stateless design invariant engine — root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, live Shadow-DOM canvas HUD, and 3-pass rendered DOM physics + spatial vision audit | mixed | 4 |
 | [discord](#discord) | Control Discord | mixed | 2 |
 | [dns](#dns) | DNS lookups and resolution diagnostics (read-only; record writes live in namecheap/cloudflare) | read | 2 |
 | [docker](#docker) | Control Docker containers | write | 7 |
@@ -77,7 +77,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [linear](#linear) | Control Linear | mixed | 3 |
 | [logs](#logs) | Control log aggregation | read | 3 |
 | [macos](#macos) | Control native macOS desktop applications via accessibility APIs | mixed | 6 |
-| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 37 |
+| [manna](#manna) | Git-backed issue tracking with generated, bidirectionally linked handoff work orders | write | 39 |
 | [meet](#meet) | Google Meet control | mixed | 4 |
 | [meetings](#meetings) | Unified enterprise meeting orchestration across Zoom, Google Meet, and Microsoft Teams | mixed | 14 |
 | [memory](#memory) | Persistent memory and context | mixed | 4 |
@@ -1527,48 +1527,52 @@ agent-do debug print x
 
 ### design
 
-Local design loop with optional images, interactive HTML and recorded human feedback
+Stateless design invariant engine — root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, live Shadow-DOM canvas HUD, and 3-pass rendered DOM physics + spatial vision audit
 
 Concurrency: `mixed`
 
 **Capabilities**
 
-- freeze real content, behavior, change boundaries and baseline; start in HTML or optional image exploration
-- generate images with current strongest-model authority and actual usage receipts
-- build HTML alternatives from actual images and owner notes, with independent render and interaction checks
-- link rounds with exact feedback, selected and rejected sources, and prior HTML without inventing approval
-- open local interactive ballots automatically and preserve explicit owner rulings; external Artifact hosting is forbidden
-- measure rendered typography, inline text, SVG captions, clipping, controls and overflow
-- preserve audit evidence with viewport and threshold provenance
+- scaffold and lint Stitch-superset DESIGN.md contracts, compile CSS variables and Tailwind @theme tokens, and deal orthogonal human archetypes across live /proto-1..3 routes
+- generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
+- inject a zero-MCP closed Shadow-DOM HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
+- run sub-100ms offline AST anti-slop checks (--fast) and 375/768/1440 rendered DOM line-box physics joined with unanchored spatial vision critique
 
 **Commands**
 
-- `brief`: brief --round ROUND [--copy COPY --facts FACTS] [--start html|images] [--from-round ROUND] [--feedback TEXT] [--dry-run] [--json]
-- `imagine`: imagine --round ROUND [--per-level N] [--size WIDTHxHEIGHT] [--dry-run] [--retry-uncertain] [--json]
-- `measure`: measure --round ROUND [--regions JSON] [--selected] [--dry-run] [--json]
-- `reproduce`: reproduce --round ROUND [--candidates N] [--selected] [--dry-run] [--retry-uncertain] [--json]
-- `ballot`: ballot images|pages --round ROUND [--prepare-only] [--no-open] [--submitted HTML --receipt JSON] [--dry-run] [--json]
-- `polish`: polish \<url|html> --viewport WIDTHxHEIGHT [--session NAME] [--config JSON] [--out JSON] [--render PNG] [--dry-run] [--json]
+- `init`: init [--explore \<n>] [--branch \<idx>] [--lock \<idx>] [--archetype \<slug>] [--lint] [--dir \<path>] [--json]
+- `asset`: asset \<svg|layers|photo> \<query> [--out \<dir>] [--design \<path>] [--aspect \<ratio>] [--plates \<n>] [--pure-vector] [--from \<dir>] [--json]
+- `canvas`: canvas \<url> [--watch] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
+- `audit`: audit [\<url>] [--fast \<files...>] [--routes \<csv>] [--bolder \<selector>] [--design \<path>] [--viewports \<csv>] [--no-vision] [--json]
 
 **Examples**
 
 ```bash
-# check a design for clipped captions and orphan words
-agent-do design polish page.html --viewport 1440x1000 --json
+# deal 3 orthogonal human design archetypes for live prototype routes and scaffold DESIGN.md
+agent-do design init --explore 3 --json
+# generate RGBA depth-decomposed plates for a hero stage
+agent-do design asset layers "architectural travertine studio" --out public/assets/hero --plates 3 --json
+# open the live Shadow-DOM design HUD with source-mapped forensic annotations
+agent-do design canvas http://localhost:3000 --watch
+# audit a live app across mobile, tablet, and desktop viewports for DOM physics, slop, and spatial layout defects
+agent-do design audit http://localhost:3000 --json
 ```
 
 **Credentials**
 
-- Optional: `OPENAI_API_KEY`
-- `OPENAI_API_KEY`: Image generation and vision-capable frontend reproduction [recommended]
+- Optional: `GOOGLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY`
+- `GOOGLE_API_KEY`: Layered SVG generation, RGBA depth plate decomposition (gemini-nano-banana-3), and multimodal spatial vision audit (gemini-4-neon) [recommended]
+- `OPENAI_API_KEY`: Fallback multimodal vision critique during live design audit
+- `ANTHROPIC_API_KEY`: Fallback multimodal vision critique during live design audit
+- `OPENROUTER_API_KEY`: OpenRouter model routing for asset and vision critique fallbacks
 
 **Safety (from contracts)**
 
-- Write (connect/interact/save): `ballot`, `brief`, `imagine`, `measure`, `polish`, `reproduce`
-- long_running (daemon/stream/session; may never return): `imagine`, `reproduce`
-- polymorphic (beat decided by payload or flag at call time): `ballot`
-- composite (one call performs several beats internally): `ballot`, `brief`, `imagine`, `measure`, `polish`, `reproduce`
-- own_state (writes only its own cache/state; parallel-safe): `brief`, `measure`, `polish`
+- Write (connect/interact/save): `asset`, `audit`, `canvas`, `init`
+- long_running (daemon/stream/session; may never return): `asset`, `canvas`
+- polymorphic (beat decided by payload or flag at call time): `init`
+- composite (one call performs several beats internally): `asset`, `audit`, `canvas`, `init`
+- own_state (writes only its own cache/state; parallel-safe): `audit`
 
 ### discord
 
@@ -2758,6 +2762,8 @@ Concurrency: `write`
 - `status`: Show current session and claimed issues
 - `state`: Emit the full derived board model as JSON or YAML, including canonical fail-closed dispatch_plan waves (--linked \<board-root> repeatable for federated plans), including bounded report summaries, graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields; --reports-only returns the constant-size report overview used by estate without Git or Coord scans
 - `plan`: Read canonical dispatch waves with summary counts and Steward freshness; --linked \<BOARD_ROOT> is repeatable, --circuit and --track filter without repacking, --all expands folded rows, --json emits manna-dispatch-plan/1
+- `dispatch`: Launch native tmux workers from sealed ready items (IDs or --ready); --plan-only validates without creating workers, --socket selects the server
+- `reap`: Remove done workers (IDs or --done) only when their worktrees are clean and commits are merged; refuses unfinished workers
 - `estate`: Emit every registered board as the /api/boards model without starting or contacting the serve daemon
 - `create`: Create an issue; items and tracks generate a linked .handoff work order, with optional structured dispatch staffing metadata (--type track|item|dream, --track, --source, --dispatch, --actor, --runtime, --tier, --model, --level, --isolation, --wave-hint, --rationale, --json)
 - `claim`: Claim an issue for the current session (fails closed on broken handoff pairs; refuses dreams until converted and tracks until `handoff attach` gives them a work order)
@@ -2849,12 +2855,12 @@ agent-do manna relations --resolve --check
 **Safety (from contracts)**
 
 - Read-only (snapshot/verify; safe to parallelize): `assess`, `context`, `estate`, `identity`, `lint`, `list`, `locate`, `plan`, `relations`, `show`, `state`, `status`
-- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `done`, `dream`, `federation`, `handoff`, `init`, `lead`, `managed`, `migrate`, `order`, `reconcile`, `relate`, `submit`, `sync`, `teams`, `unblock`, `unrelate`, `update`
-- destructive (irreversible data loss; confirm before auto-running): `delete`, `federation`, `migrate`, `unrelate`
+- Write (connect/interact/save): `abandon`, `accept`, `block`, `claim`, `coordinator`, `create`, `delete`, `dispatch`, `done`, `dream`, `federation`, `handoff`, `init`, `lead`, `managed`, `migrate`, `order`, `reap`, `reconcile`, `relate`, `submit`, `sync`, `teams`, `unblock`, `unrelate`, `update`
+- destructive (irreversible data loss; confirm before auto-running): `delete`, `federation`, `migrate`, `reap`, `unrelate`
 - sensitive (emits or persists secret material; guard output): `coordinator`, `lead`, `teams`
 - long_running (daemon/stream/session; may never return): `serve`, `sync`
-- polymorphic (beat decided by payload or flag at call time): `coordinator`, `federation`, `lead`, `managed`, `reconcile`, `relations`, `teams`
-- composite (one call performs several beats internally): `assess`, `federation`, `lead`, `managed`, `migrate`, `order`, `sync`, `teams`
+- polymorphic (beat decided by payload or flag at call time): `coordinator`, `dispatch`, `federation`, `lead`, `managed`, `reconcile`, `relations`, `teams`
+- composite (one call performs several beats internally): `assess`, `dispatch`, `federation`, `lead`, `managed`, `migrate`, `order`, `reap`, `sync`, `teams`
 
 ### meet
 

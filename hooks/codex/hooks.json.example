@@ -113,12 +113,6 @@
           },
           {
             "type": "command",
-            "command": "~/.codex/hooks/stop-quality-gate.sh",
-            "timeout": 30,
-            "statusMessage": "Finalizing turn"
-          },
-          {
-            "type": "command",
             "command": "~/.codex/hooks/agent-do-pulse-record.sh",
             "timeout": 5,
             "statusMessage": "Recording session pulse"

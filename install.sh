@@ -940,8 +940,6 @@ if [ "$should_install_codex" = "yes" ]; then
         "agent-do-zpc-trigger.py|hooks/claude/agent-do-zpc-trigger.py|py"
         "agent-do-touch-ledger.py|hooks/codex/agent-do-touch-ledger.py|py"
         "agent-do-pulse-record.sh|hooks/claude/agent-do-pulse-record.sh|sh"
-        "stop-quality-gate.sh|hooks/codex/stop-quality-gate.sh|sh"
-        "stop-quality-gate.py|hooks/codex/stop-quality-gate.py|py"
     )
     for spec in "${CODEX_HOOK_SPECS[@]}"; do
         IFS='|' read -r name rel kind <<< "$spec"

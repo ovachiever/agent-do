@@ -1,55 +1,63 @@
 tools:
   design:
-    description: Local design loop with optional images, interactive HTML and recorded human feedback
+    description: Stateless design invariant engine — root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, live Shadow-DOM canvas HUD, and 3-pass rendered DOM physics + spatial vision audit
     capabilities:
-    - freeze real content, behavior, change boundaries and baseline; start in HTML or optional image exploration
-    - generate images with current strongest-model authority and actual usage receipts
-    - build HTML alternatives from actual images and owner notes, with independent render and interaction checks
-    - link rounds with exact feedback, selected and rejected sources, and prior HTML without inventing approval
-    - open local interactive ballots automatically and preserve explicit owner rulings; external Artifact hosting is forbidden
-    - measure rendered typography, inline text, SVG captions, clipping, controls and overflow
-    - preserve audit evidence with viewport and threshold provenance
+    - scaffold and lint Stitch-superset DESIGN.md contracts, compile CSS variables and Tailwind @theme tokens, and deal orthogonal human archetypes across live /proto-1..3 routes
+    - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
+    - inject a zero-MCP closed Shadow-DOM HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
+    - run sub-100ms offline AST anti-slop checks (--fast) and 375/768/1440 rendered DOM line-box physics joined with unanchored spatial vision critique
     commands:
-      brief: 'brief --round ROUND [--copy COPY --facts FACTS] [--start html|images] [--from-round ROUND] [--feedback TEXT] [--dry-run] [--json]'
-      imagine: 'imagine --round ROUND [--per-level N] [--size WIDTHxHEIGHT] [--dry-run] [--retry-uncertain] [--json]'
-      measure: 'measure --round ROUND [--regions JSON] [--selected] [--dry-run] [--json]'
-      reproduce: 'reproduce --round ROUND [--candidates N] [--selected] [--dry-run] [--retry-uncertain] [--json]'
-      ballot: 'ballot images|pages --round ROUND [--prepare-only] [--no-open] [--submitted HTML --receipt JSON] [--dry-run] [--json]'
-      polish: 'polish <url|html> --viewport WIDTHxHEIGHT [--session NAME] [--config JSON] [--out JSON] [--render PNG] [--dry-run] [--json]'
+      init: 'init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetype <slug>] [--lint] [--dir <path>] [--json]'
+      asset: 'asset <svg|layers|photo> <query> [--out <dir>] [--design <path>] [--aspect <ratio>] [--plates <n>] [--pure-vector] [--from <dir>] [--json]'
+      canvas: 'canvas <url> [--watch] [--cdp <port>] [--session <name>] [--design <path>] [--json]'
+      audit: 'audit [<url>] [--fast <files...>] [--routes <csv>] [--bolder <selector>] [--design <path>] [--viewports <csv>] [--no-vision] [--json]'
     examples:
-    - intent: check a design for clipped captions and orphan words
-      command: agent-design polish page.html --viewport 1440x1000 --json
+    - intent: deal 3 orthogonal human design archetypes for live prototype routes and scaffold DESIGN.md
+      command: agent-design init --explore 3 --json
+    - intent: generate RGBA depth-decomposed plates for a hero stage
+      command: agent-design asset layers "architectural travertine studio" --out public/assets/hero --plates 3 --json
+    - intent: open the live Shadow-DOM design HUD with source-mapped forensic annotations
+      command: agent-design canvas http://localhost:3000 --watch
+    - intent: audit a live app across mobile, tablet, and desktop viewports for DOM physics, slop, and spatial layout defects
+      command: agent-design audit http://localhost:3000 --json
     routing:
-      discover_keywords: [design, mockup, prototype, image-first, ballot, reproduce, polish, orphan, clipped, typography, layout]
+      discover_keywords: [design, ui, frontend, prototype, archetype, tokens, svg, layers, canvas, audit, orphan, clipped, typography, layout, anti-slop]
       prompt_patterns:
-      - '\b(design (brief|imagine|ballot|measure|reproduce|polish)|image.first design|polish audit|clipped captions)\b'
+      - '\b(design (init|asset|canvas|audit)|DESIGN\.md|clipped captions|anti.slop audit)\b'
       recommended_entrypoints:
-      - agent-do design brief
-      - agent-do design polish
-      default_command: brief
-    dependencies: [python3, agent-browse, tesseract]
+      - agent-do design init
+      - agent-do design audit
+      default_command: init
+    dependencies: [python3, agent-browse]
     credentials:
-      optional: [OPENAI_API_KEY]
+      optional: [GOOGLE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY]
       features:
-        OPENAI_API_KEY:
-          unlocks: Image generation and vision-capable frontend reproduction
-          required_for: [imagine, reproduce]
+        GOOGLE_API_KEY:
+          unlocks: Layered SVG generation, RGBA depth plate decomposition (gemini-nano-banana-3), and multimodal spatial vision audit (gemini-4-neon)
+          required_for: [asset]
           recommended: true
+          setup: agent-do creds store GOOGLE_API_KEY --stdin
+        OPENAI_API_KEY:
+          unlocks: Fallback multimodal vision critique during live design audit
           setup: agent-do creds store OPENAI_API_KEY --stdin
+        ANTHROPIC_API_KEY:
+          unlocks: Fallback multimodal vision critique during live design audit
+          setup: agent-do creds store ANTHROPIC_API_KEY --stdin
+        OPENROUTER_API_KEY:
+          unlocks: OpenRouter model routing for asset and vision critique fallbacks
+          setup: agent-do creds store OPENROUTER_API_KEY --stdin
     concurrency: mixed
     contracts:
-      connect: [brief, imagine, measure, reproduce, ballot, polish]
-      snapshot: [brief, imagine, measure, reproduce, ballot, polish]
-      interact: [brief, imagine, measure, reproduce, ballot, polish]
-      verify: [brief, imagine, measure, reproduce, ballot, polish]
-      save: [brief, imagine, measure, reproduce, ballot, polish]
+      connect: [asset, canvas, audit]
+      snapshot: [canvas, audit]
+      interact: [init, asset, canvas]
+      verify: [init, asset, audit]
+      save: [init, asset, audit]
       attributes:
-        brief: [composite, own_state]
-        imagine: [composite, long_running]
-        measure: [composite, own_state]
-        reproduce: [composite, long_running]
-        ballot: [composite, polymorphic]
-        polish: [composite, own_state]
+        init: [composite, polymorphic]
+        asset: [composite, long_running]
+        canvas: [composite, long_running]
+        audit: [composite, own_state]
   deai:
     description: Offline prose-tell linter with measured ceilings and explicit register policies
     capabilities:
