@@ -45,6 +45,7 @@ except ModuleNotFoundError:
     record_hook_decision = None
     record_nudge_event = None
 
+
 def _resolve_call_json_model():
     """Lazy import: ai_router pulls in the provider SDK (~0.9s), a cost only
     the AI-routing path should pay — never a run that skips or gates it out.
@@ -101,38 +102,122 @@ Before proposing more work, first decide whether the primary goal is already com
 If it is, stop and label anything else as optional backlog, not required next work.
 """
 
-DESIGN_TOOLKIT_CONTEXT = """## Design Toolkit — ACTIVE for this task
+DESIGN_TOOLKIT_CONTEXT = """## Design Invariant Engine — FIRST ACTION REQUIRED (`DESIGN.md` Missing)
 
-This request involves visual/UI work. Follow this protocol:
-
-### Step 1: Load Design Skills
-Read and apply ALL THREE for any UI work:
-- `~/.claude/skills/artful-ux/SKILL.md` — layout, hierarchy, interaction, spacing, anti-patterns
-- `~/.claude/skills/artful-colors/SKILL.md` — color perception, palette, cultural context
-- `~/.claude/skills/artful-typography/SKILL.md` — typeface selection, hierarchy, responsive type
-
-### Step 2: Browser Verification (MANDATORY)
-```
-agent-do browse open <dev-url>
-agent-do browse screenshot /tmp/before.png   # BASELINE — view with Read tool
-```
-
-### Step 3: Code → Verify → Score loop
-```
-# After each change:
-agent-do browse reload
-agent-do browse wait --stable
-agent-do browse screenshot /tmp/after.png    # View with Read tool
-```
-
-### Step 4: Structural audit
-```
-agent-do browse snapshot -i                  # Interactive elements, affordances, labels
-```
-
-Screenshots = visual truth. Snapshots = structural truth. Both, in that order.
-Never ship UI changes without this verification loop.
+FIRST ACTION REQUIRED: Run `agent-do design init` (or `agent-do design init --explore 3` for net-new screens/redesigns) to lock a human visual archetype, CSS tokens, variable font pairing, and real domain copy in `DESIGN.md` before writing UI code.
+- Live route exploration: build real `/proto-1`, `/proto-2`, `/proto-3` routes in the live app, audit all three (`agent-do design audit <base-url> --routes /proto-1,/proto-2,/proto-3`), and promote the human-picked winner via `agent-do design init --lock <1..3>` (deleting the 2 losers).
+- Structural craft floor: bind styles to `DESIGN.md` `var(--*)` / `@theme` tokens; use `1px` hairlines and 12-col/70-30 grids (cards for interactive controls only); keep UI transitions crisp (`150-220ms` specific properties, zero `transition-all` or scroll-fade spam).
+- Composable assets: generate layered SVGs, RGBA depth plates, or credited Wikimedia photography with `agent-do design asset svg|layers|photo` (never `placehold.co` or gray boxes).
+- Mandatory Stop gate: run `agent-do design audit <localhost-url>` across `375/768/1440` and fix every `file:line` defect until `exit 0`.
 """
+
+
+def _locate_repo_design_md(cwd: str | None) -> Path | None:
+    start = (
+        Path(cwd).resolve()
+        if isinstance(cwd, str) and cwd.strip()
+        else Path.cwd().resolve()
+    )
+    cur = start if start.is_dir() else start.parent
+    while True:
+        candidate = cur / "DESIGN.md"
+        if candidate.is_file():
+            return candidate
+        if (cur / ".git").exists() or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def build_design_toolkit_context(cwd: str | None) -> str:
+    design_md = _locate_repo_design_md(cwd)
+    if design_md is None:
+        return DESIGN_TOOLKIT_CONTEXT
+
+    try:
+        raw = design_md.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return DESIGN_TOOLKIT_CONTEXT
+
+    digest_lines: list[str] = []
+    fm = re.match(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", raw, re.S)
+    if fm:
+        try:
+            import yaml
+
+            parsed = yaml.safe_load(fm.group(1))
+        except Exception:
+            try:
+                design_dir = str(
+                    Path(__file__).resolve().parents[2] / "tools" / "agent-design"
+                )
+                if design_dir not in sys.path:
+                    sys.path.insert(0, design_dir)
+                import design_audit  # type: ignore
+
+                parsed = design_audit._stdlib_parse_yaml_block(fm.group(1))
+            except Exception:
+                parsed = None
+        if isinstance(parsed, dict):
+            name = parsed.get("name")
+            status = parsed.get("status")
+            if name or status:
+                digest_lines.append(
+                    f"- System: {name or design_md.parent.name}"
+                    + (f" (status: {status})" if status else "")
+                )
+            craft = parsed.get("craft")
+            if isinstance(craft, dict):
+                craft_bits = [
+                    f"{k}={craft[k]}"
+                    for k in (
+                        "archetype",
+                        "mode",
+                        "macrostructure",
+                        "grid",
+                        "cards_policy",
+                    )
+                    if k in craft
+                ]
+                if craft_bits:
+                    digest_lines.append("- Craft: " + ", ".join(craft_bits))
+                mb = craft.get("motion_budget")
+                if isinstance(mb, dict):
+                    mb_bits = [f"{k}={v}" for k, v in mb.items()]
+                    if mb_bits:
+                        digest_lines.append("- Motion budget: " + ", ".join(mb_bits))
+            colors = parsed.get("colors")
+            if isinstance(colors, dict) and colors:
+                color_pairs = [f"--color-{k}: {v}" for k, v in list(colors.items())[:8]]
+                digest_lines.append("- Tokens (colors): " + ", ".join(color_pairs))
+            typo = parsed.get("typography")
+            if isinstance(typo, dict) and typo:
+                fonts = [
+                    f"{role}={cfg.get('fontFamily')}"
+                    for role, cfg in typo.items()
+                    if isinstance(cfg, dict) and cfg.get("fontFamily")
+                ]
+                if fonts:
+                    digest_lines.append("- Typography: " + ", ".join(fonts))
+
+    if not digest_lines:
+        first_heading = next(
+            (line.strip() for line in raw.splitlines() if line.strip().startswith("#")),
+            design_md.name,
+        )
+        digest_lines.append(f"- Spec: {first_heading}")
+
+    digest_block = "\n".join(digest_lines)
+    return (
+        f"## Design Invariant Engine — `DESIGN.md` Active (`{design_md}`)\n\n"
+        f"{digest_block}\n\n"
+        "Enforce on every UI edit:\n"
+        "- Bind all colors, fonts, radii, and spacing strictly to `DESIGN.md` CSS custom properties (`var(--*)` / `@theme`) — zero raw hex drift or unapproved fonts.\n"
+        "- Craft floor: cards for interactive controls only (use `1px` `--color-rule` hairlines & 12-col/70-30 grids for static content); `150-220ms` specific-property transitions (zero `transition-all` or scroll-fade spam).\n"
+        "- Composable visuals: `agent-do design asset svg|layers|photo` (never `placehold.co` or gray boxes); net-new screen exploration uses live `/proto-1..3` routes via `agent-do design init --explore 3` -> `--lock <1..3>`.\n"
+        "- Mandatory Stop gate: run `agent-do design audit <localhost-url>` across `375/768/1440` and fix every `file:line` defect until `exit 0`.\n"
+    )
+
 
 COORD_WORK_PATTERNS = [
     r"\b(build|implement|fix|edit|change|update|refactor|write|add|remove|delete)\b",
@@ -172,7 +257,11 @@ def build_ai_catalog(registry: dict) -> list[dict]:
             {
                 "tool": tool,
                 "description": description,
-                "entrypoints": (get_recommended_entrypoints(info)[:2] if get_recommended_entrypoints else []),
+                "entrypoints": (
+                    get_recommended_entrypoints(info)[:2]
+                    if get_recommended_entrypoints
+                    else []
+                ),
             }
         )
     return catalog
@@ -189,7 +278,9 @@ def command_parts(command: str) -> list[str]:
         return []
 
 
-def valid_agent_do_command(command: str, registry: dict, expected_tool: str | None = None) -> bool:
+def valid_agent_do_command(
+    command: str, registry: dict, expected_tool: str | None = None
+) -> bool:
     command = command.strip()
     if not command or command_has_shell_control(command):
         return False
@@ -212,7 +303,11 @@ def valid_focus_command(command: str) -> bool:
 
 def infer_focus_goal(prompt: str) -> str:
     prompt_lower = prompt.lower()
-    if "userprompt" in prompt_lower or "prompt submit" in prompt_lower or "prompt-router" in prompt_lower:
+    if (
+        "userprompt" in prompt_lower
+        or "prompt submit" in prompt_lower
+        or "prompt-router" in prompt_lower
+    ):
         return "fix UserPromptSubmit coordination enforcement"
     if "global agents" in prompt_lower or "global agents file" in prompt_lower:
         return "update global AGENTS workflow policy"
@@ -229,7 +324,12 @@ def infer_focus_paths(prompt: str, cwd: str | None) -> list[str]:
     if "global agents" in prompt_lower or "global agents file" in prompt_lower:
         paths.append(str(Path.home() / ".codex" / "AGENTS.md"))
 
-    if "userprompt" in prompt_lower or "prompt submit" in prompt_lower or "prompt-router" in prompt_lower or "hook" in prompt_lower:
+    if (
+        "userprompt" in prompt_lower
+        or "prompt submit" in prompt_lower
+        or "prompt-router" in prompt_lower
+        or "hook" in prompt_lower
+    ):
         paths.extend(["hooks/agent-do-prompt-router.py", "tests/test_v11_routing.py"])
 
     if not paths:
@@ -278,7 +378,11 @@ def format_peer_line(peer: dict) -> str:
 
 def compact_interrupts(interrupts: list[dict]) -> list[dict]:
     return [
-        {"kind": item.get("kind"), "summary": item.get("summary"), "new": bool(item.get("new"))}
+        {
+            "kind": item.get("kind"),
+            "summary": item.get("summary"),
+            "new": bool(item.get("new")),
+        }
         for item in interrupts[:8]
     ]
 
@@ -327,13 +431,18 @@ def known_doc_source_commands(query: str) -> list[str]:
     return commands
 
 
-def ai_context_retrieval_context(decision: dict | None) -> tuple[str, list[str], list[str]]:
+def ai_context_retrieval_context(
+    decision: dict | None,
+) -> tuple[str, list[str], list[str]]:
     """Emit a context-retrieval nudge only when the AI classifier says the user
     is requesting external docs RIGHT NOW (intent, not topic). The classifier
     also supplies the focused retrieval query; the hook never derives the query
     from prompt text directly.
     """
-    if not isinstance(decision, dict) or decision.get("needs_docs_retrieval") is not True:
+    if (
+        not isinstance(decision, dict)
+        or decision.get("needs_docs_retrieval") is not True
+    ):
         return "", [], []
 
     query = str(decision.get("docs_query") or "").strip()
@@ -382,7 +491,10 @@ def needs_completion_check(prompt: str) -> bool:
         return True
 
     if short_prompt and words and words[0] in COMPLETION_AFFIRMATIONS:
-        if any(word in COMPLETION_DIRECT_WORDS or (word == "go" and "ahead" in words) for word in words[1:]):
+        if any(
+            word in COMPLETION_DIRECT_WORDS or (word == "go" and "ahead" in words)
+            for word in words[1:]
+        ):
             return True
 
     if short_prompt and re.search(r"\bwhat('?s|\s+is)?\s+(next|left)\b", normalized):
@@ -408,8 +520,12 @@ def prompt_looks_like_coord_work(prompt: str) -> bool:
     if not work:
         return False
 
-    discussion = any(re.search(pattern, prompt_lower) for pattern in COORD_DISCUSSION_PATTERNS)
-    if discussion and not re.search(r"\b(do\s+it|go|now|please\s+(build|fix|implement|update))\b", prompt_lower):
+    discussion = any(
+        re.search(pattern, prompt_lower) for pattern in COORD_DISCUSSION_PATTERNS
+    )
+    if discussion and not re.search(
+        r"\b(do\s+it|go|now|please\s+(build|fix|implement|update))\b", prompt_lower
+    ):
         return False
 
     return True
@@ -468,13 +584,18 @@ Specific guidance for is_design_work:
 - Examples that are NOT this intent: "review this design plan," "discuss the design system," any prompt where the agent will be editing backend code, infra, hooks, docs, or anything non-visual, even if the word "design" appears in the prompt.
 
 Input JSON:
-{json.dumps({
-    "prompt": payload["prompt"],
-    "cwd": payload["cwd"],
-    "coord": payload["coord"],
-    "path_hints": payload["path_hints"],
-    "catalog": payload["catalog"],
-}, indent=2)}
+{
+        json.dumps(
+            {
+                "prompt": payload["prompt"],
+                "cwd": payload["cwd"],
+                "coord": payload["coord"],
+                "path_hints": payload["path_hints"],
+                "catalog": payload["catalog"],
+            },
+            indent=2,
+        )
+    }
 
 Respond with JSON only:
 {{
@@ -561,11 +682,20 @@ def format_coord_requirement(
     if not valid_focus_command(command):
         command = fallback_focus_command(prompt, cwd)
 
-    peer_lines = [format_peer_line(peer) for peer in compact_peers(coord_state.get("active_peers") or [])]
+    peer_lines = [
+        format_peer_line(peer)
+        for peer in compact_peers(coord_state.get("active_peers") or [])
+    ]
     counts = coord_state.get("peer_counts") or {}
-    hidden = int(counts.get("dead", 0)) + int(counts.get("stale", 0)) + int(counts.get("stopped", 0))
+    hidden = (
+        int(counts.get("dead", 0))
+        + int(counts.get("stale", 0))
+        + int(counts.get("stopped", 0))
+    )
     if hidden:
-        peer_lines.append(f"- ({hidden} dead/stopped/stale sessions on the board, not shown)")
+        peer_lines.append(
+            f"- ({hidden} dead/stopped/stale sessions on the board, not shown)"
+        )
     peers = "\n".join(peer_lines) if peer_lines else "- active peer present"
 
     return (
@@ -581,16 +711,22 @@ def format_coord_requirement(
     )
 
 
-def coord_required_context(prompt: str, cwd: str | None, coord_state: dict, decision: dict | None) -> str | None:
+def coord_required_context(
+    prompt: str, cwd: str | None, coord_state: dict, decision: dict | None
+) -> str | None:
     starts_work = decision_starts_work(prompt, decision)
     coord = ai_coord_payload(decision)
-    ai_requested_block = bool(coord.get("block")) if isinstance(coord.get("block"), bool) else False
+    ai_requested_block = (
+        bool(coord.get("block")) if isinstance(coord.get("block"), bool) else False
+    )
     active_peers = coord_state.get("active_peers") or []
     focus_goal = coord_state.get("focus_goal") or ""
     blockers = blocking_interrupts(coord_state.get("interrupts") or [])
 
     if blockers and (starts_work or ai_requested_block):
-        summary = "; ".join(str(item.get("summary") or item.get("kind")) for item in blockers[:3])
+        summary = "; ".join(
+            str(item.get("summary") or item.get("kind")) for item in blockers[:3]
+        )
         return format_coord_requirement(
             prompt=prompt,
             cwd=cwd,
@@ -600,7 +736,10 @@ def coord_required_context(prompt: str, cwd: str | None, coord_state: dict, deci
         )
 
     if active_peers and not focus_goal and (starts_work or ai_requested_block):
-        reason = str(coord.get("reason") or "another active peer exists and this agent has no declared focus")
+        reason = str(
+            coord.get("reason")
+            or "another active peer exists and this agent has no declared focus"
+        )
         return format_coord_requirement(
             prompt=prompt,
             cwd=cwd,
@@ -612,7 +751,9 @@ def coord_required_context(prompt: str, cwd: str | None, coord_state: dict, deci
     return None
 
 
-def ai_tool_suggestion_context(decision: dict | None, registry: dict) -> tuple[str, list[str], list[str]]:
+def ai_tool_suggestion_context(
+    decision: dict | None, registry: dict
+) -> tuple[str, list[str], list[str]]:
     if not isinstance(decision, dict) or decision.get("emit_tools") is not True:
         return "", [], []
 
@@ -649,9 +790,7 @@ def ai_tool_suggestion_context(decision: dict | None, registry: dict) -> tuple[s
 
     return (
         "## agent-do Tool Suggestion\n\n"
-        "High-confidence agent-do path:\n"
-        + "\n".join(lines)
-        + "\n",
+        "High-confidence agent-do path:\n" + "\n".join(lines) + "\n",
         tools,
         commands,
     )
@@ -737,7 +876,9 @@ def resolve_coord_invocation() -> list[str] | None:
     breadcrumb = Path.home() / ".agent-do" / "install-path"
     if breadcrumb.exists():
         try:
-            candidates.append(Path(breadcrumb.read_text().strip()) / "tools" / "agent-coord")
+            candidates.append(
+                Path(breadcrumb.read_text().strip()) / "tools" / "agent-coord"
+            )
         except OSError:
             pass
     for candidate in candidates:
@@ -773,14 +914,24 @@ def load_coord_state(cwd: str | None, session_id: str | None = None) -> dict:
     # Codex uses precisely its command environment, including refusal of a
     # conflicting inherited override. A fork payload can name the root; using
     # it here would invent a second Coord actor beside its own shell.
-    hook_args = ["--from-hook"] if hook_runtime() != "codex" and isinstance(session_id, str) and session_id.strip() else []
+    hook_args = (
+        ["--from-hook"]
+        if hook_runtime() != "codex"
+        and isinstance(session_id, str)
+        and session_id.strip()
+        else []
+    )
     hook_input = json.dumps({"session_id": session_id}) if hook_args else None
 
     # Hard per-call budget: the hook itself gets 5s from Claude Code, and a
     # slow or wedged agent-do spawn must degrade to "no coord context", not
     # eat the whole hook (which discards ALL hook output).
     touch_rc, touch_out = run_bounded(
-        [*coord, "touch", *hook_args, "--json"], cwd=cwd, env=hook_env, timeout=2.0, stdin=hook_input
+        [*coord, "touch", *hook_args, "--json"],
+        cwd=cwd,
+        env=hook_env,
+        timeout=2.0,
+        stdin=hook_input,
     )
     if touch_rc != 0 or not touch_out.strip():
         return state
@@ -809,7 +960,9 @@ def load_coord_state(cwd: str | None, session_id: str | None = None) -> dict:
 def manna_lifecycle_command(prompt: str) -> str | None:
     """Only complete imperative requests, never mentions inside work orders."""
     text = prompt.strip().rstrip(".!").lower()
-    if re.fullmatch(r"(?:please )?(?:launch (?:the )?agents|dispatch (?:the )?wave)", text):
+    if re.fullmatch(
+        r"(?:please )?(?:launch (?:the )?agents|dispatch (?:the )?wave)", text
+    ):
         return "agent-do manna dispatch --ready"
     match = re.fullmatch(r"(?:please )?claim and build (mn-[0-9a-f]{6})", text)
     if match:
@@ -834,18 +987,34 @@ def main():
 
     registry = load_registry() if load_registry is not None else {"tools": {}}
     coord_state = load_coord_state(cwd, session_id)
-    ai_decision = ai_route_prompt(prompt, cwd=cwd, coord_state=coord_state, registry=registry)
+    ai_decision = ai_route_prompt(
+        prompt, cwd=cwd, coord_state=coord_state, registry=registry
+    )
     coord_required = coord_required_context(prompt, cwd, coord_state, ai_decision)
-    tool_context, tool_tools, tool_commands = ai_tool_suggestion_context(ai_decision, registry)
+    tool_context, tool_tools, tool_commands = ai_tool_suggestion_context(
+        ai_decision, registry
+    )
     lifecycle_command = manna_lifecycle_command(prompt)
     if lifecycle_command:
-        tool_context = "## Manna worker lifecycle\nUse `" + lifecycle_command + "`. Dispatch validates readiness and the sealed work order; reap refuses unfinished, dirty or unmerged workers.\n"
+        tool_context = (
+            "## Manna worker lifecycle\nUse `"
+            + lifecycle_command
+            + "`. Dispatch validates readiness and the sealed work order; reap refuses unfinished, dirty or unmerged workers.\n"
+        )
         tool_tools, tool_commands = ["manna"], [lifecycle_command]
-    context_retrieve, context_tools, context_commands = ai_context_retrieval_context(ai_decision)
+    context_retrieve, context_tools, context_commands = ai_context_retrieval_context(
+        ai_decision
+    )
     is_design = ai_is_design_work(ai_decision)
     needs_completion = needs_completion_check(prompt)
 
-    should_emit = bool(coord_required or tool_context or context_retrieve or is_design or needs_completion)
+    should_emit = bool(
+        coord_required
+        or tool_context
+        or context_retrieve
+        or is_design
+        or needs_completion
+    )
     if record_hook_decision is not None:
         try:
             decision_tools = []
@@ -859,7 +1028,7 @@ def main():
                 decision_tools.extend(context_tools)
                 decision_commands.extend(context_commands)
             if is_design:
-                decision_tools.extend(["browse"])
+                decision_tools.extend(["design", "browse"])
             record_hook_decision(
                 "UserPromptSubmit",
                 "prompt_router",
@@ -868,7 +1037,9 @@ def main():
                 cwd=cwd,
                 tools=list(dict.fromkeys(decision_tools)),
                 commands=decision_commands,
-                reason="context_emitted" if should_emit else "no_high_confidence_context",
+                reason="context_emitted"
+                if should_emit
+                else "no_high_confidence_context",
             )
         except Exception:
             pass
@@ -925,13 +1096,13 @@ def main():
                     pass
 
         if is_design:
-            context += "\n" + DESIGN_TOOLKIT_CONTEXT
+            context += "\n" + build_design_toolkit_context(cwd)
             if record_nudge_event is not None:
                 try:
                     record_nudge_event(
                         "prompt_design_toolkit",
                         "prompt_router",
-                        tools=["browse"],
+                        tools=["design", "browse"],
                         prompt=prompt[:240],
                         cwd=cwd,
                     )
@@ -956,7 +1127,7 @@ def main():
         output = {
             "hookSpecificOutput": {
                 "hookEventName": "UserPromptSubmit",
-                "additionalContext": context
+                "additionalContext": context,
             }
         }
         print(json.dumps(output))
@@ -964,6 +1135,7 @@ def main():
 
     # No matches — pass through
     sys.exit(0)
+
 
 if __name__ == "__main__":
     main()

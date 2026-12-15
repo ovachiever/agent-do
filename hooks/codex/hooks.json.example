@@ -1,5 +1,5 @@
 {
-  "_comment": "Codex hook registration template for agent-do. Merge with existing ~/.codex/hooks.json entries. Installed wrappers delegate to checked-in repo hooks; the now stamp, pulse recorder, and coordination doorbell share their Claude-side sources. The doorbell emits fixed context at UserPromptSubmit or requests one Stop continuation, guarded by stop_hook_active. It never carries ledger content or replaces notify. agent-do does not bundle auto-commit. Codex hook delivery shapes were verified against official documentation on 2026-09-22.",
+  "_comment": "Codex hook registration template for agent-do. Merge with existing ~/.codex/hooks.json entries. Installed wrappers delegate to checked-in repo hooks; the now stamp, pulse recorder, design check, design Stop gate, and coordination doorbell share their Claude-side sources. The doorbell emits fixed context at UserPromptSubmit or requests one Stop continuation, guarded by stop_hook_active. It never carries ledger content or replaces notify. agent-do does not bundle auto-commit. Codex hook delivery shapes were verified against official documentation on 2026-09-22.",
   "hooks": {
     "SessionStart": [
       {
@@ -95,6 +95,12 @@
           },
           {
             "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-design-check.py",
+            "timeout": 5,
+            "statusMessage": "Checking UI anti-slop and DESIGN.md tokens"
+          },
+          {
+            "type": "command",
             "command": "~/.codex/hooks/agent-do-pulse-record.sh",
             "timeout": 5,
             "statusMessage": "Recording session pulse"
@@ -110,6 +116,12 @@
             "command": "python3 ~/.codex/hooks/agent-do-coord-doorbell.py",
             "timeout": 5,
             "statusMessage": "Checking the coordination ledger bell"
+          },
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-design-stop-gate.py",
+            "timeout": 5,
+            "statusMessage": "Verifying post-edit design audit receipt"
           },
           {
             "type": "command",

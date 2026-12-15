@@ -9,12 +9,14 @@ not be followed because there was no app to open.
 
 The honest condition is: this agent actually edited a design-classified file.
 A PostToolUse hook knows exactly that — tool name and file path, per call —
-so it appends a line here, keyed by session. The Stop gate reads the ledger
-for its own session and consumes it, so the nag means "you changed this file
-THIS TURN and have not looked at it", and it says so once.
+so it appends a line here, keyed by session. The Stop gate peeks the ledger
+for its own session and consumes it once a post-edit design audit passes (or
+after firing its single continuation-guarded bounce), so the gate means "you
+changed this UI file THIS TURN and have not audited it", and never loops.
 
-Shared by hooks/claude/agent-do-touch-ledger.py (writer, both runtimes) and
-hooks/codex/stop-quality-gate.py (reader). Imports nothing from the repo.
+Shared across Claude Code, Codex, Cursor, and Antigravity hooks (`hooks/claude/`,
+`hooks/codex/`, `hooks/cursor/`, `hooks/antigravity/`) and `design_audit.py`.
+Imports nothing from the repo.
 """
 
 from __future__ import annotations
@@ -48,11 +50,27 @@ CWD_DIGEST_HEX_CHARS = 16
 
 # Tool names that edit a file and carry its path directly in tool_input.
 _PATH_TOOLS = {
-    "edit", "write", "multiedit", "notebookedit",
-    "str_replace_editor", "str_replace_based_edit_tool",
-    "create_file", "write_file", "edit_file", "write_to_file",
+    "edit",
+    "write",
+    "multiedit",
+    "notebookedit",
+    "str_replace_editor",
+    "str_replace_based_edit_tool",
+    "create_file",
+    "write_file",
+    "edit_file",
+    "write_to_file",
+    "afterfileedit",
 }
-_PATH_KEYS = ("file_path", "path", "notebook_path", "filename", "filePath", "target_file")
+_PATH_KEYS = (
+    "file_path",
+    "path",
+    "Path",
+    "notebook_path",
+    "filename",
+    "filePath",
+    "target_file",
+)
 
 # Codex edits through apply_patch; the patch text names its files.
 _PATCH_TOOLS = {"apply_patch", "applypatch", "apply-patch"}
@@ -62,9 +80,35 @@ _PATCH_MOVE_RE = re.compile(r"^\*\*\* Move to: (.+?)\s*$", re.M)
 # Shell writes: `> path`, `>> path`, `tee path`, `tee -a path`. Heuristic and
 # bounded — only redirect targets that look like files (an extension or a
 # slash) count, so `2>&1` and `> /dev/null` never do.
-_SHELL_TOOLS = {"bash", "shell", "exec", "run_terminal_cmd", "terminal", "execute_command", "local_shell"}
+_SHELL_TOOLS = {
+    "bash",
+    "shell",
+    "exec",
+    "run_terminal_cmd",
+    "terminal",
+    "execute_command",
+    "local_shell",
+    "run_command",
+}
 _REDIRECT_RE = re.compile(r"(?:>>?|\btee\b(?:\s+-a)?)\s*(['\"]?)([^\s'\"|;&<>]+)\1")
 _FILE_LIKE_RE = re.compile(r"(?:/|\.[A-Za-z0-9]{1,8}$)")
+
+_PAYLOAD_SESSION_FIELDS = (
+    "session_id",
+    "thread_id",
+    "conversation_id",
+    "conversationId",
+)
+
+_ENV_SESSION_VARS = (
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+    "CURSOR_SESSION_ID",
+    "CURSOR_TRACE_ID",
+    "AGENT_DO_COORD_SESSION",
+)
 
 
 def _sanitize(value: str) -> str:
@@ -72,19 +116,31 @@ def _sanitize(value: str) -> str:
     return cleaned[:KEY_MAX_CHARS] or "unknown"
 
 
+def _resolve_cwd(payload: dict) -> str:
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        return cwd.strip()
+    roots = payload.get("workspace_roots") or payload.get("workspacePaths")
+    if isinstance(roots, list) and roots:
+        first = roots[0]
+        if isinstance(first, str) and first.strip():
+            return first.strip()
+    return os.getcwd()
+
+
 def session_key(payload: dict) -> tuple[str, str]:
     """Return (key, scope). scope is 'session' when a real session id was
     found, 'cwd' when the key degraded to the working directory — both the
     writer and the reader degrade the same way, so they still agree."""
-    for field in ("session_id", "thread_id", "conversation_id"):
+    for field in _PAYLOAD_SESSION_FIELDS:
         value = payload.get(field)
         if isinstance(value, str) and value.strip():
-            return _sanitize(value), "session"
-    for env in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_DO_COORD_SESSION"):
+            return _sanitize(value.strip()), "session"
+    for env in _ENV_SESSION_VARS:
         value = os.environ.get(env)
         if value and value.strip():
-            return _sanitize(value), "session"
-    cwd = payload.get("cwd") or os.getcwd()
+            return _sanitize(value.strip()), "session"
+    cwd = _resolve_cwd(payload)
     digest = hashlib.sha1(str(cwd).encode("utf-8")).hexdigest()[:CWD_DIGEST_HEX_CHARS]
     return f"cwd-{digest}", "cwd"
 
@@ -97,7 +153,7 @@ def _as_text(tool_input) -> str:
     if isinstance(tool_input, str):
         return tool_input
     if isinstance(tool_input, dict):
-        for field in ("patch", "input", "content", "command", "cmd"):
+        for field in ("patch", "input", "content", "command", "cmd", "CommandLine"):
             value = tool_input.get(field)
             if isinstance(value, str):
                 return value
@@ -144,7 +200,10 @@ def _sweep_stale() -> None:
     try:
         now = time.time()
         for entry in LEDGER_DIR.iterdir():
-            if entry.suffix == ".jsonl" and now - entry.stat().st_mtime > SWEEP_AFTER_SECONDS:
+            if (
+                entry.suffix == ".jsonl"
+                and now - entry.stat().st_mtime > SWEEP_AFTER_SECONDS
+            ):
                 entry.unlink()
     except OSError:
         pass
@@ -156,11 +215,18 @@ def record(payload: dict, runtime: str = "") -> list[str]:
     tool_name = payload.get("tool_name") or payload.get("tool") or ""
     tool_input = payload.get("tool_input")
     if tool_input is None:
-        tool_input = payload.get("input") or payload.get("arguments") or {}
+        tool_input = payload.get("input") or payload.get("arguments")
+    # Cursor afterFileEdit payloads carry file_path at the top level with no tool_name.
+    if not tool_name and payload.get("hook_event_name") == "afterFileEdit":
+        tool_name = "afterFileEdit"
+        if tool_input is None:
+            tool_input = payload
+    if tool_input is None:
+        tool_input = {}
     raw_paths = extract_paths(tool_name, tool_input)
     if not raw_paths:
         return []
-    cwd = payload.get("cwd") or os.getcwd()
+    cwd = _resolve_cwd(payload)
     key, scope = session_key(payload)
     LEDGER_DIR.mkdir(parents=True, exist_ok=True)
     _sweep_stale()
@@ -168,22 +234,31 @@ def record(payload: dict, runtime: str = "") -> list[str]:
     recorded: list[str] = []
     with ledger_path(key).open("a", encoding="utf-8") as handle:
         for raw in raw_paths:
-            absolute = str(Path(cwd, os.path.expanduser(raw)).resolve()) if not os.path.isabs(raw) else str(Path(raw).resolve())
+            absolute = (
+                str(Path(cwd, os.path.expanduser(raw)).resolve())
+                if not os.path.isabs(raw)
+                else str(Path(raw).resolve())
+            )
             recorded.append(absolute)
-            handle.write(json.dumps({
-                "ts": stamp,
-                "runtime": runtime or os.environ.get("AGENT_DO_HOOK_RUNTIME", ""),
-                "tool": tool_name,
-                "path": absolute,
-                "cwd": str(cwd),
-                "scope": scope,
-            }) + "\n")
+            handle.write(
+                json.dumps(
+                    {
+                        "ts": stamp,
+                        "runtime": runtime
+                        or os.environ.get("AGENT_DO_HOOK_RUNTIME", ""),
+                        "tool": tool_name,
+                        "path": absolute,
+                        "cwd": str(cwd),
+                        "scope": scope,
+                    }
+                )
+                + "\n"
+            )
     return recorded
 
 
-def read_and_consume(key: str) -> list[dict]:
-    """Return every entry for the session, then truncate the ledger so the
-    next Stop only sees what was touched after this one."""
+def peek(key: str) -> list[dict]:
+    """Return every recorded entry for the session without truncating the ledger."""
     path = ledger_path(key)
     if not path.exists():
         return []
@@ -194,9 +269,24 @@ def read_and_consume(key: str) -> list[dict]:
             if not line:
                 continue
             try:
-                entries.append(json.loads(line))
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    entries.append(parsed)
             except json.JSONDecodeError:
                 continue
+    except OSError:
+        return entries
+    return entries
+
+
+def read_and_consume(key: str) -> list[dict]:
+    """Return every entry for the session, then truncate the ledger so the
+    next Stop only sees what was touched after this one."""
+    path = ledger_path(key)
+    if not path.exists():
+        return []
+    entries = peek(key)
+    try:
         path.write_text("", encoding="utf-8")
     except OSError:
         return entries
@@ -205,17 +295,41 @@ def read_and_consume(key: str) -> list[dict]:
 
 def hook_registered(runtime: str) -> bool:
     """Whether the touch-ledger hook is registered for this runtime — the
-    difference between 'no edits this turn' and 'nobody is writing ledgers'.
-    The reader must know which, because only the second justifies falling
-    back to worktree drift."""
-    candidates = {
-        "codex": [Path.home() / ".codex" / "hooks.json"],
-        "claude": [Path(os.environ.get("CLAUDE_SETTINGS_PATH", Path.home() / ".claude" / "settings.json"))],
-        "cursor": [Path.home() / ".cursor" / "hooks.json"],
-    }.get(runtime, [])
+    difference between 'no edits this turn' and 'nobody is writing ledgers'."""
+    antigravity_json = Path(
+        os.environ.get(
+            "AGENT_DO_ANTIGRAVITY_HOOKS_JSON",
+            Path.home() / ".gemini" / "config" / "hooks.json",
+        )
+    ).expanduser()
+    cursor_json = Path(
+        os.environ.get("CURSOR_HOOKS_JSON", Path.home() / ".cursor" / "hooks.json")
+    ).expanduser()
+    codex_json = Path(
+        os.environ.get("CODEX_HOOKS_JSON", Path.home() / ".codex" / "hooks.json")
+    ).expanduser()
+    claude_json = Path(
+        os.environ.get(
+            "CLAUDE_SETTINGS_PATH", Path.home() / ".claude" / "settings.json"
+        )
+    ).expanduser()
+
+    spec = {
+        "codex": ([codex_json], ("agent-do-touch-ledger",)),
+        "claude": ([claude_json], ("agent-do-touch-ledger",)),
+        "cursor": ([cursor_json], ("agent-do-touch-ledger",)),
+        "antigravity": (
+            [antigravity_json],
+            ("agent-do-antigravity-hook", "agent-do-touch-ledger"),
+        ),
+    }.get(runtime)
+    if not spec:
+        return False
+    candidates, markers = spec
     for candidate in candidates:
         try:
-            if "agent-do-touch-ledger" in candidate.read_text(encoding="utf-8"):
+            text = candidate.read_text(encoding="utf-8")
+            if any(marker in text for marker in markers):
                 return True
         except OSError:
             continue

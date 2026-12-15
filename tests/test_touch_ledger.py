@@ -1,6 +1,6 @@
-"""The touch ledger and the Stop gate's use of it.
+"""The touch ledger and the Stop gate's use of it across Claude, Codex, Cursor, and Antigravity.
 
-The contract under test: a Stop-time UI advisory may fire only when THIS
+The contract under test: a Stop-time UI gate may fire only when THIS
 agent's edit tools touched a design-classified file this turn — never because
 the worktree drifted (another lane, a dropped-in document, untracked files).
 """
@@ -32,7 +32,15 @@ def _load(name: str, path: Path):
 @pytest.fixture
 def ledger(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_DO_HOME", str(tmp_path / "home"))
-    for env in ("CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "AGENT_DO_COORD_SESSION"):
+    for env in (
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        "CURSOR_SESSION_ID",
+        "CURSOR_TRACE_ID",
+        "AGENT_DO_COORD_SESSION",
+    ):
         monkeypatch.delenv(env, raising=False)
     sys.modules.pop("touch_ledger", None)
     return _load("touch_ledger", LIB / "touch_ledger.py")
@@ -111,6 +119,16 @@ def test_session_key_degrades_identically_without_ids(ledger, tmp_path):
 
 def test_hook_script_writes_ledger_end_to_end(ledger, tmp_path):
     env = dict(os.environ, AGENT_DO_HOME=str(tmp_path / "home"))
+    for var in (
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        "CURSOR_SESSION_ID",
+        "CURSOR_TRACE_ID",
+        "AGENT_DO_COORD_SESSION",
+    ):
+        env.pop(var, None)
     payload = {
         "session_id": "sess-E",
         "cwd": str(tmp_path),
@@ -130,3 +148,97 @@ def test_hook_script_writes_ledger_end_to_end(ledger, tmp_path):
     assert [e["path"] for e in entries] == [
         str((tmp_path / "docs/guide.html").resolve())
     ]
+
+
+def test_peek_is_non_destructive_until_consumed(ledger, tmp_path):
+    payload = {
+        "session_id": "sess-peek",
+        "cwd": str(tmp_path),
+        "tool_name": "Write",
+        "tool_input": {"file_path": "src/Card.tsx", "content": "<div/>"},
+    }
+    expected = [str((tmp_path / "src/Card.tsx").resolve())]
+    assert ledger.record(payload) == expected
+
+    first_peek = ledger.peek("sess-peek")
+    second_peek = ledger.peek("sess-peek")
+    assert [e["path"] for e in first_peek] == expected
+    assert first_peek == second_peek
+
+    consumed = ledger.read_and_consume("sess-peek")
+    assert [e["path"] for e in consumed] == expected
+    assert ledger.peek("sess-peek") == []
+
+
+def test_antigravity_and_cursor_session_keys(ledger, tmp_path, monkeypatch):
+    assert ledger.session_key({"conversationId": "agy-conv-99"}) == (
+        "agy-conv-99",
+        "session",
+    )
+    assert ledger.session_key({"conversation_id": "cursor-conv-42"}) == (
+        "cursor-conv-42",
+        "session",
+    )
+
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "agy-env-1")
+    assert ledger.session_key({"cwd": str(tmp_path)}) == ("agy-env-1", "session")
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+
+    monkeypatch.setenv("ANTIGRAVITY_ROOT_CONVERSATION_ID", "agy-root-2")
+    assert ledger.session_key({"cwd": str(tmp_path)}) == ("agy-root-2", "session")
+    monkeypatch.delenv("ANTIGRAVITY_ROOT_CONVERSATION_ID")
+
+    monkeypatch.setenv("CURSOR_SESSION_ID", "cursor-sess-3")
+    assert ledger.session_key({"cwd": str(tmp_path)}) == ("cursor-sess-3", "session")
+    monkeypatch.delenv("CURSOR_SESSION_ID")
+
+    # Cursor workspace_roots fallback matches direct cwd degradation
+    assert ledger.session_key(
+        {"workspace_roots": [str(tmp_path)]}
+    ) == ledger.session_key({"cwd": str(tmp_path)})
+
+
+def test_cursor_after_file_edit_payload_records_top_level_path(ledger, tmp_path):
+    payload = {
+        "hook_event_name": "afterFileEdit",
+        "conversation_id": "cursor-after-edit",
+        "workspace_roots": [str(tmp_path)],
+        "file_path": "src/components/Banner.tsx",
+    }
+    recorded = ledger.record(payload, runtime="cursor")
+    assert recorded == [str((tmp_path / "src/components/Banner.tsx").resolve())]
+    entries = ledger.peek("cursor-after-edit")
+    assert len(entries) == 1
+    assert entries[0]["runtime"] == "cursor"
+    assert entries[0]["tool"] == "afterFileEdit"
+
+
+def test_hook_registered_supports_all_four_runtimes(ledger, tmp_path, monkeypatch):
+    agy_hooks = tmp_path / "gemini-hooks.json"
+    cursor_hooks = tmp_path / "cursor-hooks.json"
+    codex_hooks = tmp_path / "codex-hooks.json"
+    claude_settings = tmp_path / "claude-settings.json"
+
+    monkeypatch.setenv("AGENT_DO_ANTIGRAVITY_HOOKS_JSON", str(agy_hooks))
+    monkeypatch.setenv("CURSOR_HOOKS_JSON", str(cursor_hooks))
+    monkeypatch.setenv("CODEX_HOOKS_JSON", str(codex_hooks))
+    monkeypatch.setenv("CLAUDE_SETTINGS_PATH", str(claude_settings))
+
+    for rt in ("antigravity", "cursor", "codex", "claude"):
+        assert ledger.hook_registered(rt) is False
+
+    agy_hooks.write_text(
+        '{"agent-do":{"PostToolUse":[{"command":"agent-do-antigravity-hook.py PostToolUse"}]}}'
+    )
+    cursor_hooks.write_text(
+        '{"hooks":{"afterFileEdit":[{"command":"python3 ./hooks/agent-do-touch-ledger.py"}]}}'
+    )
+    codex_hooks.write_text(
+        '{"hooks":{"PostToolUse":[{"hooks":[{"command":"python3 ~/.codex/hooks/agent-do-touch-ledger.py"}]}]}}'
+    )
+    claude_settings.write_text(
+        '{"hooks":{"PostToolUse":[{"hooks":[{"command":"~/.claude/hooks/agent-do-touch-ledger.py"}]}]}}'
+    )
+
+    for rt in ("antigravity", "cursor", "codex", "claude"):
+        assert ledger.hook_registered(rt) is True

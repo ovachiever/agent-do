@@ -215,6 +215,8 @@ def is_frontend_project(cwd: str | None) -> bool:
     if not cwd:
         return False
     root = Path(cwd)
+    if (root / "DESIGN.md").is_file():
+        return True
     package = root / "package.json"
     frontend_tokens = (
         "react",
@@ -592,13 +594,12 @@ def frontend_context(cwd: str | None) -> str:
     if not is_frontend_project(cwd):
         return ""
     return (
-        "## Frontend Project Detected\n\n"
-        "For visual/UI work, use screenshots as visual truth and `agent-do dpt` for scoring:\n"
-        "- `agent-do browse open <dev-url>`\n"
-        "- `agent-do browse screenshot /tmp/before.png`\n"
-        "- after edits: `agent-do browse reload && agent-do browse screenshot /tmp/after.png`\n"
-        "- `agent-do dpt score /tmp/after.png`\n\n"
-        "Use Codex UI skills when applicable, especially `building-ui` and `layout-rhythm-repair`.\n"
+        "## Frontend Project Detected — Design Invariant Engine Active\n\n"
+        "For visual/UI work, follow the stateless `agent-do design` v2 contract:\n"
+        "- Lock root `DESIGN.md` tokens, human archetype, variable font pairing, and real copy first: `agent-do design init` (or `agent-do design init --explore 3` for live `/proto-1..3` routes, then `--lock <1..3>`)\n"
+        "- Craft floor: 1px `var(--color-rule)` hairlines & 12-col/70-30 grids (cards for interactive controls only); `150-220ms` specific-property transitions (zero `transition-all` or scroll-fade spam)\n"
+        '- Composable visuals: `agent-do design asset svg|layers|photo "<query>" --out <dir>` (never `placehold.co` or gray placeholder boxes)\n'
+        "- Mandatory Stop gate: run `agent-do design audit <localhost-url>` across `375/768/1440` and fix every `file:line` defect until `exit 0`\n"
     )
 
 

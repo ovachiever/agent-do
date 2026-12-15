@@ -699,8 +699,12 @@ fi
 IS_FRONTEND=false
 
 if [ -n "$CWD" ]; then
+    if [ -f "$CWD/DESIGN.md" ]; then
+        IS_FRONTEND=true
+    fi
+
     # Check root package.json for frontend frameworks
-    if [ -f "$CWD/package.json" ]; then
+    if [ "$IS_FRONTEND" = false ] && [ -f "$CWD/package.json" ]; then
         if grep -qE '"(react|next|vue|nuxt|svelte|astro|angular|remix|gatsby|solid-js)"' "$CWD/package.json" 2>/dev/null; then
             IS_FRONTEND=true
         fi
@@ -741,33 +745,14 @@ if [ "$IS_FRONTEND" = true ]; then
 
 ---
 
-## FRONTEND PROJECT DETECTED — Design Toolkit Active
+## FRONTEND PROJECT DETECTED — Design Invariant Engine Active
 
-This is a frontend project. When doing ANY visual/UI work, you MUST:
+When doing ANY visual/UI work in this repository, follow the 4-verb design contract:
 
-### 1. Load Design Skills
-Read and apply these skills for all UI work:
-- \`~/.claude/skills/artful-ux/SKILL.md\` — layout, hierarchy, interaction, spacing, anti-patterns
-- \`~/.claude/skills/artful-colors/SKILL.md\` — color perception, palette, cultural context
-- \`~/.claude/skills/artful-typography/SKILL.md\` — typeface selection, hierarchy, responsive type
-
-### 2. Use Browser Verification (MANDATORY)
-Never edit UI code without visual verification:
-\`\`\`
-agent-do browse open <dev-url>
-agent-do browse screenshot /tmp/before.png   # visual truth — view with Read tool
-agent-do browse snapshot -i                  # structural inventory
-\`\`\`
-
-Workflow: baseline screenshot → code → reload → screenshot → Quick-5 → fix → confirm.
-
-### 3. Score with DPT
-After visual changes, score the result:
-\`\`\`
-agent-do dpt score /tmp/after.png            # 0-100 with per-layer breakdown
-\`\`\`
-
-Screenshots for evaluation. Snapshots for inventory. Both, in that order."
+1. **Lock Root \`DESIGN.md\` First:** Run \`agent-do design init\` (or \`agent-do design init --explore 3\` to deal 3 orthogonal human visual archetypes for net-new screens) to lock OKLCH/CSS tokens, variable font pairings (\`clamp()\` + \`opsz\`), and real domain copy before writing UI.
+2. **Live Routes & Structural Craft:** For coarse-to-fine exploration, build real \`/proto-1\`, \`/proto-2\`, \`/proto-3\` routes in the live app and promote the winner with \`agent-do design init --lock <1..3>\` (deleting the 2 losers). Use \`1px\` \`var(--color-rule)\` hairlines and asymmetric/12-col grids (cards for interactive controls only) and crisp \`150-220ms\` specific-property transitions (never \`transition-all\` or scroll-fade spam).
+3. **Composable Assets:** Generate token-bound layered SVGs, RGBA depth-decomposed plates, or credited Wikimedia photography via \`agent-do design asset svg|layers|photo\` — never \`placehold.co\` or gray wireframe boxes.
+4. **Mandatory 375/768/1440 Audit Gate:** Before ending any UI edit turn, run \`agent-do design audit <localhost-url>\` (with \`--routes /proto-1,/proto-2,/proto-3\` during exploration) and resolve every reported \`file:line\` defect until \`exit 0\`."
 fi
 
 # --- Auto-init .zpc store-only in git worktrees (no SessionStart ZPC injection) ---

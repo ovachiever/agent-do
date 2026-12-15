@@ -20,6 +20,22 @@
         "command": "python3 ./hooks/agent-do-pretooluse-check.py",
         "timeout": 10
       }
+    ],
+    "afterFileEdit": [
+      {
+        "command": "python3 ./hooks/agent-do-touch-ledger.py",
+        "timeout": 5
+      },
+      {
+        "command": "python3 ./hooks/agent-do-design-check.py",
+        "timeout": 5
+      }
+    ],
+    "stop": [
+      {
+        "command": "python3 ./hooks/agent-do-design-stop-gate.py",
+        "timeout": 5
+      }
     ]
   }
 }

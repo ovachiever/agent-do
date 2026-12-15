@@ -12,10 +12,8 @@ import hashlib
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 RUNTIME = "antigravity"
@@ -31,9 +29,15 @@ PROMPT_HOOKS = (
     ("agent-do-zpc-trigger.py", 10),
 )
 COMMAND_HOOKS = (("agent-do-pretooluse-check.py", 5), ("agent-do-zpc-trigger.py", 5))
-EDIT_HOOKS = (("agent-do-touch-ledger.py", 5),)
+EDIT_HOOKS = (
+    ("agent-do-touch-ledger.py", 5),
+    ("agent-do-design-check.py", 5),
+)
 FILE_HOOKS = (("agent-do-zpc-trigger.py", 5),)
-STOP_HOOKS = (("agent-do-coord-doorbell.py", 5),)
+STOP_HOOKS = (
+    ("agent-do-coord-doorbell.py", 5),
+    ("agent-do-design-stop-gate.py", 5),
+)
 
 # Antigravity tools and the Claude tool names agent-do's hooks know them by.
 COMMAND_TOOL = "run_command"
@@ -426,13 +430,24 @@ def verify_pane(env: dict[str, str], hook_pid: int) -> tuple[Pane | None, str]:
 
 
 def uses_project_coord(cwd: Path) -> bool:
-    return any((directory / name).exists() for directory in (cwd, *cwd.parents) for name in (".manna", ".coord"))
+    return any(
+        (directory / name).exists()
+        for directory in (cwd, *cwd.parents)
+        for name in (".manna", ".coord")
+    )
 
 
 def wake_context(root: Path, cwd: Path, env: dict[str, str]) -> str:
     try:
-        result = subprocess.run([str(root / "tools/agent-coord"), "touch", "--json"], cwd=cwd, env=env,
-                                capture_output=True, text=True, timeout=4, check=False)
+        result = subprocess.run(
+            [str(root / "tools/agent-coord"), "touch", "--json"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
         if result.returncode == 0:
             guidance = json.loads(result.stdout).get("watch_guidance")
             return guidance if isinstance(guidance, str) else ""
@@ -491,12 +506,26 @@ def run(
 
     if event == "PreToolUse":
         if tool_name in ("read_file", "edit_file", "write_file"):
-            path = arguments.get("Path") or arguments.get("path") or arguments.get("file_path") or ""
-            claude = dict(base, hook_event_name="PreToolUse",
-                          tool_name={"read_file": "Read", "edit_file": "Edit", "write_file": "Write"}[tool_name],
-                          tool_input={"file_path": path})
-            contexts = [context_of(run_script(root, name, seconds, claude, cwd, env))
-                        for name, seconds in FILE_HOOKS]
+            path = (
+                arguments.get("Path")
+                or arguments.get("path")
+                or arguments.get("file_path")
+                or ""
+            )
+            claude = dict(
+                base,
+                hook_event_name="PreToolUse",
+                tool_name={
+                    "read_file": "Read",
+                    "edit_file": "Edit",
+                    "write_file": "Write",
+                }[tool_name],
+                tool_input={"file_path": path},
+            )
+            contexts = [
+                context_of(run_script(root, name, seconds, claude, cwd, env))
+                for name, seconds in FILE_HOOKS
+            ]
             reason = "\n\n".join(c for c in contexts if c)
             return {"decision": "allow", "reason": reason} if reason else None
         if tool_name != COMMAND_TOOL:
@@ -548,8 +577,11 @@ def run(
                     tool_name=EDIT_TOOLS[tool_name],
                     tool_input={"file_path": path.strip()},
                 )
-                for name, seconds in EDIT_HOOKS:
-                    run_script(root, name, seconds, claude, cwd, env)
+                contexts = [
+                    context_of(run_script(root, name, seconds, claude, cwd, env))
+                    for name, seconds in EDIT_HOOKS
+                ]
+                return inject(contexts) or None
         return None
 
     if event == "Stop":
@@ -577,7 +609,7 @@ def run(
         ):
             claude = dict(base, hook_event_name="Stop", stop_hook_active=False)
             for (name, seconds), why_continue in zip(
-                STOP_HOOKS, ("coord-continuation",)
+                STOP_HOOKS, ("coord-continuation", "design-audit-gate")
             ):
                 answer = run_script(root, name, seconds, claude, cwd, env)
                 message = context_of(answer)
