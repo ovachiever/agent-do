@@ -8,7 +8,7 @@ including the original path for a rollback.
 
 This command owns Git and ZPC only. Before applying a real move, prepare the
 exact mapping and obtain approval for that batch. Check current owners, Coord
-focus and claims, live process directories, Holy launch/restore references,
+focus and claims, live process directories, host-adapter launch/restore references,
 Managed Integration records, incoming dependency links and build metadata.
 Missing presence, a finished ticket, and old timestamps do not prove idleness.
 References owned by another product must be reconciled through that product's
@@ -69,7 +69,7 @@ to an earlier commit. Restore each external owning reference through its API
 and verify it. Keep both receipts and the source-to-destination map so older
 reports remain readable. Neither branches nor useful data are deleted.
 
-A `verified` command receipt attests Git, contents and ZPC, not Holy restore or
+A `verified` command receipt attests Git, contents and ZPC, not external host restore or
 application usability. Close the campaign only after the approved batch's
 required owning-reference and live/visual acceptance passes, or after the user
 explicitly accepts named deferred exceptions.
@@ -82,6 +82,6 @@ python3 tests/test_worktree_binding.py
 ```
 
 These execute disposable Git fixtures with isolated agent-do homes. They do not
-launch installed applications, restore real sessions, or mutate live Holy
+launch installed applications, restore real sessions, or mutate live host-adapter
 stores. The canonical root runner includes both suites. Native `xcodebuild`
 tests are not involved in this Python/Bash command.

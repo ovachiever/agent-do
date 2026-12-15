@@ -1,29 +1,29 @@
 tools:
   design:
-    description: Stateless design invariant engine — root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, live Shadow-DOM canvas HUD, and 3-pass rendered DOM physics + spatial vision audit
+    description: 'Stateless design invariant engine: root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, Shadow-DOM live canvas HUD, and 3-pass rendered DOM physics + spatial vision audit'
     capabilities:
-    - scaffold and lint Stitch-superset DESIGN.md contracts, compile CSS variables and Tailwind @theme tokens, and deal orthogonal human archetypes across live /proto-1..3 routes
+    - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal orthogonal design archetypes across live /proto-1..3 routes
     - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
-    - inject a zero-MCP closed Shadow-DOM HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
-    - run sub-100ms offline AST anti-slop checks (--fast) and 375/768/1440 rendered DOM line-box physics joined with unanchored spatial vision critique
+    - inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
+    - run sub-100ms offline AST template-cliche checks (--fast) and 375/768/1440 rendered DOM line-box physics joined with unanchored spatial vision critique
     commands:
       init: 'init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetype <slug>] [--lint] [--dir <path>] [--json]'
       asset: 'asset <svg|layers|photo> <query> [--out <dir>] [--design <path>] [--aspect <ratio>] [--plates <n>] [--pure-vector] [--from <dir>] [--json]'
       canvas: 'canvas <url> [--watch] [--cdp <port>] [--session <name>] [--design <path>] [--json]'
       audit: 'audit [<url>] [--fast <files...>] [--routes <csv>] [--bolder <selector>] [--design <path>] [--viewports <csv>] [--no-vision] [--json]'
     examples:
-    - intent: deal 3 orthogonal human design archetypes for live prototype routes and scaffold DESIGN.md
+    - intent: deal 3 orthogonal design archetypes for live prototype routes and scaffold DESIGN.md
       command: agent-design init --explore 3 --json
     - intent: generate RGBA depth-decomposed plates for a hero stage
       command: agent-design asset layers "architectural travertine studio" --out public/assets/hero --plates 3 --json
-    - intent: open the live Shadow-DOM design HUD with source-mapped forensic annotations
+    - intent: open the Shadow-DOM live canvas HUD with source-mapped forensic annotations
       command: agent-design canvas http://localhost:3000 --watch
-    - intent: audit a live app across mobile, tablet, and desktop viewports for DOM physics, slop, and spatial layout defects
+    - intent: audit a live app across mobile, tablet, and desktop viewports for DOM physics, template cliches, and spatial layout defects
       command: agent-design audit http://localhost:3000 --json
     routing:
-      discover_keywords: [design, ui, frontend, prototype, archetype, tokens, svg, layers, canvas, audit, orphan, clipped, typography, layout, anti-slop]
+      discover_keywords: [design, ui, frontend, prototype, archetype, tokens, svg, layers, canvas, audit, orphan, clipped, typography, layout, design-lint]
       prompt_patterns:
-      - '\b(design (init|asset|canvas|audit)|DESIGN\.md|clipped captions|anti.slop audit)\b'
+      - '\b(design (init|asset|canvas|audit)|DESIGN\.md|clipped captions|design audit)\b'
       recommended_entrypoints:
       - agent-do design init
       - agent-do design audit
@@ -33,7 +33,7 @@ tools:
       optional: [GOOGLE_API_KEY, OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENROUTER_API_KEY]
       features:
         GOOGLE_API_KEY:
-          unlocks: Layered SVG generation, RGBA depth plate decomposition (gemini-nano-banana-3), and multimodal spatial vision audit (gemini-4-neon)
+          unlocks: Layered SVG generation, RGBA depth plate decomposition (media role), and multimodal spatial vision audit (vision role)
           required_for: [asset]
           recommended: true
           setup: agent-do creds store GOOGLE_API_KEY --stdin
@@ -44,7 +44,7 @@ tools:
           unlocks: Fallback multimodal vision critique during live design audit
           setup: agent-do creds store ANTHROPIC_API_KEY --stdin
         OPENROUTER_API_KEY:
-          unlocks: OpenRouter model routing for asset and vision critique fallbacks
+          unlocks: OpenRouter model routing for spatial vision critique fallbacks
           setup: agent-do creds store OPENROUTER_API_KEY --stdin
     concurrency: mixed
     contracts:
@@ -54,7 +54,7 @@ tools:
       verify: [init, asset, audit]
       save: [init, asset, audit]
       attributes:
-        init: [composite, polymorphic]
+        init: [composite, polymorphic, destructive]
         asset: [composite, long_running]
         canvas: [composite, long_running]
         audit: [composite, own_state]
@@ -100,9 +100,9 @@ tools:
       interact:
       - guard install
   brief:
-    description: Estate briefing engine — joins GitHub PRs, the manna board, live coord sessions,
+    description: 'Estate briefing engine: joins GitHub PRs, the manna board, live coord sessions,
       and git into ranked threads, a delta since last look, one-tap suggestions carried as data,
-      and a receipts-grounded paragraph
+      and a receipts-grounded paragraph'
     capabilities:
     - join gh inbox rows to manna items to live coord sessions to last commits to claim state
     - rank threads with reasons that explain every score (heuristic today, learned as the behavior journal fills)
@@ -110,25 +110,25 @@ tools:
     - carry manna reconcile desyncs as one-tap suggestions whose commands are data, never executed
     - speak a paragraph grounded in receipts (model voice when configured; deterministic fallback, annotated)
     - answer estate questions with a receipt id on every claim
-    - versioned full-shape JSON contract for the Holy panel; consumers fail closed on drift
+    - versioned full-shape JSON contract for composite workspace panels; consumers fail closed on drift
     - pin, snooze (until a timestamp or until the thread changes), record observed behavior
-    - honest degradation — a failed source is an annotation, never a guess and never silence
+    - 'honest degradation: a failed source is an annotation, never a guess and never silence'
     commands:
       now: Human-readable estate brief; model voice when configured, deterministic sentence annotated otherwise
-      threads: Joined thread objects — gh PR ↔ manna item ↔ live session ↔ last commit ↔ claim state
+      threads: 'Joined thread objects: gh PR ↔ manna item ↔ live session ↔ last commit ↔ claim state'
       ask: Answer a question over the estate (sessions, git log, board, zpc); every claim carries a receipt id
-      holy: Full composite contract JSON for the Holy panel — versioned, full shape, honest degradations
+      holy: Composite workspace panel contract JSON
       pin: Pin a thread (rank boost, survives restarts)
       unpin: Remove a pin
       snooze: Snooze a thread until a timestamp or until it changes (refuses an unbounded snooze)
       unsnooze: Clear a snooze
-      observe: Record observed behavior on a thread (acted|ignored|snoozed|pinned|opened) — feeds the ranker
+      observe: Record observed behavior on a thread (acted|ignored|snoozed|pinned|opened); feeds the ranker
       state: Show the read-state store and journal size
     examples:
     - intent: what needs me right now
       command: agent-brief now
-    - intent: full contract for the Holy panel
-      command: agent-brief holy --focused-repo ~/Custom-Coding/holy-ghostty --since 2026-08-11T14:00:00Z
+    - intent: full composite workspace panel contract
+      command: agent-brief holy --focused-repo ~/workspace/app --since 2026-08-11T14:00:00Z
     - intent: joined threads as data
       command: agent-brief threads --json
     - intent: ask the estate a question
@@ -206,7 +206,7 @@ tools:
         - polymorphic
     concurrency: mixed
   context:
-    description: Knowledge library — fetch, index, and serve external reference docs. Complementary to zpc (experience journal).
+    description: 'Knowledge library: fetch, index, and serve external reference docs. Complementary to zpc (experience journal).'
     capabilities:
     - fetch documentation from markdown/text URLs, HTML pages/sites, llms.txt, or GitHub repos
     - search across all indexed content with FTS5 BM25 + trust-tier ranking
@@ -651,8 +651,8 @@ tools:
       - new
     concurrency: mixed
   zpc:
-    description: Experience journal — structured lessons, decisions, patterns per project. Complementary to context (knowledge
-      library).
+    description: 'Experience journal: structured lessons, decisions, patterns per project. Complementary to context (knowledge
+      library).'
     capabilities:
     - capture structured lessons (context/problem/solution/takeaway)
     - log architectural decisions with options, rationale, confidence
@@ -821,8 +821,8 @@ tools:
         ref: min(<provider>.<model>.max_tokens) over every record in models.yaml
         why: >-
           How much memory one blob may carry. `max_tokens` is the authority's
-          published size of ONE DELIVERY — the most text a model may hand over
-          in a single response — and a memory blob is one delivery of text into
+          published size of ONE DELIVERY (the most text a model may hand over
+          in a single response), and a memory blob is one delivery of text into
           a session, so it gets one delivery's worth. The minimum over every
           record is taken because a session-start hook cannot know which model
           it is feeding, and a bound that holds only on the roomiest model is
@@ -2982,8 +2982,8 @@ tools:
       - deploy
     concurrency: mixed
   gcp:
-    description: Google Cloud Platform management — REST API for projects, APIs, secrets, service accounts + Console automation
-      for OAuth credentials
+    description: 'Google Cloud Platform management: REST API for projects, APIs, secrets, service accounts + Console automation
+      for OAuth credentials'
     capabilities:
     - authenticate via service account key, access token, or gcloud CLI
     - list and inspect GCP projects
@@ -3073,7 +3073,7 @@ tools:
         - long_running
     concurrency: mixed
   cloudflare:
-    description: Cloudflare account management — zones, analytics (GraphQL), DNS, Workers, Pages, R2, security events
+    description: 'Cloudflare account management: zones, analytics (GraphQL), DNS, Workers, Pages, R2, security events'
     capabilities:
     - list and inspect zones (domains)
     - visitor analytics via GraphQL (uniques, page views, countries, top pages)
@@ -3106,17 +3106,17 @@ tools:
       snapshot: Full account state as JSON
     examples:
     - intent: who visited my site today
-      command: agent-cloudflare visitors oracle.example
+      command: agent-cloudflare visitors example.com
     - intent: what pages get the most traffic
-      command: agent-cloudflare top-pages oracle.example --since 7d
+      command: agent-cloudflare top-pages example.com --since 7d
     - intent: show DNS records
-      command: agent-cloudflare dns oracle.example
+      command: agent-cloudflare dns example.com
     - intent: list my cloudflare zones
       command: agent-cloudflare zones
     - intent: any security threats
-      command: agent-cloudflare threats oracle.example --since 7d
+      command: agent-cloudflare threats example.com --since 7d
     - intent: add a DNS record
-      command: agent-cloudflare dns-add oracle.example CNAME www target.example.com
+      command: agent-cloudflare dns-add example.com CNAME www target.example.com
     - intent: cloudflare account overview
       command: agent-cloudflare snapshot
     credentials:
@@ -3151,8 +3151,8 @@ tools:
         - destructive
     concurrency: mixed
   clerk:
-    description: Clerk authentication platform — users, organizations, sessions, OAuth apps, enterprise SSO, JWT templates,
-      roles
+    description: 'Clerk authentication platform: users, organizations, sessions, OAuth apps, enterprise SSO, JWT templates,
+      roles'
     capabilities:
     - user CRUD with ban/lock/unlock lifecycle
     - organization CRUD with memberships, invitations, and roles
@@ -3181,7 +3181,7 @@ tools:
     - intent: list Clerk users
       command: agent-clerk users
     - intent: search for a user
-      command: agent-clerk users --query "erik"
+      command: agent-clerk users --query "alex"
     - intent: list organizations
       command: agent-clerk orgs
     - intent: add member to organization
@@ -3212,7 +3212,7 @@ tools:
       - oauth-app-create
     concurrency: mixed
   coderabbit:
-    description: Local AI diff review via CodeRabbit CLI — review uncommitted changes, staged diffs, or branch diffs before opening a PR
+    description: 'Local AI diff review via CodeRabbit CLI: review uncommitted changes, staged diffs, or branch diffs before opening a PR'
     capabilities:
     - review tracked local changes against a base branch, with optional committed, uncommitted, or untracked scopes
     - replay findings from the most recent local review without an API call
@@ -3321,8 +3321,8 @@ tools:
     commands:
       whoami: Show authenticated GitHub user
       repos: List or sync accessible repositories
-      inbox: Show actionable PR work across repositories — maintainer-role and declared-portfolio sweeps of open third-party PRs plus review-request ceremony (--ceremony-only skips the sweeps)
-      portfolio: Manage the declared portfolio of swept repos — add/remove owner/repo or owner/* patterns, list current declarations
+      inbox: 'Show actionable PR work across repositories: maintainer-role and declared-portfolio sweeps of open third-party PRs plus review-request ceremony (--ceremony-only skips the sweeps)'
+      portfolio: 'Manage the declared portfolio of swept repos: add/remove owner/repo or owner/* patterns, list current declarations'
       awaiting: Show open PRs likely awaiting your review by broad review heuristics
       prs: Search pull requests
       pr: Show PR details
@@ -3337,7 +3337,7 @@ tools:
       diff: Show PR diff
       threads: Show unresolved PR review threads
       checks: Show PR checks
-      review: Summarize a PR for review — state, checks, risk tier, and the review doctrine
+      review: 'Summarize a PR for review: state, checks, risk tier, and the review doctrine'
       audit: Audit a PR for review risks and generate request-changes-ready reply text
       doctrine: Print the PR review doctrine
       approve: Approve a PR
@@ -3364,10 +3364,10 @@ tools:
       command: agent-gh pr create --title "Fix export" --base main --body-file pr.md --declare --dry-run --json
     - intent: show GitHub pull requests that need me
       command: agent-gh inbox
-    - intent: show PRs awaiting my review in VID repos
-      command: agent-gh awaiting --owner Acme-Intelligence-Division --author christyrrell
+    - intent: show PRs awaiting my review in org repos
+      command: agent-gh awaiting --owner acme-cloud --author jordan-acme
     - intent: deeply review PRs awaiting my review and draft replies
-      command: agent-gh awaiting --owner Acme-Intelligence-Division --author christyrrell --audit --replies --probe-deploys
+      command: agent-gh awaiting --owner acme-cloud --author jordan-acme --audit --replies --probe-deploys
     - intent: list open PRs across my repos
       command: agent-gh prs --state open
     - intent: audit a pull request and generate a request-changes reply
@@ -3651,7 +3651,7 @@ tools:
     commands:
       convert: Convert format
       trim: Trim audio
-      transcribe: Transcribe audio (local file, local Whisper only — for URL/API/batch use agent-transcribe)
+      transcribe: Transcribe audio (local file, local Whisper only; for URL/API/batch use agent-transcribe)
     examples:
     - intent: transcribe recording.mp3
       command: agent-audio transcribe recording.mp3
@@ -3878,7 +3878,7 @@ tools:
     - intent: check every declared cap against the ceiling it cites
       command: agent-harness bounds drift
     - intent: find hardcoded token and row limits in a project
-      command: agent-harness bounds scan ~/Custom-Coding/some-project
+      command: agent-harness bounds scan ~/workspace/app
     routing:
       discover_keywords:
       - harness
@@ -4061,7 +4061,7 @@ tools:
       - eject
     concurrency: mixed
   handbrake:
-    description: Convert ripped video (MKV) to Plex-ready MP4 via HandBrakeCLI — probe a file's titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs
+    description: 'Transcode production video (MOV/MKV) to MP4 via HandBrakeCLI: probe a file''s titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs'
     capabilities:
     - list available HandBrake encode presets by category
     - probe a video file's titles, duration, resolution, and audio/subtitle streams
@@ -4081,20 +4081,20 @@ tools:
     examples:
     - intent: list handbrake presets
       command: agent-handbrake presets
-    - intent: probe a ripped mkv's streams
-      command: agent-handbrake scan ~/rips/title_t00.mkv --json
-    - intent: convert an mkv to mp4 for plex
-      command: agent-handbrake convert ~/rips/title_t00.mkv
+    - intent: probe a source video file's streams
+      command: agent-handbrake scan ~/footage/raw_clip.mkv --json
+    - intent: transcode a source video to mp4
+      command: agent-handbrake convert ~/footage/raw_clip.mkv
     - intent: convert with a specific preset and destination
-      command: agent-handbrake convert ~/rips/title_t00.mkv ~/plex/movie.mp4 --preset "HQ 1080p30 Surround"
-    - intent: convert all ripped mkvs in a folder to mp4
-      command: agent-handbrake batch ~/rips ~/plex
+      command: agent-handbrake convert ~/footage/raw_clip.mkv ~/renders/master.mp4 --preset "HQ 1080p30 Surround"
+    - intent: batch-transcode all mkv files in a folder to mp4
+      command: agent-handbrake batch ~/footage ~/renders
     - intent: re-encode a folder even if outputs exist
-      command: agent-handbrake batch ~/rips ~/plex --overwrite
+      command: agent-handbrake batch ~/footage ~/renders --overwrite
     - intent: verify transcoded output files
-      command: agent-handbrake verify ~/plex
+      command: agent-handbrake verify ~/renders
     - intent: show what the convert command would run without executing
-      command: agent-handbrake convert ~/rips/title_t00.mkv --dry-run
+      command: agent-handbrake convert ~/footage/raw_clip.mkv --dry-run
     - intent: get a HandBrake version and preset snapshot
       command: agent-handbrake snapshot --json
     routing:
@@ -4104,7 +4104,7 @@ tools:
       - mkv to mp4
       - convert mkv
       - encode video
-      - plex
+      - video footage
       - handbrakecli
       prompt_patterns:
       - \bhandbrake\w*\b
@@ -4118,12 +4118,12 @@ tools:
       raw_cli_equivalents:
       - pattern: \bHandBrakeCLI\b
         replacement: agent-do handbrake
-        example: agent-do handbrake convert ~/rips/title_t00.mkv
+        example: agent-do handbrake convert ~/footage/raw_clip.mkv
         reason: agent-do handbrake wraps HandBrakeCLI with parsed JSON scans, batch skip logic, and output verification
       project_signals:
       - transcode
       - handbrake
-      - plex
+      - video
       - media
       readiness:
         check: agent-do handbrake version
@@ -4268,27 +4268,27 @@ tools:
     - intent: refresh my coordination presence
       command: agent-coord touch
     - intent: declare my role and exclusive write territory
-      command: agent-coord role set builder --territory dm-ephemeris --territory shared/schema.json
+      command: agent-coord role set builder --territory services/auth --territory shared/schema.json
     - intent: declare what I am working on
-      command: agent-coord focus set "private Render networking" --path recognition-oracle/render.yaml --phase building
+      command: agent-coord focus set "private Render networking" --path acme-cloud/render.yaml --phase building
     - intent: go quiet while another agent audits
       command: agent-coord focus set "private Render networking" --phase quiet --note "QUIET while auditor runs"
     - intent: declare the branch this lane needs so a mismatch with this checkout surfaces
       command: agent-coord focus set "private Render networking" --branch feat/render-networking
     - intent: claim a file to avoid overlap
-      command: agent-coord claim recognition-oracle/render.yaml --reason "private Render blueprint wiring"
+      command: agent-coord claim acme-cloud/render.yaml --reason "private Render blueprint wiring"
     - intent: declare that I am waiting on a package
-      command: agent-coord need add dm-sdk@1.2.2 --why "switch off tarball dependency"
+      command: agent-coord need add acme-sdk@1.2.2 --why "switch off tarball dependency"
     - intent: publish something another agent may care about
-      command: agent-coord publish add dm-sdk@1.2.2 --status ready --summary "private package published"
+      command: agent-coord publish add acme-sdk@1.2.2 --status ready --summary "private package published"
     - intent: hand another agent a research file
-      command: agent-coord drop add .dev/research-drops/report.md --for builder-a --note "ephemeris findings"
+      command: agent-coord drop add .dev/research-drops/report.md --for builder-a --note "auth audit findings"
     - intent: acknowledge a drop so it stops nudging me
       command: agent-coord drop ack drp-1a2b3c4d5e6f
     - intent: hand another agent an obligation that keeps reminding until resolved
       command: agent-coord drop add .dev/fix-me.md --for builder-a --note "please fix" --action
     - intent: record an approval for the worker on an item without copying a session id
-      command: agent-coord drop add .dev/mn-261c29/approval.md --for-item mn-261c29 --allows "write the migration file; local build and test" --excludes "applying it to staging or production" --authorized-by "Erik, 2026-10-30 16:20 CDT, via Claude"
+      command: agent-coord drop add .dev/mn-261c29/approval.md --for-item mn-261c29 --allows "write the migration file; local build and test" --excludes "applying it to staging or production" --authorized-by "operator, 2026-10-30 16:20 UTC"
     - intent: who is the worker on this item and did they read my drop
       command: agent-coord worker mn-261c29
     - intent: as a host adapter, list the wake demands open action drops raise
@@ -4622,8 +4622,8 @@ tools:
           The vision and agent calls request a paragraph (1024) or a small JSON
           object (512); the number is the size of the answer being asked for.
           Unlike the Python tools, nothing clamps it to the resolved model's
-          limit — model-resolver.js:81,114 pass the request straight through
-          with `|| 1024` as its default — so claiming a ceiling relationship
+          limit (model-resolver.js:81,114 pass the request straight through
+          with `|| 1024` as its default), so claiming a ceiling relationship
           would assert something this code does not do.
     concurrency: mixed
   burp:
@@ -4975,7 +4975,7 @@ tools:
   models:
     description: Capability-aware model roles for agent-do's internal LLM calls
     capabilities:
-    - resolve fast, vision, deep, and corpus_audit internal model roles
+    - resolve fast, steward_intake, steward_board, vision, deep, corpus_audit, and media internal model roles
     - expose provider, endpoint, modality, and generation capability records
     - preserve explicit user-selected models outside agent-do internals
     commands:
@@ -5028,7 +5028,7 @@ tools:
           recommended: true
           setup: agent-do creds store OPENROUTER_API_KEY --stdin
         GOOGLE_API_KEY:
-          unlocks: Google Gemini internal vision/fast calls and live model verification
+          unlocks: Google Gemini internal vision, media, and fast calls plus live model verification
           required_for:
           - Google runtime candidates
           - doctor Google verification
@@ -5090,7 +5090,7 @@ tools:
         source: none
         why: >-
           1024 tokens for the case response and 256 for the PASS/FAIL judgment
-          size the two answers being requested — an eval reply and a one-word
+          size the two answers being requested: an eval reply and a one-word
           verdict with a reason. lib/ai_router.py:_cap_tokens clamps whatever is
           requested down to the resolved model's own max_tokens, so the ceiling
           is applied at the call and never copied into this tool.
@@ -5120,7 +5120,7 @@ tools:
       - store
     concurrency: mixed
   manna:
-    description: Git-backed issue tracking with generated, bidirectionally linked handoff work orders
+    description: Issue tracking with generated, bidirectionally linked handoff work orders (git-tracked on private repos, local-only on public repos)
     credentials:
       optional:
       - ANTHROPIC_API_KEY
@@ -5137,8 +5137,8 @@ tools:
     - query issue history
     commands:
       lead: "Responsibility operations (manna-responsibility/1): lead apply|delegate --request <file|-> | directory | show <id> | check <id> --capability <power>; apply consumes explicit scopes, principal, expected generations, board/authority and operation IDs; no hiring or implicit authority"
-      teams: "Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request <file|->; directory and reconcile expose canonical waiting/listening/host intents; observe <assignment> reads trusted Holy receipts. No harness launch or model polling. Gate consumes manna-integration/1 approval and exact-candidate receipts under final authority/assignment/pause/reservation/policy locks; MI owns candidate validation"
-      init: Initialize .manna plus the tracked .handoff workflow scaffold
+      teams: "Durable assignments (manna-teams/1): teams plan|control|dispatch|bind|reader|start|reassess|gate --request <file|->; directory and reconcile expose canonical waiting/listening/host intents; observe <assignment> reads trusted host-adapter receipts. No harness launch or model polling. Gate consumes manna-integration/1 approval and exact-candidate receipts under final authority/assignment/pause/reservation/policy locks; MI owns candidate validation"
+      init: Initialize .manna plus the paired .handoff workflow scaffold (--git-tracked true|false|auto)
       migrate: Atomically admit a legacy board into strict paired workflow state
       status: Show current session and claimed issues
       state: Emit the full derived board model as JSON or YAML, including canonical fail-closed dispatch_plan waves (--linked <board-root> repeatable for federated plans), including bounded report summaries, graph buckets, receipts, federation, drift, coord attention, declarative ~/.agent-do/manna/staffing.yaml tier-to-model defaults, per-row dispatch_resolved, and hash-current cached presentation fields; --reports-only returns the constant-size report overview used by estate without Git or Coord scans
@@ -5451,8 +5451,8 @@ tools:
         - destructive
     concurrency: mixed
   namecheap:
-    description: Namecheap domain and DNS management — domains, DNS records (safe upsert with exact verification), nameservers,
-      SSL, availability
+    description: 'Namecheap domain and DNS management: domains, DNS records (safe upsert with exact verification), nameservers,
+      SSL, availability'
     capabilities:
     - list domains with expiry dates and auto-renew status
     - domain details (whois, nameservers, lock status)
@@ -5517,7 +5517,7 @@ tools:
         - destructive
     concurrency: write
   resend:
-    description: Resend domain management and DNS verification — exact records, verification state, and public DNS checks
+    description: 'Resend domain management and DNS verification: exact records, verification state, and public DNS checks'
     capabilities:
     - list and inspect Resend domains
     - create Resend domains
@@ -5591,8 +5591,8 @@ tools:
       - dns-check
     concurrency: mixed
   okta:
-    description: Okta tenant management — applications (OIDC/SAML), SSO configuration, users, groups, authorization servers,
-      system logs
+    description: 'Okta tenant management: applications (OIDC/SAML), SSO configuration, users, groups, authorization servers,
+      system logs'
     capabilities:
     - create and manage OIDC applications (web, SPA, native, service)
     - create and manage SAML 2.0 applications
@@ -5624,9 +5624,9 @@ tools:
     - intent: create an OIDC web app
       command: agent-okta app-create-oidc "My App" --type web --redirect-uris "http://localhost:3000/callback"
     - intent: get app credentials
-      command: agent-okta app-creds "Acme Align"
+      command: agent-okta app-creds "Acme Portal"
     - intent: assign group to app
-      command: agent-okta app-assign-group "Acme Align" Everyone
+      command: agent-okta app-assign-group "Acme Portal" Everyone
     - intent: check auth events
       command: agent-okta logs --since 1h
     - intent: Okta tenant overview
@@ -5665,7 +5665,7 @@ tools:
         - sensitive
     concurrency: mixed
   render:
-    description: Full-surface Render.com control — services (create/update/delete/lifecycle), deploys (trigger/show/cancel/rollback), one-off jobs, cron runs, env vars + secret files, env groups, postgres lifecycle + creds + recovery, key value, blueprints, custom domains + headers + routes, persistent disks + snapshots, dedicated IPs, registry credentials, projects + environments, webhooks, notifications, maintenance, audit logs, owners, observability (logs + metrics)
+    description: 'Full-surface Render.com control: services (create/update/delete/lifecycle), deploys (trigger/show/cancel/rollback), one-off jobs, cron runs, env vars + secret files, env groups, postgres lifecycle + creds + recovery, key value, blueprints, custom domains + headers + routes, persistent disks + snapshots, dedicated IPs, registry credentials, projects + environments, webhooks, notifications, maintenance, audit logs, owners, observability (logs + metrics)'
     capabilities:
     - create and manage services (web, worker, static, private, cron)
     - trigger, view, cancel, and roll back deploys
@@ -5960,7 +5960,7 @@ tools:
         - destructive
     concurrency: write
   vector:
-    description: Operate Acme Vector portfolio command center
+    description: Operate Vector portfolio command center
     capabilities:
     - read portfolio project status, snapshots, work, support, links, and activity
     - create snapshots, decisions, work items, support items, links, and asks
@@ -5988,8 +5988,8 @@ tools:
       command: agent-vector today
     - intent: list vector projects
       command: agent-vector ls
-    - intent: show the VMS project in vector
-      command: agent-vector show vms-io
+    - intent: show a project in vector
+      command: agent-vector show acme-web
     - intent: add a vector snapshot
       command: agent-vector snapshot acme-research "Research sync is green"
     - intent: record a vector decision
@@ -6003,7 +6003,7 @@ tools:
     - intent: run vector sync
       command: agent-vector sync --dry-run
     - intent: bind a vector project
-      command: agent-vector bind acme-research --dir ~/Custom-Coding/acme-research
+      command: agent-vector bind acme-research --dir ~/workspace/acme-research
     credentials:
       required:
       - VECTOR_SUPABASE_URL
@@ -6014,12 +6014,11 @@ tools:
     routing:
       discover_keywords:
       - vector
-      - acme vector
+      - vector portfolio
       - portfolio command center
       - project snapshot
       - project digest
       prompt_patterns:
-      - \bacme vector\b
       - \bvector\b.*\b(portfolio|snapshot|sync|digest|work)\b
       - \bportfolio\b.*\b(command center|snapshot|standup)\b
       recommended_entrypoints:
@@ -6220,7 +6219,7 @@ tools:
         - own_state
     concurrency: read
   substack:
-    description: Draft and publish Substack essays through the editor API — markdown to ProseMirror drafts, auth rides a saved agent-browse session
+    description: 'Draft and publish Substack essays through the editor API: markdown to ProseMirror drafts, auth rides a saved agent-browse session'
     capabilities:
     - convert markdown to Substack's ProseMirror document format
     - create and update drafts through the editor API
@@ -6674,13 +6673,13 @@ tools:
     - intent: list my betterstack monitors
       command: agent-betterstack monitors
     - intent: show betterstack monitor details
-      command: agent-betterstack show vms-web
+      command: agent-betterstack show acme-web
     - intent: check active incidents in betterstack
       command: agent-betterstack incidents --active
     - intent: check uptime availability
       command: agent-betterstack availability acme-chat
     - intent: pause a betterstack monitor
-      command: agent-betterstack pause vms-web
+      command: agent-betterstack pause acme-web
     - intent: acknowledge a betterstack incident
       command: agent-betterstack ack 12345
     - intent: get betterstack account snapshot

@@ -2,7 +2,7 @@
 
 `manna-teams/1` extends the existing Manna managed sidecars with durable staffing
 intent. Manna owns work and eligibility, Coord owns editing reservations and
-attention, and Holy owns execution and its session journal. The source delivery
+attention, and the host adapter owns execution and its session journal. The source delivery
 is mn-2a1305; independent review and installed acceptance are separate.
 
 ## Storage and compatibility
@@ -32,8 +32,8 @@ All mutation requests carry `contract`, `board_id`, `authority_id` and a stable
 actor under that identity is refused. CLI operations accept JSON through
 `--request <path|->` and support `--json`.
 
-`manna teams plan` additionally takes `mode: item|team|track`,
-`surface: holy|standalone` and `selections`. A selection contains `item`,
+`manna teams plan` also takes `mode: item|team|track`,
+`surface` (host-adapter surface identifier or `standalone`), and `selections`. A selection contains `item`,
 `work_order: {path,digest}`, `host`, `runtime`, optional dispatch configuration,
 and the editing `paths`. Staffing requires current `staff` authority and sealed
 orders. A run references stable assignments, not ticket claims. Overlapping
@@ -71,7 +71,7 @@ this is deterministic code, not an LLM polling turn. `state --json` exposes the
 same directory. Estate discovery batches constant-size Teams and report counts
 through `state --reports-only --json`; these counts are not host liveness claims.
 
-## Holy launch attestation
+## Host-adapter launch attestation
 
 `dispatch` requires `assignment`, `expected_generation` and optionally
 `run_generation`. It records a starting launch before the host effect. Only the
@@ -84,7 +84,7 @@ canonical home. The reader is pinned by content hash and invoked only with the
 fixed `assignment-receipt` verb, a clean system PATH and that home. Caller PATH,
 HOME and interpreter injection variables are not inherited. This is a trusted
 local adapter boundary, not a sandbox against a hostile same-user filesystem
-writer. The adapter must authenticate the existing Holy host-action journal.
+writer. The adapter must authenticate the host-action journal.
 
 `teams observe <assignment> --json` reads the adapter itself. Models cannot
 supply observation JSON to this command. Query fields include
@@ -101,8 +101,8 @@ A provider task ID or Coord presence alone is insufficient. The core validates
 the exact request association and retains the immutable established binding;
 replacement requires a new explicit attempt. Unknown, absent and stopped
 observations remain visible. Missing/changed readers and invalid receipts refuse
-admission. `start` reads the trusted reader again, including from a CLI with Holy
-closed. A last-known directory binding alone never authorizes work.
+admission. `start` reads the trusted reader again, including from a CLI with the
+host application closed. A last-known directory binding alone never authorizes work.
 
 Standalone assignments instead use `teams bind` with the exact authenticated
 caller plus `conversation` and `incarnation`. Ordinary non-Teams claim and report
@@ -213,11 +213,9 @@ claim/transaction/ref-effect crashes, pause races, reports, corrections, transfe
 questions, prerequisite notices and standalone compatibility. Root `test.sh`
 registers the suite after the existing release build.
 
-Holy must implement the trusted adapter and consume launch/listen/interruption
-intents through its existing persistent controller and host journal. That is
-the Holy runtime/control work and combined acceptance mn-4b6b2c, with direct
-staffing/launch lanes mn-6b97d6 and mn-08c810 and delivery lanes mn-702ea1 and
-mn-aefa29. MI consumption remains mn-5e2dcf. Source fixtures do not establish
+Host adapters implement the trusted adapter and consume launch/listen/interruption
+intents through their persistent controller and host journal. MI consumption is
+covered in `mn-5e2dcf`. Source fixtures do not establish
 installed launch, visible roster/terminal access, app-closed delivery or
 cross-machine acceptance. Coordinate those field passes against the independently
 accepted source revision; do not run them inside this core build lane.

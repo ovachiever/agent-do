@@ -3,7 +3,7 @@
 agent-do works with any coding agent that can execute shell commands. Two integration depths exist:
 
 1. **Instructions only**: document the CLI in the harness's instruction file (CLAUDE.md, .cursorrules, AGENTS.md). No hooks, no state; the agent simply knows the tools exist.
-2. **The ambient loop**: install the shipped Claude Code (and optionally Codex) hooks. Sessions then start with the project's work board and drift report injected, prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
+2. **The ambient loop**: install the shipped Claude Code, Codex, Cursor, and Antigravity CLI hooks. Sessions then start with the project's work board and drift report injected (with zero bulk ZPC memory dumped at startup), prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, mid-session ZPC sensor tripwires fire before matching actions, UI edits are tracked and verified against `DESIGN.md`, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
 
 Everything below is presence-gated: repos without a `.manna/` board or a coord board see none of the board machinery, and the hooks degrade to the plain tooling reminder.
 
@@ -79,15 +79,15 @@ Focused verification is `python3 tests/test_coord_v2.py` (offline ledger,
 hook-protocol, failure, concurrency, and registration fixtures), alongside
 `python3 tests/test_coord.py` and `python3 tests/test_install_specs.py`.
 These are executed CLI/hook tests, not live harness acceptance. Closing this
-lane additionally requires a coordinated worker/coordinator exchange on a
+lane also requires a coordinated worker/coordinator exchange on a
 real mid-claim blocker with a third session able to read all substance on
 Coord, without human relay.
 
 ## Host-driven wakeups
 
 The bell reaches a worker only at its next hook boundary, so an idle worker
-sitting at an empty composer never hears it. A host that owns the worker's
-terminal (Holy, or any other) can close that gap through the `coord-wake/1`
+sitting at an empty composer never hears it. A host adapter that owns the worker's
+terminal can close that gap through the `coord-wake/1`
 contract in [COORD-WAKE.md](COORD-WAKE.md): `agent-do coord drops --wake`
 lists the wake demands open action drops raise, `agent-do coord drop wake
 <drop-id>` reserves one under the host's own coord identity (its presence is
@@ -114,21 +114,24 @@ environments still execute the dispatcher and every child tool under the same
 supported Bash.
 Set `AGENT_DO_BASH=/absolute/path/to/bash` only when the supported interpreter
 lives outside the standard paths searched by the selector.
-Python-backed Manna commands similarly bind to one verified Python 3.10+
-interpreter with PyYAML. Installation records it at
-`~/.agent-do/python-path`; set `AGENT_DO_PYTHON=/absolute/path/to/python` to
-select a different runtime deliberately.
+Python-backed commands and hooks similarly bind to one verified Python 3.10+
+interpreter with PyYAML (`install.sh` automatically creates `$REPO_DIR/.venv`
+when no `--python` is passed, avoiding PEP 668 system-Python conflicts).
+Installation records it at `~/.agent-do/python-path`; set
+`AGENT_DO_PYTHON=/absolute/path/to/python` to select a different runtime deliberately.
 
 ```bash
-./install.sh                # Install; auto-installs Codex hooks if ~/.codex/ exists
-./install.sh --codex        # Force Codex hook install even without ~/.codex/
-./install.sh --no-codex     # Skip Codex install even when ~/.codex/ is present
-./install.sh --antigravity  # Force the Antigravity CLI hook install even without agy
-./install.sh --no-antigravity  # Skip it even when agy is installed
-./install.sh --opencode  # Force the OpenCode plugin install even when OpenCode is not found
-./install.sh --no-opencode  # Skip it even when OpenCode is installed
-./install.sh --opencode-only  # Only the OpenCode adapter and plugin
-./install.sh --uninstall    # Remove symlink, breadcrumb, generated index, and hook wrappers
+./install.sh                           # Interactive install; auto-detects Codex, Cursor, Antigravity CLI, and OpenCode 2.x
+./install.sh --yes --register-hooks    # Non-interactive install: builds runtimes, Playwright Chromium, and merges hooks
+./install.sh --print-only              # Install wrappers/deps; print hook registration snippets without modifying config
+./install.sh --codex / --no-codex      # Force or skip Codex hook installation
+./install.sh --cursor / --no-cursor    # Force or skip Cursor adapter and wrapper installation
+./install.sh --antigravity / --no-antigravity  # Force or skip Antigravity CLI hook installation
+./install.sh --antigravity-only        # Install/register only the Antigravity CLI hook without touching other runtimes
+./install.sh --antigravity-retire-legacy  # Disable legacy duplicate Antigravity bridge entry during registration
+./install.sh --opencode / --no-opencode  # Force or skip the OpenCode 2.x plugin and adapter
+./install.sh --opencode-only           # Install only the OpenCode adapter and plugin
+./install.sh --uninstall               # Remove symlink, breadcrumb, index, hook wrappers, and owned hook registrations
 ```
 
 What the installer actually does, in order:
@@ -136,14 +139,15 @@ What the installer actually does, in order:
 1. Symlinks `agent-do` into `~/.local/bin` (warns if that directory is not on `PATH`)
 2. Writes the repo path to `~/.agent-do/install-path` (the breadcrumb wrappers and hooks resolve)
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
-4. Writes the Claude hook **wrappers** to `~/.claude/hooks/`; `CLAUDE_HOOK_SPECS` in `install.sh` lists the sources, including `agent-do-quantity-check.py` and `agent-do-prose-lint.py`
-5. Optionally writes the Codex wrappers declared in `CODEX_HOOK_SPECS` to `~/.codex/hooks/`
-5b. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
+4. Writes the 15 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
+5. Optionally writes the 10 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
+5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `3` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, and `agent-do-design-stop-gate.py`, totaling `6` active hook registrations)
+5c. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
-6. Installs Python dependencies through one Python 3.10+ interpreter and records that exact runtime at `~/.agent-do/python-path`
-7. Interactively offers `npm install` for browse/unbrowse and `cargo build --release` for manna
+6. Provisions `$REPO_DIR/.venv` (when no explicit `--python` is passed), installs `requirements.txt`, and records the selected Python 3.10+ runtime at `~/.agent-do/python-path`
+7. Builds Node.js packages (`npm ci` for browse/unbrowse + Playwright headless Chromium) and Rust `manna-core` (`cargo build --release`), prompting interactively unless `--yes` or `CI=true` is set
 8. Runs `agent-do --health`
-9. Registers Claude, installed Codex, and installed Antigravity hooks with `--register-hooks` or interactive approval; otherwise prints their snippets. Also prints a project CLAUDE.md snippet.
+9. Registers Claude (`~/.claude/settings.json`), installed Codex (`~/.codex/hooks.json`), and installed Antigravity (`~/.gemini/config/hooks.json`) hooks when `--register-hooks` or interactive approval is given; prints the `~/.cursor/hooks.json` and project `CLAUDE.md` snippets.
 
 Claude registration is required: **Claude Code does not auto-discover hooks**.
 The installer asks before merging `settings.json` in an interactive terminal;
@@ -240,7 +244,7 @@ adding source code alone does not activate a new hook.
 The hook calls `agent-do deai lint <saved-file> --register <pack> --json`.
 It checks `.md`, `.markdown`, `.txt`, and `.rst` files, skips source code and
 dependency/build directories, and uses the closest named directory to select
-a pack: `drafts/` or `essays/` selects `essay`, `email/` or `emails/` selects
+a pack: `drafts/` or `essays/` selects `all` (`essay` remains a compatibility alias), `email/` or `emails/` selects
 `email`, and `product-answers/` or `product_answers/` selects `product-answer`.
 Other prose uses `default`. Relative paths resolve from the tool event's
 working directory, including sessions started inside `drafts/`.
@@ -296,11 +300,11 @@ The Antigravity CLI (`agy`) reads its global hooks from `~/.gemini/config/hooks.
 ./install.sh --antigravity --print-only       # install the wrapper and print the entry to merge by hand
 ```
 
-The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, and `Stop`, each running the one wrapper with the event name as its argument and Antigravity's default timeout.
+The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, `PostToolUse`, and `Stop`, each running the one wrapper with the event name as its argument and Antigravity's default timeout.
 
-This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation to its hooks, so the hook nominates that `conversationId` for the `agy` process above it, and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry. Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
+This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation to its hooks, so the hook nominates that `conversationId` for the `agy` process above it, and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry (requiring a valid `ANTIGRAVITY_CONVERSATION_ID` matching that bound root). Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
 
-The nomination is taken only on the kernel's word: the caller runs in the `agy` process's own session (a hook, not a command the agent ran), that process runs the signed Antigravity CLI, and it holds Antigravity's presence lock for that conversation. One process is one conversation, the first its hooks name; any second one conflicts it, a subagent's included, and nobody is identified beneath it until the conversation is resumed in a process of its own. A session that starts a subagent therefore has no agent-do identity for the rest of that `agy` process. One conversation is one process at a time, and an `agy` started beneath another `agy` binds nothing. The installer writes the one fact this needs into agent-do's own home (`$AGENT_DO_HOME/manna/host-runtimes.json`: where the Antigravity CLI keeps its state) and writes nothing of Antigravity's for it.
+The nomination is taken only on the kernel's word: the caller runs in the `agy` process's own session (a hook, not a command the agent ran), that process runs the signed Antigravity CLI, and it holds Antigravity's presence lock for that conversation. One `agy` process holds one verified root conversation, the first its hooks name: subsequent subagent hooks naming child conversations return `subagent` and preserve the root binding without conflicting or invalidating the parent session (`mn-77b683`), while commands beneath `agy` must carry an `ANTIGRAVITY_CONVERSATION_ID` matching the bound root (mismatched markers fail closed with exit 2). One conversation is one process at a time, and an `agy` started beneath another `agy` binds nothing (`nested`). The installer writes the one fact this needs into agent-do's own home (`$AGENT_DO_HOME/manna/host-runtimes.json`: where the Antigravity CLI keeps its state) and writes nothing of Antigravity's for it.
 
 `agy` can run the agent's commands inside a terminal sandbox, and does so in `auto` mode, the mode a session with no saved mode starts in. There an agent-do under your home directory cannot be executed and the process table cannot be read, so the agent's own `agent-do` commands identify nobody (exit 2 from agent-do where it can run at all; never the launching session). Hooks run outside the sandbox, so binding is unaffected. The sandbox is a setting of the session: an allow rule such as `command(agent-do)` decides whether `agy` asks before running a command, not where it runs. A session whose agent should take part in agent-do is started with the sandbox off; [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) gives the settings that were run and what turning it off means for every other command.
 
@@ -355,7 +359,7 @@ The hooks decide what to inject by looking at the repo, not configuration:
 |--------|--------|
 | `$CWD/.manna/` exists | SessionStart injects the Manna board (`manna context --max-tokens 1500`) and, when `.manna/drift.yaml` contains findings, the drift greeting; SessionEnd runs `manna reconcile --fix --only dead_claim,blocker_desync --write-drift` (the only two repairs `--fix` has: claims coord positively verified dead or stopped abandoned, resolved blockers cleared; `landed_open` is advisory in every path, so a landed row is only ever reported with its next step; mn-880173) |
 | `<git-dir>/agent-do/coord/` exists | SessionEnd runs `coord stop`; SessionStart injects coord interrupts or a focus reminder when active peers exist |
-| `$CWD/.zpc/` exists | SessionStart mentions the experience journal and its status commands |
+| `$CWD/.zpc/` exists | SessionStart injects zero bytes of ZPC memory (ZPC v2); mid-session sensor tripwires fire on `UserPromptSubmit` and `PreToolUse` |
 | Frontend markers (`DESIGN.md`, package.json frameworks, `.tsx`/`.vue`/`.svelte` files, Flutter) | SessionStart injects the 4-verb `agent-do design` v2 invariant (`init`, `asset`, `canvas`, `audit`) and root `DESIGN.md` lock state |
 | `bootstrap --recommend` reports pending setup | SessionStart raises the bootstrap prompt (native macOS dialog by default, context ask otherwise; `AGENT_DO_BOOTSTRAP_PROMPT_MODE=native|context|disabled` overrides). A nonempty board without strict identity/config surfaces `legacy board: run agent-do manna migrate` |
 
@@ -364,7 +368,7 @@ A repo with none of these gets the tooling reminder and project-scoped suggestio
 ## Output conventions an orchestrator can rely on
 
 - **`--json` everywhere it matters**: tools built on `lib/json-output.sh` accept `--json` and emit a `{"success": true|false, ...}` envelope (`json_success` / `json_error` / `json_result` / `json_list`). Snapshot-style reads built on `lib/snapshot.sh` emit a JSON object opening with `tool` and `timestamp` fields; `AGENT_DO_SNAPSHOT_COMPACT=1` forces single-line output.
-- **agent-manna** prints YAML by default (a `success:` envelope) and JSON with `--json`. Its own exit codes are 0 success, 1 user error, 2 system error; `lint` exits 1 on findings, `reconcile` exits 0 on findings (advisory) and nonzero only when `--fix` fails.
+- **agent-manna** prints YAML by default (a `success:` envelope) and JSON with `--json`. Its own exit codes are 0 success, 1 user error, 2 system error; `lint` exits 1 on findings, and `reconcile` exits 0 on advisory findings (`landed_open`, `dead_claim`, `blocker_desync`, `stale_dream`, `dangling_track`, `doc_reference`) while exiting nonzero on structural integrity findings (`workflow_sprawl`, `orphan_handoff`, `prompt_pairing`, `handoff_presentation`) or when `--fix` fails.
 - **agent-coord** emits JSON with `--json` on every verb.
 - **Natural-language mode** (`agent-do --json "intent"`) returns structured status objects: `success`, `tool_error` (with `exit_code`, `stdout`, `stderr`), `needs_input` (with the question), or `error`, plus the resolved route's contract `beats` and `attributes`.
 
@@ -439,21 +443,22 @@ when the complete inspected row still matches.
 
 **Generated handoff pairing.** `agent-do bootstrap` runs `manna init` for new
 boards and strict-scaffold repair, and `manna migrate` for a detected nonempty
-legacy board. New boards receive `.manna/workflow.yaml` and a tracked
-`.handoff/` root. `manna create` generates one initial work order for each
+legacy board. New boards receive `.manna/workflow.yaml` and a paired
+`.handoff/` root (git-tracked on private repositories via `git_tracked: true`,
+or local-only and gitignored on public repositories via `git_tracked: false`). `manna create` generates one initial work order for each
 actionable item and stores the same repository-relative path in the issue's
 `prompt` field. `.manna/handoff-order.yaml` owns priority. `manna sync`
 transactionally derives dense `.handoff/<NN>[b<MM>]-<mn-id>-<slug>.md` names
 and the README index from board state. A bare filename is safe to launch;
-`bMM` names the highest-numbered still-open blocker. Tracks and dreams remain
-board-only.
+`bMM` names the highest-numbered still-open blocker. Dreams remain
+board-only; tracks gain a dispatch work order when created or paired via `handoff attach`.
 
 The handoff contains exactly one claim target for its item. `manna claim`
-checks the file, pointer, claim command, canonical root, and Git visibility
-before it writes any state; a broken pair exits 2. `manna lint` checks the same
-contract as a board gate. It also reports `workflow_tracking` with
-`git-tracked: no` for each canonical board file that exists outside the Git
-index. `manna reconcile` checks both directions under
+checks the file, pointer, claim command, canonical root, and (on `git_tracked: true`
+boards) Git visibility before it writes any state; a broken pair exits 2. `manna lint` checks the same
+contract as a board gate: on `git_tracked: true` private boards it reports `workflow_tracking` with
+`git-tracked: no` for each canonical board file outside the Git index, while on
+`git_tracked: false` public boards local gitignored board files pass cleanly (and warn if staged). `manna reconcile` checks both directions under
 `.handoff/` and reports `workflow_sprawl` when active local work appears under
 `.handoffs/`, `.dev/session-prompts/`, or nested `handoff-prompts/` roots. Bare
 id mentions are data, not claims; only `manna claim <id>` command lines bind.
@@ -509,7 +514,7 @@ To block instead of nudge, edit `hooks/claude/agent-do-pretooluse-check.py` to e
 ./install.sh --uninstall
 ```
 
-Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), and the agent-do hook wrappers from both `~/.claude/hooks/` and `~/.codex/hooks/`, touching nothing else in those directories. Hook entries in `~/.claude/settings.json` and `~/.codex/hooks.json` must be removed manually. The Antigravity wrapper and its one `agent-do` entry in `~/.gemini/config/hooks.json` are removed together; every other entry in that file stays.
+Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), the agent-do hook wrappers/adapters from `~/.claude/hooks/`, `~/.codex/hooks/`, `~/.cursor/hooks/`, and `~/.agent-do/hooks/antigravity/` (touching nothing else in those directories), and automatically removes the owned hook entries from `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json`. Entries in `~/.cursor/hooks.json` must be removed manually.
 
 ## Stateless Manna workers
 
@@ -525,8 +530,8 @@ checkouts; tracks default to the canonical checkout. `--socket` overrides
 Workers claim for themselves, use canonical sealed work orders and commit with
 `Manna: <id>`. Dispatch never stores worker state or claims on their behalf. It
 clears inherited runtime identity from both the launch environment and tmux server.
-Antigravity additionally requires complete hook readiness and no enabled or
-unreadable MCP configuration.
+Antigravity also requires complete hook readiness and no enabled or
+unreadable MCP configuration (empty 0-byte `mcp_config.json` files are accepted).
 
 `agent-do manna reap <id>...` (or `--done`) removes only done workers whose
 worktrees are clean and whose commits are merged into the canonical checkout's

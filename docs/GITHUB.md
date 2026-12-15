@@ -23,7 +23,7 @@ agent-do gh issue close owner/repo#12 --reason completed
 - `assign` and `unassign` default to `@me`; repeat `--assignee` for other people.
   Assignment is additive. It preserves existing assignees and does not provide
   exclusive ownership or change Manna claims. Claim arbitration and GitHub/Manna
-  synchronization belong to the separate Moon trunk B lane.
+  synchronization are handled outside `gh issue assign`.
 - `list` follows every page and excludes PRs from GitHub's shared issues
   collection. Filters are `--state open|closed|all`, `--assignee`, `--author`,
   and repeatable `--label`. `--limit N` caps display after collection; JSON
@@ -83,8 +83,8 @@ created PR URL and exits with an error; it never creates a replacement PR.
 
 This command preserves committed provenance. It does not infer model or effort
 from its current caller, authenticate trailer claims, generate missing stamps,
-or enforce model floors. Those functions belong to Moon trunk C (`attest`)
-and trunk D (policy). An unstamped branch can use ordinary PR creation, but
+or enforce model floors (those belong to separate attestation and repository
+policy checks). An unstamped branch can use ordinary PR creation, but
 `--declare` fails closed until the required commit stamps exist.
 
 ## Focused validation

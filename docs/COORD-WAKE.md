@@ -1,6 +1,6 @@
 # Coord wake contract (`coord-wake/1`)
 
-The contract a host adapter (Holy, or any other process that can reach a
+The contract a host adapter (any process that can reach a
 worker's terminal) consumes to notify an idle worker about its pending Coord
 action without agent-do depending on that host. Everything here is a read of
 the coord ledger or a transport receipt written beside it. Nothing here
@@ -30,7 +30,7 @@ Every call exits 0 with `success: true` or exits 2 with `success: false`,
 A consumer is an ordinary coord participant. It runs the commands with:
 
 ```
-AGENT_DO_COORD_SESSION=<stable consumer id, e.g. holy:<host>:<server-epoch>>
+AGENT_DO_COORD_SESSION=<stable consumer id, e.g. host-adapter:<host>:<server-epoch>>
 AGENT_DO_COORD_WAKE_RUNTIMES=claude,codex,antigravity,opencode  # only runtimes this consumer delivers to
 AGENT_DO_COORD_PID=<the consumer's own long-lived pid>
 AGENT_DO_COORD_PID_START=<ps -o lstart= of that pid>   # optional; coord reads it when absent

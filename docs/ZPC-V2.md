@@ -6,9 +6,9 @@ Status: **Approved architecture (2026-12-01)**. Phase 1 (`SessionStart` injectio
 
 Project-level ZPC originally paired an automatic `Stop` write-nudge (`hooks/claude/agent-do-zpc-write-nudge.sh`) and completion-checklist quotas (`"Log all error-resolution pairs"`, `"Lessons logged: N (new)"`) with an automatic `SessionStart` injection (`agent-do zpc inject`) bounded at `min(models.yaml max_tokens)` (`64,000` bytes).
 
-Measured across the Studio estate on 2026-12-01:
+Measured across active multi-repository workspaces on 2026-12-01:
 
-- Workers nudged at turn end optimized for `N > 0` and recorded hundreds of one-off debugging diary entries (`aldebaran-group`: 981 lessons, 77 decisions; `holy-ghostty`: 626 lessons, 114 decisions; `agent-do`: 496 lessons, 144 decisions; `palingenesis`: 180 lessons, 15 decisions).
+- Workers nudged at turn end optimized for `N > 0` and recorded hundreds of one-off debugging diary entries (`service-a`: 981 lessons, 77 decisions; `terminal-host`: 626 lessons, 114 decisions; `agent-do`: 496 lessons, 144 decisions; `research-engine`: 180 lessons, 15 decisions).
 - Every Claude Code, Codex, and Antigravity session received ~63.4 KB to 63.8 KB (~16,000 tokens) of uncurated historical bug diaries and stale decisions at Turn 0 before reading a single file, acting as an invisible baton that anchored fresh sessions onto outdated assumptions.
 - Meanwhile, the August 2026 global ZPC redesign (`tools/agent-zpc/lib/triggers.py` and `hooks/claude/agent-do-zpc-trigger.py`) had already proven the opposite pattern: **0 bytes loaded at startup**, strict write-time refusal gates, and mid-session just-in-time delivery triggered only when a matching prompt, command, or path occurs.
 
@@ -28,7 +28,7 @@ Measured across the Studio estate on 2026-12-01:
 ## 3. Phase 1 Scope (Immediate Cleanup)
 
 - Remove all `agent-do zpc inject` and `agent-do zpc inject --preferences` calls (and `.zpc/.state/session-*.baseline` writes) from `hooks/claude/agent-do-session-start.sh` and `hooks/codex/agent-do-session-start.py` (which also governs Antigravity `SessionStart` via `agent_do_antigravity_lifecycle.py`).
-- Delete `hooks/claude/agent-do-zpc-write-nudge.sh` and remove its registrations from `install.sh` (`CLAUDE_SETTINGS_SPECS` and `CLAUDE_HOOK_SPECS`), `hooks/antigravity/agent_do_antigravity_lifecycle.py` (`STOP_HOOKS`), `hooks/antigravity/README.md`, and live Studio `~/.claude/settings.json` / `~/.claude/hooks/` (retaining its name in `install.sh` `uninstall()` so legacy installs clean up cleanly).
+- Delete `hooks/claude/agent-do-zpc-write-nudge.sh` and remove its registrations from `install.sh` (`CLAUDE_SETTINGS_SPECS` and `CLAUDE_HOOK_SPECS`), `hooks/antigravity/agent_do_antigravity_lifecycle.py` (`STOP_HOOKS`), `hooks/antigravity/README.md`, and local `~/.claude/settings.json` / `~/.claude/hooks/` (retaining its name in `install.sh` `uninstall()` so legacy installs clean up cleanly).
 - Remove `"Log all error-resolution pairs"`, `"Lessons logged: N (new)"`, and `"include output of agent-do zpc inject"` instructions from `tools/agent-zpc/templates/{claude.md.tmpl,agents.md.tmpl,cursor.rules.tmpl,generic.md.tmpl}`.
 
 ## 4. Phase 2 Architecture Specification (Locked In)
@@ -48,7 +48,7 @@ Every active tripwire written by the Curator (or explicitly by an operator-direc
 - `lease_days`: `60` for `codebase` / `workflow`; `30` for `model_vendor`.
 - `verified_at` and `expires_at`: ISO-8601 dates (`expires_at = verified_at + lease_days`).
 - `code_anchor` (required when `category == "codebase"`):
-  - `file`: repo-relative path that makes the warning true (e.g., `macos/Sources/HolyGhostty/Workspace/HolyWorkspaceView.swift`).
+  - `file`: repo-relative path that makes the warning true (e.g., `src/workspace/WorkspaceView.swift`).
   - `contains` (optional substring/regex): specific symbol or setting whose presence keeps the warning valid (e.g., `showsSessionHeader: false`).
   - `verified_commit`: short Git SHA verified when written or renewed.
 
@@ -96,11 +96,11 @@ Extend `agent-do zpc inject --trigger <kind> <value>` and `hooks/claude/agent-do
   - `~/.claude/projects/*/*.jsonl`
   - `~/.codex/sessions/**/*.jsonl`
   - `~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl`
-- Maps each session to its canonical git repo root, runs Step 1 (trash-sweep + expiry/anchor check), then runs Step 2 via the `corpus_audit` model role (`google/gemini-4-carbon` at `med` effort) with strict instructions:
+- Maps each session to its canonical git repo root, runs Step 1 (trash-sweep + expiry/anchor check), then runs Step 2 via the `corpus_audit` model role (`models.yaml`) with strict instructions:
   - Inspect both **Lead orchestrator sessions** (human corrections, product boundaries, architecture decisions) and **Worker sessions** (repeated multi-session traps).
   - Discard one-off typos, transient tool failures, and anything already covered by unit tests, compiler types, or linters.
   - Output `0` new tripwires whenever nothing meets the bar; write every run receipt to `~/.agent-do/zpc/curator-log.jsonl`.
 
 ### 4.5 Legacy Store Archival (Zero Data Loss)
 
-- Provide an idempotent migration pass (`zpc harvest --archive-legacy` or Phase 2 migration script) that moves pre-v2 `lessons.jsonl` and `decisions.jsonl` across all repos under `~/Custom-Coding/*/.zpc/memory/` into `.zpc/archive/2026-12-01-pre-v2/` (keeping `positions.jsonl` live and keeping archived files searchable via `agent-do zpc query --archive`), resetting live `lessons.jsonl` to empty so only verified v2 sensor-bound tripwires enter active delivery.
+- Provide an idempotent migration pass (`zpc harvest --archive-legacy` or Phase 2 migration script) that moves pre-v2 `lessons.jsonl` and `decisions.jsonl` across workspace repositories (`$AGENT_DO_WORKSPACE_ROOT/*/.zpc/memory/`) into `.zpc/archive/2026-12-01-pre-v2/` (keeping `positions.jsonl` live and keeping archived files searchable via `agent-do zpc query --archive`), resetting live `lessons.jsonl` to empty so only verified v2 sensor-bound tripwires enter active delivery.

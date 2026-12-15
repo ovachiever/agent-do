@@ -54,26 +54,17 @@ run claim/done/block against the primary checkout.
 
 `<ABSOLUTE REPO PATH>`
 
-## Project memory (MANDATORY — orchestrator pastes the real output here)
+## Project tripwires & constraints
 
 <!--
-Paste the LITERAL output of the command below into this section before handing
-the prompt to an agent. Do not summarize it, do not link to it, do not tell the
-agent to run it: a fresh agent that has to fetch its own context usually does
-not, and the swarm relearns what the project already knows. The bound exists so
-this stays a section, not a chapter.
-
-    agent-do zpc inject --compact     # 2000-char bound, patterns + top lessons
-                                      # truncation marker: [zpc inject truncated]
-
-If the repo has no `.zpc` store, write "none (no .zpc store in this repo)" and
-move on. If the compact flag is unavailable in the checkout you are staging
-from, `agent-do zpc patterns` is the fallback, trimmed by hand to the same bound.
+Under ZPC v2 (`docs/ZPC-V2.md`), coding sessions start with 0 bytes of bulk
+ZPC memory dumped at `SessionStart` and have no turn-end diary write-nudges.
+Leased, code-anchored sensor tripwires (`--when prompt|command|path`) fire
+automatically right before matching actions. List any explicit architectural
+positions or invariants pertinent to this lane below, or write `none`.
 -->
 
-```
-<PASTE `agent-do zpc inject --compact` OUTPUT VERBATIM>
-```
+- <Explicit position, falsifier, or invariant pertinent to this lane, or `none`>
 
 ## Mission
 
@@ -105,7 +96,7 @@ inferred from a filename. A stale `file:line` costs the agent more than no
 line at all, because it spends its first minutes trusting it.
 -->
 
-- `<file>:<line>` — <what is there and why the lane needs it>
+- `<file>:<line>`: <what is there and why the lane needs it>
 - <Frozen behavior the lane must not change, and how you confirmed it is frozen>
 - <Convention to follow, with the existing example to copy>
 - <Anything the agent must verify for itself, said plainly: "verify X against

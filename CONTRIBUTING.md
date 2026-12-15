@@ -23,19 +23,23 @@ without a prompt:
 The merge is idempotent and additive: it backs the file up to
 `settings.json.bak.<epoch>` before writing, adds only registrations that are
 missing, leaves your own hooks and every other settings key untouched, and
-makes no write at all on a second run. `--uninstall` removes exactly the
-entries the installer added. A piped or non-interactive run never modifies
-settings.json unless `--register-hooks` says so.
+makes no write at all on a second run. `--uninstall` removes the entries the
+installer added in `~/.claude/settings.json`, `~/.codex/hooks.json`, and
+`~/.gemini/config/hooks.json` (`~/.cursor/hooks.json` remains manual). A piped
+or non-interactive run never modifies hook configuration files unless
+`--register-hooks` says so.
 
 ## Project Structure
 
 ```
 agent-do              # Main entry point (bash)
-bin/                  # Core routing and discovery scripts
+bin/                  # Core routing, discovery, bootstrap, and doc-gen scripts
 lib/                  # Shared libraries (Python, bash, Node.js)
-tools/agent-*         # Individual tools (standalone or directory-based)
-hooks/                # Claude Code integration hooks
-registry.yaml         # Master tool catalog
+tools/agent-*         # 103 tools (standalone scripts or directory-based)
+hooks/                # Claude Code, Codex, Cursor, and Antigravity CLI hooks
+models.yaml           # Internal capability-aware model roles and limits
+registry.yaml         # Master tool catalog with contracts and bounds
+test.sh               # Full validation and contract-gate runner
 ```
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the full routing flow and component map.
@@ -48,7 +52,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the full routing flow and component m
    - Add `routing` metadata (discovery keywords, raw CLI equivalents, readiness hints, project signals) when the tool should participate in `suggest`, prompt-hook routing, or PreToolUse nudges.
    - Add `credentials` metadata when the tool needs API keys or tokens, so `agent-do creds` can declare, check, and resolve them.
 3. Declare a `contracts:` block mapping each command verb to its beats (Connect → Snapshot → Interact → Verify → Save), with `attributes:` flags for verbs a single beat cannot express. This is mandatory: the gate fails any registry tool without one. Draft it with `agent-do harness contracts propose --tool <name>`, which applies `lib/contracts-lexicon.yaml` mechanically. Verbs the lexicon does not know get a classification in the lexicon (or a per-tool `overrides:` entry) and a regenerated draft; the proposed inventory is a build product, never hand-edited.
-4. Declare a `bounds:` block for any cap the tool ships. If a command bounds its output, say where the number came from: `{source: registry|derived|measured|none, ref, why}`, keyed by verb (or `*` for caps in shared library code that belong to no single verb). `registry` cites an authority key and the literal must equal it; `derived` cites an expression over keys and the factor in it is the explanation; `measured` means counted at call time, so shipping a literal contradicts it; `none` means no ceiling governs the number, which is an explicit exemption from the capacity checks and never silence. Find what you owe with `./agent-do harness contracts validate` — it names the file and line of every undeclared cap. Numbers themselves come from `agent-do harness quantity lookup`, never from memory.
+4. Declare a `bounds:` block for any cap the tool ships. If a command bounds its output, say where the number came from: `{source: registry|derived|measured|none, ref, why}`, keyed by verb (or `*` for caps in shared library code that belong to no single verb). `registry` cites an authority key and the literal must equal it; `derived` cites an expression over keys and the factor in it is the explanation; `measured` means counted at call time, so shipping a literal contradicts it; `none` means no ceiling governs the number, which is an explicit exemption from the capacity checks and never silence. Find what you owe with `./agent-do harness contracts validate`; it names the file and line of every undeclared cap. Numbers themselves come from `agent-do harness quantity lookup`, never from memory.
 5. Run the gates before submitting:
 
 ```bash
@@ -90,12 +94,12 @@ work order; `agent-do manna sync` gives it the derived
 with **[`docs/LANE-PROMPT-TEMPLATE.md`](docs/LANE-PROMPT-TEMPLATE.md)**. Never
 copy the work order into `.dev/`, `.handoffs/`, or a campaign-local prompt
 tree. The template carries the required sections and the reasons behind them: the
-claim block, the pasted project-memory blob (`agent-do zpc inject --compact`,
-2000-char bound, pasted verbatim rather than left as a command for the agent to
-run), owned paths with named non-owned neighbors, `file:line` ground truth
+claim block (sessions start with zero bulk ZPC memory dumped at startup; targeted
+sensor tripwires fire dynamically on matching actions), owned paths with named
+non-owned neighbors, `file:line` ground truth
 verified during staging, the integration contract pinned character for
 character across every lane that consumes it, numbered verification, and the
-completion block.
+completion block (close on receipts without turn-end diary quotas).
 
 If `manna init` classifies an existing nonempty board as legacy, do not create
 pairs by hand. Run `agent-do manna migrate` once with the repository owner’s

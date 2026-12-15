@@ -65,8 +65,8 @@ Every event binds first (the same conversation again changes nothing and checks 
 | `SessionStart` | `coord touch`; agent-do's session-start context, injected. Fires for a new conversation only |
 | `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the coord doorbell, the prompt router and the zpc trigger, their context injected; current wake mode and builder question/return grammar |
 | `PreToolUse` (`run_command`) | pulse activity; agent-do's command check and zpc trigger. Advice rides on `allow`; a refusal is `deny` |
-| `PostToolUse` (every tool) | pulse activity; current wake mode and builder question/return grammar; for an edit, the touch ledger and the zpc trigger |
-| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by a waiting coord drop |
+| `PostToolUse` (every tool) | pulse activity; current wake mode and builder question/return grammar; for file edits (`write_file`, `edit_file`), `agent-do-touch-ledger.py` and `agent-do-design-check.py` (`design audit --fast`); for file reads/edits, `agent-do-zpc-trigger.py` |
+| `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued once by `agent-do-coord-doorbell.py` (unread coord bell) or `agent-do-design-stop-gate.py` (unaudited UI edits in the session touch ledger) |
 
 The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 
@@ -88,7 +88,7 @@ The Antigravity sources read before that comparison disagreed about `allow`:
 | The public hooks reference (https://antigravity.google/docs/hooks/, read 2026-11-20) | "Allows the tool call to proceed, delegating to the next hook or default policy." It names a separate `auto_approve` for approving a call that would otherwise prompt |
 | The CLI's changelog | mentions a `PreToolUse` hook "returning `auto_approve`" |
 
-The [permission comparison, revision 4](../../.handoff/ANTIGRAVITY-ALLOW-COMPARISON-2026-11-20.md) recorded the previously installed bridge answering exactly `allow` on CLI 1.5.15. Under the session's `request-review` policy, the headless `run_command` attempt was refused for lack of permission. With the same bridge reply and a separate fixture hook answering `auto_approve`, the command ran. Thus `allow` did not approve that command; the native policy remained in force, and the positive control showed that `auto_approve` could approve it.
+The 2026-11-23 headless permission comparison (revision 4) recorded the previously installed bridge answering `allow` on CLI 1.5.15. Under the session's `request-review` policy, the headless `run_command` attempt was refused for lack of permission. With the same bridge reply and a separate fixture hook answering `auto_approve`, the command ran. Thus `allow` did not approve that command; the native policy remained in force, and the positive control showed that `auto_approve` could approve it.
 
 That result is limited to the measured command, tool, policy and CLI build in headless mode. It does not show how an interactive session treats the reply, or establish other tools, policies or builds. Interactive policy preservation remains the installed field check's to show (`mn-bd79e4`).
 

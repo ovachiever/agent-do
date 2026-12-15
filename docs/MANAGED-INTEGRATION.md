@@ -73,7 +73,7 @@ and worktrees are retained), `invalid` (every managed operation refuses and
 ## Commands
 
 ```
-agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, <date>" --review-policy review-and-checks [--workspace-root <dir>] [--candidate-path <dir>]
+agent-do git integration enable --target main --check "./test.sh" --authorized-by "operator, <date>" --review-policy review-and-checks [--workspace-root <dir>] [--candidate-path <dir>]
 agent-do git integration disable --reason "pause for review"
 agent-do git integration config [--json]
 agent-do git integration workspace add <mn-id> [--path <dir>]      # the claimant, from anywhere in the repository
@@ -255,7 +255,7 @@ the candidate is a merge commit with submission/source/entry provenance and
 the `Manna:` trailer. Required checks validate that exact candidate. Neither
 ref publication nor pre-landing review satisfies final Manna acceptance.
 
-### Exact review and the Holy consumer contract
+### Exact review and the host consumer contract
 
 `review-and-checks` requires a Review-capable principal different from the
 submission author by proof and session. Existing managed acceptance records
@@ -280,7 +280,7 @@ checks the candidate. Changed combined content needs an explicit review using
 the returned `base_sha` and `candidate_sha`; a conflict must be resolved and
 submitted as a new revision, which requires new approval.
 
-Holy may use the public `review`/`revoke-review` commands above. For a control
+Host consumers may use the public `review`/`revoke-review` commands above. For a control
 that read state earlier, use `manna managed integration --request <file|->
 --json` with `contract: "manna-integration/1"`. `manna managed doctor` advertises
 this capability. A request contains:
@@ -313,11 +313,11 @@ describe the last integration attempt, while the live `review.blocker` can
 change immediately after review/revocation, before another run. Landed items
 keep their receipt history and have no pending live review.
 
-Holy's final combined acceptance uses existing `manna accept` against the
+A host consumer's final combined acceptance uses existing `manna accept` against the
 exact submission/attempt and integrated SHA for every required source and
 installed/deployed check, followed by `assess` and its guarded close. The
 integration response explicitly says `accepted: false`. This source lane
-does not implement Holy UI controls or claim installed acceptance.
+does not implement external host UI controls or claim installed acceptance.
 
 ### Transaction recovery
 
@@ -472,12 +472,12 @@ A worktree isolates files under version control and nothing else:
 ## Enabling a pilot (authorization pending)
 
 Creating mn-54fe40 authorized implementation, not activation. Enabling one
-repository needs Erik's explicit choice of the repository and of who holds
+repository needs the repository owner's explicit choice of the repository and of who holds
 local integration authority, recorded in the command itself:
 
 ```
 cd <the chosen repository's primary checkout>
-agent-do git integration enable --target main --check "./test.sh" --authorized-by "Erik, <date>, <channel>" --review-policy review-and-checks
+agent-do git integration enable --target main --check "./test.sh" --authorized-by "operator, <date>, <channel>" --review-policy review-and-checks
 ```
 
 Then two real managed assignments: each worker claims, starts its Teams work

@@ -1,43 +1,48 @@
 # Cursor hook bundle for agent-do
 
-Cursor adapters that translate Cursor's hook JSON into the canonical Claude
-hooks under `hooks/claude/`, then translate responses back into Cursor's
-`additional_context` / `continue` / `permission` fields.
+Cursor adapters and wrappers that translate Cursor's hook JSON into the
+canonical hooks under `hooks/claude/`, then translate responses back into
+Cursor's `additional_context` / `continue` / `permission` fields.
 
 ## Install
 
-From the agent-do repo root:
+From the `agent-do` repo root:
 
 ```bash
 ./install.sh --cursor
 ```
 
-Or manually:
+`install.sh --cursor` stages and installs 4 adapter files (`agent-do-session-start.py`,
+`agent-do-prompt-router.py`, `agent-do-pretooluse-check.py`, `cursor_compat.py`)
+plus 3 generated wrappers (`agent-do-touch-ledger.py`, `agent-do-design-check.py`,
+`agent-do-design-stop-gate.py`) into `~/.cursor/hooks/`, then prints the
+`hooks/cursor/hooks.json.example` snippet to merge into `~/.cursor/hooks.json`.
+
+If `~/.cursor/hooks.json` does not exist yet:
 
 ```bash
-mkdir -p ~/.cursor/hooks
-cp hooks/cursor/*.py ~/.cursor/hooks/
-chmod +x ~/.cursor/hooks/*.py
-# If ~/.cursor/hooks.json does not exist yet:
 cp -n hooks/cursor/hooks.json.example ~/.cursor/hooks.json
-# If it exists, do NOT copy over it — merge the three agent-do entries from
-# hooks.json.example into your existing file by hand.
 ```
 
-Restart Cursor after installing. Open **Settings → Hooks** to confirm the
-three agent-do entries appear under **User config**.
+If `~/.cursor/hooks.json` already exists, merge the six hook registrations from
+`hooks/cursor/hooks.json.example` into your existing configuration rather than
+overwriting the file. Restart Cursor after changes and open **Settings → Hooks**
+to confirm all six `agent-do` entries appear under **User config**.
 
-## Files
+## Files (7 installed files, 6 active hook registrations)
 
 | File | Cursor event | Delegates to |
 |------|--------------|--------------|
 | `agent-do-session-start.py` | `sessionStart` | `hooks/claude/agent-do-session-start.sh` |
 | `agent-do-prompt-router.py` | `beforeSubmitPrompt` | `hooks/claude/agent-do-prompt-router.py` |
 | `agent-do-pretooluse-check.py` | `preToolUse` (matcher: `Shell`) | `hooks/claude/agent-do-pretooluse-check.py` |
-| `cursor_compat.py` | shared | JSON translation + repo resolution |
-| `hooks.json.example` | registration | copy/merge into `~/.cursor/hooks.json` |
+| `agent-do-touch-ledger.py` | `afterFileEdit` | `hooks/claude/agent-do-touch-ledger.py` |
+| `agent-do-design-check.py` | `afterFileEdit` | `hooks/claude/agent-do-design-check.py` |
+| `agent-do-design-stop-gate.py` | `stop` | `hooks/claude/agent-do-design-stop-gate.py` |
+| `cursor_compat.py` | shared helper | JSON translation + repo resolution |
+| `hooks.json.example` | registration template | copy/merge into `~/.cursor/hooks.json` |
 
-The SessionStart adapter returns `AGENT_DO_COORD_SESSION` and persists Cursor's
+The `sessionStart` adapter returns `AGENT_DO_COORD_SESSION` and persists Cursor's
 conversation id as `CLAUDE_SESSION_ID`. Manna derives the ownership proof from
 that stable id under the machine-local key, so separate shell calls and a
 restarted Cursor process recover the same authenticated owner. A complete
@@ -48,58 +53,52 @@ The conversation id outranks an `AGENT_DO_COORD_SESSION` the Cursor process
 inherited from whatever launched it, and is handed to the shared hook as its
 `session_id` when Cursor's payload carries none, so the hook's own coord call
 writes this conversation's record, not its launcher's, whenever the payload
-names a conversation or a session. Only a lane with a
-complete explicit Manna pin keeps a coord session it named. See
-`docs/LAUNCH-IDENTITY.md`, "A session that inherits another's variables".
+names a conversation or a session. Only a lane with a complete explicit Manna
+pin keeps a coord session it named. See `docs/LAUNCH-IDENTITY.md` ("A session
+that inherits another's variables").
 
-Not covered: the environment the adapter returns does not blank an inherited
-`CODEX_THREAD_ID` or `CLAUDE_THREAD_ID`, and Manna reads both before
-`CLAUDE_SESSION_ID`. A Cursor conversation started from a shell that carries
-one is still that thread to Manna in its own commands. Whatever launches
-Cursor must clear the `clear` list in `lib/launch-identity.json`.
+Whatever launches Cursor from inside another agent session should clear the
+`clear` list in `lib/launch-identity.json` so inherited `CODEX_THREAD_ID` or
+`CLAUDE_THREAD_ID` variables do not leak into Cursor child shells.
 
 ## Upgrade model
 
-The adapters resolve the repo via `AGENT_DO_REPO` or `~/.agent-do/install-path`,
-then subprocess the canonical Claude hooks. After `git pull`, hook behavior
-updates on the next event without reinstalling — unless the adapter files
-themselves change, in which case re-run `./install.sh --cursor`.
+The adapters and wrappers resolve the repo via `AGENT_DO_REPO` or
+`~/.agent-do/install-path`, then invoke the canonical `hooks/claude/` scripts.
+After `git pull`, hook behavior updates on the next event without reinstalling
+(re-run `./install.sh --cursor` only if the adapter files in `hooks/cursor/`
+themselves change).
 
 ## Composer / Agent
 
-Cursor's **Agent** mode (the multi-step agent formerly called Composer) uses
-the same hook events:
+Cursor's **Agent** mode uses the registered lifecycle events:
 
 - starting a new Agent chat → `sessionStart`
 - each user message → `beforeSubmitPrompt`
 - each `Shell` tool call → `preToolUse`
+- each file edit → `afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py`)
+- turn completion → `stop` (`agent-do-design-stop-gate.py`)
 
-Tab inline completions use different events (`beforeTabFileRead`, `afterTabFileEdit`).
-agent-do does not register Tab hooks.
+Tab inline completions use separate events (`beforeTabFileRead`, `afterTabFileEdit`);
+`agent-do` does not register Tab hooks.
 
 ## Avoid duplicate hooks
 
-Cursor loads **two** hook sources:
+Cursor loads two hook sources:
 
-1. **User config** — `~/.cursor/hooks.json` (Cursor adapters)
-2. **Claude user config** — `~/.claude/settings.json` (same file Claude Code uses)
+1. **User config** (`~/.cursor/hooks.json`, Cursor adapters and wrappers)
+2. **Claude user config** (`~/.claude/settings.json`, shared with Claude Code)
 
-If both register agent-do, every event fires twice — and the Claude-side
-wrappers receive Cursor-schema payloads the canonical Claude hooks were never
-written for. Register agent-do for Cursor in `~/.cursor/hooks.json` only.
+If both register `agent-do`, events fire twice and Claude-side wrappers receive
+Cursor-schema payloads. Register `agent-do` for Cursor in `~/.cursor/hooks.json`
+only.
 
 ## `sessionStart` and `~/.claude/settings.json`
 
-**Do not register `SessionStart` in `~/.claude/settings.json` while using
-Cursor.** Cursor reads that file as Claude user config and fires `sessionStart`
-before `MainThreadShellExec` is ready, producing:
-
-```text
-Error: MainThreadShellExec not initialized
-```
-
-Remove `SessionStart` from `settings.json` for Cursor. Keep `beforeSubmitPrompt`
-and `preToolUse` in `~/.cursor/hooks.json`. Restore `SessionStart` in
-`settings.json` only when using the Claude Code app.
-
-See `docs/INTEGRATION.md` → "sessionStart startup race" for the full timeline.
+Do not leave `SessionStart` active in `~/.claude/settings.json` while running
+Cursor if Cursor reads Claude user hooks on your version: Cursor can fire
+Claude's `SessionStart` before `MainThreadShellExec` is initialized (`Error:
+MainThreadShellExec not initialized`). Keep Cursor's hooks registered in
+`~/.cursor/hooks.json`, or disable Claude hook importing in Cursor's settings.
+See [docs/INTEGRATION.md](../../docs/INTEGRATION.md) for overall multi-runtime
+hook registration.

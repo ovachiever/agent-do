@@ -139,7 +139,7 @@ managed decision. Required acceptance cannot be supplied by the current author.
 
 ## Effects, recovery and later consumers
 
-Every mutation uses the existing Manna board lock. Scope changes additionally
+Every mutation uses the existing Manna board lock. Scope changes also
 hold the canonical Coord project gate and recheck the route there. Managed
 decision commands honor the recorded route at their locked effect boundary.
 Lock order is **Manna board → Coord project gate → Coord ledger**. No model work,
@@ -236,11 +236,6 @@ against disposable boards, homes, identities and Git stores. Root grants are
 explicit fixture data, never spoofed operator terminals. It exercises precedence,
 independence, multi-scope atomicity, bounded delegation, transfer races, stale
 decisions, retained approvals, source failures, recovery and delivery continuity.
-Native cross-lab runtime delivery and Holy's installed visual acceptance remain
-separate field work, including `mn-4b6b2c` in Holy. No installed app, new live
+Native cross-lab runtime delivery and external host-adapter visual acceptance remain
+separate field work. No installed app, new live
 session, network model job or production project migration is part of this suite.
-
-**TL;DR (12th grade):** Responsibility lives in Manna and transfers without moving
-workers or losing approved work. Permission comes from explicit grants. Decisions
-check the current lead generation before taking effect, while Coord brings the
-successor the work that still needs attention.

@@ -2,14 +2,14 @@
 
 ## Overview
 
-agent-do is a universal automation layer for AI coding agents. One bash dispatcher fronts 95 registered tools and five cross-cutting layers:
+agent-do is a universal automation layer for AI coding agents. One bash dispatcher fronts 103 registered tools and six cross-cutting layers:
 
 1. **Structured CLI API**: direct tool invocation, no LLM in the path
 2. **Contracts layer**: machine-readable per-verb safety declarations, validated and audited
 3. **Natural language mode**: LLM-routed intent resolution for humans, with cached route memory
 4. **Credential resolution**: secure-store and env-var loading driven by registry metadata
 5. **Internal model roles**: capability-driven model selection for agent-do's own LLM calls
-6. **Discovery, nudges, and hooks**: task suggestions, project-scoped ranking, and an ambient Claude Code / Codex hook loop
+6. **Discovery, nudges, and hooks**: task suggestions, project-scoped ranking, and an ambient Claude Code, Codex, Cursor, and Antigravity CLI hook loop
 
 ## Routing Flow
 
@@ -118,7 +118,9 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── notify              # Root notification contract: routing, aliases, rules
 │   ├── nudges              # Local telemetry summary for hook nudges
 │   ├── bootstrap           # Stateful-tool bootstrap recommender/executor
+│   ├── context7            # External documentation lookup helper
 │   ├── gen-index           # Generated discovery index from registry.yaml
+│   ├── gen-tools-doc       # Renders docs/TOOLS.md from bundled registry.yaml
 │   ├── health              # Per-tool dependency and credential checker
 │   └── status              # Session status display
 ├── lib/
@@ -128,8 +130,24 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── contracts_audit.py  # Bounded behavioral audit of the read surface
 │   ├── contracts-lexicon.yaml          # Canonical verb → beat/attribute rules (hand-written)
 │   ├── contracts-lexicon-learned.yaml  # Agent-derived classifications (hand lexicon wins)
+│   ├── bounds.py           # Output-cap provenance detector, drift check, and audit
+│   ├── quantities.py       # Published ceiling lookups + exact live census
 │   ├── models.py           # Internal model roles: resolution, capabilities, doctor
-│   ├── ai_router.py        # llm_call over model roles; JSON helpers for suggest/hooks
+│   ├── ai_router.py        # llm_call and media_call over model roles; JSON helpers
+│   ├── touch_ledger.py     # Flock-synchronized per-session edited-file ledger for Stop gates
+│   ├── git_integration.py  # Managed Integration worktree queue and candidate integrator
+│   ├── git_worktrees.py    # Canonical worktree creation, seeding, and binding helpers
+│   ├── git_worktree_relocate.py # Safe worktree relocation helpers
+│   ├── worktree_bindings.py # Primary-checkout board and ZPC binding resolution
+│   ├── hook_identity.py    # Runtime session identity extraction for hooks
+│   ├── launch-identity.json # Launcher environment-clearing and identity contract
+│   ├── ci_triage.py        # Deterministic CI failure classification and secret scrubbing
+│   ├── notify.py           # Notification delivery, templates, cooldowns, and history
+│   ├── email_graph.py      # Microsoft Graph mailbox helper
+│   ├── email_query.py      # Local/Apple Mail and fixture mailbox query engine
+│   ├── email_send.py       # Outbound email helper
+│   ├── psql_keychain_store.py # Stdin-framed Keychain store for PostgreSQL profiles
+│   ├── creds-helper.sh     # Cross-platform OS credential store helper
 │   ├── cache.py            # Project-aware route memory + fuzzy matching (SQLite)
 │   ├── state.py            # Session state CRUD (~/.agent-do/state.yaml)
 │   ├── telemetry.py        # JSONL telemetry for nudges, routes, tool calls
@@ -140,11 +158,13 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── live/ + live.sh     # +live(...) runtime gating for desktop/browser control
 │   └── capture/            # Shared capture pipeline (browse + unbrowse)
 ├── hooks/
-│   ├── claude/             # Canonical Claude Code hooks (SessionStart through SessionEnd)
-│   └── codex/              # Canonical Codex hooks + Stop quality gate
+│   ├── claude/             # Canonical Claude Code hooks (15 scripts, 25 registrations)
+│   ├── codex/              # Codex hook adapters and registration template (10 hooks)
+│   ├── cursor/             # Cursor protocol adapters and wrappers (6 active hooks)
+│   └── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
 ├── tools/agent-*           # 103 tools (standalone scripts + directory-based tools)
-├── models.yaml             # Internal model roles: chains, capabilities, retired list
-├── registry.yaml           # Master tool catalog with contracts
+├── models.yaml             # 7 internal model roles across 4 providers + published limits
+├── registry.yaml           # Master tool catalog with contracts and bounds
 └── test.sh                 # Test suite (gate inventory below)
 ```
 
@@ -214,54 +234,54 @@ No tool merges without a contracts declaration: the gate runs in `./test.sh` and
 
 ### Bounds: the second property the machine holds (`lib/bounds.py`)
 
-Contracts hold "which beats does this verb perform" across 103 tools without anyone remembering to. Bounds hold the next one: **a command that caps its output declares where the cap came from.** Same registry, same gate, same run — a doc line fixes nothing, and this repo measured what instructions are worth (518 lessons, zero structural readers).
+Contracts hold "which beats does this verb perform" across 103 tools without anyone remembering to. Bounds hold the next one: **a command that caps its output declares where the cap came from.** Same registry, same gate, same run; a doc line fixes nothing, and this repo measured what instructions are worth (518 lessons, zero structural readers).
 
 **Declaration** (`bounds:` beside `contracts:`), keyed by verb, or `*` for caps in shared library code that belong to no single verb. Four sources, and the source picks which enforcement applies:
 
 | `source` | `ref` is | Drift enforces | Audit enforces |
 |----------|----------|----------------|----------------|
-| `registry` | an authority key | the shipped literal equals it exactly — a copy that differs is stale by definition | output carries its total |
+| `registry` | an authority key | the shipped literal equals it exactly; a copy that differs is stale by definition | output carries its total |
 | `derived` | an expression over authority keys | the literal equals what the expression computes; the factor in it is the explanation | output carries its total |
-| `measured` | a census expression | **no literal may ship at all** — a counted quantity is true only now | output carries its total |
+| `measured` | a census expression | **no literal may ship at all**; a counted quantity is true only now | output carries its total |
 | `none` | nothing (a ref here is an error) | nothing: no ceiling is claimed | output carries its total, and any truncation marker carries magnitude |
 
-**Detection is evidence-based, never prose-based.** A command is bounding because a numeric literal sits in a bounding position in its implementation, at a file and line the gate prints — not because its description sounded like it returns a lot of rows. `BOUND_PARAMETERS` maps ~30 curated names to units; six syntaxes recognize the literal (kwarg/object assignment including quoted shell locals, shell `${X:-N}` defaults, `|| N` / `?? N` fallbacks, SQL `LIMIT N`, argparse `default=N`, `head -n` / `.slice(0, N)`). Comment and help-text lines are classified `doc` and never gated: a bound quoted in help documents a cap, it is not one. Test files are excluded — a bound asserted in a test is the test's fixture. Verb attribution walks up to the nearest enclosing definition or `case` arm and returns `None` rather than guessing, because a wrong attribution sends a reviewer to the wrong verb.
+**Detection is evidence-based, never prose-based.** A command is bounding because a numeric literal sits in a bounding position in its implementation, at a file and line the gate prints, not because its description sounded like it returns a lot of rows. `BOUND_PARAMETERS` maps ~30 curated names to units; six syntaxes recognize the literal (kwarg/object assignment including quoted shell locals, shell `${X:-N}` defaults, `|| N` / `?? N` fallbacks, SQL `LIMIT N`, argparse `default=N`, `head -n` / `.slice(0, N)`). Comment and help-text lines are classified `doc` and never gated: a bound quoted in help documents a cap, it is not one. Test files are excluded; a bound asserted in a test is the test's fixture. Verb attribution walks up to the nearest enclosing definition or `case` arm and returns `None` rather than guessing, because a wrong attribution sends a reviewer to the wrong verb.
 
-**Gate reach equals authority reach** (`mark_gate_eligible`). The gate demands a receipt only for units the authority currently holds a ceiling in — `{unit for entry in authority_entries()}`, computed every run, listed nowhere. Demanding a citation the authority cannot supply would push the next agent toward inventing one, which is the defect, not the fix. Today that is `tokens` and `records`: 15 sites gate, and 164 caps in `rows`/`levels` are **inventoried on every run, never suppressed** — there is no grandfather file, nothing to empty, and nothing to forget. When lane-27's authority learns a unit, every site in it gates the same day with no change to this code.
+**Gate reach equals authority reach** (`mark_gate_eligible`). The gate demands a receipt only for units the authority currently holds a ceiling in (`{unit for entry in authority_entries()}`, computed every run, listed nowhere). Demanding a citation the authority cannot supply would push the next agent toward inventing one, which is the defect, not the fix. Today that is `tokens` and `records`: 15 sites gate, and 164 caps in `rows`/`levels` are **inventoried on every run, never suppressed**; there is no grandfather file, nothing to empty, and nothing to forget. When the authority learns a unit, every site in it gates the same day with no change to this code.
 
 **What the gate cannot reach, it names.** The declaration surface is a tool's registry entry, so caps in `lib/` and `bin/` (8 today, including `lib/ai_router.py:DEFAULT_MAX_TOKENS`) belong to no tool and have nowhere to declare. They are counted and printed on every gate run rather than skipped: naming what the gate cannot reach is the difference between a boundary and a blind spot.
 
 **Drift** (`agent-do harness bounds drift [--tool X]`). Resolves each declared `ref` (longest-match key substitution, then arithmetic with no names, calls, or attribute access) and compares. The only tolerances in the module, both derived rather than chosen:
 
 - **Integer rounding: 0.5.** Rounding a real to an integer moves it by at most 0.5, so 0.5 is the unique tolerance that admits exactly the rounding a correct expression performs and no second number beyond it.
-- **The authority delivery floor: `min(max_tokens / max_input_tokens)` over every model record**, today 0.128 from `anthropic/claude-opus-4-8`. Every model record pairs a capacity with a delivery ceiling; that pair is a published statement, by the people who built the system, about how small one delivery may be relative to the space it is drawn from. A bound that *claims a ceiling governs it* (`registry` or `derived`) and lands below the tightest such ratio in the authority is smaller than any delivery ceiling any provider considered worth publishing, so its stated factor is doing no work and the number came from somewhere other than the ceiling it cites. That is the `inject at 6000 chars against a 200k-token window` shape. The number is **read, never written**: recomputed each run, stored nowhere, and it moves when the authority moves. It applies only to bounds asserting a ceiling relationship — `source: none` claims none, so there is no ratio to judge and the audit holds it to totals instead. With no record publishing both numbers there is no floor at all, because a checker with no evidence must not invent one.
+- **The authority delivery floor: `min(max_tokens / max_input_tokens)` over every model record**, today 0.128 from `anthropic/claude-opus-4-8`. Every model record pairs a capacity with a delivery ceiling; that pair is a published statement, by the people who built the system, about how small one delivery may be relative to the space it is drawn from. A bound that *claims a ceiling governs it* (`registry` or `derived`) and lands below the tightest such ratio in the authority is smaller than any delivery ceiling any provider considered worth publishing, so its stated factor is doing no work and the number came from somewhere other than the ceiling it cites. That is the `inject at 6000 chars against a 200k-token window` shape. The number is **read, never written**: recomputed each run, stored nowhere, and it moves when the authority moves. It applies only to bounds asserting a ceiling relationship; `source: none` claims none, so there is no ratio to judge and the audit holds it to totals instead. With no record publishing both numbers there is no floor at all, because a checker with no evidence must not invent one.
 
-Same command checks **router coverage**: every model a `roles.*.chain` can select must have an authority record (mn-b7cb18). Reachability is exactly what the chains declare — a model no chain names cannot be selected, so nothing is owed for it — which keeps the check inside what the registry can prove and leaves the data fix with `models.yaml`'s maintainer.
+Same command checks **router coverage**: every model a `roles.*.chain` can select must have an authority record (mn-b7cb18). Reachability is exactly what the chains declare (a model no chain names cannot be selected, so nothing is owed for it), which keeps the check inside what the registry can prove and leaves the data fix with `models.yaml`'s maintainer.
 
-**Audit** (`agent-do harness bounds audit [--tool X]`). Probes declared bounding verbs and grades what comes back: a payload returning rows with no total fails, because a caller cannot tell a complete set from a capped one; a payload declaring `has_more`/`truncated` with no total fails as the bare fact of a cut; text output fails when a truncation marker carries no magnitude (`[truncated: 30 of 197 shown]` passes, `... output truncated` does not). Probes reach only verbs the registry already declares read-only, through `quantities._read_only_verb` — the same safety source the census uses, so a probe can never reach a write. Like `contracts audit`, the live run is on demand and its fixtures are what `./test.sh` enforces.
+**Audit** (`agent-do harness bounds audit [--tool X]`). Probes declared bounding verbs and grades what comes back: a payload returning rows with no total fails, because a caller cannot tell a complete set from a capped one; a payload declaring `has_more`/`truncated` with no total fails as the bare fact of a cut; text output fails when a truncation marker carries no magnitude (`[truncated: 30 of 197 shown]` passes, `... output truncated` does not). Probes reach only verbs the registry already declares read-only, through `quantities._read_only_verb` (the same safety source the census uses, so a probe can never reach a write). Like `contracts audit`, the live run is on demand and its fixtures are what `./test.sh` enforces.
 
-**Outward scan** (`agent-do harness bounds scan <path> [--out FILE]`). The same detector, aimed at any project, because the pollution is already shipped and there is no map of it. Outward the context signal is a precondition rather than corroboration: a literal counts only in a file that references an LLM, DB, or HTTP client, since nothing else establishes that the number bounds a fetched set. The signal is file-scoped because imports are file-scoped in every language it reads. Each finding carries the published ceiling when the file names a model the authority knows, and names the missing authority record when it does not — the honest half of the same refusal `quantity lookup` makes. Report-only: it never rewrites a file.
+**Outward scan** (`agent-do harness bounds scan <path> [--out FILE]`). The same detector, aimed at any project, because the pollution is already shipped and there is no map of it. Outward the context signal is a precondition rather than corroboration: a literal counts only in a file that references an LLM, DB, or HTTP client, since nothing else establishes that the number bounds a fetched set. The signal is file-scoped because imports are file-scoped in every language it reads. Each finding carries the published ceiling when the file names a model the authority knows, and names the missing authority record when it does not, matching the honest refusal `quantity lookup` makes. Report-only: it never rewrites a file.
 
 ## Internal Model Roles
 
-agent-do's own LLM calls (intent routing, suggest rerank, hook routing) never hardcode a model. `models.yaml` is the source of truth; `lib/models.py` resolves it; `lib/ai_router.py:llm_call(role, ...)` executes it. Generated templates and user-selected engines are out of scope by design.
+agent-do's own LLM and media calls (intent routing, suggest rerank, hook routing, Manna Steward intake/board planning, ZPC corpus curation, and design assets/vision) never hardcode a model. `models.yaml` is the source of truth; `lib/models.py` resolves it; `lib/ai_router.py` (`llm_call` and `media_call`) executes it. Generated templates and user-selected engines are out of scope by design.
 
-- **Roles**: `fast`, `vision`, `deep`. Each declares a provider-qualified candidate `chain` (Anthropic and OpenAI models interleaved), an env override (`AGENT_DO_MODEL_FAST` / `_VISION` / `_DEEP`; `fast` also honors the older `AGENT_DO_AI_MODEL`), and a role-level `generation` policy (effort + thinking mode).
+- **Roles**: **7** roles (`fast`, `steward_intake`, `steward_board`, `vision`, `deep`, `corpus_audit`, `media`) across **4** providers (`anthropic`, `openai`, `openrouter`, `google`). Each declares a provider-qualified candidate `chain` ending in generally available public fallback models, an env override (`AGENT_DO_MODEL_<ROLE>`; `fast` also honors `AGENT_DO_AI_MODEL`), and a role-level `generation` policy (effort + thinking mode).
 - **Resolution** (`models.resolve(role)`): env override first, then the chain in order, skipping anything on the `retired` list. `models.candidates(role)` returns the full usable chain.
-- **Capability records**: per-model entries pin provider, endpoint (`messages` vs `responses`), modalities, token ceilings, and capability maps (thinking types, effort values). `generation_params` maps the role policy onto what the model actually advertises, so an unsupported effort or thinking type is silently dropped rather than sent. Requested `max_tokens` is capped to the model's recorded ceiling.
-- **Cross-provider fallback**: `llm_call` filters the chain to providers whose SDK and API key are both present, then walks it, crossing providers only on model-not-found (HTTP 404). Every fallback is reported to stderr and recorded as a `model_fallback` telemetry event. Other errors propagate; a 404 chain exhaustion raises.
-- **`agent-do models doctor`**: fetches each provider's complete model listing (Anthropic paginated to the end; pagination that claims more without a cursor fails loud), then classifies configured models: present in the listing = available; missing models get an individual probe where 404 = retired, 403 = unavailable-to-these-credentials (never auto-retired), anything else = error. `--fix` persists only verified retirements and Anthropic-published capability refreshes, atomically. `agent-do models list` and `agent-do models resolve <role>` expose the resolved state.
+- **Capability records**: per-model entries pin provider, endpoint (`messages`, `responses`, `chat_completions`, or `generate_content`), modalities, token ceilings, and capability maps (thinking types, effort values). `generation_params` maps the role policy onto what the model actually advertises, so an unsupported effort or thinking type is silently dropped rather than sent. Requested `max_tokens` is capped to the model's recorded ceiling.
+- **Cross-provider fallback**: `llm_call` and `media_call` filter the chain to configured providers and walk down the chain on model-not-found (`HTTP 404`/`400`), reporting each fallback to stderr and recording a `model_fallback` telemetry event.
+- **`agent-do models doctor`**: fetches each provider's complete model listing (Anthropic paginated to the end; pagination that claims more without a cursor fails loud), then classifies configured models: present in the listing = available; preview/frontier endpoints returning 404 on standard public keys report `preview_unavailable` rather than being destructively marked `retired` by `--fix`; 403 = unavailable-to-these-credentials (never auto-retired); anything else = error. `--fix` persists only verified retirements and capability refreshes atomically. `agent-do models list` and `agent-do models resolve <role>` expose the resolved state.
 
 ## Quantity Authority (lib/quantities.py, `harness quantity` / `harness census`)
 
-Agents invent numbers because measuring costs a tool call and guessing costs nothing. This layer inverts that trade: one place to read a published number from, one place to measure a present one, so typing a literal is the more expensive option. Two kinds, and the distinction is load-bearing.
+Agents invent numbers because measuring costs a tool call and guessing costs nothing. This layer inverts that trade: one place to read a published number from, one place to measure a present one, so typing a literal is the more expensive option. Two kinds, and the distinction is foundational.
 
-- **LOOKED_UP** — a static, versioned ceiling somebody else published (a model's `max_tokens`, an API's page limit). Lives in `models.yaml` and is answered with the record it came from, so a caller can cite it.
-- **MEASURED** — how many exist *right now* (lines, directory entries, rows behind a read command). Computed on demand, never cached into a literal, because it is true only now.
+- **LOOKED_UP**: a static, versioned ceiling somebody else published (a model's `max_tokens`, an API's page limit). Lives in `models.yaml` and is answered with the record it came from, so a caller can cite it.
+- **MEASURED**: how many exist *right now* (lines, directory entries, rows behind a read command). Computed on demand, never cached into a literal, because it is true only now.
 
 **Key grammar.** `<namespace>.<subject>.<quantity>`, e.g. `anthropic.claude-sonnet-5.max_tokens`. Parsed from the ends, never by splitting on every dot: subjects carry dots of their own (`openai.gpt-5.6-sol.max_tokens`), while namespace and quantity never do. Consumers reference a key; they never copy the value into code.
 
-**Two storage shapes in `models.yaml`, because they have two maintainers.** `models:` records are rewritten wholesale by `agent-do models doctor` from the provider's `/v1/models` response, so they carry no per-field provenance — the record is the citation and the doctor is the maintainer. `limits:` entries (page ceilings, quotas) are hand-maintained and each carries `value` + `unit` + `source` + `verified` **in data**, not in a comment: `models doctor --fix` round-trips the file through a YAML dumper and comments do not survive that.
+**Two storage shapes in `models.yaml`, because they have two maintainers.** `models:` records are refreshed by `agent-do models doctor` from the provider's `/v1/models` response, so they carry no per-field provenance; the record is the citation and the doctor is the maintainer. `limits:` entries (page ceilings, quotas) are hand-maintained and each carries `value` + `unit` + `source` + `verified` **in data**, not in a comment, so YAML serialization cannot strip provenance.
 
 **Output shape (pinned; downstream lanes code against it).**
 
@@ -270,31 +290,31 @@ Every `--json` payload also carries `ok` and `tool:"harness"`; successes add `co
 | Verb | Bare stdout | `--json` payload |
 |------|-------------|------------------|
 | `quantity lookup <key>` | the number alone, newline-terminated (shell-substitutable) | `key`, `value`, `unit` (may be `null`), `kind:"looked_up"`, `provenance{file,record,field,maintained_by[,source,verified]}` |
-| `quantity keys [--prefix P]` | one key per line, sorted | `prefix`, `total`, `keys[]` — each entry `{key,value,unit,kind,provenance}` |
+| `quantity keys [--prefix P]` | one key per line, sorted | `prefix`, `total`, `keys[]`: each entry `{key,value,unit,kind,provenance}` |
 | `census lines` | the total alone | `target`, `total`, `unit:"lines"`, `kind:"measured"`, `exact:true`, `method:"newline-count"`, `method_detail`, `final_line_unterminated`, `bytes_scanned` |
 | `census entries` | the total alone | …`unit:"entries"`, `method:"dir-scan"`, `glob`, `recursive` |
 | `census rows` | the total alone | …`unit:"rows"`, `method:"json-array"`, `verb`, `json_path` |
-| any refusal | nothing on stdout | `{ok:false, exact:false, refused:true, reason, detail}` — **no `total` key at all** |
-| any caller error | nothing on stdout | `{ok:false, error}` — **no `value` or `total` key at all** |
+| any refusal | nothing on stdout | `{ok:false, exact:false, refused:true, reason, detail}` (no `total` key at all) |
+| any caller error | nothing on stdout | `{ok:false, error}` (no `value` or `total` key at all) |
 
 **Exit codes.** `0` answered exactly · `1` the request could not run as asked (unknown or malformed key, unreadable target, non-read or undeclared verb, a `--path` that is not there) · `2` it ran but no exact count exists (payload not JSON, no array, ambiguous array, paginated, command failed, timed out). Refused and crashed must never look alike, and neither ever carries a number. Absence is the contract: a consumer that reads `payload["value"]` or `payload["total"]` on a failure gets a `KeyError`, not a silent `None`.
 
 **Census methods**, each self-reported in `method` (stable id) and `method_detail` (prose): `newline-count` counts `0x0A` bytes to match `wc -l` exactly and reports an unterminated final line in `final_line_unterminated` rather than silently adding it; `dir-scan` enumerates glob matches (`--recursive` for the whole tree); `json-array` runs an agent-do read command through argv (never a shell) and counts one JSON array.
 
-**`census rows` refuses more often than it answers, by design.** It runs only verbs the registry already declares read-only (beat union ⊆ `{snapshot, verify}`) — safety comes from the contracts layer, not a list kept alongside it, and an *undeclared* verb is refused because unknown safety is not safe. It then refuses when the payload is not JSON, contains no array, contains more than one array (name it with `--path`), or shows any sign of being one page of a larger set: `has_more`/`truncated`/`is_truncated` true, a `next_page`/`next_cursor`/`next_page_token`/`next_offset` present, or a declared `limit` exactly equal to the row count — at the page boundary a complete count and a capped one are the same number, which is precisely the failure this layer exists to prevent.
+**`census rows` refuses more often than it answers, by design.** It runs only verbs the registry already declares read-only (beat union ⊆ `{snapshot, verify}`); safety comes from the contracts layer, not a list kept alongside it, and an *undeclared* verb is refused because unknown safety is not safe. It then refuses when the payload is not JSON, contains no array, contains more than one array (name it with `--path`), or shows any sign of being one page of a larger set: `has_more`/`truncated`/`is_truncated` true, a `next_page`/`next_cursor`/`next_page_token`/`next_offset` present, or a declared `limit` exactly equal to the row count (at the page boundary a complete count and a capped one are the same number, which is precisely the failure this layer exists to prevent).
 
 **Consumers, not just producers.** `lib/ai_router.py:_cap_tokens` clamps requested output to the model's recorded ceiling, and `lib/models.py:fetch_provider_models` reads the Anthropic list-endpoint page size from `limits.anthropic/models_list.page_limit` instead of a literal. Both fail loud on absence: a guessed page size can silently return a truncated listing, and a truncated listing is how `models doctor` would decide a live model was retired.
 
 ## Manna Subsystem (tools/agent-manna, Rust)
 
-Git-backed issue tracking with a typed board grammar. Every issue is a **track** (a named grouping with intent), an **item** on a track, or a **dream** (raw intake, exempt from tracking, converted or closed with a written reason). Commits that advance an item cite it with a `Manna: mn-xxxxxx` trailer. The board is the only backlog.
+Structured issue tracking with a typed board grammar, git-tracked on private repositories (`git_tracked: true`) and local-only/gitignored on public repositories (`git_tracked: false`). Every issue is a **track** (a named grouping with intent), an **item** on a track, or a **dream** (raw intake, exempt from tracking, converted or closed with a written reason). Commits that advance an item cite it with a `Manna: mn-xxxxxx` trailer. The board is the only backlog.
 
 ### Storage and locking (src/store.rs)
 
-- `.manna/issues.jsonl` (issue records), `.manna/sessions.jsonl` (session event log), `.manna/board.yaml` (independent strict or legacy identity), `.manna/workflow.yaml` (strict workflow version and canonical handoff root), and `.manna/handoff-order.yaml` (first-class ordered item priority)
+- `.manna/issues.jsonl` (issue records), `.manna/sessions.jsonl` (session event log), `.manna/board.yaml` (independent strict or legacy identity plus `git_tracked` and optional `operator` settings), `.manna/workflow.yaml` (strict workflow version and canonical handoff root), and `.manna/handoff-order.yaml` (first-class ordered item priority)
 - `.manna/transactions/` is an ignored write-ahead journal. Each intent is HMAC-authenticated by a private key outside the worktree, installed with atomic no-clobber semantics, and bound to the canonical project root, filename, complete rows, canonical handoff, archive path, and document payload
 - `legacy-board-migration.yaml` is the one whole-board journal: it binds exact before and after rows plus every generated handoff and scaffold file, then publishes strict identity last
-- `.handoff/README.md`, `.handoff/<NN>[b<MM>]-mn-xxxxxx-<slug>.md`, and `.handoff/.archive/` are durable Git state, not scratch space
+- `.handoff/README.md`, `.handoff/<NN>[b<MM>]-mn-xxxxxx-<slug>.md`, and `.handoff/.archive/` are structured workflow state (tracked in Git on private repositories, local on public repositories), not scratch space
 - Every mutation takes the board-wide `fs2` lock across re-read, validation, state change, temp write, fsync, and atomic rename. File locks alone are insufficient because the JSONL rewrite replaces the inode
 - Malformed lines are skipped with a stderr warning, never fatal
 - Output is YAML by default (`success:` envelope), JSON with `--json`. Exit codes: 0 success, 1 user error, 2 system error (I/O, lock)
@@ -311,14 +331,13 @@ Git-backed issue tracking with a typed board grammar. Every issue is a **track**
 
 ### Workflow scaffold (src/workflow.rs)
 
-`manna init` classifies the board once in `.manna/board.yaml`. New or empty
+`manna init` classifies the board once in `.manna/board.yaml` and configures `git_tracked` (`--git-tracked true|false|auto`, defaulting to tracked on private repositories and local-only/gitignored on public repositories). New or empty
 boards are strict; pre-workflow nonempty boards are explicitly legacy. Strict
 boards install workflow version 2, `.manna/handoff-order.yaml`, and
-`.handoff/README.md`, and narrowly unignore both YAML authorities, both JSONL
-files, and `.handoff/`.
+`.handoff/README.md` (unignoring durable board files only when `git_tracked: true`).
 Removing `workflow.yaml` cannot downgrade the board because identity is stored
 separately; init restores it. Existing version-2 digests are monotonic markers:
-restoration or a forged version downgrade validates them and never re-enters
+restoration or a tampered version downgrade validates them and never re-enters
 the binding-creating migration path. The runtime lock and transaction journal
 stay ignored.
 
@@ -412,7 +431,7 @@ strict board and manifest, and require the exact owner proof when a source is
 actively claimed or blocked. Open and done sources accept authenticated
 lineage declarations without rewriting issue JSONL or handoff bytes. Manifest
 init, relation changes, and fork use a project-bound HMAC journal with exact
-before and after bytes. A fork additionally binds the archive path and bytes.
+before and after bytes. A fork also binds the archive path and bytes.
 
 `manna relations` is a local declaration read. `--resolve` joins only the
 private serve registry and returns:
@@ -450,8 +469,8 @@ with no claim.
 
 `agent-do manna serve` is the read cockpit for humans: one daemon on
 a stable loopback port, picked free on first run and kept in `$AGENT_DO_HOME/manna/serve/config.json` (Python, `tools/agent-manna/serve/`, beside the Rust core)
-renders every registered board at `/` — effective counts per board, each number
-linking to the exact section it counts — and each project at `/<name>` with
+renders every registered board at `/` (effective counts per board, each number
+linking to the exact section it counts) and each project at `/<name>` with
 three sheets (inbox · board · coordination), an inspector, a ⌘K jump/ask bar,
 and a status strip whose `debug ▸` opens live reconcile findings and the
 daemon's own numbers. Rows carry model-written one-line digests and each item a
@@ -469,7 +488,7 @@ citing ids. Two-clock cache: board+git state re-derives on file signature
 coord presence refreshes on a ten-second cadence with a content digest so
 streams push only on real change; both pages paint instantly from cheap reads
 and backfill. Loopback-only (Host and Origin checked), agents never read from
-it — `context|list|show` remain the contract — and `claim_token_hash` never
+it (`context|list|show` remain the contract), and `claim_token_hash` never
 leaves the board directory. Writes exist only as reconcile-by-click: inbox
 asks carry verb buttons (`close`, `promote`/`delete`, `sync`, `apply`) that
 POST one action each, guarded by a per-process page token, and the daemon runs
@@ -497,8 +516,11 @@ Board-grammar gate: findings exit 1, clean exits 0. Rules:
 - `dangling_track`: track edges must point at existing track rows
 - `dream_status`: dreams only carry `open` or `done`
 - `prompt_file`: a prompt pointer on a non-done issue must resolve to a file
-- `workflow_tracking`: every existing canonical board file must be present in
-  the Git index; a visible but untracked file reports `git-tracked: no`
+- `workflow_tracking`: on `git_tracked: true` private boards, every existing
+  canonical board file must be present in the Git index (a visible but untracked
+  file reports `git-tracked: no`); on `git_tracked: false` public boards, local
+  gitignored `.manna/` and `.handoff/` files emit zero `workflow_tracking` errors
+  and warn if accidentally staged
 - strict workflow rules: the scaffold exists, each active item has a canonical
   `.handoff/` pointer, the canonical document matches its authoritative digest,
   no handoff-shaped symlink aliases a root, no shadow workflow exists, and no
@@ -561,7 +583,7 @@ Boards with track rows render a track tree: one section per track, then Untracke
 
 Project-local state-and-interrupt broker for parallel agents. State lives under `<git-dir>/agent-do/coord/` (JSON files plus an `events.jsonl` journal, one flock-guarded lock file); outside a git repo it falls back to `$AGENT_DO_HOME/projects/<path-hash>/coord/`.
 
-- **Identity anchoring**: under a host-bound runtime (the Antigravity CLI: `agy` is the nearest runtime process above the call) the session is the conversation Manna has bound to that process, and no variable is read for it. What Manna answers depends on the agent-do home the caller's environment names, so the label alone is not taken. A caller that could not have chosen its home (the session's own hook, in the `agy` process's POSIX session, or a caller whose agent-do home is the user's own as the password database gives it) is the conversation and puts its proof on the record; any other caller is the conversation only when the record already carries its Manna proof, and is otherwise refused (exit 2) at identification and under the store lock at every write. Coord asks Manna and acts only on an answer stated under the identity contract it knows (`manna-identity/1`) and consistent with the `agy` process it found; any other answer, an older Manna's included, identifies nobody (exit 2), as do a process that came to run two conversations, a command marked with another conversation, and a `claude`, `codex` or second `agy` started beneath `agy`. The walk goes to the root, as Manna's does. A caller holding an explicit pin beneath `agy` is named by its proof and by nothing it says (`pinned_identity`, `CoordStore._hold_pin`): a session it names is accepted only when that session's record already carries the pin's proof, and naming none it is the session coord minted for the proof (`sessions.json`, key `manna-pin|<proof>`). Another proof, no proof, no record and an unreadable store are refusals, made at identification and again inside every `locked()` section. A hook payload's own `session_id` is recorded there only when it is the bound conversation. Everywhere else a hook payload's `session_id` comes first, then `AGENT_DO_COORD_SESSION` (pinned by the SessionStart hook from the Claude session id) → thread env vars (`CODEX_THREAD_ID`, `CLAUDE_THREAD_ID`, `CLAUDE_SESSION_ID`, `CLAUDE_AGENT_ID`) → a session UUID minted at first contact, keyed to the anchoring process (tmux pane or host + pid + process start time). A recycled pane therefore never inherits a dead session's identity; the previous occupants of a re-anchored pane are tombstoned dead when their anchor is verifiably gone.
+- **Identity anchoring**: under a host-bound runtime (the Antigravity CLI: `agy` is the nearest runtime process above the call) the session is the conversation Manna has bound to that process, and no variable is read for it. What Manna answers depends on the agent-do home the caller's environment names, so the label alone is not taken. A caller that could not have chosen its home (the session's own hook, in the `agy` process's POSIX session, or a caller whose agent-do home is the user's own as the password database gives it) is the conversation and puts its proof on the record; any other caller is the conversation only when the record already carries its Manna proof, and is otherwise refused (exit 2) at identification and under the store lock at every write. Coord asks Manna and acts only on an answer stated under the identity contract it knows (`manna-identity/1`) and consistent with the `agy` process it found; any other answer, an older Manna's included, identifies nobody (exit 2), as do a legacy conflicted record, a command marked with another conversation, and a `claude`, `codex` or second `agy` started beneath `agy`. The walk goes to the root, as Manna's does. A caller holding an explicit pin beneath `agy` is named by its proof and by nothing it says (`pinned_identity`, `CoordStore._hold_pin`): a session it names is accepted only when that session's record already carries the pin's proof, and naming none it is the session coord minted for the proof (`sessions.json`, key `manna-pin|<proof>`). Another proof, no proof, no record and an unreadable store are refusals, made at identification and again inside every `locked()` section. A hook payload's own `session_id` is recorded there only when it is the bound conversation. Everywhere else a hook payload's `session_id` comes first, then `AGENT_DO_COORD_SESSION` (pinned by the SessionStart hook from the Claude session id) → thread env vars (`CODEX_THREAD_ID`, `CLAUDE_THREAD_ID`, `CLAUDE_SESSION_ID`, `CLAUDE_AGENT_ID`) → a session UUID minted at first contact, keyed to the anchoring process (tmux pane or host + pid + process start time). A recycled pane therefore never inherits a dead session's identity; the previous occupants of a re-anchored pane are tombstoned dead when their anchor is verifiably gone.
 - **Liveness classification**: presence is verified, not assumed. `kill -0` plus a `ps lstart` start-time match distinguishes a live process from a recycled pid, and only a verified anchor may prove death: the runtime process the ancestry walk found (`claude`, `codex`, `agy`, or a name in `AGENT_DO_COORD_ANCHOR_NAMES`) or an explicit `AGENT_DO_COORD_PID` pin, with a known start time (`anchor: runtime|explicit`, `anchor_verified: true` on the record). A coord call from an orphaned process, such as the pulse hook's backgrounded and disowned subshell, has an ancestry that ends at launchd, falls back to a session leader that is gone in milliseconds, and is recorded unverified (`session-leader`/`parent`); such a registration refreshes presence but never replaces a verified anchor on the same record, its liveness is unverifiable rather than false, and the owning session's next foreground call repairs the anchor (mn-dd9be1: before this rule every pulse rewrote a live Claude lane's record to an exited shell's pid, and peers read the lane dead). A record written before the anchor kind existed keeps the process check when it carries a start time and is unverifiable when it does not. Peers render as `active` (lease current), `idle` (seen within the idle window, default 48h), `dead` (verified gone or tombstoned), `stopped` (retired via `stop`/`bye`), or `stale`; `peers --json` rows carry `anchor` (kind, verified, liveness: `alive`/`gone`/`unverifiable`) and the text view marks `liveness:unverifiable`. `peers --active-only` and `--writers` filter; `stop` and `bye` are Stop-hook-safe lifecycle verbs. A coord call made as a session registers that session before it does anything else (`stop` retires it instead): it renews the session's lease, and from a verified process the record does not carry it resumes a retired record (a call from the anchor already on a departed record, or from an unverified one, is polling and changes nothing). `peers --observe` is the read for a program that is nobody's presence, which is how Manna's lifecycle rulings (`reconcile`, `assess`, `managed release`) read coord: no caller is identified, nothing is registered, renewed, revived or pruned, no store is created where none exists, no row is marked `current`, and the JSON answer carries `observed: true` (mn-1d4f4b).
 - **Roles and territories**: `role set builder|auditor|researcher|overseer [--mode writer|read-only] --territory <path>...` declares exclusive write domains (builder defaults to writer; the rest to read-only). Overlapping writers generate a contention interrupt on both sides; an auditor on a writer's paths generates a courtesy notice.
 - **Structured focus**: goal, phase (`building|gating|watching|quiet|blocked|stopped`), note, `blocking_on`, `last_ship`.
@@ -588,9 +610,9 @@ Per-repository opt-in landing of board work without branch shepherding (mn-54fe4
 
 ## Hooks Architecture
 
-Canonical hooks live in the repo (`hooks/claude/`, `hooks/codex/`); installed hooks under `~/.claude/hooks/` and `~/.codex/hooks/` are thin version-tagged wrappers written by `install.sh` (`WRAPPER_VERSION` 2). Each wrapper resolves the repo root via `AGENT_DO_REPO`, then the `~/.agent-do/install-path` breadcrumb, adds `<repo>/lib/` to `sys.path` for Python hooks, and delegates (bash `exec`, Python `runpy.run_path`). `git pull` on the repo changes hook behavior on the next event with no reinstall. See docs/INTEGRATION.md for registration.
+Canonical hooks live in the repo (`hooks/claude/`, `hooks/codex/`, `hooks/cursor/`, `hooks/antigravity/`); installed hooks under `~/.claude/hooks/` and `~/.codex/hooks/` are thin version-tagged wrappers written by `install.sh` (`WRAPPER_VERSION` 2), while Cursor installs self-contained protocol adapters plus generated wrappers under `~/.cursor/hooks/` and Antigravity CLI installs its lifecycle wrapper under `~/.agent-do/hooks/antigravity/`. Each wrapper resolves the repo root via `AGENT_DO_REPO`, then the `~/.agent-do/install-path` breadcrumb, adds `<repo>/lib/` to `sys.path` for Python hooks, and delegates (bash `exec`, Python `runpy.run_path`). `git pull` on the repo changes hook behavior on the next event with no reinstall. See docs/INTEGRATION.md for registration.
 
-Every Claude hook is advisory: they inject context or run cleanup, and never block.
+Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` defaults to advisory nudges; and `Stop` hooks (`agent-do-coord-doorbell.py` for unacknowledged obligations and `agent-do-design-stop-gate.py` for unaudited UI edits in the per-session `touch_ledger`) emit single-bounce `decision: "block"` continuations when action is required before ending a turn.
 
 ### SessionStart (`hooks/claude/agent-do-session-start.sh`)
 
@@ -605,7 +627,7 @@ Resolves agent-do (PATH → `~/.local/bin` symlink → breadcrumb → script-rel
   - coord context (2s bounds): active interrupts if any exist, else a focus reminder when active peers exist and this agent has no focus
   - the **Manna Board**: gated on `$CWD/.manna` existing; injects `manna context --max-tokens 1500` (2s bound) plus claim/done working instructions
   - the **drift greeting**: if `.manna/drift.yaml` exists and contains findings, its first 30 lines are injected with instructions to reconcile before claiming new work
-  - additional gated blocks for always-active skill loading and frontend/zpc project detection (the presence signals are tabulated in docs/INTEGRATION.md)
+  - additional gated blocks for always-active skill loading and frontend project detection (`SessionStart` injects zero bytes of ZPC memory under ZPC v2; the presence signals are tabulated in docs/INTEGRATION.md)
 
 Subprocess calls run under `bounded_run`, a perl wrapper that sets a process group and SIGKILLs the whole group on alarm expiry, so a wedged spawn degrades to a missing section instead of eating the hook's registered 10s timeout.
 
@@ -619,7 +641,7 @@ Classifies each prompt and emits high-confidence context only. Claude Code kills
 
 Nudge mode: emits `hookSpecificOutput.additionalContext`; the command always runs. Per-session state (keyed by session id) gates repetition: an observed `agent-do <tool>` invocation is recorded as a demonstration that suppresses future nudges for that tool, and emission frequency decays. The cascade per command:
 
-1. skip-patterns (git, npm, python, localhost curl, and other safe commands); an `agent-do` invocation additionally gets an advisory safety heads-up when the verb is marked `destructive` or `sensitive` in its contract
+1. skip-patterns (git, npm, python, localhost curl, and other safe commands); an `agent-do` invocation also gets an advisory safety heads-up when the verb is marked `destructive` or `sensitive` in its contract
 2. docs-fetch nudge toward `agent-do context`
 3. registry-driven hard nudge via `routing.raw_cli_equivalents` (closest replacement command plus readiness fix)
 4. legacy friendly-reminder patterns
@@ -632,7 +654,7 @@ Presence-gated cleanup, always exit 0. In repos whose git dir already has a coor
 
 ### Codex and Cursor
 
-`hooks/codex/` and `hooks/cursor/` carry `SessionStart`, `UserPromptSubmit`/`beforeSubmitPrompt`, `PreToolUse`, `PostToolUse`/`afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py` running sub-100ms `design audit --fast`), and `Stop` (`agent-do-coord-doorbell.py` on Codex and `agent-do-design-stop-gate.py` on both) equivalents delegating to the shared canonical hooks. Codex supports `hookSpecificOutput.additionalContext` on PreToolUse (May 2026 hooks release); it parses but does not enforce deny decisions, so block mode is effectively Claude-only.
+`hooks/codex/` (10 installed hook wrappers) and `hooks/cursor/` (6 active hook registrations across 7 installed files: 3 self-contained protocol adapters, `cursor_compat.py`, and 3 generated wrappers) carry `SessionStart`, `UserPromptSubmit`/`beforeSubmitPrompt`, `PreToolUse`, `PostToolUse`/`afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py` running sub-100ms `design audit --fast`), and `Stop` (`agent-do-coord-doorbell.py` + `agent-do-design-stop-gate.py` on Codex, `agent-do-design-stop-gate.py` on Cursor) equivalents delegating to the shared canonical hooks. Codex supports `hookSpecificOutput.additionalContext` on PreToolUse; it parses but does not enforce deny decisions, so PreToolUse block mode is effectively Claude-only.
 
 Codex does not expose a persistent environment-export channel from SessionStart.
 Manna therefore derives a stable ownership proof from `CODEX_THREAD_ID` under
@@ -656,11 +678,11 @@ sessions get no hooks. `manna dispatch --runtime opencode` requires OpenCode
 
 ### Antigravity CLI
 
-`hooks/antigravity/agent-do-antigravity-hook.py` is one adapter for every event
+`hooks/antigravity/agent-do-antigravity-hook.py` is one adapter for all five events
 agent-do registers in `~/.gemini/config/hooks.json` (`SessionStart`,
-`PreInvocation`, `PreToolUse` for `run_command`, `Stop`). `agy` names its
+`PreInvocation`, `PreToolUse` for `run_command`, `PostToolUse`, `Stop`). `agy` names its
 conversation to its hooks (`conversationId` on stdin). Identity is bound to the
-process rather than carried in the environment (mn-9c9959):
+process rather than carried in the environment (mn-9c9959, mn-77b683):
 
 - The adapter pipes the payload to `manna identity --bind-hook antigravity`.
   The payload only nominates a conversation. Manna (`src/host.rs`) takes it on
@@ -676,19 +698,11 @@ process rather than carried in the environment (mn-9c9959):
   zone so the start time is one string for the writer and every reader). The
   state directory and an optional replacement requirement come from
   `$AGENT_DO_HOME/manna/host-runtimes.json`, beside the identity key.
-- One process is one conversation: the first its hooks name, which goes on
-  the record before anything is asked about it (`pending` until the checks
-  pass, and identifying nobody until then). The same conversation again,
-  once taken, is a no-op with no checks. Any other conversation named by a
-  hook of that process never rebinds and is never checked: the record gains
-  `conflict` and every identity question beneath that process is refused for
-  as long as it runs. A subagent's conversation is such a second one: it
-  runs inside its parent's `agy` process, its commands cannot be told from
-  the parent's there, and a marker in the environment is the command's own
-  to change, so from its first hook event neither is identified. The store
+- One process holds one verified root conversation: the first verified conversation its hooks name goes on
+  the record (`pending` until checks pass, identifying nobody until then). The same root conversation again,
+  once taken, is a no-op with no checks. When a subagent runs inside its parent's `agy` process, a hook naming a different child conversation returns `subagent` without changing or conflicting the root binding (mn-77b683), so the parent conversation keeps its authenticated Manna and Coord identity throughout the `agy` process lifetime. Subagent hooks do not re-run parent lifecycle/pane-state hooks, and commands beneath `agy` require a valid `ANTIGRAVITY_CONVERSATION_ID` matching the bound root conversation (a mismatched `ANTIGRAVITY_CONVERSATION_ID` fails closed as `mismatch`). The store
   lock is held around each read-and-write and released while the system is
-  asked about the process, so recording a second conversation never waits
-  on another process's checks.
+  asked about the process, so hook probes never block on another process's checks.
 - An ancestry Manna cannot see is not a clean one. When the system's `ps`
   (asked by path, never through `PATH`) cannot run, or the rows do not reach
   the root, a marked shell is `unverified` and an unmarked one is read from
@@ -736,9 +750,9 @@ environment path.
 A binding belongs to one process incarnation, so a recycled pane or pid
 inherits nothing, while a resumed conversation derives the same proof from the
 same id on its new process. The contract a launcher follows (what to clear,
-the sandbox setting), and the limits (no session-end event, no per-subagent
-identity, macOS only, nothing against a process that writes the store or
-detaches itself from `agy`), are in docs/LAUNCH-IDENTITY.md.
+the sandbox setting), and the limits (no session-end event, subagents preserve
+root binding without separate per-subagent identity, macOS process codesign checks,
+and local same-UID trust boundary), are in docs/LAUNCH-IDENTITY.md.
 
 ## Framework Libraries
 
@@ -776,7 +790,7 @@ json_list ...                # JSON array output
 
 ## Tool Concurrency Classification
 
-Every tool declares `concurrency: read|write|mixed` in `registry.yaml`; the counts in the current registry are 17 read, 17 write, 62 mixed (96 total). The field is a coarse summary validated against the contracts write surface; per-verb truth lives in the contracts blocks, and `harness contracts surface --json` is the machine-readable form orchestrators should consume. Read-only tools parallelize freely; write tools serialize; mixed tools require per-command inspection.
+Every tool declares `concurrency: read|write|mixed` in `registry.yaml`; the counts in the current registry are 16 read, 17 write, 70 mixed (103 total). The field is a coarse summary validated against the contracts write surface; per-verb truth lives in the contracts blocks, and `harness contracts surface --json` is the machine-readable form orchestrators should consume. Read-only tools parallelize freely; write tools serialize; mixed tools require per-command inspection.
 
 ## Exit Codes
 

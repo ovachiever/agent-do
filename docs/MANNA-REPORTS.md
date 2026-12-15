@@ -133,10 +133,5 @@ reports larger than 1 MB without body replication into summaries.
 `DerivationTests.test_report_contract_is_shared_by_show_state_and_estate_without_report_bodies`.
 It supplies a large-report consumer fixture, executes `show` and the real estate
 entry point, compares estate's overview with Rust state, and checks invalidation
-for all report source files. Holy consumers can use these same fixture shapes;
+for all report source files. Host consumers can use these same fixture shapes;
 rendering belongs to their own source orders.
-
-**TL;DR (12th grade):** Full reports are available before and after completion.
-Board lists carry small references and truthful review status; opening a report
-loads its text and history. Ordinary workers can save a report without acquiring
-a supervisor or changing how their work is completed.
