@@ -1,7 +1,7 @@
 name: nightly-audit
 
-# Behavioral audit of the declared read surface, in CI, nightly. The local
-# launchd schedule (Erik's machine) may be off; this is the always-on guard.
+# Behavioral audit of the declared read surface, in CI, nightly. Local
+# scheduled jobs may be off; this workflow is the always-on CI guard.
 # Network probing stays OFF — no cloud creds in CI — so this grades the
 # local/offline read surface. Failures (a verb violating its declared shape)
 # fail the job; schema drift is surfaced but non-fatal.
@@ -21,13 +21,33 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
-      - run: pip install pyyaml
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Install GNU Bash 4.4+ (runner ships 3.2)
         run: |
           brew list bash >/dev/null 2>&1 || brew install bash
           mkdir -p "$HOME/.cibin"
           ln -sf "$(brew --prefix)/bin/bash" "$HOME/.cibin/bash"
           echo "$HOME/.cibin" >> "$GITHUB_PATH"
+      - name: Install Python dependencies and syntax check
+        run: |
+          python3 -m pip install -r requirements.txt
+          python3 - <<'PY'
+          import py_compile
+          from pathlib import Path
+
+          skip_dirs = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
+          for path in sorted(Path(".").rglob("*.py")):
+              if any(part in skip_dirs for part in path.parts) or not path.is_file():
+                  continue
+              py_compile.compile(str(path), doraise=True)
+          PY
+      - name: Build Rust and Node tools
+        run: |
+          (cd tools/agent-manna && cargo build --release)
+          (cd tools/agent-unbrowse && npm ci --omit=dev)
+          (cd tools/agent-browse && npm ci --omit=dev)
       - name: Behavioral audit (network off, schema-check on)
         run: |
           ./agent-do harness contracts audit --schema-check --out audit-report.md --json > audit.json

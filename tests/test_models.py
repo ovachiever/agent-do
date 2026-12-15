@@ -173,6 +173,7 @@ def main() -> None:
             check_cross_provider_fallback(Path(tmp))
             check_openrouter_and_google_generation(Path(tmp))
             check_doctor_retired_vs_unavailable(Path(tmp))
+            check_bundled_chains_and_preview_doctor_guard(Path(tmp))
         finally:
             os.environ.clear()
             os.environ.update(old_env)
@@ -463,6 +464,137 @@ def check_doctor_retired_vs_unavailable(tmp: Path) -> None:
         fixed["retired"]["openai"] == [],
         f"unavailable model persisted as retired: {fixed}",
     )
+
+
+def check_bundled_chains_and_preview_doctor_guard(tmp: Path) -> None:
+    import models as models_module
+
+    old_path = os.environ.get("AGENT_DO_MODELS_FILE")
+    try:
+        os.environ.pop("AGENT_DO_MODELS_FILE", None)
+        bundled = load_config()
+    finally:
+        if old_path is not None:
+            os.environ["AGENT_DO_MODELS_FILE"] = old_path
+
+    roles = bundled.get("roles") or {}
+    records = bundled.get("models") or {}
+    expected_primaries = {
+        "fast": "openrouter/openai/gpt-6.1-terra",
+        "steward_intake": "openrouter/openai/gpt-6.1-terra",
+        "steward_board": "anthropic/claude-opus-5-5",
+        "vision": "google/gemini-4-neon",
+        "deep": "anthropic/claude-opus-5-5",
+        "corpus_audit": "google/gemini-4-carbon",
+        "media": "google/gemini-nano-banana-3",
+    }
+    for role, expected_primary in expected_primaries.items():
+        chain = roles[role]["chain"]
+        require(
+            chain[0] == expected_primary,
+            f"role '{role}' primary drifted from {expected_primary}: {chain}",
+        )
+        ga_tails = [ref for ref in chain if records.get(ref, {}).get("tier") == "ga"]
+        require(
+            bool(ga_tails),
+            f"role '{role}' lacks a public GA fallback in chain: {chain}",
+        )
+        for ga_ref in ga_tails:
+            rec = records[ga_ref]
+            require(
+                bool(rec.get("source")) and bool(rec.get("verified")),
+                f"GA fallback {ga_ref} must carry source and verified fields: {rec}",
+            )
+
+    # Simulate probing the bundled models.yaml with standard public keys that
+    # list ONLY public GA models and return 404 on every frontier/preview ID.
+    ga_listings = {
+        "anthropic": [
+            {
+                "id": "claude-opus-4-6",
+                "max_input_tokens": 1000000,
+                "max_tokens": 128000,
+                "capabilities": records["anthropic/claude-opus-4-6"]["capabilities"],
+            },
+            {
+                "id": "claude-haiku-4-5-20251001",
+                "max_input_tokens": 200000,
+                "max_tokens": 64000,
+                "capabilities": records["anthropic/claude-haiku-4-5-20251001"][
+                    "capabilities"
+                ],
+            },
+        ],
+        "google": [
+            {"id": "gemini-2.5-pro"},
+            {"id": "gemini-2.5-flash"},
+            {"id": "gemini-2.5-flash-image"},
+        ],
+        "openai": [{"id": "gpt-4.1"}],
+        "openrouter": [{"id": "openai/gpt-4.1"}],
+    }
+
+    original_request = models_module._provider_request
+
+    def not_found_request(provider: str, _url: str):
+        raise models_module.ProviderProbeError(provider, 404, "not found")
+
+    models_module._provider_request = not_found_request
+    try:
+        report = doctor_report(
+            bundled,
+            fetch_models=lambda provider: ga_listings.get(provider, []),
+            probe_model=models_module.probe_provider_model,
+            credential_present=lambda _provider: True,
+        )
+    finally:
+        models_module._provider_request = original_request
+
+    require(
+        report["ok"] is True,
+        f"public-key doctor probe must succeed without error: {report}",
+    )
+    require(
+        report["retired_candidates"] == {},
+        f"frontier/preview 404s must never become retired_candidates: {report}",
+    )
+    preview_statuses = {
+        f"{item['provider']}/{item['model']}": item["status"]
+        for item in report["models"]
+    }
+    for frontier_ref in (
+        "google/gemini-4-neon",
+        "google/gemini-nano-banana-3",
+        "anthropic/claude-opus-5-5",
+        "openrouter/openai/gpt-6.1-terra",
+    ):
+        require(
+            preview_statuses.get(frontier_ref) == "preview_unavailable",
+            f"expected preview_unavailable for {frontier_ref}, got: {preview_statuses.get(frontier_ref)}",
+        )
+
+    seeded_text = "# preserve comment header\n" + (ROOT / "models.yaml").read_text(
+        encoding="utf-8"
+    )
+    guarded_path = tmp / "guarded-models.yaml"
+    guarded_path.write_text(seeded_text, encoding="utf-8")
+    old_models_env = os.environ.get("AGENT_DO_MODELS_FILE")
+    try:
+        os.environ["AGENT_DO_MODELS_FILE"] = str(guarded_path)
+        fixed = apply_doctor_fixes(report, bundled)
+    finally:
+        if old_models_env is None:
+            os.environ.pop("AGENT_DO_MODELS_FILE", None)
+        else:
+            os.environ["AGENT_DO_MODELS_FILE"] = old_models_env
+
+    for provider_retired in (fixed.get("retired") or {}).values():
+        require(
+            "gemini-4-neon" not in provider_retired
+            and "gemini-nano-banana-3" not in provider_retired
+            and "claude-opus-5-5" not in provider_retired,
+            f"frontier model destructively retired: {fixed['retired']}",
+        )
 
 
 if __name__ == "__main__":

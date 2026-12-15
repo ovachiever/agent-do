@@ -24,6 +24,8 @@
 #
 # Usage:
 #   ./install.sh                  # Install (asks before touching settings.json)
+#   ./install.sh --yes            # Non-interactive build of Node, Playwright, and Rust toolchains
+#   ./install.sh --python <path>  # Pin an explicit Python 3.10+ interpreter instead of .venv
 #   ./install.sh --register-hooks # Install and register hooks without asking
 #   ./install.sh --print-only     # Never modify settings.json; just print the snippet
 #   ./install.sh --codex          # Force Codex install even without ~/.codex/
@@ -34,7 +36,7 @@
 #   ./install.sh --no-antigravity # Skip it even when agy is installed
 #   ./install.sh --antigravity-retire-legacy
 #                                 # With --register-hooks: also switch off ("enabled": false) the
-#                                 # older holy-and-agent-do bridge entry, which speaks for the same
+#                                 # older legacy session-bridge entry, which speaks for the same
 #                                 # session a second time. Deletes nothing; never the default
 #   ./install.sh --antigravity-only [--register-hooks] [--antigravity-retire-legacy]
 #                                 # Only the Antigravity CLI hook: its wrapper, agent-do's trust record
@@ -106,8 +108,13 @@ antigravity_trouble="no"
 # Default: auto (yes if OpenCode 2.x or its config directory is present).
 INSTALL_OPENCODE="auto"
 OPENCODE_ONLY="no"
-for arg in "$@"; do
-    case "$arg" in
+EXPLICIT_PYTHON_ARG=""
+AUTO_BUILD_DEPS="no"
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+    AUTO_BUILD_DEPS="yes"
+fi
+while [[ $# -gt 0 ]]; do
+    case "$1" in
         --codex)          INSTALL_CODEX="yes" ;;
         --no-codex)       INSTALL_CODEX="no"  ;;
         --cursor)         INSTALL_CURSOR="yes" ;;
@@ -121,7 +128,19 @@ for arg in "$@"; do
         --opencode-only)  OPENCODE_ONLY="yes"; INSTALL_OPENCODE="yes" ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     REGISTER_HOOKS="no"  ;;
+        --yes|-y)         AUTO_BUILD_DEPS="yes" ;;
+        --python)
+            shift
+            EXPLICIT_PYTHON_ARG="${1:-}"
+            ;;
+        --python=*)
+            EXPLICIT_PYTHON_ARG="${1#--python=}"
+            ;;
+        --uninstall)
+            DO_UNINSTALL="yes"
+            ;;
     esac
+    shift
 done
 
 # Colors (skip if not a terminal)
@@ -468,7 +487,7 @@ report_antigravity_status() {
             OVERRIDE)     warn "${detail}" ;;
             UNTRUSTED)    info "Removed the Antigravity entry from ${detail}" ;;
             # One voice per session (mn-b62013): another enabled entry that
-            # names the session, runs agent-do's hooks or writes Holy's pane
+            # names the session, runs agent-do's hooks or writes external pane
             # state is a second one. The registration is one answer; ready is
             # a session's, and also needs every documented source of hooks for
             # that session's project read or absent, with nothing left open.
@@ -532,6 +551,38 @@ def _resolve_repo():
     return None
 
 
+def _maybe_reexec_pinned_python(repo: Path) -> None:
+    if os.environ.get("_AGENT_DO_WRAPPER_REEXEC") == "1":
+        return
+    try:
+        import yaml  # noqa: F401
+        return
+    except ModuleNotFoundError:
+        pass
+    home_dir = Path(os.environ.get("AGENT_DO_HOME", Path.home() / ".agent-do")).expanduser()
+    candidates = []
+    if os.environ.get("AGENT_DO_PYTHON"):
+        candidates.append(Path(os.environ["AGENT_DO_PYTHON"]).expanduser())
+    for pin in (home_dir / "python-path", Path.home() / ".agent-do" / "python-path"):
+        if pin.is_file():
+            try:
+                raw = pin.read_text(encoding="utf-8").strip()
+                if raw:
+                    candidates.append(Path(raw).expanduser())
+            except OSError:
+                pass
+    candidates.append(repo / ".venv" / "bin" / "python3")
+    current = Path(sys.executable).resolve()
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            try:
+                if candidate.resolve() != current:
+                    os.environ["_AGENT_DO_WRAPPER_REEXEC"] = "1"
+                    os.execv(str(candidate), [str(candidate), *sys.argv])
+            except OSError:
+                continue
+
+
 def main():
     repo = _resolve_repo()
     if repo is None:
@@ -544,6 +595,7 @@ def main():
     if not hook.is_file():
         sys.stderr.write(f"[$hook_name wrapper] canonical hook missing: {hook}\\n")
         return
+    _maybe_reexec_pinned_python(repo)
     sys.path.insert(0, str(repo / "lib"))
     runpy.run_path(str(hook), run_name="__main__")
 
@@ -891,7 +943,7 @@ uninstall() {
     exit 0
 }
 
-if [ "${1:-}" = "--uninstall" ]; then
+if [ "${DO_UNINSTALL:-no}" = "yes" ]; then
     uninstall
 fi
 
@@ -1249,40 +1301,60 @@ if [ "$should_install_opencode" = "yes" ]; then
     install_opencode_plugin || warn "The OpenCode plugin is not installed; the rest of the install goes on"
 fi
 
-# 5. Python dependencies
+# 5. Python dependencies (PEP-668 safe managed .venv unless --python / AGENT_DO_PYTHON is pinned)
 step "Installing Python dependencies"
 PYTHON_BIN=""
-if [[ -n "${AGENT_DO_PYTHON:-}" ]]; then
-    PYTHON_BIN="$(command -v "$AGENT_DO_PYTHON" 2>/dev/null || true)"
-    [[ -z "$PYTHON_BIN" && -x "$AGENT_DO_PYTHON" ]] && PYTHON_BIN="$AGENT_DO_PYTHON"
+REQUESTED_PYTHON="${EXPLICIT_PYTHON_ARG:-${AGENT_DO_PYTHON:-}}"
+if [[ -n "$REQUESTED_PYTHON" ]]; then
+    PYTHON_BIN="$(command -v "$REQUESTED_PYTHON" 2>/dev/null || true)"
+    [[ -z "$PYTHON_BIN" && -x "$REQUESTED_PYTHON" ]] && PYTHON_BIN="$REQUESTED_PYTHON"
     if [[ -z "$PYTHON_BIN" ]] || ! "$PYTHON_BIN" -c \
         'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
         >/dev/null 2>&1; then
-        warn "AGENT_DO_PYTHON must name Python 3.10 or newer: $AGENT_DO_PYTHON"
+        warn "Explicit Python override must name Python 3.10 or newer: $REQUESTED_PYTHON"
         PYTHON_BIN=""
     fi
 else
+    SEED_PYTHON=""
     for candidate in \
-        "$(command -v python3 2>/dev/null || true)" \
+        "$REPO_DIR/.venv/bin/python3" \
         "$REPO_DIR/.venv/bin/python" \
+        "$(command -v python3 2>/dev/null || true)" \
         /opt/homebrew/bin/python3 \
         /usr/local/bin/python3 \
+        /usr/bin/python3 \
         /home/linuxbrew/.linuxbrew/bin/python3
     do
         [[ -n "$candidate" && -x "$candidate" ]] || continue
         if "$candidate" -c \
             'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' \
             >/dev/null 2>&1; then
-            PYTHON_BIN="$candidate"
+            SEED_PYTHON="$candidate"
             break
         fi
     done
+    if [[ -n "$SEED_PYTHON" ]]; then
+        VENV_DIR="$REPO_DIR/.venv"
+        if [[ ! -x "$VENV_DIR/bin/python3" ]]; then
+            if "$SEED_PYTHON" -m venv "$VENV_DIR" >/dev/null 2>&1; then
+                info "Created managed virtualenv at $VENV_DIR"
+            else
+                warn "Could not create $VENV_DIR with $SEED_PYTHON -m venv (install python3-venv if on Debian/Ubuntu)"
+            fi
+        fi
+        if [[ -x "$VENV_DIR/bin/python3" ]]; then
+            PYTHON_BIN="$VENV_DIR/bin/python3"
+        else
+            PYTHON_BIN="$SEED_PYTHON"
+        fi
+    fi
 fi
 
 if [[ -n "$PYTHON_BIN" ]] && \
-    "$PYTHON_BIN" -m pip install -r "$REPO_DIR/requirements.txt" --quiet 2>/dev/null && \
+    "$PYTHON_BIN" -m pip install -r "$REPO_DIR/requirements.txt" --quiet && \
     "$PYTHON_BIN" -c 'import yaml' >/dev/null 2>&1; then
     PYTHON_BIN="$("$PYTHON_BIN" -c 'import sys; print(sys.executable)')"
+    export AGENT_DO_PYTHON="$PYTHON_BIN"
     python_pin_pending=""
     if python_pin_pending="$(mktemp "$PYTHON_PIN_PATH.XXXXXX")" && \
         printf '%s\n' "$PYTHON_BIN" > "$python_pin_pending" && \
@@ -1295,36 +1367,61 @@ if [[ -n "$PYTHON_BIN" ]] && \
 elif [[ -n "$PYTHON_BIN" ]]; then
     warn "Python dependency install failed. Try: $PYTHON_BIN -m pip install -r requirements.txt"
 else
-    warn "Python 3.10+ not found. Set AGENT_DO_PYTHON to an absolute interpreter path"
+    warn "Python 3.10+ not found. Set AGENT_DO_PYTHON or pass --python <path>"
 fi
 
-# 6. Optional: Node.js tools
-step "Optional: Browser tools (agent-browse, agent-unbrowse)"
+# 6. Optional: Node.js tools + Playwright headless Chromium
+step "Browser tools (agent-browse, agent-unbrowse, chromium-headless-shell)"
 if command -v npm &>/dev/null; then
-    # `|| answer=""` keeps an unattended run (stdin at /dev/null, CI) from
-    # dying on EOF under `set -e`; an unanswered prompt means "no".
-    read -rp "Install Node.js deps for browse/unbrowse? [y/N] " answer || answer=""
-    if [[ "$answer" =~ ^[Yy] ]]; then
-        (cd "$REPO_DIR/tools/agent-browse" && npm install --quiet 2>/dev/null) && \
-            info "agent-browse deps installed" || warn "agent-browse npm install failed"
-        (cd "$REPO_DIR/tools/agent-unbrowse" && npm install --quiet 2>/dev/null) && \
-            info "agent-unbrowse deps installed" || warn "agent-unbrowse npm install failed"
+    do_node_build="$AUTO_BUILD_DEPS"
+    if [[ "$do_node_build" != "yes" ]]; then
+        # `|| answer=""` keeps an unattended run (stdin at /dev/null) from
+        # dying on EOF under `set -e`; pass --yes or CI=true for auto-builds.
+        if [[ -t 0 ]]; then
+            read -rp "Install Node.js deps and Playwright headless Chromium? [y/N] " answer || answer=""
+            [[ "$answer" =~ ^[Yy] ]] && do_node_build="yes"
+        fi
+    fi
+    if [[ "$do_node_build" == "yes" ]]; then
+        if (cd "$REPO_DIR/tools/agent-browse" && { [[ -f package-lock.json ]] && npm ci --quiet || npm install --quiet; }); then
+            info "agent-browse deps installed"
+            if (
+                cd "$REPO_DIR/tools/agent-browse"
+                pw_ver="$(node -p "require('./node_modules/playwright-core/package.json').version" 2>/dev/null || true)"
+                npx -y "playwright@${pw_ver:-latest}" install chromium-headless-shell
+            ); then
+                info "Playwright chromium-headless-shell installed"
+            else
+                warn "Playwright chromium-headless-shell install failed"
+            fi
+        else
+            warn "agent-browse npm install failed"
+        fi
+        if (cd "$REPO_DIR/tools/agent-unbrowse" && { [[ -f package-lock.json ]] && npm ci --quiet || npm install --quiet; }); then
+            info "agent-unbrowse deps installed"
+        else
+            warn "agent-unbrowse npm install failed"
+        fi
     else
-        info "Skipped (run later: cd tools/agent-browse && npm install)"
+        info "Skipped (pass --yes or run: cd tools/agent-browse && npm ci && npx playwright install chromium-headless-shell)"
     fi
 else
     warn "npm not found — browser tools require Node.js 18+"
 fi
 
 # 7. Optional: Rust tool
-step "Optional: Issue tracker (agent-manna)"
+step "Issue tracker (agent-manna)"
 if command -v cargo &>/dev/null; then
-    read -rp "Build agent-manna (Rust)? [y/N] " answer || answer=""
-    if [[ "$answer" =~ ^[Yy] ]]; then
-        (cd "$REPO_DIR/tools/agent-manna" && cargo build --release --quiet 2>/dev/null) && \
+    do_rust_build="$AUTO_BUILD_DEPS"
+    if [[ "$do_rust_build" != "yes" && -t 0 ]]; then
+        read -rp "Build agent-manna (Rust)? [y/N] " answer || answer=""
+        [[ "$answer" =~ ^[Yy] ]] && do_rust_build="yes"
+    fi
+    if [[ "$do_rust_build" == "yes" ]]; then
+        (cd "$REPO_DIR/tools/agent-manna" && cargo build --release --quiet) && \
             info "agent-manna built" || warn "cargo build failed"
     else
-        info "Skipped (run later: cd tools/agent-manna && cargo build --release)"
+        info "Skipped (pass --yes or run: cd tools/agent-manna && cargo build --release)"
     fi
 else
     warn "cargo not found — agent-manna requires Rust"

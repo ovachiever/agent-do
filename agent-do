@@ -28,13 +28,46 @@ AGENT_DO_HOME="${AGENT_DO_HOME:-$HOME/.agent-do}"
 # Ensure home directory exists
 mkdir -p "$AGENT_DO_HOME"
 
-# Ensure agent-do's own Python virtualenv and tools directory lead PATH so
-# Homebrew system Python upgrades never break internal YAML/SDK/Keychain helpers.
-if [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
-    export PATH="$SCRIPT_DIR/.venv/bin:$SCRIPT_DIR/tools:$PATH"
+# Resolve Python via $AGENT_DO_PYTHON -> ~/.agent-do/python-path -> $SCRIPT_DIR/.venv/bin/python3 -> python3
+# so PEP-668 systems and linked worktrees always find PyYAML and provider SDKs.
+resolve_agent_do_python() {
+    local candidate="" pin_file=""
+    if [[ -n "${AGENT_DO_PYTHON:-}" ]]; then
+        if [[ -x "$AGENT_DO_PYTHON" ]]; then
+            printf '%s\n' "$AGENT_DO_PYTHON"
+            return 0
+        fi
+        candidate="$(command -v "$AGENT_DO_PYTHON" 2>/dev/null || true)"
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    for pin_file in "$AGENT_DO_HOME/python-path" "$HOME/.agent-do/python-path"; do
+        if [[ -r "$pin_file" ]]; then
+            IFS= read -r candidate < "$pin_file" || candidate=""
+            if [[ -n "$candidate" && -x "$candidate" ]]; then
+                printf '%s\n' "$candidate"
+                return 0
+            fi
+        fi
+    done
+    if [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
+        printf '%s\n' "$SCRIPT_DIR/.venv/bin/python3"
+        return 0
+    fi
+    command -v python3 2>/dev/null || printf 'python3\n'
+}
+
+AGENT_DO_PYTHON_BIN="$(resolve_agent_do_python)"
+export AGENT_DO_PYTHON="$AGENT_DO_PYTHON_BIN"
+_agent_do_py_dir="$(dirname "$AGENT_DO_PYTHON_BIN")"
+if [[ -d "$_agent_do_py_dir" && "$_agent_do_py_dir" != "." ]]; then
+    export PATH="$_agent_do_py_dir:$SCRIPT_DIR/tools:$PATH"
 else
     export PATH="$SCRIPT_DIR/tools:$PATH"
 fi
+unset _agent_do_py_dir
 
 if [[ -f "$SCRIPT_DIR/lib/creds-helper.sh" ]]; then
     # shellcheck source=lib/creds-helper.sh
@@ -48,7 +81,7 @@ fi
 
 tool_in_registry() {
     local tool="$1"
-    python3 - "$tool" "$SCRIPT_DIR" <<'PY' 2>/dev/null
+    "$AGENT_DO_PYTHON_BIN" - "$tool" "$SCRIPT_DIR" <<'PY' 2>/dev/null
 import sys
 from pathlib import Path
 
@@ -112,8 +145,10 @@ EXIT CODES:
   2 = needs clarification (natural or offline routing)
 
 ENVIRONMENT:
-  AGENT_DO_HOME      Config/state directory (default: ~/.agent-do)
-    ANTHROPIC_API_KEY  Required for natural language mode
+  AGENT_DO_HOME        Config/state directory (default: ~/.agent-do)
+  AGENT_DO_PYTHON      Python 3.10+ interpreter override (default: ~/.agent-do/python-path or .venv)
+  ANTHROPIC_API_KEY / OPENAI_API_KEY / GOOGLE_API_KEY / OPENROUTER_API_KEY
+                       Any configured provider key in models.yaml enables natural language (-n) mode
 
 RUNTIME MODIFIERS:
   Prefix a structured command with +live to allow direct control of the
@@ -127,7 +162,7 @@ EOF
 
 get_tool_secret_envs() {
     local tool="$1"
-    python3 - "$tool" "$SCRIPT_DIR" <<'PY' 2>/dev/null || true
+    "$AGENT_DO_PYTHON_BIN" - "$tool" "$SCRIPT_DIR" <<'PY' 2>/dev/null || true
 import sys
 from pathlib import Path
 
@@ -227,7 +262,7 @@ exec_tool() {
     load_tool_credentials "$tool"
     local telemetry_id=""
     if [[ "${AGENT_DO_TELEMETRY_SUPPRESS:-0}" != "1" ]]; then
-        telemetry_id="$(python3 - "$SCRIPT_DIR" "$tool" "$@" <<'PY' 2>/dev/null || true
+        telemetry_id="$("$AGENT_DO_PYTHON_BIN" - "$SCRIPT_DIR" "$tool" "$@" <<'PY' 2>/dev/null || true
 import sys
 from pathlib import Path
 
@@ -249,7 +284,7 @@ PY
     set -e
 
     if [[ -n "$telemetry_id" && "${AGENT_DO_TELEMETRY_SUPPRESS:-0}" != "1" ]]; then
-        python3 - "$SCRIPT_DIR" "$telemetry_id" "$status" <<'PY' 2>/dev/null || true
+        "$AGENT_DO_PYTHON_BIN" - "$SCRIPT_DIR" "$telemetry_id" "$status" <<'PY' 2>/dev/null || true
 import sys
 from pathlib import Path
 
@@ -385,16 +420,16 @@ case "${1:-}" in
         if ! result=$("$SCRIPT_DIR/bin/pattern-matcher" --json "$*" 2>&1); then
             pattern_status=$?
         fi
-        if ! echo "$result" | python3 -c "import sys,json; json.load(sys.stdin)" >/dev/null 2>&1; then
+        if ! echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; json.load(sys.stdin)" >/dev/null 2>&1; then
             echo "$result"
             exit "${pattern_status:-1}"
         fi
-        tool=$(echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('tool') or '')")
-        clarification=$(echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('clarification_needed') or '')")
-        explanation=$(echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('explanation') or '')")
+        tool=$(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); print(r.get('tool') or '')")
+        clarification=$(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); print(r.get('clarification_needed') or '')")
+        explanation=$(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); print(r.get('explanation') or '')")
 
         if [[ -z "$tool" ]]; then
-            echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('clarification_needed', 'No match found'))"
+            echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); print(r.get('clarification_needed', 'No match found'))"
             exit 1
         fi
 
@@ -404,9 +439,9 @@ case "${1:-}" in
             exit 2
         fi
 
-        cmd=$(echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); print(r.get('command', ''))")
-        args_display=$(echo "$result" | python3 -c "import sys,json,shlex; r=json.load(sys.stdin); print(' '.join(shlex.quote(arg) for arg in r.get('args', [])))")
-        mapfile -t args_array < <(echo "$result" | python3 -c "import sys,json; r=json.load(sys.stdin); [print(arg) for arg in r.get('args', [])]")
+        cmd=$(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); print(r.get('command', ''))")
+        args_display=$(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json,shlex; r=json.load(sys.stdin); print(' '.join(shlex.quote(arg) for arg in r.get('args', [])))")
+        mapfile -t args_array < <(echo "$result" | "$AGENT_DO_PYTHON_BIN" -c "import sys,json; r=json.load(sys.stdin); [print(arg) for arg in r.get('args', [])]")
 
         echo "→ agent-$tool $cmd${args_display:+ $args_display} [offline match]"
         [[ -n "$explanation" ]] && echo "  ($explanation)"

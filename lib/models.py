@@ -421,10 +421,28 @@ def fetch_provider_models(provider: str) -> list[dict[str, Any]]:
             )
 
 
+def is_preview_model(config: dict[str, Any], provider: str, model: str) -> bool:
+    """Return True when a model record is frontier/preview-gated rather than public GA.
+
+    Probing a preview or frontier endpoint with standard public API keys returns
+    HTTP 404 (or omits the model from OpenRouter's public listing). Treating that
+    404 as permanent vendor retirement would wipe active role chains under
+    `models doctor --fix`.
+    """
+    record = model_record(config, provider, model)
+    tier = str(record.get("tier") or "").strip().lower()
+    if tier in {"frontier", "preview"} or record.get("preview") is True:
+        return True
+    if tier == "ga" or record.get("preview") is False:
+        return False
+    lowered = model.lower()
+    return "-preview" in lowered or "nano-banana" in lowered
+
+
 def probe_provider_model(
-    provider: str, model: str
+    provider: str, model: str, *, preview: bool = False
 ) -> tuple[str, dict[str, Any] | None]:
-    """Classify one list-missing model without turning a 403 into retirement."""
+    """Classify one list-missing model without turning 403 or preview 404 into retirement."""
     if provider == "anthropic":
         url = f"https://api.anthropic.com/v1/models/{quote(model, safe='')}"
     elif provider == "openai":
@@ -432,14 +450,14 @@ def probe_provider_model(
     elif provider == "google":
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{quote(model, safe='')}"
     elif provider == "openrouter":
-        return "retired", None
+        return ("preview_unavailable" if preview else "retired"), None
     else:
         return "error", None
     try:
         return "available", _provider_request(provider, url)
     except ProviderProbeError as exc:
         if exc.status == 404:
-            return "retired", None
+            return ("preview_unavailable" if preview else "retired"), None
         if exc.status == 403:
             return "unavailable", None
         return "error", None
@@ -448,7 +466,7 @@ def probe_provider_model(
 def _anthropic_capability_record(
     item: dict[str, Any], previous: dict[str, Any]
 ) -> dict[str, Any]:
-    record = {
+    record: dict[str, Any] = {
         "provider": "anthropic",
         "endpoint": "messages",
         "modalities": ["text", "image", "pdf"],
@@ -456,8 +474,9 @@ def _anthropic_capability_record(
         "max_tokens": item.get("max_tokens"),
         "capabilities": copy.deepcopy(item.get("capabilities") or {}),
     }
-    if previous.get("generation"):
-        record["generation"] = copy.deepcopy(previous["generation"])
+    for preserved in ("tier", "preview", "source", "verified", "generation"):
+        if previous.get(preserved) is not None:
+            record[preserved] = copy.deepcopy(previous[preserved])
     return {key: value for key, value in record.items() if value is not None}
 
 
@@ -510,12 +529,22 @@ def doctor_report(
         providers[provider] = {"status": "ok", "models": len(by_id)}
         for model in provider_refs:
             item = by_id.get(model)
+            preview = is_preview_model(config, provider, model)
             status = "available"
             if item is None:
-                status, item = probe_model(provider, model)
+                try:
+                    status, item = probe_model(provider, model, preview=preview)
+                except TypeError:
+                    status, item = probe_model(provider, model)
+                if status == "retired" and preview:
+                    status = "preview_unavailable"
             models.append({"provider": provider, "model": model, "status": status})
             if status == "retired":
                 retired_candidates.setdefault(provider, []).append(model)
+            elif status == "preview_unavailable":
+                warnings.append(
+                    f"{provider}/{model}: preview/frontier endpoint unavailable to these credentials; not retired"
+                )
             elif status == "unavailable":
                 warnings.append(
                     f"{provider}/{model}: unavailable to these credentials; not retired"
@@ -541,19 +570,27 @@ def doctor_report(
 def apply_doctor_fixes(
     report: dict[str, Any], config: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Persist only verified retirements plus provider-published capability refreshes."""
-    config = copy.deepcopy(config or load_config())
-    retired = config.setdefault("retired", {})
+    """Persist only verified GA retirements plus provider-published capability refreshes."""
+    base = config if config is not None else load_config()
+    updated = copy.deepcopy(base)
+    changed = False
+    retired = updated.setdefault("retired", {})
     for provider, values in (report.get("retired_candidates") or {}).items():
         current = retired.setdefault(provider, [])
         for model in values:
+            if is_preview_model(updated, provider, model):
+                continue
             if model not in current:
                 current.append(model)
-    records = config.setdefault("models", {})
+                changed = True
+    records = updated.setdefault("models", {})
     for key, record in (report.get("capability_updates") or {}).items():
-        records[key] = record
-    write_config(config)
-    return config
+        if records.get(key) != record:
+            records[key] = record
+            changed = True
+    if changed or not models_file().exists():
+        write_config(updated)
+    return updated
 
 
 def write_config(config: dict[str, Any]) -> None:

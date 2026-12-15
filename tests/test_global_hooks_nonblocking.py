@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""Regression tests for installed global hooks that must stay advisory-only.
+"""Regression tests for checked-in and installed global hooks.
 
-These tests are intentionally tolerant for public checkouts: if the user's
-global hook files are not installed, the test exits successfully.
+Verifies:
+1. `hooks/claude/agent-do-design-stop-gate.py` (shared across Claude, Codex,
+   Cursor, and Antigravity) never blocks on un-ledgered worktree drift or non-UI
+   edits, enforces a one-shot Stop block when this session edited UI files
+   without a post-edit `design audit` receipt, releases cleanly on continuation
+   (`stop_hook_active` / `continuationActive` / `loop_count > 0`) so offline
+   turns never infinite-loop, and releases cleanly once a clean receipt exists.
+2. Installed prompt-router wrappers (when present in `~/.codex/hooks` or
+   `~/.claude/hooks`) stay advisory-only.
+3. `hooks/claude/agent-do-pretooluse-check.py` surfaces advisory safety context
+   on destructive `agent-do` verbs without blocking.
 """
 
 from __future__ import annotations
@@ -10,13 +19,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
+import time
 from pathlib import Path
 
 
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parents[1]
-CODEX_STOP = HOME / ".codex" / "hooks" / "stop-quality-gate.py"
+DESIGN_STOP_GATE = ROOT / "hooks" / "claude" / "agent-do-design-stop-gate.py"
+INSTALLED_CODEX_STOP = HOME / ".codex" / "hooks" / "agent-do-design-stop-gate.py"
 CODEX_PROMPT_ROUTER = HOME / ".codex" / "hooks" / "agent-do-prompt-router.py"
 CLAUDE_PROMPT_ROUTER = HOME / ".claude" / "hooks" / "agent-do-prompt-router.py"
 PRETOOL_HOOK = ROOT / "hooks" / "claude" / "agent-do-pretooluse-check.py"
@@ -42,7 +54,7 @@ def run_hook(
     if env_extra:
         env.update(env_extra)
     proc = subprocess.run(
-        ["python3", str(path)],
+        [sys.executable, str(path)],
         cwd=str(cwd) if cwd else None,
         input=json.dumps(payload),
         text=True,
@@ -66,70 +78,134 @@ def assert_not_blocking(payload: dict, label: str) -> None:
     )
 
 
-def ledger_hook_registered() -> bool:
-    try:
-        return "agent-do-touch-ledger" in (HOME / ".codex" / "hooks.json").read_text()
-    except OSError:
-        return False
+def test_design_stop_gate_ledger_attribution_and_single_bounce() -> None:
+    """Test canonical hooks/claude/agent-do-design-stop-gate.py (and installed Codex wrapper if present)."""
+    require(
+        DESIGN_STOP_GATE.is_file(), f"missing canonical stop gate: {DESIGN_STOP_GATE}"
+    )
+    targets = [("canonical design stop gate", DESIGN_STOP_GATE)]
+    if INSTALLED_CODEX_STOP.is_file():
+        targets.append(("installed codex design stop gate", INSTALLED_CODEX_STOP))
 
+    for label, gate_path in targets:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(
+                ["git", "init", "-q"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            ui_file = repo / "app" / "page.tsx"
+            ui_file.parent.mkdir(parents=True)
+            ui_file.write_text(
+                "export default function Page() { return <main>Hello</main>; }\n",
+                encoding="utf-8",
+            )
+            non_ui_file = repo / "lib" / "helper.py"
+            non_ui_file.parent.mkdir(parents=True)
+            non_ui_file.write_text("VALUE = 1\n", encoding="utf-8")
 
-def test_codex_stop_is_advisory() -> None:
-    """The Stop gate advises, never blocks — and it attributes UI work to the
-    agent's own edits (the touch ledger), not to worktree drift."""
-    if (
-        not CODEX_STOP.exists()
-        or not (ROOT / "hooks" / "codex" / "stop-quality-gate.py").exists()
-    ):
-        return
-    with tempfile.TemporaryDirectory() as tmp:
-        repo = Path(tmp) / "repo"
-        repo.mkdir()
-        subprocess.run(
-            ["git", "init"], cwd=repo, check=True, capture_output=True, text=True
-        )
-        ui_file = repo / "app" / "page.tsx"
-        ui_file.parent.mkdir(parents=True)
-        ui_file.write_text(
-            "export default function Page() { return <main>Hello</main>; }\n"
-        )
-        # Isolate the ledger under a temp AGENT_DO_HOME and make sure no live
-        # browser session answers, so the advisory path is deterministic.
-        extra = {
-            "AGENT_DO_HOME": str(Path(tmp) / "home"),
-            "AGENT_BROWSER_SESSION": "no-such-session-for-test",
-        }
-        session = {"cwd": str(repo), "session_id": "stop-gate-advisory-test"}
+            isolated_home = Path(tmp) / "agent-home"
+            extra = {"AGENT_DO_HOME": str(isolated_home)}
+            session = {
+                "hook_event_name": "Stop",
+                "cwd": str(repo),
+                "session_id": "design-stop-gate-test",
+            }
 
-        if ledger_hook_registered():
-            # Worktree drift alone is not evidence: no ledger entry, no advisory.
-            drift = run_hook(CODEX_STOP, session, cwd=repo, env_extra=extra)
-            assert_not_blocking(drift, "codex stop hook (drift)")
+            # 1. Dirty worktree UI file without touch-ledger entry -> silent non-blocking exit.
+            drift = run_hook(gate_path, session, cwd=repo, env_extra=extra)
+            assert_not_blocking(drift, f"{label} (un-ledgered drift)")
             require(
-                "systemMessage" not in drift,
-                f"un-ledgered worktree drift must not raise a UI advisory: {drift}",
+                drift == {}, f"{label} must emit nothing on un-ledgered drift: {drift}"
             )
 
-        # The agent's own edit, recorded by the touch ledger, is evidence.
-        run_hook(
-            TOUCH_LEDGER,
-            {
-                **session,
-                "tool_name": "Write",
-                "tool_input": {"file_path": "app/page.tsx", "content": "x"},
-            },
-            cwd=repo,
-            env_extra=extra,
-        )
-        payload = run_hook(CODEX_STOP, session, cwd=repo, env_extra=extra)
-        assert_not_blocking(payload, "codex stop hook")
-        require(
-            payload.get("continue") is True,
-            f"codex stop hook should continue: {payload}",
-        )
-        require(
-            "systemMessage" in payload,
-            f"codex stop hook should emit advisory context: {payload}",
-        )
+            # 2. Ledgered non-UI edit -> silent non-blocking exit.
+            run_hook(
+                TOUCH_LEDGER,
+                {
+                    "hook_event_name": "PostToolUse",
+                    "cwd": str(repo),
+                    "session_id": "design-stop-gate-test",
+                    "tool_name": "Write",
+                    "tool_input": {
+                        "file_path": str(non_ui_file),
+                        "content": "VALUE = 1\n",
+                    },
+                },
+                cwd=repo,
+                env_extra=extra,
+            )
+            non_ui_stop = run_hook(gate_path, session, cwd=repo, env_extra=extra)
+            assert_not_blocking(non_ui_stop, f"{label} (non-UI edit)")
+
+            # 3. Ledgered UI edit without audit receipt -> one-shot block naming design audit.
+            run_hook(
+                TOUCH_LEDGER,
+                {
+                    "hook_event_name": "PostToolUse",
+                    "cwd": str(repo),
+                    "session_id": "design-stop-gate-test",
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(ui_file), "content": "x"},
+                },
+                cwd=repo,
+                env_extra=extra,
+            )
+            first_stop = run_hook(gate_path, session, cwd=repo, env_extra=extra)
+            require(
+                first_stop.get("decision") == "block"
+                and "agent-do design audit" in str(first_stop.get("reason", "")),
+                f"{label} must block once when UI edit lacks audit receipt: {first_stop}",
+            )
+
+            # 4. Second bounce (stop_hook_active=True) -> non-blocking release & consumes ledger.
+            second_stop = run_hook(
+                gate_path,
+                {**session, "stop_hook_active": True},
+                cwd=repo,
+                env_extra=extra,
+            )
+            assert_not_blocking(second_stop, f"{label} (single-bounce safety release)")
+            require(
+                second_stop == {},
+                f"{label} continuation release must be silent: {second_stop}",
+            )
+
+            # 5. Subsequent Stop with clean post-edit receipt -> non-blocking release.
+            run_hook(
+                TOUCH_LEDGER,
+                {
+                    "hook_event_name": "PostToolUse",
+                    "cwd": str(repo),
+                    "session_id": "design-stop-gate-test",
+                    "tool_name": "Write",
+                    "tool_input": {"file_path": str(ui_file), "content": "y"},
+                },
+                cwd=repo,
+                env_extra=extra,
+            )
+            sys.path.insert(0, str(ROOT / "lib"))
+            import touch_ledger  # noqa: E402
+
+            key, _ = touch_ledger.session_key(session)
+            receipt_dir = isolated_home / "design" / "receipts"
+            receipt_dir.mkdir(parents=True, exist_ok=True)
+            (receipt_dir / f"{key}.json").write_text(
+                json.dumps(
+                    {"clean": True, "audited_at": time.time() + 10.0, "error_count": 0}
+                ),
+                encoding="utf-8",
+            )
+            clean_stop = run_hook(gate_path, session, cwd=repo, env_extra=extra)
+            assert_not_blocking(clean_stop, f"{label} (clean audit receipt)")
+            require(
+                clean_stop == {},
+                f"{label} clean receipt must allow Stop silently: {clean_stop}",
+            )
 
 
 def test_prompt_router_hooks_are_advisory() -> None:
@@ -193,7 +269,7 @@ def test_pretool_safety_headsup_for_destructive_agent_do() -> None:
 
 
 def main() -> int:
-    test_codex_stop_is_advisory()
+    test_design_stop_gate_ledger_attribution_and_single_bounce()
     test_prompt_router_hooks_are_advisory()
     test_pretool_safety_headsup_for_destructive_agent_do()
     print("global hook nonblocking tests passed")

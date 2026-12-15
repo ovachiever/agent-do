@@ -9,6 +9,10 @@ roles:
       - openrouter/openai/gpt-6.1-terra
       - google/gemini-3.5-flash-lite
       - anthropic/claude-haiku-5-5
+      - google/gemini-2.5-flash
+      - anthropic/claude-haiku-4-5-20251001
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_FAST
     generation:
       effort: low
@@ -18,6 +22,10 @@ roles:
       - openrouter/openai/gpt-6.1-terra
       - google/gemini-4-carbon
       - anthropic/claude-sonnet-5-5
+      - google/gemini-2.5-flash
+      - anthropic/claude-opus-4-6
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_STEWARD_INTAKE
     generation:
       effort: medium
@@ -27,6 +35,10 @@ roles:
       - anthropic/claude-opus-5-5
       - openrouter/openai/gpt-6.2-sol
       - google/gemini-4-carbon
+      - anthropic/claude-opus-4-6
+      - google/gemini-2.5-pro
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_STEWARD_BOARD
     generation:
       effort: high
@@ -37,6 +49,10 @@ roles:
       - anthropic/claude-sonnet-5-5
       - openrouter/openai/gpt-6.1-terra
       - openai/gpt-6.1-terra
+      - google/gemini-2.5-pro
+      - anthropic/claude-opus-4-6
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_VISION
     generation:
       effort: high
@@ -46,6 +62,10 @@ roles:
       - anthropic/claude-opus-5-5
       - openrouter/openai/gpt-6.2-sol
       - anthropic/claude-sonnet-5-5
+      - anthropic/claude-opus-4-6
+      - google/gemini-2.5-pro
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_DEEP
     generation:
       effort: max
@@ -54,6 +74,10 @@ roles:
     chain:
       - google/gemini-4-carbon
       - anthropic/claude-sonnet-5-5
+      - google/gemini-2.5-pro
+      - anthropic/claude-opus-4-6
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
     env: AGENT_DO_MODEL_CORPUS_AUDIT
     generation:
       effort: medium
@@ -61,19 +85,25 @@ roles:
   media:
     chain:
       - google/gemini-nano-banana-3
+      - google/gemini-2.5-flash-image
     env: AGENT_DO_MODEL_MEDIA
 
 # Capability records below were verified against Anthropic /v1/models,
-# OpenRouter /api/v1/models, and Google /v1beta/models on 2026-12-03.
-# `agent-do models doctor` refreshes and verifies them.
+# OpenRouter /api/v1/models, OpenAI /v1/models, and Google /v1beta/models.
+# Frontier/preview records remain primary in role chains and fall back
+# automatically to public GA records on standard public API credentials.
+# `agent-do models doctor` refreshes and verifies them without retiring
+# preview/frontier endpoints when probed with standard keys.
 models:
   anthropic/claude-opus-5-5:
-    # Read from GET https://api.anthropic.com/v1/models/claude-opus-5-5 on 2026-12-03.
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-opus-5-5'
+    verified: '2026-12-03'
     capabilities:
       batch: {supported: true}
       citations: {supported: true}
@@ -105,12 +135,14 @@ models:
           disabled: {supported: false}
           between_tools: {supported: false}
   anthropic/claude-sonnet-5-5:
-    # Read from GET https://api.anthropic.com/v1/models/claude-sonnet-5-5 on 2026-12-03.
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-sonnet-5-5'
+    verified: '2026-12-03'
     capabilities:
       batch: {supported: true}
       citations: {supported: true}
@@ -142,12 +174,14 @@ models:
           disabled: {supported: false}
           between_tools: {supported: true}
   anthropic/claude-fable-5-2:
-    # Read from GET https://api.anthropic.com/v1/models/claude-fable-5-2 on 2026-12-03.
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-fable-5-2'
+    verified: '2026-12-03'
     capabilities:
       batch: {supported: true}
       citations: {supported: true}
@@ -179,12 +213,14 @@ models:
           disabled: {supported: false}
           between_tools: {supported: false}
   anthropic/claude-haiku-5-5:
-    # Read from GET https://api.anthropic.com/v1/models/claude-haiku-5-5 on 2026-12-03.
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-haiku-5-5'
+    verified: '2026-12-03'
     capabilities:
       batch: {supported: true}
       citations: {supported: true}
@@ -216,12 +252,14 @@ models:
           disabled: {supported: true}
           between_tools: {supported: true}
   anthropic/claude-opus-4-6:
-    # Read from GET https://api.anthropic.com/v1/models/claude-opus-4-6 on 2026-12-03.
     provider: anthropic
+    tier: ga
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://docs.anthropic.com/en/docs/about-claude/models/overview'
+    verified: '2026-12-15'
     capabilities:
       batch: {supported: true}
       citations: {supported: true}
@@ -253,12 +291,14 @@ models:
           disabled: {supported: true}
           between_tools: {supported: false}
   anthropic/claude-fable-5-1:
-    # Read from GET /v1/models/claude-fable-5-1 on 2026-09-24.
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-fable-5-1'
+    verified: '2026-09-24'
     capabilities:
       image_input: {supported: true}
       pdf_input: {supported: true}
@@ -277,10 +317,13 @@ models:
         max: {supported: true}
   anthropic/claude-sonnet-5:
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-sonnet-5'
+    verified: '2026-12-03'
     capabilities:
       image_input: {supported: true}
       pdf_input: {supported: true}
@@ -299,10 +342,13 @@ models:
         max: {supported: true}
   anthropic/claude-opus-4-8:
     provider: anthropic
+    tier: frontier
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 1000000
     max_tokens: 128000
+    source: 'https://api.anthropic.com/v1/models/claude-opus-4-8'
+    verified: '2026-12-03'
     capabilities:
       image_input: {supported: true}
       pdf_input: {supported: true}
@@ -321,10 +367,13 @@ models:
         max: {supported: true}
   anthropic/claude-haiku-4-5-20251001:
     provider: anthropic
+    tier: ga
     endpoint: messages
     modalities: [text, image, pdf]
     max_input_tokens: 200000
     max_tokens: 64000
+    source: 'https://docs.anthropic.com/en/docs/about-claude/models/overview'
+    verified: '2026-12-15'
     capabilities:
       image_input: {supported: true}
       pdf_input: {supported: true}
@@ -336,12 +385,14 @@ models:
           enabled: {supported: true}
       effort: {supported: false}
   openrouter/openai/gpt-6.2-astra:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
     provider: openrouter
+    tier: frontier
     endpoint: chat.completions
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://openrouter.ai/api/v1/models'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -349,12 +400,14 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
   openrouter/openai/gpt-6.2-sol:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
     provider: openrouter
+    tier: frontier
     endpoint: chat.completions
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://openrouter.ai/api/v1/models'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -362,12 +415,14 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
   openrouter/openai/gpt-6.1-sol:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
     provider: openrouter
+    tier: frontier
     endpoint: chat.completions
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://openrouter.ai/api/v1/models'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -375,12 +430,14 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
   openrouter/openai/gpt-6.1-terra:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
     provider: openrouter
+    tier: frontier
     endpoint: chat.completions
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://openrouter.ai/api/v1/models'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -388,24 +445,42 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
   openrouter/openai/gpt-6-astra:
-    # Read from GET https://openrouter.ai/api/v1/models on 2026-12-03.
     provider: openrouter
+    tier: frontier
     endpoint: chat.completions
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://openrouter.ai/api/v1/models'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
       reasoning_effort:
         supported: true
         values: [none, low, medium, high, xhigh, max]
+  openrouter/openai/gpt-4.1:
+    provider: openrouter
+    tier: ga
+    endpoint: chat.completions
+    modalities: [text, image]
+    max_input_tokens: 1047576
+    max_tokens: 32768
+    source: 'https://openrouter.ai/openai/gpt-4.1'
+    verified: '2026-12-15'
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort: {supported: false}
   openai/gpt-6.2-sol:
     provider: openai
+    tier: frontier
     endpoint: responses
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://developers.openai.com/api/docs/models/gpt-6.2-sol'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -415,10 +490,13 @@ models:
     docs: https://developers.openai.com/api/docs/models/gpt-6.2-sol
   openai/gpt-6.1-terra:
     provider: openai
+    tier: frontier
     endpoint: responses
     modalities: [text, image]
     max_input_tokens: 1050000
     max_tokens: 128000
+    source: 'https://developers.openai.com/api/docs/models/gpt-6.1-terra'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -428,10 +506,13 @@ models:
     docs: https://developers.openai.com/api/docs/models/gpt-6.1-terra
   openai/gpt-5.6-sol:
     provider: openai
+    tier: frontier
     endpoint: responses
     modalities: [text, image]
     max_input_tokens: 922000
     max_tokens: 128000
+    source: 'https://developers.openai.com/api/docs/models/gpt-5.6-sol'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -441,10 +522,13 @@ models:
     docs: https://developers.openai.com/api/docs/models/gpt-5.6-sol
   openai/gpt-5.6-terra:
     provider: openai
+    tier: frontier
     endpoint: responses
     modalities: [text, image]
     max_input_tokens: 922000
     max_tokens: 128000
+    source: 'https://developers.openai.com/api/docs/models/gpt-5.6-terra'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -454,10 +538,13 @@ models:
     docs: https://developers.openai.com/api/docs/models/gpt-5.6-terra
   openai/gpt-5.6-luna:
     provider: openai
+    tier: frontier
     endpoint: responses
     modalities: [text, image]
     max_input_tokens: 922000
     max_tokens: 128000
+    source: 'https://developers.openai.com/api/docs/models/gpt-5.6-luna'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -465,13 +552,29 @@ models:
         supported: true
         values: [none, low, medium, high, xhigh, max]
     docs: https://developers.openai.com/api/docs/models/gpt-5.6-luna
+  openai/gpt-4.1:
+    provider: openai
+    tier: ga
+    endpoint: responses
+    modalities: [text, image]
+    max_input_tokens: 1047576
+    max_tokens: 32768
+    source: 'https://platform.openai.com/docs/models/gpt-4.1'
+    verified: '2026-12-15'
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      reasoning_effort: {supported: false}
+    docs: https://platform.openai.com/docs/models/gpt-4.1
   google/gemini-4-neon:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon on 2026-12-03.
     provider: google
+    tier: frontier
     endpoint: generateContent
     modalities: [text, image, pdf]
     max_input_tokens: 1048576
     max_tokens: 65536
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -480,12 +583,14 @@ models:
         supported: true
         values: [low, medium, high, xhigh]
   google/gemini-4-carbon:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon on 2026-12-03.
     provider: google
+    tier: frontier
     endpoint: generateContent
     modalities: [text, image, pdf]
     max_input_tokens: 1048576
     max_tokens: 32768
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-carbon'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -494,12 +599,14 @@ models:
         supported: true
         values: [low, medium, high, xhigh]
   google/gemini-4-hydrogen:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen on 2026-12-03.
     provider: google
+    tier: frontier
     endpoint: generateContent
     modalities: [text, image, pdf]
     max_input_tokens: 1048576
     max_tokens: 65536
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-hydrogen'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -508,12 +615,14 @@ models:
         supported: true
         values: [low, medium, high, xhigh]
   google/gemini-3.8-flash:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash on 2026-12-03.
     provider: google
+    tier: frontier
     endpoint: generateContent
     modalities: [text, image, pdf]
     max_input_tokens: 1048576
     max_tokens: 65536
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -522,12 +631,14 @@ models:
         supported: true
         values: [low, medium, high]
   google/gemini-3.5-flash-lite:
-    # Read from GET https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite on 2026-12-03.
     provider: google
+    tier: frontier
     endpoint: generateContent
     modalities: [text, image, pdf]
     max_input_tokens: 1048576
     max_tokens: 65536
+    source: 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite'
+    verified: '2026-12-03'
     capabilities:
       structured_outputs: {supported: true}
       image_input: {supported: true}
@@ -537,6 +648,7 @@ models:
         values: [low, medium, high]
   google/gemini-nano-banana-3:
     provider: google
+    tier: frontier
     api_id: gemini-nano-banana-3
     endpoint: generateContent
     modalities: [text, image]
@@ -560,6 +672,53 @@ models:
       thinking_level:
         supported: true
         values: [low, medium, high]
+  google/gemini-2.5-pro:
+    provider: google
+    tier: ga
+    api_id: gemini-2.5-pro
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    verified: '2026-12-15'
+    source: 'https://ai.google.dev/gemini-api/docs/models#gemini-2.5-pro'
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      thinking_level: {supported: false}
+  google/gemini-2.5-flash:
+    provider: google
+    tier: ga
+    api_id: gemini-2.5-flash
+    endpoint: generateContent
+    modalities: [text, image, pdf]
+    max_input_tokens: 1048576
+    max_tokens: 65536
+    verified: '2026-12-15'
+    source: 'https://ai.google.dev/gemini-api/docs/models#gemini-2.5-flash'
+    capabilities:
+      structured_outputs: {supported: true}
+      image_input: {supported: true}
+      pdf_input: {supported: true}
+      thinking_level: {supported: false}
+  google/gemini-2.5-flash-image:
+    provider: google
+    tier: ga
+    api_id: gemini-2.5-flash-image
+    endpoint: generateContent
+    modalities: [text, image]
+    output_modalities: [text, image]
+    max_input_tokens: 65536
+    max_tokens: 32768
+    verified: '2026-12-15'
+    source: 'https://ai.google.dev/gemini-api/docs/models#gemini-2.5-flash-image'
+    capabilities:
+      image_input: {supported: true}
+      image_output: {supported: true}
+      svg_layering: {supported: false}
+      layer_decomposition: {supported: false}
+      thinking_level: {supported: false}
 
 # Published ceilings that are not per-model: API page limits, quotas, caps.
 # Read them with `agent-do harness quantity lookup <provider>.<subject>.<name>`

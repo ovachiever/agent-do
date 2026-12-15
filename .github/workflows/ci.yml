@@ -17,8 +17,8 @@ jobs:
       - name: Bash and Python syntax sweep
         run: |
           fails=0
-          for f in agent-do bin/* tools/agent-*; do
-            if [ -f "$f" ] && head -1 "$f" | grep -q bash; then
+          for f in agent-do install.sh test.sh bin/* hooks/*/*.sh tools/agent-* tools/agent-*/*.sh tools/agent-*/lib/*.sh; do
+            if [ -f "$f" ] && head -1 "$f" | grep -qE 'bash|sh'; then
               bash -n "$f" || { echo "BASH FAIL: $f"; fails=1; }
             fi
           done
@@ -28,12 +28,42 @@ jobs:
               bash -n "$entry" || { echo "BASH FAIL: $entry"; fails=1; }
             fi
           done
-          python3 -m py_compile lib/*.py || fails=1
-          for f in bin/* tools/agent-* tools/agent-*/*; do
-            if [ -f "$f" ] && head -1 "$f" | grep -q python; then
-              python3 -m py_compile "$f" || { echo "PY FAIL: $f"; fails=1; }
-            fi
-          done
+          python3 - <<'PY' || fails=1
+          import py_compile
+          import sys
+          from pathlib import Path
+
+          skip_dirs = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
+          targets: set[Path] = set()
+          for path in Path(".").rglob("*.py"):
+              if any(part in skip_dirs for part in path.parts):
+                  continue
+              if path.is_file():
+                  targets.add(path)
+          for root in (Path("bin"), Path("tools")):
+              if not root.is_dir():
+                  continue
+              for path in root.rglob("*"):
+                  if any(part in skip_dirs for part in path.parts) or not path.is_file() or path.suffix:
+                      continue
+                  try:
+                      with path.open("rb") as fh:
+                          first = fh.readline(128)
+                  except OSError:
+                      continue
+                  if first.startswith(b"#!") and b"python" in first:
+                      targets.add(path)
+
+          failed = 0
+          for target in sorted(targets):
+              try:
+                  py_compile.compile(str(target), doraise=True)
+              except py_compile.PyCompileError as exc:
+                  print(f"PY FAIL: {target}: {exc}", file=sys.stderr)
+                  failed = 1
+          print(f"Compiled {len(targets)} Python files ({failed} failures)")
+          raise SystemExit(failed)
+          PY
           exit $fails
 
   test-suite:
@@ -45,6 +75,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Install GNU Bash 4.4+ (runner ships 3.2)
         run: |
           brew list bash >/dev/null 2>&1 || brew install bash
@@ -55,17 +88,18 @@ jobs:
           echo "$HOME/.cibin" >> "$GITHUB_PATH"
           "$HOME/.cibin/bash" --version | head -1
       - name: Install Python dependencies
-        run: pip install pyyaml anthropic pyobjc
+        run: python3 -m pip install -r requirements.txt
       - name: Install PostgreSQL client (psql tests need the binary, no server)
         run: |
           brew list libpq >/dev/null 2>&1 || brew install libpq
           echo "$(brew --prefix libpq)/bin" >> "$GITHUB_PATH"
-      - name: Install tmux (agent-tui dependency; drift checks its real help)
+      - name: Install tmux (agent-tui and manna dispatch tests use tmux)
         run: brew list tmux >/dev/null 2>&1 || brew install tmux
-      - name: Build agent-manna (drift checks the real Rust binary's help)
+      - name: Build agent-manna (drift and integration suites check the release binary)
         run: cd tools/agent-manna && cargo build --release
-      - name: Install agent-browse deps + headless shell (isolation test opens real pages)
+      - name: Install browser tool deps + headless shell (isolation & design tests open real pages)
         run: |
+          (cd tools/agent-unbrowse && npm ci --omit=dev)
           cd tools/agent-browse
           npm ci --omit=dev
           # playwright-core resolves browsers from the ms-playwright cache; install

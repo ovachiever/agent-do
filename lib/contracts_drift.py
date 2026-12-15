@@ -1,7 +1,7 @@
 """Registry-vs-implementation drift: do tools honor their command promises?
 
-Parser spec verified against all 94 tools with zero false positives
-(2026-06-12 fan-out). The cardinal rule learned there: NEVER gate
+Parser spec verified against all registered tools in registry.yaml with zero
+false positives. The cardinal rule learned there: NEVER gate
 extraction by section-header text — legitimate domain headers (NOTES,
 ENV VARS, BRANCHES) collide with any stoplist and silently delete real
 command sections. Filter per line instead.
@@ -91,8 +91,12 @@ def drift_tool(tool: str, commands: dict, help_text: str) -> dict:
         # Help produced no parseable command lines at all — a missing runtime
         # dependency (unbuilt binary, absent tmux), not N phantom verbs. Real
         # drift always shows a working help listing the OTHER verbs.
-        return {"tool": tool, "error": "help yielded no parseable commands",
-                "declared_only": [], "help_only": []}
+        return {
+            "tool": tool,
+            "error": "help yielded no parseable commands",
+            "declared_only": [],
+            "help_only": [],
+        }
     declared_only = sorted(
         key
         for key in commands
@@ -120,8 +124,12 @@ def drift_registry(tools: dict, help_for, only_tool: str | None = None) -> dict:
             continue
         help_text = help_for(name)
         if help_text is None:
-            results[name] = {"tool": name, "error": "help unavailable",
-                            "declared_only": [], "help_only": []}
+            results[name] = {
+                "tool": name,
+                "error": "help unavailable",
+                "declared_only": [],
+                "help_only": [],
+            }
             continue
         report = drift_tool(name, info.get("commands") or {}, help_text)
         declared_only_total += len(report["declared_only"])

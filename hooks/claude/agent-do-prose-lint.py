@@ -18,11 +18,23 @@ from pathlib import Path
 
 AGENT_DO = Path(__file__).resolve().parents[2] / "agent-do"
 PROSE_SUFFIXES = {".md", ".markdown", ".txt", ".rst"}
-SKIP_PARTS = {".git", ".venv", "venv", "node_modules", "vendor", "dist", "build", "__pycache__"}
+SKIP_PARTS = {
+    ".git",
+    ".venv",
+    "venv",
+    "node_modules",
+    "vendor",
+    "dist",
+    "build",
+    "__pycache__",
+}
 REGISTER_PATHS = {
-    "drafts": "essay", "essays": "essay",
-    "email": "email", "emails": "email",
-    "product-answers": "product-answer", "product_answers": "product-answer",
+    "drafts": "all",
+    "essays": "all",
+    "email": "email",
+    "emails": "email",
+    "product-answers": "product-answer",
+    "product_answers": "product-answer",
 }
 # The installer gives this hook five seconds. Leave two for wrapper/dispatcher
 # startup, process cleanup, and delivering the advisory before the host cutoff.
@@ -39,21 +51,44 @@ def register_for(path: Path) -> str | None:
     if any(part in SKIP_PARTS for part in parents):
         return None
     # The closest named directory wins for nested writing projects.
-    return next((REGISTER_PATHS[part] for part in reversed(parents) if part in REGISTER_PATHS), "default")
+    return next(
+        (REGISTER_PATHS[part] for part in reversed(parents) if part in REGISTER_PATHS),
+        "default",
+    )
 
 
 def emit(message: str) -> None:
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": message,
-    }}))
+    print(
+        json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": "PostToolUse",
+                    "additionalContext": message,
+                }
+            }
+        )
+    )
 
 
 def lint(path: Path, register: str) -> dict:
-    command = [str(AGENT_DO), "deai", "lint", str(path), "--register", register, "--json"]
+    command = [
+        str(AGENT_DO),
+        "deai",
+        "lint",
+        str(path),
+        "--register",
+        register,
+        "--json",
+    ]
     # The dispatcher can have children. Own a process group so a timeout also
     # reaps its linter; never leave work running after the hook reports failure.
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          text=True, start_new_session=True) as process:
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    ) as process:
         try:
             stdout, _ = process.communicate(timeout=DEAI_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
@@ -66,17 +101,28 @@ def lint(path: Path, register: str) -> dict:
     if process.returncode not in (0, 1):
         raise ValueError("deai failed to run")
     result = json.loads(stdout)
-    if (not isinstance(result, dict) or result.get("schema") != "deai-result-v1"
-            or result.get("success") is not True or result.get("command") != "lint"
-            or result.get("register") != register):
+    if (
+        not isinstance(result, dict)
+        or result.get("schema") != "deai-result-v1"
+        or result.get("success") is not True
+        or result.get("command") != "lint"
+        or result.get("register") != register
+    ):
         raise ValueError("deai returned an invalid result")
     files = result.get("files")
-    if not isinstance(files, list) or len(files) != 1 or files[0].get("path") != str(path):
+    if (
+        not isinstance(files, list)
+        or len(files) != 1
+        or files[0].get("path") != str(path)
+    ):
         raise ValueError("deai returned a different file")
     findings = files[0].get("findings")
-    if (not isinstance(findings, list) or result.get("clean") is not (not findings)
-            or files[0].get("clean") is not (not findings)
-            or process.returncode != bool(findings)):
+    if (
+        not isinstance(findings, list)
+        or result.get("clean") is not (not findings)
+        or files[0].get("clean") is not (not findings)
+        or process.returncode != bool(findings)
+    ):
         raise ValueError("deai returned inconsistent findings")
     return files[0]
 
@@ -89,7 +135,11 @@ def render(path: str, register: str, findings: list[dict], command: str) -> str:
         first = hits[0]
         lines.append(
             f"  {first['line']}:{first['column']} [{finding['rule']}] {finding['label']}"
-            + (f" ({len(hits)} occurrences; first location shown)" if len(hits) > 1 else "")
+            + (
+                f" ({len(hits)} occurrences; first location shown)"
+                if len(hits) > 1
+                else ""
+            )
         )
     if len(findings) > len(shown):
         lines.append(f"  {len(findings) - len(shown)} additional rules flagged.")
@@ -103,7 +153,10 @@ def render(path: str, register: str, findings: list[dict], command: str) -> str:
 
 
 def run(payload: object) -> None:
-    if not isinstance(payload, dict) or payload.get("hook_event_name", "PostToolUse") != "PostToolUse":
+    if (
+        not isinstance(payload, dict)
+        or payload.get("hook_event_name", "PostToolUse") != "PostToolUse"
+    ):
         return
     if payload.get("tool_name") not in ("Write", "Edit", "MultiEdit"):
         return
@@ -114,7 +167,9 @@ def run(payload: object) -> None:
     if not isinstance(raw_path, str) or not raw_path.strip():
         return
     response = payload.get("tool_response")
-    if isinstance(response, dict) and (response.get("is_error") is True or response.get("success") is False):
+    if isinstance(response, dict) and (
+        response.get("is_error") is True or response.get("success") is False
+    ):
         return
     cwd = payload.get("cwd")
     root = Path(cwd).resolve() if isinstance(cwd, str) and cwd else Path.cwd()
@@ -129,7 +184,9 @@ def run(payload: object) -> None:
     register = register_for(path)
     if register is None:
         return
-    command = shlex.join(["agent-do", "deai", "lint", str(path), "--register", register, "--json"])
+    command = shlex.join(
+        ["agent-do", "deai", "lint", str(path), "--register", register, "--json"]
+    )
     try:
         if not path.is_file():
             raise ValueError("the saved file is unavailable")
@@ -139,8 +196,10 @@ def run(payload: object) -> None:
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         # A failed check must never masquerade as a clean lint. Do not echo
         # subprocess output or source text into diagnostics or telemetry.
-        emit(f"Prose lint could not check {relative.as_posix()}; the file remains unchecked. "
-             f"Run {command} to diagnose and review it before finishing.")
+        emit(
+            f"Prose lint could not check {relative.as_posix()}; the file remains unchecked. "
+            f"Run {command} to diagnose and review it before finishing."
+        )
 
 
 def main() -> None:

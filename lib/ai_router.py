@@ -290,6 +290,12 @@ def _http_json_post(
             with urlopen(req, timeout=timeout_seconds) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except HTTPError as exc:
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                raw_err = ""
+            if raw_err:
+                setattr(exc, "_agent_do_error_body", raw_err)
             if exc.code in (400, 401, 403, 404) or attempt + 1 >= attempts:
                 raise
             last_exc = exc
@@ -525,33 +531,64 @@ def media_call(
         str(item).upper()
         for item in (response_modalities if response_modalities else ["TEXT", "IMAGE"])
     ]
-    gen_config: dict[str, Any] = {
-        "responseModalities": modalities,
+    requested_task = (
+        str(image_config.get("task") or "").strip().upper()
+        if isinstance(image_config, dict) and image_config.get("task")
+        else ""
+    )
+    task_capability_map = {
+        "SVG_LAYERING": "svg_layering",
+        "LAYER_DECOMPOSITION": "layer_decomposition",
     }
-    if image_config:
-        gen_config["imageConfig"] = dict(image_config)
-    if thinking_level:
-        gen_config["thinkingConfig"] = {
-            "thinkingLevel": str(thinking_level).strip().upper()
-        }
-
-    body: dict[str, Any] = {
-        "contents": [{"role": "user", "parts": user_parts}],
-        "generationConfig": gen_config,
-    }
+    required_capability = task_capability_map.get(requested_task)
 
     last_error: Exception | None = None
     failed: dict[str, Any] | None = None
+    failed_models: list[str] = []
+    unsupported_fallbacks: list[str] = []
+
     for selected in google_chain:
-        if failed is not None:
-            _report_fallback(role, failed, selected)
-            failed = None
         caps = selected.get("capabilities")
         record = (
             caps
             if isinstance(caps, dict) and caps
             else model_record(config, "google", selected["model"])
         )
+        model_caps = (record or {}).get("capabilities")
+        if not isinstance(model_caps, dict):
+            model_caps = {}
+
+        if required_capability and isinstance(
+            model_caps.get(required_capability), dict
+        ):
+            if model_caps[required_capability].get("supported") is False:
+                unsupported_fallbacks.append(f"google/{selected['model']}")
+                continue
+
+        if failed is not None:
+            _report_fallback(role, failed, selected)
+            failed = None
+
+        gen_config: dict[str, Any] = {
+            "responseModalities": modalities,
+        }
+        if image_config:
+            gen_config["imageConfig"] = dict(image_config)
+        if thinking_level:
+            thinking_cap = model_caps.get("thinking_level")
+            if not (
+                isinstance(thinking_cap, dict)
+                and thinking_cap.get("supported") is False
+            ):
+                gen_config["thinkingConfig"] = {
+                    "thinkingLevel": str(thinking_level).strip().upper()
+                }
+
+        body: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": user_parts}],
+            "generationConfig": gen_config,
+        }
+
         api_id = str((record or {}).get("api_id") or selected["model"]).strip()
         started = time.monotonic()
         try:
@@ -563,11 +600,17 @@ def media_call(
                 max_retries=DEFAULT_CLIENT_RETRIES,
             )
         except Exception as exc:
-            if not _model_not_found(exc):
-                raise
-            last_error = exc
-            failed = selected
-            continue
+            if _model_not_found(exc):
+                last_error = exc
+                failed = selected
+                failed_models.append(f"google/{selected['model']}")
+                continue
+            if required_capability and _media_task_unsupported(exc, requested_task):
+                last_error = exc
+                failed = selected
+                unsupported_fallbacks.append(f"google/{selected['model']}")
+                continue
+            raise
 
         elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
         candidates_list = response.get("candidates") or []
@@ -612,13 +655,82 @@ def media_call(
             "raw": response,
         }
 
+    if required_capability and unsupported_fallbacks:
+        tried_note = (
+            f"primary model {', '.join(failed_models)} was unavailable (HTTP 404/400 model-not-found), and "
+            if failed_models
+            else ""
+        )
+        raise RuntimeError(
+            f"media model chain exhausted for role '{role}' (task={requested_task}): "
+            f"{tried_note}fallback model(s) {', '.join(unsupported_fallbacks)} do not support "
+            f"{requested_task} ({required_capability}). Configure a GOOGLE_API_KEY with "
+            f"google/gemini-nano-banana-3 access, set AGENT_DO_MODEL_MEDIA to an endpoint supporting "
+            f"{required_capability}, or use standard raster image generation / local SVG assets."
+        ) from last_error
+
     raise RuntimeError(f"media model chain exhausted for role '{role}'") from last_error
 
 
+def _exception_status(exc: Exception) -> int | None:
+    code = getattr(
+        exc, "status_code", getattr(exc, "status", getattr(exc, "code", None))
+    )
+    return code if isinstance(code, int) else None
+
+
+def _exception_detail(exc: Exception) -> str:
+    parts = [
+        str(exc),
+        str(getattr(exc, "_agent_do_error_body", "") or ""),
+        str(getattr(exc, "body", "") or ""),
+        str(getattr(exc, "message", "") or ""),
+    ]
+    return " ".join(part for part in parts if part).lower()
+
+
 def _model_not_found(exc: Exception) -> bool:
-    return (
-        getattr(exc, "status_code", getattr(exc, "status", getattr(exc, "code", None)))
-        == 404
+    status = _exception_status(exc)
+    if status == 404:
+        return True
+    if status == 400:
+        detail = _exception_detail(exc)
+        not_found_markers = (
+            "model_not_found",
+            "model not found",
+            "is not found",
+            "does not exist",
+            "not a valid model",
+            "unknown model",
+            "invalid model",
+            "unrecognized model",
+            "not supported for generatecontent",
+            "models/",
+        )
+        if any(marker in detail for marker in not_found_markers):
+            # Do not misclassify imageConfig/task schema errors as model-not-found.
+            if "image_config" in detail or "imageconfig" in detail:
+                return False
+            return True
+    return False
+
+
+def _media_task_unsupported(exc: Exception, requested_task: str) -> bool:
+    if _exception_status(exc) != 400:
+        return False
+    detail = _exception_detail(exc)
+    task_lower = requested_task.lower()
+    return any(
+        marker in detail
+        for marker in (
+            task_lower,
+            'unknown name "task"',
+            "unknown name 'task'",
+            "image_config",
+            "imageconfig",
+            "svg_layering",
+            "layer_decomposition",
+        )
     )
 
 

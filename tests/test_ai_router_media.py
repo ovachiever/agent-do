@@ -68,7 +68,10 @@ class ModelsMediaAuthorityTests(unittest.TestCase):
                 reloaded = models.load_config()
                 self.assertEqual(
                     reloaded["roles"]["media"]["chain"],
-                    ["google/gemini-nano-banana-3"],
+                    [
+                        "google/gemini-nano-banana-3",
+                        "google/gemini-2.5-flash-image",
+                    ],
                 )
                 rec = reloaded["models"]["google/gemini-nano-banana-3"]
                 self.assertEqual(rec["api_id"], "gemini-nano-banana-3")
@@ -354,6 +357,125 @@ class MediaCallTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 ai_router.media_call("media", prompt="Should fail")
             self.assertIn("GOOGLE_API_KEY", str(ctx.exception))
+
+    def test_media_call_falls_back_to_ga_flash_image_on_404_and_400_not_found(
+        self,
+    ) -> None:
+        from urllib.error import HTTPError
+        import io
+
+        png_bytes = b"\x89PNG\r\n\x1a\nga-fallback-raster"
+        called_urls: list[str] = []
+        called_bodies: list[dict] = []
+
+        for status_code, err_body in (
+            (
+                404,
+                '{"error":{"code":404,"message":"models/gemini-nano-banana-3 is not found"}}',
+            ),
+            (
+                400,
+                '{"error":{"code":400,"message":"models/gemini-nano-banana-3 is not a valid model"}}',
+            ),
+        ):
+            called_urls.clear()
+            called_bodies.clear()
+
+            def fake_post(
+                url,
+                headers,
+                body,
+                *,
+                timeout_seconds,
+                max_retries,
+                sc=status_code,
+                eb=err_body,
+            ):
+                called_urls.append(url)
+                called_bodies.append(body)
+                if "gemini-nano-banana-3" in url:
+                    err = HTTPError(
+                        url, sc, "Model Error", {}, io.BytesIO(eb.encode("utf-8"))
+                    )
+                    setattr(err, "_agent_do_error_body", eb)
+                    raise err
+                return {
+                    "candidates": [
+                        {
+                            "content": {
+                                "parts": [
+                                    {"text": "Generated via GA fallback"},
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "image/png",
+                                            "data": b64encode(png_bytes).decode(
+                                                "ascii"
+                                            ),
+                                        }
+                                    },
+                                ]
+                            }
+                        }
+                    ]
+                }
+
+            with (
+                patch.dict(
+                    os.environ, {"GOOGLE_API_KEY": "public-google-key"}, clear=False
+                ),
+                patch.object(ai_router, "_http_json_post", side_effect=fake_post),
+            ):
+                result = ai_router.media_call(
+                    "media",
+                    prompt="Generate clean raster hero",
+                    thinking_level="HIGH",
+                )
+
+            self.assertEqual(len(called_urls), 2)
+            self.assertIn("gemini-nano-banana-3:generateContent", called_urls[0])
+            self.assertIn("gemini-2.5-flash-image:generateContent", called_urls[1])
+            # GA gemini-2.5-flash-image declares thinking_level.supported=False, so thinkingConfig is omitted
+            self.assertNotIn("thinkingConfig", called_bodies[1]["generationConfig"])
+            self.assertEqual(result["model"], "gemini-2.5-flash-image")
+            self.assertEqual(result["inline_data"][0]["data"], png_bytes)
+
+    def test_media_call_emits_actionable_diagnostics_when_fallback_lacks_svg_or_layers(
+        self,
+    ) -> None:
+        from urllib.error import HTTPError
+        import io
+
+        for task_name, expected_cap in (
+            ("SVG_LAYERING", "svg_layering"),
+            ("LAYER_DECOMPOSITION", "layer_decomposition"),
+        ):
+            called_urls: list[str] = []
+
+            def fake_post(url, headers, body, *, timeout_seconds, max_retries):
+                called_urls.append(url)
+                err = HTTPError(url, 404, "Not Found", {}, io.BytesIO(b"not found"))
+                raise err
+
+            with (
+                patch.dict(
+                    os.environ, {"GOOGLE_API_KEY": "public-google-key"}, clear=False
+                ),
+                patch.object(ai_router, "_http_json_post", side_effect=fake_post),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ai_router.media_call(
+                        "media",
+                        prompt="Decompose layered graphic",
+                        image_config={"task": task_name, "aspectRatio": "16:9"},
+                    )
+
+            msg = str(ctx.exception)
+            self.assertEqual(len(called_urls), 1)
+            self.assertIn("gemini-nano-banana-3", msg)
+            self.assertIn("gemini-2.5-flash-image", msg)
+            self.assertIn(task_name, msg)
+            self.assertIn(expected_cap, msg)
+            self.assertIn("AGENT_DO_MODEL_MEDIA", msg)
 
 
 if __name__ == "__main__":
