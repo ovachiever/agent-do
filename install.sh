@@ -185,8 +185,10 @@ CLAUDE_SETTINGS_SPECS=(
     "UserPromptSubmit||agent-do-correction-keys.py|10"
     "UserPromptSubmit||agent-do-now-stamp.py|10"
     "UserPromptSubmit||agent-do-coord-doorbell.py|5"
+    "UserPromptSubmit||agent-do-prose-lint.py|5"
     "Stop||agent-do-coord-doorbell.py|5"
     "Stop||agent-do-design-stop-gate.py|5"
+    "Stop||agent-do-prose-stop-gate.py|30"
     "PreToolUse|Bash|agent-do-pretooluse-check.py|5"
     "UserPromptSubmit||agent-do-zpc-trigger.py|10"
     "PreToolUse|Bash|agent-do-zpc-trigger.py|5"
@@ -194,7 +196,7 @@ CLAUDE_SETTINGS_SPECS=(
     "SessionEnd||agent-do-coord-stop.sh|10"
     "PostToolUse|ExitPlanMode|agent-do-zpc-position-nudge.sh|5"
     "PostToolUse|Edit|Write|agent-do-quantity-check.py|5"
-    "PostToolUse|Edit|Write|MultiEdit|agent-do-prose-lint.py|5"
+    "PostToolUse|Edit|Write|MultiEdit|Bash|agent-do-prose-lint.py|10"
     "PostToolUse|Edit|Write|MultiEdit|NotebookEdit|agent-do-touch-ledger.py|5"
     "PostToolUse|Edit|Write|MultiEdit|agent-do-design-check.py|5"
     "UserPromptSubmit||agent-do-pulse-record.sh|5"
@@ -830,6 +832,7 @@ uninstall() {
         "agent-do-zpc-position-nudge.sh"
         "agent-do-quantity-check.py"
         "agent-do-prose-lint.py"
+        "agent-do-prose-stop-gate.py"
         "agent-do-zpc-trigger.py"
         "agent-do-touch-ledger.py"
         "agent-do-design-check.py"
@@ -860,6 +863,8 @@ uninstall() {
         "agent-do-touch-ledger.py"
         "agent-do-design-check.py"
         "agent-do-design-stop-gate.py"
+        "agent-do-prose-lint.py"
+        "agent-do-prose-stop-gate.py"
         "agent-do-pulse-record.sh"
     )
     for hook in "${codex_hooks[@]}"; do
@@ -877,6 +882,8 @@ uninstall() {
         "agent-do-touch-ledger.py"
         "agent-do-design-check.py"
         "agent-do-design-stop-gate.py"
+        "agent-do-prose-lint.py"
+        "agent-do-prose-stop-gate.py"
         "cursor_compat.py"
     )
     for hook in "${cursor_hooks[@]}"; do
@@ -1068,6 +1075,7 @@ CLAUDE_HOOK_SPECS=(
     "agent-do-zpc-position-nudge.sh|hooks/claude/agent-do-zpc-position-nudge.sh|sh|optional"
     "agent-do-quantity-check.py|hooks/claude/agent-do-quantity-check.py|py|required"
     "agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py|py|required"
+    "agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py|py|required"
     "agent-do-zpc-trigger.py|hooks/claude/agent-do-zpc-trigger.py|py|required"
     "agent-do-touch-ledger.py|hooks/claude/agent-do-touch-ledger.py|py|required"
     "agent-do-design-check.py|hooks/claude/agent-do-design-check.py|py|required"
@@ -1117,6 +1125,8 @@ if [ "$should_install_codex" = "yes" ]; then
         "agent-do-touch-ledger.py|hooks/codex/agent-do-touch-ledger.py|py"
         "agent-do-design-check.py|hooks/claude/agent-do-design-check.py|py"
         "agent-do-design-stop-gate.py|hooks/claude/agent-do-design-stop-gate.py|py"
+        "agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py|py"
+        "agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py|py"
         "agent-do-pulse-record.sh|hooks/claude/agent-do-pulse-record.sh|sh"
     )
     for spec in "${CODEX_HOOK_SPECS[@]}"; do
@@ -1226,6 +1236,8 @@ if [ "$should_install_cursor" = "yes" ]; then
             "agent-do-touch-ledger.py|hooks/claude/agent-do-touch-ledger.py"
             "agent-do-design-check.py|hooks/claude/agent-do-design-check.py"
             "agent-do-design-stop-gate.py|hooks/claude/agent-do-design-stop-gate.py"
+            "agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py"
+            "agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py"
         )
         for spec in "${CURSOR_WRAPPER_SPECS[@]}"; do
             IFS='|' read -r wname wrel <<< "$spec"
@@ -1443,7 +1455,7 @@ print_settings_snippet() {
     echo ""
     claude_settings_merge print
     echo ""
-    echo "Note: agent-do's Stop entries are coord-doorbell, design-stop-gate, and pulse-record (no ZPC write nudge)."
+    echo "Note: agent-do's Stop entries are coord-doorbell, design-stop-gate, prose-stop-gate, and pulse-record (no ZPC write nudge)."
     echo "Auto-commit and other personal turn-end behavior stay yours to"
     echo "register: add your own scripts alongside them under Stop."
     echo ""

@@ -66,6 +66,21 @@ class InstallSpecCoherence(unittest.TestCase):
         uninstall = INSTALL[INSTALL.index("uninstall() {"):INSTALL.index("# 1. Symlink")]
         self.assertIn('rm "$PYTHON_PIN_PATH"', uninstall)
 
+    def test_cursor_wrappers_exist_and_are_uninstalled(self) -> None:
+        wrappers = array_lines("CURSOR_WRAPPER_SPECS")
+        self.assertIn("agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py", wrappers)
+        self.assertIn("agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py", wrappers)
+        for line in wrappers:
+            _, rel = line.split("|", 1)
+            self.assertTrue((ROOT / rel).is_file(), f"Cursor wrapper source missing: {rel}")
+        uninstall_match = re.search(
+            r"# Remove Cursor adapters[^\n]*\n\s*local cursor_hooks=\(\n(.*?)\n\s*\)", INSTALL, re.DOTALL
+        )
+        self.assertIsNotNone(uninstall_match, "Cursor uninstall array not found in install.sh")
+        removed = set(re.findall(r'"([^"]+)"', uninstall_match.group(1)))
+        installed_names = {line.split("|", 1)[0] for line in wrappers}
+        self.assertEqual(sorted(installed_names - removed), [], "Cursor wrapper installed but never uninstalled")
+
 
 class CodexHooksMerge(unittest.TestCase):
     def setUp(self) -> None:

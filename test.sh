@@ -185,7 +185,7 @@ check_cmd "hook store resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ho
 check_cmd "session-start read tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_start_reads.py"
 check_cmd "now stamp hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_now_stamp.py"
 check_cmd "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
-check_cmd "prose lint hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prose_lint_hook.py"
+check_cmd "prose lint, turn-watermark ledger, and stop-gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prose_lint_hook.py"
 check_cmd "record age rendering tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_record_ages.py"
 check_cmd "context retrieve authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_context_retrieve_authority.py"
 check_cmd "api template tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_api_templates.py"

@@ -60,14 +60,34 @@ def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
     require(sorted(entry) == ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"], f"the registered events: {sorted(entry)}")
     require(entry["PreToolUse"][0]["matcher"] == "run_command", f"the gate before a tool is scoped to the shell tool: {entry['PreToolUse']}")
     require(entry["PostToolUse"][0]["matcher"] == "*", f"every finished tool is activity: {entry['PostToolUse']}")
-    handlers = [entry["SessionStart"][0], entry["PreInvocation"][0], entry["Stop"][0], entry["PreToolUse"][0]["hooks"][0], entry["PostToolUse"][0]["hooks"][0]]
+    event_handlers = [
+        ("SessionStart", entry["SessionStart"][0]),
+        ("PreInvocation", entry["PreInvocation"][0]),
+        ("Stop", entry["Stop"][0]),
+        ("PreToolUse", entry["PreToolUse"][0]["hooks"][0]),
+        ("PostToolUse", entry["PostToolUse"][0]["hooks"][0]),
+    ]
+    handlers = [h for _, h in event_handlers]
     require(all(h["type"] == "command" for h in handlers), f"every handler is a command: {handlers}")
-    # Only prompt entry exceeds the native 30-second limit: three agent-do
-    # scripts plus the bounded wake-context read. Host presentation writes
-    # no longer consume any hook budget.
+    # Only events whose budget exceeds Antigravity's native 30-second default
+    # (PreInvocation, plus Stop when stop gates push Stop > 30s) carry an
+    # explicit timeout matching handler_timeout(event).
+    import importlib.util
+
+    reg_spec = importlib.util.spec_from_file_location("antigravity_register", REGISTER)
+    reg_mod = importlib.util.module_from_spec(reg_spec)
+    reg_spec.loader.exec_module(reg_mod)
+    expected_timed = [
+        h
+        for ev, h in event_handlers
+        if (reg_mod.handler_timeout(ev) or 0) > reg_mod.ANTIGRAVITY_DEFAULT_TIMEOUT_SECONDS
+    ]
     timed = [h for h in handlers if "timeout" in h]
-    require(timed == [entry["PreInvocation"][0]],
-            f"only prompt entry needs an explicit timeout: {handlers}")
+    require(
+        timed == expected_timed
+        and expected_timed in ([entry["PreInvocation"][0]], [entry["PreInvocation"][0], entry["Stop"][0]]),
+        f"only events exceeding the {reg_mod.ANTIGRAVITY_DEFAULT_TIMEOUT_SECONDS}s default need an explicit timeout: {handlers}",
+    )
     require(
         entry["SessionStart"][0]["command"] == f"'{command}' SessionStart",
         f"the command is quoted and names its event: {entry['SessionStart'][0]['command']}",

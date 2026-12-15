@@ -13,18 +13,27 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "lib") not in sys.path:
+    sys.path.insert(0, str(ROOT / "lib"))
 HOOK = ROOT / "hooks/claude/agent-do-prose-lint.py"
+STOP_HOOK = ROOT / "hooks/claude/agent-do-prose-stop-gate.py"
 spec = importlib.util.spec_from_file_location("prose_lint_hook", HOOK)
 hook = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(hook)
+stop_spec = importlib.util.spec_from_file_location("prose_stop_gate", STOP_HOOK)
+stop_hook = importlib.util.module_from_spec(stop_spec)
+stop_spec.loader.exec_module(stop_hook)
+import prose_turn_ledger as ledger  # noqa: E402
 
 
 class ProseLintHookTests(unittest.TestCase):
@@ -309,28 +318,91 @@ class ProseLintHookTests(unittest.TestCase):
             killpg.assert_called_once_with(process.pid, hook.signal.SIGKILL)
             self.assertEqual(process.communicate.call_count, 2)
 
-    def test_bounded_feedback_accounts_for_omissions(self):
+    def test_untruncated_multi_rule_feedback_anchors_and_poisson_cut_deltas(self):
         payload = self.payload(
             content="\n".join(["Delve into this robust, seamless tapestry."] * 3)
         )
         message = self.context(self.invoke(payload))
-        self.assertIn("3 occurrences; first location shown", message)
+        self.assertIn("1:1 'Delve'", message)
+        self.assertIn("2:1 'Delve'", message)
+        self.assertIn("3:1 'Delve'", message)
+
         findings = [
             {
-                "rule": f"rule-{n}",
-                "label": "a tell",
-                "occurrences": [{"line": n + 1, "column": 1}],
+                "rule": f"tier1-rule-{n}",
+                "tier": 1,
+                "label": f"tell-{n}",
+                "count": 1,
+                "occurrences": [
+                    {
+                        "line": n + 1,
+                        "column": 1,
+                        "anchor": f"page 2:line {n + 1}",
+                        "text": f"phrase-{n}",
+                    }
+                ],
             }
-            for n in range(hook.MAX_FINDINGS_REPORTED + 2)
+            for n in range(8)
         ]
-        message = hook.render("a.md", "essay", findings, "agent-do deai lint a.md")
-        self.assertIn("2 additional rules flagged", message)
-        self.assertIn("Complete findings:", message)
+        findings.append(
+            {
+                "rule": "ai-word-bank",
+                "tier": 2,
+                "label": "statistical AI word bank",
+                "count": 44,
+                "cuts_needed": 10,
+                "rate_per_10k": 220.0,
+                "effective_ceiling_per_10k": 145.0,
+                "bank": {
+                    "members_used": {"framework": 7},
+                    "repeat_cuts_needed": {"framework": 4},
+                },
+                "occurrences": [
+                    {
+                        "line": 12,
+                        "column": 5,
+                        "anchor": "page 2:line 12",
+                        "text": "framework",
+                    },
+                    {
+                        "line": 19,
+                        "column": 3,
+                        "anchor": "page 3:line 4",
+                        "text": "framework",
+                    },
+                ],
+            }
+        )
+        waivers = [
+            {
+                "rule": "architecture",
+                "line": 8,
+                "reason": "literal compiler architecture section",
+            }
+        ]
+        rendered = hook.render(
+            "dossier.pdf",
+            "briefing",
+            findings,
+            "agent-do deai lint dossier.pdf",
+            waivers,
+        )
+        self.assertNotIn("additional rules flagged", rendered)
+        for n in range(8):
+            self.assertIn(f"[tier1-rule-{n}]", rendered)
+            self.assertIn(f"page 2:line {n + 1}", rendered)
+        self.assertIn("cut at least 10 of 44", rendered)
+        self.assertIn(
+            'reduce "framework" (7x): cut 4 at page 2:line 12, page 3:line 4',
+            rendered,
+        )
+        self.assertIn("Waived by inline deai-allow directives:", rendered)
+        self.assertIn(
+            "[architecture] line 8: literal compiler architecture section", rendered
+        )
 
-    def test_install_spec_registers_all_supported_write_verbs_once(self):
+    def test_install_spec_registers_prose_lint_and_stop_gate(self):
         source = (ROOT / "install.sh").read_text(encoding="utf-8")
-        # Execute only the installer's pure settings serializer. The installer
-        # itself is never run; no wrappers, config, or dependencies are written.
         specs = re.search(r"CLAUDE_SETTINGS_SPECS=\(\n.*?\n\)", source, re.S).group(0)
         stream = re.search(
             r"^claude_settings_stream\(\) \{\n.*?^\}", source, re.S | re.M
@@ -342,14 +414,367 @@ class ProseLintHookTests(unittest.TestCase):
             text=True,
             check=True,
         )
-        rows = [
+        lint_rows = [
             row.split("|") for row in result.stdout.splitlines() if HOOK.name in row
         ]
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0][0], "PostToolUse")
-        self.assertEqual(set(rows[0][1:-2]), {"Write", "Edit", "MultiEdit"})
-        self.assertEqual(rows[0][-2], str(self.root / "hook fixtures" / HOOK.name))
-        self.assertGreater(int(rows[0][-1]), hook.DEAI_TIMEOUT_SECONDS)
+        self.assertEqual(len(lint_rows), 2)
+        by_event = {row[0]: row for row in lint_rows}
+        self.assertEqual(set(by_event), {"UserPromptSubmit", "PostToolUse"})
+        self.assertEqual(int(by_event["UserPromptSubmit"][-1]), 5)
+        self.assertEqual(
+            set(by_event["PostToolUse"][1:-2]), {"Write", "Edit", "MultiEdit", "Bash"}
+        )
+        self.assertEqual(
+            by_event["PostToolUse"][-2], str(self.root / "hook fixtures" / HOOK.name)
+        )
+        self.assertEqual(int(by_event["PostToolUse"][-1]), 10)
+        self.assertGreater(int(by_event["PostToolUse"][-1]), hook.DEAI_TIMEOUT_SECONDS)
+
+        stop_rows = [
+            row.split("|")
+            for row in result.stdout.splitlines()
+            if STOP_HOOK.name in row
+        ]
+        self.assertEqual(len(stop_rows), 1)
+        self.assertEqual(stop_rows[0][0], "Stop")
+        self.assertEqual(
+            stop_rows[0][-2], str(self.root / "hook fixtures" / STOP_HOOK.name)
+        )
+        self.assertEqual(int(stop_rows[0][-1]), 30)
+
+
+class ProseTurnLedgerAndStopGateTests(unittest.TestCase):
+    def setUp(self):
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        self.root = Path(self.scratch.name).resolve()
+        self.project = self.root / "workspace"
+        self.project.mkdir()
+        self.agent_home = self.root / "agent-home"
+        self.env = dict(
+            os.environ,
+            AGENT_DO_HOME=str(self.agent_home),
+            AGENT_DO_REPO=str(ROOT),
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        self.env.pop("AGENT_DO_PROSE_LINT", None)
+
+    def call_hook(self, script: Path, payload: dict, env: dict | None = None) -> dict:
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            input=json.dumps(payload),
+            cwd=self.project,
+            env=env or self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr, "")
+        return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def test_shell_written_markdown_and_external_out_dir_caught_at_stop(self):
+        session = "session-shell-turn"
+        self.assertEqual(
+            self.call_hook(
+                HOOK,
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": session,
+                    "cwd": str(self.project),
+                    "prompt": "build brief",
+                },
+            ),
+            {},
+        )
+        ext_dir = self.root / "external-deliverables"
+        ext_dir.mkdir()
+        gen = self.project / "gen_brief.py"
+        gen.write_text("# generator\n", encoding="utf-8")
+        out_md = self.project / "brief.md"
+        out_md.write_text(
+            "# Brief\n\nIt is worth noting that we delve into a seamless tapestry.\n",
+            encoding="utf-8",
+        )
+        ext_md = ext_dir / "memo.md"
+        ext_md.write_text(
+            "# Memo\n\nMoreover, this robust landscape is pivotal.\n", encoding="utf-8"
+        )
+
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "cwd": str(self.project),
+                "tool_name": "Bash",
+                "tool_input": {
+                    "command": f"python3 gen_brief.py > brief.md && python3 gen_brief.py --out {shlex.quote(str(ext_dir))}"
+                },
+            },
+        )
+        stop_out = self.call_hook(
+            STOP_HOOK,
+            {"hook_event_name": "Stop", "session_id": session, "cwd": str(self.project)},
+        )
+        self.assertEqual(stop_out.get("decision"), "block", stop_out)
+        reason = stop_out.get("reason", "")
+        self.assertIn("brief.md", reason)
+        self.assertIn("memo.md", reason)
+        self.assertIn("[worth-noting]", reason)
+
+    def test_preexisting_dirty_docs_and_sibling_agent_sessions_are_ignored(self):
+        preexisting = self.project / "already_dirty.md"
+        preexisting.write_text(
+            "It is worth noting that we delve into a seamless tapestry.\n",
+            encoding="utf-8",
+        )
+        time.sleep(0.02)
+
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "agent-A",
+                "cwd": str(self.project),
+                "prompt": "inspect code",
+            },
+        )
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "agent-B",
+                "cwd": str(self.project),
+                "prompt": "write notes",
+            },
+        )
+        sibling_doc = self.project / "agent_b_notes.md"
+        sibling_doc.write_text(
+            "It is worth noting that agent B wrote a tapestry.\n", encoding="utf-8"
+        )
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": "agent-B",
+                "cwd": str(self.project),
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(sibling_doc),
+                    "content": sibling_doc.read_text(encoding="utf-8"),
+                },
+            },
+        )
+
+        stop_a = self.call_hook(
+            STOP_HOOK,
+            {"hook_event_name": "Stop", "session_id": "agent-A", "cwd": str(self.project)},
+        )
+        self.assertEqual(
+            stop_a,
+            {},
+            f"Session A was hijacked by pre-existing or sibling prose: {stop_a}",
+        )
+
+        with patch.dict(os.environ, self.env):
+            self.assertEqual(
+                ledger.discover_turn_documents("never-started", str(self.project)), []
+            )
+
+    def test_source_wins_dedup_and_standalone_rendered_generator_hint(self):
+        with patch.dict(os.environ, self.env):
+            ledger.mark_turn_start("dedup-both", str(self.project), "render dossier")
+            time.sleep(0.01)
+            md_path = self.project / "dossier.md"
+            pdf_path = self.project / "dossier.pdf"
+            md_path.write_text("It is worth noting that we delve.\n", encoding="utf-8")
+            pdf_path.write_bytes(b"%PDF-1.4 fake\n")
+            ledger.record_tool_activity(
+                "dedup-both",
+                str(self.project),
+                "Bash",
+                {"command": "python3 build.py dossier.md -o dossier.pdf"},
+            )
+            docs_both = ledger.discover_turn_documents("dedup-both", str(self.project))
+            self.assertEqual(len(docs_both), 1, docs_both)
+            self.assertEqual(Path(docs_both[0]["path"]).name, "dossier.md")
+            self.assertEqual(
+                [Path(p).name for p in docs_both[0]["rebuilds"]], ["dossier.pdf"]
+            )
+
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                stop_hook.run(
+                    {
+                        "hook_event_name": "Stop",
+                        "session_id": "dedup-both",
+                        "cwd": str(self.project),
+                    }
+                )
+            both_reply = json.loads(stdout.getvalue())
+            self.assertEqual(both_reply["decision"], "block")
+            self.assertIn(
+                "Revise `dossier.md` and rebuild `dossier.pdf`.", both_reply["reason"]
+            )
+
+            ledger.mark_turn_start(
+                "pdf-only", str(self.project), "generate pdf directly"
+            )
+            time.sleep(0.01)
+            script = self.project / "render_report.py"
+            script.write_text("print('pdf')\n", encoding="utf-8")
+            only_pdf = self.project / "report.pdf"
+            only_pdf.write_bytes(b"%PDF-1.4 standalone\n")
+            ledger.record_tool_activity(
+                "pdf-only", str(self.project), "Write", {"file_path": str(script)}
+            )
+            ledger.record_tool_activity(
+                "pdf-only",
+                str(self.project),
+                "Bash",
+                {"command": "python3 render_report.py -o report.pdf"},
+            )
+            docs_pdf = ledger.discover_turn_documents("pdf-only", str(self.project))
+            self.assertEqual(len(docs_pdf), 1, docs_pdf)
+            self.assertEqual(Path(docs_pdf[0]["path"]).name, "report.pdf")
+            self.assertEqual(
+                [Path(p).name for p in docs_pdf[0]["generator_hint"]],
+                ["render_report.py"],
+            )
+
+            fake_lint = [
+                {
+                    "path": os.path.realpath(only_pdf),
+                    "clean": False,
+                    "register_used": "briefing",
+                    "findings": [
+                        {
+                            "rule": "worth-noting",
+                            "tier": 1,
+                            "label": "worth noting",
+                            "count": 1,
+                            "occurrences": [
+                                {
+                                    "line": 5,
+                                    "column": 1,
+                                    "anchor": "page 2:line 5",
+                                    "text": "It is worth noting",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ]
+            stdout_pdf = io.StringIO()
+            with (
+                patch.object(stop_hook, "_load_prose_lint_module") as loader_mock,
+                contextlib.redirect_stdout(stdout_pdf),
+            ):
+                fake_mod = unittest.mock.MagicMock()
+                fake_mod.lint_paths.return_value = fake_lint
+                fake_mod._deai_policy.return_value = None
+                fake_mod.location.side_effect = hook.location
+                fake_mod.render_findings.side_effect = hook.render_findings
+                fake_mod.render_waivers.side_effect = hook.render_waivers
+                loader_mock.return_value = fake_mod
+                stop_hook.run(
+                    {
+                        "hook_event_name": "Stop",
+                        "session_id": "pdf-only",
+                        "cwd": str(self.project),
+                    }
+                )
+            pdf_reply = json.loads(stdout_pdf.getvalue())
+            self.assertEqual(pdf_reply["decision"], "block")
+            self.assertIn(
+                "Fix the prose in `render_report.py` / source and regenerate `report.pdf`.",
+                pdf_reply["reason"],
+            )
+            self.assertIn("page 2:line 5", pdf_reply["reason"])
+
+    def test_monotonic_stagnation_and_two_bounce_safety_exit(self):
+        session = "stagnation-session"
+        doc = self.project / "chapter.md"
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": session,
+                "cwd": str(self.project),
+                "prompt": "draft chapter",
+            },
+        )
+        doc.write_text(
+            "\n\n".join(["It is worth noting that the gate opened."] * 10) + "\n",
+            encoding="utf-8",
+        )
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "cwd": str(self.project),
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(doc),
+                    "content": doc.read_text(encoding="utf-8"),
+                },
+            },
+        )
+        r1 = self.call_hook(
+            STOP_HOOK,
+            {"hook_event_name": "Stop", "session_id": session, "cwd": str(self.project)},
+        )
+        self.assertEqual(r1.get("decision"), "block", r1)
+        self.assertIn("10 flagged prose hits", r1["reason"])
+        self.assertIn("(pass 1/2)", r1["reason"])
+
+        doc.write_text(
+            "\n\n".join(["It is worth noting that the gate opened."] * 2) + "\n",
+            encoding="utf-8",
+        )
+        self.call_hook(
+            HOOK,
+            {
+                "hook_event_name": "PostToolUse",
+                "session_id": session,
+                "cwd": str(self.project),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(doc)},
+            },
+        )
+        r2 = self.call_hook(
+            STOP_HOOK,
+            {
+                "hook_event_name": "Stop",
+                "session_id": session,
+                "cwd": str(self.project),
+                "stop_hook_active": True,
+            },
+        )
+        self.assertEqual(r2.get("decision"), "block", r2)
+        self.assertIn("2 flagged prose hits", r2["reason"])
+        self.assertIn("(pass 2/2)", r2["reason"])
+
+        r3 = self.call_hook(
+            STOP_HOOK,
+            {
+                "hook_event_name": "Stop",
+                "session_id": session,
+                "cwd": str(self.project),
+                "stop_hook_active": True,
+            },
+        )
+        self.assertNotEqual(r3.get("decision"), "block", r3)
+        self.assertIn("systemMessage", r3)
+        self.assertIn("releasing turn with 2 residual prose hits", r3["systemMessage"])
+
+        r4 = self.call_hook(
+            STOP_HOOK,
+            {"hook_event_name": "Stop", "session_id": session, "cwd": str(self.project)},
+        )
+        self.assertEqual(r4, {})
 
 
 if __name__ == "__main__":

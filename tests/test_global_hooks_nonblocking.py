@@ -28,6 +28,8 @@ from pathlib import Path
 HOME = Path.home()
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN_STOP_GATE = ROOT / "hooks" / "claude" / "agent-do-design-stop-gate.py"
+PROSE_LINT_HOOK = ROOT / "hooks" / "claude" / "agent-do-prose-lint.py"
+PROSE_STOP_GATE = ROOT / "hooks" / "claude" / "agent-do-prose-stop-gate.py"
 INSTALLED_CODEX_STOP = HOME / ".codex" / "hooks" / "agent-do-design-stop-gate.py"
 CODEX_PROMPT_ROUTER = HOME / ".codex" / "hooks" / "agent-do-prompt-router.py"
 CLAUDE_PROMPT_ROUTER = HOME / ".claude" / "hooks" / "agent-do-prompt-router.py"
@@ -268,8 +270,71 @@ def test_pretool_safety_headsup_for_destructive_agent_do() -> None:
         )
 
 
+def test_prose_stop_gate_turn_isolation_and_stagnation_release() -> None:
+    """Verify agent-do-prose-stop-gate.py ignores pre-turn drift and releases on stagnation."""
+    require(PROSE_STOP_GATE.is_file(), f"missing prose stop gate: {PROSE_STOP_GATE}")
+    with tempfile.TemporaryDirectory() as tmp:
+        repo = Path(tmp) / "repo"
+        repo.mkdir()
+        isolated_home = Path(tmp) / "agent-home"
+        extra = {"AGENT_DO_HOME": str(isolated_home)}
+
+        # Pre-turn dirty markdown must NOT trigger the gate.
+        stale = repo / "stale.md"
+        stale.write_text("It is worth noting that we delve.\n", encoding="utf-8")
+        time.sleep(0.02)
+
+        run_hook(
+            PROSE_LINT_HOOK,
+            {"hook_event_name": "UserPromptSubmit", "cwd": str(repo), "session_id": "prose-gate-global", "prompt": "check"},
+            cwd=repo,
+            env_extra=extra,
+        )
+        untouched_stop = run_hook(
+            PROSE_STOP_GATE,
+            {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "prose-gate-global"},
+            cwd=repo,
+            env_extra=extra,
+        )
+        assert_not_blocking(untouched_stop, "prose stop gate (pre-turn drift)")
+        require(untouched_stop == {}, f"prose stop gate must be silent on pre-turn drift: {untouched_stop}")
+
+        # Turn-written dirty markdown blocks once, then releases when unchanged (stagnation safety).
+        fresh = repo / "fresh.md"
+        fresh.write_text("It is worth noting that we delve.\n", encoding="utf-8")
+        run_hook(
+            PROSE_LINT_HOOK,
+            {
+                "hook_event_name": "PostToolUse",
+                "cwd": str(repo),
+                "session_id": "prose-gate-global",
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(fresh), "content": fresh.read_text(encoding="utf-8")},
+            },
+            cwd=repo,
+            env_extra=extra,
+        )
+        bounce_1 = run_hook(
+            PROSE_STOP_GATE,
+            {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "prose-gate-global"},
+            cwd=repo,
+            env_extra=extra,
+        )
+        require(bounce_1.get("decision") == "block", f"prose stop gate must block on first dirty turn: {bounce_1}")
+
+        bounce_2 = run_hook(
+            PROSE_STOP_GATE,
+            {"hook_event_name": "Stop", "cwd": str(repo), "session_id": "prose-gate-global", "stop_hook_active": True},
+            cwd=repo,
+            env_extra=extra,
+        )
+        assert_not_blocking(bounce_2, "prose stop gate (stagnation release)")
+        require("systemMessage" in bounce_2, f"stagnation release must surface residual systemMessage: {bounce_2}")
+
+
 def main() -> int:
     test_design_stop_gate_ledger_attribution_and_single_bounce()
+    test_prose_stop_gate_turn_isolation_and_stagnation_release()
     test_prompt_router_hooks_are_advisory()
     test_pretool_safety_headsup_for_destructive_agent_do()
     print("global hook nonblocking tests passed")

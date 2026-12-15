@@ -165,8 +165,14 @@ def main() -> None:
 
             eval_source = (ROOT / "tools" / "agent-eval").read_text(encoding="utf-8")
             require(
-                "explicit_model = eval_config.get('model')" in eval_source
-                and "os.environ['AGENT_DO_MODEL_DEEP'] = explicit_model" in eval_source,
+                (
+                    'explicit_model = eval_config.get("model")' in eval_source
+                    or "explicit_model = eval_config.get('model')" in eval_source
+                )
+                and (
+                    'os.environ["AGENT_DO_MODEL_DEEP"] = str(explicit_model)' in eval_source
+                    or "os.environ['AGENT_DO_MODEL_DEEP'] = explicit_model" in eval_source
+                ),
                 "agent-eval must preserve explicit model values and resolve only its default",
             )
 
