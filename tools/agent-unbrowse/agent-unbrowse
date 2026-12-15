@@ -136,15 +136,21 @@ send_command() {
     start_daemon || return 1
 
     local response
-    response=$(python3 << PYEOF
+    response=$(python3 - "$SOCKET_PATH" "$timeout" "$json" <<'PYEOF'
+import json
 import socket
 import sys
 
+socket_path = sys.argv[1]
+timeout_raw = sys.argv[2]
+timeout = float(timeout_raw)
+payload = sys.argv[3]
+
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    sock.connect("$SOCKET_PATH")
-    sock.settimeout($timeout)
-    sock.sendall(b'$json\n')
+    sock.connect(socket_path)
+    sock.settimeout(timeout)
+    sock.sendall((payload + "\n").encode("utf-8"))
 
     response = b""
     while True:
@@ -156,12 +162,12 @@ try:
             if b"\n" in response:
                 break
         except socket.timeout:
-            print('{"success":false,"error":"Command timed out after ${timeout}s"}')
+            print(json.dumps({"success": False, "error": f"Command timed out after {timeout_raw}s"}, separators=(",", ":")))
             sys.exit(0)
 
-    print(response.decode().strip())
+    print(response.decode("utf-8", errors="replace").strip())
 except Exception as e:
-    print(f'{{"success":false,"error":"{e}"}}', file=sys.stderr)
+    print(json.dumps({"success": False, "error": str(e)}, separators=(",", ":")), file=sys.stderr)
     sys.exit(1)
 finally:
     sock.close()
