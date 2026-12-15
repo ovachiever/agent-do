@@ -139,9 +139,9 @@ What the installer actually does, in order:
 1. Symlinks `agent-do` into `~/.local/bin` (warns if that directory is not on `PATH`)
 2. Writes the repo path to `~/.agent-do/install-path` (the breadcrumb wrappers and hooks resolve)
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
-4. Writes the 15 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
-5. Optionally writes the 10 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
-5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `3` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, and `agent-do-design-stop-gate.py`, totaling `6` active hook registrations)
+4. Writes the 16 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
+5. Optionally writes the 12 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
+5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `5` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, and `agent-do-prose-stop-gate.py`, totaling `10` active hook registrations)
 5c. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
 6. Provisions `$REPO_DIR/.venv` (when no explicit `--python` is passed), installs `requirements.txt`, and records the selected Python 3.10+ runtime at `~/.agent-do/python-path`
@@ -200,12 +200,12 @@ Merge into `~/.claude/settings.json` (into the existing arrays if you already ha
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit",
+        "matcher": "Edit|Write|MultiEdit|Bash",
         "hooks": [
           {
             "type": "command",
             "command": "~/.claude/hooks/agent-do-prose-lint.py",
-            "timeout": 5
+            "timeout": 10
           }
         ]
       }
@@ -227,42 +227,92 @@ Merge into `~/.claude/settings.json` (into the existing arrays if you already ha
 ```
 
 The example above shows selected registrations; `CLAUDE_SETTINGS_SPECS` in
-`install.sh` generates the complete set. The prose hook allows three seconds
-for the linter inside its five-second registration, leaving time to report a
+`install.sh` generates the complete set. The prose hooks run the linter under a
+budget shorter than their registered timeouts, leaving time to report a
 failure before the host deadline.
 
-Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEnd`. On `Stop`, `install.sh` registers only single-bounce turn continuations (`agent-do-coord-doorbell.py` for pending coord bells and `agent-do-design-stop-gate.py` when UI files in `touch_ledger` lack a fresh clean `agent-do design audit` receipt) plus pulse recording. Auto-commit, formatters, notifications, and other turn-end behavior remain personal workflow for your own dotfiles.
+Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEnd`. On `Stop`, `install.sh` registers only bounded turn continuations (`agent-do-coord-doorbell.py` for pending coord bells, `agent-do-design-stop-gate.py` when UI files in `touch_ledger` lack a fresh clean `agent-do design audit` receipt, and `agent-do-prose-stop-gate.py` when documents the turn wrote still carry `deai` findings) plus pulse recording. Auto-commit, formatters, notifications, and other turn-end behavior remain personal workflow for your own dotfiles.
 
-## Prose feedback after writing
+## Prose feedback and the prose Stop gate
 
-`agent-do-prose-lint.py` runs after Claude `Write`, `Edit`, and `MultiEdit`
-calls. The installer registers one `PostToolUse` matcher (`Edit|Write|MultiEdit`)
-with a five-second timeout and installs its Python wrapper alongside the
-quantity hook. Existing installations need the new wrapper and registration;
-adding source code alone does not activate a new hook.
+Two hooks hold written prose to `agent-do deai`: `agent-do-prose-lint.py`
+gives early feedback while a turn runs, and `agent-do-prose-stop-gate.py`
+checks every document the turn produced before the turn may end. Both read and
+write one per-session ledger, `lib/prose_turn_ledger.py`, keyed by the same
+session key as the UI touch ledger (`lib/touch_ledger.session_key`) and guarded
+by `fcntl.flock`, so sibling agents in the same checkout never see each other's
+documents. Existing installations need the new wrappers and registrations;
+adding source code alone does not activate a hook.
 
-The hook calls `agent-do deai lint <saved-file> --register <pack> --json`.
-It checks `.md`, `.markdown`, `.txt`, and `.rst` files, skips source code and
-dependency/build directories, and uses the closest named directory to select
-a pack: `drafts/` or `essays/` selects `all` (`essay` remains a compatibility alias), `email/` or `emails/` selects
-`email`, and `product-answers/` or `product_answers/` selects `product-answer`.
-Other prose uses `default`. Relative paths resolve from the tool event's
-working directory, including sessions started inside `drafts/`.
-The entire saved file is checked so rates, frontmatter,
-and code fences retain their context.
+**Turn watermark.** On prompt entry (`UserPromptSubmit`, Cursor
+`beforeSubmitPrompt`, Antigravity `PreInvocation`) the lint hook records the
+turn's start time and a bounded snapshot of the modification time and size of
+every document already in the working directory, then exits silently. Documents
+are files ending in `.md`, `.markdown`, `.txt`, `.rst`, `.pdf`, `.docx`,
+`.pptx`, `.rtf`, or `.odt`, outside `.git`, virtual environments,
+`node_modules`, `.manna`, `.coord`, `.zpc`, `.dev`, build output, and
+`tests/fixtures`. Nothing that existed and was unchanged before the prompt
+belongs to the turn, so another session's dirty files are never picked up and
+nothing depends on `git status` or Spotlight.
 
-Findings arrive as advisory `additionalContext` with rule IDs and file
-locations. The hook reports up to six rules, explicitly counts omitted rules
-and repeated occurrences, and includes the command for the complete report.
-Every edit is checked again; a clean result is silent. A timeout or linter
-failure reports an unchecked file. Nothing rewrites text or blocks the edit.
-`AGENT_DO_PROSE_LINT=0` disables the hook. The hook writes no prose or receipt
-files; the dispatcher retains its normal invocation telemetry.
+**During the turn.** After each tool call the lint hook records what the call
+touched: documents and generator scripts named by a file-edit tool, and, for a
+shell tool, documents, generator scripts, and output directories named in the
+command line (redirection targets and flags such as `--out` or `-o`). When a
+document was written directly, the hook runs
+`agent-do deai lint <path> --register auto --json` and returns every flagged
+rule as advisory `additionalContext`, with no truncation: each occurrence's
+anchor (`page 4:line 12`, `slide 3:line 2`, `p14`, or `line:column`) and, for
+rate and word-bank findings, the exact `cuts_needed` and per-term
+`repeat_cuts_needed`. Declared waivers are listed with their reasons.
 
-Focused checks: `python3 tests/test_prose_lint_hook.py`,
-`python3 tests/test_deai.py`, and `python3 tests/test_install_specs.py`.
-These exercise local CLI fixtures and registration coherence without
-installing hooks or opening a host session.
+**At Stop.** The Stop gate collects the turn's documents: everything named
+explicitly, plus any document in a watched directory whose modification time is
+after the watermark and whose size or time differs from the snapshot. When a
+rendered file (`.pdf`, `.docx`, `.pptx`, `.rtf`, `.odt`) and an editable source
+(`.md`, `.markdown`, `.txt`, `.rst`) with the same stem both changed, only the
+source is checked and the report says to revise the source and rebuild the
+rendered file. A rendered file that changed alone is checked directly, and the
+report names any generator script the turn wrote or ran. A clean set ends the
+turn silently (or prints a one-line waiver receipt when waivers were applied). Remaining findings block the turn once with the full report; a
+second block happens only if the previous round reduced the total number of
+hits, and never more than twice. A round that fixes nothing, or a third round,
+releases the turn with a non-blocking summary of what is left, so the gate can
+never loop. With no documents in the turn the gate exits immediately.
+
+**Registers.** `--register auto` picks the pack per file, first match wins:
+a `deai_register:` frontmatter key or `<!-- deai-register: NAME -->` comment;
+writing folders (`drafts`, `essays`, `readings`, `manuscript`, `chapters`,
+`letters`, `substack`) select `all`, `email`/`emails` select `email`, and
+`product-answers`/`product_answers` select `product-answer`; deliverable formats
+(`.pdf`, `.docx`, `.pptx`, `.rtf`, `.odt`) select `briefing`; code-repository
+documentation (`README`, `CHANGELOG`, `ARCHITECTURE`, `CONTRIBUTING`, `CLAUDE.md`,
+`AGENTS.md`, `SECURITY.md`, `LICENSE`, anything under `docs/`, `.handoff/`,
+`.manna/`, or `specs/`, or any file in a repository with a software manifest)
+selects `default`; standalone prose anywhere else selects `briefing`. The
+`briefing` pack keeps literal technical and physical nouns legal (`engine`,
+`threshold`, `architecture`, `calibrate`) while still catching corporate filler,
+triads, and the statistical word bank. `voice` and `essay` are aliases of `all`;
+`technical` is an alias of `default`.
+
+**Extraction.** `deai lint` reads `.docx`, `.pptx`, and `.odt` with the Python
+standard library (`zipfile` and `xml.etree`), `.html` with `html.parser`
+(scripts, styles, and SVG removed), `.rtf` with macOS `textutil` or a standard
+library fallback, and `.pdf` with `pdftotext` (split on form feeds so every line
+maps to a page). No third-party Python package is required; linting a PDF
+without `pdftotext` installed reports a clear error.
+
+**Quotes and waivers.** Text between `<!-- deai-quote: SOURCE -->` and
+`<!-- /deai-quote -->` is masked when `SOURCE` names where it came from (three or
+more non-space characters). `<!-- deai-allow RULE: REASON -->` exempts one rule
+on its own line and the next; `<!-- deai-allow-doc RULE: REASON -->` exempts it
+for the whole document. A reason needs at least eight characters, and every
+waiver appears in the result's `waivers` list, so nothing is waived silently.
+
+`AGENT_DO_PROSE_LINT=0` disables both hooks. Neither rewrites text. Focused
+checks: `python3 tests/test_prose_lint_hook.py`, `python3 tests/test_deai.py`,
+and `python3 tests/test_install_specs.py`. These exercise local CLI fixtures and
+registration coherence without installing hooks or opening a host session.
 
 ## The wrapper upgrade model
 
@@ -287,7 +337,7 @@ Existing files are backed up before atomic replacement; invalid JSON is refused.
 settings file and `CODEX_HOOKS_DIR` relocates installed wrappers. Without
 registration approval, the installer prints the corresponding snippet.
 
-Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s), PreToolUse (`matcher: Bash`, 10s), PostToolUse (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-pulse-record.sh`, 5s), and Stop (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py`, `agent-do-pulse-record.sh`, 5s). The Codex wrappers under `~/.codex/hooks/` delegate to the canonical repo hooks just like the Claude and Cursor wrappers.
+Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s; includes `agent-do-prose-lint.py` for the turn watermark), PreToolUse (`matcher: Bash`, 10s), PostToolUse (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-lint.py` at 10s), and Stop (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-stop-gate.py` at 30s). The Codex wrappers under `~/.codex/hooks/` delegate to the canonical repo hooks just like the Claude and Cursor wrappers.
 
 Codex supports `hookSpecificOutput.additionalContext` on PreToolUse and PostToolUse, so the same tool-preference and sub-100ms `design audit --fast` hooks serve all runtimes. Codex parses but does not enforce `permissionDecision: "deny"` on PreToolUse, while `Stop` supports single-bounce `decision: "block"` continuations guarded by `stop_hook_active`.
 
@@ -300,7 +350,7 @@ The Antigravity CLI (`agy`) reads its global hooks from `~/.gemini/config/hooks.
 ./install.sh --antigravity --print-only       # install the wrapper and print the entry to merge by hand
 ```
 
-The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, `PostToolUse`, and `Stop`, each running the one wrapper with the event name as its argument and Antigravity's default timeout.
+The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, `PostToolUse`, and `Stop`, each running the one wrapper with the event name as its argument (setting explicit timeouts of `44` seconds on `PreInvocation` and `50` seconds on `Stop` where the inner hook budgets exceed Antigravity's default timeout, and taking the default timeout on the remaining events).
 
 This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation to its hooks, so the hook nominates that `conversationId` for the `agy` process above it, and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry (requiring a valid `ANTIGRAVITY_CONVERSATION_ID` matching that bound root). Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
 

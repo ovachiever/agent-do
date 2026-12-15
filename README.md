@@ -51,6 +51,8 @@ Frontend engineering uses the same closed-loop verification through `agent-do de
 - `design canvas` mounts a Shadow-DOM live canvas HUD over Chrome DevTools Protocol with React 18/19 V3 SourceMap resolution and token-snapped CSS drags.
 - `design audit` runs sub-100ms offline AST template-cliche checks (`--fast`) or 375/768/1440 rendered DOM line-box physics joined with multimodal spatial vision critique, writing turn receipts verified by runtime Stop gates.
 
+Written prose gets the same treatment through `agent-do deai`, an offline linter with measured ceilings. `--register auto` routes each file to a pack: code-repository docs to `default` (technical terms stay legal), PDFs, Office files, memos, and standalone notes to `briefing` (literal nouns stay legal, corporate filler does not), and essays, drafts, and readings to `all`. It reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` through `pdftotext`, anchors each finding to a page, slide, or paragraph, and states how many cuts a statistical finding needs to pass. Attributed quotes are masked, and every waiver must carry a visible reason. A per-session turn watermark lets the prose Stop gate check exactly the documents a turn wrote, including ones a shell command or generator script produced.
+
 ### Credentials (`creds`)
 
 Tools declare required and optional secrets in `registry.yaml`. Secrets live in OS-level secure storage (macOS Keychain, Linux Secret Service or `0600` local store fallback, Windows Credential Manager). At dispatch time, `agent-do` resolves only the credentials declared by the target tool and injects them into the child process environment, keeping keys out of shell profiles, command arguments, logs, and commits.
@@ -90,12 +92,12 @@ Presence is verified against the operating system kernel (`kill -0` plus exact p
 
 `install.sh` ships native hook integrations for **four** agent harnesses so tool routing, identity binding, coordination, tripwires, and UI quality gates run automatically without prompt reminders:
 
-- **Claude Code:** **15** hook scripts across **25** event registrations (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd`).
-- **Codex:** **10** hook wrappers wired into `~/.codex/hooks.json` covering session start, prompt routing, timestamping, coordination doorbells, `PreToolUse` command checks, ZPC sensor triggers, UI touch-ledger tracking, design checks, design Stop gating, and pulse telemetry.
-- **Cursor:** **6** active hook registrations (`7` installed files in `~/.cursor/hooks/`: `3` self-contained protocol adapters, `cursor_compat.py`, and `3` wrappers for the UI touch ledger, design check, and design Stop gate).
+- **Claude Code:** **16** hook scripts across **26** event registrations (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd`).
+- **Codex:** **12** hook wrappers wired into `~/.codex/hooks.json` covering session start, prompt routing, timestamping, coordination doorbells, `PreToolUse` command checks, ZPC sensor triggers, UI touch-ledger tracking, design checks, design Stop gating, prose linting, the prose Stop gate, and pulse telemetry.
+- **Cursor:** **10** active hook registrations (`9` installed files in `~/.cursor/hooks/`: `3` self-contained protocol adapters, `cursor_compat.py`, and `5` wrappers for the UI touch ledger, design check, design Stop gate, prose lint, and prose Stop gate).
 - **Antigravity CLI (`agy`):** **1** lifecycle hook wrapper (`agent-do-antigravity-hook.py`) registered across **5** events (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), binding the signed `agy` process to its root conversation while preserving parent identity across subagent calls.
 
-Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` guards raw command equivalents and quantity literals; and `Stop` gates (`coord-doorbell` and `design-stop-gate`, backed by the per-session `touch_ledger`) hold turn completion only when an agent has unacknowledged action drops or unaudited UI edits in a `DESIGN.md` project. Any shell-capable agent can also invoke `agent-do` directly without hooks.
+Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` guards raw command equivalents and quantity literals; and `Stop` gates (`coord-doorbell`, `design-stop-gate` backed by the per-session `touch_ledger`, and `prose-stop-gate` backed by the per-session prose turn ledger) hold turn completion only when an agent has unacknowledged action drops, unaudited UI edits in a `DESIGN.md` project, or documents from this turn that still carry `deai` findings. The prose gate releases after at most two blocks, and repeats a block only while hits keep falling. Any shell-capable agent can also invoke `agent-do` directly without hooks.
 
 ## Local web console (`manna serve`)
 

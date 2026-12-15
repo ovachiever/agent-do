@@ -48,7 +48,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [creds](#creds) | Secure credential storage and resolution for agent-do tools | mixed | 8 |
 | [cronitor](#cronitor) | Cronitor scheduled job and uptime monitoring | mixed | 11 |
 | [db](#db) | Control database clients | mixed | 5 |
-| [deai](#deai) | Offline prose-tell linter with measured ceilings and explicit register policies | mixed | 5 |
+| [deai](#deai) | Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction | mixed | 5 |
 | [debug](#debug) | Control debuggers | read | 5 |
 | [design](#design) | Stateless design invariant engine: root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, Shadow-DOM live canvas HUD, and 3-pass rendered DOM physics + spatial vision audit | mixed | 4 |
 | [discord](#discord) | Control Discord | mixed | 2 |
@@ -1453,21 +1453,25 @@ agent-do db query 'SELECT * FROM users'
 
 ### deai
 
-Offline prose-tell linter with measured ceilings and explicit register policies
+Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction
 
 Concurrency: `mixed`
 
 **Capabilities**
 
-- lint essays, email, technical prose, and product answers without rewriting input
-- report every finding with source line, column, rule, and measurement provenance
-- run every rule by default (the all pack); opt into the technical-safe default pack for code docs
+- lint essays, briefings, email, technical prose, and product answers without rewriting input
+- route each file to a register with --register auto (frontmatter or inline directive first, then writing folders, deliverable formats, code-repository docs, and standalone prose)
+- read .md, .markdown, .txt, .rst, .html, .docx, .pptx, .odt, and .rtf with the standard library, and .pdf through pdftotext, mapping every finding to a page, slide, or paragraph anchor
+- report every finding with source line, column, anchor, rule, and measurement provenance, plus the file's SHA-256
+- mask attributed quotations (deai-quote) and honor visible, reasoned waivers (deai-allow, deai-allow-doc) that are listed in every result
+- state the exact number of cuts a rate or repeat finding needs to pass its Poisson ceiling (cuts_needed, repeat_cuts_needed)
+- run every rule by default (the all pack); opt into the technical-safe default pack for code docs or the briefing pack for deliverables
 - pool normal-but-overdrawn words into a word bank with one shared allowance and a family-wise no-favorites repeat test
 - measure proposed rules on a local corpus with word denominators and content hashes
 
 **Commands**
 
-- `lint`: lint \<file...|-> [--register all|email|default|product-answer] [--json] (default all; essay is an alias of all); exit 0 clean, 1 findings, 2 error
+- `lint`: lint \<file...|-> [--register auto|all|briefing|default|email|product-answer] [--json] (default all; aliases essay and voice map to all, technical maps to default); exit 0 clean, 1 findings, 2 error
 - `packs`: packs [--register NAME] [--json]; complete rules, ceilings, whitelists, and provenance
 - `measure`: measure \<file...> --rule-id ID --pattern REGEX --source CITATION [--json]; exact local corpus measurement
 - `validate`: validate [--json]; reject missing measurements, changed patterns, or unattributed whitelists
@@ -1480,6 +1484,8 @@ Concurrency: `mixed`
 agent-do deai lint draft.md
 # check technical prose without banning literal engineering terms
 agent-do deai lint README.md --register default --json
+# lint a client deliverable PDF and pick the register automatically
+agent-do deai lint report.pdf --register auto --json
 # inspect register policy and measured ceilings
 agent-do deai packs --register email --json
 ```

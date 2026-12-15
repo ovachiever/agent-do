@@ -59,15 +59,19 @@ tools:
         canvas: [composite, long_running]
         audit: [composite, own_state]
   deai:
-    description: Offline prose-tell linter with measured ceilings and explicit register policies
+    description: Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction
     capabilities:
-    - lint essays, email, technical prose, and product answers without rewriting input
-    - report every finding with source line, column, rule, and measurement provenance
-    - run every rule by default (the all pack); opt into the technical-safe default pack for code docs
+    - lint essays, briefings, email, technical prose, and product answers without rewriting input
+    - route each file to a register with --register auto (frontmatter or inline directive first, then writing folders, deliverable formats, code-repository docs, and standalone prose)
+    - read .md, .markdown, .txt, .rst, .html, .docx, .pptx, .odt, and .rtf with the standard library, and .pdf through pdftotext, mapping every finding to a page, slide, or paragraph anchor
+    - report every finding with source line, column, anchor, rule, and measurement provenance, plus the file's SHA-256
+    - mask attributed quotations (deai-quote) and honor visible, reasoned waivers (deai-allow, deai-allow-doc) that are listed in every result
+    - state the exact number of cuts a rate or repeat finding needs to pass its Poisson ceiling (cuts_needed, repeat_cuts_needed)
+    - run every rule by default (the all pack); opt into the technical-safe default pack for code docs or the briefing pack for deliverables
     - pool normal-but-overdrawn words into a word bank with one shared allowance and a family-wise no-favorites repeat test
     - measure proposed rules on a local corpus with word denominators and content hashes
     commands:
-      lint: 'lint <file...|-> [--register all|email|default|product-answer] [--json] (default all; essay is an alias of all); exit 0 clean, 1 findings, 2 error'
+      lint: 'lint <file...|-> [--register auto|all|briefing|default|email|product-answer] [--json] (default all; aliases essay and voice map to all, technical maps to default); exit 0 clean, 1 findings, 2 error'
       packs: 'packs [--register NAME] [--json]; complete rules, ceilings, whitelists, and provenance'
       measure: 'measure <file...> --rule-id ID --pattern REGEX --source CITATION [--json]; exact local corpus measurement'
       validate: 'validate [--json]; reject missing measurements, changed patterns, or unattributed whitelists'
@@ -77,10 +81,12 @@ tools:
       command: agent-deai lint draft.md
     - intent: check technical prose without banning literal engineering terms
       command: agent-deai lint README.md --register default --json
+    - intent: lint a client deliverable PDF and pick the register automatically
+      command: agent-deai lint report.pdf --register auto --json
     - intent: inspect register policy and measured ceilings
       command: agent-deai packs --register email --json
     routing:
-      discover_keywords: [deai, prose, prose-tell, ai-speak, writing, register, linter]
+      discover_keywords: [deai, prose, prose-tell, ai-speak, writing, register, linter, briefing, deliverable]
       prompt_patterns:
       - '\b(lint|check)\b.*\b(prose|essay|ai.speak|prose.tells?)\b'
       recommended_entrypoints:
@@ -2560,7 +2566,7 @@ tools:
     - emit structured JSON output for every local-index command
     - one-time CLI link from the Obsidian.app bundle into ~/.local/bin
     - +live-gated eval / dev / plugin surface for plugin and theme development
-    # concurrency: mixed — read-only: doctor, snapshot, read, search, tasks,
+    # concurrency: mixed; read-only: doctor, snapshot, read, search, tasks,
     # tags, backlinks, prop get. Write/state-changing: create, append,
     # daily append, prop set, eval, dev:* (some), plugin reload.
     commands:
@@ -5086,7 +5092,7 @@ tools:
         - composite
         - own_state
     bounds:
-      run:
+      '*':
         source: none
         why: >-
           1024 tokens for the case response and 256 for the PASS/FAIL judgment

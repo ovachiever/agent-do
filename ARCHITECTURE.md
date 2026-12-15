@@ -135,6 +135,7 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── models.py           # Internal model roles: resolution, capabilities, doctor
 │   ├── ai_router.py        # llm_call and media_call over model roles; JSON helpers
 │   ├── touch_ledger.py     # Flock-synchronized per-session edited-file ledger for Stop gates
+│   ├── prose_turn_ledger.py # Flock-synchronized per-session prose turn watermark and document ledger
 │   ├── git_integration.py  # Managed Integration worktree queue and candidate integrator
 │   ├── git_worktrees.py    # Canonical worktree creation, seeding, and binding helpers
 │   ├── git_worktree_relocate.py # Safe worktree relocation helpers
@@ -158,9 +159,9 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── live/ + live.sh     # +live(...) runtime gating for desktop/browser control
 │   └── capture/            # Shared capture pipeline (browse + unbrowse)
 ├── hooks/
-│   ├── claude/             # Canonical Claude Code hooks (15 scripts, 25 registrations)
-│   ├── codex/              # Codex hook adapters and registration template (10 hooks)
-│   ├── cursor/             # Cursor protocol adapters and wrappers (6 active hooks)
+│   ├── claude/             # Canonical Claude Code hooks (16 scripts, 26 registrations)
+│   ├── codex/              # Codex hook adapters and registration template (12 hooks)
+│   ├── cursor/             # Cursor protocol adapters and wrappers (10 active hooks)
 │   └── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
 ├── tools/agent-*           # 103 tools (standalone scripts + directory-based tools)
 ├── models.yaml             # 7 internal model roles across 4 providers + published limits
@@ -612,7 +613,7 @@ Per-repository opt-in landing of board work without branch shepherding (mn-54fe4
 
 Canonical hooks live in the repo (`hooks/claude/`, `hooks/codex/`, `hooks/cursor/`, `hooks/antigravity/`); installed hooks under `~/.claude/hooks/` and `~/.codex/hooks/` are thin version-tagged wrappers written by `install.sh` (`WRAPPER_VERSION` 2), while Cursor installs self-contained protocol adapters plus generated wrappers under `~/.cursor/hooks/` and Antigravity CLI installs its lifecycle wrapper under `~/.agent-do/hooks/antigravity/`. Each wrapper resolves the repo root via `AGENT_DO_REPO`, then the `~/.agent-do/install-path` breadcrumb, adds `<repo>/lib/` to `sys.path` for Python hooks, and delegates (bash `exec`, Python `runpy.run_path`). `git pull` on the repo changes hook behavior on the next event with no reinstall. See docs/INTEGRATION.md for registration.
 
-Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` defaults to advisory nudges; and `Stop` hooks (`agent-do-coord-doorbell.py` for unacknowledged obligations and `agent-do-design-stop-gate.py` for unaudited UI edits in the per-session `touch_ledger`) emit single-bounce `decision: "block"` continuations when action is required before ending a turn.
+Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` defaults to advisory nudges; and `Stop` hooks (`agent-do-coord-doorbell.py` for unacknowledged obligations, `agent-do-design-stop-gate.py` for unaudited UI edits in the per-session `touch_ledger`, and `agent-do-prose-stop-gate.py` for documents from the current turn that still carry `deai` findings in `prose_turn_ledger`) emit bounded `decision: "block"` continuations when action is required before ending a turn.
 
 ### SessionStart (`hooks/claude/agent-do-session-start.sh`)
 
@@ -650,11 +651,11 @@ Every decision (emit or suppress, with reason) lands in telemetry; `agent-do nud
 
 ### SessionEnd (`hooks/claude/agent-do-coord-stop.sh`)
 
-Presence-gated cleanup, always exit 0. In repos whose git dir already has a coord board, it re-exports `AGENT_DO_COORD_SESSION` from the payload's `session_id` and runs `coord stop --note "session ended"` (5s bound). In repos with `.manna/`, it pins `MANNA_SESSION_ID` the same way and runs `manna reconcile --fix --only dead_claim,blocker_desync --write-drift --json` (4s bound), discarding the exit code. `--only` names the only two repairs the tool has (abandon claims coord has positively verified dead or stopped, unblock resolved blockers); every judgment finding stays a finding for the drift file. `landed_open` has no repair in any path (mn-880173): this hook runs as whichever session happens to end, never as the claimant or the operator, and before that change the full cure ran here and closed submitted-but-unaccepted items over their claimants (mn-54fe40, 2026-11-04). A landed row stays in `drift.yaml` with its next step until `manna done` or managed acceptance closes it; `--only` keeps the hook's contract explicit. The budget arithmetic is deliberate: 5s + 4s stays inside the hook's registered 10s timeout. Claude Code's `Stop` event fires every turn, so session retirement belongs on `SessionEnd`; `Stop` registers only single-bounce turn continuations (`agent-do-coord-doorbell.py` for unread coord bells and `agent-do-design-stop-gate.py` when `touch_ledger` shows modified UI files without a fresh `design audit` receipt) plus non-blocking pulse recording.
+Presence-gated cleanup, always exit 0. In repos whose git dir already has a coord board, it re-exports `AGENT_DO_COORD_SESSION` from the payload's `session_id` and runs `coord stop --note "session ended"` (5s bound). In repos with `.manna/`, it pins `MANNA_SESSION_ID` the same way and runs `manna reconcile --fix --only dead_claim,blocker_desync --write-drift --json` (4s bound), discarding the exit code. `--only` names the only two repairs the tool has (abandon claims coord has positively verified dead or stopped, unblock resolved blockers); every judgment finding stays a finding for the drift file. `landed_open` has no repair in any path (mn-880173): this hook runs as whichever session happens to end, never as the claimant or the operator, and before that change the full cure ran here and closed submitted-but-unaccepted items over their claimants (mn-54fe40, 2026-11-04). A landed row stays in `drift.yaml` with its next step until `manna done` or managed acceptance closes it; `--only` keeps the hook's contract explicit. The budget arithmetic is deliberate: 5s + 4s stays inside the hook's registered 10s timeout. Claude Code's `Stop` event fires every turn, so session retirement belongs on `SessionEnd`; `Stop` registers only bounded turn continuations (`agent-do-coord-doorbell.py` for unread coord bells, `agent-do-design-stop-gate.py` when `touch_ledger` shows modified UI files without a fresh `design audit` receipt, and `agent-do-prose-stop-gate.py` when `prose_turn_ledger` shows documents from this turn that still carry `deai` findings, capped at two blocks) plus non-blocking pulse recording.
 
 ### Codex and Cursor
 
-`hooks/codex/` (10 installed hook wrappers) and `hooks/cursor/` (6 active hook registrations across 7 installed files: 3 self-contained protocol adapters, `cursor_compat.py`, and 3 generated wrappers) carry `SessionStart`, `UserPromptSubmit`/`beforeSubmitPrompt`, `PreToolUse`, `PostToolUse`/`afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py` running sub-100ms `design audit --fast`), and `Stop` (`agent-do-coord-doorbell.py` + `agent-do-design-stop-gate.py` on Codex, `agent-do-design-stop-gate.py` on Cursor) equivalents delegating to the shared canonical hooks. Codex supports `hookSpecificOutput.additionalContext` on PreToolUse; it parses but does not enforce deny decisions, so PreToolUse block mode is effectively Claude-only.
+`hooks/codex/` (12 installed hook wrappers) and `hooks/cursor/` (10 active hook registrations across 9 installed files: 3 self-contained protocol adapters, `cursor_compat.py`, and 5 generated wrappers) carry `SessionStart`, `UserPromptSubmit`/`beforeSubmitPrompt`, `PreToolUse`, `PostToolUse`/`afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py` running sub-100ms `design audit --fast`), plus `agent-do-prose-lint.py` on prompt and tool events (Cursor also on `afterShellExecution`), and `Stop` (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py` and `agent-do-prose-stop-gate.py` on Codex; `agent-do-design-stop-gate.py` and `agent-do-prose-stop-gate.py` on Cursor) equivalents delegating to the shared canonical hooks. Codex supports `hookSpecificOutput.additionalContext` on PreToolUse; it parses but does not enforce deny decisions, so PreToolUse block mode is effectively Claude-only.
 
 Codex does not expose a persistent environment-export channel from SessionStart.
 Manna therefore derives a stable ownership proof from `CODEX_THREAD_ID` under

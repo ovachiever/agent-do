@@ -14,8 +14,9 @@ From the `agent-do` repo root:
 
 `install.sh --cursor` stages and installs 4 adapter files (`agent-do-session-start.py`,
 `agent-do-prompt-router.py`, `agent-do-pretooluse-check.py`, `cursor_compat.py`)
-plus 3 generated wrappers (`agent-do-touch-ledger.py`, `agent-do-design-check.py`,
-`agent-do-design-stop-gate.py`) into `~/.cursor/hooks/`, then prints the
+plus 5 generated wrappers (`agent-do-touch-ledger.py`, `agent-do-design-check.py`,
+`agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, `agent-do-prose-stop-gate.py`)
+into `~/.cursor/hooks/`, then prints the
 `hooks/cursor/hooks.json.example` snippet to merge into `~/.cursor/hooks.json`.
 
 If `~/.cursor/hooks.json` does not exist yet:
@@ -24,12 +25,12 @@ If `~/.cursor/hooks.json` does not exist yet:
 cp -n hooks/cursor/hooks.json.example ~/.cursor/hooks.json
 ```
 
-If `~/.cursor/hooks.json` already exists, merge the six hook registrations from
+If `~/.cursor/hooks.json` already exists, merge the ten hook registrations from
 `hooks/cursor/hooks.json.example` into your existing configuration rather than
 overwriting the file. Restart Cursor after changes and open **Settings → Hooks**
-to confirm all six `agent-do` entries appear under **User config**.
+to confirm all ten `agent-do` entries appear under **User config**.
 
-## Files (7 installed files, 6 active hook registrations)
+## Files (9 installed files, 10 active hook registrations)
 
 | File | Cursor event | Delegates to |
 |------|--------------|--------------|
@@ -39,6 +40,8 @@ to confirm all six `agent-do` entries appear under **User config**.
 | `agent-do-touch-ledger.py` | `afterFileEdit` | `hooks/claude/agent-do-touch-ledger.py` |
 | `agent-do-design-check.py` | `afterFileEdit` | `hooks/claude/agent-do-design-check.py` |
 | `agent-do-design-stop-gate.py` | `stop` | `hooks/claude/agent-do-design-stop-gate.py` |
+| `agent-do-prose-lint.py` | `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution` | `hooks/claude/agent-do-prose-lint.py` |
+| `agent-do-prose-stop-gate.py` | `stop` | `hooks/claude/agent-do-prose-stop-gate.py` |
 | `cursor_compat.py` | shared helper | JSON translation + repo resolution |
 | `hooks.json.example` | registration template | copy/merge into `~/.cursor/hooks.json` |
 
@@ -75,9 +78,9 @@ Cursor's **Agent** mode uses the registered lifecycle events:
 
 - starting a new Agent chat → `sessionStart`
 - each user message → `beforeSubmitPrompt`
-- each `Shell` tool call → `preToolUse`
-- each file edit → `afterFileEdit` (`agent-do-touch-ledger.py` + `agent-do-design-check.py`)
-- turn completion → `stop` (`agent-do-design-stop-gate.py`)
+- each `Shell` tool call → `preToolUse`, then `afterShellExecution` (`agent-do-prose-lint.py` records documents and generator scripts the command touched)
+- each file edit → `afterFileEdit` (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-prose-lint.py`)
+- turn completion → `stop` (`agent-do-design-stop-gate.py`, `agent-do-prose-stop-gate.py`)
 
 Tab inline completions use separate events (`beforeTabFileRead`, `afterTabFileEdit`);
 `agent-do` does not register Tab hooks.

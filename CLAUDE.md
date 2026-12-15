@@ -140,6 +140,7 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── models.py           # Internal capability-aware model role resolution + doctor
 │   ├── ai_router.py        # LLM/media router over models.yaml chains + fallbacks
 │   ├── touch_ledger.py     # Flock-synchronized per-session edited-file ledger for Stop gates
+│   ├── prose_turn_ledger.py # Flock-synchronized per-session prose turn watermark and document ledger
 │   ├── git_integration.py  # Managed Integration worktree queue and candidate integrator
 │   ├── git_worktrees.py    # Canonical worktree creation, seeding, and binding helpers
 │   ├── git_worktree_relocate.py # Safe worktree relocation helpers
@@ -161,9 +162,9 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │       ├── auth.js         # extractAuth: identifies auth patterns in captured traffic
 │       └── generator.js    # generateSkill: writes skill package to ~/.agent-do/skills/
 ├── hooks/
-│   ├── claude/             # Canonical Claude Code hooks (15 scripts, 25 registrations)
-│   ├── codex/              # Codex hook adapters and registration template (10 hooks)
-│   ├── cursor/             # Cursor protocol adapters and wrappers (6 active hooks)
+│   ├── claude/             # Canonical Claude Code hooks (16 scripts, 26 registrations)
+│   ├── codex/              # Codex hook adapters and registration template (12 hooks)
+│   ├── cursor/             # Cursor protocol adapters and wrappers (10 active hooks)
 │   └── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
 ├── tools/agent-*           # 103 tools (standalone scripts + directory-based tools)
 ├── models.yaml             # 7 internal model roles across 4 providers + published limits
@@ -188,6 +189,7 @@ Registries merge in reverse priority order (higher-priority wins):
 |------|------|-------|
 | `agent-browse/` | Node.js (Playwright) | Headless browser, @ref element selection, daemon.js lifecycle. `login <url>` opens headed browser for SSO/MFA, `login done` transfers auth to headless. `session save/load` persists and restores full auth state, and `session import-browser` now imports cookies plus Chromium localStorage/sessionStorage and best-effort IndexedDB when available. When `--session` and `AGENT_BROWSER_SESSION` are absent, browse derives a per-agent daemon session from the current agent/thread identity when available so multiple agents do not collide on the implicit daemon. Non-default agent daemons also fork writes away from existing shared saved-session names unless `--shared` is used on save. `capture start/stop` records API traffic, `api` replays captured skills. |
 | `agent-design/` | Python + JS | Stateless design invariant engine (`init`, `asset`, `canvas`, `audit`). `init` compiles/lints root `DESIGN.md` specifications into CSS variables + Tailwind v4 `@theme` tokens and deals/locks orthogonal design archetypes across live `/proto-1..3` routes; `asset` produces token-bound layered SVGs, RGBA depth plates (`media` role), and credited CC0/CC-BY Wikimedia photography; `canvas` injects a Shadow-DOM live canvas HUD over `agent-browse` CDP with React 18/19 V3 SourceMap resolution and token-snapped drags; `audit` runs sub-100ms `--fast` AST template-cliche checks on file save and 3-pass rendered DOM physics + multimodal spatial vision across 375/768/1440 (+ 320px) viewports, writing session receipts enforced at `Stop` across Claude, Codex, Cursor, and Antigravity. |
+| `agent-deai/` | Python | Offline prose-tell linter (345 rules across 5 packs: `all` with aliases `voice`/`essay`, `briefing`, `default` with alias `technical`, `email`, and `product-answer`, plus `--register auto` per-file routing). Extracts `.md`, `.markdown`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` via `pdftotext`, emits page/slide/paragraph anchors and raw-byte SHA-256 digests, masks attributed `deai-quote` blocks, records visible `deai-allow`/`deai-allow-doc` waivers, and computes exact Poisson `cuts_needed`/`repeat_cuts_needed`. Backed across Claude, Codex, Cursor, and Antigravity by `lib/prose_turn_ledger.py`, `agent-do-prose-lint.py`, and `agent-do-prose-stop-gate.py`. |
 | `agent-auth` | Python | Site-level auth orchestrator over encrypted auth bundles, browser import, and secure credentials. Profiles live under `~/.agent-do/auth/`; `ensure` tries saved-session, browser-import, provider-refresh, then site-creds where configured. GitHub/Google profiles have provider-aware login handling, TOTP resolution through `agent-do creds`, recovery-code consumption from backup-code pools in secure storage, cross-site SSO reuse, account-chooser/consent checkpoint handling, mailbox-driven email or SMS continuation via `agent-do email` and `agent-do sms`, explicit passkey/security-key and device-approval action-required states, a `probe` command for classifying the live checkpoint branch plus frontmost macOS dialog state, and `advance` for executing one safe checkpoint step, preferring in-browser alternate methods before out-of-band waits when available. |
 | `agent-email` | Bash + Python | Email sending plus structured mailbox querying. `snapshot`, `search`, `latest`, `wait`, `get`, `code`, `link`, and `mailboxes` support mailbox-driven auth workflows with account/mailbox scoping, exact message fetch by id, explicit metadata-only states, Apple Mail Envelope Index discovery, and fixture-backed testing. |
 | `agent-sms` | Bash + Python | SMS sending plus message querying. `snapshot`, `latest`, `wait`, `code`, and `link` support phone-driven auth workflows, with macOS Messages.app live queries and fixture-backed testing. |

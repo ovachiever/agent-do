@@ -22,13 +22,13 @@ delivery details.
 ./install.sh --codex --register-hooks
 ```
 
-`install.sh` installs all 10 wrappers into `~/.codex/hooks/` automatically when
+`install.sh` installs all 12 wrappers into `~/.codex/hooks/` automatically when
 `~/.codex/` is present (or when `--codex` is passed) and merges
 `hooks/codex/hooks.json.example` into `~/.codex/hooks.json` idempotently when
 `--register-hooks` or interactive confirmation is given (`--uninstall` removes
 only the entries `install.sh` owns).
 
-## Installed hook wrappers (10)
+## Installed hook wrappers (12)
 
 Only hooks that route agents toward `agent-do` tools, manage `agent-do` state,
 or enforce `agent-do` contracts ship here. Personal productivity hooks (git
@@ -46,6 +46,8 @@ own dotfiles, not in this repository.
 | `agent-do-touch-ledger.py` | `PostToolUse` | `hooks/codex/agent-do-touch-ledger.py` | Appends edited file paths to the flock-synchronized per-session touch ledger (`lib/touch_ledger.py`). |
 | `agent-do-design-check.py` | `PostToolUse` | `hooks/claude/agent-do-design-check.py` | Runs sub-100ms offline `agent-do design audit --fast` checks on edited UI files in `DESIGN.md` repositories. |
 | `agent-do-design-stop-gate.py` | `Stop` | `hooks/claude/agent-do-design-stop-gate.py` | Holds turn completion once (`decision: "block"`) when modified UI files in the session touch ledger lack a fresh `design audit` receipt. |
+| `agent-do-prose-lint.py` | `UserPromptSubmit` (5s), `PostToolUse` (10s) | `hooks/claude/agent-do-prose-lint.py` | Marks the turn watermark at prompt entry; after each tool call records touched documents, generator scripts, and output directories, and reports every `deai` finding for a directly written document with anchors and `cuts_needed`. |
+| `agent-do-prose-stop-gate.py` | `Stop` (30s) | `hooks/claude/agent-do-prose-stop-gate.py` | Lints every document the turn produced (`--register auto`), blocks with the full report while findings remain and hits keep falling, and releases after at most two blocks. |
 | `agent-do-pulse-record.sh` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` | `hooks/claude/agent-do-pulse-record.sh` | Records non-blocking six-state session pulse telemetry into Coord. |
 
 `hooks.json.example` in this directory is the canonical Codex registration
