@@ -275,6 +275,7 @@ Commands:
   project inspect                        Read coord-project/1 identity, migration and capabilities
   lead directory                         Current responsibility, presence and pending obligations
   work sync                              Reconcile Manna mutations and unresolved exchanges into coord-wake/1
+  work dispatch-bind <item> --parent-lead <id>  Record this authenticated caller as the dispatching Lead
   work ask <item> --operation <id> --note <text> [--reply-to <drop>]
                                          Durable question/reply, routed from current work responsibility
   project migrate --operation <id>       Opt this project into the common-Git Coord store;
@@ -845,6 +846,7 @@ COORD_FILES = {
     "sessions.json": ("anchors", dict), "pulse.json": ("pulse", dict),
     "claims.json": ("claims", list), "needs.json": ("needs", list),
     "publishes.json": ("publishes", list), "drops.json": ("drops", list),
+    "dispatched.json": ("dispatched_by", dict),
     "bells.json": (None, dict), "events.jsonl": (None, list),
 }
 
@@ -4165,7 +4167,7 @@ class CoordStore:
         principal = pin.get("principal")
         if not isinstance(principal, dict):
             return {"state": "missing_lead", "agent_id": None, "candidates": [],
-                    "reason": "No appointed lead at recording; a later appointment creates a separate catch-up obligation"}
+                    "reason": "No appointed or dispatching Lead at recording; a later binding creates a separate catch-up obligation"}
         # Bind both label and proof. A role, alias or tmux label never identifies a lead.
         exact = {key: row for key, row in agents.items()
                  if isinstance(row.get("manna"), dict) and row["manna"].get("session") == principal.get("session")
@@ -4207,7 +4209,9 @@ class CoordStore:
         agents = self._load_agents()
         drops = self._load_drops()
         for item, row in view["work"].items():
-            appointment = row.get("appointment") or {}
+            appointment = self._routing_lead(item, view)
+            row["appointment_source"] = appointment.get("source", "appointment") if appointment.get("principal") else None
+            row["routing_principal"] = appointment.get("principal")
             if appointment.get("principal"):
                 recipient = self._lead_recipient({"for_lead": {"principal": appointment["principal"], "item": item}}, agents)
                 row["recipient"] = recipient
@@ -4312,6 +4316,46 @@ class CoordStore:
         _, leads = self._lead_snapshot()
         return root, view, leads
 
+    def _routing_lead(self, item: str, leads: dict[str, Any]) -> dict[str, Any]:
+        """Coord routing provenance only; never create or alter a Manna appointment."""
+        appointment = leads["work"].get(item, {}).get("appointment") or {}
+        if appointment.get("principal"):
+            return appointment
+        dispatched = self._read_json(self.coord_root / "dispatched.json", {"dispatched_by": {}})["dispatched_by"]
+        record = dispatched.get(item)
+        if record is None:
+            return appointment
+        if (not isinstance(record, dict) or record.get("item") != item
+                or not isinstance(record.get("principal"), dict)
+                or not all(isinstance(record["principal"].get(key), str) and record["principal"][key]
+                           for key in ("session", "proof"))):
+            raise CoordinationRefused("invalid_state", f"Invalid dispatch binding for {item}")
+        return {**record, "source": "dispatched_by"}
+
+    def work_dispatch_bind(self, item: str, parent_lead: str) -> dict[str, Any]:
+        if not re.fullmatch(r"mn-[0-9a-f]{6}", item) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", parent_lead):
+            raise CoordinationRefused("invalid_request", "A Manna item and valid parent Lead token are required")
+        root, _ = canonical_board_root(self.project_root)
+        identity, reason = manna_json(["identity", "--json"], cwd=root)
+        principal = manna_binding(identity)
+        if (not principal or principal.get("operator")
+                or (identity.get("resolution") or {}).get("source") not in {"explicit", "host", "environment"}):
+            raise CoordinationRefused("missing_authority", reason or "Dispatch binding requires an authenticated agent caller")
+        # Register the calling process in the destination project too. Its native
+        # anchor remains the same even when its primary workspace is another repo.
+        self.register_self(bind=True)
+        root, leads = self._lead_snapshot()
+        if item not in leads["work"]:
+            raise CoordinationRefused("invalid_work", "Dispatch item is absent from the canonical board")
+        record = {"item": item, "principal": {key: principal[key] for key in ("session", "proof")},
+                  "parent_lead": parent_lead, "at": now_iso()}
+        with self._lead_locked(root, leads):
+            path = self.coord_root / "dispatched.json"
+            data = self._read_json(path, {"dispatched_by": {}})
+            data["dispatched_by"][item] = record
+            self._write_json(path, data)
+        return {"success": True, "tool": "coord", "dispatched_by": record}
+
     @contextmanager
     def _work_locked(self, root: Path, view: dict[str, Any], leads: dict[str, Any]):
         with self._lead_locked(root, leads):
@@ -4383,7 +4427,7 @@ class CoordStore:
                             delivery["history"].append({"event": "resolved", **delivery["resolved"]})
                     continue
                 item = event["item"]
-                principal = (leads["work"].get(item, {}).get("appointment") or {}).get("principal")
+                principal = self._routing_lead(item, leads).get("principal")
                 if event.get("reply_to"):
                     parent = self._find_drop(drops, event["reply_to"])
                     principal = ((parent or {}).get("for_work") or {}).get("author_principal")
@@ -4413,7 +4457,7 @@ class CoordStore:
             raise CoordinationRefused("invalid_work", "Question item is absent from the canonical board")
         with self._work_locked(root, view, leads):
             drops = self._load_drops()
-            principal = (leads["work"][item].get("appointment") or {}).get("principal")
+            principal = self._routing_lead(item, leads).get("principal")
             if reply_to:
                 parent = self._find_drop(drops, reply_to)
                 if not parent or (parent.get("for_work") or {}).get("item") != item:
@@ -5702,6 +5746,29 @@ class CoordStore:
         self.register_self()
         kind = "action" if kind == "action" else "info"
         normalized = normalize_path(self.project_root, self.cwd, path)
+        if target and target.startswith("lead:"):
+            if item or approval:
+                return False, {"error": "A Lead destination cannot also name a worker or approval"}
+            lead_item = target.removeprefix("lead:")
+            root, leads = self._lead_snapshot()
+            if lead_item not in leads["work"]:
+                return False, {"error": "Lead destination is absent from the canonical board"}
+            with self._lead_locked(root, leads):
+                principal = self._routing_lead(lead_item, leads).get("principal")
+                pin = {"board_id": leads["board_id"], "item": lead_item, "principal": principal}
+                digest = hashlib.sha256(json.dumps([normalized, note, kind, key, pin], sort_keys=True).encode()).hexdigest()
+                drops = self._load_drops()
+                previous = {d["id"] for d in drops}
+                drop = self._lead_drop_locked(drops, event="pointer:" + self.agent_id + ":" + (key or digest),
+                    pin=pin, owner=self.agent_id, path=normalized, note=note, kind=kind, request_digest=digest)
+                self._save_drops(drops)
+                change = "unchanged" if drop["id"] in previous else "added"
+                if change == "added":
+                    self._append_event(kind="drop_add", paths=[normalized], keys=[key] if key else [],
+                        summary=f"{self.agent_id} dropped {normalized} for {target} ({drop['id']} r1)",
+                        extra={"drop_id": drop["id"], "revision": 1, "change": change,
+                               "item": lead_item, "recipient": drop.get("for_agent_id")})
+                return True, {**self._drop_view(drop, self._load_agents()), "change": change}
         alias = self.self_record(refresh=False).get("alias")
         agents = self._load_agents()
         for_item: dict[str, Any] | None = None
@@ -7082,6 +7149,9 @@ def parser() -> argparse.ArgumentParser:
     work_p = sub.add_parser("work")
     work_sub = work_p.add_subparsers(dest="work_command", required=True)
     work_sub.add_parser("sync")
+    bind = work_sub.add_parser("dispatch-bind")
+    bind.add_argument("item")
+    bind.add_argument("--parent-lead", required=True)
     ask = work_sub.add_parser("ask")
     ask.add_argument("item")
     ask.add_argument("--operation", required=True)
@@ -7370,7 +7440,12 @@ def main(argv: list[str]) -> int:
 
     if args.command == "work":
         store = CoordStore(Path.cwd(), identify=args.work_command != "sync")
-        result = store.work_sync() if args.work_command == "sync" else store.work_ask(args.item, args.operation, args.note, args.reply_to)
+        if args.work_command == "sync":
+            result = store.work_sync()
+        elif args.work_command == "dispatch-bind":
+            result = store.work_dispatch_bind(args.item, args.parent_lead)
+        else:
+            result = store.work_ask(args.item, args.operation, args.note, args.reply_to)
         return print_payload(result, args.json)
 
     if args.command == "lead":

@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -24,6 +25,9 @@ PREFIXES = ('ANTIGRAVITY_', 'MANNA_', 'CLAUDE', 'CODEX_', 'OPENCODE', 'AGENT_DO_
 RUNTIMES = ('codex', 'claude', 'antigravity', 'opencode')
 # First line of the plugin install.sh writes (OPENCODE_PLUGIN_STAMP there).
 OPENCODE_PLUGIN_STAMP = '// agent-do-opencode-plugin '
+PARENT_LEAD_PATTERN = r'[A-Za-z0-9._:-]{1,128}'
+NATIVE_SESSION_NAMES = ('ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'OPENCODE_SESSION_ID',
+                        'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_THREAD_ID')
 
 
 class Refused(Exception):
@@ -82,6 +86,30 @@ def clean_environment():
     for name in clear_names(env):
         env.pop(name, None)
     return env
+
+
+def caller_lead(binary, root, override=None):
+    """Capture process identity before any worker environment is cleaned, across repos."""
+    if override is not None and not re.fullmatch(PARENT_LEAD_PATTERN, override):
+        raise Refused('Invalid --parent-lead: expected 1-128 letters, digits, dots, underscores, colons or hyphens')
+    try:
+        result = run([binary, 'identity', '--json'], cwd=root, env=os.environ, check=False)
+        answer = json.loads(result.stdout)
+        if (result.returncode or answer.get('success') is False or answer.get('operator')
+                or (answer.get('resolution') or {}).get('source') not in {'explicit', 'host', 'environment'}):
+            return override, None
+        # manna-identity/1 calls this field session, not session_id.
+        principal = {key: answer.get(key) for key in ('session', 'proof')}
+        if not all(isinstance(value, str) and value for value in principal.values()):
+            return override, None
+        token = override or next((os.environ[name] for name in NATIVE_SESSION_NAMES
+                                  if os.environ.get(name) and re.fullmatch(PARENT_LEAD_PATTERN, os.environ[name])),
+                                 principal['session'])
+        if not re.fullmatch(PARENT_LEAD_PATTERN, token):
+            return None, None
+        return token, principal
+    except (OSError, ValueError, TypeError, AttributeError):
+        return override, None
 
 
 def locate_runtime(runtime):
@@ -269,6 +297,7 @@ def launch_plan(root, row, shown, args):
                 effort=effort, isolation=isolation, executable=executable,
                 working_directory=str(root / '.dev/worktrees' / f'manna-{item_id}' if isolation == 'worktree' else root),
                 branch=f'manna/{item_id}' if isolation == 'worktree' else None,
+                parent_lead=getattr(args, 'parent_lead', None),
                 clear_env=clear_names(os.environ))
     brief = startup_brief(root, issue, plan)
     argv = [executable]
@@ -407,7 +436,7 @@ def sanitize_server(socket, env):
         run([*prefix, 'set-environment', '-gu', name], env=env)
 
 
-def dispatch_one(root, plan, target):
+def dispatch_one(root, plan, target, *, caller_principal=None):
     env = clean_environment()
     created = created_branch = linked = False
     session = f"manna-worker-{plan['id']}-{uuid.uuid4().hex[:8]}"
@@ -421,10 +450,25 @@ def dispatch_one(root, plan, target):
                     (path / '.zpc').symlink_to(root / '.zpc', target_is_directory=True)
                     linked = True
             sanitize_server(target, env)
-            result = run([*tmux_prefix(target), 'new-session', '-d', '-P', '-F', '#{pane_id}\t#{pane_pid}',
+            result = run([*tmux_prefix(target), 'new-session', '-d', '-P', '-F', '#{pane_id}\t#{pane_pid}\t#{session_id}',
                           '-s', session, '-c', path, 'sh -lc ' + shlex.quote(plan['command'])], env=env)
-            pane_id, pid = result.stdout.strip().split('\t')
+            pane_id, pid, session_id = result.stdout.strip().split('\t')
+            if plan.get('parent_lead'):
+                for option, value in (('@holy_parent_lead_v1', plan['parent_lead']),
+                                      ('@holy_parent_lead_updated_at_v1', str(int(time.time() * 1000)))):
+                    # Use the exact session returned by new-session. set-option's
+                    # user-option parser does not accept =name on tmux 3.8a.
+                    run([*tmux_prefix(target), 'set-option', '-t', session_id, option, value], env=env)
+                    if run([*tmux_prefix(target), 'show-options', '-v', '-t', session_id, option], env=env).stdout.strip() != value:
+                        raise Refused(f'Tmux did not preserve worker session option {option}')
             os.kill(int(pid), 0)
+            if caller_principal:
+                # This is still the calling Lead, never the cleaned worker environment.
+                bound = json.loads(run([sys.executable, ROOT / 'tools/agent-coord', 'work', 'dispatch-bind',
+                                        plan['id'], '--parent-lead=' + plan['parent_lead'], '--json'],
+                                       cwd=root, env=os.environ).stdout)
+                if not bound.get('success') or bound.get('dispatched_by', {}).get('principal') != caller_principal:
+                    raise Refused('Coord dispatch binding did not preserve the authenticated caller')
         except (Refused, OSError, ValueError) as exc:
             # Only undo resources created by this invocation, never a leftover branch.
             run([*tmux_prefix(target), 'kill-session', '-t', '=' + session], env=env, check=False)
@@ -436,6 +480,7 @@ def dispatch_one(root, plan, target):
                 (path / '.zpc').unlink()
             raise Refused(f"{plan['id']}: launch failed: {exc}") from exc
     return {**{key: plan[key] for key in ('id', 'runtime', 'model', 'level', 'isolation', 'working_directory', 'branch')},
+            'parent_lead': plan.get('parent_lead'),
             'session_name': session, 'socket': target, 'pane_id': pane_id, 'pane_pid': int(pid)}
 
 
@@ -494,6 +539,7 @@ def main(argv=None):
         if verb == 'dispatch':
             p.add_argument('--ready', action='store_true')
             p.add_argument('--plan-only', action='store_true')
+            p.add_argument('--parent-lead', help='Calling Lead conversation id (routing provenance only)')
             p.add_argument('--runtime', choices=RUNTIMES)
             p.add_argument('--model')
             p.add_argument('--level', choices=['low', 'med', 'high', 'xhigh', 'max'])
@@ -512,6 +558,7 @@ def main(argv=None):
         target = args.socket or os.environ.get('AGENT_DO_TMUX_SOCKET') or None
         ids = list(args.ids)
         if args.verb == 'dispatch':
+            args.parent_lead, caller_principal = caller_lead(binary, root, args.parent_lead)
             if args.ready:
                 ids += [row['id'] for row in rows.values() if row.get('status') == 'open' and row.get('effective') == 'ready'
                         and row.get('kind') == 'item' and row.get('prompt') and row.get('handoff_digest')
@@ -534,7 +581,7 @@ def main(argv=None):
                     current = launch_plan(root, row, core(binary, 'show', plan['id'], cwd=root), args)
                     if current != plan:
                         raise Refused(f"{plan['id']}: launch plan changed; retry from fresh state")
-                    payload['launched'].append(dispatch_one(root, plan, target))
+                    payload['launched'].append(dispatch_one(root, plan, target, caller_principal=caller_principal))
         else:
             payload.update(reaped=[], refused=[])
             if args.done:

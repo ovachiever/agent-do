@@ -140,6 +140,46 @@ class Plans(unittest.TestCase):
             with self.assertRaises(d.Refused):
                 d.validate_id(value)
 
+    def test_caller_identity_before_cleaning_and_across_repos(self):
+        principal = {'session': 'codex-authenticated', 'proof': 'sha256:fixture'}
+        for source in ('explicit', 'host', 'environment'):
+            for name in d.NATIVE_SESSION_NAMES:
+                with self.subTest(source=source, marker=name):
+                    token = 'ses_native-nonhex.123:lead'
+                    answer = {**principal, 'success': True, 'resolution': {'source': source}}
+                    result = subprocess.CompletedProcess([], 0, json.dumps(answer), '')
+                    with patch.dict(os.environ, {name: token, 'PWD': '/another/repository'}, clear=True), patch.object(d, 'run', return_value=result) as invoke:
+                        self.assertEqual(d.caller_lead('core', self.root), (token, principal))
+                        self.assertEqual(d.clean_environment(), {'PWD': '/another/repository'})
+                        self.assertEqual(invoke.call_args.kwargs['env'][name], token)
+                        self.assertEqual(invoke.call_args.kwargs['cwd'], self.root)
+                        self.assertEqual(d.caller_lead('core', self.root, 'override'), ('override', principal))
+        with patch.dict(os.environ, {}, clear=True), patch.object(d, 'run', return_value=result):
+            self.assertEqual(d.caller_lead('core', self.root), (principal['session'], principal))
+
+    def test_operator_unavailable_and_invalid_parent(self):
+        for answer, code in [({'session': 'operator', 'proof': 'sha256:fixture', 'resolution': {'source': 'operator'}}, 0),
+                             ({'resolution': {'source': 'host'}}, 0), ({}, 2), ([], 0)]:
+            with patch.object(d, 'run', return_value=subprocess.CompletedProcess([], code, json.dumps(answer), '')):
+                self.assertEqual(d.caller_lead('core', self.root), (None, None))
+                self.assertEqual(d.caller_lead('core', self.root, 'explicit-parent'), ('explicit-parent', None))
+        with patch.object(d, 'run', side_effect=FileNotFoundError):
+            self.assertEqual(d.caller_lead('core', self.root), (None, None))
+        for token in ('', 'a' * 129, 'bad id', 'bad;command', 'newline\n'):
+            with self.assertRaises(d.Refused):
+                d.caller_lead('core', self.root, token)
+
+    def test_parent_in_plan_without_binding_or_proof(self):
+        state = {'root': str(self.root), 'all': [{'id': self.item['id'], **self.row}]}
+        with patch.object(d, 'checkout_root', return_value=self.root), patch.object(d, 'core_binary', return_value='core'), \
+             patch.object(d, 'core', side_effect=[state, self.shown]), \
+             patch.object(d, 'caller_lead', return_value=('ses_parent', {'session': 'lead', 'proof': 'never-in-plan'})), \
+             patch.object(d, 'dispatch_one') as live, redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(d.main(['dispatch', self.item['id'], '--plan-only', '--json']), 0)
+        self.assertEqual(json.loads(output.getvalue())['items'][0]['parent_lead'], 'ses_parent')
+        self.assertNotIn('never-in-plan', output.getvalue())
+        live.assert_not_called()
+
     def test_antigravity_mcp_and_readiness(self):
         self.preflight.stop()
         response = subprocess.CompletedProcess([], 0, json.dumps({'registration': {'ok': True}, 'ready': True}), '')
@@ -323,13 +363,18 @@ class Lifecycle(unittest.TestCase):
         self.capture = self.base / 'runtime.json'
         stub = self.bin / 'codex'
         stub.write_text('#!' + sys.executable + '\nimport json, os, sys, time\nfrom pathlib import Path\n'
-                        'Path(' + repr(str(self.capture)) + ').write_text(json.dumps({"argv":sys.argv, "cwd":os.getcwd(), "env": {k:v for k,v in os.environ.items() if k.startswith(("MANNA_", "CODEX_", "CLAUDE", "ANTIGRAVITY_", "AGENT_DO_COORD_", "DIRENV_"))}}))\ntime.sleep(120)\n')
+                        'Path(' + repr(str(self.capture)) + ').write_text(json.dumps({"argv":sys.argv, "cwd":os.getcwd(), "env": {k:v for k,v in os.environ.items() if k.startswith(("MANNA_", "CODEX_", "CLAUDE", "ANTIGRAVITY_", "OPENCODE", "AGENT_DO_COORD_", "DIRENV_"))}}))\ntime.sleep(120)\n')
         stub.chmod(0o755)
         shell = self.base / 'login-shell'
         shell.write_text('#!/bin/sh\nprintf "%s" ' + shlex.quote(str(self.bin) + ':' + self.env['PATH']) + '\n')
         shell.chmod(0o755)
         self.env['SHELL'] = str(shell)
-        self.addCleanup(lambda: subprocess.run(['tmux', '-L', self.socket, 'kill-server'], capture_output=True))
+        self.addCleanup(self.cleanup_socket, self.socket)
+
+    @staticmethod
+    def cleanup_socket(socket):
+        subprocess.run(['tmux', '-L', socket, 'kill-server'], capture_output=True)
+        (Path(f'/tmp/tmux-{os.getuid()}') / socket).unlink(missing_ok=True)
 
     def call(self, argv, code=0, cwd=None, env=None):
         result = subprocess.run([str(a) for a in argv], cwd=cwd or self.root, env=env or self.env, text=True, capture_output=True)
@@ -360,6 +405,15 @@ class Lifecycle(unittest.TestCase):
         self.assertFalse((self.root / '.dev/worktrees').exists())
         result = self.cli('dispatch', self.item, cwd=nested, env=launch_env)
         receipt = result['launched'][0]
+        self.assertEqual(receipt['parent_lead'], 'fixture-leak')
+        self.assertEqual(self.call(['tmux', '-L', self.socket, 'show-options', '-qv', '-t',
+                                   receipt['session_name'], '@holy_parent_lead_v1']).strip(), 'fixture-leak')
+        updated = self.call(['tmux', '-L', self.socket, 'show-options', '-qv', '-t',
+                            receipt['session_name'], '@holy_parent_lead_updated_at_v1'])
+        self.assertLess(abs(int(updated) - int(time.time() * 1000)), 10000)
+        bound = json.loads(self.call([sys.executable, ROOT / 'tools/agent-coord', 'lead', 'directory', '--json']))
+        self.assertEqual(bound['work'][self.item]['appointment_source'], 'dispatched_by')
+        self.assertEqual(bound['work'][self.item]['routing_principal']['session'], 'dispatch-fixture')
         wt = Path(receipt['working_directory'])
         self.assertTrue(wt.is_dir())
         self.assertTrue((wt / '.zpc').is_symlink())
@@ -387,7 +441,7 @@ class Lifecycle(unittest.TestCase):
         self.assertIn('unmerged', self.cli('reap', self.item, code=2)['refused'][0]['reason'])
         self.git('merge', '--no-edit', 'manna/' + self.item)
         extra = self.socket + '-extra'
-        self.addCleanup(lambda: subprocess.run(['tmux', '-L', extra, 'kill-server'], capture_output=True))
+        self.addCleanup(self.cleanup_socket, extra)
         self.call(['tmux', '-L', extra, '-f', '/dev/null', 'new-session', '-d', '-s',
                    'manna-worker-' + self.item + '-extra', '-c', str(wt), 'sleep 120'],
                   env={**self.env, 'SHELL': '/bin/sh'})
@@ -411,6 +465,40 @@ class Lifecycle(unittest.TestCase):
         self.git('merge', '--ff-only', 'manna/' + self.item)
         self.assertEqual(self.cli('reap', self.item)['reaped'][0]['id'], self.item)
         self.call(['git', 'show-ref', '--verify', '--quiet', 'refs/heads/manna/' + self.item], code=1)
+
+    def test_session_options_without_parent_and_with_override(self):
+        self.call(['tmux', '-L', self.socket, '-f', '/dev/null', 'new-session', '-d', '-s',
+                   'fixture-anchor', 'sleep 120'], env={**self.env, 'SHELL': '/bin/sh'})
+        row = next(row for row in self.core('state')['all'] if row['id'] == self.item)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(d, 'locate_runtime', return_value=str(self.bin / 'codex')):
+            for token in (None, '--explicit-parent'):
+                plan = d.launch_plan(self.root, row, self.core('show', self.item), options(parent_lead=token))
+                identity = self.core('identity')
+                principal = {key: identity[key] for key in ('session', 'proof')} if token else None
+                receipt = d.dispatch_one(self.root, plan, self.socket, caller_principal=principal)
+                self.assertEqual(receipt['parent_lead'], token)
+                value = self.call(['tmux', '-L', self.socket, 'show-options', '-qv', '-t',
+                                   receipt['session_name'], '@holy_parent_lead_v1']).strip()
+                self.assertEqual(value, token or '')
+                self.call(['tmux', '-L', self.socket, 'kill-session', '-t', '=' + receipt['session_name']])
+
+    def test_failed_parent_stamp_rolls_back_worker(self):
+        self.call(['tmux', '-L', self.socket, '-f', '/dev/null', 'new-session', '-d', '-s',
+                   'fixture-anchor', 'sleep 120'], env={**self.env, 'SHELL': '/bin/sh'})
+        row = next(row for row in self.core('state')['all'] if row['id'] == self.item)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(d, 'locate_runtime', return_value=str(self.bin / 'codex')):
+            plan = d.launch_plan(self.root, row, self.core('show', self.item), options(parent_lead='ses_parent'))
+            real_run = d.run
+            def refuse_stamp(argv, **kwargs):
+                if 'set-option' in argv:
+                    raise d.Refused('fixture parent stamp failure')
+                return real_run(argv, **kwargs)
+            with patch.object(d, 'run', side_effect=refuse_stamp):
+                with self.assertRaisesRegex(d.Refused, 'parent stamp failure'):
+                    d.dispatch_one(self.root, plan, self.socket)
+        self.assertFalse(Path(plan['working_directory']).exists())
+        sessions = self.call(['tmux', '-L', self.socket, 'list-sessions', '-F', '#{session_name}'])
+        self.assertEqual(sessions.strip(), 'fixture-anchor')
 
     def test_failed_spawn_rollback_and_leftover_guards(self):
         state = self.core('state')
@@ -446,7 +534,8 @@ class Boundary(unittest.TestCase):
     def test_no_terminal_product_coupling(self):
         paths = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'tools', 'hooks', 'lib']).decode().split('\0')
         # Lead ruling drp-ed24dbccf4ee: signed GUI operator verification is
-        # intentionally host-specific; terminal pane markers have no exception.
+        # intentionally host-specific. mn-f2b1d4 adds exactly two session options
+        # for the sealed cross-product parentage wire contract.
         signed_gui_authority = 'tools/agent-manna/src/host.rs'
         product_names = ('holy-ghostty', 'Holy Ghostty')
         found = []
@@ -455,6 +544,8 @@ class Boundary(unittest.TestCase):
             if name and path.is_file():
                 text = path.read_text(errors='replace')
                 for number, line in enumerate(text.splitlines(), 1):
+                    if name == 'tools/agent-manna/dispatch.py':
+                        line = line.replace('@holy_parent_lead_v1', '').replace('@holy_parent_lead_updated_at_v1', '')
                     if '@holy_' in line or (name != signed_gui_authority and any(needle in line for needle in product_names)):
                         found.append(f'{name}:{number}')
         self.assertEqual(found, [], 'Prohibited existing product coupling: ' + ', '.join(found))
