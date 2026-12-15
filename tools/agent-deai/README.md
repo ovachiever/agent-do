@@ -1,21 +1,32 @@
 # deai
 
-Offline prose lint with explicit register policies. Core lint needs only
-Python 3.10+; the commit-time guard also needs Git. No network calls or prose
+Offline prose lint with explicit register policies and zero-pip document
+extraction. Core lint needs only Python 3.10+ (plus `pdftotext` from Poppler for
+`.pdf` inputs); the commit-time guard also needs Git. No network calls or prose
 input rewrites.
 
 ```bash
-agent-do deai lint draft.md            # all pack, every rule
+agent-do deai lint draft.md                           # all pack, every rule
+agent-do deai lint briefing.pdf --register auto       # auto -> briefing (page N:line M anchors)
+agent-do deai lint deck.pptx memo.docx --register briefing --json
 agent-do deai lint README.md --register default --json
 agent-do deai lint - --register product-answer --json < answer.md
-agent-do deai packs --register email --json
+agent-do deai packs --register briefing --json
 agent-do deai validate
 ```
 
+Supported inputs: `.md`, `.markdown`, `.txt`, `.rst`, `.html`, `.htm`, `.rtf`,
+`.pdf` (`page P:line L`), `.docx` (`pN`), `.pptx` (`slide S:line L`), `.odt`
+(`pN`), and `-` (stdin). Office and OpenDocument archives are parsed with
+Python's `zipfile` and `xml.etree.ElementTree` with zero third-party packages.
+
 Exit codes: **0** clean, **1** prose findings, **2** input or rule-data error.
-`--json` emits `deai-result-v1`, including every file and every occurrence's
-original line, column, and text. `success` says whether the command ran;
-`clean` says whether lint passed. Errors never report a clean result.
+`--json` emits `deai-result-v1`, including each file's `sha256`, `format`,
+`resolved_register`, `waivers`, `quotes`, and every occurrence's `line`,
+`column`, `anchor`, and `text`. Tier-2 and Tier-3 rate findings include exact
+Poisson `max_passing_hits` and `cuts_needed` (plus `bank.repeat_cuts_needed` for
+repeated word-bank favorites). `success` says whether the command ran; `clean`
+says whether lint passed. Errors never report a clean result.
 
 ## Commit-time guard
 
@@ -46,14 +57,31 @@ non-shell hooks are refused without changes; their owner can integrate
 `agent-do deai guard check` as an advisory call. The guard never weakens an
 existing commit gate.
 
-## Register policies
+## Register policies and `--register auto`
 
-| Pack | Policy |
-| --- | --- |
-| `all` | Every rule, nothing exempted. The default when `--register` is omitted (2026-12-12). `essay` is an alias kept for installed hooks and scripts. |
-| `default` | Keeps high-signal words and phrases; exempts ambiguous technical words and functional list/range/role constructions. |
-| `email` | Permits technical vocabulary, scheduling ranges, and alternatives; retains prose constructions and house tells. |
-| `product-answer` | Permits the same technical vocabulary and instructional formatting as `default`. Separate pack so future measured changes remain explicit. |
+| Pack | Aliases | Policy |
+| --- | --- | --- |
+| `all` | `voice`, `essay` | Every rule, nothing exempted. The CLI default when `--register` is omitted (2026-12-12). |
+| `briefing` | none | Executive deliverables, memos, dossiers, PDFs, and Office decks: permits literal physical, technical, and domain nouns (`engine`, `threshold`, `architecture`, `kiln`, `vault`, `calibrate`, `ensure`) while enforcing corporate buzzwords (`leverage`, `seamless`, `robust`, `comprehensive`, `paradigm`, `mission-critical`), triads, dramatic imagery metaphors, and the statistical `ai-word-bank`. |
+| `default` | `technical` | Code-repository documentation: keeps high-signal words and phrases; exempts ambiguous technical words and functional list/range/role constructions. |
+| `email` | none | Permits technical vocabulary, scheduling ranges, and alternatives; retains prose constructions and house tells. |
+| `product-answer` | none | Permits the same technical vocabulary and instructional formatting as `default`. Separate pack so future measured changes remain explicit. |
+
+When `--register auto` is passed, `detect_register` resolves each file in priority
+order:
+
+1. Explicit document directive: YAML frontmatter `deai_register:` / `deai-register:`
+   or `<!-- deai-register: NAME -->`.
+2. Explicit folder intent: `drafts/`, `essays/`, `readings/`, `manuscript/`,
+   `chapters/`, `letters/` resolve to `all`; `email/` / `emails/` resolve to
+   `email`; `product-answers/` resolves to `product-answer`.
+3. Rich deliverable formats (`.pdf`, `.docx`, `.pptx`, `.rtf`, `.odt`) resolve
+   to `briefing`.
+4. Repository technical documentation (`README*`, `CHANGELOG*`, `ARCHITECTURE*`,
+   `CONTRIBUTING*`, `CLAUDE.md`, `AGENTS.md`, `SECURITY.md`, `LICENSE*`, `docs/`,
+   `.handoff/`, `.manna/`, `specs/`, or files inside a Git repository with a
+   software manifest) resolves to `default`.
+5. Standalone prose documents outside code repositories resolve to `briefing`.
 
 The `default` pack (opt-in since 2026-12-12) cannot infer whether `"robust"` is
 literal or promotional from one word. Its whitelist exempts that ambiguous word
@@ -64,9 +92,32 @@ Source offsets stay intact; removed code cannot join a phrase. Curly apostrophes
 match straight apostrophes. This is a prose linter, not a parser for arbitrary
 source-code files.
 
+## Attributed quotes and visible waivers
+
+Verbatim external quotations can be masked with an explicit source attribution
+(at least 3 non-whitespace characters; unattributed tags are ignored):
+
+```markdown
+<!-- deai-quote: SEC Form 10-K (FY2025), Item 7 -->
+Management plans to leverage robust omnichannel synergies across key markets.
+<!-- /deai-quote -->
+```
+
+Intentional rule exceptions can be waived visibly on the same or following line
+(or across the whole file with `deai-allow-doc`), requiring a known rule ID and
+a concrete reason of at least 8 non-whitespace characters:
+
+```markdown
+<!-- deai-allow leverage: financial debt ratio in covenant table -->
+Net leverage remained below 2.4x EBITDA through Q4.
+```
+
+Waivers are never silent: every waived rule, line number, scope, count, and
+reason is emitted in `files[*].waivers` and in human CLI output.
+
 Each pack carries a complete ceiling table and an attributed whitelist.
-**Email, default, and product-answer inherit the source measurements; no
-independent calibration for those registers is claimed.** Whitelists are
+**Briefing, email, default, and product-answer inherit the source measurements;
+no independent calibration for those registers is claimed.** Whitelists are
 editorial policy, not corpus statistics. A clean result is not an authorship
 verdict. Poisson p-values are per-rule editing signals, not document-wide
 false-positive guarantees.
@@ -114,7 +165,9 @@ group ceiling, plus `forge`, `furnace`, `crucible`, `alchemy`, `white-hot`,
 retired so each member flags individually in longform prose. Each rule's
 `evidence` cites its `synthetic-llm-longform-corpus` and
 `reference-human-corpus` counts. Technical registers (`default` and
-`product-answer`) exempt all three groups; `email` exempts the machinery terms.
+`product-answer`) exempt all three groups; `briefing` exempts literal physical
+and engineering nouns while keeping dramatic metaphors (`alchemy`, `crucible`,
+`furnace`, `cathedral`, `scalpel`) banned; `email` exempts the machinery terms.
 
 **2026-12-13 lexical word bank.** Two public AI-overuse inventories (a
 published overuse list and `Wikipedia:Signs_of_AI_writing`) were stratified by
@@ -137,11 +190,11 @@ any member reaches the most-repeated member's count. In a 1,000-word essay one
 `"quietly"` passes and two flag; at 10,000 words three still pass because human
 repetition scales with length. Together the two tests flag 91 of 98
 essay-length synthetic samples at roughly 7% on human essays. Findings carry
-`bank.members_used`, `bank.repeated`, `bank.over_allowance`, and
-`bank.repeat_p_value`; text output leads with the reason. The validator requires
-member rates to sum (`math.fsum`) to the ceiling and members to rebuild the rule
-pattern. Technical packs exempt the bank and literal business terms
-(`onboarding`, `deliverables`, `KPIs`).
+`bank.members_used`, `bank.repeated`, `bank.over_allowance`,
+`bank.repeat_p_value`, and `bank.repeat_cuts_needed`; text output leads with the
+exact cut guidance. The validator requires member rates to sum (`math.fsum`) to
+the ceiling and members to rebuild the rule pattern. Technical packs (`default`
+and `product-answer`) exempt the bank; `briefing` enforces it.
 
 ## Adding a measured tell
 

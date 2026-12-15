@@ -12,16 +12,113 @@ import re
 import sys
 
 HERE = Path(__file__).resolve().parent
-REGISTERS = ("all", "email", "default", "product-answer")
-# Old names keep working for installed hooks and scripts; the result echoes the name asked for.
-ALIASES = {"essay": "all"}
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import extract  # noqa: E402
+
+REGISTERS = ("all", "briefing", "email", "default", "product-answer")
+# Intent names and old names keep working for installed hooks and scripts; the result echoes the name asked for.
+ALIASES = {"essay": "all", "voice": "all", "technical": "default"}
 CHOICES = REGISTERS + tuple(ALIASES)
+AUTO = "auto"
+LINT_CHOICES = CHOICES + (AUTO,)
+
+
+def canonical_register(register):
+    return ALIASES.get(register, register)
 
 
 def pack_for(packs, register):
-    return packs[ALIASES.get(register, register)]
+    return packs[canonical_register(register)]
+
+
 WORD_RE = re.compile(r"[A-Za-z']+")
 PREPROCESSING = "deai-prose-v1"
+
+# --register auto routing tables (first match wins, in detect_register order).
+VOICE_DIRS = frozenset({"drafts", "essays", "readings", "manuscript", "manuscripts", "chapters", "letters", "substack"})
+EMAIL_DIRS = frozenset({"email", "emails"})
+PRODUCT_ANSWER_DIRS = frozenset({"product-answers", "product_answers"})
+TECH_DOC_DIRS = frozenset({"docs", ".handoff", ".manna", "specs"})
+TECH_DOC_PREFIXES = ("readme", "changelog", "architecture", "contributing", "license")
+TECH_DOC_NAMES = frozenset({"claude.md", "agents.md", "security.md"})
+SOFTWARE_MANIFESTS = ("package.json", "Cargo.toml", "pyproject.toml", "requirements.txt", "go.mod",
+                      "registry.yaml", "Makefile")
+_FRONTMATTER_RE = re.compile(r"\A---[^\S\n]*\n(.*?)\n(?:---|\.\.\.)[^\S\n]*(?:\n|$)", re.S)
+_FM_REGISTER_RE = re.compile(r"^deai[_-]register\s*:\s*['\"]?([A-Za-z-]+)['\"]?\s*$", re.M)
+_COMMENT_REGISTER_RE = re.compile(r"<!--\s*deai-register\s*:\s*([A-Za-z-]+)\s*-->")
+# Attributed quotation: the source must name at least three visible characters.
+_QUOTE_RE = re.compile(r"<!--\s*deai-quote\s*:\s*(?P<source>.*?)\s*-->(?P<body>.*?)<!--\s*/deai-quote\s*-->", re.S)
+_WAIVER_RE = re.compile(r"<!--\s*deai-allow(?P<doc>-doc)?\s+(?P<rule>[a-z][a-z0-9-]*)\s*:\s*(?P<reason>.*?)\s*-->", re.S)
+MIN_QUOTE_SOURCE_CHARS = 3
+MIN_WAIVER_REASON_CHARS = 8
+
+
+def _directive_register(raw_text):
+    if not raw_text:
+        return None
+    candidates = []
+    front = _FRONTMATTER_RE.match(raw_text)
+    if front:
+        candidates.extend(_FM_REGISTER_RE.findall(front.group(1)))
+    candidates.extend(_COMMENT_REGISTER_RE.findall(_mask_code_and_frontmatter(raw_text)))
+    for name in candidates:
+        if name.lower() in CHOICES:
+            return canonical_register(name.lower())
+    return None
+
+
+def _git_root(start):
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _inside_code_repo(path):
+    """True when the nearest git root above `path` carries a software manifest."""
+    root = _git_root(path if path.is_dir() else path.parent)
+    return root is not None and any((root / name).exists() for name in SOFTWARE_MANIFESTS)
+
+
+def detect_register(path, raw_text=None):
+    """Pick the register a document is held to when `--register auto` is used.
+
+    1. An explicit directive wins: frontmatter `deai_register:` / `deai-register:` or
+       `<!-- deai-register: NAME -->` (any register or alias).
+    2. Writing folders: drafts/essays/readings/manuscript/chapters/letters -> all;
+       email(s) -> email; product-answers -> product-answer.
+    3. Rendered deliverables (.pdf .docx .pptx .rtf .odt) -> briefing.
+    4. Repository technical docs (README*, CHANGELOG*, docs/, .handoff/, ... or any file in a git
+       repo with a software manifest) -> default.
+    5. Everything else (standalone notes, memos, client folders) -> briefing.
+    """
+    directive = _directive_register(raw_text)
+    if directive:
+        return directive
+    target = Path.cwd() / "stdin" if str(path) == "-" else Path(path).expanduser()
+    try:
+        target = target.resolve()
+    except OSError:
+        target = target.absolute()
+    dirs = {part.lower() for part in target.parent.parts}
+    for part in reversed(target.parent.parts):
+        low = part.lower()
+        if low in VOICE_DIRS:
+            return "all"
+        if low in EMAIL_DIRS:
+            return "email"
+        if low in PRODUCT_ANSWER_DIRS:
+            return "product-answer"
+    if target.suffix.lower() in extract.RICH_SUFFIXES:
+        return "briefing"
+    name = target.name.lower()
+    if name.startswith(TECH_DOC_PREFIXES) or name in TECH_DOC_NAMES or dirs & TECH_DOC_DIRS:
+        return "default"
+    if _inside_code_repo(target):
+        return "default"
+    return "briefing"
 
 
 def bank_pattern(members):
@@ -122,8 +219,8 @@ def load(root=HERE):
     return catalog, packs
 
 
-def mask_nonprose(raw):
-    """Keep offsets/newlines; NUL spans cannot contribute words or matches."""
+def _mask_code_and_frontmatter(raw):
+    """Mask YAML frontmatter, fenced code blocks, and inline code spans while keeping HTML comments visible."""
     text = raw.replace("\u2019", "'").replace("\u2018", "'").replace("\r", " ")
 
     def mask(match):
@@ -144,8 +241,32 @@ def mask_nonprose(raw):
                 fence = (opening[1][0], len(opening[1]))
                 lines[i] = re.sub(r"[^\n]", "\0", line)
     text = "".join(lines)
-    for pattern in (r"<!--.*?(?:-->|\Z)", r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", r"https?://[^\s\x00]+",
-                    r"\[(?:subscribe|share|comment)\]"):
+    return re.sub(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", mask, text, flags=re.S)
+
+
+def quote_spans(raw):
+    """Attributed `<!-- deai-quote: SOURCE -->...<!-- /deai-quote -->` spans outside code; empty sources ignored."""
+    masked = _mask_code_and_frontmatter(raw)
+    spans = []
+    for match in _QUOTE_RE.finditer(masked):
+        source = match.group("source").strip()
+        if "\0" not in source and len(re.sub(r"\s+", "", source)) >= MIN_QUOTE_SOURCE_CHARS:
+            spans.append({"source": source, "start": match.start(), "end": match.end()})
+    return spans
+
+
+def mask_nonprose(raw):
+    """Keep offsets/newlines; NUL spans cannot contribute words or matches."""
+    text = _mask_code_and_frontmatter(raw)
+
+    def mask(match):
+        return re.sub(r"[^\n]", "\0", match.group(0))
+
+    for span in quote_spans(raw):
+        start, end = span["start"], span["end"]
+        text = text[:start] + re.sub(r"[^\n]", "\0", text[start:end]) + text[end:]
+
+    for pattern in (r"<!--.*?(?:-->|\Z)", r"https?://[^\s\x00]+", r"\[(?:subscribe|share|comment)\]"):
         text = re.sub(pattern, mask, text, flags=re.S)
     return text
 
@@ -178,34 +299,113 @@ def poisson_tail(k, lam):
     return max(0.0, min(1.0, 1.0 - total))
 
 
-def bank_allowance(text, words, measurement, catalog):
+def repeat_p_value(repeat, measurement, words, basis):
+    """Family-wise chance that ANY bank member reaches `repeat` uses at its own human rate."""
+    if repeat <= 0:
+        return 1.0
+    log_none = sum(math.log1p(-min(poisson_tail(repeat, m["per_10k"] * words / basis), 1.0 - sys.float_info.epsilon))
+                   for m in measurement["members"])
+    return -math.expm1(log_none)
+
+
+def max_passing_count(lam, alpha, ceiling):
+    """Largest c >= 0 with P(X >= c) >= alpha: the most uses a document of this length can carry."""
+    count = 0
+    while count < ceiling and poisson_tail(count + 1, lam) >= alpha:
+        count += 1
+    return count
+
+
+def bank_allowance(text, words, measurement, catalog, keep=None):
     """Shared allowance plus no-favorites: is the most-repeated member improbable for human prose?
 
     Under human rates every member count is Poisson; the chance that ANY member reaches the observed
     maximum is 1 - prod P(X_i < max). Testing the maximum, not each word, keeps one family-wise test
     however many members the bank holds, and it grows lenient with length the way human repetition does.
+    `keep` drops waived occurrences (by match) before counting.
     """
     basis = catalog["rate_basis_words"]
-    counts = {m["term"]: len(matches(m["pattern"], text)) for m in measurement["members"]}
+    alpha = catalog["test"]["alpha"]
+    counts = {m["term"]: sum(1 for hit in matches(m["pattern"], text) if keep is None or keep(hit))
+              for m in measurement["members"]}
     top = max(counts.values())
-    log_none = sum(math.log1p(-min(poisson_tail(top, m["per_10k"] * words / basis), 1.0 - sys.float_info.epsilon))
-                   for m in measurement["members"]) if top else 0.0
     used = {t: c for t, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if c}
-    return {"members_used": used, "max_repeat": top,
-            "repeated": [t for t, c in used.items() if c == top and top > 1],
-            "repeat_p_value": -math.expm1(log_none) if top else 1.0}
+    p_value = repeat_p_value(top, measurement, words, basis) if top else 1.0
+    result = {"members_used": used, "max_repeat": top,
+              "repeated": [t for t, c in used.items() if c == top and top > 1],
+              "repeat_p_value": p_value}
+    if top and p_value < alpha:
+        allowed = 0
+        while allowed + 1 < top and repeat_p_value(allowed + 1, measurement, words, basis) >= alpha:
+            allowed += 1
+        result["max_allowed_repeat"] = allowed
+        result["repeat_cuts_needed"] = {t: c - allowed for t, c in used.items() if c > allowed}
+    return result
 
 
-def lint_text(raw, catalog, pack):
+def parse_waivers(raw, catalog):
+    """Visible, attributed exemptions outside code fences: `<!-- deai-allow RULE: REASON -->` (this line and the next)
+    or `<!-- deai-allow-doc RULE: REASON -->` (whole document). Unknown rules or thin reasons are refused."""
+    known = {rule["id"] for rule in catalog["rules"]}
+    code_masked = _mask_code_and_frontmatter(raw)
+    line_starts = [0] + [m.end() for m in re.finditer("\n", raw)]
+    accepted, refused = [], []
+    for match in _WAIVER_RE.finditer(code_masked):
+        if "\0" in match.group(0):
+            continue
+        line = bisect_right(line_starts, match.start())
+        end_line = bisect_right(line_starts, max(match.start(), match.end() - 1))
+        rule, reason = match.group("rule"), " ".join(match.group("reason").split())
+        record = {"rule": rule, "line": line, "reason": reason,
+                  "scope": "document" if match.group("doc") else "line"}
+        if rule not in known:
+            refused.append({**record, "error": "unknown rule id"})
+        elif len(re.sub(r"\s+", "", reason)) < MIN_WAIVER_REASON_CHARS:
+            refused.append({**record, "error": f"reason must name at least {MIN_WAIVER_REASON_CHARS} characters"})
+        else:
+            record["lines"] = [] if match.group("doc") else list(range(line, end_line + 2))
+            accepted.append(record)
+    return accepted, refused
+
+
+def lint_text(raw, catalog, pack, anchors=None):
+    """Lint prose. `anchors` (one label per line) maps extracted text back into PDF/DOCX/PPTX sources."""
     text = mask_nonprose(raw)
     words = len(WORD_RE.findall(text))
     line_starts = [0] + [m.end() for m in re.finditer("\n", raw)]
     allowed = {rule_id for entry in pack["whitelist"] for rule_id in entry["rules"]}
+    waivers, refused = parse_waivers(raw, catalog)
+    doc_waived = {w["rule"] for w in waivers if w["scope"] == "document"}
+    line_waived = {}
+    for waiver in waivers:
+        for line_no in waiver["lines"]:
+            line_waived.setdefault(waiver["rule"], set()).add(line_no)
+    basis = catalog["rate_basis_words"]
+    alpha = catalog["test"]["alpha"]
+
+    def line_of(offset):
+        return bisect_right(line_starts, offset)
+
+    def keeper(rule_id):
+        if rule_id in doc_waived:
+            return lambda hit: False
+        waived_lines = line_waived.get(rule_id)
+        if not waived_lines:
+            return lambda hit: True
+        return lambda hit: line_of(hit.start()) not in waived_lines
+
+    waived_counts = {}
     findings = []
     for rule in catalog["rules"]:
         if rule["id"] in allowed:
             continue
-        hits = matches(rule["pattern"], text)
+        all_hits = matches(rule["pattern"], text)
+        if not all_hits:
+            continue
+        keep = keeper(rule["id"])
+        hits = [hit for hit in all_hits if keep(hit)]
+        if len(hits) != len(all_hits):
+            waived_counts[rule["id"]] = len(all_hits) - len(hits)
         if not hits:
             continue
         finding = {"rule": rule["id"], "tier": rule["tier"], "label": rule["label"],
@@ -213,32 +413,56 @@ def lint_text(raw, catalog, pack):
         if rule["tier"] != 1:
             ceiling = pack["ceilings"][rule["id"]]
             measurement = catalog["measurements"][ceiling["measurement"]]
-            effective = max(ceiling["per_10k"], catalog["rate_basis_words"] / measurement["words"])
-            p = poisson_tail(len(hits), effective * words / catalog["rate_basis_words"])
-            bank = bank_allowance(text, words, measurement, catalog) if "members" in measurement else None
-            alpha = catalog["test"]["alpha"]
+            effective = max(ceiling["per_10k"], basis / measurement["words"])
+            lam = effective * words / basis
+            p = poisson_tail(len(hits), lam)
+            bank = bank_allowance(text, words, measurement, catalog, keep) if "members" in measurement else None
             if p >= alpha and not (bank and bank["repeat_p_value"] < alpha):
                 continue
             finding.update(ceiling=ceiling, effective_ceiling_per_10k=effective,
                            baseline_words=measurement["words"], p_value=p,
-                           rate_per_10k=len(hits) * catalog["rate_basis_words"] / max(words, 1))
+                           rate_per_10k=len(hits) * basis / max(words, 1))
+            max_hits = max_passing_count(lam, alpha, len(hits))
+            finding["max_passing_hits"] = max_hits
+            finding["cuts_needed"] = len(hits) - max_hits if p < alpha else 0
             if bank:
                 bank["over_allowance"] = p < alpha
-                bank["allowance"] = effective * words / catalog["rate_basis_words"]
+                bank["allowance"] = lam
                 finding["bank"] = bank
         finding["occurrences"] = []
         for hit in hits:
-            line = bisect_right(line_starts, hit.start())
-            finding["occurrences"].append({"line": line, "column": hit.start() - line_starts[line - 1] + 1,
+            line = line_of(hit.start())
+            column = hit.start() - line_starts[line - 1] + 1
+            anchor = anchors[line - 1] if anchors and line <= len(anchors) else f"{line}:{column}"
+            finding["occurrences"].append({"line": line, "column": column, "anchor": anchor,
                                            "text": raw[hit.start():hit.end()]})
         findings.append(finding)
-    return {"words": words, "clean": not findings, "findings": findings}
+    receipts = [{"rule": w["rule"], "line": w["line"], "reason": w["reason"], "scope": w["scope"],
+                 "waived_occurrences": waived_counts.get(w["rule"], 0)} for w in waivers]
+    result = {"words": words, "clean": not findings, "findings": findings, "waivers": receipts,
+              "quotes": [{"source": q["source"], "line": line_of(q["start"])} for q in quote_spans(raw)]}
+    if refused:
+        result["refused_waivers"] = refused
+    return result
 
 
 def read_inputs(paths):
     require(paths.count("-") <= 1, "stdin may be read only once")
     # Decode raw bytes so the receipt is the file's hash, including CRLFs.
     return [(name, sys.stdin.read() if name == "-" else Path(name).read_bytes().decode("utf-8")) for name in paths]
+
+
+def lint_paths(paths, register, catalog, packs):
+    """Lint every input (text, Markdown, HTML, RTF, PDF, DOCX, PPTX, ODT) under a register or `auto`."""
+    require(paths.count("-") <= 1, "stdin may be read only once")
+    results = []
+    for name in paths:
+        document = extract.load_document(name)
+        resolved = detect_register(name, document.text) if register == AUTO else canonical_register(register)
+        lint = lint_text(document.text, catalog, packs[resolved], document.anchors)
+        results.append({"path": name, "format": document.format, "sha256": document.sha256,
+                        "resolved_register": resolved, **lint})
+    return results
 
 
 def measure(inputs, rule_id, pattern, source, catalog):
@@ -272,9 +496,11 @@ def main(argv=None):
                     epilog="Exit: 0 clean/success; 1 prose findings; 2 input or rule-data error. "
                            "Guard check always exits 0 (advisory). Never rewrites prose input.")
     sub = parser.add_subparsers(dest="command", required=True)
-    lint = sub.add_parser("lint", help="Lint files (or - for stdin); default register 'all' runs every rule")
+    lint = sub.add_parser("lint", help="Lint text, Markdown, HTML, RTF, PDF, DOCX, PPTX, or ODT files (or - for stdin); "
+                                        "default register 'all' runs every rule, 'auto' picks one per file")
     lint.add_argument("paths", nargs="+")
-    lint.add_argument("--register", choices=CHOICES, default="all")
+    lint.add_argument("--register", choices=LINT_CHOICES, default="all",
+                      help="all (alias voice, essay), briefing, default (alias technical), email, product-answer, or auto")
     packs_parser = sub.add_parser("packs", help="Show rules, ceilings, whitelists, and provenance")
     packs_parser.add_argument("--register", choices=CHOICES)
     validation = sub.add_parser("validate", help="Validate all rule measurements and register packs")
@@ -300,12 +526,14 @@ def main(argv=None):
         code = 0
         payload = {"schema": "deai-result-v1", "tool": "deai", "command": args.command, "success": True}
         if args.command == "lint":
-            results = [{"path": name, **lint_text(raw, catalog, pack_for(packs, args.register))}
-                       for name, raw in read_inputs(args.paths)]
+            results = lint_paths(args.paths, args.register, catalog, packs)
             clean = all(result["clean"] for result in results)
-            payload.update(register=args.register, provenance=pack_for(packs, args.register)["provenance"],
-                           clean=clean, files=results, total_files=len(results),
+            payload.update(register=args.register, clean=clean, files=results, total_files=len(results),
                            total_findings=sum(len(r["findings"]) for r in results))
+            if args.register == AUTO:
+                payload["provenance"] = {r["path"]: packs[r["resolved_register"]]["provenance"] for r in results}
+            else:
+                payload["provenance"] = pack_for(packs, args.register)["provenance"]
             code = 0 if clean else 1
         elif args.command == "packs":
             selected = {args.register: pack_for(packs, args.register)} if args.register else packs
@@ -320,21 +548,35 @@ def main(argv=None):
         elif args.command == "validate":
             print(f"deai: {len(catalog['rules'])} rules, {len(packs)} packs; measurements and policy valid")
         else:
+            alpha = catalog["test"]["alpha"]
             for result in payload["files"]:
-                print(f"== {result['path']} ({result['words']} words; {args.register}) ==")
+                label = (f"auto -> {result['resolved_register']}" if args.register == AUTO
+                         else args.register)
+                print(f"== {result['path']} ({result['words']} words; {label}) ==")
                 if result["clean"]:
                     print("  clean: no prose-tell flags")
                 for finding in result["findings"]:
                     bank = finding.get("bank")
-                    if bank:
+                    tier = f"TIER{finding['tier']}"
+                    if finding["tier"] != 1:
                         why = []
-                        if bank["over_allowance"]:
-                            why.append(f"{finding['count']} uses against a human allowance of {bank['allowance']:.1f}")
-                        if bank["repeat_p_value"] < catalog["test"]["alpha"]:
-                            why.append(f"favorite repeated: {', '.join(bank['repeated'])} x{bank['max_repeat']}")
-                        print(f"  TIER{finding['tier']} [{finding['rule']}] {'; '.join(why)}")
+                        if finding.get("cuts_needed"):
+                            why.append(f"{finding['count']} uses; cut at least {finding['cuts_needed']} "
+                                       f"(at most {finding['max_passing_hits']} pass at this length)")
+                        if bank and bank["repeat_p_value"] < alpha:
+                            cuts = ", ".join(f"{term} -{n}" for term, n in bank.get("repeat_cuts_needed", {}).items())
+                            why.append(f"favorite repeated: {', '.join(bank['repeated']) or 'top member'} "
+                                       f"x{bank['max_repeat']} (reduce {cuts})")
+                        print(f"  {tier} [{finding['rule']}] {'; '.join(why)}")
                     for hit in finding["occurrences"]:
-                        print(f"  TIER{finding['tier']} line {hit['line']}:{hit['column']}: {hit['text']!r} [{finding['rule']}]")
+                        print(f"  {tier} {hit['anchor']}: {hit['text']!r} [{finding['rule']}]")
+                for waiver in result.get("waivers", []):
+                    print(f"  WAIVED [{waiver['rule']}] line {waiver['line']} ({waiver['scope']}, "
+                          f"{waiver['waived_occurrences']} occurrence(s)): {waiver['reason']}")
+                for refused in result.get("refused_waivers", []):
+                    print(f"  REFUSED WAIVER [{refused['rule']}] line {refused['line']}: {refused['error']}")
+                for quote in result.get("quotes", []):
+                    print(f"  QUOTED line {quote['line']}: attributed to {quote['source']}")
         return code
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, re.error) as exc:
         if "--json" in argv:

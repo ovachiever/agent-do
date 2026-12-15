@@ -101,7 +101,9 @@ class Adapter(Scratch):
              {"tool_name": "Write", "tool_input": {"file_path": "/abs/x.css"}}),
             ("PostToolUse", {"tool": "patch", "input": {"patchText": "*** Add File: a.ts\n+x"}}, names(hook_runner.EDIT_HOOKS), "PostToolUse",
              {"tool_name": "apply_patch", "tool_input": {"patch": "*** Add File: a.ts\n+x"}}),
-            ("PostToolUse", shell, [], None, {}),
+            ("PostToolUse", shell, names(hook_runner.SHELL_POST_HOOKS), "PostToolUse",
+             {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}),
+            ("PostToolUse", {"tool": "grep", "input": {"pattern": "x"}}, [], None, {}),
             ("Stop", {"outcome": "succeeded"}, names(hook_runner.STOP_HOOKS), "Stop", {"stop_hook_active": False}),
             ("Stop", {"outcome": "succeeded", "stopHookActive": True}, names(hook_runner.STOP_HOOKS), "Stop", {"stop_hook_active": True}),
             ("Stop", {"outcome": "failed"}, [], None, {}),
@@ -140,6 +142,9 @@ class Adapter(Scratch):
         self.assertEqual(self.call("PreToolUse", shell, {check: {"hookSpecificOutput": {"permissionDecision": "allow", "additionalContext": "hint"}}})[0], {"context": "hint"})
         bell = {hook_runner.STOP_HOOKS[0][0]: {"decision": "block", "reason": "read coord"}}
         self.assertEqual(self.call("Stop", {"outcome": "succeeded"}, bell)[0], {"continue": "read coord"})
+        # A receipt without decision=="block" (a clean prose waiver) never continues the turn.
+        receipt = {hook_runner.STOP_HOOKS[-1][0]: {"systemMessage": "clean waiver"}}
+        self.assertNotIn("continue", self.call("Stop", {"outcome": "succeeded"}, receipt)[0])
         for outcome in ("failed", "interrupted"):
             self.assertEqual(self.call("Stop", {"outcome": outcome}, bell)[0], {})
 
@@ -162,7 +167,7 @@ class Adapter(Scratch):
         self.assertEqual(answer["clear"], [name for name in CLEAR if not name.startswith("OPENCODE")])
         self.assertIsNone(answer["pane"])
         for event, hooks in (("SessionStart", [hook_runner.SESSION_START_HOOK]), ("UserPromptSubmit", hook_runner.PROMPT_HOOKS), ("PreToolUse", hook_runner.COMMAND_HOOKS),
-                             ("PostToolUse", hook_runner.EDIT_HOOKS), ("Stop", hook_runner.STOP_HOOKS), ("SessionEnd", [hook_runner.SESSION_END_HOOK])):
+                             ("PostToolUse", max(hook_runner.EDIT_HOOKS, hook_runner.SHELL_POST_HOOKS, key=lambda rows: sum(s for _n, s in rows))), ("Stop", hook_runner.STOP_HOOKS), ("SessionEnd", [hook_runner.SESSION_END_HOOK])):
             self.assertGreater(answer["budgets_ms"][event], 1000 * sum(seconds for _name, seconds in hooks))
 
     def test_unusable_input_answers_nothing(self) -> None:

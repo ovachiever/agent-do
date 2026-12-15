@@ -12,6 +12,10 @@
       {
         "command": "python3 ./hooks/agent-do-prompt-router.py",
         "timeout": 10
+      },
+      {
+        "command": "python3 ./hooks/agent-do-prose-lint.py",
+        "timeout": 5
       }
     ],
     "preToolUse": [
@@ -29,12 +33,26 @@
       {
         "command": "python3 ./hooks/agent-do-design-check.py",
         "timeout": 5
+      },
+      {
+        "command": "python3 ./hooks/agent-do-prose-lint.py",
+        "timeout": 10
+      }
+    ],
+    "afterShellExecution": [
+      {
+        "command": "python3 ./hooks/agent-do-prose-lint.py",
+        "timeout": 10
       }
     ],
     "stop": [
       {
         "command": "python3 ./hooks/agent-do-design-stop-gate.py",
         "timeout": 5
+      },
+      {
+        "command": "python3 ./hooks/agent-do-prose-stop-gate.py",
+        "timeout": 30
       }
     ]
   }

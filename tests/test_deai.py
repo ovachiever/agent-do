@@ -6,15 +6,18 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "agent-deai"))
 import deai
+import extract
 import guard
 
 
@@ -80,7 +83,7 @@ class DeaiTests(unittest.TestCase):
         text = "---\ntitle: delve\n---\n```python\nrobust = 'tapestry'\n```\nA plain line.\n  delve here.\n"
         result = self.lint(text)
         self.assertEqual(result["words"], 5)
-        self.assertEqual(result["findings"][0]["occurrences"], [{"line": 8, "column": 3, "text": "delve"}])
+        self.assertEqual(result["findings"][0]["occurrences"], [{"line": 8, "column": 3, "anchor": "8:3", "text": "delve"}])
         self.assertEqual(deai.mask_nonprose(text).count("\n"), text.count("\n"))
         self.assertEqual(len(deai.mask_nonprose(text)), len(text))
 
@@ -293,6 +296,335 @@ class DeaiTests(unittest.TestCase):
             packs["all"] = value
             with self.assertRaises(ValueError):
                 deai.validate_data(self.catalog, packs)
+
+    def test_briefing_register_goldilocks_allows_literal_nouns_and_catches_buzzwords(self):
+        literal_brief = (
+            "The architecture uses structural steel, titanium weld joints, and a granite kiln chamber. "
+            "Calibrate the turbine engine, radar antenna, sonar gyroscope, and diagnostic circuit instrument "
+            "on the workshop workbench scaffold against the blueprint vault threshold. "
+            "Ensure various deliverables and onboarding steps cover the overall significant range from alpha to omega, "
+            "whether local or remote, and each apparatus serves as a primary check.\n"
+            "- **Scope**: Smelt machinery particularly and essentially holds increasingly tight tolerances.\n"
+        ) + (" plain operational sentence" * 160)
+        self.assertTrue(self.lint(literal_brief, register="briefing")["clean"],
+                        self.lint(literal_brief, register="briefing")["findings"])
+
+        # Aliases voice -> all, technical -> default
+        self.assertIs(deai.pack_for(self.packs, "voice"), self.packs["all"])
+        self.assertIs(deai.pack_for(self.packs, "technical"), self.packs["default"])
+
+        filler = " plain words" * 400
+        buzzword_brief = (
+            "We leverage a seamless, robust, comprehensive, foundational, load-bearing paradigm to unpack and "
+            "underscore mission-critical out of the box key performance indicators and continuous improvement. "
+            "Please note that, as previously mentioned, we drill down on the target audience, user journey, and "
+            "customer journey to highlight, emphasize, and enhance how this mandate aligns across a high-stakes, "
+            "non-negotiable landscape as we navigate crucible alchemy in a furnace cathedral with a scalpel: "
+            "alpha, beta, and gamma."
+        ) + (" comprehensive highlight emphasize enhance aligns landscape navigate triad alpha, beta, and gamma." * 5) + filler
+        caught = self.ids(buzzword_brief, register="briefing")
+        expected_caught = {
+            "leverage", "seamless", "robust", "comprehensive", "paradigm", "foundational", "load-bearing",
+            "unpack", "underscore", "highlight", "emphasize", "enhance", "aligns", "landscape", "navigate",
+            "mission-critical", "out-of-the-box", "drill-down", "key-performance-indicators",
+            "continuous-improvement", "target-audience", "user-journey", "customer-journey",
+            "please-note-that", "as-previously-mentioned", "triad", "high-stakes", "non-negotiable",
+            "mandate", "alchemy", "furnace", "crucible", "cathedral", "scalpel",
+        }
+        self.assertTrue(expected_caught <= caught, f"Missing in briefing: {expected_caught - caught}")
+
+        # ai-word-bank is enforced in briefing (unlike default/technical)
+        heavy_bank = (
+            "A practical, strategic, steady craft. Deeper mastery, quietly enduring, genuinely expansive, "
+            "a breakthrough insight to unlock. "
+        ) + (" plain words" * 500)
+        self.assertIn("ai-word-bank", self.ids(heavy_bank, register="briefing"))
+        self.assertNotIn("ai-word-bank", self.ids(heavy_bank, register="technical"))
+
+    def test_auto_register_routing_hierarchy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1. Code repository with software manifest -> default
+            code_repo = base / "platform"
+            (code_repo / ".git").mkdir(parents=True)
+            (code_repo / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            (code_repo / "notes").mkdir()
+            repo_note = code_repo / "notes" / "design.md"
+            repo_note.write_text("Plain technical note.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(repo_note), "default")
+
+            # 2. Explicit writing folders inside a code repo still route to all/email/product-answer
+            essay = code_repo / "essays" / "piece.md"
+            essay.parent.mkdir()
+            essay.write_text("Plain essay.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(essay), "all")
+
+            mail = code_repo / "emails" / "note.md"
+            mail.parent.mkdir()
+            mail.write_text("Plain email.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(mail), "email")
+
+            pa = code_repo / "product-answers" / "reply.md"
+            pa.parent.mkdir()
+            pa.write_text("Plain answer.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(pa), "product-answer")
+
+            # Nested intent directories pick the closest ancestor folder
+            nested_mail = code_repo / "drafts" / "emails" / "a.md"
+            nested_mail.parent.mkdir(parents=True)
+            nested_mail.write_text("Plain nested email.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(nested_mail), "email")
+
+            nested_draft = code_repo / "emails" / "drafts" / "a.md"
+            nested_draft.parent.mkdir(parents=True)
+            nested_draft.write_text("Plain nested draft.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(nested_draft), "all")
+
+            nested_pa = code_repo / "drafts" / "product-answers" / "a.md"
+            nested_pa.parent.mkdir(parents=True)
+            nested_pa.write_text("Plain nested answer.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(nested_pa), "product-answer")
+
+            # 3. Binary/rich deliverables (.pdf, .docx, .pptx, .rtf, .odt) -> briefing
+            self.assertEqual(deai.detect_register(code_repo / "board-deck.pptx"), "briefing")
+            self.assertEqual(deai.detect_register(code_repo / "memo.pdf"), "briefing")
+
+            # 4. Standalone prose outside code repos -> briefing
+            standalone = base / "client-deliverables" / "dossier.md"
+            standalone.parent.mkdir()
+            standalone.write_text("The architecture uses a steel engine.\n", encoding="utf-8")
+            self.assertEqual(deai.detect_register(standalone), "briefing")
+
+            # 5. Frontmatter / inline directive wins over everything
+            override_fm = "---\ndeai_register: voice\n---\nThe engine.\n"
+            self.assertEqual(deai.detect_register(repo_note, override_fm), "all")
+            override_comment = "<!-- deai-register: technical -->\nA robust architecture.\n"
+            self.assertEqual(deai.detect_register(standalone, override_comment), "default")
+
+            # CLI --register auto emits resolved_register per file
+            res = self.cli("lint", str(standalone), str(essay), "--register", "auto", "--json")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            files = {f["path"]: f["resolved_register"] for f in json.loads(res.stdout)["files"]}
+            self.assertEqual(files[str(standalone)], "briefing")
+            self.assertEqual(files[str(essay)], "all")
+
+    def test_quote_masking_visible_waivers_and_poisson_cuts_needed(self):
+        # Valid >=3-char attributed quote masks quoted tells and records quote receipt
+        quoted = (
+            "Plain opening sentence.\n"
+            "<!-- deai-quote: SEC Form 10-K -->\n"
+            "We delve into a robust tapestry to leverage seamless paradigms.\n"
+            "<!-- /deai-quote -->\n"
+            "Plain closing sentence.\n"
+        )
+        q_res = self.lint(quoted)
+        self.assertTrue(q_res["clean"], q_res["findings"])
+        self.assertEqual(q_res["quotes"], [{"source": "SEC Form 10-K", "line": 2}])
+
+        # Empty or <3-char quote attribution refuses to mask tells
+        unattributed = "<!-- deai-quote:  -->\nWe delve into a tapestry.\n<!-- /deai-quote -->\n"
+        self.assertTrue({"delve", "tapestry"} <= self.ids(unattributed))
+        two_char = "<!-- deai-quote: ab -->\nWe delve.\n<!-- /deai-quote -->\n"
+        self.assertIn("delve", self.ids(two_char))
+
+        # Visible line waiver exempts target line+1 and emits waiver receipt; other lines still flag
+        waived_doc = (
+            "<!-- deai-allow leverage: financial debt ratio in covenant table -->\n"
+            "Net leverage stayed below 2.4x EBITDA.\n"
+            "Later we leverage buzzwords carelessly.\n"
+        )
+        w_res = self.lint(waived_doc, register="briefing")
+        self.assertFalse(w_res["clean"])
+        self.assertEqual(len(w_res["waivers"]), 1)
+        self.assertEqual(w_res["waivers"][0]["rule"], "leverage")
+        self.assertEqual(w_res["waivers"][0]["scope"], "line")
+        self.assertEqual(w_res["waivers"][0]["waived_occurrences"], 1)
+        lev = next(f for f in w_res["findings"] if f["rule"] == "leverage")
+        self.assertEqual([o["line"] for o in lev["occurrences"]], [3])
+
+        # Whole-document waiver (deai-allow-doc) + refused thin/unknown waivers
+        doc_waived = (
+            "<!-- deai-allow-doc leverage: financial debt ratio analysis throughout memo -->\n"
+            "<!-- deai-allow robust: thin -->\n"
+            "<!-- deai-allow no-such-rule: long enough reason here -->\n"
+            "Net leverage fell in Q1. Gross leverage fell in Q2.\n"
+        )
+        dw_res = self.lint(doc_waived, register="briefing")
+        self.assertTrue(dw_res["clean"])
+        self.assertEqual(dw_res["waivers"][0]["scope"], "document")
+        self.assertEqual(dw_res["waivers"][0]["waived_occurrences"], 2)
+        self.assertEqual(len(dw_res["refused_waivers"]), 2)
+
+        # Directives inside fenced code blocks do not emit phantom waivers/quotes or hijack prose
+        fenced_example = (
+            "```markdown\n"
+            "<!-- deai-allow-doc delve: example inside documentation code fence -->\n"
+            "<!-- deai-quote: SEC Form 10-K -->\n"
+            "```\n"
+            "We delve in real prose.\n"
+        )
+        fe_res = self.lint(fenced_example)
+        self.assertFalse(fe_res["clean"])
+        self.assertEqual(fe_res["waivers"], [])
+        self.assertEqual(fe_res["quotes"], [])
+        self.assertIn("delve", {f["rule"] for f in fe_res["findings"]})
+
+        # Exact Poisson cuts_needed math: cutting `cuts_needed` uses makes the document pass
+        excess = "ensure " * 12 + "stone " * 988
+        rate_res = self.lint(excess, register="all")
+        ens = next(f for f in rate_res["findings"] if f["rule"] == "ensure")
+        self.assertGreater(ens["cuts_needed"], 0)
+        self.assertEqual(ens["count"] - ens["cuts_needed"], ens["max_passing_hits"])
+        trimmed = "ensure " * ens["max_passing_hits"] + "stone " * (1000 - ens["max_passing_hits"])
+        self.assertNotIn("ensure", self.ids(trimmed, register="all"))
+
+        # Exact repeat_cuts_needed on ai-word-bank favorites
+        rep_text = "It moved quietly. Then quietly. Then quietly again." + (" plain words" * 500)
+        bank_f = self.bank_finding(rep_text)
+        self.assertIsNotNone(bank_f)
+        cut_q = bank_f["bank"]["repeat_cuts_needed"]["quietly"]
+        allowed_q = bank_f["bank"]["max_allowed_repeat"]
+        self.assertEqual(3 - cut_q, allowed_q)
+        repaired_rep = ("quietly. " * allowed_q) + (" plain words" * 500)
+        self.assertIsNone(self.bank_finding(repaired_rep))
+
+    @staticmethod
+    def _build_minimal_two_page_pdf(page1_line: str, page2_line: str) -> bytes:
+        """Synthesize a real valid 2-page PDF 1.4 binary with Type1 Helvetica text streams."""
+        def esc(s: str) -> str:
+            return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+        s1 = f"BT /F1 12 Tf 72 720 Td ({esc(page1_line)}) Tj ET".encode("latin-1")
+        s2 = f"BT /F1 12 Tf 72 720 Td ({esc(page2_line)}) Tj ET".encode("latin-1")
+        objs = [
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n",
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n",
+            b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+            b"6 0 obj\n<< /Length " + str(len(s1)).encode() + b" >>\nstream\n" + s1 + b"\nendstream\nendobj\n",
+            b"7 0 obj\n<< /Length " + str(len(s2)).encode() + b" >>\nstream\n" + s2 + b"\nendstream\nendobj\n",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = [0]
+        for obj in objs:
+            offsets.append(len(out))
+            out.extend(obj)
+        xref_pos = len(out)
+        out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+        for off in offsets[1:]:
+            out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+        out.extend(
+            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+        )
+        return bytes(out)
+
+    def test_rich_document_extractors_docx_pptx_odt_html_rtf_and_pdf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+
+            # 1. DOCX (`pN` anchors)
+            docx_path = base / "memo.docx"
+            with zipfile.ZipFile(docx_path, "w") as zf:
+                zf.writestr(
+                    "word/document.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                    "<w:body>"
+                    "<w:p><w:r><w:t>The turbine engine passed inspection.</w:t></w:r></w:p>"
+                    "<w:p><w:r><w:t>We leverage a seamless paradigm.</w:t></w:r></w:p>"
+                    "</w:body></w:document>",
+                )
+            r_docx = self.cli("lint", str(docx_path), "--register", "auto", "--json")
+            self.assertEqual(r_docx.returncode, 1, r_docx.stderr)
+            f_docx = json.loads(r_docx.stdout)["files"][0]
+            self.assertEqual(f_docx["format"], "docx")
+            self.assertEqual(f_docx["resolved_register"], "briefing")
+            self.assertEqual(f_docx["sha256"], hashlib.sha256(docx_path.read_bytes()).hexdigest())
+            lev_hit = next(x for x in f_docx["findings"] if x["rule"] == "leverage")
+            self.assertEqual(lev_hit["occurrences"][0]["anchor"], "p2")
+
+            # 2. PPTX (numeric slide order slide2 before slide10, `slide S:line L` anchors)
+            pptx_path = base / "deck.pptx"
+            slide_tpl = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+                'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                "<p:cSld><p:spTree><p:sp><p:txBody>{paras}</p:txBody></p:sp></p:spTree></p:cSld></p:sld>"
+            )
+            with zipfile.ZipFile(pptx_path, "w") as zf:
+                zf.writestr("ppt/slides/slide10.xml", slide_tpl.format(
+                    paras="<a:p><a:r><a:t>Closing title</a:t></a:r></a:p><a:p><a:r><a:t>A tapestry conclusion.</a:t></a:r></a:p>"
+                ))
+                zf.writestr("ppt/slides/slide2.xml", slide_tpl.format(
+                    paras="<a:p><a:r><a:t>We delve into projections.</a:t></a:r></a:p>"
+                ))
+            r_pptx = self.cli("lint", str(pptx_path), "--register", "auto", "--json")
+            self.assertEqual(r_pptx.returncode, 1)
+            f_pptx = json.loads(r_pptx.stdout)["files"][0]
+            anchors = {x["rule"]: x["occurrences"][0]["anchor"] for x in f_pptx["findings"]}
+            self.assertEqual(anchors["delve"], "slide 2:line 1")
+            self.assertEqual(anchors["tapestry"], "slide 10:line 2")
+
+            # 3. ODT (`pN` anchors)
+            odt_path = base / "report.odt"
+            with zipfile.ZipFile(odt_path, "w") as zf:
+                zf.writestr(
+                    "content.xml",
+                    '<?xml version="1.0" encoding="UTF-8"?>'
+                    '<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+                    'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+                    "<office:body><office:text>"
+                    "<text:h>Quarterly Summary</text:h>"
+                    "<text:p> Plain operational metrics. </text:p>"
+                    "<text:p>It is worth noting the margin shift.</text:p>"
+                    "</office:text></office:body></office:document-content>",
+                )
+            r_odt = self.cli("lint", str(odt_path), "--register", "auto", "--json")
+            self.assertEqual(r_odt.returncode, 1)
+            wn_hit = next(x for x in json.loads(r_odt.stdout)["files"][0]["findings"] if x["rule"] == "worth-noting")
+            self.assertEqual(wn_hit["occurrences"][0]["anchor"], "p3")
+
+            # 4. HTML (strips <script> and <style>)
+            html_path = base / "page.html"
+            html_path.write_text(
+                "<html><head><style>.delve { color: red; }</style><script>const x = 'tapestry';</script></head>"
+                "<body><p>Clean paragraph.</p><p>We delve into HTML.</p></body></html>\n",
+                encoding="utf-8",
+            )
+            r_html = self.cli("lint", str(html_path), "--register", "briefing", "--json")
+            self.assertEqual(r_html.returncode, 1)
+            html_rules = {x["rule"] for x in json.loads(r_html.stdout)["files"][0]["findings"]}
+            self.assertEqual(html_rules, {"delve"})
+
+            # 5. RTF (both pure-stdlib strip_rtf and CLI)
+            raw_rtf = r"{\rtf1\ansi{\fonttbl{\f0 Helvetica;}}\f0\fs24 Clean line.\par We delve\emdash deeply.\par}"
+            stripped = extract.strip_rtf(raw_rtf)
+            self.assertIn("delve\u2014deeply", stripped)
+            self.assertNotIn("Helvetica", stripped)
+            rtf_path = base / "brief.rtf"
+            rtf_path.write_text(raw_rtf, encoding="latin-1")
+            r_rtf = self.cli("lint", str(rtf_path), "--register", "auto", "--json")
+            self.assertEqual(r_rtf.returncode, 1)
+            self.assertTrue({"delve", "em-dash"} <= {x["rule"] for x in json.loads(r_rtf.stdout)["files"][0]["findings"]})
+
+            # 6. PDF via pdftotext (`page P:line L` anchors) + missing-pdftotext error contract
+            pdf_path = base / "dossier.pdf"
+            pdf_path.write_bytes(self._build_minimal_two_page_pdf(
+                "Clean opening page with steel turbine metrics.",
+                "We leverage a seamless paradigm on page two.",
+            ))
+            with patch.object(extract.shutil, "which", return_value=None):
+                with self.assertRaisesRegex(ValueError, "pdftotext is required"):
+                    extract.load_document(str(pdf_path))
+            if shutil.which("pdftotext"):
+                r_pdf = self.cli("lint", str(pdf_path), "--register", "auto", "--json")
+                self.assertEqual(r_pdf.returncode, 1, r_pdf.stderr)
+                f_pdf = json.loads(r_pdf.stdout)["files"][0]
+                self.assertEqual(f_pdf["resolved_register"], "briefing")
+                pdf_lev = next(x for x in f_pdf["findings"] if x["rule"] == "leverage")
+                self.assertTrue(pdf_lev["occurrences"][0]["anchor"].startswith("page 2:line "),
+                                pdf_lev["occurrences"][0]["anchor"])
 
 
 class GuardTests(unittest.TestCase):

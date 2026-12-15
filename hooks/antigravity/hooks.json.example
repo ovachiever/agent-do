@@ -10,13 +10,14 @@
       {
         "type": "command",
         "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py PreInvocation",
-        "timeout": 39
+        "timeout": 44
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py Stop"
+        "command": "/Users/you/.agent-do/hooks/antigravity/agent-do-antigravity-hook.py Stop",
+        "timeout": 50
       }
     ],
     "PreToolUse": [

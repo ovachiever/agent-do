@@ -23,6 +23,8 @@ from hook_runner import (
     FILE_HOOKS,
     PROMPT_HOOKS,
     SESSION_START_HOOK,
+    SHELL_POST_HOOKS,
+    STOP_HOOK_PURPOSES,
     STOP_HOOKS,
     WAKE_BUDGET_SECONDS,
     Pane,
@@ -54,7 +56,8 @@ def hook_budget_seconds(event: str) -> int:
         "SessionStart": (SESSION_START_HOOK,),
         "PreInvocation": (*PROMPT_HOOKS, ("coord wake context", WAKE_BUDGET_SECONDS)),
         "PreToolUse": COMMAND_HOOKS,
-        "PostToolUse": EDIT_HOOKS,
+        # An edit and a command run different scripts; the handler waits for the longer of the two.
+        "PostToolUse": max(EDIT_HOOKS, SHELL_POST_HOOKS, key=lambda hooks: sum(s for _n, s in hooks)),
         "Stop": STOP_HOOKS,
     }
     return sum(seconds for _name, seconds in table.get(event, ()))
@@ -251,6 +254,24 @@ def run(
                     for name, seconds in EDIT_HOOKS
                 ]
                 return inject(contexts) or None
+        if tool_name == COMMAND_TOOL:
+            command = (
+                arguments.get("CommandLine")
+                if isinstance(arguments.get("CommandLine"), str)
+                else ""
+            )
+            if command.strip():
+                claude = dict(
+                    base,
+                    hook_event_name="PostToolUse",
+                    tool_name="Bash",
+                    tool_input={"command": command},
+                )
+                contexts = [
+                    context_of(run_script(root, name, seconds, claude, cwd, env))
+                    for name, seconds in SHELL_POST_HOOKS
+                ]
+                return inject(contexts) or None
         return None
 
     if event == "Stop":
@@ -277,12 +298,10 @@ def run(
             and not payload.get("continuationActive")
         ):
             claude = dict(base, hook_event_name="Stop", stop_hook_active=False)
-            for (name, seconds), why_continue in zip(
-                STOP_HOOKS, ("coord-continuation", "design-audit-gate")
-            ):
+            for (name, seconds), why_continue in zip(STOP_HOOKS, STOP_HOOK_PURPOSES):
                 answer = run_script(root, name, seconds, claude, cwd, env)
                 message = context_of(answer)
-                if answer.get("decision") == "block" or message:
+                if answer.get("decision") == "block":
                     return {
                         "decision": "continue",
                         "reason": message

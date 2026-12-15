@@ -68,11 +68,18 @@ def budgets() -> dict[str, int]:
         event: 1000
         * (
             shared
-            + sum(seconds for _name, seconds in hooks)
+            + sum(seconds for _name, seconds in event_budget_hooks(event, hooks))
             + (hook_runner.WAKE_BUDGET_SECONDS if event == "UserPromptSubmit" else 0)
         )
         for event, hooks in EVENT_HOOKS.items()
     }
+
+
+def event_budget_hooks(event: str, hooks: tuple) -> tuple:
+    """The scripts one event may wait on: an edit and a command run different PostToolUse scripts."""
+    if event == "PostToolUse":
+        return max(hooks, hook_runner.SHELL_POST_HOOKS, key=lambda rows: sum(s for _n, s in rows))
+    return hooks
 
 
 def clear_list() -> list[str]:
@@ -165,6 +172,9 @@ def handle(event: str, payload: dict) -> dict:
         base["tool_name"], base["tool_input"] = tool_call(tool, arguments, cwd)
         if event == "PreToolUse":
             hooks = hooks if tool == COMMAND_TOOL else hook_runner.FILE_HOOKS if tool in FILE_TOOLS else ()
+        elif tool == COMMAND_TOOL:
+            # The prose ledger records documents a finished command wrote.
+            hooks = hook_runner.SHELL_POST_HOOKS if text(arguments.get("command")) else ()
         elif tool not in EDIT_TOOLS:
             hooks = ()
     elif event == "Stop":
@@ -188,7 +198,8 @@ def handle(event: str, payload: dict) -> dict:
             specific = answer.get("hookSpecificOutput")
             if isinstance(specific, dict) and specific.get("permissionDecision") == "deny":
                 return {"deny": text(specific.get("permissionDecisionReason")) or message or "Blocked by an agent-do hook"}
-        if event == "Stop" and (answer.get("decision") == "block" or message):
+        # Only an explicit block continues a turn; a receipt alone never loops it.
+        if event == "Stop" and answer.get("decision") == "block":
             return {"continue": message or "agent-do has something for this session before it stops"}
         contexts.append(message)
     if event == "UserPromptSubmit" and hook_runner.uses_project_coord(cwd):

@@ -76,7 +76,7 @@ if answer is not None:
     print(json.dumps(answer))
 '''
 
-SCRIPTS = sorted({name for name, _seconds in (life.SESSION_START_HOOK, *life.PROMPT_HOOKS, *life.COMMAND_HOOKS, *life.EDIT_HOOKS, *life.STOP_HOOKS)})
+SCRIPTS = sorted({name for name, _seconds in (life.SESSION_START_HOOK, *life.PROMPT_HOOKS, *life.COMMAND_HOOKS, *life.EDIT_HOOKS, *life.SHELL_POST_HOOKS, *life.STOP_HOOKS)})
 
 
 def recorder_root(root: Path) -> Path:
@@ -121,7 +121,7 @@ def test_tables_agree_with_the_installer() -> None:
         "SessionStart": (life.SESSION_START_HOOK,),
         "UserPromptSubmit": life.PROMPT_HOOKS,
         "PreToolUse": life.COMMAND_HOOKS,
-        "PostToolUse": life.EDIT_HOOKS,
+        "PostToolUse": (*life.EDIT_HOOKS, *life.SHELL_POST_HOOKS),
         "Stop": life.STOP_HOOKS,
     }
     for event, hooks in table.items():
@@ -213,14 +213,16 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     reply, rows = fire("PreToolUse", toolCall={"name": "view_file", "args": {"Path": "/etc/hosts"}}, stepIdx=9)
     require(rows == [] and reply == {"decision": "allow"}, f"a tool that is not a command runs no script: {rows} {reply}")
 
-    # PostToolUse: an edit reaches the ledger and the zpc trigger; a command does not.
+    # PostToolUse: an edit runs EDIT_HOOKS; a command runs SHELL_POST_HOOKS.
     answers.write_text("{}", encoding="utf-8")
     reply, rows = fire("PostToolUse", toolCall={"name": "write_file", "args": {"Path": str(cwd / "src" / "app.txt")}}, stepIdx=10, error="")
     require([row["script"] for row in rows] == [name for name, _s in life.EDIT_HOOKS] and reply == {}, f"an edit runs the edit hooks and answers {{}}: {[row['script'] for row in rows]} {reply}")
     require(rows[0]["payload"]["tool_name"] == "Write" and rows[0]["payload"]["tool_input"] == {"file_path": str(cwd / "src" / "app.txt")}, f"as a Write: {rows[0]['payload']}")
     clean(rows, "PostToolUse")
     reply, rows = fire("PostToolUse", toolCall=command, stepIdx=11, error="")
-    require(rows == [] and reply == {}, f"a finished command runs no script: {rows}")
+    require([row["script"] for row in rows] == [name for name, _s in life.SHELL_POST_HOOKS] and reply == {}, f"a finished command runs the shell post hooks and answers {{}}: {[row['script'] for row in rows]} {reply}")
+    require(rows[0]["payload"]["tool_name"] == "Bash" and rows[0]["payload"]["tool_input"] == {"command": "npx playwright test"}, f"as a Bash call: {rows[0]['payload']}")
+    clean(rows, "PostToolUse command")
 
     # Stop: a turn the model ended may be asked to go on; no other kind is.
     normal = {"terminationReason": "NO_TOOL_CALL", "error": "", "fullyIdle": True, "executionNum": 0, "continuationActive": False}
@@ -228,6 +230,9 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     require([row["script"] for row in rows] == [name for name, _s in life.STOP_HOOKS] and reply == {"decision": "allow"}, f"a quiet stop runs the stop hooks and lets the agent stop: {[row['script'] for row in rows]} {reply}")
     require(all(row["payload"]["hook_event_name"] == "Stop" and row["payload"]["stop_hook_active"] is False for row in rows), f"as a Stop: {rows[0]['payload']}")
     clean(rows, "Stop")
+    answers.write_text(json.dumps({"agent-do-prose-stop-gate.py@Stop": {"systemMessage": "clean waiver"}}), encoding="utf-8")
+    reply, rows = fire("Stop", **normal)
+    require([row["script"] for row in rows] == [name for name, _s in life.STOP_HOOKS] and reply == {"decision": "allow"}, f"a stop hook receipt without decision=='block' still allows stop: {[row['script'] for row in rows]} {reply}")
     answers.write_text(json.dumps({"agent-do-coord-doorbell.py@Stop": {"decision": "block", "reason": "A-DROP-IS-WAITING"}}), encoding="utf-8")
     reply, rows = fire("Stop", **normal)
     require(reply == {"decision": "continue", "reason": "A-DROP-IS-WAITING"}, f"a waiting drop continues the turn: {reply}")

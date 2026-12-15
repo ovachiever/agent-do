@@ -26,17 +26,27 @@ PROMPT_HOOKS = (
     ("agent-do-coord-doorbell.py", 5),
     ("agent-do-prompt-router.py", 10),
     ("agent-do-zpc-trigger.py", 10),
+    ("agent-do-prose-lint.py", 5),
 )
 COMMAND_HOOKS = (("agent-do-pretooluse-check.py", 5), ("agent-do-zpc-trigger.py", 5))
 EDIT_HOOKS = (
     ("agent-do-touch-ledger.py", 5),
     ("agent-do-design-check.py", 5),
+    ("agent-do-prose-lint.py", 10),
 )
+# After a shell command: the prose ledger records documents the command wrote
+# (redirects, generators, export folders) so the Stop gate can check them.
+SHELL_POST_HOOKS = (("agent-do-prose-lint.py", 10),)
 FILE_HOOKS = (("agent-do-zpc-trigger.py", 5),)
 STOP_HOOKS = (
     ("agent-do-coord-doorbell.py", 5),
     ("agent-do-design-stop-gate.py", 5),
+    ("agent-do-prose-stop-gate.py", 30),
 )
+# Why each Stop hook may ask a turn to go on, in STOP_HOOKS order. Only an
+# explicit `decision: "block"` continues a turn; a receipt (`systemMessage`)
+# without one never does, so a clean waiver cannot loop the agent.
+STOP_HOOK_PURPOSES = ("coord-continuation", "design-audit-gate", "prose-lint-gate")
 SESSION_END_HOOK = ("agent-do-coord-stop.sh", 10)
 PULSE_HOOK = ("agent-do-pulse-record.sh", 5)
 
