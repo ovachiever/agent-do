@@ -1,6 +1,18 @@
-<p align="center"><img src="assets/agent-do-logo.png" alt="agent-do" width="340"></p>
-
-<h3 align="center">The execution, coordination, and quality runtime for AI coding fleets.</h3>
+<div align="center">
+  <img src="assets/agent-do-logo.png" alt="agent-do" width="340">
+  <h3>The execution, coordination, and quality runtime for AI coding fleets.</h3>
+  <p>
+    <a href="#quickstart">Quickstart</a>
+    ·
+    <a href="#five-core-subsystems">Five Subsystems</a>
+    ·
+    <a href="#companion-macos-workspace-holy-ghostty">macOS App: Holy Ghostty</a>
+    ·
+    <a href="#all-103-bundled-tools-by-domain">103 Tools</a>
+    ·
+    <a href="#native-hooks-across-five-agent-runtimes">5 Runtimes</a>
+  </p>
+</div>
 
 `agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **103 production tools** (`973` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design and anti-slop prose gates.
 
@@ -13,6 +25,8 @@ git clone https://github.com/ovachiever/agent-do.git
 cd agent-do
 ./install.sh --yes --register-hooks
 ```
+
+On macOS, pair `agent-do` with **[Holy Ghostty](https://github.com/ovachiever/holy-ghostty)** (`Holy-Ghostty.dmg`): one native Ghostty window for all your Claude Code / Codex / Antigravity / OpenCode sessions, built to kill tab explosion and make every next move obvious ([see how they pair below](#companion-macos-workspace-holy-ghostty)).
 
 Once installed, every agent (and human) on the machine uses one uniform command contract:
 
@@ -130,6 +144,19 @@ Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapp
   4. `harness bounds drift`: Verifies that declared output and token limits match published model/API ceilings in `models.yaml`.
 - **Scoped secret injection (`creds`):** Tools receive only the credentials they declare in `registry.yaml`. `OPENAI_API_KEY` carries explicit-read protection across all supported OS stores (macOS, Linux, Windows): routine dispatch, health probes, and routing check metadata without reading the key; only an explicit `agent-do creds get OPENAI_API_KEY --reveal` (or `AGENT_DO_ALLOW_OPENAI_KEY=1`) reveals the secret.
 - **Visible-desktop gating (`+live`):** Verbs that move the user's mouse, drive a visible desktop app, or send messages under a personal account fail closed unless invoked with a time-bounded grant such as `agent-do +live(scope=desktop,app=Slack,ttl=10m) ...`.
+
+---
+
+## Companion macOS Workspace: [Holy Ghostty](https://github.com/ovachiever/holy-ghostty)
+
+Once you run twenty to sixty AI sessions across repositories and machines, the bottleneck stops being model speed and becomes human attention. **[Holy Ghostty](https://github.com/ovachiever/holy-ghostty)** is a native macOS terminal OS built on [Ghostty](https://github.com/ghostty-org/ghostty) and wired directly into `agent-do` so you can steer an entire fleet from one window:
+
+1. **Zero tab explosion, even with cross-lab worker swarms:** Run Claude Code, Codex, Antigravity, OpenCode, or plain shells across local and SSH hosts in one sidebar. When a Lead dispatches workers (even across other labs and repos), they group automatically inside a collapsible drawer (`> 2`, `> 7`) under that Lead.
+2. **Instant clarity on what needs you next:** Live lifecycle rings separate agents that are mid-turn from sessions with unread completions, sleeping background lanes (`z`), and threads blocked on your input, paired with a right-hand `YOUR MOVE` GitHub PR dock (`Command-I`) so you never hunt across windows for your next action.
+3. **Clickable `mn-xxxxxx` IDs & one-click `Claim & build` in the terminal:** `Command-click` any Manna ticket ID in terminal output to jump straight into its board card (`Command-B`), view its AI summary and `coord` activity, and launch a worker pre-wired to its sealed handoff.
+4. **Multi-Mac conversation memory, Reboot Restore, and live quota bars:** Search thousands of indexed sessions and subagent trees across seven coding tools and every connected Mac (`Command-L`, press `r` to resume), recover your entire session roster after a reboot (`Restore`), and watch live Claude / Codex / Gemini usage headroom plus shared-worktree warnings along the bottom strip.
+
+Download `Holy-Ghostty.dmg` at **[github.com/ovachiever/holy-ghostty/releases](https://github.com/ovachiever/holy-ghostty/releases)**.
 
 ---
 
