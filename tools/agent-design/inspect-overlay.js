@@ -50,6 +50,9 @@
     suppressClickUntil: 0,
     lastScrubPill: "",
     live: { state: "idle", message: "", canUndo: false },
+    pageChatOpen: false,
+    pageChatHistory: [],
+    pageChatReturnFocus: null,
   };
 
   const CANVAS_MODES = [
@@ -68,6 +71,24 @@
     saved: "Saved \u2713",
     error: "Error",
   };
+  const PAGE_TURN_LABELS = {
+    reading: "Reading the page\u2026",
+    sent: "Sent",
+    applying: "Editing\u2026",
+    saved: "Saved",
+    error: "Error",
+    reverted: "Reverted",
+  };
+  const PAGE_CHAT_PLACEHOLDER =
+    "Talk to the whole page (restructure layout, tighten density, move sections, or edit across components)... Enter to send, Shift+Enter for newline";
+  const PAGE_CHAT_SHORTCUT =
+    typeof navigator !== "undefined" &&
+    /mac|iphone|ipad/i.test(navigator.platform || "")
+      ? "\u2318K"
+      : "Ctrl K";
+  const LANDMARK_SELECTOR =
+    'header, nav, main, aside, section, form, table, footer, dialog, [role="tablist"], [role="dialog"]';
+  const UNRENDERED_TAGS = /^(?:script|style|noscript|template|link|meta)$/;
 
   function normalizeConfig(raw) {
     const cfg = raw && typeof raw === "object" ? raw : {};
@@ -1245,20 +1266,12 @@
     };
   }
 
-  async function resolveElement(el) {
-    if (!el || el.nodeType !== 1) {
-      return null;
-    }
+  /* Source, components and primitive only: no stylesheet walk, so it is cheap enough for every node. */
+  async function resolveElementSource(el) {
     const tier1 = resolveTier1CompilerMeta(el);
     const reactInfo = inspectReactChain(el);
-    const tier3 = resolveTier3Stylesheets(el);
-
     let sourceFile = tier1 ? tier1.sourceFile : null;
     let sourceTier = tier1 ? "tier1:" + tier1.framework : null;
-    const reactComponents =
-      (reactInfo && reactInfo.reactComponents) ||
-      (tier1 && tier1.components) ||
-      "";
     const componentNames = (reactInfo && reactInfo.componentNames) || [];
 
     if (!sourceFile && reactInfo) {
@@ -1267,8 +1280,9 @@
         sourceTier = "tier2:react-debug-source";
       } else if (reactInfo.debugStack) {
         const frames = parseStackFrames(reactInfo.debugStack);
-        const frame = selectAuthoringReactFrame(frames);
-        const resolved = await resolveFrameAsync(frame);
+        const resolved = await resolveFrameAsync(
+          selectAuthoringReactFrame(frames),
+        );
         if (resolved) {
           sourceFile = resolved.formatted;
           sourceTier = resolved.mapped
@@ -1278,21 +1292,33 @@
       }
     }
 
-    if (!sourceFile && tier3.primaryStylesheet) {
-      sourceFile = tier3.primaryStylesheet;
-      sourceTier = "tier3:stylesheet";
-    }
-
-    const primitive = resolveTier4CodeConnect(el, componentNames);
-
     return {
       sourceFile: sourceFile || null,
-      sourceTier: sourceTier || "dom-only",
-      reactComponents,
+      sourceTier,
+      reactComponents:
+        (reactInfo && reactInfo.reactComponents) ||
+        (tier1 && tier1.components) ||
+        "",
       componentNames,
+      primitive: resolveTier4CodeConnect(el, componentNames),
+    };
+  }
+
+  async function resolveElement(el) {
+    if (!el || el.nodeType !== 1) {
+      return null;
+    }
+    const source = await resolveElementSource(el);
+    const tier3 = resolveTier3Stylesheets(el);
+    if (!source.sourceFile && tier3.primaryStylesheet) {
+      source.sourceFile = tier3.primaryStylesheet;
+      source.sourceTier = "tier3:stylesheet";
+    }
+    return {
+      ...source,
+      sourceTier: source.sourceTier || "dom-only",
       activeTokens: tier3.activeTokens,
       matchedRules: tier3.matchedRules.slice(-6),
-      primitive,
     };
   }
 
@@ -2083,6 +2109,10 @@
       main: "main",
       header: "banner",
       footer: "contentinfo",
+      aside: "complementary",
+      form: "form",
+      table: "table",
+      dialog: "dialog",
       section: "region",
       img: "img",
       h1: "heading",
@@ -2104,6 +2134,15 @@
     };
   }
 
+  function roundBox(rect) {
+    return {
+      x: Math.round(rect.x * 100) / 100,
+      y: Math.round(rect.y * 100) / 100,
+      width: Math.round(rect.width * 100) / 100,
+      height: Math.round(rect.height * 100) / 100,
+    };
+  }
+
   async function buildForensicElementRecord(el) {
     const rect = el.getBoundingClientRect();
     const resolved = await resolveElement(el);
@@ -2120,12 +2159,7 @@
       primitive: resolved ? resolved.primitive : null,
       activeTokens: resolved ? resolved.activeTokens : {},
       matchedRules: resolved ? resolved.matchedRules : [],
-      boundingBox: {
-        x: Math.round(rect.x * 100) / 100,
-        y: Math.round(rect.y * 100) / 100,
-        width: Math.round(rect.width * 100) / 100,
-        height: Math.round(rect.height * 100) / 100,
-      },
+      boundingBox: roundBox(rect),
       cssClasses: Array.from(el.classList || []),
       computedStyles: extractComputedStyleSnapshot(el),
       accessibility: extractAccessibilitySnapshot(el),
@@ -2631,7 +2665,251 @@
     });
   }
 
-  /* 6. Closed Shadow-DOM HUD renderer & interaction loop */
+  /* 6. Whole-page blueprint & Ask Page turns */
+
+  /* `display: none` needs no check of its own: those nodes measure 0x0. */
+  function isRendered(el) {
+    const rect = el.getBoundingClientRect();
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      getComputedStyle(el).visibility !== "hidden"
+    );
+  }
+
+  function skipsSubtree(el) {
+    return (
+      isHudOrIgnoredElement(el) ||
+      UNRENDERED_TAGS.test(el.tagName.toLowerCase()) ||
+      Boolean(el.ownerSVGElement)
+    );
+  }
+
+  function collectRenderedElements() {
+    const out = [];
+    if (!document.body) {
+      return out;
+    }
+    const walker = document.createTreeWalker(
+      document.body,
+      NodeFilter.SHOW_ELEMENT,
+      {
+        acceptNode: function (el) {
+          return skipsSubtree(el)
+            ? NodeFilter.FILTER_REJECT
+            : NodeFilter.FILTER_ACCEPT;
+        },
+      },
+    );
+    let el = walker.nextNode();
+    while (el) {
+      // A 0x0 wrapper can still hold visible children, so only the node itself is skipped.
+      if (isRendered(el)) {
+        out.push(el);
+      }
+      el = walker.nextNode();
+    }
+    return out;
+  }
+
+  /* The blocks a reader sees: children of the first container that actually branches. */
+  function layoutChildren(container, rendered) {
+    let children = [];
+    let current = container;
+    while (current) {
+      children = Array.from(current.children).filter(function (child) {
+        return rendered.has(child);
+      });
+      current = children.length === 1 ? children[0] : null;
+    }
+    return children;
+  }
+
+  function landmarkHeading(el) {
+    const labelledBy = el.getAttribute("aria-labelledby");
+    const labelText = labelledBy
+      ? labelledBy
+          .split(/\s+/)
+          .map(function (id) {
+            const ref = document.getElementById(id);
+            return ref ? ref.textContent : "";
+          })
+          .join(" ")
+      : "";
+    const heading = el.querySelector("h1, h2, h3, h4, h5, h6, legend, caption");
+    return (
+      el.getAttribute("aria-label") ||
+      labelText.trim() ||
+      (heading && heading.textContent) ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function attachedElements() {
+    const multi = state.multiSelected.filter(function (el) {
+      return el && el.isConnected;
+    });
+    if (multi.length > 0) {
+      return multi;
+    }
+    return state.selectedEl && state.selectedEl.isConnected
+      ? [state.selectedEl]
+      : [];
+  }
+
+  async function collectPageBlueprint(attached) {
+    const selected = Array.isArray(attached) ? attached : attachedElements();
+    const elements = collectRenderedElements();
+    const rendered = new Set(elements);
+    const groups = new Map();
+
+    const record = function (el, resolved) {
+      const file = resolved.sourceFile
+        ? resolved.sourceFile.replace(/:\d+(?::\d+)?$/, "")
+        : null;
+      // Without a source, the innermost component name is still enough to find the file.
+      const key = file || resolved.reactComponents.split(" ").pop();
+      if (!key) {
+        return;
+      }
+      const rect = el.getBoundingClientRect();
+      const area = rect.width * rect.height;
+      let group = groups.get(key);
+      if (!group) {
+        group = { file, count: 0, area: -1, el, resolved, primitive: null };
+        groups.set(key, group);
+      }
+      group.count += 1;
+      group.primitive = group.primitive || resolved.primitive;
+      if (area > group.area) {
+        group.area = area;
+        group.el = el;
+        group.resolved = resolved;
+      }
+    };
+
+    for (let i = 0; i < elements.length; i += 1) {
+      record(elements[i], await resolveElementSource(elements[i]));
+    }
+
+    const main = elements.find(function (el) {
+      return el.matches('main, [role="main"]');
+    });
+    const blocks = new Set(layoutChildren(document.body, rendered));
+    if (main) {
+      layoutChildren(main, rendered).forEach(function (el) {
+        blocks.add(el);
+      });
+    }
+    const landmarkEls = elements.filter(function (el) {
+      return blocks.has(el) || el.matches(LANDMARK_SELECTOR);
+    });
+    const landmarks = [];
+    for (let i = 0; i < landmarkEls.length; i += 1) {
+      const el = landmarkEls[i];
+      const resolved = await resolveElement(el);
+      if (resolved.sourceTier === "tier3:stylesheet") {
+        record(el, resolved);
+      }
+      const cs = getComputedStyle(el);
+      landmarks.push({
+        tag: el.tagName.toLowerCase(),
+        role: extractAccessibilitySnapshot(el).role,
+        elementPath: buildElementPath(el),
+        sourceFile: resolved.sourceFile,
+        reactComponents: resolved.reactComponents,
+        boundingBox: roundBox(el.getBoundingClientRect()),
+        display: cs.display,
+        gridTemplateColumns: cs.gridTemplateColumns,
+        flexDirection: cs.flexDirection,
+        gap: cs.gap,
+        headingOrLabel: landmarkHeading(el),
+      });
+    }
+
+    const selectedElements = [];
+    for (let i = 0; i < selected.length; i += 1) {
+      selectedElements.push(await buildForensicElementRecord(selected[i]));
+    }
+
+    return {
+      pathname: window.location.pathname,
+      url: window.location.href,
+      title: document.title,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      sourceFiles: Array.from(groups.values())
+        .sort(function (a, b) {
+          return b.count - a.count || b.area - a.area;
+        })
+        .map(function (group) {
+          return {
+            sourceFile: group.file,
+            reactComponents: group.resolved.reactComponents,
+            primitive: group.primitive,
+            sampleSelector: buildElementPath(group.el),
+            elementCount: group.count,
+          };
+        }),
+      landmarks,
+      selectedElements,
+    };
+  }
+
+  function findPageTurn(turnId) {
+    return state.pageChatHistory.find(function (turn) {
+      return turn.id === turnId;
+    });
+  }
+
+  async function submitPagePrompt(promptText) {
+    const prompt = String(promptText || "").trim();
+    if (!prompt) {
+      return null;
+    }
+    const attached = attachedElements();
+    const turn = {
+      id:
+        Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
+      prompt,
+      attached: attached.length,
+      status: "reading",
+      reply: "",
+      files: [],
+    };
+    state.pageChatHistory.push(turn);
+    clearAttachedElements();
+    if (state.config.liveEdit) {
+      setLiveStatus({ state: "applying", message: "Reading the page" });
+    }
+    renderPageTurns();
+    try {
+      const blueprint = await collectPageBlueprint(attached);
+      const packet = await emitPacket({
+        kind: "page_prompt",
+        captureMode: "page_prompt",
+        turnId: turn.id,
+        prompt,
+        comment: prompt,
+        ...blueprint,
+      });
+      if (turn.status === "reading") {
+        turn.status = "sent";
+        renderPageTurns();
+      }
+      return packet;
+    } catch (err) {
+      setLiveStatus({
+        state: "error",
+        message: (err && err.message) || "The page could not be read",
+        turnId: turn.id,
+      });
+      throw err;
+    }
+  }
+
+  /* 7. Closed Shadow-DOM HUD renderer & interaction loop */
 
   let hostEl = null;
   let shadowRootRef = null;
@@ -2651,7 +2929,8 @@
     ".multi-badges { position: fixed; inset: 0; pointer-events: none; }",
     ".multi-badge { position: fixed; border: 1.5px solid #a855f7; background: rgba(168, 85, 247, 0.09); pointer-events: none; border-radius: 3px; }",
     ".multi-badge span { position: absolute; top: -18px; left: -1px; background: #9333ea; color: #fff; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; }",
-    ".dock { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); pointer-events: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; max-width: calc(100vw - 24px); }",
+    ".dock { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px; width: max-content; max-width: calc(100vw - 24px); }",
+    ".dock > * { pointer-events: auto; }",
     ".proto-bar, .mode-bar { display: flex; align-items: center; gap: 4px; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); backdrop-filter: blur(10px); flex-wrap: wrap; }",
     ".proto-bar[hidden] { display: none !important; }",
     ".brand { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; padding: 0 6px; border-right: 1px solid rgba(148, 163, 184, 0.2); }",
@@ -2681,6 +2960,30 @@
     '.live-pill[data-state="error"] { color: #fda4af; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.5); }',
     "button.btn.undo-btn { color: #fcd34d; border-color: rgba(252, 211, 77, 0.35); font-weight: 600; }",
     ".live-pill[hidden], button.btn[hidden] { display: none !important; }",
+    "button.btn.ask-btn { color: #67e8f9; border-color: rgba(34, 211, 238, 0.35); font-weight: 600; }",
+    ".ask-btn kbd { font: inherit; font-weight: 400; color: #94a3b8; margin-left: 6px; }",
+    ".page-bar { display: flex; flex-direction: column; gap: 8px; width: 100vw; max-width: min(640px, calc(100vw - 32px)); background: rgba(12, 15, 22, 0.96); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); backdrop-filter: blur(10px); font-size: 12px; line-height: 1.5; }",
+    ".page-bar[hidden], .page-turns:empty, .page-chip[hidden] { display: none !important; }",
+    ".page-turns { display: flex; flex-direction: column; gap: 8px; max-height: 28vh; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }",
+    ".page-turn { flex: none; overflow-wrap: anywhere; }",
+    ".page-turn-prompt { color: #f1f5f9; white-space: pre-wrap; }",
+    ".page-turn-reply { color: #94a3b8; font-size: 11px; }",
+    ".page-turn-status { font-weight: 600; margin-right: 6px; color: #fcd34d; }",
+    '.page-turn[data-status="saved"] .page-turn-status { color: #4ade80; }',
+    '.page-turn[data-status="error"] .page-turn-status { color: #fda4af; }',
+    '.page-turn[data-status="reverted"] .page-turn-status, .page-turn[data-status="sent"] .page-turn-status { color: #94a3b8; }',
+    '.page-turn[data-status="reverted"] .page-turn-prompt { color: #94a3b8; }',
+    ".page-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: 11px; color: #d8b4fe; background: rgba(168, 85, 247, 0.16); border: 1px solid rgba(168, 85, 247, 0.45); border-radius: 999px; padding: 2px 4px 2px 10px; }",
+    ".page-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+    ".page-chip-remove { appearance: none; border: 0; border-radius: 999px; background: transparent; color: inherit; cursor: pointer; font: inherit; font-size: 13px; line-height: 1; padding: 3px 6px; }",
+    ".page-chip-remove:hover { background: rgba(168, 85, 247, 0.3); color: #fff; }",
+    ".page-row { display: flex; align-items: flex-end; gap: 8px; }",
+    ".page-input { flex: 1; min-width: 0; resize: none; max-height: 40vh; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.32); color: #f8fafc; border-radius: 6px; padding: 8px 10px; font: inherit; line-height: 1.5; outline: none; }",
+    ".page-input::placeholder { color: #8391a7; }",
+    ".page-input:focus { border-color: #22d3ee; }",
+    ".page-row .send-btn { padding: 9px 14px; font-size: 12px; transition: background 150ms ease; }",
+    ".send-btn:disabled { background: #1e293b; color: #8391a7; cursor: not-allowed; }",
+    "button:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; }",
   ].join("\n");
 
   function positionBox(boxEl, rect) {
@@ -2755,6 +3058,7 @@
       badge.appendChild(num);
       els.multiBadges.appendChild(badge);
     }
+    renderPageChat();
   }
 
   function spaceTokenOptions(scales) {
@@ -2919,6 +3223,7 @@
 
   async function openNotePopover(anchorRect, captureDescriptor) {
     if (!els) return;
+    closePageChat();
     state.pendingCapture = captureDescriptor;
     els.popSource.textContent = captureDescriptor.title || "Selected target";
     els.popComp.textContent = captureDescriptor.subtitle || "";
@@ -2972,6 +3277,200 @@
       els.selectBox.style.display = "none";
       els.marqueeBox.style.display = "none";
     }
+    renderPageChat();
+  }
+
+  function clearAttachedElements() {
+    state.multiSelected = [];
+    closePopover();
+    renderMultiBadges();
+  }
+
+  /* While the Page Bar is open, a selection gesture attaches to it instead of opening a note. */
+  function attachToPageChat() {
+    if (state.selectedEl && state.multiSelected.length === 0) {
+      positionBox(els.selectBox, state.selectedEl.getBoundingClientRect());
+    } else {
+      els.selectBox.style.display = "none";
+    }
+    renderMultiBadges();
+    els.pageInput.focus({ preventScroll: true });
+  }
+
+  function attachedLabel() {
+    const attached = attachedElements();
+    if (attached.length === 0) {
+      return "";
+    }
+    if (attached.length > 1 || state.multiSelected.length > 0) {
+      return (
+        attached.length +
+        (attached.length === 1 ? " selected element" : " selected elements") +
+        " attached"
+      );
+    }
+    return describeScrubTarget(attached[0]) + " attached";
+  }
+
+  function pageSendDisabled() {
+    return !els.pageInput.value.trim() || state.live.state === "applying";
+  }
+
+  function sizePageInput() {
+    const input = els.pageInput;
+    input.style.height = "auto";
+    const borders = input.offsetHeight - input.clientHeight;
+    input.style.height = input.scrollHeight + borders + "px";
+    input.style.overflowY =
+      input.scrollHeight > input.clientHeight ? "auto" : "hidden";
+  }
+
+  function renderPageTurns() {
+    if (!els) return;
+    const strip = els.pageTurns;
+    strip.textContent = "";
+    for (let i = 0; i < state.pageChatHistory.length; i += 1) {
+      const turn = state.pageChatHistory[i];
+      const row = document.createElement("div");
+      row.className = "page-turn";
+      row.setAttribute("data-status", turn.status);
+      const promptEl = document.createElement("div");
+      promptEl.className = "page-turn-prompt";
+      promptEl.textContent = turn.prompt;
+      const replyEl = document.createElement("div");
+      replyEl.className = "page-turn-reply";
+      const statusEl = document.createElement("span");
+      statusEl.className = "page-turn-status";
+      statusEl.textContent = PAGE_TURN_LABELS[turn.status];
+      replyEl.appendChild(statusEl);
+      replyEl.appendChild(document.createTextNode(turn.reply));
+      replyEl.title = turn.files.join("\n");
+      row.appendChild(promptEl);
+      row.appendChild(replyEl);
+      strip.appendChild(row);
+    }
+    strip.scrollTop = strip.scrollHeight;
+  }
+
+  function renderPageChat() {
+    if (!els) return;
+    els.pageBar.hidden = !state.pageChatOpen;
+    els.askBtn.setAttribute("data-active", String(state.pageChatOpen));
+    els.askBtn.setAttribute("aria-expanded", String(state.pageChatOpen));
+    const label = attachedLabel();
+    els.pageChip.hidden = !label;
+    els.pageChipLabel.textContent = label;
+    els.pageSend.disabled = pageSendDisabled();
+  }
+
+  function openPageChat() {
+    if (!els) {
+      return getPageChatState();
+    }
+    if (!state.pageChatOpen) {
+      state.pageChatReturnFocus = document.activeElement;
+      state.pageChatOpen = true;
+    }
+    // The note popover yields to the Page Bar, but what it had selected stays attached.
+    state.pendingCapture = null;
+    els.popover.style.display = "none";
+    els.marqueeBox.style.display = "none";
+    if (!state.selectedEl) {
+      els.selectBox.style.display = "none";
+    }
+    renderPageChat();
+    renderPageTurns();
+    sizePageInput();
+    els.pageInput.focus({ preventScroll: true });
+    return getPageChatState();
+  }
+
+  function closePageChat() {
+    if (state.pageChatOpen) {
+      const returnTo = state.pageChatReturnFocus;
+      const hadFocus = document.activeElement === hostEl;
+      state.pageChatOpen = false;
+      state.pageChatReturnFocus = null;
+      els.pageInput.blur();
+      if (!state.pendingCapture) {
+        state.selectedEl = null;
+        els.selectBox.style.display = "none";
+      }
+      renderPageChat();
+      if (
+        hadFocus &&
+        returnTo &&
+        returnTo !== hostEl &&
+        returnTo !== document.body &&
+        returnTo.isConnected
+      ) {
+        returnTo.focus({ preventScroll: true });
+      }
+    }
+    return getPageChatState();
+  }
+
+  function togglePageChat() {
+    return state.pageChatOpen ? closePageChat() : openPageChat();
+  }
+
+  function getPageChatState() {
+    return {
+      open: state.pageChatOpen,
+      focused: Boolean(els && shadowRootRef.activeElement === els.pageInput),
+      draft: els ? els.pageInput.value : "",
+      sendDisabled: els ? pageSendDisabled() : true,
+      attached: attachedElements().map(buildElementPath),
+      attachedLabel: attachedLabel(),
+      history: state.pageChatHistory.map(function (turn) {
+        return { ...turn, files: turn.files.slice() };
+      }),
+    };
+  }
+
+  function sendPageDraft() {
+    if (pageSendDisabled()) {
+      return;
+    }
+    const prompt = els.pageInput.value;
+    els.pageInput.value = "";
+    sizePageInput();
+    submitPagePrompt(prompt).catch(function () {
+      /* the turn and the live pill already show the failure */
+    });
+  }
+
+  /* Keydowns the Page Bar consumed; their keyup must not reach the page either. */
+  const swallowedKeys = new Set();
+
+  function swallowKey(ev) {
+    swallowedKeys.add(ev.code);
+    ev.stopImmediatePropagation();
+  }
+
+  function handlePageBarKeydown(ev) {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closePageChat();
+      return;
+    }
+    if (
+      ev.key === "Enter" &&
+      !ev.shiftKey &&
+      !ev.isComposing &&
+      shadowRootRef.activeElement === els.pageInput
+    ) {
+      ev.preventDefault();
+      sendPageDraft();
+    }
+  }
+
+  function keyTargetsPageBar() {
+    return Boolean(
+      state.pageChatOpen &&
+        shadowRootRef.activeElement &&
+        els.pageBar.contains(shadowRootRef.activeElement),
+    );
   }
 
   async function submitPendingCapture() {
@@ -3074,6 +3573,7 @@
       els.freezeBtn.textContent = "Freeze";
     }
     renderLiveStatus();
+    renderPageChat();
   }
 
   function eventHitsHud(ev) {
@@ -3243,6 +3743,11 @@
       return;
     }
     state.selectedEl = target;
+    if (state.pageChatOpen) {
+      state.multiSelected = [];
+      attachToPageChat();
+      return;
+    }
     const syncMeta = resolveElementSync(target);
     openNotePopover(target.getBoundingClientRect(), {
       type: "click",
@@ -3289,6 +3794,7 @@
     els.livePill.textContent = LIVE_STATUS_LABELS[liveState];
     els.livePill.title = state.live.message || "";
     els.undoBtn.hidden = !state.live.canUndo;
+    els.pageSend.disabled = pageSendDisabled();
   }
 
   function setLiveStatus(status) {
@@ -3302,6 +3808,12 @@
         : String(opts.message);
     if (typeof opts.canUndo === "boolean") {
       state.live.canUndo = opts.canUndo;
+    }
+    const turn = opts.turnId ? findPageTurn(opts.turnId) : null;
+    if (turn) {
+      turn.status = opts.reverted ? "reverted" : state.live.state;
+      turn.reply = state.live.message;
+      renderPageTurns();
     }
     renderLiveStatus();
     return getLiveSnapshot();
@@ -3338,13 +3850,38 @@
     return removed;
   }
 
+  function recordPageReply(opts, files, summary) {
+    let turn = opts.turnId
+      ? findPageTurn(opts.turnId)
+      : state.pageChatHistory[state.pageChatHistory.length - 1];
+    if (!turn && opts.prompt) {
+      // A full page reload mid-turn empties the strip; the reply restores its own row.
+      turn = { id: opts.turnId, prompt: String(opts.prompt), attached: 0 };
+      state.pageChatHistory.push(turn);
+    }
+    if (turn) {
+      turn.status = "saved";
+      turn.reply =
+        summary +
+        " (" +
+        (files.length === 1 ? files[0] : files.length + " files") +
+        ")";
+      turn.files = files;
+      renderPageTurns();
+    }
+  }
+
   function onLiveApplied(info) {
     const opts = info && typeof info === "object" ? info : {};
     const cleared = opts.clearSelector
       ? clearTweaksForSelector(opts.clearSelector)
       : 0;
-    const file = opts.file ? String(opts.file) : "";
+    const files = Array.isArray(opts.files) ? opts.files.map(String) : null;
+    const file = files ? files.join(", ") : opts.file ? String(opts.file) : "";
     const summary = opts.summary ? String(opts.summary) : "";
+    if (files) {
+      recordPageReply(opts, files, summary);
+    }
     state.live.state = "saved";
     state.live.message = [file, summary].filter(Boolean).join(": ");
     state.live.canUndo =
@@ -3373,6 +3910,14 @@
       btn = els.freezeBtn;
     } else if (name === "live") {
       btn = els.livePill;
+    } else if (name === "ask") {
+      btn = els.askBtn;
+    } else if (name === "page-send") {
+      btn = els.pageSend;
+    } else if (name === "page-input") {
+      btn = els.pageInput;
+    } else if (name === "page-chip-remove") {
+      btn = els.pageChipRemove;
     } else {
       btn = els.modeBar.querySelector(
         'button[data-mode="' + String(name).replace(/[^a-z]/gi, "") + '"]',
@@ -3382,6 +3927,9 @@
       return null;
     }
     const r = btn.getBoundingClientRect();
+    if (r.width === 0) {
+      return null;
+    }
     return {
       x: r.left,
       y: r.top,
@@ -3826,6 +4374,11 @@
           } else {
             state.multiSelected.push(target);
           }
+          if (state.pageChatOpen) {
+            state.selectedEl = null;
+            attachToPageChat();
+            return;
+          }
           renderMultiBadges();
           if (state.multiSelected.length > 0) {
             openNotePopover(target.getBoundingClientRect(), {
@@ -3851,6 +4404,32 @@
     window.addEventListener(
       "keydown",
       function (ev) {
+        swallowedKeys.delete(ev.code);
+        if (
+          (ev.metaKey || ev.ctrlKey) &&
+          !ev.altKey &&
+          !ev.shiftKey &&
+          String(ev.key).toLowerCase() === "k"
+        ) {
+          ev.preventDefault();
+          swallowKey(ev);
+          if (!ev.repeat) {
+            togglePageChat();
+          }
+          return;
+        }
+        if (keyTargetsPageBar()) {
+          // Stopped at the window, so no page listener below ever sees the keystroke.
+          swallowKey(ev);
+          handlePageBarKeydown(ev);
+          return;
+        }
+        if (ev.key === "Escape" && state.pageChatOpen) {
+          ev.preventDefault();
+          swallowKey(ev);
+          closePageChat();
+          return;
+        }
         if (ev.key === "Escape") {
           if (isPopoverOpen()) {
             closePopover();
@@ -3873,8 +4452,21 @@
     );
 
     window.addEventListener(
+      "keypress",
+      function (ev) {
+        if (keyTargetsPageBar()) {
+          ev.stopImmediatePropagation();
+        }
+      },
+      true,
+    );
+
+    window.addEventListener(
       "keyup",
       function (ev) {
+        if (swallowedKeys.delete(ev.code) || keyTargetsPageBar()) {
+          ev.stopImmediatePropagation();
+        }
         if (ev.key === "Alt" && state.mode === "interact" && !state.altScrub) {
           state.hoveredEl = null;
           updateHoverOverlay(null);
@@ -3886,6 +4478,72 @@
     window.addEventListener("popstate", renderHud);
     window.addEventListener("hashchange", renderHud);
   }
+
+  function buildPageBar() {
+    const pageBar = document.createElement("div");
+    pageBar.className = "page-bar";
+    pageBar.hidden = true;
+    pageBar.setAttribute("role", "dialog");
+    pageBar.setAttribute("aria-label", "Ask Page");
+
+    const pageTurns = document.createElement("div");
+    pageTurns.className = "page-turns";
+    pageTurns.setAttribute("role", "log");
+
+    const pageChip = document.createElement("div");
+    pageChip.className = "page-chip";
+    pageChip.hidden = true;
+    const pageChipLabel = document.createElement("span");
+    pageChipLabel.className = "page-chip-label";
+    const pageChipRemove = document.createElement("button");
+    pageChipRemove.type = "button";
+    pageChipRemove.className = "page-chip-remove";
+    pageChipRemove.textContent = "\u00d7";
+    pageChipRemove.setAttribute("aria-label", "Detach selected elements");
+    pageChipRemove.addEventListener("click", function () {
+      clearAttachedElements();
+      els.pageInput.focus({ preventScroll: true });
+    });
+    pageChip.appendChild(pageChipLabel);
+    pageChip.appendChild(pageChipRemove);
+
+    const pageRow = document.createElement("div");
+    pageRow.className = "page-row";
+    const pageInput = document.createElement("textarea");
+    pageInput.className = "page-input";
+    pageInput.rows = 2;
+    pageInput.placeholder = PAGE_CHAT_PLACEHOLDER;
+    pageInput.setAttribute("aria-label", "Direction for the whole page");
+    pageInput.addEventListener("input", function () {
+      sizePageInput();
+      els.pageSend.disabled = pageSendDisabled();
+    });
+    const pageSend = document.createElement("button");
+    pageSend.type = "button";
+    pageSend.className = "send-btn";
+    pageSend.textContent = "Send";
+    pageSend.disabled = true;
+    pageSend.addEventListener("click", function () {
+      sendPageDraft();
+      els.pageInput.focus({ preventScroll: true });
+    });
+    pageRow.appendChild(pageInput);
+    pageRow.appendChild(pageSend);
+
+    pageBar.appendChild(pageTurns);
+    pageBar.appendChild(pageChip);
+    pageBar.appendChild(pageRow);
+    return {
+      pageBar,
+      pageTurns,
+      pageChip,
+      pageChipLabel,
+      pageChipRemove,
+      pageInput,
+      pageSend,
+    };
+  }
+
   function mountHud() {
     if (hostEl && hostEl.isConnected) {
       renderHud();
@@ -4058,6 +4716,22 @@
       requestLiveUndo();
     });
     modeBar.appendChild(undoBtn);
+
+    const askBtn = document.createElement("button");
+    askBtn.type = "button";
+    askBtn.className = "btn ask-btn";
+    askBtn.textContent = "Ask Page";
+    const askKey = document.createElement("kbd");
+    askKey.textContent = PAGE_CHAT_SHORTCUT;
+    askBtn.appendChild(askKey);
+    askBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      togglePageChat();
+    });
+    modeBar.insertBefore(askBtn, sep);
+
+    const pageChat = buildPageBar();
+    dock.appendChild(pageChat.pageBar);
     dock.appendChild(protoBar);
     dock.appendChild(modeBar);
 
@@ -4093,6 +4767,8 @@
       freezeBtn,
       livePill,
       undoBtn,
+      askBtn,
+      ...pageChat,
     };
 
     renderHud();
@@ -4154,7 +4830,16 @@
         altScrubActive: Boolean(state.altScrub && state.altScrub.active),
         altScrubPending: Boolean(state.altScrub),
         lastScrubPill: state.lastScrubPill,
+        pageChatOpen: state.pageChatOpen,
       };
+    },
+    openPageChat,
+    closePageChat,
+    togglePageChat,
+    getPageChatState,
+    submitPagePrompt,
+    collectPageBlueprint: function () {
+      return collectPageBlueprint();
     },
     setMode: function (mode) {
       return setCanvasMode(mode);

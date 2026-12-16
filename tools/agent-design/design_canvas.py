@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
+from functools import cached_property
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,13 @@ TEST_PATCHER_ENV = "AGENT_DO_CANVAS_TEST_PATCHER"
 # deliberately absent: it is never exported implicitly (see tests/test_creds.py).
 LIVE_EDIT_CRED_KEYS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY")
 SOURCE_EXTENSIONS = (".tsx", ".ts", ".jsx", ".js", ".vue", ".svelte", ".astro")
+PAGE_EDIT_EXTENSIONS = SOURCE_EXTENSIONS + (".css",)
+PAGE_STYLESHEETS = (
+    ".design/tokens.css",
+    "app/globals.css",
+    "src/app/globals.css",
+    "src/index.css",
+)
 SOURCE_SCAN_DIRS = ("src", "app", "components", "pages", "lib")
 SKIPPED_SOURCE_DIRS = {
     "node_modules",
@@ -76,6 +84,61 @@ LIVE_EDIT_SYSTEM_PROMPT = (
     "touch only the element described, preserve formatting and imports, and prefer the "
     "project's DESIGN.md tokens (CSS custom properties or their Tailwind classes) over "
     "raw values. `summary` is one short plain sentence describing the change."
+)
+PAGE_EDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "edits": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string"},
+                    "search": {"type": "string"},
+                    "replace": {"type": "string"},
+                },
+                "required": ["file", "search", "replace"],
+                "additionalProperties": False,
+            },
+        },
+        "create_files": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "file": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["file", "content"],
+                "additionalProperties": False,
+            },
+        },
+        "summary": {"type": "string"},
+    },
+    # Strict-schema providers refuse an object whose `required` omits a property.
+    "required": ["edits", "create_files", "summary"],
+    "additionalProperties": False,
+}
+PAGE_EDIT_SYSTEM_PROMPT = (
+    "You are a senior front-end engineer wired to a live design canvas. The designer is "
+    "talking to the whole page; change its source files so the running app reflects the "
+    "direction after hot reload. Return JSON only: "
+    '{"edits": [{"file": "...", "search": "...", "replace": "..."}], '
+    '"create_files": [{"file": "...", "content": "..."}], "summary": "..."}.\n'
+    "Edits: `file` is a path exactly as given in a <<<FILE path=...>>> header. Every "
+    "`search` is copied verbatim from that file (exact whitespace, at least one full line) "
+    "and is long enough to occur exactly once in it. Edits to one file apply in order. All "
+    "edits land together or not at all, so keep imports, props and exports consistent "
+    "across files. Use `create_files` only for new files that an edit imports or renders; "
+    "never to rewrite a file that exists.\n"
+    "Design: use the landmark map to place things, and the project's DESIGN.md tokens (CSS "
+    "custom properties or their Tailwind classes) instead of raw values. Lay pages out with "
+    "semantic elements on real grids. Follow cards_policy interactive-only: bordered or "
+    "raised cards are for interactive controls, never for grouping static content. "
+    "Transitions run 150-220ms. Write finished code and copy: no placeholders, lorem "
+    "ipsum, TODOs or invented data.\n"
+    "Change only what the direction asks for and preserve the rest. `summary` is one short "
+    "plain sentence telling the designer what changed."
 )
 
 
@@ -460,6 +523,13 @@ def format_human_event(event: dict[str, Any]) -> str:
         state_word = "paused" if payload.get("frozen") else "resumed"
         return f"[animation_freeze] {state_word} ({payload.get('pausedCount', 0)} animations)"
 
+    if kind == "page_prompt":
+        return (
+            f"[page_prompt] {payload.get('pathname') or ''} "
+            f"({len(payload.get('sourceFiles') or [])} mounted files) "
+            f'- "{_page_prompt_text(payload)}"'
+        )
+
     extra = ""
     if mode == "text_range" and isinstance(payload.get("textRange"), dict):
         tr = payload["textRange"]
@@ -487,6 +557,19 @@ class ResolvedSource:
     tier: str
 
 
+FileState = tuple[Path, "bytes | None", int]
+
+
+class UndoFrame(list[FileState]):
+    """One undoable transaction: `(path, old_bytes, old_mode)` per touched file.
+
+    `old_bytes is None` means the transaction created the file. `page_turn` is set (to the
+    HUD turn reference) when the frame came from a `page_prompt`.
+    """
+
+    page_turn: dict[str, Any] | None = None
+
+
 @dataclass
 class LiveEditSession:
     """State for live source edits during `design canvas --watch`."""
@@ -495,7 +578,8 @@ class LiveEditSession:
     cwd: Path
     tokens: dict[str, str] = field(default_factory=dict)
     design_path: str | None = None
-    undo_stack: list[tuple[Path, bytes, int]] = field(default_factory=list)
+    undo_stack: list[UndoFrame] = field(default_factory=list)
+    page_history: list[dict[str, Any]] = field(default_factory=list)
     patcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     browser_eval: Callable[[str], Any] | None = None
     emit: Callable[[str, bool], None] | None = None
@@ -562,6 +646,27 @@ def _contained_file(candidate: Path, roots: list[Path]) -> Path | None:
             continue
         if not _is_rejected_path(Path("/") / rel):
             return resolved
+    return None
+
+
+def _page_editable_path(candidate: Path, roots: list[Path]) -> Path | None:
+    """Resolve a page-edit target (existing or new) inside an allowed root, else None."""
+    if candidate.suffix not in PAGE_EDIT_EXTENSIONS:
+        return None
+    try:
+        resolved = candidate.resolve()
+    except (OSError, RuntimeError):
+        return None
+    if resolved.suffix not in PAGE_EDIT_EXTENSIONS:
+        return None
+    for root in roots:
+        try:
+            rel = resolved.relative_to(root)
+        except ValueError:
+            continue
+        if SKIPPED_SOURCE_DIRS.isdisjoint(rel.parts) and not _is_rejected_path(rel):
+            return resolved
+        return None
     return None
 
 
@@ -715,23 +820,39 @@ def _component_names(payload: dict[str, Any]) -> list[str]:
     return pascal
 
 
-def _find_component_file(comp: str, project_root: Path, roots: list[Path]) -> ResolvedSource | None:
+class _SourceScan:
+    """A project's source files, walked once and read at most once each."""
+
+    def __init__(self, project_root: Path) -> None:
+        self.project_root = project_root
+        self._texts: dict[Path, str] = {}
+
+    @cached_property
+    def files(self) -> list[Path]:
+        return list(_iter_source_files(self.project_root))
+
+    def text(self, path: Path) -> str:
+        if path not in self._texts:
+            try:
+                self._texts[path] = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                self._texts[path] = ""
+        return self._texts[path]
+
+
+def _find_component_file(comp: str, scan: _SourceScan, roots: list[Path]) -> ResolvedSource | None:
     stems = {comp, _kebab(comp)}
     definition = re.compile(
         r"(?:function\s+" + re.escape(comp) + r"\b|(?:const|let|var|class)\s+" + re.escape(comp) + r"\b)"
     )
-    files = list(_iter_source_files(project_root))
-    for path in files:
+    for path in scan.files:
         stem = path.name.split(".", 1)[0]
         if stem in stems:
             hit = _contained_file(path, roots)
             if hit is not None:
                 return ResolvedSource(hit, None, "component-file")
-    for path in files:
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
+    for path in scan.files:
+        text = scan.text(path)
         match = definition.search(text)
         if match:
             hit = _contained_file(path, roots)
@@ -759,6 +880,42 @@ def _route_candidates(pathname: str, project_root: Path) -> list[Path]:
     return out
 
 
+def _layout_candidates(pathname: str, project_root: Path) -> list[Path]:
+    """Next.js App Router layouts wrapping `pathname`, outermost first."""
+    segments = [seg for seg in str(pathname or "/").split("?", 1)[0].split("/") if seg]
+    out: list[Path] = []
+    for app_dir in ("app", "src/app"):
+        base = project_root / app_dir
+        for depth in range(len(segments) + 1):
+            directory = base.joinpath(*segments[:depth])
+            out.extend(directory / f"layout{ext}" for ext in SOURCE_EXTENSIONS)
+    return out
+
+
+def _locate_raw_source(
+    raw: str, project_root: Path, cwd: Path, roots: list[Path]
+) -> tuple[Path, int | None] | None:
+    """Find the project file an overlay `sourceFile` names, with its line when present."""
+    rel, line = split_source_location(raw)
+    if not rel:
+        return None
+    git_top = _git_toplevel(project_root)
+    bases = [project_root, cwd]
+    if git_top is not None:
+        bases.append(git_top)
+    bases.extend([project_root / "src", project_root / "app"])
+    rel_path = Path(rel)
+    candidates = [rel_path] if rel_path.is_absolute() else [b / rel_path for b in bases]
+    if rel_path.is_absolute():
+        # Bundlers sometimes emit project-relative paths with a leading slash.
+        candidates.extend(b / rel.lstrip("/") for b in bases)
+    for candidate in candidates:
+        hit = _contained_file(candidate, roots)
+        if hit is not None:
+            return hit, line
+    return None
+
+
 def resolve_target_source_file(
     payload: dict[str, Any], project_root: Path, cwd: Path
 ) -> ResolvedSource | None:
@@ -773,7 +930,6 @@ def resolve_target_source_file(
     project_root = project_root.resolve()
     cwd = cwd.resolve()
     roots = _allowed_roots(project_root, cwd)
-    git_top = _git_toplevel(project_root)
 
     raw_sources: list[str] = []
     if isinstance(payload.get("sourceFile"), str):
@@ -785,23 +941,10 @@ def resolve_target_source_file(
     if isinstance(od, dict) and isinstance(od.get("containerSourceFile"), str):
         raw_sources.append(od["containerSourceFile"])
 
-    bases = [project_root, cwd]
-    if git_top is not None:
-        bases.append(git_top)
-    bases.extend([project_root / "src", project_root / "app"])
     for raw in raw_sources:
-        rel, line = split_source_location(raw)
-        if not rel:
-            continue
-        rel_path = Path(rel)
-        candidates = [rel_path] if rel_path.is_absolute() else [b / rel_path for b in bases]
-        if rel_path.is_absolute():
-            # Bundlers sometimes emit project-relative paths with a leading slash.
-            candidates.extend(b / rel.lstrip("/") for b in bases)
-        for candidate in candidates:
-            hit = _contained_file(candidate, roots)
-            if hit is not None:
-                return ResolvedSource(hit, line, "sourceFile")
+        located = _locate_raw_source(raw, project_root, cwd, roots)
+        if located is not None:
+            return ResolvedSource(located[0], located[1], "sourceFile")
 
     spec = _primitive_specifier(payload.get("primitive"))
     if spec:
@@ -810,8 +953,9 @@ def resolve_target_source_file(
             if hit is not None:
                 return ResolvedSource(hit, None, "primitive")
 
+    scan = _SourceScan(project_root)
     for comp in _component_names(payload):
-        found = _find_component_file(comp, project_root, roots)
+        found = _find_component_file(comp, scan, roots)
         if found is not None:
             return found
 
@@ -822,6 +966,63 @@ def resolve_target_source_file(
             if hit is not None:
                 return ResolvedSource(hit, None, "route")
     return None
+
+
+def resolve_page_source_files(
+    payload: dict[str, Any], project_root: Path, cwd: Path
+) -> list[Path]:
+    """Every editable file behind a `page_prompt`: mounted sources, route, layouts, stylesheets.
+
+    Each `sourceFiles`/`selectedElements` entry contributes its `sourceFile` and its
+    Code-Connect `primitive` module; `reactComponents` names are searched only when
+    neither resolves.
+    """
+    project_root = project_root.resolve()
+    cwd = cwd.resolve()
+    roots = _allowed_roots(project_root, cwd)
+    scan = _SourceScan(project_root)
+    component_hits: dict[str, ResolvedSource | None] = {}
+    found: list[Path] = []
+
+    def add(candidate: Path) -> bool:
+        path = _page_editable_path(candidate, roots)
+        if path is None or not path.is_file():
+            return False
+        if path not in found:
+            found.append(path)
+        return True
+
+    for key in ("sourceFiles", "selectedElements"):
+        for entry in payload.get(key) or []:
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("sourceFile")
+            located = (
+                _locate_raw_source(raw, project_root, cwd, roots)
+                if isinstance(raw, str)
+                else None
+            )
+            resolved = located is not None and add(located[0])
+            spec = _primitive_specifier(entry.get("primitive"))
+            if spec and any(add(c) for c in resolve_module_specifier(spec, project_root)):
+                resolved = True
+            if resolved:
+                continue
+            for comp in _component_names(entry):
+                if comp not in component_hits:
+                    component_hits[comp] = _find_component_file(comp, scan, roots)
+                hit = component_hits[comp]
+                if hit is not None and add(hit.path):
+                    break
+
+    pathname = payload.get("pathname")
+    if isinstance(pathname, str):
+        any(add(c) for c in _route_candidates(pathname, project_root))
+        for candidate in _layout_candidates(pathname, project_root):
+            add(candidate)
+    for rel in PAGE_STYLESHEETS:
+        add(project_root / rel)
+    return found
 
 
 def hydrate_live_edit_credentials(
@@ -865,7 +1066,7 @@ def _llm_patcher(session: LiveEditSession) -> Callable[[dict[str, Any]], dict[st
         import ai_router  # noqa: PLC0415 - lazy: only live edits need providers
 
         response = ai_router.llm_call(
-            "code", request["messages"], json_schema=LIVE_EDIT_SCHEMA
+            "code", request["messages"], json_schema=request["schema"]
         )
         parsed = ai_router._extract_json(response.text)
         if parsed is None:
@@ -904,7 +1105,13 @@ def _is_edit_packet(payload: dict[str, Any]) -> bool:
     if kind == "layout_reorder":
         od = payload.get("orderDiff")
         return isinstance(od, dict) and od.get("fromIndex") != od.get("toIndex")
+    if kind == "page_prompt":
+        return bool(_page_prompt_text(payload))
     return False
+
+
+def _page_prompt_text(payload: dict[str, Any]) -> str:
+    return str(payload.get("prompt") or payload.get("comment") or "").strip()
 
 
 def _merge_token_diffs(first: list[Any], later: list[Any]) -> list[dict[str, Any]]:
@@ -928,7 +1135,7 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
 
     Rapid `token_tweak` packets on the same (sourceFile, elementPath) merge into one
     whose `tokenDiff` keeps the first `from` and the latest values per property.
-    An `undo_edit` packet is a barrier: tweaks never merge across it.
+    `undo_edit` and `page_prompt` packets are barriers: tweaks never merge across them.
     """
     out: list[dict[str, Any]] = []
     open_tweaks: dict[tuple[Any, Any], int] = {}
@@ -941,6 +1148,10 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
             open_tweaks.clear()
             continue
         if not _is_edit_packet(payload):
+            continue
+        if kind == "page_prompt":
+            out.append(payload)
+            open_tweaks.clear()
             continue
         if kind == "token_tweak":
             key = (payload.get("sourceFile"), payload.get("elementPath"))
@@ -1021,6 +1232,45 @@ def build_live_edit_messages(
     ]
 
 
+def build_page_edit_messages(
+    payload: dict[str, Any],
+    files: list[tuple[str, str]],
+    tokens: dict[str, str],
+    history: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Messages for one whole-page turn; `files` is `(path, content)` for each mounted file."""
+    context_keys = (
+        "pathname",
+        "title",
+        "viewport",
+        "sourceFiles",
+        "landmarks",
+        "selectedElements",
+    )
+    context = {k: payload.get(k) for k in context_keys if payload.get(k) not in (None, "", [], {})}
+    token_lines = "\n".join(f"{name}: {value}" for name, value in sorted(tokens.items()))
+    sections = [f"Direction for the whole page: {_page_prompt_text(payload)}"]
+    if payload.get("selectedElements"):
+        sections.append(
+            "The designer attached the elements in `selectedElements`; words like "
+            '"this" or "these" refer to them.'
+        )
+    if history:
+        sections.append(
+            "Earlier turns in this conversation, oldest first (the files below already "
+            f"include them):\n{json.dumps(history, indent=2)}"
+        )
+    sections.append(f"Live page blueprint:\n{json.dumps(context, indent=2, default=str)}")
+    sections.append(f"DESIGN.md tokens:\n{token_lines or '(none declared)'}")
+    sections.extend(
+        f'<<<FILE path="{path}">>>\n{content}\n<<<END_FILE>>>' for path, content in files
+    )
+    return [
+        {"role": "system", "content": PAGE_EDIT_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(sections)},
+    ]
+
+
 def apply_search_replace(content: str, edits: list[Any], line: int | None) -> str:
     """Apply verbatim search/replace edits, choosing the occurrence nearest `line`."""
     if not isinstance(edits, list) or not edits:
@@ -1045,10 +1295,9 @@ def apply_search_replace(content: str, edits: list[Any], line: int | None) -> st
     return updated
 
 
-def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
-    """Write via a sibling temp file + os.replace, preserving the file mode."""
-    if mode is None:
-        mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
+def _stage_bytes(path: Path, data: bytes, mode: int) -> str:
+    """Write `data` to a synced sibling temp file, ready for os.replace onto `path`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".agent-do-tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -1056,13 +1305,46 @@ def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
     except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
+        Path(tmp_name).unlink(missing_ok=True)
         raise
+    return tmp_name
+
+
+def write_transaction(writes: list[FileState]) -> UndoFrame:
+    """Put every file in the given state, all or nothing, and return the frame that reverts it.
+
+    `None` bytes means the file must not exist. Every new file is staged beside its target
+    before the first one is replaced; if a replacement then fails, the files already
+    replaced are put back. The frame lists files in reverse write order, so reverting
+    removes a created file only after the files that import it are restored.
+    """
+    before = UndoFrame()
+    for path, _, mode in writes:
+        if path.exists():
+            before.append((path, path.read_bytes(), stat.S_IMODE(path.stat().st_mode)))
+        else:
+            before.append((path, None, mode))
+    staged: list[str | None] = []
+    done = 0
+    try:
+        for path, data, mode in writes:
+            staged.append(None if data is None else _stage_bytes(path, data, mode))
+        for (path, _, _), tmp_name in zip(writes, staged):
+            if tmp_name is None:
+                path.unlink(missing_ok=True)
+            else:
+                os.replace(tmp_name, path)
+            done += 1
+    except BaseException:
+        for tmp_name in staged[done:]:
+            if tmp_name is not None:
+                Path(tmp_name).unlink(missing_ok=True)
+        if done:
+            write_transaction(before[:done][::-1])
+        raise
+    before.reverse()
+    return before
 
 
 def _rel(path: Path, session: LiveEditSession) -> str:
@@ -1099,18 +1381,29 @@ def _emit(session: LiveEditSession, line: str, *, error: bool = False) -> None:
         print(line, file=sys.stderr, flush=True)
 
 
+def _files_label(rels: list[str]) -> str:
+    return rels[0] if len(rels) == 1 else f"{len(rels)} files"
+
+
 def _undo_last(session: LiveEditSession) -> dict[str, Any]:
     if not session.undo_stack:
         _push_hud(session, "setLiveStatus", {"state": "idle", "message": "Nothing to undo", "canUndo": False})
         _emit(session, "[live_edit] Nothing to undo")
         return {"action": "undo", "ok": False, "reason": "empty"}
-    path, old_bytes, old_mode = session.undo_stack.pop()
-    atomic_write_bytes(path, old_bytes, old_mode)
-    rel = _rel(path, session)
-    can_undo = len(session.undo_stack) > 0
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Reverted " + rel, "canUndo": can_undo})
-    _emit(session, f"[live_edit] Reverted {rel}")
-    return {"action": "undo", "ok": True, "file": rel, "canUndo": can_undo}
+    frame = session.undo_stack[-1]
+    write_transaction(frame)
+    session.undo_stack.pop()
+    rels = [_rel(path, session) for path, _, _ in frame]
+    label = _files_label(rels)
+    can_undo = bool(session.undo_stack)
+    status = {"state": "saved", "message": "Reverted " + label, "canUndo": can_undo}
+    if frame.page_turn is not None:
+        session.page_history.pop()
+        status.update(frame.page_turn, reverted=True)
+    _push_hud(session, "setLiveStatus", status)
+    detail = "" if len(rels) == 1 else ": " + ", ".join(rels)
+    _emit(session, f"[live_edit] Reverted {label}{detail}")
+    return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo}
 
 
 def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
@@ -1141,13 +1434,15 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
             "content": content,
             "tokens": session.tokens,
             "messages": messages,
+            "schema": LIVE_EDIT_SCHEMA,
         }
     )
     if not isinstance(plan, dict):
         raise LiveEditError("edit plan must be a JSON object")
     updated = apply_search_replace(content, plan.get("edits"), target.line)
-    session.undo_stack.append((target.path, old_bytes, old_mode))
-    atomic_write_bytes(target.path, updated.encode("utf-8"), old_mode)
+    session.undo_stack.append(
+        write_transaction([(target.path, updated.encode("utf-8"), old_mode)])
+    )
     summary = str(plan.get("summary") or "source updated").strip()
     _push_hud(
         session,
@@ -1157,6 +1452,153 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
     _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + rel, "canUndo": True})
     _emit(session, f"[live_edit] Updated {rel}: {summary}")
     return {"action": "edit", "ok": True, "file": rel, "summary": summary, "tier": target.tier}
+
+
+def _page_turn_ref(payload: dict[str, Any]) -> dict[str, Any]:
+    """The HUD's id for a page turn, echoed back so replies land on the right history row."""
+    turn_id = payload.get("turnId")
+    return {} if turn_id is None else {"turnId": turn_id}
+
+
+def _page_plan_path(raw: Any, labels: dict[str, Path], roots: list[Path]) -> Path:
+    """Map a path from a page edit plan to an editable project file (existing or new)."""
+    text = raw.strip() if isinstance(raw, str) else ""
+    if text in labels:
+        return labels[text]
+    rel = Path(text)
+    candidates = [rel] if rel.is_absolute() else [root / rel for root in roots]
+    allowed = [p for p in (_page_editable_path(c, roots) for c in candidates) if p is not None]
+    if not allowed:
+        raise LiveEditError(f"{text or '(empty path)'} is not an editable source file in this project")
+    for path in allowed:
+        if path.is_file():
+            return path
+    return next((p for p in allowed if p.parent.is_dir()), allowed[0])
+
+
+def plan_page_writes(
+    plan: dict[str, Any],
+    labels: dict[str, Path],
+    session: LiveEditSession,
+    line_hints: dict[Path, int] | None = None,
+) -> list[FileState]:
+    """Validate a whole page edit plan and compute its file buffers without writing anything."""
+    edits = plan.get("edits") or []
+    creates = plan.get("create_files") or []
+    if not isinstance(edits, list) or not isinstance(creates, list):
+        raise LiveEditError("edit plan `edits` and `create_files` must be lists")
+    if not edits and not creates:
+        summary = str(plan.get("summary") or "").strip()
+        raise LiveEditError("edit plan contains no edits" + (f": {summary}" if summary else ""))
+    roots = _allowed_roots(session.project_root, session.cwd)
+
+    created: dict[Path, bytes] = {}
+    for entry in creates:
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not content.strip():
+            raise LiveEditError("create_files entries need a file path and non-empty content")
+        path = _page_plan_path(entry.get("file"), labels, roots)
+        rel = _rel(path, session)
+        if path in created:
+            raise LiveEditError(f"{rel} is created twice in one plan")
+        if path.exists():
+            raise LiveEditError(f"{rel} already exists and cannot be created")
+        created[path] = content.encode("utf-8")
+
+    grouped: dict[Path, list[dict[str, Any]]] = {}
+    for edit in edits:
+        if not isinstance(edit, dict):
+            raise LiveEditError("edit entries must be objects with file/search/replace")
+        path = _page_plan_path(edit.get("file"), labels, roots)
+        if not path.is_file():
+            raise LiveEditError(f"{_rel(path, session)} does not exist")
+        grouped.setdefault(path, []).append(edit)
+
+    updated: list[FileState] = []
+    for path, file_edits in grouped.items():
+        rel = _rel(path, session)
+        try:
+            content = path.read_bytes().decode("utf-8")
+            text = apply_search_replace(content, file_edits, (line_hints or {}).get(path))
+        except UnicodeDecodeError as exc:
+            raise LiveEditError(f"{rel} is not UTF-8 text") from exc
+        except LiveEditError as exc:
+            raise LiveEditError(f"{rel}: {exc}") from exc
+        updated.append((path, text.encode("utf-8"), stat.S_IMODE(path.stat().st_mode)))
+
+    # New modules and stylesheets land before the components that use them.
+    updated.sort(key=lambda state: state[0].suffix != ".css")
+    return [(path, data, 0o644) for path, data in created.items()] + updated
+
+
+def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    prompt = _page_prompt_text(payload)
+    turn = _page_turn_ref(payload)
+    labels: dict[str, Path] = {}
+    files: list[tuple[str, str]] = []
+    for path in resolve_page_source_files(payload, session.project_root, session.cwd):
+        try:
+            content = path.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        # Two roots can give two files the same relative path; the second keeps its full path.
+        label = _rel(path, session)
+        label = path.as_posix() if label in labels else label
+        labels[label] = path
+        files.append((label, content))
+    if not files:
+        raise LiveEditError("could not resolve any source files for this page")
+    _push_hud(
+        session,
+        "setLiveStatus",
+        {
+            "state": "applying",
+            "message": f"Editing page ({len(files)} mounted file{'' if len(files) == 1 else 's'})...",
+            "canUndo": bool(session.undo_stack),
+            **turn,
+        },
+    )
+    patcher = session.patcher or _llm_patcher(session)
+    plan = patcher(
+        {
+            "payload": payload,
+            "files": files,
+            "tokens": session.tokens,
+            "messages": build_page_edit_messages(
+                payload, files, session.tokens, session.page_history
+            ),
+            "schema": PAGE_EDIT_SCHEMA,
+        }
+    )
+    if not isinstance(plan, dict):
+        raise LiveEditError("edit plan must be a JSON object")
+
+    project_root, cwd = session.project_root.resolve(), session.cwd.resolve()
+    roots = _allowed_roots(project_root, cwd)
+    line_hints: dict[Path, int] = {}
+    for element in payload.get("selectedElements") or []:
+        raw = element.get("sourceFile") if isinstance(element, dict) else None
+        located = _locate_raw_source(raw, project_root, cwd, roots) if isinstance(raw, str) else None
+        if located is not None and located[1] is not None:
+            line_hints.setdefault(located[0], located[1])
+
+    writes = plan_page_writes(plan, labels, session, line_hints)
+    frame = write_transaction(writes)
+    frame.page_turn = turn
+    session.undo_stack.append(frame)
+    rels = [_rel(path, session) for path, _, _ in writes]
+    summary = str(plan.get("summary") or "page updated").strip()
+    session.page_history.append({"prompt": prompt, "files": rels, "summary": summary})
+
+    label = _files_label(rels)
+    _push_hud(
+        session,
+        "onLiveApplied",
+        {"files": rels, "summary": summary, "prompt": prompt, "canUndo": True, **turn},
+    )
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + label, "canUndo": True})
+    _emit(session, f"[live_edit] Updated {', '.join(rels)}: {summary}")
+    return {"action": "page_edit", "ok": True, "files": rels, "summary": summary}
 
 
 def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any] | None:
@@ -1172,13 +1614,20 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
             return _undo_last(session)
         if not _is_edit_packet(payload):
             return None
+        if payload.get("kind") == "page_prompt":
+            return _apply_page_prompt(payload, session)
         return _apply_edit(payload, session)
     except Exception as exc:  # noqa: BLE001 - errors must never stop the watch loop
         message = str(exc) or exc.__class__.__name__
         _push_hud(
             session,
             "setLiveStatus",
-            {"state": "error", "message": message, "canUndo": bool(session.undo_stack)},
+            {
+                "state": "error",
+                "message": message,
+                "canUndo": bool(session.undo_stack),
+                **(_page_turn_ref(payload) if payload.get("kind") == "page_prompt" else {}),
+            },
         )
         _emit(session, f"[live_edit] Error: {message}", error=True)
         return {"action": "error", "ok": False, "error": message}

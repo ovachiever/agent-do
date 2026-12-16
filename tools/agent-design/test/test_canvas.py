@@ -61,12 +61,20 @@ def build_react19_sourcemap_b64() -> str:
     seg1 = encode_vlq_segment([4, 1, 18, -2, 1])
     seg2 = encode_vlq_segment([16, 0, 12, 6, 2])
     lines[13] = f"{seg1},{seg2}"
+    # Generated lines 15 and 16, col 5 -> src/components/Header.tsx:7:5 and src/components/FeatureRow.tsx:19:7
+    lines[14] = encode_vlq_segment([4, 1, -35, -4])
+    lines[15] = encode_vlq_segment([4, 1, 12, 2])
 
     v3_map = {
         "version": 3,
         "file": "app.bundle.js",
         "sourceRoot": "",
-        "sources": ["src/App.tsx", "src/components/Hero.tsx"],
+        "sources": [
+            "src/App.tsx",
+            "src/components/Hero.tsx",
+            "src/components/Header.tsx",
+            "src/components/FeatureRow.tsx",
+        ],
         "names": ["App", "Hero", "HeroCTA"],
         "mappings": ";".join(lines),
     }
@@ -1696,6 +1704,364 @@ primitives:
         # Drop the probe instance's listeners with a fresh navigation.
         self._ensure_canvas("/proto-1")
         self.assertEqual(self._state()["mode"], "interact")
+
+    # ------------------------------------------------------------------
+    # mn-27b8a9: Ask Page bar, whole-page blueprint, multi-file live edits.
+    # ------------------------------------------------------------------
+
+    PAGE_FIXTURE_JS = """(() => {
+        const bundle = location.origin + '/assets/app.bundle.js';
+        const fiber = (name, line, col) => {
+          const owner = { tag: 0, type: Object.defineProperty(function () {}, 'name', { value: name }), return: null, _debugOwner: null };
+          return {
+            tag: 5, type: 'div', return: owner, _debugOwner: owner,
+            _debugStack: { stack: 'Error: react-stack-top-frame\\n    at ' + name + ' (' + bundle + ':' + line + ':' + col + ')' }
+          };
+        };
+        document.querySelector('nav').__reactFiber$page = fiber('Header', 15, 5);
+        document.getElementById('feature-list').__reactFiber$page = fiber('FeatureRow', 16, 5);
+        const hidden = document.createElement('section');
+        hidden.id = 'hidden-section';
+        hidden.style.display = 'none';
+        hidden.textContent = 'never rendered';
+        hidden.__reactFiber$page = fiber('GhostPanel', 6, 9);
+        document.querySelector('main').appendChild(hidden);
+
+        // What a host app with global shortcuts would register, at every stage.
+        window.__hostKeys = [];
+        for (const target of [window, document]) {
+          for (const type of ['keydown', 'keypress', 'keyup']) {
+            for (const capture of [true, false]) {
+              target.addEventListener(type, (ev) => window.__hostKeys.push(type + ':' + ev.key), capture);
+            }
+          }
+        }
+        return true;
+    })()"""
+
+    def _ensure_page_fixture(self, *, live_edit: bool = False) -> BrowseDaemonClient:
+        client = self._ensure_canvas("/proto-1")
+        self._eval(self.PAGE_FIXTURE_JS)
+        self._eval(
+            f"""(() => {{
+                const api = window.__AGENT_DO_CANVAS__;
+                api.updateConfig({{ liveEdit: {json.dumps(live_edit)} }});
+                api.setLiveStatus({{ state: 'idle', message: '', canUndo: false }});
+                return true;
+            }})()"""
+        )
+        return client
+
+    def _page_chat(self) -> dict:
+        return self._eval("window.__AGENT_DO_CANVAS__.getPageChatState()")
+
+    def _hud_rect(self, name: str) -> dict | None:
+        return self._eval(
+            f"window.__AGENT_DO_CANVAS__.getHudButtonRect({json.dumps(name)})"
+        )
+
+    def _click_hud(self, name: str) -> None:
+        rect = self._hud_rect(name)
+        self.assertIsNotNone(rect, f"HUD control {name} is not visible")
+        self._real_click(rect["cx"], rect["cy"])
+
+    def test_16_ask_page_opens_by_button_and_shortcut_and_never_leaks_keys(
+        self,
+    ) -> None:
+        client = self._ensure_page_fixture()
+        self.assertFalse(self._page_chat()["open"])
+        self.assertIsNone(self._hud_rect("page-input"))
+
+        self._click_hud("ask")
+        chat = self._page_chat()
+        self.assertTrue(chat["open"])
+        self.assertTrue(chat["focused"])
+        self.assertTrue(chat["sendDisabled"])
+        bar = self._hud_rect("page-input")
+        self.assertLess(bar["y"] + bar["height"], self._hud_rect("ask")["y"])
+        self.assertIsNone(
+            self._eval("document.querySelector('agent-do-canvas').shadowRoot")
+        )
+        self._click_hud("ask")
+        self.assertFalse(self._page_chat()["open"])
+
+        # Both shortcuts toggle, focus returns to the page field the designer was in.
+        for shortcut in ("Meta+k", "Control+k"):
+            self._eval("document.getElementById('probe-email').focus(); true")
+            client.request({"action": "press", "key": shortcut})
+            self.assertTrue(self._page_chat()["focused"], shortcut)
+            client.request({"action": "press", "key": shortcut})
+            self.assertFalse(self._page_chat()["open"], shortcut)
+            self.assertEqual(self._eval("document.activeElement.id"), "probe-email")
+
+        # Typing, Enter-for-newline and Escape stay inside the bar.
+        client.request({"action": "press", "key": "Meta+k"})
+        self._eval("window.__hostKeys.length = 0; true")
+        for key in ("k", "/", "Shift+Enter", "g", "Shift+Space"):
+            client.request({"action": "press", "key": key})
+        chat = self._page_chat()
+        self.assertEqual(chat["draft"], "k/\ng ")
+        self.assertFalse(chat["sendDisabled"])
+        self.assertEqual(chat["history"], [])
+        self.assertFalse(self._state()["frozen"])
+        self._eval("window.__AGENT_DO_CANVAS__.setMode('multi')")
+        client.request({"action": "press", "key": "Escape"})
+        self.assertFalse(self._page_chat()["open"])
+        self.assertEqual(self._state()["mode"], "multi", "Escape closes only the bar")
+        self.assertEqual(self._eval("window.__hostKeys"), [])
+        self.assertEqual(self._eval("document.getElementById('probe-email').value"), "")
+
+        # With the bar closed the page gets its keys back.
+        client.request({"action": "press", "key": "g"})
+        self.assertIn("keydown:g", self._eval("window.__hostKeys"))
+        self.assertIn("keyup:g", self._eval("window.__hostKeys"))
+
+    def test_17_enter_submits_whole_page_blueprint_across_mounted_components(
+        self,
+    ) -> None:
+        client = self._ensure_page_fixture()
+        client.request({"action": "press", "key": "Meta+k"})
+        client.request({"action": "inserttext", "text": "move the features above the hero"})
+        client.request({"action": "press", "key": "Enter"})
+        pkt = self._wait_for_payload(lambda p: p.get("kind") == "page_prompt")
+        self.assertIsNotNone(pkt, "page_prompt never reached the sink")
+        self.assertEqual(pkt["captureMode"], "page_prompt")
+        self.assertEqual(pkt["prompt"], "move the features above the hero")
+        self.assertEqual(pkt["comment"], pkt["prompt"])
+        self.assertEqual(pkt["pathname"], "/proto-1")
+        self.assertEqual(pkt["title"], "Canvas Fixture /proto-1")
+        self.assertEqual(sorted(pkt["viewport"]), ["height", "width"])
+        self.assertEqual(pkt["selectedElements"], [])
+
+        by_file = {s["sourceFile"]: s for s in pkt["sourceFiles"]}
+        for expected, component in (
+            ("src/components/Hero.tsx", "<Hero>"),
+            ("src/components/Header.tsx", "<Header>"),
+            ("src/components/FeatureRow.tsx", "<FeatureRow>"),
+            ("src/components/SpecButton.tsx", "<LegacyBadge>"),
+            ("src/routes/SvelteCard.svelte", "<SvelteCard>"),
+        ):
+            self.assertIn(expected, by_file)
+            self.assertIn(component, by_file[expected]["reactComponents"])
+        self.assertEqual(len(by_file), len(pkt["sourceFiles"]), "one row per file")
+        self.assertEqual(
+            by_file["src/components/Hero.tsx"]["primitive"],
+            "import { Hero } from '@/components/Hero'",
+        )
+        self.assertEqual(
+            by_file["src/components/FeatureRow.tsx"]["sampleSelector"], "#feature-list"
+        )
+        counts = [s["elementCount"] for s in pkt["sourceFiles"]]
+        self.assertEqual(counts, sorted(counts, reverse=True))
+        self.assertNotIn("GhostPanel", json.dumps(pkt))
+        self.assertNotIn("agent-do-canvas", json.dumps(pkt))
+
+        marks = {m["elementPath"]: m for m in pkt["landmarks"]}
+        self.assertNotIn("#hidden-section", marks)
+        hero = marks["#hero-root"]
+        self.assertEqual((hero["tag"], hero["display"]), ("section", "flex"))
+        self.assertEqual((hero["flexDirection"], hero["gap"]), ("column", "16px"))
+        self.assertTrue(hero["headingOrLabel"].startswith("Precision architectural"))
+        self.assertGreater(hero["boundingBox"]["height"], 100)
+        row = marks["#feature-list"]
+        self.assertEqual(row["sourceFile"], "src/components/FeatureRow.tsx:19:7")
+        self.assertGreaterEqual(
+            row["boundingBox"]["y"],
+            hero["boundingBox"]["y"] + hero["boundingBox"]["height"],
+        )
+        self.assertEqual(marks["body > nav"]["headingOrLabel"], "Prototype switcher")
+        self.assertIn("main", {m["tag"] for m in pkt["landmarks"]})
+
+        # Without a live editor the turn is recorded as sent and the bar stays usable.
+        chat = self._page_chat()
+        self.assertEqual(chat["draft"], "")
+        self.assertEqual([t["status"] for t in chat["history"]], ["sent"])
+        self.assertEqual(self._state()["live"]["state"], "idle")
+
+    def test_18_selected_regions_attach_to_the_bar_and_travel_with_the_prompt(
+        self,
+    ) -> None:
+        client = self._ensure_page_fixture()
+        self._eval("window.__AGENT_DO_CANVAS__.setMode('multi')")
+        client.request({"action": "press", "key": "Meta+k"})
+        for selector in ("#feat-a", "#feat-b"):
+            at = self._center(selector)
+            self._real_click(at["x"], at["y"])
+        chat = self._page_chat()
+        self.assertEqual(chat["attached"], ["#feat-a", "#feat-b"])
+        self.assertEqual(chat["attachedLabel"], "2 selected elements attached")
+        self.assertTrue(chat["focused"])
+        self.assertFalse(self._state()["popoverOpen"])
+
+        self._click_hud("page-chip-remove")
+        self.assertEqual(self._page_chat()["attached"], [])
+        self.assertIsNone(self._hud_rect("page-chip-remove"))
+
+        for selector in ("#feat-a", "#feat-b"):
+            at = self._center(selector)
+            self._real_click(at["x"], at["y"])
+        client.request({"action": "inserttext", "text": "put these side by side"})
+        self._click_hud("page-send")
+        pkt = self._wait_for_payload(
+            lambda p: p.get("kind") == "page_prompt"
+            and p.get("prompt") == "put these side by side"
+        )
+        self.assertIsNotNone(pkt)
+        self.assertEqual(
+            [e["elementPath"] for e in pkt["selectedElements"]], ["#feat-a", "#feat-b"]
+        )
+        self.assertIn("computedStyles", pkt["selectedElements"][0])
+        self.assertEqual(self._page_chat()["attached"], [])
+
+        # An element already open in the note popover becomes the bar's attachment.
+        self._eval("window.__AGENT_DO_CANVAS__.closePageChat()")
+        self._eval("window.__AGENT_DO_CANVAS__.setMode('click')")
+        at = self._center("#hero-copy")
+        self._real_click(at["x"], at["y"])
+        self.assertTrue(self._state()["popoverOpen"])
+        client.request({"action": "press", "key": "Meta+k"})
+        self.assertFalse(self._state()["popoverOpen"])
+        self.assertEqual(self._page_chat()["attachedLabel"], "<Hero> attached")
+
+    def test_19_history_strip_tracks_live_replies_errors_and_reverts(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        res = self._eval(
+            """(async () => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.openPageChat();
+                const first = await api.submitPagePrompt('first');
+                const applying = { live: api.getState().live.state, sendDisabled: api.getPageChatState().sendDisabled };
+                api.onLiveApplied({ files: ['app/page.tsx', 'components/Header.tsx'], summary: 'Moved the header', canUndo: true });
+                const second = await api.submitPagePrompt('second');
+                api.setLiveStatus({ state: 'saved', message: 'Saved other.tsx' });
+                const unrelated = api.getPageChatState().history[1].status;
+                api.setLiveStatus({ state: 'error', message: 'search text not found', turnId: second.turnId });
+                const failed = api.getPageChatState().history;
+                api.setLiveStatus({ state: 'saved', message: 'Reverted 2 files', turnId: first.turnId, reverted: true, canUndo: false });
+                return { applying, unrelated, failed, reverted: api.getPageChatState().history, blank: await api.submitPagePrompt('   ') };
+            })()"""
+        )
+        self.assertEqual(res["applying"], {"live": "applying", "sendDisabled": True})
+        self.assertEqual(
+            res["unrelated"], "sent", "another edit's status must not land on a page turn"
+        )
+        self.assertEqual(
+            [(t["prompt"], t["status"], t["reply"]) for t in res["failed"]],
+            [
+                ("first", "saved", "Moved the header (2 files)"),
+                ("second", "error", "search text not found"),
+            ],
+        )
+        self.assertEqual(
+            [t["status"] for t in res["reverted"]], ["reverted", "error"]
+        )
+        self.assertIsNone(res["blank"])
+
+    def test_20_watch_applies_a_typed_page_prompt_to_four_files_and_one_undo_click_reverts(
+        self,
+    ) -> None:
+        sources = {
+            "src/components/Header.tsx": 'export const Header = () => <nav className="gap-4" />;\n',
+            "src/components/FeatureRow.tsx": 'export const FeatureRow = () => <section className="p-6" />;\n',
+            ".design/tokens.css": ":root { --space-lg: 24px; }\n",
+        }
+        for rel, text in sources.items():
+            path = self.project_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            self.addCleanup(path.unlink, missing_ok=True)
+        created = self.project_dir / "src/components/FilterBar.tsx"
+        plan = self.project_dir / "page-plan.json"
+        self.addCleanup(plan.unlink, missing_ok=True)
+        plan.write_text(
+            json.dumps(
+                {
+                    "edits": [
+                        {"file": "src/components/Header.tsx", "search": "gap-4", "replace": "gap-2"},
+                        {"file": "src/components/FeatureRow.tsx", "search": "p-6", "replace": "p-4"},
+                        {"file": ".design/tokens.css", "search": "24px", "replace": "20px"},
+                    ],
+                    "create_files": [
+                        {"file": "src/components/FilterBar.tsx", "content": "export const FilterBar = () => null;\n"}
+                    ],
+                    "summary": "Tightened the page and added a filter bar",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        def on_disk() -> dict[str, str]:
+            return {rel: (self.project_dir / rel).read_text(encoding="utf-8") for rel in sources}
+
+        def wait_for(check, what: str) -> None:
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if check():
+                    return
+                time.sleep(0.05)
+            self.fail(f"timed out waiting for {what}: {self._page_chat()}")
+
+        client = self._ensure_page_fixture()
+        self._eval("window.__AGENT_DO_CANVAS_WATCH_READY__ = false; true")
+        env = self._canvas_env()
+        env["AGENT_DO_CANVAS_TEST_PATCHER"] = str(plan)
+        watch = subprocess.Popen(
+            [
+                str(ROOT / "agent-do"), "design", "canvas",
+                f"{self.server.base_url}/proto-1",
+                "--session", self.session,
+                "--design", str(self.design_md),
+                "--watch", "--json",
+            ],
+            cwd=self.project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_for(
+                lambda: self._eval("Boolean(window.__AGENT_DO_CANVAS_WATCH_READY__)"),
+                "the watcher",
+            )
+            self._eval(self.PAGE_FIXTURE_JS)
+            client.request({"action": "press", "key": "Control+k"})
+            client.request({"action": "inserttext", "text": "tighten everything"})
+            client.request({"action": "press", "key": "Enter"})
+            wait_for(
+                lambda: [t["status"] for t in self._page_chat()["history"]] == ["saved"],
+                "the saved reply",
+            )
+            turn = self._page_chat()["history"][0]
+            self.assertEqual(
+                turn["reply"], "Tightened the page and added a filter bar (4 files)"
+            )
+            after = on_disk()
+            self.assertIn("gap-2", after["src/components/Header.tsx"])
+            self.assertIn("p-4", after["src/components/FeatureRow.tsx"])
+            self.assertIn("20px", after[".design/tokens.css"])
+            self.assertTrue(created.is_file())
+
+            self._click_hud("undo")
+            wait_for(
+                lambda: self._page_chat()["history"][0]["status"] == "reverted",
+                "the reverted reply",
+            )
+            self.assertEqual(on_disk(), sources)
+            self.assertFalse(created.exists())
+            self.assertFalse(self._state()["live"]["undoVisible"])
+            self._eval("window.__AGENT_DO_CANVAS__.triggerProtoAction('lock')")
+            _, stderr = watch.communicate(timeout=15)
+        finally:
+            if watch.poll() is None:
+                watch.terminate()
+                watch.wait(timeout=5)
+            for stream in (watch.stdout, watch.stderr):
+                if stream is not None:
+                    stream.close()
+            created.unlink(missing_ok=True)
+        self.assertEqual(watch.returncode, 0, stderr)
+        self.assertIn("[live_edit] Reverted 4 files", stderr)
 
 
 if __name__ == "__main__":
