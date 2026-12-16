@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v2 (2026-12-15)
+
 - OpenCode 2.x is a supported runtime beside Claude Code, Codex and the Antigravity CLI (mn-dace0f). Manna, coord, browse, telemetry, the touch ledger and Managed Integration read `OPENCODE_SESSION_ID` (after every Claude and Codex variable), and the launch contract clears it. `./install.sh --opencode-only` (or `--opencode`, or auto-detection in the full install) writes a plugin and its adapter that run agent-do's session, prompt, tool, stop and session-end hooks for OpenCode sessions (`hooks/opencode/`). `manna dispatch --runtime opencode` starts a worker on `openai/gpt-6-astra` at `high` unless told otherwise, and refuses OpenCode 1.x, a missing plugin, or an effort OpenCode would override with one it remembers. The hook-script runner moved out of the Antigravity adapter into `lib/hook_runner.py`, which both adapters use. Changing `lib/launch-identity.json` means Manna must be rebuilt.
 
 - `deai` intent registers, rich documents, and a prose Stop gate:
