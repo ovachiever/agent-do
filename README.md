@@ -34,7 +34,7 @@ agent-do design init --explore 3
 agent-do design canvas http://localhost:3000 --watch
 agent-do design audit http://localhost:3000 --json
 
-# Offline anti-AI prose linter across Markdown, HTML, PDF, Word, and PowerPoint
+# Offline anti-slop prose linter across Markdown, HTML, PDF, Word, and PowerPoint
 agent-do deai lint quarterly-briefing.pdf --register auto
 
 # Tool discovery (deterministic or natural-language)
@@ -103,7 +103,7 @@ agent-do design audit http://localhost:3000 --json
 
 ---
 
-### 3. Automatic Anti-AI Prose Gate (`agent-do deai`)
+### 3. Automatic Anti-slop Prose Gate (`agent-do deai`)
 
 `agent-do deai` catches AI writing tells across engineering docs, executive memos, long-form drafts, and exported PDF or Office files without rewriting text behind the author's back:
 
