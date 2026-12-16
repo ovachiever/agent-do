@@ -40,6 +40,7 @@ def main() -> int:
     runtime_temp = tempfile.TemporaryDirectory()
     sparse_env = os.environ.copy()
     sparse_env.pop("AGENT_DO_BASH", None)
+    sparse_env.pop("AGENT_DO_PYTHON", None)
     sparse_env["AGENT_DO_HOME"] = str(Path(runtime_temp.name) / "home")
     sparse_env["PATH"] = SPARSE_PATH
     sparse_env["AGENT_DO_RUNTIME_TEST_KEY"] = "present"

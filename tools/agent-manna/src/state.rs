@@ -199,12 +199,29 @@ fn resolve_executable(program: &Path) -> Option<PathBuf> {
         .and_then(|path| fs::canonicalize(path).ok())
 }
 
+fn source_tree_coord_from_exe(current_exe: Option<PathBuf>) -> Option<PathBuf> {
+    let exe = current_exe?;
+    exe.ancestors().find_map(|root| {
+        let router = root.join("agent-do");
+        let coord = root.join("tools").join("agent-coord");
+        (executable_file(&router) && executable_file(&coord))
+            .then(|| fs::canonicalize(&coord).unwrap_or(coord))
+    })
+}
+
 /// Prefer the router's own agent-coord executable when this is a source-tree
-/// installation. The fallback preserves packaged/custom agent-do adapters.
+/// installation. When `agent-do` is unqualified and absent from PATH, resolve
+/// the sibling `tools/agent-coord` beside a source-tree `manna-core` binary.
+/// The fallback preserves packaged/custom agent-do adapters.
 pub fn direct_coord_program(agent_do: &Path) -> Option<PathBuf> {
-    let router = resolve_executable(agent_do)?;
-    let candidate = router.parent()?.join("tools").join("agent-coord");
-    executable_file(&candidate).then_some(candidate)
+    if let Some(router) = resolve_executable(agent_do) {
+        let candidate = router.parent()?.join("tools").join("agent-coord");
+        return executable_file(&candidate).then_some(candidate);
+    }
+    if agent_do == Path::new("agent-do") {
+        return source_tree_coord_from_exe(std::env::current_exe().ok());
+    }
+    None
 }
 
 pub(crate) fn coord_json_command(
@@ -1864,6 +1881,14 @@ mod tests {
 
         assert_eq!(
             direct_coord_program(&router),
+            Some(coord.canonicalize().unwrap())
+        );
+
+        let fake_exe = temp
+            .path()
+            .join("tools/agent-manna/target/release/manna-core");
+        assert_eq!(
+            source_tree_coord_from_exe(Some(fake_exe)),
             Some(coord.canonicalize().unwrap())
         );
     }

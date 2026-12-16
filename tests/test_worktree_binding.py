@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import date, timedelta
 from pathlib import Path
 
 
@@ -158,12 +159,33 @@ def test_memory_survives_removal(root: Path, env: dict[str, str]) -> None:
         "the binding dirtied the worktree",
     )
 
-    # The whole point: a lesson written from inside the worktree lands in the
+    # The whole point: a tripwire written from inside the worktree lands in the
     # store that outlives it.
+    head_sha = git(destination, "rev-parse", "HEAD").stdout.strip()
+    today = date.today().isoformat()
+    expires = (date.today() + timedelta(days=60)).isoformat()
+    code_anchor = json.dumps({"file": "README.md", "contains": "base", "verified_commit": head_sha})
     learn = run(
-        destination, str(AGENT_DO), "zpc", "learn",
-        "worktree context", "worktree problem", "worktree solution",
-        "recorded from inside the worktree", "--tags", "worktree",
+        destination,
+        str(AGENT_DO),
+        "zpc",
+        "learn",
+        "--rule",
+        "recorded from inside the worktree",
+        "--why",
+        "worktree tripwires must persist in the primary checkout store",
+        "--when",
+        "path:README.md",
+        "--category",
+        "codebase",
+        "--lease-days",
+        "60",
+        "--verified-at",
+        today,
+        "--expires-at",
+        expires,
+        "--code-anchor",
+        code_anchor,
         env=env,
     )
     require(learn.returncode == 0, f"zpc learn from the worktree failed: {learn.stderr or learn.stdout}")

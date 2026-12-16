@@ -286,27 +286,55 @@ def test_steward_roles_support_configured_effort_and_structured_outputs() -> Non
         ):
             require(role in models.VALID_ROLES, f"{role} not admitted")
             require(config["roles"][role]["generation"]["effort"] == effort, role)
-            for ref in config["roles"][role]["chain"]:
+            for index, ref in enumerate(config["roles"][role]["chain"]):
                 provider, model = models.parse_model_ref(ref)
-                record = config["models"][ref]["capabilities"]
+                entry = config["models"][ref]
+                record = entry["capabilities"]
+                is_ga_fallback = entry.get("tier") == "ga"
+                if index == 0:
+                    require(not is_ga_fallback, f"{role} primary {ref} must be frontier")
                 require(
                     record["structured_outputs"]["supported"],
                     f"{ref} lacks structured output",
                 )
                 params = models.generation_params(model, provider, role)
                 if provider == "anthropic":
-                    require(
-                        params["output_config"]["effort"] == effort
-                        and params["thinking"]["type"] == "adaptive",
-                        f"{ref}: {params}",
+                    effort_supported = (record.get("effort") or {}).get("supported") is True
+                    thinking_supported = (
+                        ((record.get("thinking") or {}).get("types") or {})
+                        .get("adaptive", {})
+                        .get("supported")
+                        is True
                     )
+                    if not is_ga_fallback:
+                        require(effort_supported and thinking_supported, f"{ref} missing effort/thinking capabilities")
+                    if effort_supported:
+                        require(params["output_config"]["effort"] == effort, f"{ref}: {params}")
+                    else:
+                        require("output_config" not in params, f"{ref}: {params}")
+                    if thinking_supported:
+                        require(params["thinking"]["type"] == "adaptive", f"{ref}: {params}")
+                    else:
+                        require("thinking" not in params, f"{ref}: {params}")
                 elif provider == "google":
-                    require(
-                        params["thinkingConfig"]["thinkingLevel"] == effort.upper(),
-                        f"{ref}: {params}",
-                    )
+                    level_supported = (record.get("thinking_level") or {}).get("supported") is True
+                    if not is_ga_fallback:
+                        require(level_supported, f"{ref} missing thinking_level capability")
+                    if level_supported:
+                        require(
+                            params["thinkingConfig"]["thinkingLevel"] == effort.upper(),
+                            f"{ref}: {params}",
+                        )
+                    else:
+                        require("thinkingConfig" not in params, f"{ref}: {params}")
                 else:
-                    require(params["reasoning"]["effort"] == effort, f"{ref}: {params}")
+                    reasoning_supported = (record.get("reasoning_effort") or {}).get("supported") is True
+                    if not is_ga_fallback:
+                        require(reasoning_supported, f"{ref} missing reasoning_effort capability")
+                    if reasoning_supported:
+                        require(params["reasoning"]["effort"] == effort, f"{ref}: {params}")
+                    else:
+                        require("reasoning" not in params, f"{ref}: {params}")
 
 
 def test_design_first_and_driver_signals() -> None:

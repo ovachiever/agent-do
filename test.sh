@@ -41,6 +41,9 @@ resolve_test_python() {
 PYTHON_BIN="$(resolve_test_python)"
 export AGENT_DO_PYTHON="$PYTHON_BIN"
 _test_py_dir="$(dirname "$PYTHON_BIN")"
+if [[ ":$PATH:" != *":$SCRIPT_DIR:"* ]]; then
+    export PATH="$SCRIPT_DIR:$PATH"
+fi
 if [[ -d "$_test_py_dir" && "$_test_py_dir" != "." ]]; then
     export PATH="$_test_py_dir:$PATH"
 fi
@@ -50,6 +53,49 @@ for _sys_dir in /usr/sbin /sbin; do
     fi
 done
 unset _test_py_dir _sys_dir
+
+SHARD_SPEC="${AGENT_DO_TEST_SHARD:-1/1}"
+TEST_JOBS="${AGENT_DO_TEST_JOBS:-1}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --shard)
+            SHARD_SPEC="${2:-}"
+            shift 2
+            ;;
+        --shard=*)
+            SHARD_SPEC="${1#*=}"
+            shift
+            ;;
+        --jobs|-j)
+            TEST_JOBS="${2:-}"
+            shift 2
+            ;;
+        --jobs=*)
+            TEST_JOBS="${1#*=}"
+            shift
+            ;;
+        *)
+            echo "test.sh: unknown argument: $1" >&2
+            echo "usage: ./test.sh [--shard K/N] [--jobs J]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if [[ ! "$SHARD_SPEC" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]]; then
+    echo "test.sh: invalid --shard '$SHARD_SPEC' (expected K/N, e.g. 1/3)" >&2
+    exit 2
+fi
+SHARD_INDEX="${BASH_REMATCH[1]}"
+SHARD_TOTAL="${BASH_REMATCH[2]}"
+if (( SHARD_INDEX > SHARD_TOTAL )); then
+    echo "test.sh: shard index $SHARD_INDEX exceeds total shards $SHARD_TOTAL" >&2
+    exit 2
+fi
+if [[ ! "$TEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "test.sh: invalid --jobs '$TEST_JOBS' (expected positive integer)" >&2
+    exit 2
+fi
 
 AGENT_DO="$SCRIPT_DIR/agent-do"
 TEST_HOME="$(mktemp -d)"
@@ -133,155 +179,261 @@ find_macos_test_python() {
     return 1
 }
 
-echo "Testing agent-do..."
+SUITE_IDX=0
+RESULTS_DIR="$TEST_HOME/suite-results"
+ACTIVE_PIDS=()
+QUEUE_INDICES=()
+
+flush_completed_suites() {
+    local idx rc_file
+    for idx in "${QUEUE_INDICES[@]+"${QUEUE_INDICES[@]}"}"; do
+        rc_file="$RESULTS_DIR/$idx.rc"
+        if [[ ! -f "$rc_file" || -f "$RESULTS_DIR/$idx.printed" ]]; then
+            continue
+        fi
+        : > "$RESULTS_DIR/$idx.printed"
+        local rc elapsed desc cmd_str
+        read -r rc elapsed < "$rc_file"
+        desc="$(cat "$RESULTS_DIR/$idx.desc")"
+        cmd_str="$(cat "$RESULTS_DIR/$idx.cmd")"
+        if [[ "$rc" -eq 0 ]]; then
+            pass "$desc (${elapsed}s)"
+        else
+            fail "$desc (${elapsed}s)" "command failed: $cmd_str"
+            tail -25 "$RESULTS_DIR/$idx.out" | sed 's/^/      | /'
+        fi
+    done
+}
+
+throttle_suite_jobs() {
+    while (( ${#ACTIVE_PIDS[@]} >= TEST_JOBS )); do
+        local still_running=()
+        local pid
+        for pid in "${ACTIVE_PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                still_running+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        if (( ${#still_running[@]} > 0 )); then
+            ACTIVE_PIDS=("${still_running[@]}")
+        else
+            ACTIVE_PIDS=()
+        fi
+        flush_completed_suites
+        if (( ${#ACTIVE_PIDS[@]} >= TEST_JOBS )); then
+            sleep 0.2
+        fi
+    done
+}
+
+wait_all_suites() {
+    while (( ${#ACTIVE_PIDS[@]} > 0 )); do
+        local still_running=()
+        local pid
+        for pid in "${ACTIVE_PIDS[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                still_running+=("$pid")
+            else
+                wait "$pid" 2>/dev/null || true
+            fi
+        done
+        if (( ${#still_running[@]} > 0 )); then
+            ACTIVE_PIDS=("${still_running[@]}")
+            flush_completed_suites
+            sleep 0.2
+        else
+            ACTIVE_PIDS=()
+        fi
+    done
+    flush_completed_suites
+}
+
+run_suite() {
+    local desc="$1"
+    shift
+    SUITE_IDX=$((SUITE_IDX + 1))
+    if (( (SUITE_IDX - 1) % SHARD_TOTAL != SHARD_INDEX - 1 )); then
+        return 0
+    fi
+    if (( TEST_JOBS <= 1 )); then
+        check_cmd "$desc" "$@"
+        return 0
+    fi
+    throttle_suite_jobs
+    local idx="$SUITE_IDX"
+    local suite_home="$TEST_HOME/suite-$idx"
+    mkdir -p "$suite_home" "$RESULTS_DIR"
+    printf '%s\n' "$desc" > "$RESULTS_DIR/$idx.desc"
+    printf '%s\n' "$*" > "$RESULTS_DIR/$idx.cmd"
+    QUEUE_INDICES+=("$idx")
+    (
+        local start_s=$SECONDS
+        local rc=0
+        AGENT_DO_HOME="$suite_home" "$@" >"$RESULTS_DIR/$idx.out" 2>&1 || rc=$?
+        printf '%s %s\n' "$rc" "$((SECONDS - start_s))" > "$RESULTS_DIR/$idx.rc.tmp"
+        mv -f "$RESULTS_DIR/$idx.rc.tmp" "$RESULTS_DIR/$idx.rc"
+    ) &
+    ACTIVE_PIDS+=("$!")
+}
+
+echo "Testing agent-do (shard $SHARD_INDEX/$SHARD_TOTAL, jobs $TEST_JOBS)..."
 echo
 
-check_cmd "--help works" "$AGENT_DO" --help
-check_cmd "--list works" "$AGENT_DO" --list
-check_cmd "creds help works" "$AGENT_DO" creds --help
-check_cmd "notify help works" "$AGENT_DO" notify --help
-check_cmd "nudges stats works" "$AGENT_DO" nudges stats
-check_cmd "bootstrap --help works" "$AGENT_DO" bootstrap --help
-check_output "--status works in isolated home" "No active sessions." "$AGENT_DO" --status
-check_output "--health works" "Summary:" "$AGENT_DO" --health
-check_output "--raw executes a directory-backed tool" "agent-context" "$AGENT_DO" --raw context --help
-check_output "--offline routes iOS screenshot intent" "agent-ios screenshot" "$AGENT_DO" --offline "screenshot the iOS simulator"
-check_output "--offline routes network scan intent" "agent-network scan --port 3000" "$AGENT_DO" --offline "what's using port 3000"
-check_output "pattern matcher JSON uses iOS tool" '"tool": "ios"' "$SCRIPT_DIR/bin/pattern-matcher" --json "screenshot the iOS simulator"
-check_cmd "v1.1 routing foundation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_v11_routing.py"
-check_cmd "transcribe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_transcribe.py"
-check_cmd "handbrake tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_handbrake.py"
-check_cmd "substack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_substack.py"
-check_cmd "deai prose and register tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_deai.py"
-check_cmd "design live browser DOM line-box math tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_dom_line_math.py"
-check_cmd "design readiness and v2 CLI skeleton unit tests (no browser)" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle.py"
-check_cmd "design live browser readiness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle_browser.py"
-check_cmd "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
-check_cmd "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
-check_cmd "design v2 live Shadow-DOM canvas HUD and V3 SourceMap tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas.py"
-check_cmd "design canvas live source editing, undo, and source resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas_live.py"
-check_cmd "design v2 63-rule rendered DOM audit and 4-runtime hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_audit.py"
-check_cmd "design v2 end-to-end cross-verb dogfood tests" env -u GOOGLE_API_KEY "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_e2e_v2.py"
-check_cmd "AI router structured schema and Nano Banana 3 media tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ai_router_media.py"
-check_cmd "touch ledger and 4-runtime UI edit tracking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_touch_ledger.py"
-check_cmd "suggest AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_suggest_ai.py"
-check_cmd "prompt hook AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prompt_hook_ai.py"
-check_cmd "model resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_models.py"
-check_cmd "manna serve tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_serve.py"
-check_cmd "install spec coherence" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_install_specs.py"
-check_cmd "antigravity hook install tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_hooks_install.py"
-check_cmd "opencode hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_opencode_hooks.py"
-check_cmd "generated discovery index tests" bash "$SCRIPT_DIR/tests/test_index_generation.sh"
-check_cmd "zpc global read-surface tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_global.py"
-check_cmd "zpc position ledger tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_position.py"
-check_cmd "zpc auto-counsel tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_counsel_auto.py"
-check_cmd "zpc epistemics tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_epistemics.py"
-check_cmd "brief estate engine tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_brief.py"
-check_cmd "zpc delivery tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_delivery.py"
-check_cmd "zpc memory bounds tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_memory_bounds.py"
-check_cmd "zpc re-litigation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_relitigate.py"
-check_cmd "zpc preference slice tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_preferences.py"
-check_cmd "zpc trigger gate and delivery tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_triggers.py"
-check_cmd "zpc v2 leases, sensors, curator and archival tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_v2.py"
-check_cmd "zpc v2 cut 1.5 curator approval and calibration tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_cut15.py"
-check_cmd "zpc v2 zero-startup dump and no-stop-nag tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_no_startup_or_stop_nag.py"
-check_cmd "zpc store-only init tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_init_store_only.py"
-check_cmd "zpc store walk bounds tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_store_walk.py"
-check_cmd "hook store resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hook_store_resolution.py"
-check_cmd "session-start read tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_start_reads.py"
-check_cmd "now stamp hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_now_stamp.py"
-check_cmd "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
-check_cmd "prose lint, turn-watermark ledger, and stop-gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prose_lint_hook.py"
-check_cmd "record age rendering tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_record_ages.py"
-check_cmd "context retrieve authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_context_retrieve_authority.py"
-check_cmd "api template tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_api_templates.py"
-check_cmd "supabase management tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_supabase_management.py"
-check_cmd "credential tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_creds.py"
-check_cmd "notion tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_notion.py"
-check_cmd "bash runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bash_runtime.py"
-check_cmd "dispatch tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_dispatch.py"
-check_cmd "auth tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth.py"
-check_cmd "auth interactive tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_interactive.py"
-check_cmd "auth live-browser tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_live_browser.py"
-check_cmd "auth adapter tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_adapters.py"
-check_cmd "auth provider refresh tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_provider_refresh.py"
-check_cmd "auth email challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_email_challenge.py"
-check_cmd "auth phone challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_phone_challenge.py"
-check_cmd "auth passkey tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_passkey.py"
-check_cmd "auth probe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_probe.py"
-check_cmd "auth advance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_advance.py"
-check_cmd "email tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email.py"
-check_cmd "email graph and coverage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email_graph.py"
-check_cmd "sms tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sms.py"
+# Build the release binary selected by the Manna wrapper upfront so parallel
+# suites and shards never race or read a stale artifact.
+check_cmd "manna release binary is current" cargo build --quiet --release --manifest-path "$SCRIPT_DIR/tools/agent-manna/Cargo.toml"
+
+if (( SHARD_INDEX == 1 )); then
+    check_cmd "--help works" "$AGENT_DO" --help
+    check_cmd "--list works" "$AGENT_DO" --list
+    check_cmd "creds help works" "$AGENT_DO" creds --help
+    check_cmd "notify help works" "$AGENT_DO" notify --help
+    check_cmd "nudges stats works" "$AGENT_DO" nudges stats
+    check_cmd "bootstrap --help works" "$AGENT_DO" bootstrap --help
+    check_output "--status works in isolated home" "No active sessions." "$AGENT_DO" --status
+    check_output "--health works" "Summary:" "$AGENT_DO" --health
+    check_output "--raw executes a directory-backed tool" "agent-context" "$AGENT_DO" --raw context --help
+    check_output "--offline routes iOS screenshot intent" "agent-ios screenshot" "$AGENT_DO" --offline "screenshot the iOS simulator"
+    check_output "--offline routes network scan intent" "agent-network scan --port 3000" "$AGENT_DO" --offline "what's using port 3000"
+    check_output "pattern matcher JSON uses iOS tool" '"tool": "ios"' "$SCRIPT_DIR/bin/pattern-matcher" --json "screenshot the iOS simulator"
+    check_output "vector --help" "today" "$AGENT_DO" vector --help
+    check_output "contracts validate gates bounds too" "Bounds:" "$AGENT_DO" harness contracts validate
+fi
+
+run_suite "v1.1 routing foundation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_v11_routing.py"
+run_suite "transcribe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_transcribe.py"
+run_suite "handbrake tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_handbrake.py"
+run_suite "substack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_substack.py"
+run_suite "deai prose and register tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_deai.py"
+run_suite "design live browser DOM line-box math tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_dom_line_math.py"
+run_suite "design readiness and v2 CLI skeleton unit tests (no browser)" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle.py"
+run_suite "design live browser readiness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle_browser.py"
+run_suite "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
+run_suite "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
+run_suite "design v2 live Shadow-DOM canvas HUD and V3 SourceMap tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas.py"
+run_suite "design canvas live source editing, undo, and source resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas_live.py"
+run_suite "design v2 63-rule rendered DOM audit and 4-runtime hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_audit.py"
+run_suite "design v2 end-to-end cross-verb dogfood tests" env -u GOOGLE_API_KEY "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_e2e_v2.py"
+run_suite "AI router structured schema and Nano Banana 3 media tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ai_router_media.py"
+run_suite "touch ledger and 4-runtime UI edit tracking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_touch_ledger.py"
+run_suite "suggest AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_suggest_ai.py"
+run_suite "prompt hook AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prompt_hook_ai.py"
+run_suite "model resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_models.py"
+run_suite "manna serve tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_serve.py"
+run_suite "install spec coherence" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_install_specs.py"
+run_suite "antigravity hook install tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_hooks_install.py"
+run_suite "opencode hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_opencode_hooks.py"
+run_suite "generated discovery index tests" bash "$SCRIPT_DIR/tests/test_index_generation.sh"
+run_suite "zpc global read-surface tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_global.py"
+run_suite "zpc position ledger tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_position.py"
+run_suite "zpc auto-counsel tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_counsel_auto.py"
+run_suite "zpc epistemics tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_epistemics.py"
+run_suite "brief estate engine tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_brief.py"
+run_suite "zpc delivery tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_delivery.py"
+run_suite "zpc memory bounds tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_memory_bounds.py"
+run_suite "zpc re-litigation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_relitigate.py"
+run_suite "zpc preference slice tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_preferences.py"
+run_suite "zpc trigger gate and delivery tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_triggers.py"
+run_suite "zpc v2 leases, sensors, curator and archival tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_v2.py"
+run_suite "zpc v2 cut 1.5 curator approval and calibration tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_cut15.py"
+run_suite "zpc v2 zero-startup dump and no-stop-nag tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_no_startup_or_stop_nag.py"
+run_suite "zpc store-only init tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_init_store_only.py"
+run_suite "zpc store walk bounds tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_store_walk.py"
+run_suite "hook store resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hook_store_resolution.py"
+run_suite "session-start read tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_start_reads.py"
+run_suite "now stamp hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_now_stamp.py"
+run_suite "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
+run_suite "prose lint, turn-watermark ledger, and stop-gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prose_lint_hook.py"
+run_suite "record age rendering tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_record_ages.py"
+run_suite "context retrieve authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_context_retrieve_authority.py"
+run_suite "api template tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_api_templates.py"
+run_suite "supabase management tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_supabase_management.py"
+run_suite "credential tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_creds.py"
+run_suite "notion tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_notion.py"
+run_suite "bash runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bash_runtime.py"
+run_suite "dispatch tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_dispatch.py"
+run_suite "auth tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth.py"
+run_suite "auth interactive tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_interactive.py"
+run_suite "auth live-browser tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_live_browser.py"
+run_suite "auth adapter tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_adapters.py"
+run_suite "auth provider refresh tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_provider_refresh.py"
+run_suite "auth email challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_email_challenge.py"
+run_suite "auth phone challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_phone_challenge.py"
+run_suite "auth passkey tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_passkey.py"
+run_suite "auth probe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_probe.py"
+run_suite "auth advance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_advance.py"
+run_suite "email tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email.py"
+run_suite "email graph and coverage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email_graph.py"
+run_suite "sms tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sms.py"
 macos_test_python="$(find_macos_test_python || true)"
 if [[ -n "$macos_test_python" ]]; then
     macos_test_bin="$(dirname "$macos_test_python")"
-    check_cmd "live runtime tests" env PATH="$macos_test_bin:$PATH" "$macos_test_python" "$SCRIPT_DIR/tests/test_live.py"
+    run_suite "live runtime tests" env PATH="$macos_test_bin:$PATH" "$macos_test_python" "$SCRIPT_DIR/tests/test_live.py"
 else
-    check_cmd "live runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_live.py"
+    run_suite "live runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_live.py"
 fi
-check_cmd "appleevents tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_appleevents.py"
-check_cmd "spec tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_spec.py"
-check_cmd "resend tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_resend.py"
-check_cmd "render tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_render.py"
-check_cmd "psql tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_psql.py"
-check_cmd "vector tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_vector.py"
-check_output "vector --help" "today" "$AGENT_DO" vector --help
-check_cmd "gh tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_gh.py"
-check_cmd "coderabbit tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coderabbit.py"
-check_cmd "ci triage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ci_triage.py"
-check_cmd "git guardrail tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_git_guardrails.py"
-check_cmd "git managed integration tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_git_integration.py"
-check_cmd "worktree binding tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_worktree_binding.py"
-check_cmd "worktree relocation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_worktree_relocation.py"
-check_cmd "bootstrap linked worktree tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bootstrap_worktree.py"
-check_cmd "hardware tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hardware.py"
-check_cmd "meetings tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_meetings.py"
-check_cmd "harness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_harness.py"
-check_cmd "quantity authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantities.py"
-# Contract drift executes each registered tool's real help surface. Build the
-# release binary selected by the Manna wrapper first so the result cannot
-# depend on a stale or missing per-worktree artifact.
-check_cmd "manna release binary is current" cargo build --quiet --release --manifest-path "$SCRIPT_DIR/tools/agent-manna/Cargo.toml"
-check_cmd "manna dispatch and reap lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_dispatch.py"
-check_cmd "manna estate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_estate.py"
-check_cmd "manna reconcile liveness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_reconcile_liveness.py"
-check_cmd "manna reconcile track gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_reconcile_track_gate.py"
-check_cmd "manna steward catalog tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_steward.py"
-check_cmd "sessionend coord retirement tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sessionend_coord_retirement.py"
-check_cmd "contracts gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_gate.py"
-check_cmd "contracts drift tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_drift.py"
-check_cmd "contracts audit tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_audit.py"
-check_cmd "bounds gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bounds_gate.py"
-check_cmd "routing contracts tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_routing_contracts.py"
-check_cmd "contracts drift channel empty" "$AGENT_DO" harness contracts drift
-check_cmd "bounds drift clean against the authority" "$AGENT_DO" harness bounds drift
-check_output "contracts validate gates bounds too" "Bounds:" "$AGENT_DO" harness contracts validate
-check_cmd "tools reference doc in sync" "$SCRIPT_DIR/bin/gen-tools-doc" --check
-check_cmd "health probe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_health_probes.py"
-check_cmd "hook outcome telemetry tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hook_outcome_telemetry.py"
-check_cmd "global hook nonblocking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_global_hooks_nonblocking.py"
-check_cmd "nudge smarts tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_nudge_smarts.py"
-check_cmd "notify tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_notify.py"
-check_cmd "slack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_slack.py"
-check_cmd "coord tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord.py"
-check_cmd "coord v2 tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_v2.py"
-check_cmd "Manna Teams protocol tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_teams.py"
-check_cmd "coord anchor tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_anchor.py"
-check_cmd "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_identity.py"
-check_cmd "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
-check_cmd "launch identity preflight tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_launch_identity.py"
-check_cmd "antigravity lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_lifecycle.py"
-check_cmd "obsidian tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_obsidian.py"
-check_cmd "browser import tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browser_import.py"
-check_cmd "browse daemon isolation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_daemon_isolation.py"
-check_cmd "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_session_defaults.py"
-check_cmd "tool regression tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tool_regressions.py"
+run_suite "appleevents tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_appleevents.py"
+run_suite "spec tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_spec.py"
+run_suite "resend tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_resend.py"
+run_suite "render tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_render.py"
+run_suite "psql tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_psql.py"
+run_suite "vector tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_vector.py"
+run_suite "gh tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_gh.py"
+run_suite "coderabbit tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coderabbit.py"
+run_suite "ci triage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ci_triage.py"
+run_suite "git guardrail tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_git_guardrails.py"
+run_suite "git managed integration tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_git_integration.py"
+run_suite "worktree binding tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_worktree_binding.py"
+run_suite "worktree relocation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_worktree_relocation.py"
+run_suite "bootstrap linked worktree tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bootstrap_worktree.py"
+run_suite "hardware tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hardware.py"
+run_suite "meetings tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_meetings.py"
+run_suite "harness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_harness.py"
+run_suite "quantity authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantities.py"
+run_suite "manna dispatch and reap lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_dispatch.py"
+run_suite "manna estate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_estate.py"
+run_suite "manna reconcile liveness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_reconcile_liveness.py"
+run_suite "manna reconcile track gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_reconcile_track_gate.py"
+run_suite "manna steward catalog tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_steward.py"
+run_suite "sessionend coord retirement tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sessionend_coord_retirement.py"
+run_suite "contracts gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_gate.py"
+run_suite "contracts drift tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_drift.py"
+run_suite "contracts audit tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_contracts_audit.py"
+run_suite "bounds gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bounds_gate.py"
+run_suite "routing contracts tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_routing_contracts.py"
+run_suite "contracts drift channel empty" "$AGENT_DO" harness contracts drift
+run_suite "bounds drift clean against the authority" "$AGENT_DO" harness bounds drift
+run_suite "tools reference doc in sync" "$SCRIPT_DIR/bin/gen-tools-doc" --check
+run_suite "health probe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_health_probes.py"
+run_suite "hook outcome telemetry tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hook_outcome_telemetry.py"
+run_suite "global hook nonblocking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_global_hooks_nonblocking.py"
+run_suite "nudge smarts tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_nudge_smarts.py"
+run_suite "notify tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_notify.py"
+run_suite "slack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_slack.py"
+run_suite "coord tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord.py"
+run_suite "coord v2 tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_v2.py"
+run_suite "Manna Teams protocol tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_teams.py"
+run_suite "coord anchor tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_anchor.py"
+run_suite "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_identity.py"
+run_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
+run_suite "launch identity preflight tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_launch_identity.py"
+run_suite "antigravity lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_lifecycle.py"
+run_suite "obsidian tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_obsidian.py"
+run_suite "browser import tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browser_import.py"
+run_suite "browse daemon isolation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_daemon_isolation.py"
+run_suite "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_session_defaults.py"
+run_suite "tool regression tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tool_regressions.py"
 if [[ -f "$SCRIPT_DIR/tests/test_tools_first_principles.py" ]]; then
-    check_cmd "first-principles tool hardening tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tools_first_principles.py"
+    run_suite "first-principles tool hardening tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tools_first_principles.py"
 fi
-check_cmd "manna unit tests" cargo test --quiet --manifest-path "$SCRIPT_DIR/tools/agent-manna/Cargo.toml"
-check_cmd "manna integration tests" bash "$SCRIPT_DIR/tools/agent-manna/test/integration.sh"
+run_suite "manna unit tests" cargo test --quiet --manifest-path "$SCRIPT_DIR/tools/agent-manna/Cargo.toml"
+run_suite "manna integration tests" bash "$SCRIPT_DIR/tools/agent-manna/test/integration.sh"
+
+wait_all_suites
+
+if (( SHARD_INDEX == 1 )); then
 
 # lib/snapshot.sh: AGENT_DO_SNAPSHOT_COMPACT=1 produces single-line JSON.
 snapshot_compact_output=$(
@@ -418,7 +570,8 @@ check_cmd "bootstrap created project-local .zpc" test -d "$BOOTSTRAP_PROJECT/.zp
 check_cmd "bootstrap created project-local .manna workflow" test -f "$BOOTSTRAP_PROJECT/.manna/workflow.yaml"
 check_cmd "bootstrap created federation identity" test -f "$BOOTSTRAP_PROJECT/.manna/federation.yaml"
 check_cmd "bootstrap created tracked handoff root" test -f "$BOOTSTRAP_PROJECT/.handoff/README.md"
+fi
 
 echo
-echo "Results: $PASS passed, $FAIL failed"
+echo "Results (shard $SHARD_INDEX/$SHARD_TOTAL): $PASS passed, $FAIL failed"
 [[ $FAIL -eq 0 ]] || exit 1

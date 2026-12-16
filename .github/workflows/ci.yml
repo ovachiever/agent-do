@@ -33,7 +33,7 @@ jobs:
           import sys
           from pathlib import Path
 
-          skip_dirs = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
+          skip_dirs = {".git", ".dev", ".venv", "venv", "node_modules", "target", "__pycache__"}
           targets: set[Path] = set()
           for path in Path(".").rglob("*.py"):
               if any(part in skip_dirs for part in path.parts):
@@ -67,44 +67,65 @@ jobs:
           exit $fails
 
   test-suite:
-    name: Full test suite (macOS)
+    name: Full test suite (macOS ${{ matrix.shard }})
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+          cache: "pip"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
-      - name: Install GNU Bash 4.4+ (runner ships 3.2)
+          node-version: "22"
+      - name: Install GNU Bash 4.4+, libpq, and tmux
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          brew list bash >/dev/null 2>&1 || brew install bash
+          missing=()
+          for pkg in bash libpq tmux; do
+            brew list "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            brew install "${missing[@]}"
+          fi
           # Shadow ONLY bash — prepending all of brew bin would shadow
           # setup-python's python3 and lose its installed packages.
           mkdir -p "$HOME/.cibin"
           ln -sf "$(brew --prefix)/bin/bash" "$HOME/.cibin/bash"
           echo "$HOME/.cibin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix libpq)/bin" >> "$GITHUB_PATH"
           "$HOME/.cibin/bash" --version | head -1
       - name: Install Python dependencies
         run: python3 -m pip install -r requirements.txt
-      - name: Install PostgreSQL client (psql tests need the binary, no server)
-        run: |
-          brew list libpq >/dev/null 2>&1 || brew install libpq
-          echo "$(brew --prefix libpq)/bin" >> "$GITHUB_PATH"
-      - name: Install tmux (agent-tui and manna dispatch tests use tmux)
-        run: brew list tmux >/dev/null 2>&1 || brew install tmux
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/agent-manna -> target"
       - name: Build agent-manna (drift and integration suites check the release binary)
         run: cd tools/agent-manna && cargo build --release
-      - name: Install browser tool deps + headless shell (isolation & design tests open real pages)
+      - name: Resolve Playwright browser version
+        id: pw
         run: |
           (cd tools/agent-unbrowse && npm ci --omit=dev)
+          (cd tools/agent-browse && npm ci --omit=dev)
+          PW_VERSION=$(node -p "require('./tools/agent-browse/node_modules/playwright-core/package.json').version")
+          echo "version=$PW_VERSION" >> "$GITHUB_OUTPUT"
+      - name: Cache Playwright browsers
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ms-playwright
+          key: playwright-macos-${{ runner.arch }}-${{ steps.pw.outputs.version }}
+      - name: Install Playwright Chromium & headless shell
+        if: steps.pw-cache.outputs.cache-hit != 'true'
+        run: |
           cd tools/agent-browse
-          npm ci --omit=dev
-          # playwright-core resolves browsers from the ms-playwright cache; install
-          # the headless shell at the exact revision the installed library expects.
-          PW_VERSION=$(node -p "require('./node_modules/playwright-core/package.json').version")
-          npx -y "playwright@$PW_VERSION" install chromium chromium-headless-shell
-      - name: Run test suite
-        run: ./test.sh
+          npx -y "playwright@${{ steps.pw.outputs.version }}" install chromium chromium-headless-shell
+      - name: Run test suite shard ${{ matrix.shard }}
+        run: ./test.sh --shard "${{ matrix.shard }}" --jobs 3

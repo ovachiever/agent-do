@@ -54,9 +54,14 @@ class Fixture:
         self.git("commit", "-qm", "fixture base")
 
     def close(self):
-        for process in self.anchors.values():
-            process.stdin.close()
-            process.wait(timeout=5)
+        for process, _start in self.anchors.values():
+            try:
+                if process.stdin and not process.stdin.closed:
+                    process.stdin.close()
+                process.wait(timeout=3)
+            except Exception:
+                process.kill()
+                process.wait()
         self.temp.cleanup()
 
     @staticmethod
@@ -68,9 +73,16 @@ class Fixture:
 
     def env(self, actor, extra=None):
         if actor not in self.anchors:
-            self.anchors[actor] = subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        anchor = self.anchors[actor]
-        start = subprocess.check_output(["ps", "-p", str(anchor.pid), "-o", "lstart="], text=True).strip()
+            proc = subprocess.Popen(
+                ["/bin/cat"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            start = subprocess.check_output(["ps", "-p", str(proc.pid), "-o", "lstart="], text=True).strip()
+            self.anchors[actor] = (proc, start)
+        anchor, start = self.anchors[actor]
         return {"PATH": os.environ["PATH"], "HOME": str(self.base / "home"), "AGENT_DO_HOME": str(self.base / "home/.agent-do"),
             "MANNA_SESSION_ID": actor, "MANNA_SESSION_TOKEN": self.token(actor),
             "AGENT_DO_COORD_PID": str(anchor.pid), "AGENT_DO_COORD_PID_START": start,

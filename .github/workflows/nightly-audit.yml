@@ -23,7 +23,7 @@ jobs:
           python-version: "3.11"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
       - name: Install GNU Bash 4.4+ (runner ships 3.2)
         run: |
           brew list bash >/dev/null 2>&1 || brew install bash
@@ -37,7 +37,7 @@ jobs:
           import py_compile
           from pathlib import Path
 
-          skip_dirs = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
+          skip_dirs = {".git", ".dev", ".venv", "venv", "node_modules", "target", "__pycache__"}
           for path in sorted(Path(".").rglob("*.py")):
               if any(part in skip_dirs for part in path.parts) or not path.is_file():
                   continue

@@ -96,6 +96,7 @@ class Owner:
         hook_pairing: bool = False,
         token: str | None = None,
         coord_session: str | None = None,
+        mint_coord_session: bool = False,
     ) -> None:
         self.anchor = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         atexit.register(self.kill)
@@ -112,7 +113,10 @@ class Owner:
             assert name is not None
             env["MANNA_SESSION_ID"] = name
             env["MANNA_SESSION_TOKEN"] = token or (f"{name}-token-" + "x" * 40)
-            env["AGENT_DO_COORD_SESSION"] = coord_session or name
+            if mint_coord_session:
+                env.pop("AGENT_DO_COORD_SESSION", None)
+            else:
+                env["AGENT_DO_COORD_SESSION"] = coord_session or name
         env["AGENT_DO_COORD_PID"] = str(self.anchor.pid)
         env["AGENT_DO_COORD_PID_START"] = fx.lstart(self.anchor.pid)
         self.env = env
@@ -282,7 +286,7 @@ def ambiguous_variant(estate: fx.Estate, other: fx.Session, base: dict[str, str]
     label = "pinned label worn by a second shell under another token"
     owner = Owner(base, name="owner-shared")
     item, row = claim_land(estate, owner, label, "shared")
-    impostor = Owner(base, name="owner-shared", token="impostor-secret-" + "y" * 40, coord_session="impostor-shell")
+    impostor = Owner(base, name="owner-shared", token="impostor-secret-" + "y" * 40, mint_coord_session=True)
     touched = fx.coord_json(["touch"], cwd=estate.primary, env=impostor.env)
     worn = touched.get("manna") or {}
     require(
