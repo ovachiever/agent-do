@@ -1,112 +1,12 @@
-<p align="center"><img src="assets/agent-do-logo.png" alt="agent-do" width="360"></p>
+<p align="center"><img src="assets/agent-do-logo.png" alt="agent-do" width="340"></p>
 
-`agent-do` is a command-line runtime and tool suite for fleets of AI coding agents. It puts 103 tools behind one dispatcher, `agent-do <tool> <command>`, alongside the coordination primitives multi-agent engineering requires: a work board with cryptographically authenticated claims (`manna`), an OS-verified session and file-ownership broker (`coord`), a sensor-driven project knowledge store (`zpc`), a curated external documentation index (`context`), and lifecycle hooks for five agent runtimes. Install it once on a workstation or build host, and every agent session operates through the same shell contract.
+<h3 align="center">The execution, coordination, and quality runtime for AI coding fleets.</h3>
 
-## Why it exists
+`agent-do` turns individual AI coding sessions into a coordinated engineering system. One install puts **103 production tools** (`973` commands) behind a single CLI, injects secrets directly from the OS keychain without exposing them to prompts or shell logs, prevents parallel agents from overwriting each other's files, and enforces automated frontend design and prose quality gates across **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, and **OpenCode 2.x**.
 
-A single coding agent inside a repository is capable: it reads source files, edits code, runs test suites, and inspects diffs. Two failure modes appear as soon as a team runs multiple sessions across real infrastructure.
+---
 
-First, every session starts cold. Even with instruction files in the repository, concurrent agents improvise incompatible workflows: two sessions start the same task, one overwrites files another is actively building, and neither can tell whether a peer session is alive or crashed an hour ago. Asking agents to be careful in prompt text does not hold across ten parallel terminals.
-
-Second, the moment an agent reaches outside local files (to inspect a web application, check a database schema, verify DNS propagation, triage CI, or call a cloud API), it has no uniform contract. Left alone, it improvises brittle `curl` calls, ad hoc Playwright scripts, hardcoded token limits, or secrets pasted into shell commands.
-
-`agent-do` replaces improvisation with executable contracts. Every agent interacts with tools, peers, credentials, and work orders through one CLI surface:
-
-```bash
-agent-do <tool> <command> [args...]
-```
-
-Behind that entrypoint sit **103 tools** and **973 declared commands**, backed by machine-readable safety contracts, OS-keychain credential injection, liveness-verified coordination, and hooks for **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, and **OpenCode 2.x**.
-
-## The tools on the bench
-
-Every tool in `registry.yaml` follows a five-beat execution model: **Connect, Snapshot, Interact, Verify, Save**. Every command verb maps to those beats and declares explicit behavioral attributes so orchestrators know what a command can touch before running it.
-
-### Snapshot: state as structured data
-
-Text-native agents need structured state with addressable handles rather than opaque pixels. `browse snapshot -i` renders a live DOM into numbered interactive elements (`@e1`, `@e2`, ...) ready for deterministic clicks and fills. `db snapshot` and `psql snapshot` emit relational schemas as JSON. `macos` exposes the desktop accessibility tree. Every read surface supports `--json`.
-
-### Interact: machine-readable safety surface
-
-`agent-do harness contracts surface --json` classifies the entire command surface from `registry.yaml`:
-
-- **550** read-only verbs (`snapshot` / `verify` beats only; safe to parallelize)
-- **570** write verbs (`connect` / `interact` / `save` beats)
-- **62** destructive verbs (irreversible state deletion; gated under natural-language routing unless explicitly authorized)
-- **32** sensitive verbs (emit or persist secret material)
-- **11** passthrough verbs (arbitrary-code or query escape hatches)
-
-Three automated gates keep `registry.yaml` honest in `./test.sh` and CI:
-1. `harness contracts validate` enforces 100% contract coverage across all 103 tools, concurrency consistency (`16` `read`, `17` `write`, `70` `mixed`), and declared provenance (`bounds:`) for output caps.
-2. `harness contracts drift` diffs every tool's declared `commands` against its live `--help` output and fails the build on any unimplemented promise.
-3. `harness contracts audit` executes safe read-only verbs inside an isolated scratch directory to verify they return structured output without stray mutations or hangs.
-
-### Verify: check mutations against live state
-
-Verification is built into tool workflows rather than left to caller discipline. `browse wait --stable` blocks until network and DOM layout settle. `namecheap` and `resend` read DNS records back from the provider after every write. `git commit` scans staged diffs for secret-shaped tokens and blocks accidental leaks before creating a commit.
-
-Frontend engineering uses the same closed-loop verification through `agent-do design`, a stateless four-verb invariant engine (`init`, `asset`, `canvas`, `audit`) anchored on a root `DESIGN.md` specification:
-- `design init` compiles and lints perceptual OKLCH tokens, typography scales, and WCAG contrast rules into CSS custom properties and Tailwind `@theme` blocks, or deals mode-aware orthogonal design archetypes across live `/proto-1..3` routes using monorepo and route-topology context (`--mode`, `--brief`; `--lock` prunes losing prototype routes once a direction is chosen).
-- `design asset` generates token-bound layered SVGs, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY photography.
-- `design canvas` mounts a Shadow-DOM live canvas HUD over Chrome DevTools Protocol (defaulting to `Interact` passthrough so forms and navigation work natively) with React 18/19 V3 SourceMap resolution, Next.js frame filtering, context-aware token controls, and intentional `Alt+Drag` / `Alt+Click` gestures; with `--watch` it live-edits the resolved source file from each surgical note, token tweak, or sibling reorder via the `code` model role (atomic writes for Next.js and Vite Fast Refresh, in-browser `Undo`, or `--passive` for log-only capture).
-- `design audit` runs sub-100ms offline AST template-cliche checks (`--fast`) or 63 rendered DOM line-box physics, quality, and template-cliche checks across 375/768/1440 viewports joined with per-route parallel spatial vision critique, writing turn receipts verified by runtime Stop gates.
-
-Written prose gets the same treatment through `agent-do deai`, an offline linter with measured ceilings. `--register auto` routes each file to a pack: code-repository docs to `default` (technical terms stay legal), PDFs, Office files, memos, and standalone notes to `briefing` (literal nouns stay legal, corporate filler does not), and essays, drafts, and readings to `all`. It reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` through `pdftotext`, anchors each finding to a page, slide, or paragraph, and states how many cuts a statistical finding needs to pass. Attributed quotes are masked, and every waiver must carry a visible reason. A per-session turn watermark lets the prose Stop gate check exactly the documents a turn wrote, including ones a shell command or generator script produced.
-
-### Credentials (`creds`)
-
-Tools declare required and optional secrets in `registry.yaml`. Secrets live in OS-level secure storage (macOS Keychain, Linux Secret Service or `0600` local store fallback, Windows Credential Manager). At dispatch time, `agent-do` resolves only the credentials declared by the target tool and injects them into the child process environment, keeping keys out of shell profiles, command arguments, logs, and commits.
-
-`OPENAI_API_KEY` carries explicit-read protection uniformly across macOS, Linux, and Windows. Routine tool dispatch, status checks, and intent routing inspect credential metadata without reading or unlocking the secret value. Only an explicit `agent-do creds get OPENAI_API_KEY --reveal` or `agent-do creds export OPENAI_API_KEY` (or `AGENT_DO_ALLOW_OPENAI_KEY=1`) reads the key, and bulk `--tool` exports refuse tools listing it.
-
-### Visible-desktop safety (`+live`)
-
-Commands that drive the visible desktop, control a headed user browser, or send messages under a human account require an explicit `+live(scope=...,app=...,ttl=...)` modifier on the command line. Without an active grant, live- actuation verbs fail closed.
-
-## Who is in the building (`coord`)
-
-When several agents work in one repository at once, `coord` maintains shared presence, path ownership, and inter-agent interrupts under common-Git coordination storage (`.git/coord` across linked worktrees).
-
-Presence is verified against the operating system kernel (`kill -0` plus exact process start-time matching), preventing recycled PIDs or reused `tmux` panes from impersonating finished sessions. Agents declare a role (`builder`, `auditor`, `researcher`, `overseer`), structured focus, target branch, and owned paths. Overlapping builders trigger immediate contention interrupts on both sessions naming the remedy: split file ownership first, or isolate in a git worktree when build artifacts collide. Agents exchange review artifacts and scoped approvals as durable file-pointer drops (`drp-*`) with explicit delivery, acknowledgment, resolution, and host-adapter wakeup (`coord-wake/1`) states.
-
-<p align="center"><a href="assets/manna-serve-coord.png"><img src="assets/manna-serve-coord.png" alt="Coordination view: liveness-verified sessions, active focus and path claims, and worker inspection" width="900"></a></p>
-
-## The work board (`manna`)
-
-`manna` is the structured issue tracker and work-order engine stored in `.manna/` alongside paired `.handoff/` work orders:
-
-- **Private vs. public repository tracking:** On private repositories (`git_tracked: true`), `.manna/` and `.handoff/` are git-tracked so board history and sealed work orders travel with the codebase, enforced by `manna lint` and `manna reconcile`. On public repositories (`git_tracked: false`, auto-detected via repository visibility or `.gitignore` by `agent-do bootstrap` and `manna init --git-tracked auto`), `.manna/` and `.handoff/` operate locally on disk while remaining cleanly gitignored so internal ticket state and drift reports never enter public commits.
-- **Strict three-kind grammar:** Every entry is a **track** (a multi-item program), an **item** (claimable engineering work), or a **dream** (a parked idea that `manna claim` refuses with exit code `2` until the board operator converts it).
-- **Authenticated claims and sealed work orders:** Claims store an HMAC proof derived from the host runtime's verified session identity under a machine-local key (`~/.agent-do/`), never trusting display names. Every claimable item pairs bidirectionally with a content-hashed `.handoff/` work order ordered by `.manna/handoff-order.yaml`; `claim` fails closed if the pair or content seal is broken.
-- **Steward planning and native worker dispatch:** `manna plan` computes fail-closed parallel execution waves from dependency edges, touch-path footprints, and declarative model-tier routing (`staffing.yaml`). `manna dispatch` launches isolated `tmux` workers from ready sealed items, and `manna reap` cleans up completed workers once commits are merged and worktrees are clean.
-- **Receipt-gated closure and drift reconciliation:** Commits advancing an item carry a `Manna: mn-xxxxxx` trailer. `manna done` verifies landed commit receipts (or Managed Integration coordinator acceptance on managed items) and atomically unblocks dependents. `manna reconcile` audits the board against git history and live `coord` liveness to surface landed-but-open items, dead-session claims, blocker desync, and orphan handoffs.
-
-## Sensor-driven memory and reference docs (`zpc`, `context`)
-
-`zpc` (`.zpc/`) and `context` (`~/.agent-do/context/`) separate experiential engineering rulings from external documentation:
-
-- **ZPC v2 zero-startup-dump architecture:** Sessions start with zero bytes of bulk memory dumped into context, and turn-end hooks never nag workers to write diary entries. Instead, `zpc` operates on **leased, code-anchored sensor tripwires** (`--when prompt:...|command:...|path:...`). Right before a matching prompt, shell command, or file edit, `zpc` verifies that the tripwire's lease is active and its `code_anchor` still matches disk, then injects only that targeted warning. Architectural verdicts are recorded as `positions` carrying an explicit falsifier (`retract` appends evidence-backed tombstones, and evidence-free flips are refused and routed to a clean-context `zpc counsel` pass). An offline daily curator mines recurring cross-session friction as operator-reviewed proposals.
-- **External reference library (`context`):** Fetches, caches, version-checks, and indexes external docs (`llms.txt`, HTML sites, Markdown URLs, GitHub repositories) into a local SQLite FTS5 store with trust-tier ranking and token-budgeted retrieval (`context retrieve` / `context budget`).
-
-## Lifecycle hooks across five runtimes
-
-`install.sh` ships native hook integrations for **five** agent harnesses so tool routing, identity binding, coordination, tripwires, and UI/prose quality gates run automatically without prompt reminders:
-
-- **Claude Code:** **16** hook scripts across **26** event registrations (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd`).
-- **Codex:** **12** hook wrappers wired into `~/.codex/hooks.json` covering session start, prompt routing, timestamping, coordination doorbells, `PreToolUse` command checks, ZPC sensor triggers, UI touch-ledger tracking, design checks, design Stop gating, prose linting, the prose Stop gate, and pulse telemetry.
-- **Cursor:** **10** active hook registrations (`9` installed files in `~/.cursor/hooks/`: `3` self-contained protocol adapters, `cursor_compat.py`, and `5` wrappers for the UI touch ledger, design check, design Stop gate, prose lint, and prose Stop gate).
-- **Antigravity CLI (`agy`):** **1** lifecycle hook wrapper (`agent-do-antigravity-hook.py`) registered across **5** events (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), binding the signed `agy` process to its root conversation while preserving parent identity across subagent calls.
-- **OpenCode 2.x:** **1** TypeScript plugin (`agent-do.ts`) paired with `agent-do-opencode-hook.py` and the shared `lib/hook_runner.py` engine, executing session start, prompt routing, environment sanitization, `PreToolUse`, UI/prose `PostToolUse` ledgers, `Stop` gates, and session retirement across OpenCode 2.0+ sessions.
-
-Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` guards raw command equivalents and quantity literals; and `Stop` gates (`coord-doorbell`, `design-stop-gate` backed by the per-session `touch_ledger`, and `prose-stop-gate` backed by the per-session prose turn ledger) hold turn completion only when an agent has unacknowledged action drops, unaudited UI edits in a `DESIGN.md` project, or documents from this turn that still carry `deai` findings. The prose gate releases after at most two blocks, and repeats a block only while hits keep falling. Any shell-capable agent can also invoke `agent-do` directly without hooks.
-
-## Local web console (`manna serve`)
-
-`manna serve` runs a loopback-only HTTP + Server-Sent Events console (with `Host` and `Origin` checks against DNS rebinding, persisted on an auto-selected free local port). It renders every registered board on the machine from the same `manna state --json` model CLI clients consume: wave plans, issue inspector and receipts, one-click reconciliation actions, and live `coord` session health and path claims.
-
-<p align="center"><a href="assets/manna-serve-board.png"><img src="assets/manna-serve-board.png" alt="Manna console: work board, wave status, selected work order summary, and verification receipts" width="900"></a></p>
-
-## Install
+## Quickstart
 
 ```bash
 git clone https://github.com/ovachiever/agent-do.git
@@ -114,26 +14,218 @@ cd agent-do
 ./install.sh --yes --register-hooks
 ```
 
-Requirements:
-- **GNU Bash 4.4+** (macOS ships Bash 3.2; install modern Bash first with `brew install bash`)
-- **Python 3.10+** (`install.sh` automatically provisions `$REPO_DIR/.venv` and records `~/.agent-do/python-path`, avoiding PEP 668 system-Python conflicts on macOS Homebrew and Ubuntu 24.04+)
-- **Node.js 18+** (builds `agent-browse` / `agent-unbrowse` and installs Playwright headless Chromium)
-- **Rust stable toolchain** (builds the native `manna-core` binary)
+Once installed, every agent (and human) on the machine uses one uniform command contract:
 
-Interactive `./install.sh` prompts before building optional runtimes or merging hook registrations into `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`, and OpenCode's `plugins/agent-do.ts` (and prints the merge snippet for `~/.cursor/hooks.json`). Run `./test.sh` to execute the full validation suite, including contract validation, `--help` drift checks, bounds provenance, Rust unit/integration suites, and Python tool tests.
+```bash
+# Browser automation, API capture, databases, GitHub, and cloud infrastructure
+agent-do browse open https://localhost:3000 && agent-do browse snapshot -i
+agent-do psql snapshot --profile staging --json
+agent-do gh inbox --json
+agent-do cloudflare dns list example.com
 
-## Internal model routing (`models`)
+# Multi-agent work orders, parallel wave planning, and file-collision prevention
+agent-do manna plan
+agent-do manna dispatch --ready
+agent-do coord peers --active-only
+agent-do manna serve --open
 
-`models.yaml` centralizes `agent-do`'s own internal LLM calls across **8** capability roles (`fast`, `steward_intake`, `steward_board`, `vision`, `code`, `deep`, `corpus_audit`, `media`) and **4** providers (`anthropic`, `openai`, `openrouter`, `google`), with ordered fallback chains ending in generally available public models so fresh installations work out of the box with any configured provider key. Slow roles declare a per-request `timeout` (`vision` 150s, `code` 90s); every other role uses the 30s client default unless a caller passes an explicit timeout. Explicit user model selections outside `agent-do` internals are never overridden.
+# Live-editing frontend design system and rendered 3-viewport UI audit
+agent-do design init --explore 3
+agent-do design canvas http://localhost:3000 --watch
+agent-do design audit http://localhost:3000 --json
+
+# Offline anti-AI prose linter across Markdown, HTML, PDF, Word, and PowerPoint
+agent-do deai lint quarterly-briefing.pdf --register auto
+
+# Tool discovery (deterministic or natural-language)
+agent-do suggest "check DKIM and SPF records for our mail domain"
+agent-do find playwright
+```
+
+---
+
+## Why Teams Run `agent-do`
+
+| What breaks with raw coding agents | What `agent-do` replaces it with |
+| :--- | :--- |
+| **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **103 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
+| **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
+| **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
+| **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live browser HUD that edits `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
+| **AI filler in docs and reports:** Agents ship em-dash chains, stock buzzwords, and repetitive phrasing across Markdown and exported PDF or Office decks. | **Turn-end prose gate (`deai`):** 345 statistical and structural rules across `.md`, `.html`, `.pdf`, `.docx`, `.pptx`, `.odt`, and `.rtf`, blocking turn completion until documents pass. |
+| **Context bloat from memory dumps:** Injecting thousands of tokens of old lessons at session start wastes context and gets ignored mid-turn. | **Zero-dump sensor tripwires (`zpc`):** Zero bytes injected at startup; leased, code-anchored warnings fire right before a matching command, file path, or prompt. |
+
+---
+
+## Five Core Subsystems
+
+### 1. Multi-Agent Work Board & Live Coordination (`manna` + `coord`)
+
+Running five or ten agents against one repository requires separating *what work exists* (`manna`) from *who is touching which files right now* (`coord`).
+
+[![Manna web console: active waves, work order inspector, and verification receipts](assets/manna-serve-board.png)](assets/manna-serve-board.png)
+
+- **Structured work board (`manna`):** Stored in `.manna/` with paired `.handoff/` work orders. Every entry is a **track** (multi-item program), an **item** (claimable work order), or a **dream** (parked idea that `manna claim` refuses with exit code `2` until the operator promotes it).
+- **Automatic private vs. public repo mode:** On private repositories (`git_tracked: true`), `.manna/` and `.handoff/` travel with git history. On public repositories (`git_tracked: false`, auto-detected by `agent-do bootstrap` and `manna init --git-tracked auto`), both directories stay local on disk and gitignored so internal ticket history never leaks into public commits.
+- **Cryptographic session ownership & native dispatch:** Claims bind to an HMAC proof of the host runtime's verified session identity rather than a spoofable display name. `manna plan` computes parallel execution waves from dependency edges and file footprints; `manna dispatch` launches isolated `tmux` workers (recording Lead-to-worker spawn parentage so worker questions route straight back to the spawning Lead); `manna done` verifies landed `Manna: mn-xxxxxx` commit receipts and unblocks dependents atomically; and `manna reap` cleans up finished worktrees.
+- **Kernel-verified live coordination (`coord`):** Stored in common-Git `.git/coord` across linked worktrees. `coord` verifies session liveness against the OS kernel (`kill -0` plus exact process start time, defeating recycled PIDs and reused `tmux` panes). Agents declare roles (`builder`, `auditor`, `researcher`, `overseer`) and owned paths; overlapping builders receive immediate contention interrupts, and review artifacts or approvals move via durable file-pointer drops (`drp-*`) with host wakeup support (`coord-wake/1`).
+- **Loopback web cockpit (`manna serve`):** Local HTTP + Server-Sent Events console rendering every board on the machine, live wave progress, reconciliation actions, and real-time `coord` session health.
+
+[![Coordination console: kernel-verified agent sessions, path ownership, and active focus](assets/manna-serve-coord.png)](assets/manna-serve-coord.png)
+
+---
+
+### 2. Live-Editing Frontend Design Engine (`agent-do design`)
+
+`agent-do design` replaces prompt-to-CSS guesswork with four stateless commands (`init`, `asset`, `canvas`, `audit`) backed by a root `DESIGN.md` specification:
+
+```bash
+# 1. Deal 3 orthogonal material archetypes across /proto-1..3, or compile locked DESIGN.md tokens
+agent-do design init --explore 3 --mode operate --brief "Calm plant operations console"
+agent-do design init --lock 2
+
+# 2. Generate token-bound layered SVGs, RGBA parallax depth plates, or credited CC0/CC-BY photos
+agent-do design asset svg "isometric cold-storage dock" --pure-vector
+agent-do design asset layers "morning warehouse loading bay" --plates 4
+agent-do design asset photo "industrial steel architecture"
+
+# 3. Open the live browser HUD: click, scrub tokens, reorder siblings, or send notes to hot-patch source files
+agent-do design canvas http://localhost:3000 --watch
+
+# 4. Run <100ms static checks (--fast) or 375/768/1440 rendered DOM physics + spatial vision audit
+agent-do design audit http://localhost:3000 --json
+```
+
+- **`design init`:** Compiles and lints CSS Color 4 OKLCH palettes, WCAG contrast ratios, fluid typography, and DTCG `{token.path}` references into `.design/tokens.css` and Tailwind v4 `@theme` blocks. During exploration (`--explore 3`), it inspects monorepo manifests and route topology to deal orthogonal directions from 50 human material archetypes paired with 21 layout macrostructures; `--lock` promotes the winner and prunes unselected prototype routes cleanly.
+- **`design asset`:** Produces editable `<svg>` vector groups bound to `var(--color-*)` and `var(--font-*)` tokens, pixel-registered RGBA foreground/midground/background depth plates (verifying `>= 99.9%` opaque Layer-0 background inpainting for zero-JS CSS scroll/pointer parallax), and `>= 1600px` Wikimedia Commons CC0/CC-BY photography with generated attribution components.
+- **`design canvas`:** Injects a closed Shadow-DOM HUD (`<agent-do-canvas>`) over Chrome DevTools Protocol with zero npm dependencies and strict-CSP immunity. Starts in `Interact` passthrough mode so text inputs and navigation work natively; resolves clicks to exact `file.tsx:line:col` locations via an in-browser Base64-VLQ V3 SourceMap decoder (with Next.js bundler frame filtering and `tsconfig.json` `@/*` primitive lookup); and under `--watch` **live-edits your real source files on disk** from surgical notes, context-aware token controls, `Alt+Drag` spacing scrubs, and drag reorders so Next.js or Vite Fast Refresh updates the browser in seconds (complete with a live `LIVE -> Editing... -> Saved` status pill and 1-click `Undo`).
+- **`design audit`:** Runs sub-100ms AST token and template-cliche checks (`--fast`) on every file save, then runs a 3-pass headless browser audit across `375x812`, `768x1024`, and `1440x900` (`+ 320px` overflow walk) combining unanchored multimodal spatial vision critique with **63** rendered DOM physics, contrast, orphan-wrap, and template-cliche rules. Runtime `Stop` hooks hold turn completion whenever touched UI files lack a clean audit receipt.
+
+---
+
+### 3. Automatic Anti-AI Prose Gate (`agent-do deai`)
+
+`agent-do deai` catches AI writing tells across engineering docs, executive memos, long-form drafts, and exported PDF or Office files without rewriting text behind the author's back:
+
+- **Context-aware registers (`--register auto`):** Automatically routes repository docs (`README.md`, `docs/`, `CHANGELOG.md`) to `default` (where technical nouns stay legal), standalone deliverables and Office/PDF files to `briefing` (where literal nouns like `engine`, `threshold`, and `architecture` stay legal while corporate buzzwords, rhetorical triads, and statistical word-bank overuse are flagged), and long-form writing (`drafts/`, `essays/`, `books/`) to `all` (`345` rules across `5` packs).
+- **Zero-pip PDF & Office extraction:** Reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` using only the Python standard library and `.pdf` via `pdftotext`, anchoring findings to exact pages, slides, or paragraphs (`page 4:line 12`, `slide 3:line 2`, `p14`) alongside exact Poisson `cuts_needed` targets.
+- **Quotes, visible waivers & 5-runtime `Stop` gate:** Masks attributed `<!-- deai-quote: ... -->` blocks and honors auditable `<!-- deai-allow: ... -->` waivers that state a reason. A per-session turn-watermark ledger (`lib/prose_turn_ledger.py`) tracks every document created or modified during a turn (including files generated by shell scripts or PDF builders) and blocks turn exit across all five supported agent runtimes until findings are resolved (releasing cleanly after at most two bounces if hits stop decreasing).
+
+---
+
+### 4. Zero-Dump Project Memory & Reference Docs (`zpc` + `context`)
+
+`agent-do` separates project-specific engineering lessons (`zpc`) from external library documentation (`context`):
+
+- **Sensor-driven tripwires (`zpc`):** Sessions start with **0 bytes** of bulk memory injected into the prompt, and agents are never nagged to write end-of-turn diaries. Instead, `zpc` stores leased, code-anchored tripwires (`--when prompt:...|command:...|path:...`) that verify their on-disk `code_anchor` and fire right before an agent runs a matching command or edits a sensitive file. Architectural decisions live as `positions` carrying explicit falsifiers; flipping a position without new evidence is refused and routed to a clean-room `zpc counsel` review.
+- **Local FTS5 documentation library (`context`):** Fetches, caches, version-checks, and indexes external `llms.txt` files, documentation sites, Markdown URLs, and GitHub repositories into `~/.agent-do/context/` (SQLite FTS5 with BM25 + trust-tier ranking and token-budgeted `context retrieve`).
+
+---
+
+### 5. Machine-Verified Tool Contracts, Keychain Secrets & `+live` Safety
+
+Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapping each verb to five execution beats (**Connect -> Snapshot -> Interact -> Verify -> Save**) and seven behavioral attributes (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`, `own_state`).
+
+- **Quantified safety surface (`harness contracts surface --json`):** Across `103` tools and `973` declared commands, `550` verbs are read-only (safe for parallel fan-out), `570` perform writes, `62` are marked `destructive` (gated in natural-language mode unless authorized), `32` are `sensitive`, and `11` are `passthrough`.
+- **Four continuous CI gates (`./test.sh`):**
+  1. `harness contracts validate --strict`: Enforces 100% contract coverage (`103/103`, zero warnings), concurrency alignment (`16` `read`, `17` `write`, `70` `mixed`), and output-cap provenance (`bounds:`).
+  2. `harness contracts drift`: Diffs every tool's declared commands against its live `--help` output so undocumented or unimplemented promises fail CI.
+  3. `harness contracts audit`: Probes read-only verbs in an isolated sandbox to verify valid `--json` output and zero stray writes.
+  4. `harness bounds drift`: Verifies that declared output and token limits match published model/API ceilings in `models.yaml`.
+- **Scoped secret injection (`creds`):** Tools receive only the credentials they declare in `registry.yaml`. `OPENAI_API_KEY` carries explicit-read protection across all supported OS stores (macOS, Linux, Windows): routine dispatch, health probes, and routing check metadata without reading the key; only an explicit `agent-do creds get OPENAI_API_KEY --reveal` (or `AGENT_DO_ALLOW_OPENAI_KEY=1`) reveals the secret.
+- **Visible-desktop gating (`+live`):** Verbs that move the user's mouse, drive a visible desktop app, or send messages under a personal account fail closed unless invoked with a time-bounded grant such as `agent-do +live(scope=desktop,app=Slack,ttl=10m) ...`.
+
+---
+
+## All 103 Bundled Tools by Domain
+
+Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.md)**.
+
+| Domain | Tools |
+| :--- | :--- |
+| **Multi-Agent Core & Governance** (`12`) | `manna`, `coord`, `zpc`, `context`, `brief`, `harness`, `models`, `spec`, `swarm`, `agent`, `sessions`, `learn` |
+| **Browser, Web & API Capture** (`4`) | `browse` (headless/headed Playwright + `@ref` snapshots + SSO login), `unbrowse` (traffic-to-skill capture), `api`, `auth` (encrypted SSO/TOTP/passkey/mailbox auth orchestrator) |
+| **Frontend Design & Prose Quality** (`3`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (345-rule prose/PDF/Office linter), `figma` |
+| **Git, GitHub, Reviews & CI** (`5`) | `git` (secret-scanned commits, worktrees, Managed Integration), `gh` (inbox, PRs, threads, checks, merge), `ci` (failure triage), `coderabbit`, `linear` |
+| **Cloud, Hosting, DNS & Observability** (`12`) | `cloudflare`, `vercel`, `render`, `supabase`, `gcp`, `cloud`, `docker`, `k8s`, `vm`, `namecheap`, `dns`, `ssh` |
+| **Monitoring, Logs & Incident Response** (`5`) | `sentry`, `betterstack`, `cronitor`, `logs`, `metrics` |
+| **Identity & Enterprise Access** (`2`) | `clerk` (55 commands), `okta` (34 commands) |
+| **Databases, Analytics & Notebooks** (`8`) | `psql`, `db` (PostgreSQL, MySQL, SQLite, MSSQL), `excel`, `sheets`, `jupyter`, `colab`, `repl`, `eval` |
+| **Desktop, Mobile, TUI & Visual Perception** (`11`) | `macos`, `appleevents`, `ios`, `android`, `screen`, `vision`, `ocr`, `tui`, `ide`, `clipboard`, `tail` |
+| **Messaging, Meetings, Email & Knowledge** (`16`) | `slack`, `discord`, `teams`, `email`, `resend`, `sms`, `meetings`, `zoom`, `meet`, `calendar`, `obsidian` (FTS5 + embeddings + JSON Canvas 1.0), `notion`, `substack`, `vector`, `memory`, `prompt` |
+| **Media, Documents, Hardware & Security** (`25`) | `pdf`, `pdf2md`, `latex`, `image`, `video`, `audio`, `voice`, `transcribe`, `handbrake`, `3d`, `cad`, `hardware`, `serial`, `bluetooth`, `usb`, `printer`, `midi`, `homekit`, `lab`, `network`, `wireshark`, `burp`, `ghidra`, `debug`, `creds` |
+
+---
+
+## Native Hooks Across Five Agent Runtimes
+
+`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and UI/prose `Stop` gates fire automatically without prompt reminders:
+
+| Runtime | Installed Hook Surface | Lifecycle Coverage |
+| :--- | :--- | :--- |
+| **Claude Code** | `16` hook scripts across `26` registrations in `~/.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd` |
+| **Codex** | `12` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (UI & prose ledgers), `Stop` (doorbell, design, prose gates + pulse) |
+| **Cursor** | `10` active hook registrations (`9` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design & prose gates) |
+| **Antigravity CLI (`agy`)** | `1` kernel-bound adapter (`~/.gemini/config/hooks.json`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` (preserves root conversation identity across subagents) |
+| **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, UI/prose `PostToolUse` ledgers, `Stop` gates, retirement |
+
+Any shell-capable agent or CI runner can also call `agent-do` directly with zero hooks installed.
+
+---
+
+## Internal Model Routing (`models.yaml`)
+
+`agent-do` centralizes its own internal model calls (natural-language intent routing, `suggest` reranking, Manna Steward planning, ZPC offline curation, Nano Banana media generation, spatial vision audits, and live `design canvas` source patching) in [models.yaml](models.yaml):
+
+- **8 capability roles across 4 providers** (`anthropic`, `openai`, `openrouter`, `google`): `fast`, `steward_intake`, `steward_board`, `vision` (`150s` timeout), `code` (`90s` timeout), `deep`, `corpus_audit`, and `media` (`300s` timeout).
+- **Out-of-the-box public fallbacks:** Every role chain ends in generally available public models (`claude-opus-4-6`, `claude-haiku-4-5-20251001`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-image`, `gpt-4.1`), so fresh installations work immediately with any single provider key.
+- **Health & drift checks:** `agent-do models list`, `agent-do models resolve <role>`, and `agent-do models doctor` inspect live provider catalogs without retiring preview endpoints when probed with standard keys. User model choices in external coding clients are never overridden.
+
+---
+
+## Installation & Verification
+
+### Requirements
+
+- **GNU Bash 4.4+** (macOS ships Bash 3.2; run `brew install bash` first)
+- **Python 3.10+** (`install.sh` automatically creates `$REPO_DIR/.venv` and records `~/.agent-do/python-path`, avoiding PEP 668 system-Python conflicts on macOS Homebrew and Ubuntu 24.04+)
+- **Node.js 18+** (builds `agent-browse` and `agent-unbrowse` and installs Playwright headless Chromium)
+- **Rust stable toolchain** (builds native `manna-core`)
+
+### Installer Flags
+
+```bash
+./install.sh                           # Interactive install; auto-detects installed agent runtimes
+./install.sh --yes --register-hooks    # Non-interactive full build + hook registration
+./install.sh --print-only              # Build and install wrappers without editing hook config files
+./install.sh --codex / --no-codex      # Force or skip Codex hooks
+./install.sh --cursor / --no-cursor    # Force or skip Cursor hooks
+./install.sh --antigravity-only        # Install/register only the Antigravity CLI hook
+./install.sh --opencode-only           # Install/register only the OpenCode 2.x plugin and adapter
+./install.sh --uninstall               # Cleanly remove symlink, wrappers, and owned hook entries
+```
+
+### Running the Test Suite
+
+```bash
+./test.sh                                      # Full gate: smoke, contracts, drift, bounds, Rust, and Python suites
+cd tools/agent-browse && npm test              # Browser daemon & CDP protocol tests (Vitest)
+cd tools/agent-manna && cargo test             # Manna Rust unit tests (404 tests)
+bash tools/agent-manna/test/integration.sh     # Manna + Coord end-to-end integration suite (784 assertions)
+bash tools/agent-context/test/integration.sh   # Context FTS5 integration tests
+```
+
+---
 
 ## Documentation
 
-- System architecture and routing flow: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Hook installation and runtime contracts: [docs/INTEGRATION.md](docs/INTEGRATION.md)
-- Session and launcher identity specification: [docs/LAUNCH-IDENTITY.md](docs/LAUNCH-IDENTITY.md)
-- ZPC v2 sensor-tripwire architecture: [docs/ZPC-V2.md](docs/ZPC-V2.md)
-- Generated 103-tool catalog and contract safety surface: [docs/TOOLS.md](docs/TOOLS.md)
-- Contribution guide and gate checklist: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Security policy and secret-handling boundaries: [SECURITY.md](SECURITY.md)
+- **[ARCHITECTURE.md](ARCHITECTURE.md)**: Dispatcher routing flow, contract/bounds enforcement math, Manna state machine, and runtime adapters
+- **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 103 tools, command verbs, and safety classifications
+- **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: Hook wiring, coordination doorbell protocol, and turn-end `Stop` gates across all five runtimes
+- **[docs/LAUNCH-IDENTITY.md](docs/LAUNCH-IDENTITY.md)**: Host-anchored session identity and launcher environment-clearing contract
+- **[docs/ZPC-V2.md](docs/ZPC-V2.md)**: Sensor-tripwire memory design and offline curation workflow
+- **[CONTRIBUTING.md](CONTRIBUTING.md)**: Taxonomy gate, contract/bounds checklist, and parallel lane conventions
+- **[SECURITY.md](SECURITY.md)**: Vulnerability disclosure policy and credential isolation boundaries
+- **[CHANGELOG.md](CHANGELOG.md)**: Release history
 
 Licensed under the [MIT License](LICENSE).
