@@ -26,7 +26,7 @@ cd agent-do
 ./install.sh --yes --register-hooks
 ```
 
-On macOS, pair `agent-do` with **[Holy Ghostty](https://github.com/ovachiever/holy-ghostty)** (`Holy-Ghostty.dmg`): one native Ghostty window for all your Claude Code / Codex / Antigravity / OpenCode sessions, built to kill tab explosion and make every next move obvious ([see how they pair below](#companion-macos-workspace-holy-ghostty)).
+On macOS, pair `agent-do` with **[Holy Ghostty](https://github.com/ovachiever/holy-ghostty)**: one native Ghostty window for all your Claude Code / Codex / Antigravity / OpenCode sessions, built to kill tab explosion and make every next move obvious ([see how they pair below](#companion-macos-workspace-holy-ghostty)).
 
 Once installed, every agent (and human) on the machine uses one uniform command contract:
 
@@ -156,7 +156,7 @@ Once you run twenty to sixty AI sessions across repositories and machines, the b
 3. **Clickable `mn-xxxxxx` IDs & one-click `Claim & build` in the terminal:** `Command-click` any Manna ticket ID in terminal output to jump straight into its board card (`Command-B`), view its AI summary and `coord` activity, and launch a worker pre-wired to its sealed handoff.
 4. **Multi-Mac conversation memory, Reboot Restore, and live quota bars:** Search thousands of indexed sessions and subagent trees across seven coding tools and every connected Mac (`Command-L`, press `r` to resume), recover your entire session roster after a reboot (`Restore`), and watch live Claude / Codex / Gemini usage headroom plus shared-worktree warnings along the bottom strip.
 
-Download `Holy-Ghostty.dmg` at **[github.com/ovachiever/holy-ghostty/releases](https://github.com/ovachiever/holy-ghostty/releases)**.
+Explore the workspace and setup guide at **[github.com/ovachiever/holy-ghostty](https://github.com/ovachiever/holy-ghostty)**.
 
 ---
 
