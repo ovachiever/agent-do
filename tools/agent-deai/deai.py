@@ -316,18 +316,16 @@ def max_passing_count(lam, alpha, ceiling):
     return count
 
 
-def bank_allowance(text, words, measurement, catalog, keep=None):
+def bank_allowance(counts, words, measurement, catalog):
     """Shared allowance plus no-favorites: is the most-repeated member improbable for human prose?
 
     Under human rates every member count is Poisson; the chance that ANY member reaches the observed
     maximum is 1 - prod P(X_i < max). Testing the maximum, not each word, keeps one family-wise test
     however many members the bank holds, and it grows lenient with length the way human repetition does.
-    `keep` drops waived occurrences (by match) before counting.
+    `counts` contains unwaived member hits, summed across documents when pooling.
     """
     basis = catalog["rate_basis_words"]
     alpha = catalog["test"]["alpha"]
-    counts = {m["term"]: sum(1 for hit in matches(m["pattern"], text) if keep is None or keep(hit))
-              for m in measurement["members"]}
     top = max(counts.values())
     used = {t: c for t, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])) if c}
     p_value = repeat_p_value(top, measurement, words, basis) if top else 1.0
@@ -368,8 +366,57 @@ def parse_waivers(raw, catalog):
     return accepted, refused
 
 
-def lint_text(raw, catalog, pack, anchors=None):
-    """Lint prose. `anchors` (one label per line) maps extracted text back into PDF/DOCX/PPTX sources."""
+_SENTENCE_END = re.compile(r"[.!?]+(?:[\"')\]]+)?\s+(?=[A-Z\"'\u2018\u201c0-9])")
+_ABBREVIATION = re.compile(r"\b(?:e\.g|i\.e|vs|cf|etc|Mr|Mrs|Ms|Dr|St|No|Fig)\.$", re.I)
+_BLOCK_MARKER = re.compile(r"^\s*(?:#{1,6}\s+|[-*]\s+|\d+\.\s+|>\s+)")
+
+
+def sentence_windows(raw, masked):
+    """Offset-preserving sentence spans with context confined to a prose block."""
+    blocks = []
+    start = end = None
+    for line in re.finditer(r"[^\n]+(?:\n|$)|\n", raw):
+        visible = masked[line.start():line.end()].replace("\0", " ")
+        marker = _BLOCK_MARKER.match(line[0])
+        heading = bool(re.match(r"^\s*#{1,6}\s+", line[0]))
+        if not visible.strip() or marker:
+            if start is not None:
+                blocks.append((start, end))
+                start = None
+        if not visible.strip():
+            continue
+        if start is None:
+            start = line.start()
+        end = line.end()
+        if heading:
+            blocks.append((start, end))
+            start = None
+    if start is not None:
+        blocks.append((start, end))
+
+    spans = []
+    for start, end in blocks:
+        sentences = []
+        cursor = start
+        marker = _BLOCK_MARKER.match(raw[start:end])
+        search_start = start + marker.end() if marker else start
+        for boundary in _SENTENCE_END.finditer(raw, search_start, end):
+            punctuation_end = boundary.start() + len(boundary[0].rstrip())
+            if _ABBREVIATION.search(raw, cursor, punctuation_end):
+                continue
+            sentences.append((cursor, boundary.end()))
+            cursor = boundary.end()
+        if cursor < end:
+            sentences.append((cursor, end))
+        normalized = [" ".join(raw[a:b].split()) for a, b in sentences]
+        for index, (a, b) in enumerate(sentences):
+            spans.append((a, b, normalized[index],
+                          " ".join(normalized[max(0, index - 1):index + 2])))
+    return spans
+
+
+def collect_text(raw, catalog, pack, anchors=None):
+    """Collect unwaived hits before applying document or pool statistics."""
     text = mask_nonprose(raw)
     words = len(WORD_RE.findall(text))
     line_starts = [0] + [m.end() for m in re.finditer("\n", raw)]
@@ -380,8 +427,8 @@ def lint_text(raw, catalog, pack, anchors=None):
     for waiver in waivers:
         for line_no in waiver["lines"]:
             line_waived.setdefault(waiver["rule"], set()).add(line_no)
-    basis = catalog["rate_basis_words"]
-    alpha = catalog["test"]["alpha"]
+    sentences = sentence_windows(raw, text)
+    sentence_starts = [span[0] for span in sentences]
 
     def line_of(offset):
         return bisect_right(line_starts, offset)
@@ -411,31 +458,24 @@ def lint_text(raw, catalog, pack, anchors=None):
         finding = {"rule": rule["id"], "tier": rule["tier"], "label": rule["label"],
                    "count": len(hits), "evidence": rule["evidence"]}
         if rule["tier"] != 1:
-            ceiling = pack["ceilings"][rule["id"]]
-            measurement = catalog["measurements"][ceiling["measurement"]]
-            effective = max(ceiling["per_10k"], basis / measurement["words"])
-            lam = effective * words / basis
-            p = poisson_tail(len(hits), lam)
-            bank = bank_allowance(text, words, measurement, catalog, keep) if "members" in measurement else None
-            if p >= alpha and not (bank and bank["repeat_p_value"] < alpha):
-                continue
-            finding.update(ceiling=ceiling, effective_ceiling_per_10k=effective,
-                           baseline_words=measurement["words"], p_value=p,
-                           rate_per_10k=len(hits) * basis / max(words, 1))
-            max_hits = max_passing_count(lam, alpha, len(hits))
-            finding["max_passing_hits"] = max_hits
-            finding["cuts_needed"] = len(hits) - max_hits if p < alpha else 0
-            if bank:
-                bank["over_allowance"] = p < alpha
-                bank["allowance"] = lam
-                finding["bank"] = bank
+            measurement = catalog["measurements"][pack["ceilings"][rule["id"]]["measurement"]]
+            if "members" in measurement:
+                finding["member_counts"] = {
+                    member["term"]: sum(1 for hit in matches(member["pattern"], text) if keep(hit))
+                    for member in measurement["members"]}
         finding["occurrences"] = []
         for hit in hits:
             line = line_of(hit.start())
             column = hit.start() - line_starts[line - 1] + 1
             anchor = anchors[line - 1] if anchors and line <= len(anchors) else f"{line}:{column}"
+            # Some construction patterns consume leading blank lines; source locations
+            # retain that span, while context belongs to its first visible character.
+            context_offset = hit.start() + len(hit[0]) - len(hit[0].lstrip())
+            index = bisect_right(sentence_starts, context_offset) - 1
+            sentence, context = sentences[index][2:] if index >= 0 else ("", "")
             finding["occurrences"].append({"line": line, "column": column, "anchor": anchor,
-                                           "text": raw[hit.start():hit.end()]})
+                                           "text": raw[hit.start():hit.end()],
+                                           "sentence": sentence, "context": context})
         findings.append(finding)
     receipts = [{"rule": w["rule"], "line": w["line"], "reason": w["reason"], "scope": w["scope"],
                  "waived_occurrences": waived_counts.get(w["rule"], 0)} for w in waivers]
@@ -446,23 +486,90 @@ def lint_text(raw, catalog, pack, anchors=None):
     return result
 
 
+def evaluate_findings(documents, catalog, pack, pooled=False):
+    """Apply one statistical decision per rule, retaining each file's own locations."""
+    words = sum(document["words"] for document in documents)
+    basis, alpha = catalog["rate_basis_words"], catalog["test"]["alpha"]
+    by_rule = {}
+    for document in documents:
+        for finding in document["findings"]:
+            by_rule.setdefault(finding["rule"], []).append((document, finding))
+        document["findings"] = []
+    summary = []
+    for rule_hits in by_rule.values():
+        first = rule_hits[0][1]
+        count = sum(finding["count"] for _, finding in rule_hits)
+        stats = {}
+        if first["tier"] != 1:
+            ceiling = pack["ceilings"][first["rule"]]
+            measurement = catalog["measurements"][ceiling["measurement"]]
+            effective = max(ceiling["per_10k"], basis / measurement["words"])
+            lam = effective * words / basis
+            p = poisson_tail(count, lam)
+            bank = None
+            if "members" in measurement:
+                counts = {m["term"]: sum(f["member_counts"][m["term"]] for _, f in rule_hits)
+                          for m in measurement["members"]}
+                bank = bank_allowance(counts, words, measurement, catalog)
+            if p >= alpha and not (bank and bank["repeat_p_value"] < alpha):
+                continue
+            max_hits = max_passing_count(lam, alpha, count)
+            stats.update(ceiling=ceiling, effective_ceiling_per_10k=effective,
+                         baseline_words=measurement["words"], p_value=p,
+                         rate_per_10k=count * basis / max(words, 1),
+                         max_passing_hits=max_hits, cuts_needed=count - max_hits if p < alpha else 0)
+            if bank:
+                bank.update(over_allowance=p < alpha, allowance=lam)
+                stats["bank"] = bank
+            if pooled:
+                stats.update(pooled=True, pool_words=words, pool_count=count)
+        summary.append({key: first[key] for key in ("rule", "tier", "label", "evidence")}
+                       | {"count": count, **stats})
+        for document, finding in rule_hits:
+            finding.pop("member_counts", None)
+            document["findings"].append({**finding, **stats})
+    for document in documents:
+        document["clean"] = not document["findings"]
+    return summary
+
+
+def lint_text(raw, catalog, pack, anchors=None):
+    """Lint prose; optional per-line anchors identify extracted document locations."""
+    result = collect_text(raw, catalog, pack, anchors)
+    evaluate_findings([result], catalog, pack)
+    return result
+
+
 def read_inputs(paths):
     require(paths.count("-") <= 1, "stdin may be read only once")
     # Decode raw bytes so the receipt is the file's hash, including CRLFs.
     return [(name, sys.stdin.read() if name == "-" else Path(name).read_bytes().decode("utf-8")) for name in paths]
 
 
-def lint_paths(paths, register, catalog, packs):
+def lint_paths(paths, register, catalog, packs, pool=False):
     """Lint every input (text, Markdown, HTML, RTF, PDF, DOCX, PPTX, ODT) under a register or `auto`."""
     require(paths.count("-") <= 1, "stdin may be read only once")
     results = []
     for name in paths:
         document = extract.load_document(name)
         resolved = detect_register(name, document.text) if register == AUTO else canonical_register(register)
-        lint = lint_text(document.text, catalog, packs[resolved], document.anchors)
+        lint = collect_text(document.text, catalog, packs[resolved], document.anchors)
         results.append({"path": name, "format": document.format, "sha256": document.sha256,
                         "resolved_register": resolved, **lint})
-    return results
+    groups = {}
+    for index, result in enumerate(results):
+        key = result["resolved_register"] if pool else index
+        groups.setdefault(key, []).append(result)
+    pools = []
+    for group in groups.values():
+        resolved = group[0]["resolved_register"]
+        pooled = pool and len(group) > 1
+        summary = evaluate_findings(group, catalog, packs[resolved], pooled=pooled)
+        if pooled:
+            pools.append({"register": resolved, "files": [r["path"] for r in group],
+                          "words": sum(r["words"] for r in group),
+                          "clean": all(r["clean"] for r in group), "findings_summary": summary})
+    return results, pools
 
 
 def measure(inputs, rule_id, pattern, source, catalog):
@@ -490,6 +597,20 @@ class Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
+def print_rate_guidance(finding, alpha):
+    why = []
+    if finding.get("cuts_needed"):
+        count = finding.get("pool_count", finding["count"])
+        why.append(f"{count} uses; cut at least {finding['cuts_needed']} "
+                   f"(at most {finding['max_passing_hits']} pass at this length)")
+    bank = finding.get("bank")
+    if bank and bank["repeat_p_value"] < alpha:
+        cuts = ", ".join(f"{term} -{n}" for term, n in bank.get("repeat_cuts_needed", {}).items())
+        why.append(f"favorite repeated: {', '.join(bank['repeated']) or 'top member'} "
+                   f"x{bank['max_repeat']} (reduce {cuts})")
+    print(f"  TIER{finding['tier']} [{finding['rule']}] {'; '.join(why)}")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = Parser(prog="agent-deai", description="Offline prose-tell lint with measured register packs.",
@@ -499,6 +620,8 @@ def main(argv=None):
     lint = sub.add_parser("lint", help="Lint text, Markdown, HTML, RTF, PDF, DOCX, PPTX, or ODT files (or - for stdin); "
                                         "default register 'all' runs every rule, 'auto' picks one per file")
     lint.add_argument("paths", nargs="+")
+    lint.add_argument("--pool", action="store_true",
+                      help="Evaluate files sharing a resolved register against their combined prose length")
     lint.add_argument("--register", choices=LINT_CHOICES, default="all",
                       help="all (alias voice, essay), briefing, default (alias technical), email, product-answer, or auto")
     packs_parser = sub.add_parser("packs", help="Show rules, ceilings, whitelists, and provenance")
@@ -526,10 +649,12 @@ def main(argv=None):
         code = 0
         payload = {"schema": "deai-result-v1", "tool": "deai", "command": args.command, "success": True}
         if args.command == "lint":
-            results = lint_paths(args.paths, args.register, catalog, packs)
+            results, pools = lint_paths(args.paths, args.register, catalog, packs, pool=args.pool)
             clean = all(result["clean"] for result in results)
             payload.update(register=args.register, clean=clean, files=results, total_files=len(results),
                            total_findings=sum(len(r["findings"]) for r in results))
+            if args.pool and len(results) > 1:
+                payload.update(pooled=True, pools=pools)
             if args.register == AUTO:
                 payload["provenance"] = {r["path"]: packs[r["resolved_register"]]["provenance"] for r in results}
             else:
@@ -549,6 +674,15 @@ def main(argv=None):
             print(f"deai: {len(catalog['rules'])} rules, {len(packs)} packs; measurements and policy valid")
         else:
             alpha = catalog["test"]["alpha"]
+            for pool in payload.get("pools", []):
+                print(f"== Pool ({pool['register']}; {len(pool['files'])} files; {pool['words']} words) ==")
+                if pool["clean"]:
+                    print("  clean: no prose-tell flags across the pool")
+                for finding in pool["findings_summary"]:
+                    if finding["tier"] == 1:
+                        print(f"  TIER1 [{finding['rule']}] {finding['count']} uses; remove every unwaived hit")
+                    else:
+                        print_rate_guidance(finding, alpha)
             for result in payload["files"]:
                 label = (f"auto -> {result['resolved_register']}" if args.register == AUTO
                          else args.register)
@@ -556,20 +690,15 @@ def main(argv=None):
                 if result["clean"]:
                     print("  clean: no prose-tell flags")
                 for finding in result["findings"]:
-                    bank = finding.get("bank")
                     tier = f"TIER{finding['tier']}"
-                    if finding["tier"] != 1:
-                        why = []
-                        if finding.get("cuts_needed"):
-                            why.append(f"{finding['count']} uses; cut at least {finding['cuts_needed']} "
-                                       f"(at most {finding['max_passing_hits']} pass at this length)")
-                        if bank and bank["repeat_p_value"] < alpha:
-                            cuts = ", ".join(f"{term} -{n}" for term, n in bank.get("repeat_cuts_needed", {}).items())
-                            why.append(f"favorite repeated: {', '.join(bank['repeated']) or 'top member'} "
-                                       f"x{bank['max_repeat']} (reduce {cuts})")
-                        print(f"  {tier} [{finding['rule']}] {'; '.join(why)}")
+                    if finding["tier"] != 1 and not finding.get("pooled"):
+                        print_rate_guidance(finding, alpha)
+                    shown_contexts = set()
                     for hit in finding["occurrences"]:
                         print(f"  {tier} {hit['anchor']}: {hit['text']!r} [{finding['rule']}]")
+                        if hit["context"] not in shown_contexts:
+                            print(f"    context: {hit['context']}")
+                            shown_contexts.add(hit["context"])
                 for waiver in result.get("waivers", []):
                     print(f"  WAIVED [{waiver['rule']}] line {waiver['line']} ({waiver['scope']}, "
                           f"{waiver['waived_occurrences']} occurrence(s)): {waiver['reason']}")
@@ -577,6 +706,11 @@ def main(argv=None):
                     print(f"  REFUSED WAIVER [{refused['rule']}] line {refused['line']}: {refused['error']}")
                 for quote in result.get("quotes", []):
                     print(f"  QUOTED line {quote['line']}: attributed to {quote['source']}")
+            if code == 1:
+                print("\nRewrite whole sentences in context: read each 3-sentence window, trim 3-4 item lists "
+                      "down to the 1-2 sharpest nouns, and split overloaded multi-clause sentences into plain "
+                      "standalone subject-verb sentences. Never patch a flagged word or comma in place with "
+                      "filler glue (as well as, alongside, along with, together with, A and B and C).")
         return code
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, re.error) as exc:
         if "--json" in argv:

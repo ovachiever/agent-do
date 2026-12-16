@@ -119,12 +119,35 @@ Shapes, not words. Same Poisson gate, human ceilings measured 2026-09-08:
 | not just/merely X but Y | 1.89 | [MEASURED] Pangram 3x. Humans do this; AI does it 3x more |
 | it's not X, it's Y | 0.81 | [COMPUTED] Reference human corpus uses this at 1.2/10k; flag only over-rate |
 | serves/stands/functions/acts as | 0.18 | [MEASURED] WP copula-avoidance (dodging plain "is") |
-| triad: A, B, and C | 1.98 | [MEASURED] Pangram triads 4x (19/10k AI vs 5/10k human). [COMPUTED] generic sample 47.5/10k |
+| triad: 3+ item comma list | 1.654653195031904 | [COMPUTED] 2026-12-16 paste-cleaned human corpus: 16 hits / 96,697 words; one full match per list, including four or more items |
 | from X to Y sweep | 1.53 | [COMPUTED] generic 19.0/10k |
 | whether X or Y | 1.17 | [COMPUTED] |
 | rhetorical question, instant answer | 1.08 | [MEASURED] WP; Reinhart notes LLMs ask fewer real questions — the fake ones are self-answered |
 | bold-lead bullet (`- **Term**: gloss`) | 0.00 | [MEASURED] Pangram markdown 12x, bold 43x, bullets 9x |
 | summary restatement close ("Ultimately...", "In conclusion...") | — | caught via Tier 1 "in conclusion" + Tier 2 "ultimately"; the shape itself is atlas material |
+
+### Measured conjunction and clause overuse (2026-12-16)
+
+The same 96,697-word paste-cleaned human corpus supplies these exact rates.
+All are statistical editing signals, with the existing per-rule Poisson test.
+
+| Rule | Tier | Human hits | Ceiling /10k |
+|---|---|---|---|
+| `as-well-as` | 2 | 10 | 1.03415824689494 |
+| `alongside` | 2 | 8 | 0.827326597515952 |
+| `along-with` | 2 | 1 | 0.103415824689494 |
+| `together-with` | 2 | 0 | 0.0 (effective floor: 10000 / 96697) |
+| `and-and-chain` | 3 | 20 | 2.06831649378988 |
+| `clause-pileup` | 3 | 60 | 6.204949481369639 |
+
+The chain matches three content words joined by repeated `and`, excluding
+common function words. Clause pileup matches sentence spans with at least 45
+words and three commas. `default` and `product-answer` exempt `alongside` and
+the three syntax rules, including `triad`; the other three conjunction rules
+remain active in every pack. `all`, `briefing`, and `email` enforce all seven.
+Rewrite the whole sentence using its neighboring sentences for context.
+Reduce a list to its strongest nouns or split overloaded clauses into plain
+sentences; substituting filler conjunctions preserves the original problem.
 
 ## What the lexicon cannot catch
 

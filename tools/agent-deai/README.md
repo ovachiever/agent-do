@@ -10,6 +10,7 @@ agent-do deai lint draft.md                           # all pack, every rule
 agent-do deai lint briefing.pdf --register auto       # auto -> briefing (page N:line M anchors)
 agent-do deai lint deck.pptx memo.docx --register briefing --json
 agent-do deai lint README.md --register default --json
+agent-do deai lint chapters/*.md --pool --register all --json
 agent-do deai lint - --register product-answer --json < answer.md
 agent-do deai packs --register briefing --json
 agent-do deai validate
@@ -23,10 +24,33 @@ Python's `zipfile` and `xml.etree.ElementTree` with zero third-party packages.
 Exit codes: **0** clean, **1** prose findings, **2** input or rule-data error.
 `--json` emits `deai-result-v1`, including each file's `sha256`, `format`,
 `resolved_register`, `waivers`, `quotes`, and every occurrence's `line`,
-`column`, `anchor`, and `text`. Tier-2 and Tier-3 rate findings include exact
+`column`, `anchor`, `text`, `sentence`, and `context`. Context contains the
+flagged sentence and its immediate neighbors, with whitespace normalized.
+Paragraphs and Markdown block boundaries keep unrelated passages separate.
+Text output prints each context once per rule and asks for whole-sentence edits.
+Tier-2 and Tier-3 rate findings include exact
 Poisson `max_passing_hits` and `cuts_needed` (plus `bank.repeat_cuts_needed` for
 repeated word-bank favorites). `success` says whether the command ran; `clean`
 says whether lint passed. Errors never report a clean result.
+
+## Manuscript pooling
+
+`lint --pool` combines prose word counts and unwaived hits across files sharing
+the same resolved register. With `--register auto`, different registers stay in
+separate groups. A single file retains ordinary lint behavior. Quotes, code
+masking, and waivers remain local to each document; matches never join across
+file boundaries. Tier-1 hits still flag individually. Rate rules and both
+word-bank tests run once against each group's combined length and counts.
+
+JSON adds `pooled: true` and `pools` for multi-file requests. Each pool records
+its register, file paths, words, clean status, and `findings_summary`. Only
+groups with at least two files appear there. Per-file findings retain local
+`count` and occurrences; pooled rate findings add `pooled`, `pool_words`, and
+`pool_count`. Their `max_passing_hits`, `cuts_needed`, rate, p-value, and bank
+statistics describe the entire pool. Apply that cut budget once across the
+manuscript, not once per chapter. Human output shows pool budgets before file
+locations. Pooling can excuse a concentration in one chapter or expose a
+repeated habit that passes in each short chapter alone.
 
 ## Commit-time guard
 
@@ -197,6 +221,17 @@ the ceiling and members to rebuild the rule pattern. Technical packs (`default`
 and `product-answer`) exempt the bank; `briefing` enforces it.
 
 ## Adding a measured tell
+
+**2026-12-16 construction calibration.** Seven rules use the pinned 96,697-word
+paste-cleaned corpus: `triad` now counts a comma list of three or more items as
+one full-span hit (16 human hits). Four Tier-2 rules measure filler conjunctions:
+`as-well-as` (10), `alongside` (8), `along-with` (1), and `together-with` (0).
+Tier 3 adds `and-and-chain` (20), a three-word conjunction chain excluding common
+function words, and `clause-pileup` (60), a sentence span with at least 45 words
+and three commas. These remain measured rate rules. The zero-count rule uses
+the existing one-hit corpus floor. Technical packs exempt `alongside` and the
+three syntax rules; all other packs enforce all seven. The other three filler
+conjunctions remain active everywhere. The catalog contains 352 rules.
 
 Measure the proposed pattern on a corpus whose provenance you can attest:
 

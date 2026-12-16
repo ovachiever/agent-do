@@ -209,7 +209,7 @@
     },
     "triad": {
       "per_10k": 1.654653195031904,
-      "measurement": "reference-human-clean-2026-12-12:triad"
+      "measurement": "reference-human-clean-2026-12-16:triad"
     },
     "from-to": {
       "per_10k": 1.53,
@@ -342,6 +342,30 @@
     "ai-word-bank": {
       "per_10k": 29.33698054749203,
       "measurement": "google-books-2019:ai-word-bank"
+    },
+    "as-well-as": {
+      "per_10k": 1.03415824689494,
+      "measurement": "reference-human-clean-2026-12-16:as-well-as"
+    },
+    "alongside": {
+      "per_10k": 0.827326597515952,
+      "measurement": "reference-human-clean-2026-12-16:alongside"
+    },
+    "along-with": {
+      "per_10k": 0.103415824689494,
+      "measurement": "reference-human-clean-2026-12-16:along-with"
+    },
+    "together-with": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-16:together-with"
+    },
+    "and-and-chain": {
+      "per_10k": 2.06831649378988,
+      "measurement": "reference-human-clean-2026-12-16:and-and-chain"
+    },
+    "clause-pileup": {
+      "per_10k": 6.204949481369639,
+      "measurement": "reference-human-clean-2026-12-16:clause-pileup"
     }
   },
   "whitelist": [

@@ -39,7 +39,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [262, 66, 18])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [262, 70, 20])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -120,7 +120,9 @@ class DeaiTests(unittest.TestCase):
         text = "---\ntitle: delve\n---\n```python\nrobust = 'tapestry'\n```\nA plain line.\n  delve here.\n"
         result = self.lint(text)
         self.assertEqual(result["words"], 5)
-        self.assertEqual(result["findings"][0]["occurrences"], [{"line": 8, "column": 3, "anchor": "8:3", "text": "delve"}])
+        self.assertEqual(result["findings"][0]["occurrences"], [{
+            "line": 8, "column": 3, "anchor": "8:3", "text": "delve",
+            "sentence": "A plain line. delve here.", "context": "A plain line. delve here."}])
         self.assertEqual(deai.mask_nonprose(text).count("\n"), text.count("\n"))
         self.assertEqual(len(deai.mask_nonprose(text)), len(text))
 
@@ -143,6 +145,244 @@ class DeaiTests(unittest.TestCase):
         result = self.lint("I’m going to show you.")
         finding = next(f for f in result["findings"] if f["rule"] == "tour-guide")
         self.assertEqual(finding["occurrences"][0]["text"], "I’m going to show")
+
+    @staticmethod
+    def prose_of_length(words, prefix=""):
+        used = len(deai.WORD_RE.findall(deai.mask_nonprose(prefix)))
+        assert used <= words
+        return prefix + "\n\n" + "stone " * (words - used)
+
+    def test_measured_construction_receipts_and_register_policy(self):
+        counts = {"triad": 16, "as-well-as": 10, "alongside": 8, "along-with": 1,
+                  "together-with": 0, "and-and-chain": 20, "clause-pileup": 60}
+        for rid, count in counts.items():
+            key = "reference-human-clean-2026-12-16:" + rid
+            measurement = self.catalog["measurements"][key]
+            self.assertEqual(measurement["words"], 96697)
+            self.assertEqual(measurement["counts"], {rid: count})
+            self.assertEqual(measurement["files"], [{
+                "path": "corpus/reference-human-paste-cleaned.txt", "words": 96697, "count": count,
+                "sha256": "102b101189a8cb19bccaf8a3db6fd782c82af7db5ba351e599c329f6d79e05c2"}])
+            for register, pack in self.packs.items():
+                self.assertEqual(pack["ceilings"][rid], {"measurement": key, "per_10k": count * 10000 / 96697})
+                exempt = {r for entry in pack["whitelist"] for r in entry["rules"]}
+                self.assertEqual(rid in exempt, register in ("default", "product-answer") and
+                                 rid in ("alongside", "triad", "and-and-chain", "clause-pileup"))
+
+    def test_triad_matches_whole_lists_once(self):
+        rule = next(r for r in self.catalog["rules"] if r["id"] == "triad")
+        for text in ("alpha, beta, and gamma", "chest, throat, neck, and gut",
+                     "Chest, throat, neck, gut, and feet"):
+            self.assertEqual([m[0] for m in deai.matches(rule["pattern"], text)], [text])
+
+    def test_new_rate_rules_allow_natural_usage_and_flag_overuse(self):
+        samples = {"as-well-as": "as well as", "alongside": "alongside", "along-with": "along with",
+                   "together-with": "together with", "and-and-chain": "chest and throat and neck"}
+        for rid, sample in samples.items():
+            with self.subTest(rule=rid):
+                self.assertNotIn(rid, self.ids(self.prose_of_length(6000, sample + ".")))
+                finding = next(f for f in self.lint(self.prose_of_length(1500, (sample + ". ") * 8))["findings"]
+                               if f["rule"] == rid)
+                self.assertGreater(finding["cuts_needed"], 0)
+                self.assertEqual(finding["count"], 8)
+                self.assertIn(finding["tier"], (2, 3))
+                if rid == "together-with":
+                    self.assertEqual(finding["effective_ceiling_per_10k"], 10000 / 96697)
+        chain = next(r for r in self.catalog["rules"] if r["id"] == "and-and-chain")
+        for text in ("you and chest and throat", "chest and the and throat", "chest and throat and they"):
+            self.assertEqual(deai.matches(chain["pattern"], text), [])
+
+    def test_clause_pileup_rate_and_word_boundary(self):
+        sentence = ", ".join([" ".join(["stone"] * n) for n in (13, 13, 12, 12)]) + "."
+        self.assertNotIn("clause-pileup", self.ids(self.prose_of_length(3000, sentence)))
+        finding = next(f for f in self.lint(self.prose_of_length(1500, (sentence + " ") * 8))["findings"]
+                       if f["rule"] == "clause-pileup")
+        self.assertEqual((finding["tier"], finding["count"], finding["max_passing_hits"], finding["cuts_needed"]),
+                         (3, 8, 3, 5))
+        rule = next(r for r in self.catalog["rules"] if r["id"] == "clause-pileup")
+        for words in (44, 45):
+            text = "stone, stone, stone, " + "stone " * (words - 3) + "."
+            self.assertEqual(len(deai.matches(rule["pattern"], text)), int(words >= 45))
+        self.assertEqual(deai.matches(rule["pattern"], sentence.replace(",", ";")), [])
+
+    def test_sentence_context_respects_paragraphs_and_markdown_blocks(self):
+        text = "Earlier. Before. We delve here. After. Later.\n\nOther paragraph."
+        hit = self.lint(text)["findings"][0]["occurrences"][0]
+        self.assertEqual(hit["sentence"], "We delve here.")
+        self.assertEqual(hit["context"], "Before. We delve here. After.")
+        for marker in ("# ", "- ", "* ", "1. ", "> "):
+            with self.subTest(marker=marker):
+                text = "Previous block.\n" + marker + "We delve here. Next sentence.\n" + marker + "Other block."
+                hit = self.lint(text)["findings"][0]["occurrences"][0]
+                self.assertEqual(hit["context"], marker + "We delve here. Next sentence.")
+        for text, expected in (("We delve here.\n\nOther paragraph.", "We delve here."),
+                               ("Prior.\n\nWe delve here. Next.", "We delve here. Next."),
+                               ("We delve here.\n```\nIgnore this.\n```\nOther block.", "We delve here.")):
+            self.assertEqual(self.lint(text)["findings"][0]["occurrences"][0]["context"], expected)
+        text = "Other paragraph.\n\n- **Inputs**: Plain words.\n- Other item."
+        finding = next(f for f in self.lint(text)["findings"] if f["rule"] == "bold-lead-bullet")
+        self.assertEqual(finding["occurrences"][0]["context"], "- **Inputs**: Plain words.")
+        self.assertEqual(finding["occurrences"][0]["text"], "\n- **Inputs**:")
+
+    def test_sentence_abbreviations_decimals_quotes_and_unbounded_context(self):
+        for abbreviation in ("e.g.", "i.e.", "vs.", "cf.", "etc.", "Mr.", "Mrs.", "Ms.", "Dr.",
+                             "St.", "No.", "Fig.", "v1.2"):
+            text = f"Before. We asked {abbreviation} Smith to delve. After."
+            hit = self.lint(text)["findings"][0]["occurrences"][0]
+            self.assertEqual(hit["sentence"], f"We asked {abbreviation} Smith to delve.")
+            self.assertEqual(hit["context"], text)
+        text = 'Before! "We delve?" After.'
+        self.assertEqual(self.lint(text)["findings"][0]["occurrences"][0]["sentence"], '"We delve?"')
+        long = "Stone " * 1000 + ". We delve. " + "Stone " * 1000 + "."
+        self.assertEqual(self.lint(long)["findings"][0]["occurrences"][0]["context"], long)
+
+    def test_cli_context_deduplicates_and_gives_whole_sentence_guidance(self):
+        result = self.cli("lint", "-", stdin="Before. We delve and delve. After.")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout.count("context: Before. We delve and delve. After."), 1)
+        self.assertIn("Rewrite whole sentences in context:", result.stdout)
+        self.assertIn("Never patch a flagged word or comma in place with filler glue", result.stdout)
+        clean = self.cli("lint", "-", stdin="Plain words.")
+        self.assertNotIn("Rewrite whole sentences", clean.stdout)
+
+    def test_pool_two_way_manuscript_statistics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for sample, chapters, counts, expected_clean, expected_words in (
+                    ("alpha, beta, and gamma. ", 10, [2, 2] + [0] * 8, True, 12000),
+                    ("as well as ", 15, [1] * 15, False, 18000)):
+                paths = []
+                for i, count in enumerate(counts):
+                    path = Path(tmp) / f"chapter-{i}.md"
+                    path.write_text(self.prose_of_length(1200, sample * count))
+                    paths.append(str(path))
+                individual = self.cli("lint", *paths, "--json")
+                self.assertEqual(individual.returncode, int(expected_clean), individual.stderr)
+                pooled = self.cli("lint", *paths, "--pool", "--json")
+                self.assertEqual(pooled.returncode, int(not expected_clean), pooled.stderr + pooled.stdout)
+                payload = json.loads(pooled.stdout)
+                self.assertTrue(payload["pooled"])
+                pool = payload["pools"][0]
+                self.assertEqual((pool["words"], pool["files"], pool["clean"]), (expected_words, paths, expected_clean))
+                if not expected_clean:
+                    summary = pool["findings_summary"][0]
+                    self.assertEqual((summary["rule"], summary["count"], summary["max_passing_hits"], summary["cuts_needed"]),
+                                     ("as-well-as", 15, 4, 11))
+                    for file in payload["files"]:
+                        finding = file["findings"][0]
+                        self.assertEqual((finding["count"], finding["pool_count"], finding["pool_words"], finding["cuts_needed"]),
+                                         (1, 15, 18000, 11))
+                        self.assertTrue(finding["pooled"])
+                        self.assertEqual(finding["occurrences"][0]["line"], 1)
+                    human = self.cli("lint", *paths, "--pool")
+                    self.assertIn(f"== Pool (all; {chapters} files; {expected_words} words) ==", human.stdout)
+                    self.assertEqual(human.stdout.count("cut at least 11"), 1)
+                    self.assertLess(human.stdout.index("cut at least 11"), human.stdout.index(paths[0]))
+
+    def test_pool_register_groups_keep_input_order_and_singletons(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            registers = ("all", "technical", "voice", "email", "default")
+            for index, register in enumerate(registers):
+                path = Path(tmp) / f"file-{index}.md"
+                path.write_text(f"<!-- deai-register: {register} -->\nWe delve here.")
+                paths.append(str(path))
+            results, pools = deai.lint_paths(paths, "auto", self.catalog, self.packs, pool=True)
+            self.assertEqual([r["path"] for r in results], paths)
+            self.assertEqual([p["register"] for p in pools], ["all", "default"])
+            self.assertEqual([p["files"] for p in pools], [[paths[0], paths[2]], [paths[1], paths[4]]])
+            self.assertEqual([p["words"] for p in pools], [6, 6])
+            self.assertTrue(all(not r["clean"] for r in results))
+            self.assertEqual(pools[0]["findings_summary"][0]["count"], 2)
+            singleton = self.cli("lint", paths[0], "--register", "auto", "--json")
+            requested = self.cli("lint", paths[0], "--register", "auto", "--pool", "--json")
+            self.assertEqual(json.loads(singleton.stdout), json.loads(requested.stdout))
+            # Explicit register overrides both directives and pools all input files.
+            _, explicit = deai.lint_paths(paths, "briefing", self.catalog, self.packs, pool=True)
+            self.assertEqual(explicit[0]["files"], paths)
+
+    def test_pool_preserves_file_local_waivers_masking_and_occurrences(self):
+        prefixes = [
+            "<!-- deai-allow-doc as-well-as: source wording retained -->\nas well as " * 3,
+            "<!-- deai-allow as-well-as: source wording retained -->\nas well as\n" + "as well as " * 8,
+            "<!-- deai-quote: Named book -->as well as<!-- /deai-quote -->\n`as well as`\n",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index, prefix in enumerate(prefixes):
+                path = Path(tmp) / f"file-{index}.md"
+                path.write_text(self.prose_of_length(100, prefix))
+                paths.append(str(path))
+            results, pools = deai.lint_paths(paths, "all", self.catalog, self.packs, pool=True)
+            self.assertEqual(pools[0]["words"], 300)
+            self.assertEqual([r["clean"] for r in results], [True, False, True])
+            finding = results[1]["findings"][0]
+            self.assertEqual((finding["rule"], finding["count"], finding["pool_count"]), ("as-well-as", 8, 8))
+            self.assertEqual(results[1]["waivers"][0]["waived_occurrences"], 1)
+            self.assertEqual(len(results[2]["quotes"]), 1)
+            self.assertEqual(finding["occurrences"], self.lint(Path(paths[1]).read_text())["findings"][0]["occurrences"])
+            self.assertTrue(all(o["line"] == 3 and o["anchor"].startswith("3:") for o in finding["occurrences"]))
+            # No cross-file regex matches, even when a phrase would complete at the boundary.
+            Path(paths[0]).write_text("as well")
+            Path(paths[1]).write_text("as")
+            results, pools = deai.lint_paths(paths[:2], "all", self.catalog, self.packs, pool=True)
+            self.assertTrue(pools[0]["clean"])
+
+    def test_pool_word_bank_uses_aggregate_allowance_and_member_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index in range(15):
+                path = Path(tmp) / f"chapter-{index}.md"
+                path.write_text(self.prose_of_length(1200, "quietly"))
+                paths.append(str(path))
+            individual, _ = deai.lint_paths(paths, "all", self.catalog, self.packs)
+            self.assertTrue(all(r["clean"] for r in individual))
+            results, pools = deai.lint_paths(paths, "all", self.catalog, self.packs, pool=True)
+            summary = next(f for f in pools[0]["findings_summary"] if f["rule"] == "ai-word-bank")
+            self.assertEqual(summary["pool_count"], 15)
+            self.assertEqual(summary["bank"]["members_used"], {"quietly": 15})
+            self.assertFalse(summary["bank"]["over_allowance"])
+            self.assertLess(summary["bank"]["repeat_p_value"], .05)
+            for result in results:
+                self.assertEqual(result["findings"][0]["bank"], summary["bank"])
+            # Waived repetitions cannot influence either pooled bank test.
+            for path in paths[:-1]:
+                p = Path(path)
+                p.write_text("<!-- deai-allow-doc ai-word-bank: literal quoted terminology -->\n" + p.read_text())
+            _, pools = deai.lint_paths(paths, "all", self.catalog, self.packs, pool=True)
+            self.assertTrue(pools[0]["clean"])
+            # Exercise the shared allowance as well as the separate repeat test.
+            for path in paths[:2]:
+                Path(path).write_text(self.prose_of_length(100, "quietly " * 10))
+            results, pools = deai.lint_paths(paths[:2], "all", self.catalog, self.packs, pool=True)
+            summary = pools[0]["findings_summary"][0]
+            self.assertEqual(summary["pool_count"], 20)
+            self.assertTrue(summary["bank"]["over_allowance"])
+            self.assertGreater(summary["cuts_needed"], 0)
+            self.assertEqual(summary["bank"]["members_used"], {"quietly": 20})
+            self.assertEqual(summary["bank"], self.lint(self.prose_of_length(200, "quietly " * 20))["findings"][0]["bank"])
+
+    def test_pool_rich_document_locations_and_input_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index in range(2):
+                path = Path(tmp) / f"file-{index}.docx"
+                with zipfile.ZipFile(path, "w") as archive:
+                    archive.writestr("word/document.xml",
+                        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                        '<w:body><w:p><w:r><w:t>Plain words.</w:t></w:r></w:p>'
+                        '<w:p><w:r><w:t>We delve here.</w:t></w:r></w:p></w:body></w:document>')
+                paths.append(str(path))
+            results, pools = deai.lint_paths(paths, "auto", self.catalog, self.packs, pool=True)
+            self.assertEqual(pools[0]["register"], "briefing")
+            for result in results:
+                hit = result["findings"][0]["occurrences"][0]
+                self.assertEqual(hit["anchor"], "p2")
+                self.assertEqual(hit["sentence"], "We delve here.")
+            missing = self.cli("lint", paths[0], str(Path(tmp) / "missing.md"), "--pool", "--json")
+            self.assertEqual(missing.returncode, 2)
+            self.assertFalse(json.loads(missing.stdout)["success"])
+        duplicate_stdin = self.cli("lint", "-", "-", "--pool", "--json", stdin="Plain words.")
+        self.assertEqual(duplicate_stdin.returncode, 2)
 
     def test_empty_prose_and_punctuation_only_policy(self):
         self.assertTrue(self.lint("")["clean"])
