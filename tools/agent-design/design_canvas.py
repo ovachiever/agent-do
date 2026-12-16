@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from base64 import b64decode, b64encode
+from dataclasses import dataclass, field, replace
 from functools import cached_property
 import json
 import os
@@ -547,6 +548,10 @@ def format_human_event(event: dict[str, Any]) -> str:
         state_word = "paused" if payload.get("frozen") else "resumed"
         return f"[animation_freeze] {state_word} ({payload.get('pausedCount', 0)} animations)"
 
+    if kind in ("remove_change", "toggle_change", "reset_changes"):
+        target_id = payload.get("changeId") or payload.get("mode") or "all"
+        return f"[{kind}] {target_id}"
+
     if kind == "page_prompt":
         return (
             f"[page_prompt] {payload.get('pathname') or ''} "
@@ -595,6 +600,33 @@ class UndoFrame(list[FileState]):
 
 
 @dataclass
+class ChangeFileSnapshot:
+    """Per-file `(base -> result)` transition for one non-linear Canvas change entry."""
+
+    path: Path
+    base_bytes: bytes | None
+    result_bytes: bytes | None
+    mode: int
+
+
+@dataclass
+class ChangeEntry:
+    """One cherry-pickable, toggleable edit in the live Canvas transactional history."""
+
+    id: str
+    kind: str
+    intent: str
+    summary: str
+    files: list[str]
+    payload: dict[str, Any]
+    snapshots: list[ChangeFileSnapshot]
+    model: str | None = None
+    turn_id: str | None = None
+    enabled: bool = True
+    rebased: bool = False
+
+
+@dataclass
 class LiveEditSession:
     """State for live source edits during `design canvas --watch`."""
 
@@ -604,6 +636,10 @@ class LiveEditSession:
     design_path: str | None = None
     undo_stack: list[UndoFrame] = field(default_factory=list)
     page_history: list[dict[str, Any]] = field(default_factory=list)
+    baseline: dict[Path, tuple[bytes | None, int]] = field(default_factory=dict)
+    changes: list[ChangeEntry] = field(default_factory=list)
+    next_change_seq: int = 1
+    history_path: Path | None = None
     patcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     browser_eval: Callable[[str], Any] | None = None
     browser_screenshot: Callable[[], dict[str, Any] | None] | None = None
@@ -1149,6 +1185,10 @@ def _is_edit_packet(payload: dict[str, Any]) -> bool:
     if kind == "layout_reorder":
         od = payload.get("orderDiff")
         return isinstance(od, dict) and od.get("fromIndex") != od.get("toIndex")
+    if kind in ("remove_change", "toggle_change", "reset_changes"):
+        target_id = payload.get("changeId") or payload.get("mode") or "all"
+        return f"[{kind}] {target_id}"
+
     if kind == "page_prompt":
         return bool(_page_prompt_text(payload))
     return False
@@ -1174,12 +1214,15 @@ def _merge_token_diffs(first: list[Any], later: list[Any]) -> list[dict[str, Any
     return [merged[p] for p in order]
 
 
+CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "toggle_change", "reset_changes"})
+
+
 def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Reduce one drain batch to the packets that act on source, oldest first.
 
     Rapid `token_tweak` packets on the same (sourceFile, elementPath) merge into one
     whose `tokenDiff` keeps the first `from` and the latest values per property.
-    `undo_edit` and `page_prompt` packets are barriers: tweaks never merge across them.
+    History control and `page_prompt` packets are barriers: tweaks never merge across them.
     """
     out: list[dict[str, Any]] = []
     open_tweaks: dict[tuple[Any, Any], int] = {}
@@ -1187,7 +1230,7 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
         if not isinstance(payload, dict):
             continue
         kind = payload.get("kind")
-        if kind == "undo_edit":
+        if kind in CHANGE_HISTORY_KINDS:
             out.append(payload)
             open_tweaks.clear()
             continue
@@ -1429,25 +1472,307 @@ def _files_label(rels: list[str]) -> str:
     return rels[0] if len(rels) == 1 else f"{len(rels)} files"
 
 
+def _change_intent_label(payload: dict[str, Any]) -> str:
+    kind = str(payload.get("kind") or "")
+    if kind == "page_prompt":
+        return _page_prompt_text(payload)
+    if kind == "token_tweak":
+        parts = [
+            f"{d.get('property')}: {d.get('to')}"
+            for d in (payload.get("tokenDiff") or [])
+            if isinstance(d, dict) and d.get("property")
+        ]
+        comp = str(payload.get("reactComponents") or "").strip().split()[-1:]
+        prefix = f"{comp[0]} " if comp else ""
+        return prefix + (", ".join(parts) if parts else "token adjustment")
+    if kind == "layout_reorder":
+        od = payload.get("orderDiff") or {}
+        return f"Reorder {od.get('movedElement') or 'item'} ({od.get('fromIndex')} -> {od.get('toIndex')})"
+    note = str(payload.get("comment") or "").strip()
+    comp = str(payload.get("reactComponents") or "").strip().split()[-1:]
+    return f"{comp[0]}: {note}" if (comp and note) else (note or "Element edit")
+
+
+def session_history_snapshot(session: LiveEditSession) -> dict[str, Any]:
+    """Serializable view of `session.changes` for the right-hand HUD Changes drawer."""
+    rows: list[dict[str, Any]] = []
+    active_count = 0
+    for idx, entry in enumerate(session.changes, start=1):
+        if entry.enabled:
+            active_count += 1
+        rows.append(
+            {
+                "id": entry.id,
+                "index": idx,
+                "kind": entry.kind,
+                "intent": entry.intent,
+                "summary": entry.summary,
+                "files": list(entry.files),
+                "model": entry.model,
+                "turnId": entry.turn_id,
+                "enabled": bool(entry.enabled),
+                "rebased": bool(entry.rebased),
+            }
+        )
+    return {
+        "changes": rows,
+        "activeCount": active_count,
+        "totalCount": len(rows),
+        "canUndo": active_count > 0 or bool(session.undo_stack),
+        "canReset": active_count > 0,
+    }
+
+
+def _sync_change_history_hud(session: LiveEditSession) -> None:
+    _push_hud(session, "setChangeHistory", session_history_snapshot(session))
+
+
+def _encode_opt_bytes(data: bytes | None) -> str | None:
+    return None if data is None else b64encode(data).decode("ascii")
+
+
+def _decode_opt_bytes(raw: Any) -> bytes | None:
+    if raw is None:
+        return None
+    return b64decode(str(raw).encode("ascii"))
+
+
+def save_session_history(session: LiveEditSession) -> None:
+    """Persist baseline + change stack to `.dev/design/canvas-history.json` when configured."""
+    target = session.history_path
+    if target is None:
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "schema": "agent-do.design.canvas-history.v1",
+            "next_change_seq": session.next_change_seq,
+            "baseline": [
+                {
+                    "path": str(path),
+                    "bytes": _encode_opt_bytes(data),
+                    "mode": mode,
+                }
+                for path, (data, mode) in session.baseline.items()
+            ],
+            "changes": [
+                {
+                    "id": e.id,
+                    "kind": e.kind,
+                    "intent": e.intent,
+                    "summary": e.summary,
+                    "files": e.files,
+                    "payload": e.payload,
+                    "model": e.model,
+                    "turn_id": e.turn_id,
+                    "enabled": e.enabled,
+                    "rebased": e.rebased,
+                    "snapshots": [
+                        {
+                            "path": str(s.path),
+                            "base": _encode_opt_bytes(s.base_bytes),
+                            "result": _encode_opt_bytes(s.result_bytes),
+                            "mode": s.mode,
+                        }
+                        for s in e.snapshots
+                    ],
+                }
+                for e in session.changes
+            ],
+        }
+        tmp = _stage_bytes(target, json.dumps(payload, separators=(",", ":")).encode("utf-8"), 0o600)
+        os.replace(tmp, target)
+    except Exception:  # noqa: BLE001 - history persistence must never break live edits
+        pass
+
+
+def load_session_history(session: LiveEditSession) -> bool:
+    """Restore persisted change history when every tracked file on disk still matches its head."""
+    target = session.history_path
+    if target is None or not target.is_file():
+        return False
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("schema") != "agent-do.design.canvas-history.v1":
+            return False
+        baseline: dict[Path, tuple[bytes | None, int]] = {}
+        for item in raw.get("baseline") or []:
+            p = Path(item["path"]).resolve()
+            baseline[p] = (_decode_opt_bytes(item.get("bytes")), int(item.get("mode") or 0o644))
+        changes: list[ChangeEntry] = []
+        for item in raw.get("changes") or []:
+            snaps = [
+                ChangeFileSnapshot(
+                    path=Path(s["path"]).resolve(),
+                    base_bytes=_decode_opt_bytes(s.get("base")),
+                    result_bytes=_decode_opt_bytes(s.get("result")),
+                    mode=int(s.get("mode") or 0o644),
+                )
+                for s in (item.get("snapshots") or [])
+            ]
+            changes.append(
+                ChangeEntry(
+                    id=str(item["id"]),
+                    kind=str(item["kind"]),
+                    intent=str(item.get("intent") or ""),
+                    summary=str(item.get("summary") or ""),
+                    files=[str(f) for f in (item.get("files") or [])],
+                    payload=dict(item.get("payload") or {}),
+                    snapshots=snaps,
+                    model=item.get("model"),
+                    turn_id=item.get("turn_id"),
+                    enabled=bool(item.get("enabled", True)),
+                    rebased=bool(item.get("rebased", False)),
+                )
+            )
+        # Verify current disk matches the expected head of the active stack; if the user
+        # ran `git checkout` or edited files externally while stopped, start a clean slate.
+        expected_head: dict[Path, bytes | None] = {p: data for p, (data, _m) in baseline.items()}
+        for entry in changes:
+            if entry.enabled:
+                for snap in entry.snapshots:
+                    expected_head[snap.path] = snap.result_bytes
+        for path, expected_bytes in expected_head.items():
+            actual_bytes = path.read_bytes() if path.is_file() else None
+            if actual_bytes != expected_bytes:
+                return False
+        session.baseline = baseline
+        session.changes = changes
+        session.next_change_seq = max(int(raw.get("next_change_seq") or 1), len(changes) + 1)
+        _rebuild_legacy_stacks_from_changes(session)
+        return bool(changes)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _rebuild_legacy_stacks_from_changes(session: LiveEditSession) -> None:
+    """Keep `session.undo_stack` and `session.page_history` synchronized with active changes."""
+    frames: list[UndoFrame] = []
+    page_hist: list[dict[str, Any]] = []
+    for entry in session.changes:
+        if not entry.enabled:
+            continue
+        frame = UndoFrame(
+            [(s.path, s.base_bytes, s.mode) for s in reversed(entry.snapshots)]
+        )
+        if entry.kind == "page_prompt":
+            frame.page_turn = {"turnId": entry.turn_id} if entry.turn_id else {}
+            page_hist.append(
+                {"prompt": entry.intent, "files": list(entry.files), "summary": entry.summary}
+            )
+        frames.append(frame)
+    session.undo_stack = frames
+    session.page_history = page_hist
+
+
+def _record_applied_change(
+    *,
+    session: LiveEditSession,
+    payload: dict[str, Any],
+    writes: list[FileState],
+    summary: str,
+    rels: list[str],
+    model: str | None = None,
+    turn_id: str | None = None,
+) -> UndoFrame:
+    """Capture pre-write baseline/snapshots, write atomically, and append a ChangeEntry."""
+    if not any(c.enabled for c in session.changes) and not session.changes:
+        session.baseline.clear()
+    snapshots: list[ChangeFileSnapshot] = []
+    for path, new_bytes, mode in writes:
+        resolved = path.resolve()
+        existed = resolved.exists()
+        old_bytes = resolved.read_bytes() if existed else None
+        old_mode = stat.S_IMODE(resolved.stat().st_mode) if existed else mode
+        if resolved not in session.baseline:
+            session.baseline[resolved] = (old_bytes, old_mode)
+        snapshots.append(
+            ChangeFileSnapshot(
+                path=resolved,
+                base_bytes=old_bytes,
+                result_bytes=new_bytes,
+                mode=mode,
+            )
+        )
+    frame = write_transaction(writes)
+    if payload.get("kind") == "page_prompt":
+        frame.page_turn = _page_turn_ref(payload)
+    session.undo_stack.append(frame)
+    change_id = f"chg-{session.next_change_seq}"
+    session.next_change_seq += 1
+    session.changes.append(
+        ChangeEntry(
+            id=change_id,
+            kind=str(payload.get("kind") or "annotation"),
+            intent=_change_intent_label(payload),
+            summary=summary,
+            files=list(rels),
+            payload=dict(payload),
+            snapshots=snapshots,
+            model=model,
+            turn_id=turn_id,
+            enabled=True,
+            rebased=False,
+        )
+    )
+    save_session_history(session)
+    _sync_change_history_hud(session)
+    return frame
+
+
 def _undo_last(session: LiveEditSession) -> dict[str, Any]:
-    if not session.undo_stack:
+    active_indices = [idx for idx, c in enumerate(session.changes) if c.enabled]
+    if not active_indices and not session.undo_stack:
         _push_hud(session, "setLiveStatus", {"state": "idle", "message": "Nothing to undo", "canUndo": False})
         _emit(session, "[live_edit] Nothing to undo")
         return {"action": "undo", "ok": False, "reason": "empty"}
-    frame = session.undo_stack[-1]
-    write_transaction(frame)
-    session.undo_stack.pop()
-    rels = [_rel(path, session) for path, _, _ in frame]
+    if not active_indices:
+        # Fallback if a caller populated `session.undo_stack` manually without `session.changes`.
+        frame = session.undo_stack[-1]
+        write_transaction(frame)
+        session.undo_stack.pop()
+        rels = [_rel(path, session) for path, _, _ in frame]
+        label = _files_label(rels)
+        can_undo = bool(session.undo_stack)
+        status: dict[str, Any] = {"state": "saved", "message": "Reverted " + label, "canUndo": can_undo}
+        if frame.page_turn is not None:
+            if session.page_history:
+                session.page_history.pop()
+            status.update(frame.page_turn, reverted=True)
+        _push_hud(session, "setLiveStatus", status)
+        detail = "" if len(rels) == 1 else ": " + ", ".join(rels)
+        _emit(session, f"[live_edit] Reverted {label}{detail}")
+        return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo}
+
+    last_idx = active_indices[-1]
+    dropped = session.changes[last_idx]
+    if last_idx == len(session.changes) - 1:
+        # Fast top-of-stack LIFO undo (identical file order and messages to classic Undo).
+        frame = session.undo_stack[-1]
+        write_transaction(frame)
+        session.undo_stack.pop()
+        session.changes.pop()
+        if not session.changes:
+            session.baseline.clear()
+        rels = [_rel(path, session) for path, _, _ in frame]
+        if frame.page_turn is not None and session.page_history:
+            session.page_history.pop()
+    else:
+        target = [c for idx, c in enumerate(session.changes) if idx != last_idx]
+        rels = _replay_change_stack(session, target)
+
+    save_session_history(session)
+    _sync_change_history_hud(session)
     label = _files_label(rels)
-    can_undo = bool(session.undo_stack)
+    can_undo = any(c.enabled for c in session.changes)
     status = {"state": "saved", "message": "Reverted " + label, "canUndo": can_undo}
-    if frame.page_turn is not None:
-        session.page_history.pop()
-        status.update(frame.page_turn, reverted=True)
+    if dropped.kind == "page_prompt":
+        turn_ref = {"turnId": dropped.turn_id} if dropped.turn_id else {}
+        status.update(turn_ref, reverted=True)
     _push_hud(session, "setLiveStatus", status)
     detail = "" if len(rels) == 1 else ": " + ", ".join(rels)
     _emit(session, f"[live_edit] Reverted {label}{detail}")
-    return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo}
+    return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo, "changeId": dropped.id}
 
 
 def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
@@ -1466,6 +1791,7 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
         content = old_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise LiveEditError(f"{rel} is not UTF-8 text") from exc
+    session.last_model_used = None
     messages = build_live_edit_messages(payload, rel, content, target.line, session.tokens)
     patcher = session.patcher or _llm_patcher(session)
     plan = patcher(
@@ -1484,10 +1810,15 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
     if not isinstance(plan, dict):
         raise LiveEditError("edit plan must be a JSON object")
     updated = apply_search_replace(content, plan.get("edits"), target.line)
-    session.undo_stack.append(
-        write_transaction([(target.path, updated.encode("utf-8"), old_mode)])
-    )
     summary = str(plan.get("summary") or "source updated").strip()
+    _record_applied_change(
+        session=session,
+        payload=payload,
+        writes=[(target.path, updated.encode("utf-8"), old_mode)],
+        summary=summary,
+        rels=[rel],
+        model=session.last_model_used,
+    )
     _push_hud(
         session,
         "onLiveApplied",
@@ -2149,11 +2480,41 @@ def _page_plan_path(raw: Any, labels: dict[str, Path], roots: list[Path]) -> Pat
     return next((p for p in allowed if p.parent.is_dir()), allowed[0])
 
 
+def _vfs_exists(
+    path: Path, virtual_fs: dict[Path, tuple[bytes | None, int]] | None
+) -> bool:
+    resolved = path.resolve()
+    if virtual_fs is not None and resolved in virtual_fs:
+        return virtual_fs[resolved][0] is not None
+    return resolved.is_file()
+
+
+def _vfs_read_bytes(
+    path: Path, virtual_fs: dict[Path, tuple[bytes | None, int]] | None
+) -> bytes | None:
+    resolved = path.resolve()
+    if virtual_fs is not None and resolved in virtual_fs:
+        return virtual_fs[resolved][0]
+    return resolved.read_bytes() if resolved.is_file() else None
+
+
+def _vfs_mode(
+    path: Path,
+    virtual_fs: dict[Path, tuple[bytes | None, int]] | None,
+    default: int = 0o644,
+) -> int:
+    resolved = path.resolve()
+    if virtual_fs is not None and resolved in virtual_fs and virtual_fs[resolved][0] is not None:
+        return virtual_fs[resolved][1]
+    return stat.S_IMODE(resolved.stat().st_mode) if resolved.exists() else default
+
+
 def plan_page_writes(
     plan: dict[str, Any],
     labels: dict[str, Path],
     session: LiveEditSession,
     line_hints: dict[Path, int] | None = None,
+    virtual_fs: dict[Path, tuple[bytes | None, int]] | None = None,
 ) -> list[FileState]:
     """Validate a whole page edit plan and compute its file buffers without writing anything."""
     edits = plan.get("edits") or []
@@ -2174,7 +2535,7 @@ def plan_page_writes(
         rel = _rel(path, session)
         if path in created:
             raise LiveEditError(f"{rel} is created twice in one plan")
-        if path.exists():
+        if _vfs_exists(path, virtual_fs):
             raise LiveEditError(f"{rel} already exists and cannot be created")
         created[path] = content.encode("utf-8")
 
@@ -2183,7 +2544,7 @@ def plan_page_writes(
         if not isinstance(edit, dict):
             raise LiveEditError("edit entries must be objects with file/search/replace")
         path = _page_plan_path(edit.get("file"), labels, roots)
-        if not path.is_file():
+        if not _vfs_exists(path, virtual_fs):
             raise LiveEditError(f"{_rel(path, session)} does not exist")
         grouped.setdefault(path, []).append(edit)
 
@@ -2191,6 +2552,13 @@ def plan_page_writes(
     before_markup: dict[Path, str] = {}
     after_markup: dict[Path, str] = {}
     candidate_css: dict[Path, str] = {}
+    if virtual_fs is not None:
+        for vpath, (vbytes, _vmode) in virtual_fs.items():
+            if vpath.suffix == ".css" and vbytes is not None:
+                try:
+                    candidate_css[vpath] = vbytes.decode("utf-8")
+                except UnicodeDecodeError:
+                    pass
     for path, data in created.items():
         decoded = data.decode("utf-8")
         if path.suffix == ".css":
@@ -2201,7 +2569,10 @@ def plan_page_writes(
     for path, file_edits in grouped.items():
         rel = _rel(path, session)
         try:
-            content = path.read_bytes().decode("utf-8")
+            raw_bytes = _vfs_read_bytes(path, virtual_fs)
+            if raw_bytes is None:
+                raise LiveEditError(f"{rel} does not exist")
+            content = raw_bytes.decode("utf-8")
             text = apply_search_replace(content, file_edits, (line_hints or {}).get(path))
         except UnicodeDecodeError as exc:
             raise LiveEditError(f"{rel} is not UTF-8 text") from exc
@@ -2212,7 +2583,7 @@ def plan_page_writes(
         else:
             before_markup[path] = content
             after_markup[path] = text
-        updated.append((path, text.encode("utf-8"), stat.S_IMODE(path.stat().st_mode)))
+        updated.append((path, text.encode("utf-8"), _vfs_mode(path, virtual_fs)))
 
     unresolved = find_unresolved_custom_classes(
         before_markup=before_markup,
@@ -2361,11 +2732,17 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
             ]
 
     assert writes is not None
-    frame = write_transaction(writes)
-    frame.page_turn = turn
-    session.undo_stack.append(frame)
     rels = [_rel(path, session) for path, _, _ in writes]
     summary = str(plan.get("summary") or "page updated").strip()
+    _record_applied_change(
+        session=session,
+        payload=payload,
+        writes=writes,
+        summary=summary,
+        rels=rels,
+        model=session.last_model_used,
+        turn_id=payload.get("turnId") if isinstance(payload.get("turnId"), str) else None,
+    )
     session.page_history.append({"prompt": prompt, "files": rels, "summary": summary})
 
     label = _files_label(rels)
@@ -2388,6 +2765,379 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     return result
 
 
+class _MergeConflictError(Exception):
+    """Internal signal that 3-way patch merge hit a true hunk or symbol conflict."""
+
+
+def _git_merge_three_way(current_bytes: bytes, base_bytes: bytes, result_bytes: bytes) -> bytes:
+    """Run `git merge-file --quiet -p` across three UTF-8 buffers; raise `_MergeConflictError` on conflict."""
+    if current_bytes == base_bytes or current_bytes == result_bytes:
+        return result_bytes
+    if result_bytes == base_bytes:
+        return current_bytes
+    with tempfile.TemporaryDirectory(prefix="canvas-3way-") as tmp_dir:
+        tmp = Path(tmp_dir)
+        cur_p = tmp / "current"
+        base_p = tmp / "base"
+        res_p = tmp / "result"
+        cur_p.write_bytes(current_bytes)
+        base_p.write_bytes(base_bytes)
+        res_p.write_bytes(result_bytes)
+        try:
+            proc = subprocess.run(
+                ["git", "merge-file", "--quiet", "-p", str(cur_p), str(base_p), str(res_p)],
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise _MergeConflictError(str(exc)) from exc
+        if proc.returncode != 0:
+            raise _MergeConflictError("overlapping line edits")
+        return proc.stdout
+
+
+def _three_way_merge_entry_on_vfs(
+    entry: ChangeEntry,
+    vfs: dict[Path, tuple[bytes | None, int]],
+    session: LiveEditSession,
+) -> list[ChangeFileSnapshot]:
+    """Attempt fast-path or 3-way merge of `entry` onto `vfs`; raise `_MergeConflictError` if conflicting."""
+    merged_snaps: list[ChangeFileSnapshot] = []
+    before_markup: dict[Path, str] = {}
+    after_markup: dict[Path, str] = {}
+    candidate_css: dict[Path, str] = {}
+    for vpath, (vbytes, _vmode) in vfs.items():
+        if vpath.suffix == ".css" and vbytes is not None:
+            try:
+                candidate_css[vpath] = vbytes.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+
+    for snap in entry.snapshots:
+        path = snap.path.resolve()
+        cur = _vfs_read_bytes(path, vfs)
+        base = snap.base_bytes
+        res = snap.result_bytes
+        mode = _vfs_mode(path, vfs, snap.mode)
+        if cur == base:
+            new_res = res
+        elif base is None:
+            if cur is None:
+                new_res = res
+            elif cur == res:
+                new_res = res
+            else:
+                raise _MergeConflictError(f"{_rel(path, session)} created by multiple changes")
+        elif res is None:
+            if cur is None:
+                new_res = None
+            else:
+                raise _MergeConflictError(f"{_rel(path, session)} modified and deleted")
+        elif cur is None:
+            raise _MergeConflictError(f"{_rel(path, session)} missing in intermediate state")
+        else:
+            new_res = _git_merge_three_way(cur, base, res)
+
+        if path.suffix == ".css" and new_res is not None:
+            try:
+                candidate_css[path] = new_res.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+        elif path.suffix != ".css" and new_res is not None:
+            try:
+                if cur is not None:
+                    before_markup[path] = cur.decode("utf-8")
+                after_markup[path] = new_res.decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+        merged_snaps.append(
+            ChangeFileSnapshot(path=path, base_bytes=cur, result_bytes=new_res, mode=mode)
+        )
+
+    if after_markup:
+        unresolved = find_unresolved_custom_classes(
+            before_markup=before_markup,
+            after_markup=after_markup,
+            candidate_css=candidate_css,
+            project_root=session.project_root.resolve(),
+            tokens=session.tokens,
+        )
+        if unresolved:
+            raise _MergeConflictError(
+                "depends on dropped CSS classes: " + ", ".join("." + c for c in unresolved)
+            )
+    return merged_snaps
+
+
+def _resynthesize_entry_on_vfs(
+    entry: ChangeEntry,
+    vfs: dict[Path, tuple[bytes | None, int]],
+    session: LiveEditSession,
+    prior_page_history: list[dict[str, Any]],
+) -> tuple[list[ChangeFileSnapshot], str, list[str], str | None]:
+    """Tier-2 fallback: re-apply `entry.payload` against `vfs` via the session patcher/LLM."""
+    payload = entry.payload
+    patcher = session.patcher or _llm_patcher(session)
+    session.last_model_used = None
+    _push_hud(
+        session,
+        "setLiveStatus",
+        {
+            "state": "applying",
+            "message": f"Replaying: {entry.summary[:44]}...",
+            "canUndo": bool(session.undo_stack),
+        },
+    )
+
+    if entry.kind != "page_prompt":
+        target = resolve_target_source_file(payload, session.project_root, session.cwd)
+        if target is None:
+            raise LiveEditError(f"cannot replay '{entry.intent}': target source file no longer resolves")
+        cur_bytes = _vfs_read_bytes(target.path, vfs)
+        if cur_bytes is None:
+            raise LiveEditError(f"cannot replay '{entry.intent}': {_rel(target.path, session)} was removed")
+        cur_mode = _vfs_mode(target.path, vfs)
+        content = cur_bytes.decode("utf-8")
+        rel = _rel(target.path, session)
+        messages = build_live_edit_messages(payload, rel, content, target.line, session.tokens)
+        plan = patcher(
+            {
+                "payload": payload,
+                "file": rel,
+                "path": str(target.path),
+                "line": target.line,
+                "tier": target.tier,
+                "content": content,
+                "tokens": session.tokens,
+                "messages": messages,
+                "schema": LIVE_EDIT_SCHEMA,
+            }
+        )
+        if not isinstance(plan, dict):
+            raise LiveEditError("rebased edit plan must be a JSON object")
+        updated = apply_search_replace(content, plan.get("edits"), target.line)
+        summary = str(plan.get("summary") or entry.summary).strip()
+        snap = ChangeFileSnapshot(
+            path=target.path.resolve(),
+            base_bytes=cur_bytes,
+            result_bytes=updated.encode("utf-8"),
+            mode=cur_mode,
+        )
+        return [snap], summary, [rel], session.last_model_used or entry.model
+
+    # Whole-page `page_prompt` re-synthesis against virtual_fs:
+    labels: dict[str, Path] = {}
+    files: list[tuple[str, str]] = []
+    candidate_paths = list(resolve_page_source_files(payload, session.project_root, session.cwd))
+    for vpath, (vbytes, _vm) in vfs.items():
+        if vbytes is not None and vpath not in candidate_paths and vpath.suffix in PAGE_EDIT_EXTENSIONS:
+            candidate_paths.append(vpath)
+    for path in candidate_paths:
+        raw_b = _vfs_read_bytes(path, vfs)
+        if raw_b is None:
+            continue
+        try:
+            text = raw_b.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+        label = _rel(path, session)
+        label = path.as_posix() if label in labels else label
+        labels[label] = path.resolve()
+        files.append((label, text))
+    if not files:
+        raise LiveEditError(f"cannot replay '{entry.intent}': no mounted source files available")
+
+    project_root, cwd = session.project_root.resolve(), session.cwd.resolve()
+    roots = _allowed_roots(project_root, cwd)
+    line_hints: dict[Path, int] = {}
+    for element in payload.get("selectedElements") or []:
+        raw = element.get("sourceFile") if isinstance(element, dict) else None
+        located = _locate_raw_source(raw, project_root, cwd, roots) if isinstance(raw, str) else None
+        if located is not None and located[1] is not None:
+            line_hints.setdefault(located[0], located[1])
+
+    model_override = _validated_page_model_override(payload)
+    messages = build_page_edit_messages(payload, files, session.tokens, prior_page_history)
+    req: dict[str, Any] = {
+        "role": "page_edit",
+        "payload": payload,
+        "files": files,
+        "tokens": session.tokens,
+        "messages": messages,
+        "schema": PAGE_EDIT_SCHEMA,
+    }
+    if model_override:
+        req["model_override"] = model_override
+    try:
+        plan = patcher(req)
+    except AssertionError as exc:
+        raise LiveEditError(
+            f"Change '{entry.summary}' overlapped directly with the removed change and needs a live model to rebase"
+        ) from exc
+    if not isinstance(plan, dict):
+        raise LiveEditError("rebased page edit plan must be a JSON object")
+    writes = plan_page_writes(plan, labels, session, line_hints, virtual_fs=vfs)
+    snaps = [
+        ChangeFileSnapshot(
+            path=wpath.resolve(),
+            base_bytes=_vfs_read_bytes(wpath, vfs),
+            result_bytes=wbytes,
+            mode=wmode,
+        )
+        for wpath, wbytes, wmode in writes
+    ]
+    rels = [_rel(wpath, session) for wpath, _, _ in writes]
+    summary = str(plan.get("summary") or entry.summary).strip()
+    return snaps, summary, rels, session.last_model_used or entry.model
+
+
+def _replay_change_stack(
+    session: LiveEditSession,
+    candidate_entries: list[ChangeEntry],
+) -> list[str]:
+    """Replay enabled entries in `candidate_entries` atop `session.baseline` and swap disk atomically."""
+    vfs: dict[Path, tuple[bytes | None, int]] = {
+        path.resolve(): (data, mode) for path, (data, mode) in session.baseline.items()
+    }
+    updated_entries: list[ChangeEntry] = []
+    prior_page_hist: list[dict[str, Any]] = []
+
+    for entry in candidate_entries:
+        if not entry.enabled:
+            updated_entries.append(entry)
+            continue
+        rebased_flag = entry.rebased
+        summary = entry.summary
+        rels = list(entry.files)
+        model = entry.model
+        try:
+            merged_snaps = _three_way_merge_entry_on_vfs(entry, vfs, session)
+        except _MergeConflictError:
+            merged_snaps, summary, rels, model = _resynthesize_entry_on_vfs(
+                entry, vfs, session, prior_page_hist
+            )
+            rebased_flag = True
+        for snap in merged_snaps:
+            vfs[snap.path] = (snap.result_bytes, snap.mode)
+        next_entry = replace(
+            entry,
+            snapshots=merged_snaps,
+            summary=summary,
+            files=rels,
+            model=model,
+            rebased=rebased_flag,
+        )
+        updated_entries.append(next_entry)
+        if next_entry.kind == "page_prompt":
+            prior_page_hist.append(
+                {"prompt": next_entry.intent, "files": list(rels), "summary": summary}
+            )
+
+    disk_writes: list[FileState] = []
+    for path, (target_bytes, target_mode) in vfs.items():
+        current_disk = path.read_bytes() if path.is_file() else None
+        if current_disk != target_bytes:
+            disk_writes.append((path, target_bytes, target_mode))
+    # Write CSS before components, and removals after modifications.
+    disk_writes.sort(key=lambda item: (item[1] is None, item[0].suffix != ".css"))
+    if disk_writes:
+        write_transaction(disk_writes)
+
+    session.changes = updated_entries
+    if not session.changes:
+        session.baseline.clear()
+    _rebuild_legacy_stacks_from_changes(session)
+    return [_rel(path, session) for path, _, _ in disk_writes]
+
+
+def _remove_change(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    change_id = str(payload.get("changeId") or "").strip()
+    target = next((c for c in session.changes if c.id == change_id), None)
+    if target is None:
+        raise LiveEditError(f"change '{change_id or '(empty)'}' is not in the current session history")
+    remaining = [c for c in session.changes if c.id != change_id]
+    _push_hud(
+        session,
+        "setLiveStatus",
+        {"state": "applying", "message": "Removing change & replaying stack...", "canUndo": bool(session.undo_stack)},
+    )
+    rels = _replay_change_stack(session, remaining)
+    save_session_history(session)
+    _sync_change_history_hud(session)
+    can_undo = any(c.enabled for c in session.changes)
+    label = _files_label(rels) if rels else _files_label(target.files)
+    status: dict[str, Any] = {
+        "state": "saved",
+        "message": f"Removed change ({label})",
+        "canUndo": can_undo,
+    }
+    if target.kind == "page_prompt" and target.turn_id:
+        status.update({"turnId": target.turn_id, "reverted": True})
+    _push_hud(session, "setLiveStatus", status)
+    _emit(session, f"[live_edit] Removed {change_id} ({target.summary}); updated {', '.join(rels) or '0 files'}")
+    return {"action": "remove_change", "ok": True, "changeId": change_id, "files": rels, "canUndo": can_undo}
+
+
+def _toggle_change(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    change_id = str(payload.get("changeId") or "").strip()
+    target = next((c for c in session.changes if c.id == change_id), None)
+    if target is None:
+        raise LiveEditError(f"change '{change_id or '(empty)'}' is not in the current session history")
+    desired = payload.get("enabled")
+    next_enabled = (not target.enabled) if not isinstance(desired, bool) else desired
+    candidate = [
+        replace(c, enabled=next_enabled) if c.id == change_id else c
+        for c in session.changes
+    ]
+    verb_ing = "Re-applying" if next_enabled else "Muting"
+    _push_hud(
+        session,
+        "setLiveStatus",
+        {"state": "applying", "message": f"{verb_ing} change...", "canUndo": bool(session.undo_stack)},
+    )
+    rels = _replay_change_stack(session, candidate)
+    save_session_history(session)
+    _sync_change_history_hud(session)
+    can_undo = any(c.enabled for c in session.changes)
+    word = "Re-applied" if next_enabled else "Muted"
+    label = _files_label(rels) if rels else _files_label(target.files)
+    status: dict[str, Any] = {
+        "state": "saved",
+        "message": f"{word} change ({label})",
+        "canUndo": can_undo,
+    }
+    if target.kind == "page_prompt" and target.turn_id:
+        status.update({"turnId": target.turn_id, "reverted": not next_enabled})
+    _push_hud(session, "setLiveStatus", status)
+    _emit(session, f"[live_edit] {word} {change_id} ({target.summary}); updated {', '.join(rels) or '0 files'}")
+    return {
+        "action": "toggle_change",
+        "ok": True,
+        "changeId": change_id,
+        "enabled": next_enabled,
+        "files": rels,
+        "canUndo": can_undo,
+    }
+
+
+def _reset_changes(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    clear_all = str(payload.get("mode") or "").strip().lower() == "clear"
+    candidate = [] if clear_all else [replace(c, enabled=False) for c in session.changes]
+    _push_hud(
+        session,
+        "setLiveStatus",
+        {"state": "applying", "message": "Resetting to clean baseline...", "canUndo": bool(session.undo_stack)},
+    )
+    rels = _replay_change_stack(session, candidate)
+    save_session_history(session)
+    _sync_change_history_hud(session)
+    msg = "Cleared change history" if clear_all else f"Reset to baseline ({_files_label(rels) if rels else 'clean'})"
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": msg, "canUndo": False})
+    _emit(session, f"[live_edit] {msg}")
+    return {"action": "reset_changes", "ok": True, "mode": "clear" if clear_all else "mute_all", "files": rels, "canUndo": False}
+
+
 def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any] | None:
     """Apply one (already coalesced) canvas packet to source; never raises.
 
@@ -2397,11 +3147,18 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
     if not isinstance(payload, dict):
         return None
     try:
-        if payload.get("kind") == "undo_edit":
+        kind = payload.get("kind")
+        if kind == "undo_edit":
             return _undo_last(session)
+        if kind == "remove_change":
+            return _remove_change(payload, session)
+        if kind == "toggle_change":
+            return _toggle_change(payload, session)
+        if kind == "reset_changes":
+            return _reset_changes(payload, session)
         if not _is_edit_packet(payload):
             return None
-        if payload.get("kind") == "page_prompt":
+        if kind == "page_prompt":
             return _apply_page_prompt(payload, session)
         return _apply_edit(payload, session)
     except Exception as exc:  # noqa: BLE001 - errors must never stop the watch loop
@@ -2613,17 +3370,32 @@ def run_canvas(args: argparse.Namespace) -> int:
             stream = sys.stderr if (as_json or is_error) else sys.stdout
             print(line, file=stream, flush=True)
 
+        history_override = os.environ.get("AGENT_DO_CANVAS_HISTORY")
+        history_path = (
+            Path(history_override).resolve()
+            if history_override
+            else (sink_path.parent / "canvas-history.json").resolve()
+        )
         live_session = LiveEditSession(
             project_root=project_root,
             cwd=Path.cwd(),
             tokens=dict(design_ctx["tokens"]),
             design_path=design_ctx["design_path"],
+            history_path=history_path,
             patcher=_env_test_patcher(test_patcher) if test_patcher else None,
             browser_eval=_browser_eval,
             browser_screenshot=_browser_screenshot,
             emit=_emit_line,
         )
-        _push_hud(live_session, "setLiveStatus", {"state": "idle", "message": "LIVE", "canUndo": False})
+        restored = load_session_history(live_session)
+        can_undo_init = any(c.enabled for c in live_session.changes)
+        _push_hud(
+            live_session,
+            "setLiveStatus",
+            {"state": "idle", "message": "LIVE", "canUndo": can_undo_init},
+        )
+        if restored:
+            _sync_change_history_hud(live_session)
 
     stop_requested = False
 

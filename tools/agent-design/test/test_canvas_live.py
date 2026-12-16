@@ -892,6 +892,139 @@ class PageEditTests(unittest.TestCase):
         self.assertIn("@keyframes eggFloat", (self.project.root / "app/globals.css").read_text(encoding="utf-8"))
         self.assertIn("pointer-events-none absolute inset-0", self.page.read_text(encoding="utf-8"))
 
+    def test_nonlinear_cherry_pick_3way_merges_same_file_toggles_and_resets(self) -> None:
+        tall_page = (
+            'import { Header } from "@/components/Header";\n\n'
+            "export default function Page() {\n"
+            "  return (\n"
+            '    <main className="grid gap-6">\n'
+            "      <Header />\n"
+            '      <section className="p-6">Line A</section>\n'
+            '      <section className="p-6">Line B</section>\n'
+            '      <section className="p-6">Line C</section>\n'
+            '      <footer className="py-8">Standard Footer</footer>\n'
+            "    </main>\n"
+            "  );\n"
+            "}\n"
+        )
+        self.page.write_text(tall_page, encoding="utf-8")
+        baseline_snap = self.snapshot()
+
+        plan1 = {
+            "edits": [{"file": "app/page.tsx", "search": '<main className="grid gap-6">', "replace": '<main className="grid gap-3">'}],
+            "create_files": [],
+            "summary": "Tightened outer page grid gap",
+        }
+        plan2 = {
+            "edits": [
+                {"file": "app/page.tsx", "search": '<section className="p-6">Line B</section>', "replace": '<section className="p-6 bg-amber-100">Psychedelic Eggs</section>'},
+                {"file": ".design/tokens.css", "search": "--space-lg: 24px;", "replace": "--space-lg: 32px;"},
+            ],
+            "create_files": [{"file": "components/Eggs.tsx", "content": "export const Eggs = () => <svg />;\n"}],
+            "summary": "Added psychedelic eggs experiment",
+        }
+        plan3 = {
+            "edits": [{"file": "app/page.tsx", "search": '<footer className="py-8">Standard Footer</footer>', "replace": '<footer className="py-3">Compact Footer</footer>'}],
+            "create_files": [],
+            "summary": "Compacted footer padding",
+        }
+
+        rec = RecordingSession(self.project, [plan1, plan2, plan3])
+        dc.apply_live_canvas_event(page_prompt("tighten gap"), rec.session)
+        dc.apply_live_canvas_event(page_prompt("psychedelic eggs"), rec.session)
+        dc.apply_live_canvas_event(page_prompt("compact footer"), rec.session)
+        self.assertEqual([c.id for c in rec.session.changes], ["chg-1", "chg-2", "chg-3"])
+        self.assertEqual(len(rec.requests), 3)
+        self.assertTrue((self.project.root / "components/Eggs.tsx").exists())
+
+        # Remove middle change chg-2: pure 3-way merge (zero extra LLM calls!) drops chg-2 while keeping chg-1 and chg-3!
+        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": "chg-2"}, rec.session)
+        self.assertTrue(removed["ok"], removed)
+        self.assertEqual(len(rec.requests), 3, "disjoint hunks in the same file must merge via 3-way git merge-file without calling LLM")
+        self.assertEqual([c.id for c in rec.session.changes], ["chg-1", "chg-3"])
+        self.assertFalse((self.project.root / "components/Eggs.tsx").exists())
+        self.assertIn("--space-lg: 24px;", self.css.read_text(encoding="utf-8"))
+        after_remove = self.page.read_text(encoding="utf-8")
+        self.assertIn('<main className="grid gap-3">', after_remove)
+        self.assertNotIn("Psychedelic Eggs", after_remove)
+        self.assertIn("Compact Footer", after_remove)
+
+        # Mute chg-1 temporarily: chg-3 stays live while chg-1 reverts cleanly.
+        muted = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-1", "enabled": False}, rec.session)
+        self.assertTrue(muted["ok"], muted)
+        after_mute = self.page.read_text(encoding="utf-8")
+        self.assertIn('<main className="grid gap-6">', after_mute)
+        self.assertIn("Compact Footer", after_mute)
+
+        # Re-enable chg-1: both chg-1 and chg-3 are live again.
+        reenabled = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-1", "enabled": True}, rec.session)
+        self.assertTrue(reenabled["ok"], reenabled)
+        self.assertIn('<main className="grid gap-3">', self.page.read_text(encoding="utf-8"))
+        self.assertIn("Compact Footer", self.page.read_text(encoding="utf-8"))
+
+        # Reset All returns disk to 100% clean baseline while preserving rows muted for cherry-picking.
+        reset_res = dc.apply_live_canvas_event({"kind": "reset_changes"}, rec.session)
+        self.assertTrue(reset_res["ok"], reset_res)
+        self.assertEqual(self.snapshot(), baseline_snap)
+        self.assertEqual([(c.id, c.enabled) for c in rec.session.changes], [("chg-1", False), ("chg-3", False)])
+
+        # Cherry-pick ONLY chg-3 back onto clean baseline!
+        pick3 = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-3", "enabled": True}, rec.session)
+        self.assertTrue(pick3["ok"], pick3)
+        self.assertIn('<main className="grid gap-6">', self.page.read_text(encoding="utf-8"))
+        self.assertIn("Compact Footer", self.page.read_text(encoding="utf-8"))
+
+    def test_overlapping_hunk_conflict_triggers_tier2_intent_resynthesis(self) -> None:
+        # chg-1 and chg-2 edit the exact same line; dropping chg-1 triggers Tier-2 re-synthesis of chg-2 atop clean T0.
+        plan1 = {
+            "edits": [{"file": "components/Header.tsx", "search": '<header className="flex gap-4">Studio</header>', "replace": '<header className="flex gap-8 bg-pink-200">Studio</header>'}],
+            "create_files": [],
+            "summary": "Added pink header experiment",
+        }
+        plan2_initial = {
+            "edits": [{"file": "components/Header.tsx", "search": '<header className="flex gap-8 bg-pink-200">Studio</header>', "replace": '<header className="flex gap-8 bg-pink-200">Acoustic Studio</header>'}],
+            "create_files": [],
+            "summary": "Renamed header brand to Acoustic Studio",
+        }
+        plan2_rebased = {
+            "edits": [{"file": "components/Header.tsx", "search": '<header className="flex gap-4">Studio</header>', "replace": '<header className="flex gap-4">Acoustic Studio</header>'}],
+            "create_files": [],
+            "summary": "Renamed header brand to Acoustic Studio",
+        }
+        rec = RecordingSession(self.project, [plan1, plan2_initial, plan2_rebased])
+        dc.apply_live_canvas_event(page_prompt("pink header"), rec.session)
+        dc.apply_live_canvas_event(page_prompt("rename brand to Acoustic Studio"), rec.session)
+        self.assertEqual(len(rec.requests), 2)
+
+        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": "chg-1"}, rec.session)
+        self.assertTrue(removed["ok"], removed)
+        self.assertEqual(len(rec.requests), 3, "true overlapping hunk must trigger Tier-2 re-synthesis")
+        self.assertEqual(
+            self.header.read_text(encoding="utf-8"),
+            'export function Header() {\n  return <header className="flex gap-4">Acoustic Studio</header>;\n}\n',
+        )
+        self.assertTrue(rec.session.changes[0].rebased)
+
+    def test_persisted_history_restores_across_restart_and_invalidates_on_external_checkout(self) -> None:
+        hist_file = self.project.root / ".dev/design/canvas-history.json"
+        rec1 = RecordingSession(self.project, [PAGE_PLAN])
+        rec1.session.history_path = hist_file
+        dc.apply_live_canvas_event(page_prompt("add filter bar"), rec1.session)
+        self.assertTrue(hist_file.is_file())
+
+        # Restarting a new LiveEditSession restores baseline + changes when disk matches head.
+        rec2 = RecordingSession(self.project, [])
+        rec2.session.history_path = hist_file
+        self.assertTrue(dc.load_session_history(rec2.session))
+        self.assertEqual([c.id for c in rec2.session.changes], ["chg-1"])
+
+        # External manual edit (e.g. `git checkout`) invalidates stale persisted history safely.
+        self.page.write_text(PAGE_TSX, encoding="utf-8")
+        rec3 = RecordingSession(self.project, [])
+        rec3.session.history_path = hist_file
+        self.assertFalse(dc.load_session_history(rec3.session))
+        self.assertEqual(rec3.session.changes, [])
+
 
 class RoleTimeoutAndCliTests(unittest.TestCase):
     def test_vision_role_timeout_resolves_to_150s(self) -> None:

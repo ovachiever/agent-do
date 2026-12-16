@@ -5,7 +5,7 @@ tools:
     - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
     - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
     - inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
-    - live-edit source files from whole-page Ask Page prompts (Cmd+K multi-file), element notes, token tweaks, and reorders during --watch (atomic writes, multi-file HUD undo, --passive to only log)
+    - live-edit source files from whole-page Ask Page prompts (Cmd+K multi-file), element notes, token tweaks, and reorders during --watch (atomic writes, non-linear Changes drawer with 3-way cherry-pick merge, --passive to log)
     - run sub-100ms offline AST template-cliche checks (--fast) and 63 rendered DOM physics, quality, and template-cliche rules across 375/768/1440 viewports joined with per-route parallel spatial vision critique
     commands:
       init: 'init [--explore <n>] [--branch <idx>] [--lock <idx>] [--archetype <slug>] [--mode <operate|persuade|read|experience>] [--brief <text>] [--lint] [--dir <path>] [--json]'

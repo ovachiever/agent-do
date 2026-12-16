@@ -54,6 +54,13 @@
     pageChatHistory: [],
     pageChatReturnFocus: null,
     pageModel: "auto",
+    changeDrawerOpen: false,
+    changeHistory: {
+      changes: [],
+      activeCount: 0,
+      totalCount: 0,
+      canReset: false,
+    },
   };
 
   const CANVAS_MODES = [
@@ -3029,6 +3036,37 @@
     ".page-input:focus { border-color: #22d3ee; }",
     ".page-row .send-btn { padding: 9px 14px; font-size: 12px; transition: background 150ms ease; }",
     ".send-btn:disabled { background: #1e293b; color: #8391a7; cursor: not-allowed; }",
+    "button.btn.changes-btn { color: #e2e8f0; border-color: rgba(148, 163, 184, 0.28); font-weight: 600; }",
+    'button.btn.changes-btn[data-has-changes="true"] { color: #a5f3fc; border-color: rgba(34, 211, 238, 0.4); }',
+    ".changes-count { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 15px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: rgba(34, 211, 238, 0.2); color: #67e8f9; font-size: 10px; font-weight: 700; }",
+    ".history-drawer { position: fixed; top: 16px; right: 16px; bottom: 72px; width: min(384px, calc(100vw - 32px)); max-height: calc(100vh - 88px); display: flex; flex-direction: column; background: rgba(12, 15, 22, 0.96); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px; box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55); backdrop-filter: blur(12px); pointer-events: auto; overflow: hidden; font-size: 12px; line-height: 1.45; }",
+    ".history-drawer[hidden], .changes-count[hidden] { display: none !important; }",
+    ".history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.18); background: rgba(15, 20, 30, 0.9); }",
+    ".history-title-wrap { display: flex; flex-direction: column; gap: 1px; min-width: 0; }",
+    ".history-title { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; }",
+    ".history-sub { font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
+    ".history-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }",
+    ".history-reset { appearance: none; border: 1px solid rgba(252, 211, 77, 0.35); background: rgba(252, 211, 77, 0.08); color: #fcd34d; border-radius: 5px; padding: 3px 8px; font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; }",
+    ".history-reset:hover:not(:disabled) { background: rgba(252, 211, 77, 0.18); }",
+    ".history-reset:disabled { opacity: 0.4; cursor: not-allowed; }",
+    ".history-close { appearance: none; border: 0; background: transparent; color: #94a3b8; cursor: pointer; font: inherit; font-size: 15px; line-height: 1; padding: 2px 6px; border-radius: 4px; }",
+    ".history-close:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }",
+    ".history-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; padding: 10px; }",
+    ".history-empty { color: #94a3b8; font-size: 11px; line-height: 1.5; padding: 16px 8px; text-align: center; }",
+    ".history-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 9px; border-radius: 7px; background: rgba(22, 27, 38, 0.88); border: 1px solid rgba(148, 163, 184, 0.2); transition: border-color 120ms ease, opacity 120ms ease; }",
+    '.history-item[data-enabled="false"] { opacity: 0.58; background: rgba(15, 19, 27, 0.7); border-style: dashed; }',
+    ".history-toggle { appearance: none; flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 4px; border: 1px solid rgba(148, 163, 184, 0.4); background: #0f141e; color: #4ade80; font: inherit; font-size: 11px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }",
+    '.history-item[data-enabled="true"] .history-toggle { border-color: rgba(74, 222, 128, 0.55); background: rgba(74, 222, 128, 0.14); }',
+    ".history-toggle:disabled, .history-remove:disabled { cursor: not-allowed; opacity: 0.45; }",
+    ".history-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }",
+    ".history-summary { color: #f1f5f9; font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }",
+    '.history-item[data-enabled="false"] .history-summary { text-decoration: line-through; color: #94a3b8; }',
+    ".history-idx { color: #67e8f9; font-weight: 700; margin-right: 5px; }",
+    ".history-meta { color: #94a3b8; font-size: 10px; line-height: 1.35; overflow-wrap: anywhere; }",
+    ".history-tag { display: inline-block; padding: 0 5px; margin-left: 4px; border-radius: 4px; font-size: 9.5px; font-weight: 600; background: rgba(34, 211, 238, 0.14); color: #67e8f9; }",
+    ".history-tag.muted { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }",
+    ".history-remove { appearance: none; flex: none; border: 0; background: transparent; color: #94a3b8; font: inherit; font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 4px; cursor: pointer; }",
+    ".history-remove:hover:not(:disabled) { background: rgba(244, 63, 94, 0.22); color: #fda4af; }",
     "button:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; }",
   ].join("\n");
 
@@ -3661,6 +3699,7 @@
     }
     renderLiveStatus();
     renderPageChat();
+    renderChangeDrawer();
   }
 
   function eventHitsHud(ev) {
@@ -3882,6 +3921,7 @@
     els.livePill.title = state.live.message || "";
     els.undoBtn.hidden = !state.live.canUndo;
     els.pageSend.disabled = pageSendDisabled();
+    renderChangeDrawer();
   }
 
   function setLiveStatus(status) {
@@ -4004,6 +4044,254 @@
     return emitPacket({ kind: "undo_edit" });
   }
 
+  function setChangeHistory(snapshot) {
+    const raw = snapshot && typeof snapshot === "object" ? snapshot : {};
+    const rows = Array.isArray(raw.changes)
+      ? raw.changes.map(function (item, idx) {
+          const row = item && typeof item === "object" ? item : {};
+          return {
+            id: String(row.id || "chg-" + (idx + 1)),
+            index: Number(row.index || idx + 1),
+            kind: String(row.kind || "annotation"),
+            intent: String(row.intent || ""),
+            summary: String(row.summary || row.intent || "Edit"),
+            files: Array.isArray(row.files) ? row.files.map(String) : [],
+            model: row.model ? String(row.model) : null,
+            turnId: row.turnId ? String(row.turnId) : null,
+            enabled: row.enabled !== false,
+            rebased: Boolean(row.rebased),
+          };
+        })
+      : [];
+    const activeCount = rows.filter(function (r) {
+      return r.enabled;
+    }).length;
+    state.changeHistory = {
+      changes: rows,
+      activeCount,
+      totalCount: rows.length,
+      canReset: activeCount > 0,
+    };
+    if (typeof raw.canUndo === "boolean") {
+      state.live.canUndo = raw.canUndo;
+    }
+    renderChangeDrawer();
+    if (els && els.undoBtn) {
+      els.undoBtn.hidden = !state.live.canUndo;
+    }
+    return getChangeHistoryState();
+  }
+
+  function getChangeHistoryState() {
+    return {
+      open: Boolean(state.changeDrawerOpen),
+      activeCount: state.changeHistory.activeCount,
+      totalCount: state.changeHistory.totalCount,
+      canReset: Boolean(state.changeHistory.canReset),
+      changes: state.changeHistory.changes.map(function (c) {
+        return { ...c, files: c.files.slice() };
+      }),
+    };
+  }
+
+  function openChangeDrawer() {
+    state.changeDrawerOpen = true;
+    renderChangeDrawer();
+    return getChangeHistoryState();
+  }
+
+  function closeChangeDrawer() {
+    state.changeDrawerOpen = false;
+    renderChangeDrawer();
+    return getChangeHistoryState();
+  }
+
+  function toggleChangeDrawer() {
+    return state.changeDrawerOpen ? closeChangeDrawer() : openChangeDrawer();
+  }
+
+  function requestRemoveChange(changeId) {
+    const id = String(changeId || "").trim();
+    if (!id) {
+      return Promise.resolve(null);
+    }
+    state.live.state = "applying";
+    state.live.message = "Removing change & replaying stack\u2026";
+    renderLiveStatus();
+    return emitPacket({ kind: "remove_change", changeId: id });
+  }
+
+  function requestToggleChange(changeId, enabled) {
+    const id = String(changeId || "").trim();
+    if (!id) {
+      return Promise.resolve(null);
+    }
+    const payload = { kind: "toggle_change", changeId: id };
+    if (typeof enabled === "boolean") {
+      payload.enabled = enabled;
+    }
+    state.live.state = "applying";
+    state.live.message =
+      enabled === false ? "Muting change\u2026" : "Replaying changes\u2026";
+    renderLiveStatus();
+    return emitPacket(payload);
+  }
+
+  function requestResetChanges(mode) {
+    const cleanMode =
+      String(mode || "").toLowerCase() === "clear" ? "clear" : "mute_all";
+    state.live.state = "applying";
+    state.live.message =
+      cleanMode === "clear"
+        ? "Clearing change history\u2026"
+        : "Resetting to clean baseline\u2026";
+    renderLiveStatus();
+    return emitPacket({ kind: "reset_changes", mode: cleanMode });
+  }
+
+  function renderChangeDrawer() {
+    if (!els || !els.historyDrawer || !els.changesBtn) {
+      return;
+    }
+    const hist = state.changeHistory;
+    const busy = state.live.state === "applying";
+    const showBtn = Boolean(state.config.liveEdit || hist.totalCount > 0);
+    els.changesBtn.hidden = !showBtn;
+    els.changesBtn.setAttribute(
+      "data-active",
+      String(Boolean(state.changeDrawerOpen)),
+    );
+    els.changesBtn.setAttribute(
+      "data-has-changes",
+      String(hist.activeCount > 0),
+    );
+    els.changesBtn.setAttribute(
+      "aria-expanded",
+      String(Boolean(state.changeDrawerOpen)),
+    );
+    els.changesCount.hidden = hist.totalCount === 0;
+    els.changesCount.textContent =
+      hist.activeCount === hist.totalCount
+        ? String(hist.totalCount)
+        : hist.activeCount + "/" + hist.totalCount;
+
+    els.historyDrawer.hidden = !state.changeDrawerOpen;
+    els.historySub.textContent =
+      hist.totalCount === 0
+        ? "Uncommitted working-tree edits"
+        : hist.activeCount +
+          " active of " +
+          hist.totalCount +
+          " \u00b7 uncommitted on disk";
+
+    if (hist.totalCount > 0 && hist.activeCount === 0) {
+      els.historyReset.textContent = "Clear List";
+      els.historyReset.disabled = busy;
+      els.historyReset.setAttribute("data-reset-mode", "clear");
+    } else {
+      els.historyReset.textContent = "Reset All";
+      els.historyReset.disabled = busy || hist.activeCount === 0;
+      els.historyReset.setAttribute("data-reset-mode", "mute_all");
+    }
+
+    const list = els.historyList;
+    list.textContent = "";
+    if (hist.changes.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "history-empty";
+      empty.textContent =
+        "No live edits yet in this session. Each Ask Page or element edit lands here in plain English so you can mute (\u2713) or remove (\u00d7) any single change while keeping the rest.";
+      list.appendChild(empty);
+      return;
+    }
+
+    for (let i = 0; i < hist.changes.length; i += 1) {
+      const entry = hist.changes[i];
+      const item = document.createElement("div");
+      item.className = "history-item";
+      item.setAttribute("data-change-id", entry.id);
+      item.setAttribute("data-enabled", String(Boolean(entry.enabled)));
+
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.className = "history-toggle";
+      toggle.disabled = busy;
+      toggle.textContent = entry.enabled ? "\u2713" : "";
+      toggle.title = entry.enabled
+        ? "Temporarily mute this change (keep in list)"
+        : "Re-apply this change";
+      toggle.setAttribute(
+        "aria-label",
+        (entry.enabled ? "Mute change #" : "Re-apply change #") + entry.index,
+      );
+      toggle.setAttribute("aria-pressed", String(Boolean(entry.enabled)));
+      toggle.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        requestToggleChange(entry.id, !entry.enabled);
+      });
+
+      const body = document.createElement("div");
+      body.className = "history-body";
+      const sum = document.createElement("div");
+      sum.className = "history-summary";
+      const idxSpan = document.createElement("span");
+      idxSpan.className = "history-idx";
+      idxSpan.textContent = "#" + entry.index;
+      sum.appendChild(idxSpan);
+      sum.appendChild(document.createTextNode(entry.summary));
+
+      const meta = document.createElement("div");
+      meta.className = "history-meta";
+      const filePart =
+        entry.files.length <= 2
+          ? entry.files.join(", ")
+          : entry.files.length + " files";
+      const modelBadge = shortModelBadge(entry.model);
+      const intentSnippet =
+        entry.intent && entry.intent !== entry.summary
+          ? '"' +
+            (entry.intent.length > 56
+              ? entry.intent.slice(0, 55) + "\u2026"
+              : entry.intent) +
+            '"'
+          : "";
+      meta.textContent = [intentSnippet, filePart, modelBadge]
+        .filter(Boolean)
+        .join(" \u00b7 ");
+      if (!entry.enabled) {
+        const mutedTag = document.createElement("span");
+        mutedTag.className = "history-tag muted";
+        mutedTag.textContent = "Muted";
+        meta.appendChild(mutedTag);
+      } else if (entry.rebased) {
+        const rebasedTag = document.createElement("span");
+        rebasedTag.className = "history-tag";
+        rebasedTag.textContent = "Rebased";
+        meta.appendChild(rebasedTag);
+      }
+
+      body.appendChild(sum);
+      body.appendChild(meta);
+
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "history-remove";
+      remove.disabled = busy;
+      remove.textContent = "\u00d7";
+      remove.title = "Remove this change and cleanly merge remaining changes";
+      remove.setAttribute("aria-label", "Remove change #" + entry.index);
+      remove.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        requestRemoveChange(entry.id);
+      });
+
+      item.appendChild(toggle);
+      item.appendChild(body);
+      item.appendChild(remove);
+      list.appendChild(item);
+    }
+  }
+
   function getHudButtonRect(name) {
     if (!els) {
       return null;
@@ -4023,6 +4311,26 @@
       btn = els.pageInput;
     } else if (name === "page-chip-remove") {
       btn = els.pageChipRemove;
+    } else if (name === "changes") {
+      btn = els.changesBtn;
+    } else if (name === "changes-reset") {
+      btn = els.historyReset;
+    } else if (name === "changes-close") {
+      btn = els.historyClose;
+    } else if (String(name).startsWith("change-remove:")) {
+      const cid = String(name).slice("change-remove:".length);
+      btn =
+        els.historyList &&
+        els.historyList.querySelector(
+          '.history-item[data-change-id="' + cid + '"] .history-remove',
+        );
+    } else if (String(name).startsWith("change-toggle:")) {
+      const cid = String(name).slice("change-toggle:".length);
+      btn =
+        els.historyList &&
+        els.historyList.querySelector(
+          '.history-item[data-change-id="' + cid + '"] .history-toggle',
+        );
     } else {
       btn = els.modeBar.querySelector(
         'button[data-mode="' + String(name).replace(/[^a-z]/gi, "") + '"]',
@@ -4529,10 +4837,29 @@
           handlePageBarKeydown(ev);
           return;
         }
+        if (
+          (ev.metaKey || ev.ctrlKey) &&
+          !ev.altKey &&
+          ev.shiftKey &&
+          String(ev.key).toLowerCase() === "h"
+        ) {
+          ev.preventDefault();
+          swallowKey(ev);
+          if (!ev.repeat) {
+            toggleChangeDrawer();
+          }
+          return;
+        }
         if (ev.key === "Escape" && state.pageChatOpen) {
           ev.preventDefault();
           swallowKey(ev);
           closePageChat();
+          return;
+        }
+        if (ev.key === "Escape" && state.changeDrawerOpen) {
+          ev.preventDefault();
+          swallowKey(ev);
+          closeChangeDrawer();
           return;
         }
         if (ev.key === "Escape") {
@@ -4678,6 +5005,67 @@
       pageInput,
       pageSend,
       pageModelBtns,
+    };
+  }
+
+  function buildChangeDrawer() {
+    const historyDrawer = document.createElement("aside");
+    historyDrawer.className = "history-drawer";
+    historyDrawer.hidden = true;
+    historyDrawer.setAttribute("role", "complementary");
+    historyDrawer.setAttribute("aria-label", "Live Changes History");
+
+    const historyHead = document.createElement("div");
+    historyHead.className = "history-head";
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "history-title-wrap";
+    const historyTitle = document.createElement("div");
+    historyTitle.className = "history-title";
+    historyTitle.textContent = "Live Changes";
+    const historySub = document.createElement("div");
+    historySub.className = "history-sub";
+    historySub.textContent = "Uncommitted working-tree edits";
+    titleWrap.appendChild(historyTitle);
+    titleWrap.appendChild(historySub);
+
+    const actions = document.createElement("div");
+    actions.className = "history-actions";
+    const historyReset = document.createElement("button");
+    historyReset.type = "button";
+    historyReset.className = "history-reset";
+    historyReset.textContent = "Reset All";
+    historyReset.disabled = true;
+    historyReset.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      const mode = historyReset.getAttribute("data-reset-mode") || "mute_all";
+      requestResetChanges(mode);
+    });
+    const historyClose = document.createElement("button");
+    historyClose.type = "button";
+    historyClose.className = "history-close";
+    historyClose.textContent = "\u00d7";
+    historyClose.setAttribute("aria-label", "Close Live Changes drawer");
+    historyClose.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      closeChangeDrawer();
+    });
+    actions.appendChild(historyReset);
+    actions.appendChild(historyClose);
+    historyHead.appendChild(titleWrap);
+    historyHead.appendChild(actions);
+
+    const historyList = document.createElement("div");
+    historyList.className = "history-list";
+    historyList.setAttribute("role", "list");
+
+    historyDrawer.appendChild(historyHead);
+    historyDrawer.appendChild(historyList);
+    return {
+      historyDrawer,
+      historySub,
+      historyReset,
+      historyClose,
+      historyList,
     };
   }
 
@@ -4867,7 +5255,25 @@
     });
     modeBar.insertBefore(askBtn, sep);
 
+    const changesBtn = document.createElement("button");
+    changesBtn.type = "button";
+    changesBtn.className = "btn changes-btn";
+    changesBtn.title = "Open right-hand Live Changes history drawer";
+    changesBtn.appendChild(document.createTextNode("Changes"));
+    const changesCount = document.createElement("span");
+    changesCount.className = "changes-count";
+    changesCount.hidden = true;
+    changesCount.textContent = "0";
+    changesBtn.appendChild(changesCount);
+    changesBtn.hidden = true;
+    changesBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      toggleChangeDrawer();
+    });
+    modeBar.appendChild(changesBtn);
+
     const pageChat = buildPageBar();
+    const changeDrawer = buildChangeDrawer();
     dock.appendChild(pageChat.pageBar);
     dock.appendChild(protoBar);
     dock.appendChild(modeBar);
@@ -4879,6 +5285,7 @@
     layer.appendChild(hoverTag);
     layer.appendChild(scrubPill);
     layer.appendChild(popover);
+    layer.appendChild(changeDrawer.historyDrawer);
     layer.appendChild(dock);
     shadowRootRef.appendChild(layer);
 
@@ -4905,7 +5312,10 @@
       livePill,
       undoBtn,
       askBtn,
+      changesBtn,
+      changesCount,
       ...pageChat,
+      ...changeDrawer,
     };
 
     renderHud();
@@ -4968,6 +5378,7 @@
         altScrubPending: Boolean(state.altScrub),
         lastScrubPill: state.lastScrubPill,
         pageChatOpen: state.pageChatOpen,
+        changeDrawerOpen: state.changeDrawerOpen,
       };
     },
     openPageChat,
@@ -4976,6 +5387,14 @@
     setPageModel,
     getPageChatState,
     submitPagePrompt,
+    setChangeHistory,
+    getChangeHistoryState,
+    openChangeDrawer,
+    closeChangeDrawer,
+    toggleChangeDrawer,
+    requestRemoveChange,
+    requestToggleChange,
+    requestResetChanges,
     collectPageBlueprint: function () {
       return collectPageBlueprint();
     },

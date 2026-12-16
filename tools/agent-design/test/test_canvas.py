@@ -2108,6 +2108,52 @@ primitives:
         self.assertIsNotNone(res["rscFrame"])
         self.assertEqual(res["rscCleaned"], "app/login/page.tsx")
 
+    def test_22_right_hand_changes_drawer_toggles_and_removes_middle_change(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        res = self._eval(
+            """(async () => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.setChangeHistory({
+                  activeCount: 3,
+                  totalCount: 3,
+                  canUndo: true,
+                  canReset: true,
+                  changes: [
+                    { id: 'chg-1', index: 1, kind: 'page_prompt', intent: 'tighten gap', summary: 'Tightened outer grid gap', files: ['app/page.tsx'], model: 'anthropic/claude-opus-5-5', enabled: true },
+                    { id: 'chg-2', index: 2, kind: 'page_prompt', intent: 'psychedelic eggs', summary: 'Added psychedelic floating eggs', files: ['app/page.tsx', 'app/globals.css'], model: 'anthropic/claude-opus-5-5', enabled: true },
+                    { id: 'chg-3', index: 3, kind: 'annotation', intent: 'compact footer', summary: 'Compacted footer padding', files: ['app/page.tsx'], model: 'anthropic/claude-sonnet-5-5', enabled: true }
+                  ]
+                });
+                const opened = api.openChangeDrawer();
+                const btnRect = api.getHudButtonRect('changes');
+                const rmRect = api.getHudButtonRect('change-remove:chg-2');
+                const tgRect = api.getHudButtonRect('change-toggle:chg-1');
+                const togglePkt = await api.requestToggleChange('chg-1', false);
+                const removePkt = await api.requestRemoveChange('chg-2');
+                const resetPkt = await api.requestResetChanges();
+                const closed = api.closeChangeDrawer();
+                return { opened, btnRect, rmRect, tgRect, togglePkt, removePkt, resetPkt, closed };
+            })()"""
+        )
+        self.assertTrue(res["opened"]["open"])
+        self.assertEqual(res["opened"]["activeCount"], 3)
+        self.assertIsNotNone(res["btnRect"])
+        self.assertIsNotNone(res["rmRect"])
+        self.assertIsNotNone(res["tgRect"])
+        self.assertEqual(
+            (res["togglePkt"]["kind"], res["togglePkt"]["changeId"], res["togglePkt"]["enabled"]),
+            ("toggle_change", "chg-1", False),
+        )
+        self.assertEqual(
+            (res["removePkt"]["kind"], res["removePkt"]["changeId"]),
+            ("remove_change", "chg-2"),
+        )
+        self.assertEqual(
+            (res["resetPkt"]["kind"], res["resetPkt"]["mode"]),
+            ("reset_changes", "mute_all"),
+        )
+        self.assertFalse(res["closed"]["open"])
+
 
 if __name__ == "__main__":
     unittest.main()
