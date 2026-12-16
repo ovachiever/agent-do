@@ -14,7 +14,7 @@
   </p>
 </div>
 
-`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **104 production tools** (`977` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design and anti-slop prose gates.
+`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **104 production tools** (`977` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design, anti-slop prose, and repository hygiene gates.
 
 ---
 
@@ -67,7 +67,7 @@ agent-do find playwright
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
 | **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live browser HUD that edits `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
-| **AI filler in docs and reports:** Agents ship em-dash chains, stock buzzwords, and repetitive phrasing across Markdown and exported PDF or Office decks. | **Turn-end prose gate (`deai`):** 345 statistical and structural rules across `.md`, `.html`, `.pdf`, `.docx`, `.pptx`, `.odt`, and `.rtf`, blocking turn completion until documents pass. |
+| **AI filler in docs & repo mess:** Agents ship em-dash chains and buzzwords in docs/PDFs, or leave behind scratch files, broken doc links, and hardcoded local paths. | **Turn-end prose & repository hygiene gates (`deai` + `hygiene`):** `346` prose rules across `.md`/`.pdf`/`.docx`/`.pptx` plus sub-100ms leak, scratch-sprawl, code-safety, doc-link, and Git `pre-commit`/`pre-push` guards. |
 | **Context bloat from memory dumps:** Injecting thousands of tokens of old lessons at session start wastes context and gets ignored mid-turn. | **Zero-dump sensor tripwires (`zpc`):** Zero bytes injected at startup; leased, code-anchored warnings fire right before a matching command, file path, or prompt. |
 
 ---
@@ -114,13 +114,14 @@ agent-do design audit http://localhost:3000 --json
 
 ---
 
-### 3. Automatic Anti-slop Prose Gate (`agent-do deai`)
+### 3. Automatic Anti-slop Prose & Repository Hygiene Gates (`agent-do deai` + `agent-do hygiene`)
 
-`agent-do deai` catches AI writing tells across engineering docs, executive memos, long-form drafts, and exported PDF or Office files without rewriting text behind the author's back:
+`agent-do deai` and `agent-do hygiene` keep both outward writing and repository state clean before a turn ends or a commit pushes:
 
-- **Context-aware registers (`--register auto`):** Automatically routes repository docs (`README.md`, `docs/`, `CHANGELOG.md`) to `default` (where technical nouns stay legal), standalone deliverables and Office/PDF files to `briefing` (where literal nouns like `engine`, `threshold`, and `architecture` stay legal while corporate buzzwords, rhetorical triads, and statistical word-bank overuse are flagged), and long-form writing (`drafts/`, `essays/`, `books/`) to `all` (`345` rules across `5` packs).
-- **Zero-pip PDF & Office extraction:** Reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` using only the Python standard library and `.pdf` via `pdftotext`, anchoring findings to exact pages, slides, or paragraphs (`page 4:line 12`, `slide 3:line 2`, `p14`) alongside exact Poisson `cuts_needed` targets.
-- **Quotes, visible waivers & 5-runtime `Stop` gate:** Masks attributed `<!-- deai-quote: ... -->` blocks and honors auditable `<!-- deai-allow: ... -->` waivers that state a reason. A per-session turn-watermark ledger (`lib/prose_turn_ledger.py`) tracks every document created or modified during a turn (including files generated by shell scripts or PDF builders) and blocks turn exit across all five supported agent runtimes until findings are resolved (releasing cleanly after at most two bounces if hits stop decreasing).
+- **Context-aware prose registers (`deai --register auto`):** Automatically routes repository docs (`README.md`, `docs/`, `CHANGELOG.md`) to `default` (where technical nouns stay legal), standalone deliverables and Office/PDF files to `briefing` (where literal nouns like `engine`, `threshold`, and `architecture` stay legal while corporate buzzwords, rhetorical triads, and statistical word-bank overuse are flagged), and long-form writing (`drafts/`, `essays/`, `books/`) to `all` (`346` rules across `5` packs).
+- **Zero-pip PDF & Office extraction (`deai`):** Reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` using only the Python standard library and `.pdf` via `pdftotext`, anchoring findings to exact pages, slides, or paragraphs (`page 4:line 12`, `slide 3:line 2`, `p14`) alongside exact Poisson `cuts_needed` targets, attributed `<!-- deai-quote: ... -->` masking, and visible `<!-- deai-allow: ... -->` waivers.
+- **Deterministic repository hygiene (`hygiene`):** Zero-dependency checks (`init`, `lint`, `audit`, `guard`) across five objective categories: credential/machine-path/public-identity `leakage` (`private` vs. `public` posture aware), scratch and root-clutter `sprawl` (`.dev/` stays open as the local scratch sandbox), unsafe inline shell-to-code interpolation and stub `code_slop`, broken relative Markdown `doc_rot` (triggered automatically when files are moved or deleted), and unpushed commit `history`.
+- **5-runtime `Stop` gates & enforcing Git guards:** Session-isolated turn ledgers (`lib/prose_turn_ledger.py` and `lib/hygiene_turn_ledger.py`) check only files attributed to the active session so concurrent workers never block each other, while `bootstrap` and `SessionStart` install chain-safe Git `pre-commit` and `pre-push` guards.
 
 ---
 
@@ -185,7 +186,7 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 | :--- | :--- |
 | **Multi-Agent Core & Governance** (`12`) | `manna`, `coord`, `zpc`, `context`, `brief`, `harness`, `models`, `spec`, `swarm`, `agent`, `sessions`, `learn` |
 | **Browser, Web & API Capture** (`4`) | `browse` (headless/headed Playwright + `@ref` snapshots + SSO login), `unbrowse` (traffic-to-skill capture), `api`, `auth` (encrypted SSO/TOTP/passkey/mailbox auth orchestrator) |
-| **Design, Prose & Repository Quality** (`4`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (345-rule prose/PDF/Office linter), `hygiene` (source leaks, scratch files, code checks, documentation links, Git guards), `figma` |
+| **Design, Prose & Repository Quality** (`4`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (346-rule prose/PDF/Office linter), `hygiene` (source leaks, scratch files, code checks, documentation links, Git guards), `figma` |
 | **Git, GitHub, Reviews & CI** (`5`) | `git` (secret-scanned commits, worktrees, Managed Integration), `gh` (inbox, PRs, threads, checks, merge), `ci` (failure triage), `coderabbit`, `linear` |
 | **Cloud, Hosting, DNS & Observability** (`12`) | `cloudflare`, `vercel`, `render`, `supabase`, `gcp`, `cloud`, `docker`, `k8s`, `vm`, `namecheap`, `dns`, `ssh` |
 | **Monitoring, Logs & Incident Response** (`5`) | `sentry`, `betterstack`, `cronitor`, `logs`, `metrics` |

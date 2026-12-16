@@ -2,7 +2,7 @@
 
 ## Overview
 
-agent-do is a universal automation layer for AI coding agents. One bash dispatcher fronts 103 registered tools and six cross-cutting layers:
+agent-do is a universal automation layer for AI coding agents. One bash dispatcher fronts 104 registered tools and six cross-cutting layers:
 
 1. **Structured CLI API**: direct tool invocation, no LLM in the path
 2. **Contracts layer**: machine-readable per-verb safety declarations, validated and audited
@@ -160,12 +160,12 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── live/ + live.sh     # +live(...) runtime gating for desktop/browser control
 │   └── capture/            # Shared capture pipeline (browse + unbrowse)
 ├── hooks/
-│   ├── claude/             # Canonical Claude Code hooks (16 scripts, 26 registrations)
-│   ├── codex/              # Codex hook adapters and registration template (12 hooks)
-│   ├── cursor/             # Cursor protocol adapters and wrappers (10 active hooks)
+│   ├── claude/             # Canonical Claude Code hooks (17 scripts, 29 registrations)
+│   ├── codex/              # Codex hook adapters and registration template (13 hooks)
+│   ├── cursor/             # Cursor protocol adapters and wrappers (14 active hooks)
 │   ├── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
 │   └── opencode/           # OpenCode 2.x plugin and lifecycle adapter
-├── tools/agent-*           # 103 tools (standalone scripts + directory-based tools)
+├── tools/agent-*           # 104 tools (standalone scripts + directory-based tools)
 ├── models.yaml             # 8 internal model roles across 4 providers + published limits
 ├── registry.yaml           # Master tool catalog with contracts and bounds
 └── test.sh                 # Test suite (gate inventory below)
@@ -196,7 +196,7 @@ Registries merge with higher priority overwriting lower:
 
 ## Contracts Layer
 
-The five-beat mental model (Connect → Snapshot → Interact → Verify → Save) is machine-readable. All 103 tools declare `contracts:` blocks (`./agent-do harness contracts validate` prints `Tools: 103 Declared: 103` with zero errors and zero warnings). Snapshot/verify verbs are reads; connect/interact/save verbs are writes. Seven orthogonal attributes cover the shapes beats cannot express (`lib/registry.py:CONTRACT_ATTRIBUTES`):
+The five-beat mental model (Connect → Snapshot → Interact → Verify → Save) is machine-readable. All 104 tools declare `contracts:` blocks (`./agent-do harness contracts validate` prints `Tools: 104 Declared: 104` with zero errors and zero warnings). Snapshot/verify verbs are reads; connect/interact/save verbs are writes. Seven orthogonal attributes cover the shapes beats cannot express (`lib/registry.py:CONTRACT_ATTRIBUTES`):
 
 | Attribute | Meaning |
 |-----------|---------|
@@ -237,7 +237,7 @@ No tool merges without a contracts declaration: the gate runs in `./test.sh` and
 
 ### Bounds: the second property the machine holds (`lib/bounds.py`)
 
-Contracts hold "which beats does this verb perform" across 103 tools without anyone remembering to. Bounds hold the next one: **a command that caps its output declares where the cap came from.** Same registry, same gate, same run; a doc line fixes nothing, and this repo measured what instructions are worth (518 lessons, zero structural readers).
+Contracts hold "which beats does this verb perform" across 104 tools without anyone remembering to. Bounds hold the next one: **a command that caps its output declares where the cap came from.** Same registry, same gate, same run; a doc line fixes nothing, and this repo measured what instructions are worth (518 lessons, zero structural readers).
 
 **Declaration** (`bounds:` beside `contracts:`), keyed by verb, or `*` for caps in shared library code that belong to no single verb. Four sources, and the source picks which enforcement applies:
 
@@ -793,7 +793,7 @@ json_list ...                # JSON array output
 
 ## Tool Concurrency Classification
 
-Every tool declares `concurrency: read|write|mixed` in `registry.yaml`; the counts in the current registry are 16 read, 17 write, 70 mixed (103 total). The field is a coarse summary validated against the contracts write surface; per-verb truth lives in the contracts blocks, and `harness contracts surface --json` is the machine-readable form orchestrators should consume. Read-only tools parallelize freely; write tools serialize; mixed tools require per-command inspection.
+Every tool declares `concurrency: read|write|mixed` in `registry.yaml`; the counts in the current registry are 16 read, 17 write, 71 mixed (104 total). The field is a coarse summary validated against the contracts write surface; per-verb truth lives in the contracts blocks, and `harness contracts surface --json` is the machine-readable form orchestrators should consume. Read-only tools parallelize freely; write tools serialize; mixed tools require per-command inspection.
 
 ## Exit Codes
 
