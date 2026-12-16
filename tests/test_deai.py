@@ -39,7 +39,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [261, 66, 18])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [262, 66, 18])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -63,6 +63,43 @@ class DeaiTests(unittest.TestCase):
             with self.subTest(register=register):
                 self.assertTrue({"delve", "tapestry", "worth-noting"} <= self.ids(
                     "We delve into a tapestry. It is worth noting the result.", register))
+
+    def test_dogfood_forms_flag_in_every_register(self):
+        forms = ("dogfood", "dogfoods", "dogfooded", "dogfooding",
+                 "dog-food", "dog-foods", "dog-fooded", "dog-fooding")
+        for register in deai.REGISTERS:
+            for form in forms:
+                for text in (form, form.upper(), form.title()):
+                    with self.subTest(register=register, text=text):
+                        result = self.lint(text, register)
+                        self.assertFalse(result["clean"])
+                        self.assertEqual({f["rule"] for f in result["findings"]}, {"dogfood"})
+                        self.assertEqual(result["findings"][0]["tier"], 1)
+
+    def test_dogfood_literal_words_and_substrings_pass_cleanly(self):
+        for register in deai.REGISTERS:
+            for text in ("We picked up a bag of dog food on the way home.",
+                         "predogfood dogfoodstuff dogfoodingly predog-fooded dog-foodstuff"):
+                with self.subTest(register=register, text=text):
+                    result = self.lint(text, register)
+                    self.assertTrue(result["clean"])
+                    self.assertEqual(result["findings"], [])
+
+    def test_dogfood_reasoned_waiver_is_visible_in_every_register(self):
+        reason = "quoting internal engineering postmortem"
+        text = f"<!-- deai-allow dogfood: {reason} -->\nWe dogfooded it.\n"
+        for register in deai.REGISTERS:
+            with self.subTest(register=register):
+                result = self.lint(text, register)
+                self.assertTrue(result["clean"])
+                self.assertEqual(result["findings"], [])
+                self.assertNotIn("refused_waivers", result)
+                self.assertEqual(len(result["waivers"]), 1)
+                waiver = result["waivers"][0]
+                self.assertEqual(waiver["rule"], "dogfood")
+                self.assertEqual(waiver["reason"], reason)
+                self.assertEqual(waiver["scope"], "line")
+                self.assertEqual(waiver["waived_occurrences"], 1)
 
     def test_recent_tells_keep_their_own_resolution_floor(self):
         cases = {"tour-guide": "Let me explain the result.",
@@ -184,6 +221,11 @@ class DeaiTests(unittest.TestCase):
             with self.subTest(command=command):
                 result = self.cli(*command)
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                if command[0] == "validate":
+                    payload = json.loads(result.stdout)
+                    self.assertIs(payload["success"], True)
+                    self.assertEqual(payload["total_rules"], len(self.catalog["rules"]))
+                    self.assertEqual(payload["total_packs"], len(self.packs))
         payload = json.loads(result.stdout)
         self.assertEqual(payload["total_packs"], 1)
         self.assertEqual(len(payload["rules"]), len(self.catalog["rules"]))

@@ -5,7 +5,7 @@
     "commit": "71c1c20b768dfbaa921fdcedf6b2620959dd1c98",
     "files": {
       "scripts/lint-ai-speak.py": "5db8e758046e98dbbf18e1038c9a99b3024dc4879ff1805940b52fec10e7cb34",
-      "voice/ai-speak-lexicon.md": "1f28c830b2a7fd8f89748d002c935b9d60f569c1802b6249987029889477c1ec"
+      "voice/ai-speak-lexicon.md": "8d58877f7fb91694a1e073a92b0ed612aebeb89183d6fcedeada67417a6ee1c1"
     },
     "imported_on": "2026-09-18"
   },
@@ -3211,6 +3211,13 @@
       "label": "indelible",
       "pattern": "\\bindelible\\b",
       "evidence": "WP puffery; ai-speak-lexicon.md, Tier 1"
+    },
+    {
+      "id": "dogfood",
+      "tier": 1,
+      "label": "dogfood",
+      "pattern": "\\bdog-?food(?:s|ed|ing)?\\b",
+      "evidence": "house; insider product-testing jargon ('dogfood', 'dogfooded', 'dogfooding'); ai-speak-lexicon.md, Tier 1"
     },
     {
       "id": "deep-dive",

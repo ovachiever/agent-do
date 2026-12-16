@@ -77,6 +77,7 @@ Inflection families included (delve/delves/delved/delving).
 | crucial* | [MEASURED] Kobak gap δ=0.037; Reinhart; house ban |
 | pivotal*, robust*, leverage*, nuanced, seamless*, holistic*, paradigm*, foundational, load-bearing, structural(-as-praise), deep dive, unpack, at its core | [MEASURED] house ban 2026-08-31; robust/leverage also J&W ChatGPT favorites |
 | myriad, plethora, nestled, transformative, unwavering, indelible | [MEASURED] WP AI vocabulary / puffery |
+| dogfood / dogfooded / dogfooding (including hyphenated forms) | House/editorial ban on insider product-testing jargon across all registers. Say "test on our own work", "use in production", or "verify against the repository", as appropriate. Literal two-word "dog food" is allowed. |
 | a/the testament to; stands as a | [MEASURED] Pangram AI phrase; WP puffery |
 | plays a crucial/vital/key/pivotal/significant role | [MEASURED] WP puffery |
 | in today's ... world/landscape/era; fast-paced; rapidly evolving; ever-evolving | [MEASURED] Pangram AI phrase; WP buzzspeak |
