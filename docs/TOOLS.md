@@ -50,7 +50,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [db](#db) | Control database clients | mixed | 5 |
 | [deai](#deai) | Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction | mixed | 5 |
 | [debug](#debug) | Control debuggers | read | 5 |
-| [design](#design) | Stateless design invariant engine: root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, Shadow-DOM live canvas HUD, and 3-pass rendered DOM physics + spatial vision audit | mixed | 4 |
+| [design](#design) | Design invariant engine: DESIGN.md tokens/archetypes, vector/depth/photo assets, live canvas HUD, and DOM + vision audit | mixed | 4 |
 | [discord](#discord) | Control Discord | mixed | 2 |
 | [dns](#dns) | DNS lookups and resolution diagnostics (read-only; record writes live in namecheap/cloudflare) | read | 2 |
 | [docker](#docker) | Control Docker containers | write | 7 |
@@ -96,7 +96,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [printer](#printer) | Printer control | write | 3 |
 | [prompt](#prompt) | Prompt management and templating | read | 4 |
 | [psql](#psql) | PostgreSQL CLI wrapper for AI agents over the native psql binary | mixed | 24 |
-| [render](#render) | Full-surface Render.com control: services (create/update/delete/lifecycle), deploys (trigger/show/cancel/rollback), one-off jobs, cron runs, env vars + secret files, env groups, postgres lifecycle + creds + recovery, key value, blueprints, custom domains + headers + routes, persistent disks + snapshots, dedicated IPs, registry credentials, projects + environments, webhooks, notifications, maintenance, audit logs, owners, observability (logs + metrics) | write | 46 |
+| [render](#render) | Full-surface Render.com control: services, deploys, jobs, cron, env vars/groups, Postgres, Key Value, blueprints, domains, disks, and observability | write | 46 |
 | [repl](#repl) | Control interactive REPLs (Python, Node, psql, etc.) | mixed | 5 |
 | [resend](#resend) | Resend domain management and DNS verification: exact records, verification state, and public DNS checks | mixed | 7 |
 | [screen](#screen) | Vision-based screen perception and control (macOS) | mixed | 9 |
@@ -113,7 +113,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [swarm](#swarm) | Multi-agent orchestration | write | 4 |
 | [tail](#tail) | Wrap dev commands, capture output to log files for AI agents | read | 11 |
 | [teams](#teams) | Microsoft Teams control | mixed | 4 |
-| [transcribe](#transcribe) | Source-to-transcript ingestion pipeline (YouTube URLs, authenticated downloads, Whisper API + local Whisper + caption fallbacks, batch, cost preflight, structured JSON) | mixed | 4 |
+| [transcribe](#transcribe) | Source-to-transcript pipeline (YouTube, local media, Whisper API/local + captions, batch, cost preflight) | mixed | 4 |
 | [tui](#tui) | Control any terminal/TUI application via tmux | mixed | 7 |
 | [unbrowse](#unbrowse) | Standalone API traffic capture → reusable curl-based skills. For SSO/MFA → headless handoff, use browse login instead. | mixed | 9 |
 | [usb](#usb) | USB device management | mixed | 3 |
@@ -1454,7 +1454,7 @@ agent-do db query 'SELECT * FROM users'
 
 ### deai
 
-Offline prose linter with 352 rules across five register packs. Findings include 3-sentence context windows. Use `--pool` to measure rates across files within each register. The Stop hook enables pooling when a turn touches multiple documents. Cut guidance applies to the pool as a whole. Rewrite whole sentences instead of replacing flagged words with filler.
+Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction
 
 Concurrency: `mixed`
 
@@ -1534,7 +1534,7 @@ agent-do debug print x
 
 ### design
 
-Stateless design invariant engine: root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, Shadow-DOM live canvas HUD, and 3-pass rendered DOM physics + spatial vision audit
+Design invariant engine: DESIGN.md tokens/archetypes, vector/depth/photo assets, live canvas HUD, and DOM + vision audit
 
 Concurrency: `mixed`
 
@@ -1543,7 +1543,7 @@ Concurrency: `mixed`
 - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
 - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
 - inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
-- live-edit resolved source files from canvas notes, token tweaks, and reorders during --watch (atomic writes for Fast Refresh, HUD undo, --passive to only log)
+- live-edit source files from whole-page Ask Page prompts (Cmd+K multi-file), element notes, token tweaks, and reorders during --watch (atomic writes, multi-file HUD undo, --passive to only log)
 - run sub-100ms offline AST template-cliche checks (--fast) and 63 rendered DOM physics, quality, and template-cliche rules across 375/768/1440 viewports joined with per-route parallel spatial vision critique
 
 **Commands**
@@ -3707,7 +3707,7 @@ agent-do psql dump backup.sql --schema-only
 
 ### render
 
-Full-surface Render.com control: services (create/update/delete/lifecycle), deploys (trigger/show/cancel/rollback), one-off jobs, cron runs, env vars + secret files, env groups, postgres lifecycle + creds + recovery, key value, blueprints, custom domains + headers + routes, persistent disks + snapshots, dedicated IPs, registry credentials, projects + environments, webhooks, notifications, maintenance, audit logs, owners, observability (logs + metrics)
+Full-surface Render.com control: services, deploys, jobs, cron, env vars/groups, Postgres, Key Value, blueprints, domains, disks, and observability
 
 Concurrency: `write`
 
@@ -4641,7 +4641,7 @@ agent-do teams chat john
 
 ### transcribe
 
-Source-to-transcript ingestion pipeline (YouTube URLs, authenticated downloads, Whisper API + local Whisper + caption fallbacks, batch, cost preflight, structured JSON)
+Source-to-transcript pipeline (YouTube, local media, Whisper API/local + captions, batch, cost preflight)
 
 Concurrency: `mixed`
 
