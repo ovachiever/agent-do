@@ -279,6 +279,28 @@ run_suite() {
     ACTIVE_PIDS+=("$!")
 }
 
+run_serial_suite() {
+    local desc="$1"
+    shift
+    SUITE_IDX=$((SUITE_IDX + 1))
+    if (( (SUITE_IDX - 1) % SHARD_TOTAL != SHARD_INDEX - 1 )); then
+        return 0
+    fi
+    wait_all_suites
+    local idx="$SUITE_IDX"
+    local suite_home="$TEST_HOME/suite-$idx"
+    local suite_tmp="$suite_home/tmp"
+    mkdir -p "$suite_home" "$suite_tmp"
+    local start_s=$SECONDS
+    local output
+    if output=$(AGENT_DO_HOME="$suite_home" TMPDIR="$suite_tmp" "$@" 2>&1); then
+        pass "$desc ($((SECONDS - start_s))s)"
+    else
+        fail "$desc ($((SECONDS - start_s))s)" "command failed: $*"
+        echo "$output" | tail -25 | sed 's/^/      | /'
+    fi
+}
+
 echo "Testing agent-do (shard $SHARD_INDEX/$SHARD_TOTAL, jobs $TEST_JOBS)..."
 echo
 
@@ -308,15 +330,10 @@ run_suite "transcribe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_transcribe.py
 run_suite "handbrake tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_handbrake.py"
 run_suite "substack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_substack.py"
 run_suite "deai prose and register tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_deai.py"
-run_suite "design live browser DOM line-box math tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_dom_line_math.py"
 run_suite "design readiness and v2 CLI skeleton unit tests (no browser)" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle.py"
-run_suite "design live browser readiness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle_browser.py"
 run_suite "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
 run_suite "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
-run_suite "design v2 live Shadow-DOM canvas HUD and V3 SourceMap tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas.py"
 run_suite "design canvas live source editing, undo, and source resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas_live.py"
-run_suite "design v2 63-rule rendered DOM audit and 4-runtime hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_audit.py"
-run_suite "design v2 end-to-end cross-verb dogfood tests" env -u GOOGLE_API_KEY "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_e2e_v2.py"
 run_suite "AI router structured schema and Nano Banana 3 media tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ai_router_media.py"
 run_suite "touch ledger and 4-runtime UI edit tracking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_touch_ledger.py"
 run_suite "suggest AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_suggest_ai.py"
@@ -325,7 +342,6 @@ run_suite "model resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_models.
 run_suite "manna serve tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_serve.py"
 run_suite "install spec coherence" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_install_specs.py"
 run_suite "antigravity hook install tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_hooks_install.py"
-run_suite "opencode hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_opencode_hooks.py"
 run_suite "generated discovery index tests" bash "$SCRIPT_DIR/tests/test_index_generation.sh"
 run_suite "zpc global read-surface tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_global.py"
 run_suite "zpc position ledger tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zpc_position.py"
@@ -357,14 +373,12 @@ run_suite "bash runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_bash_runtim
 run_suite "dispatch tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_dispatch.py"
 run_suite "auth tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth.py"
 run_suite "auth interactive tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_interactive.py"
-run_suite "auth live-browser tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_live_browser.py"
 run_suite "auth adapter tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_adapters.py"
 run_suite "auth provider refresh tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_provider_refresh.py"
 run_suite "auth email challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_email_challenge.py"
 run_suite "auth phone challenge tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_phone_challenge.py"
 run_suite "auth passkey tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_passkey.py"
 run_suite "auth probe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_probe.py"
-run_suite "auth advance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_advance.py"
 run_suite "email tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email.py"
 run_suite "email graph and coverage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_email_graph.py"
 run_suite "sms tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sms.py"
@@ -417,14 +431,10 @@ run_suite "coord tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord.py"
 run_suite "coord v2 tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_v2.py"
 run_suite "Manna Teams protocol tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_teams.py"
 run_suite "coord anchor tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_anchor.py"
-run_suite "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_identity.py"
 run_suite "launch identity preflight tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_launch_identity.py"
-run_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
 run_suite "antigravity lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_lifecycle.py"
 run_suite "obsidian tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_obsidian.py"
 run_suite "browser import tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browser_import.py"
-run_suite "browse daemon isolation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_daemon_isolation.py"
-run_suite "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_session_defaults.py"
 run_suite "tool regression tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tool_regressions.py"
 if [[ -f "$SCRIPT_DIR/tests/test_tools_first_principles.py" ]]; then
     run_suite "first-principles tool hardening tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tools_first_principles.py"
@@ -433,6 +443,21 @@ run_suite "manna unit tests" cargo test --quiet --manifest-path "$SCRIPT_DIR/too
 run_suite "manna integration tests" bash "$SCRIPT_DIR/tools/agent-manna/test/integration.sh"
 
 wait_all_suites
+
+# Browser-backed and sub-second hook-deadline suites run serially with full
+# uncontended CPU after the parallel CLI worker pool drains.
+run_serial_suite "design live browser DOM line-box math tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_dom_line_math.py"
+run_serial_suite "design live browser readiness tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle_browser.py"
+run_serial_suite "design v2 live Shadow-DOM canvas HUD and V3 SourceMap tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_canvas.py"
+run_serial_suite "design v2 63-rule rendered DOM audit and 4-runtime hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_audit.py"
+run_serial_suite "design v2 end-to-end cross-verb dogfood tests" env -u GOOGLE_API_KEY "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_e2e_v2.py"
+run_serial_suite "opencode hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_opencode_hooks.py"
+run_serial_suite "auth live-browser tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_live_browser.py"
+run_serial_suite "auth advance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_auth_advance.py"
+run_serial_suite "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_identity.py"
+run_serial_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
+run_serial_suite "browse daemon isolation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_daemon_isolation.py"
+run_serial_suite "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_session_defaults.py"
 
 if (( SHARD_INDEX == 1 )); then
 

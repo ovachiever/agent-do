@@ -1886,8 +1886,9 @@ def a_pin_under_the_lock(root: Path) -> None:
         # conversation whatever the record says, and corrects it.
         #
         # Anchored to this very process the caller shares its session, as a
-        # hook shares agy's. Anchored to init, which leads another session,
-        # it is a command.
+        # hook shares agy's. Anchored to a process leading its own distinct
+        # POSIX session, it is a command (even when the CI runner itself runs
+        # inside launchd/init's session where getsid(0) == getsid(1)).
         os.environ.pop("AGENT_DO_COORD_SESSION", None)
         conversation = str(uuid.uuid4())
         spoken = agent_for(conversation)
@@ -1895,9 +1896,19 @@ def a_pin_under_the_lock(root: Path) -> None:
         the_home = str(root / "the-home-manna-read")
         resolved = {"status": "bound", "runtime": "antigravity", "conversation": conversation, "bound_at": "2026-11-17T00:00:00Z", "event": "SessionStart", "home": the_home,
                     "manna": {"session": label_for(conversation), "proof": mine, "operator": False, "source": "fixture", "bound_at": "2026-11-17T00:00:00Z"}}
-        require(os.getsid(0) != os.getsid(1), f"{label}: this process is not in init's session, so a caller anchored to init is a command")
+        other_session = subprocess.Popen(
+            ["sleep", "600"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        require(
+            os.getsid(0) != os.getsid(other_session.pid),
+            f"{label}: start_new_session leads a distinct POSIX session, so a caller anchored there is a command",
+        )
         as_hook = {**anchor_now, "host_runtime": "antigravity", "native": resolved, "pinned": None}
-        as_command = {**as_hook, "pid": 1, "pid_start": fx.lstart(1)}
+        as_command = {**as_hook, "pid": other_session.pid, "pid_start": fx.lstart(other_session.pid)}
         real_own = coord.users_own_agent_do_home
         somebody_elses = str(root / "somebody-elses-home")
 
@@ -1988,6 +1999,9 @@ def a_pin_under_the_lock(root: Path) -> None:
         rewrite(lambda agents: agents.update({plain.agent_id: {"agent_id": plain.agent_id, "manna": {"session": "someone", "proof": theirs}}}))
         require(plain.stop("an unpinned session")["stopped"] is True, f"{label}: an unpinned caller is not held to a proof")
     finally:
+        if "other_session" in locals() and other_session.poll() is None:
+            other_session.terminate()
+            other_session.wait()
         coord.process_anchor = real_anchor
         if "real_own" in locals():
             coord.users_own_agent_do_home = real_own
