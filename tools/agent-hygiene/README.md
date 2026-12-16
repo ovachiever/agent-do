@@ -160,7 +160,7 @@ JSON lint/audit reports use `schema: "hygiene-audit-v1"`, with `success`, `clean
 `checked_commits`, `summary_by_category`, `total_findings`, `findings`, `waivers`,
 and `errors`. Every finding carries category, rule, path, line, column, message,
 excerpt and remediation. Historical findings also carry a commit ID. `success`
-means the scan executed without runtime errors; `clean` additionally requires
+means the scan executed without runtime errors; `clean` also requires
 zero findings. No scores or percentages are assigned.
 
 Exit status is `0` for zero findings and errors, `1` for findings, and `2` for
