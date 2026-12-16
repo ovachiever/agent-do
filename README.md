@@ -200,15 +200,15 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 
 ## Native Hooks Across Five Agent Runtimes
 
-`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and UI, prose, and repository hygiene `Stop` gates fire automatically without prompt reminders:
+`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and quality `Stop` gates fire automatically without prompt reminders:
 
 | Runtime | Installed Hook Surface | Lifecycle Coverage |
 | :--- | :--- | :--- |
 | **Claude Code** | `17` hook scripts across `29` registrations in `~/.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd` |
-| **Codex** | `13` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (UI, prose, and hygiene ledgers), `Stop` (doorbell, design, prose, hygiene gates + pulse) |
-| **Cursor** | `14` active hook registrations (`10` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design, prose, and hygiene gates) |
+| **Codex** | `13` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (quality ledgers), `Stop` (doorbell + quality gates + pulse) |
+| **Cursor** | `14` active hook registrations (`10` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design/prose/hygiene gates) |
 | **Antigravity CLI (`agy`)** | `1` kernel-bound adapter (`~/.gemini/config/hooks.json`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` (preserves root conversation identity across subagents) |
-| **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, UI, prose, and hygiene tool ledgers, `Stop` gates, retirement |
+| **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, quality tool ledgers, `Stop` gates, retirement |
 
 The hygiene recorder snapshots Git at prompt entry and tool boundaries. At
 turn end, `hygiene lint --turn-manifest` checks only attributed files and checks
