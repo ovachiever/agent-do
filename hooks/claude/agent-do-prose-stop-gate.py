@@ -9,8 +9,8 @@ Contract across Claude Code, Codex, Cursor, and Antigravity:
    - Applies source-wins deduplication when `<stem>.md` and `<stem>.pdf` (or
      `.docx`/`.pptx`/`.rtf`/`.odt`) both changed in the same turn, and points
      standalone rendered outputs back to any generator script run in the turn.
-3. Runs `agent-do deai lint <paths...> --register auto --json` (with graceful
-   path-register fallback when `--register auto` is absent).
+3. Runs `agent-do deai lint <paths...> --register auto --json`, adding `--pool`
+   for multiple documents (with older-CLI fallback for unsupported options).
 4. If clean: clears the session's turn ledger and exits `0` (emitting a 1-line
    `systemMessage` receipt only when inline `deai-allow` waivers were used).
 5. If findings remain: enforces monotonic progress with a strict 2-bounce cap:
@@ -107,7 +107,7 @@ def _remediation_line(doc: dict, cwd: Path) -> str:
             gen_list = ", ".join(f"`{g}`" for g in generators)
             return f"  Action: Fix the prose in {gen_list} / source and regenerate `{target_rel}`."
         return f"  Action: Fix the prose in the source/generator and regenerate `{target_rel}`."
-    return f"  Action: Revise `{target_rel}` at the locations below."
+    return f"  Action: Rewrite whole sentences or paragraphs in `{target_rel}` using the context windows below."
 
 
 def _format_blocking_report(
@@ -118,6 +118,7 @@ def _format_blocking_report(
     cwd: Path,
     prose_lint,
     gate_marker: str,
+    all_paths: list[str],
 ) -> str:
     policy = prose_lint._deai_policy()
     doc_word = "document" if len(dirty_docs) == 1 else "documents"
@@ -125,10 +126,9 @@ def _format_blocking_report(
     lines = [
         f"{gate_marker}: {total_hits} flagged prose {hit_word} across {len(dirty_docs)} turn {doc_word} (pass {bounce_number}/2)."
     ]
-    all_paths: list[str] = []
+    lines.append(prose_lint.REWRITE_GUIDANCE)
     for doc in dirty_docs:
         rel = _display_path(doc["path"], cwd)
-        all_paths.append(str(doc["path"]))
         reg = doc.get("register_used") or "default"
         doc_hits = sum(_finding_hit_count(f) for f in doc["findings"])
         lines.append(f"\n== {rel} (register: {reg}; {doc_hits} hit{'s' if doc_hits != 1 else ''}) ==")
@@ -140,7 +140,8 @@ def _format_blocking_report(
         rel = _display_path(bad["path"], cwd)
         lines.append(f"\n== {rel} (unchecked: {bad.get('error', 'lint error')}) ==")
 
-    cmd = shlex.join(["agent-do", "deai", "lint", *all_paths, "--register", "auto"])
+    cmd = shlex.join(["agent-do", "deai", "lint", *all_paths, "--register", "auto",
+                      *(["--pool"] if len(all_paths) >= 2 else [])])
     lines.extend(
         [
             "",
@@ -200,7 +201,7 @@ def run(payload: object) -> None:
     prose_lint = _load_prose_lint_module()
     deadline = time.monotonic() + STOP_GATE_BUDGET_SECONDS
     target_paths = [Path(item["path"]) for item in discovered]
-    lint_results = prose_lint.lint_paths(target_paths, deadline)
+    lint_results = prose_lint.lint_paths(target_paths, deadline, pool=len(target_paths) >= 2)
 
     by_path = {str(Path(item["path"])): item for item in lint_results if isinstance(item, dict) and item.get("path")}
 
@@ -297,6 +298,7 @@ def run(payload: object) -> None:
         cwd,
         prose_lint,
         ledger.GATE_MARKER,
+        [str(path) for path in target_paths],
     )
     ledger.record_block(key, current_total_hits, current_sig, reason)
     output: dict[str, object] = {"decision": "block", "reason": reason}

@@ -1454,7 +1454,7 @@ agent-do db query 'SELECT * FROM users'
 
 ### deai
 
-Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction
+Offline prose linter with 352 rules across five register packs. Findings include 3-sentence context windows. Use `--pool` to measure rates across files within each register. The Stop hook enables pooling when a turn touches multiple documents. Cut guidance applies to the pool as a whole. Rewrite whole sentences instead of replacing flagged words with filler.
 
 Concurrency: `mixed`
 
@@ -1463,7 +1463,7 @@ Concurrency: `mixed`
 - lint essays, briefings, email, technical prose, and product answers without rewriting input
 - route each file to a register with --register auto (frontmatter or inline directive first, then writing folders, deliverable formats, code-repository docs, and standalone prose)
 - read .md, .markdown, .txt, .rst, .html, .docx, .pptx, .odt, and .rtf with the standard library, and .pdf through pdftotext, mapping every finding to a page, slide, or paragraph anchor
-- report every finding with source line, column, anchor, rule, and measurement provenance, plus the file's SHA-256
+- report anchors and 3-sentence context windows; --pool shares rate allowances across files in each register
 - mask attributed quotations (deai-quote) and honor visible, reasoned waivers (deai-allow, deai-allow-doc) that are listed in every result
 - state the exact number of cuts a rate or repeat finding needs to pass its Poisson ceiling (cuts_needed, repeat_cuts_needed)
 - run every rule by default (the all pack); opt into the technical-safe default pack for code docs or the briefing pack for deliverables
@@ -1472,7 +1472,7 @@ Concurrency: `mixed`
 
 **Commands**
 
-- `lint`: lint \<file...|-> [--register auto|all|briefing|default|email|product-answer] [--json] (default all; aliases essay and voice map to all, technical maps to default); exit 0 clean, 1 findings, 2 error
+- `lint`: lint \<file...|-> [--register auto|all|briefing|default|email|product-answer] [--pool] [--json] (default all; aliases essay and voice map to all, technical maps to default); exit 0 clean, 1 findings, 2 error
 - `packs`: packs [--register NAME] [--json]; complete rules, ceilings, whitelists, and provenance
 - `measure`: measure \<file...> --rule-id ID --pattern REGEX --source CITATION [--json]; exact local corpus measurement
 - `validate`: validate [--json]; reject missing measurements, changed patterns, or unattributed whitelists

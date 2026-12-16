@@ -127,6 +127,46 @@ class ProseLintHookTests(unittest.TestCase):
         )
         self.assertEqual(self.invoke(payload), {})
 
+    def test_context_windows_deduplicate_and_require_whole_sentence_rewrites(self):
+        text = "Before. We delve and delve. After."
+        message = self.context(self.invoke(self.payload(content=text)))
+        self.assertEqual(message.count(f"context: {text}"), 1)
+        self.assertIn("1:12 'delve'", message)
+        self.assertIn("1:22 'delve'", message)
+        self.assertIn(hook.REWRITE_GUIDANCE, message)
+        for instruction in ("3-sentence", "whole sentences or paragraphs", "1-2 sharpest nouns",
+                            "subject-verb", "Do not patch", "as well as", "alongside",
+                            "along with", "together with", "A and B and C"):
+            self.assertIn(instruction, message)
+
+    def test_pool_unsupported_retries_only_the_rejected_option(self):
+        paths = [self.project / "a.md", self.project / "b.md"]
+        clean = {"schema": "deai-result-v1", "success": True, "command": "lint",
+                 "register": "auto", "clean": True,
+                 "files": [{"path": str(p), "findings": [], "clean": True} for p in paths]}
+        with patch.object(hook.subprocess, "Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.communicate.side_effect = [
+                (json.dumps({"success": False, "error": "unrecognized arguments: --pool"}), None),
+                (json.dumps(clean), None),
+            ]
+            type(process).returncode = unittest.mock.PropertyMock(side_effect=[2, 0])
+            results = hook.lint_paths(paths, time.monotonic() + 5, pool=True)
+        self.assertTrue(all(result["clean"] for result in results))
+        commands = [call.args[0] for call in popen.call_args_list]
+        self.assertEqual(len(commands), 2)
+        self.assertIn("--pool", commands[0])
+        self.assertEqual([arg for arg in commands[0] if arg != "--pool"], commands[1])
+
+    def test_pool_runtime_failure_does_not_silently_switch_to_individual_lint(self):
+        paths = [self.project / "a.md", self.project / "b.md"]
+        for error in ("cannot read chapter", "unrecognized arguments: --other"):
+            with self.subTest(error=error), patch.object(hook, "_run_deai", return_value=(
+                    2, json.dumps({"success": False, "error": error}))) as run:
+                results = hook.lint_paths(paths, time.monotonic() + 5, pool=True)
+                self.assertTrue(all(result.get("error") for result in results))
+                run.assert_called_once()
+
     def test_edit_keeps_code_fence_and_frontmatter_context(self):
         text = '---\nexample: "it is worth noting"\n---\n\n```text\nit is worth noting\n```\nThe gate opened.\n'
         payload = self.payload(content=text, tool="Edit")
@@ -473,6 +513,62 @@ class ProseTurnLedgerAndStopGateTests(unittest.TestCase):
         self.assertEqual(proc.stderr, "")
         return json.loads(proc.stdout) if proc.stdout.strip() else {}
 
+    def write_turn(self, texts):
+        payload = {"session_id": "context-pool-turn", "cwd": str(self.project)}
+        self.call_hook(HOOK, {**payload, "hook_event_name": "UserPromptSubmit"})
+        paths = []
+        for i, text in enumerate(texts):
+            path = self.project / "drafts" / f"chapter-{i + 1}.md"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+            self.call_hook(HOOK, {**payload, "hook_event_name": "PostToolUse", "tool_name": "Write",
+                                  "tool_input": {"file_path": str(path), "content": text}})
+            paths.append(path)
+        return paths, self.call_hook(STOP_HOOK, {**payload, "hook_event_name": "Stop"})
+
+    @staticmethod
+    def chapter(prefix):
+        remaining = 1200 - len(prefix.split())
+        sentence = "The rain fell on the road. "
+        return prefix + sentence * (remaining // 6) + "word " * (remaining % 6)
+
+    def test_stop_context_and_whole_sentence_guidance(self):
+        text = "Before. We delve and delve. After."
+        _, result = self.write_turn([text])
+        self.assertEqual(result.get("decision"), "block", result)
+        reason = result["reason"]
+        self.assertEqual(reason.count(f"context: {text}"), 1)
+        self.assertIn("1:12 'delve'", reason)
+        self.assertIn("1:22 'delve'", reason)
+        self.assertIn(hook.REWRITE_GUIDANCE, reason)
+        self.assertNotIn("--pool", reason)
+
+    def test_stop_pools_ten_chapters_with_four_total_triads_cleanly(self):
+        chapters = [self.chapter("alpha, beta, and gamma. " * n) for n in [2, 2] + [0] * 8]
+        self.assertEqual([len(text.split()) for text in chapters], [1200] * 10)
+        _, result = self.write_turn(chapters)
+        self.assertEqual(result, {})
+
+    def test_stop_pools_fifteen_chapters_with_distributed_glue(self):
+        chapters = [self.chapter("as well as ") for _ in range(15)]
+        self.assertEqual(sum(len(text.split()) for text in chapters), 18000)
+        paths, result = self.write_turn(chapters)
+        self.assertEqual(result.get("decision"), "block", result)
+        reason = result["reason"]
+        self.assertIn("Pool-wide: 15 hits across 18000 words; cuts_needed=11", reason)
+        self.assertIn("cut 11 total across the turn's chapters, not per file", reason)
+        command = reason.split("Re-verify with: `", 1)[1].split("`", 1)[0]
+        self.assertIn("--pool", shlex.split(command))
+        for path in paths:
+            self.assertIn(str(path), shlex.split(command))
+
+    def test_stop_reverify_keeps_clean_chapters_in_the_pool(self):
+        paths, result = self.write_turn(["Before. We delve. After.", "The rain fell."])
+        self.assertEqual(result.get("decision"), "block", result)
+        command = result["reason"].split("Re-verify with: `", 1)[1].split("`", 1)[0]
+        self.assertEqual(shlex.split(command), ["agent-do", "deai", "lint", *map(str, paths),
+                                               "--register", "auto", "--pool"])
+
     def test_shell_written_markdown_and_external_out_dir_caught_at_stop(self):
         session = "session-shell-turn"
         self.assertEqual(
@@ -672,6 +768,7 @@ class ProseTurnLedgerAndStopGateTests(unittest.TestCase):
                 contextlib.redirect_stdout(stdout_pdf),
             ):
                 fake_mod = unittest.mock.MagicMock()
+                fake_mod.REWRITE_GUIDANCE = hook.REWRITE_GUIDANCE
                 fake_mod.lint_paths.return_value = fake_lint
                 fake_mod._deai_policy.return_value = None
                 fake_mod.location.side_effect = hook.location

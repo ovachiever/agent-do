@@ -54,6 +54,13 @@ DEAI_TIMEOUT_SECONDS = 6
 # rule; beyond it every location is still printed, as one wrapped list.
 LOCATIONS_ITEMIZED_UP_TO = 20
 REPORT_WRAP_COLUMNS = 100
+REWRITE_GUIDANCE = (
+    "Read each 3-sentence context window and rewrite whole sentences or paragraphs before finishing. "
+    "Trim 3-4 item lists to the 1-2 sharpest nouns. Split overloaded multi-clause sentences into "
+    "plain standalone subject-verb sentences. Preserve the intended meaning. "
+    "Do not patch a flagged word or list comma in place with filler glue: "
+    "'as well as', 'alongside', 'along with', 'together with', or 'A and B and C'."
+)
 
 
 class AutoRegisterUnsupported(ValueError):
@@ -79,8 +86,10 @@ def emit(message: str) -> None:
 # ── running deai ──────────────────────────────────────────────────────────
 
 
-def _run_deai(paths: list[str], register: str, timeout: float) -> tuple[int, str]:
+def _run_deai(paths: list[str], register: str, timeout: float, *, pool: bool = False) -> tuple[int, str]:
     command = [str(AGENT_DO), "deai", "lint", *paths, "--register", register, "--json"]
+    if pool:
+        command.append("--pool")
     # The dispatcher can have children. Own a process group so a timeout also
     # reaps its linter; never leave work running after the hook reports failure.
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -136,7 +145,7 @@ def lint(path: Path, register: str, timeout: float = DEAI_TIMEOUT_SECONDS) -> di
     return _validate(returncode, stdout, [str(path)], register)[0]
 
 
-def lint_paths(paths: list[Path], deadline: float) -> list[dict]:
+def lint_paths(paths: list[Path], deadline: float, *, pool: bool = False) -> list[dict]:
     """Lint documents with `--register auto`, falling back to path registers.
 
     Returns one entry per path: the deai file result (with `register_used`),
@@ -158,11 +167,18 @@ def lint_paths(paths: list[Path], deadline: float) -> list[dict]:
             return [{"path": str(path), "error": "deai could not check this file"}]
     names = [str(path) for path in paths]
     try:
-        returncode, stdout = _run_deai(names, "auto", deadline - time.monotonic())
+        returncode, stdout = _run_deai(names, "auto", deadline - time.monotonic(), pool=pool)
+        if pool and returncode == 2:
+            failure = json.loads(stdout)
+            if (isinstance(failure, dict) and failure.get("success") is False
+                    and str(failure.get("error", "")).strip() == "unrecognized arguments: --pool"):
+                returncode, stdout = _run_deai(names, "auto", deadline - time.monotonic())
         return _validate(returncode, stdout, names, "auto")
     except AutoRegisterUnsupported:
         pass
     except (OSError, ValueError, KeyError, TypeError):
+        if pool:
+            return [{"path": name, "error": "deai could not check this file"} for name in names]
         pass
     results: list[dict] = []
     for path in paths:
@@ -309,7 +325,12 @@ def render_findings(findings: list[dict], policy=None) -> list[str]:
         lines.append(f"  [{finding.get('rule')}] {finding.get('label')} (tier {tier}; {count} hit{'s' if count != 1 else ''})")
         if tier != 1:
             cut = cuts_needed(finding, policy)
-            if cut:
+            if finding.get("pooled") is True:
+                lines.append(
+                    f"    Pool-wide: {finding.get('pool_count')} hits across {finding.get('pool_words')} words; "
+                    f"cuts_needed={cut}: cut {cut} total across the turn's chapters, not per file."
+                )
+            elif cut:
                 detail = f"    cut at least {cut} of {count} to fall inside the human ceiling"
                 rate, effective = finding.get("rate_per_10k"), finding.get("effective_ceiling_per_10k")
                 if isinstance(rate, (int, float)) and isinstance(effective, (int, float)):
@@ -321,7 +342,15 @@ def render_findings(findings: list[dict], policy=None) -> list[str]:
                 where = _term_locations(term, finding, policy)
                 head = f"    reduce \"{term}\" ({used.get(term, '?')}x): cut {n}"
                 lines.extend(_wrapped(head + (" at " if where else ""), where) if where else [head])
-        if len(occurrences) <= LOCATIONS_ITEMIZED_UP_TO:
+        if any(o.get("context") for o in occurrences):
+            shown_contexts: set[str] = set()
+            for occurrence in occurrences:
+                lines.append(f"    {location(occurrence)} {str(occurrence.get('text', ''))!r}")
+                context = occurrence.get("context")
+                if isinstance(context, str) and context and context not in shown_contexts:
+                    lines.append(f"    context: {context}")
+                    shown_contexts.add(context)
+        elif len(occurrences) <= LOCATIONS_ITEMIZED_UP_TO:
             lines.extend(f"    {location(o)} {str(o.get('text', ''))!r}" for o in occurrences)
         else:
             lines.extend(_wrapped("    at ", [location(o) for o in occurrences]))
@@ -344,8 +373,7 @@ def render(path: str, register: str, findings: list[dict], command: str, waivers
     lines += render_findings(findings, policy)
     lines += render_waivers(waivers)
     lines += [
-        "Review these locations and revise the prose before finishing. Preserve the intended meaning; "
-        "these are editing signals, not an authorship verdict.",
+        REWRITE_GUIDANCE,
         f"Complete findings: {command}",
         "AGENT_DO_PROSE_LINT=0 disables this advisory hook.",
     ]
