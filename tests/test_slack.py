@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# hygiene-allow-file: secret-literal -- Synthetic Slack stub tokens exercise local mock HTTP auth headers
 """Focused Slack tool tests with a local fake Slack API."""
 
 from __future__ import annotations

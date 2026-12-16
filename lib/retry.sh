@@ -34,15 +34,16 @@ RETRY_PERSISTENT="${AGENT_DO_PERSISTENT:-0}"
 # Returns: sleep duration in seconds (float)
 _backoff() {
     local attempt="${1:-0}"
-    python3 -c "
+    python3 - "$attempt" "$RETRY_BACKOFF" "$RETRY_MAX_WAIT" <<'PY'
+import sys
 import random
-attempt = $attempt
-base = $RETRY_BACKOFF / 1000.0
-max_wait = $RETRY_MAX_WAIT / 1000.0
+attempt = int(sys.argv[1])
+base = float(sys.argv[2]) / 1000.0
+max_wait = float(sys.argv[3]) / 1000.0
 delay = min(base * (2 ** attempt), max_wait)
 jitter = random.uniform(0, 0.25 * delay)
 print(f'{delay + jitter:.3f}')
-"
+PY
 }
 
 # Parse Retry-After header value
@@ -50,10 +51,10 @@ print(f'{delay + jitter:.3f}')
 # Returns: seconds to wait (integer)
 parse_retry_after() {
     local value="$1"
-    python3 -c "
+    python3 - "$value" <<'PY'
 import sys
 from datetime import datetime, timezone
-v = '$value'.strip()
+v = sys.argv[1].strip()
 if not v:
     print('2')
     sys.exit(0)
@@ -66,7 +67,7 @@ except ValueError:
         print(max(1, delta))
     except:
         print('2')
-"
+PY
 }
 
 # HTTP request with automatic retry and error classification
@@ -151,7 +152,10 @@ api_request() {
             # Persistent mode: retry indefinitely with max 5-minute backoff
             if [[ "$RETRY_PERSISTENT" == "1" ]]; then
                 local capped_wait
-                capped_wait=$(python3 -c "print(min($wait_secs, 300))")
+                capped_wait=$(python3 -c 'import sys
+value = sys.argv[1]
+wait = float(value) if any(c in value for c in ".eE") else int(value)
+print(min(wait, 300))' "$wait_secs")
                 sleep "$capped_wait"
                 continue
             fi
@@ -186,7 +190,10 @@ api_request() {
                 local wait
                 wait=$(_backoff "$attempt")
                 local capped
-                capped=$(python3 -c "print(min($wait, 300))")
+                capped=$(python3 -c 'import sys
+value = sys.argv[1]
+wait = float(value) if any(c in value for c in ".eE") else int(value)
+print(min(wait, 300))' "$wait")
                 sleep "$capped"
                 attempt=$((attempt + 1))
                 continue

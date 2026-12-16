@@ -159,12 +159,13 @@ okta_list() {
     local url="${OKTA_API}${endpoint}"
     [[ "$url" == *"?"* ]] && url="${url}&limit=${limit}" || url="${url}?limit=${limit}"
 
-    python3 -c "
+    python3 - "$url" <<'PY'
+import sys
 import urllib.request, json, re, os, ssl
 
 domain = os.environ.get('OKTA_DOMAIN', '')
 token = os.environ.get('OKTA_API_TOKEN', '')
-url = '$url'
+url = sys.argv[1]
 all_items = []
 ctx = ssl.create_default_context()
 
@@ -183,13 +184,13 @@ while url:
             all_items.append(items)
         # Parse Link header for next page
         link = resp.getheader('Link', '')
-        m = re.search(r'<([^>]+)>;\s*rel=\"next\"', link)
+        m = re.search(r'<([^>]+)>;\s*rel="next"', link)
         url = m.group(1) if m else None
     except Exception as e:
         break
 
 print(json.dumps(all_items))
-"
+PY
 }
 
 resolve_app() {
@@ -294,15 +295,15 @@ resolve_authserver() {
     result=$(okta_list "/authorizationServers")
 
     local server_id
-    server_id=$(echo "$result" | python3 -c "
+    server_id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for s in items:
-    if s.get('name', '').lower() == name.lower():
-        print(s.get('id', ''))
+    if s.get("name", "").lower() == name.lower():
+        print(s.get("id", ""))
         break
-" 2>/dev/null)
+' "$name_or_id" 2>/dev/null)
 
     if [[ -z "$server_id" ]]; then
         echo "Error: Authorization server '$name_or_id' not found" >&2
@@ -335,10 +336,11 @@ print(json.dumps(data))
 
 parse_since() {
     local since="${1:-24h}"
-    python3 -c "
+    python3 - "$since" <<'PY'
+import sys
 import re
 from datetime import datetime, timedelta, timezone
-s = '$since'
+s = sys.argv[1]
 now = datetime.now(timezone.utc)
 m = re.match(r'^(\d+)([hdm])$', s)
 if m:
@@ -354,7 +356,7 @@ elif re.match(r'^\d{4}-\d{2}-\d{2}', s):
 else:
     start = now - timedelta(hours=24)
 print(start.strftime('%Y-%m-%dT%H:%M:%SZ'))
-"
+PY
 }
 
 split_csv() {
@@ -609,32 +611,32 @@ cmd_app_update() {
     current=$(okta_request GET "/apps/$app_id")
 
     local updated
-    updated=$(echo "$current" | python3 -c "
+    updated=$(echo "$current" | python3 -c '
 import sys, json
 
 app = json.load(sys.stdin)
-oauth = app.get('settings', {}).get('oauthClient', {})
+oauth = app.get("settings", {}).get("oauthClient", {})
 
-redirect = '$redirect_uris'
-grants = '$grant_types'
-login = '$login_uri'
-post_logout = '$post_logout_uris'
+redirect = sys.argv[1]
+grants = sys.argv[2]
+login = sys.argv[3]
+post_logout = sys.argv[4]
 
 if redirect:
-    oauth['redirect_uris'] = [u.strip() for u in redirect.split(',') if u.strip()]
+    oauth["redirect_uris"] = [u.strip() for u in redirect.split(",") if u.strip()]
 if grants:
-    oauth['grant_types'] = [g.strip() for g in grants.split(',') if g.strip()]
+    oauth["grant_types"] = [g.strip() for g in grants.split(",") if g.strip()]
 if login:
-    oauth['initiate_login_uri'] = login
+    oauth["initiate_login_uri"] = login
 if post_logout:
-    oauth['post_logout_redirect_uris'] = [u.strip() for u in post_logout.split(',') if u.strip()]
+    oauth["post_logout_redirect_uris"] = [u.strip() for u in post_logout.split(",") if u.strip()]
 
 # Remove read-only fields that Okta rejects on PUT
-for key in ['_links', '_embedded', 'created', 'lastUpdated', 'id']:
+for key in ["_links", "_embedded", "created", "lastUpdated", "id"]:
     app.pop(key, None)
 
 print(json.dumps(app))
-")
+' "$redirect_uris" "$grant_types" "$login_uri" "$post_logout_uris")
 
     local result
     result=$(okta_request PUT "/apps/$app_id" "$updated")
@@ -670,29 +672,29 @@ cmd_app_creds() {
     result=$(okta_request GET "/apps/$app_id")
 
     local reveal_flag="$reveal"
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json
 a = json.load(sys.stdin)
-creds = a.get('credentials', {}).get('oauthClient', {})
-reveal = '$reveal_flag' == 'true'
+creds = a.get("credentials", {}).get("oauthClient", {})
+reveal = sys.argv[1] == "true"
 if not creds:
-    print('No OAuth credentials (not an OIDC app)')
+    print("No OAuth credentials (not an OIDC app)")
     sys.exit(0)
-client_id = creds.get('client_id', '')
-secret = creds.get('client_secret', '')
-auth_method = creds.get('token_endpoint_auth_method', '')
-print(f'Client ID:     {client_id}')
+client_id = creds.get("client_id", "")
+secret = creds.get("client_secret", "")
+auth_method = creds.get("token_endpoint_auth_method", "")
+print(f"Client ID:     {client_id}")
 if secret:
     if reveal:
-        print(f'Client Secret: {secret}')
+        print(f"Client Secret: {secret}")
     else:
-        print(f'Client Secret: {secret[:8]}****')
-elif auth_method == 'none':
-    print(f'Client Secret: (none — PKCE app)')
+        print(f"Client Secret: {secret[:8]}****")
+elif auth_method == "none":
+    print(f"Client Secret: (none — PKCE app)")
 else:
-    print(f'Client Secret: (not available)')
-print(f'Auth Method:   {auth_method}')
-"
+    print(f"Client Secret: (not available)")
+print(f"Auth Method:   {auth_method}")
+' "$reveal_flag"
 }
 
 cmd_app_creds_rotate() {
@@ -1235,11 +1237,13 @@ cmd_trusted_origin_add() {
     done
 
     local scope_array
-    scope_array=$(python3 -c "
+    scope_array=$(python3 - "$scopes" <<'PY'
+import sys
 import json
-scopes = '$scopes'.split(',')
+scopes = sys.argv[1].split(',')
 print(json.dumps([{'type': s.strip().upper()} for s in scopes if s.strip()]))
-")
+PY
+)
 
     local body="{\"name\":$(json_escape "$name"),\"origin\":$(json_escape "$origin"),\"scopes\":$scope_array}"
 

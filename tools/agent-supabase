@@ -376,14 +376,14 @@ cmd_pause() {
     if [[ -z "$result" || "$result" == "{}" ]]; then
         echo "Paused project $ref"
     else
-        echo "$result" | python3 -c "
+        echo "$result" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-if 'message' in d:
-    print(f\"Error: {d['message']}\")
+if "message" in d:
+    print(f"""Error: {d["message"]}""")
     sys.exit(1)
-print(f'Paused project: $ref')
-" 2>/dev/null || echo "Paused project $ref"
+print(f"Paused project: {sys.argv[1]}")
+' "$ref" 2>/dev/null || echo "Paused project $ref"
     fi
 }
 
@@ -400,14 +400,14 @@ cmd_restore() {
     if [[ -z "$result" || "$result" == "{}" ]]; then
         echo "Restoring project $ref"
     else
-        echo "$result" | python3 -c "
+        echo "$result" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-if 'message' in d:
-    print(f\"Error: {d['message']}\")
+if "message" in d:
+    print(f"""Error: {d["message"]}""")
     sys.exit(1)
-print(f'Restoring project: $ref')
-" 2>/dev/null || echo "Restoring project $ref"
+print(f"Restoring project: {sys.argv[1]}")
+' "$ref" 2>/dev/null || echo "Restoring project $ref"
     fi
 }
 
@@ -515,14 +515,14 @@ cmd_secret_set() {
     if [[ -z "$result" || "$result" == "{}" ]]; then
         echo "Set secret $key on $ref"
     else
-        echo "$result" | python3 -c "
+        echo "$result" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-if isinstance(d, dict) and 'message' in d:
-    print(f\"Error: {d['message']}\")
+if isinstance(d, dict) and "message" in d:
+    print(f"""Error: {d["message"]}""")
     sys.exit(1)
-print(f'Set secret $key on $ref')
-" 2>/dev/null || echo "Set secret $key on $ref"
+print(f"Set secret {sys.argv[1]} on {sys.argv[2]}")
+' "$key" "$ref" 2>/dev/null || echo "Set secret $key on $ref"
     fi
 }
 
@@ -1081,22 +1081,22 @@ cmd_rest() {
         echo "{\"table\": \"$table\", \"count\": ${count_result:-null}}"
     else
         # Pretty-print JSON
-        echo "$result" | python3 -c "
+        echo "$result" | python3 -c '
 import json, sys
 try:
     data = json.load(sys.stdin)
-    if isinstance(data, dict) and 'message' in data:
-        print(f\"Error: {data['message']}\")
+    if isinstance(data, dict) and "message" in data:
+        print(f"""Error: {data["message"]}""")
         sys.exit(1)
     if isinstance(data, list):
-        label = 'Rows' if '$method' == 'GET' else 'Affected'
-        print(f'{label}: {len(data)}')
+        label = "Rows" if sys.argv[1] == "GET" else "Affected"
+        print(f"{label}: {len(data)}")
         print(json.dumps(data, indent=2, default=str))
     else:
         print(json.dumps(data, indent=2, default=str))
 except json.JSONDecodeError:
     print(sys.stdin.read())
-" 2>/dev/null || echo "$result"
+' "$method" 2>/dev/null || echo "$result"
     fi
 }
 
@@ -1114,14 +1114,14 @@ cmd_db_connect() {
 
     # Check if profile already exists
     local existing
-    existing=$(run_agent_db profiles 2>/dev/null | python3 -c "
+    existing=$(run_agent_db profiles 2>/dev/null | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-for p in data.get('profiles', []):
-    if p.get('name') == '$profile':
-        print('exists')
+for p in data.get("profiles", []):
+    if p.get("name") == sys.argv[1]:
+        print("exists")
         break
-" 2>/dev/null)
+' "$profile" 2>/dev/null)
 
     if [[ "$existing" == "exists" ]]; then
         echo "Profile '$profile' already exists. Connecting..."
@@ -1195,16 +1195,16 @@ cmd_db_status() {
     profile=$(db_profile_name "$ref")
 
     local existing
-    existing=$(run_agent_db profiles 2>/dev/null | python3 -c "
+    existing=$(run_agent_db profiles 2>/dev/null | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-for p in data.get('profiles', []):
-    if p.get('name') == '$profile':
+for p in data.get("profiles", []):
+    if p.get("name") == sys.argv[1]:
         print(json.dumps(p, indent=2))
         break
 else:
-    print('{\"exists\": false}')
-" 2>/dev/null)
+    print("{\"exists\": false}")
+' "$profile" 2>/dev/null)
 
     echo "$existing"
 }
@@ -1229,14 +1229,14 @@ print(d.get('profile', ''))
 
     # Try to connect to existing profile
     local existing
-    existing=$(run_agent_db profiles 2>/dev/null | python3 -c "
+    existing=$(run_agent_db profiles 2>/dev/null | python3 -c '
 import json, sys
 data = json.load(sys.stdin)
-for p in data.get('profiles', []):
-    if p.get('name') == '$profile':
-        print('exists')
+for p in data.get("profiles", []):
+    if p.get("name") == sys.argv[1]:
+        print("exists")
         break
-" 2>/dev/null)
+' "$profile" 2>/dev/null)
 
     if [[ "$existing" == "exists" ]]; then
         run_agent_db connect "$profile" >/dev/null 2>&1

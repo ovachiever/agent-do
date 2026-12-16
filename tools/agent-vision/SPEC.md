@@ -272,7 +272,7 @@ State persisted in `~/.agent-vision/session.json`:
 ### Security Camera Monitoring
 ```bash
 # Connect to IP camera
-agent-vision source rtsp://admin:pass@192.168.1.100/stream
+agent-vision source rtsp://admin:pass@192.0.2.100/stream
 
 # Check current view
 agent-vision snapshot --yolo

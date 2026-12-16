@@ -101,8 +101,8 @@ exchange_sa_token() {
 
     # Extract fields from service account JSON
     local sa_email private_key
-    sa_email=$(python3 -c "import json; print(json.load(open('$key_file'))['client_email'])")
-    private_key=$(python3 -c "import json; print(json.load(open('$key_file'))['private_key'])")
+    sa_email=$(python3 -c 'import sys, json; print(json.load(open(sys.argv[1]))["client_email"])' "$key_file")
+    private_key=$(python3 -c 'import sys, json; print(json.load(open(sys.argv[1]))["private_key"])' "$key_file")
 
     local now
     now=$(date +%s)
@@ -340,7 +340,7 @@ cmd_auth_status() {
         if [[ -n "${GCP_ACCESS_TOKEN:-}" ]]; then
             source="GCP_ACCESS_TOKEN env var"
         elif [[ -n "${GCP_SERVICE_ACCOUNT:-}" ]]; then
-            sa_email=$(python3 -c "import json; print(json.load(open('${GCP_SERVICE_ACCOUNT}'))['client_email'])" 2>/dev/null)
+            sa_email=$(python3 -c 'import sys, json; print(json.load(open(sys.argv[1]))["client_email"])' "${GCP_SERVICE_ACCOUNT}" 2>/dev/null)
             source="Service account ($sa_email)"
         elif command -v gcloud &>/dev/null; then
             source="gcloud CLI"
@@ -378,7 +378,7 @@ print(json.dumps({
         echo "Source: GCP_ACCESS_TOKEN env var"
     elif [[ -n "${GCP_SERVICE_ACCOUNT:-}" ]]; then
         local email
-        email=$(python3 -c "import json; print(json.load(open('${GCP_SERVICE_ACCOUNT}'))['client_email'])" 2>/dev/null)
+        email=$(python3 -c 'import sys, json; print(json.load(open(sys.argv[1]))["client_email"])' "${GCP_SERVICE_ACCOUNT}" 2>/dev/null)
         echo "Source: Service account ($email)"
     elif command -v gcloud &>/dev/null; then
         echo "Source: gcloud CLI"
@@ -584,22 +584,22 @@ cmd_api_enable() {
     local result
     result=$(gcp_request POST "${SU_API}/projects/$number/services/${api}:enable" '{}')
 
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-if 'error' in data:
-    msg = data['error'].get('message', data['error'])
-    print(f'Error: {msg}')
+if "error" in data:
+    msg = data["error"].get("message", data["error"])
+    print(f"Error: {msg}")
     sys.exit(1)
 # Returns an Operation
-print(f'Enabling $api on $project...')
-name = data.get('name', '')
-if 'done' in str(data):
-    print('Done')
+print(f"Enabling {sys.argv[1]} on {sys.argv[2]}...")
+name = data.get("name", "")
+if "done" in str(data):
+    print("Done")
 else:
-    print(f'Operation: {name}')
-    print('API enablement may take a few moments')
-" 2>/dev/null || echo "Enabled $api on $project"
+    print(f"Operation: {name}")
+    print("API enablement may take a few moments")
+' "$api" "$project" 2>/dev/null || echo "Enabled $api on $project"
 }
 
 cmd_api_disable() {
@@ -619,15 +619,15 @@ cmd_api_disable() {
     result=$(gcp_request POST "${SU_API}/projects/$number/services/${api}:disable" \
         '{"disableDependentServices": false}')
 
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-if 'error' in data:
-    msg = data['error'].get('message', data['error'])
-    print(f'Error: {msg}')
+if "error" in data:
+    msg = data["error"].get("message", data["error"])
+    print(f"Error: {msg}")
     sys.exit(1)
-print(f'Disabling $api on $project...')
-" 2>/dev/null || echo "Disabled $api on $project"
+print(f"Disabling {sys.argv[1]} on {sys.argv[2]}...")
+' "$api" "$project" 2>/dev/null || echo "Disabled $api on $project"
 }
 
 # --- Service Account Commands ---
@@ -717,28 +717,28 @@ cmd_sa_key_create() {
     result=$(gcp_request POST "${IAM_API}/projects/$project/serviceAccounts/$email/keys" \
         '{"keyAlgorithm": "KEY_ALG_RSA_2048", "privateKeyType": "TYPE_GOOGLE_CREDENTIALS_FILE"}')
 
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json, base64
 data = json.load(sys.stdin)
-if 'error' in data:
-    msg = data['error'].get('message', data['error'])
-    print(f'Error: {msg}', file=sys.stderr)
+if "error" in data:
+    msg = data["error"].get("message", data["error"])
+    print(f"Error: {msg}", file=sys.stderr)
     sys.exit(1)
-key_data = data.get('privateKeyData', '')
+key_data = data.get("privateKeyData", "")
 if key_data:
-    decoded = base64.b64decode(key_data).decode('utf-8')
-    name = data.get('name', '').split('/')[-1]
-    filename = f'$email-{name}.json'
-    with open(filename, 'w') as f:
+    decoded = base64.b64decode(key_data).decode("utf-8")
+    name = data.get("name", "").split("/")[-1]
+    filename = f"{sys.argv[1]}-{name}.json"
+    with open(filename, "w") as f:
         f.write(decoded)
-    print(f'Key saved to: {filename}')
-    print(f'Key ID: {name}')
-    print(f'Valid:  {data.get(\"validAfterTime\", \"\")}')
-    print(f'Expires: {data.get(\"validBeforeTime\", \"\")}')
+    print(f"Key saved to: {filename}")
+    print(f"Key ID: {name}")
+    print(f"""Valid:  {data.get("validAfterTime", "")}""")
+    print(f"""Expires: {data.get("validBeforeTime", "")}""")
 else:
-    print('Error: No key data in response', file=sys.stderr)
+    print("Error: No key data in response", file=sys.stderr)
     sys.exit(1)
-"
+' "$email"
 }
 
 cmd_sa_key_list() {
@@ -856,17 +856,17 @@ cmd_secret_set() {
     result=$(gcp_request POST "${SM_API}/projects/$project/secrets/$name:addVersion" \
         "{\"payload\": {\"data\": \"$encoded\"}}")
 
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-if 'error' in data:
-    msg = data['error'].get('message', data['error'])
-    print(f'Error: {msg}')
+if "error" in data:
+    msg = data["error"].get("message", data["error"])
+    print(f"Error: {msg}")
     sys.exit(1)
-name = data.get('name', '')
-version = name.split('/')[-1] if '/' in name else '?'
-print(f'Set secret $name (version {version})')
-" 2>/dev/null || echo "Set secret $name"
+name = data.get("name", "")
+version = name.split("/")[-1] if "/" in name else "?"
+print(f"Set secret {sys.argv[1]} (version {version})")
+' "$name" 2>/dev/null || echo "Set secret $name"
 }
 
 cmd_secret_del() {
@@ -885,15 +885,15 @@ cmd_secret_del() {
     if [[ -z "$result" || "$result" == "{}" ]]; then
         echo "Deleted secret $name"
     else
-        echo "$result" | python3 -c "
+        echo "$result" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-if 'error' in data:
-    msg = data['error'].get('message', data['error'])
-    print(f'Error: {msg}')
+if "error" in data:
+    msg = data["error"].get("message", data["error"])
+    print(f"Error: {msg}")
     sys.exit(1)
-print(f'Deleted secret $name')
-" 2>/dev/null || echo "Deleted secret $name"
+print(f"Deleted secret {sys.argv[1]}")
+' "$name" 2>/dev/null || echo "Deleted secret $name"
     fi
 }
 
@@ -1230,13 +1230,14 @@ cmd_snapshot() {
         return 1
     fi
 
-    python3 -c "
+    AGENT_DO_INLINE_TOKEN="$token" python3 - "${GCP_PROJECT:-}" <<'PY'
+import os
 import json, sys
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
-TOKEN = '$token'
-PROJECT = '${GCP_PROJECT:-}'
+TOKEN = os.environ["AGENT_DO_INLINE_TOKEN"]
+PROJECT = sys.argv[1]
 
 def api_get(url):
     req = Request(url, headers={
@@ -1342,7 +1343,7 @@ snapshot = {
     },
 }
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # --- Main ---

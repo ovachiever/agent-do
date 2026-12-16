@@ -191,18 +191,18 @@ cmd_snapshot() {
         timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
         local session_name="${tmux_session#$PREFIX}"
         
-        python3 -c "
+        python3 -c '
 import json, sys
 content = sys.stdin.read()
-lines = content.split('\n')
+lines = content.split("\n")
 print(json.dumps({
-    'session': '$session_name',
-    'timestamp': '$timestamp',
-    'dimensions': {'width': $width, 'height': $height},
-    'content': content,
-    'lines': lines
+    "session": sys.argv[1],
+    "timestamp": sys.argv[2],
+    "dimensions": {"width": int(sys.argv[3]), "height": int(sys.argv[4])},
+    "content": content,
+    "lines": lines
 }, indent=2))
-" <<< "$content"
+' "$session_name" "$timestamp" "$width" "$height" <<< "$content"
     elif $lines; then
         local i=1
         while IFS= read -r line; do

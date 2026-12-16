@@ -457,7 +457,7 @@ PYTHON
         local meta_json
         meta_json=$(extract_frontmatter "$skill_file")
         local description
-        description=$(echo "$meta_json" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('description','Skill: $skill_name'))" 2>/dev/null || echo "Skill: $skill_name")
+        description=$(echo "$meta_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("description",f"Skill: {sys.argv[1]}"))' "$skill_name" 2>/dev/null || echo "Skill: $skill_name")
 
         local token_count
         token_count=0

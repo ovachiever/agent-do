@@ -154,7 +154,7 @@ cmd_export() {
     fi
 
     # URL encode node IDs
-    local encoded_ids=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$node_ids'))")
+    local encoded_ids=$(python3 -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$node_ids")
 
     figma_request "/images/${file_key}?ids=${encoded_ids}&format=${format}&scale=${scale}" | python3 -c "
 import sys, json

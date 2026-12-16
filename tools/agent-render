@@ -247,16 +247,16 @@ resolve_postgres() {
     result=$(render_request GET "/postgres?limit=100")
 
     local db_id
-    db_id=$(echo "$result" | python3 -c "
+    db_id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    db = item.get('postgres', item)
-    if db.get('name', '') == name:
-        print(db.get('id', ''))
+    db = item.get("postgres", item)
+    if db.get("name", "") == name:
+        print(db.get("id", ""))
         break
-" 2>/dev/null)
+' "$name_or_id" 2>/dev/null)
 
     if [[ -z "$db_id" ]]; then
         echo "Error: PostgreSQL instance '$name_or_id' not found" >&2
@@ -986,13 +986,14 @@ cmd_snapshot() {
         return 1
     fi
 
-    python3 -c "
+    AGENT_DO_INLINE_TOKEN="$token" python3 - <<'PY'
+import os
 import json, sys
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 API = 'https://api.render.com/v1'
-TOKEN = '$token'
+TOKEN = os.environ["AGENT_DO_INLINE_TOKEN"]
 
 def api_get(path):
     req = Request(API + path, headers={
@@ -1081,7 +1082,7 @@ snapshot = {
     'token_valid': token_valid,
 }
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # =====================================================================
@@ -1097,15 +1098,15 @@ resolve_owner() {
     local result
     result=$(render_request GET "/owners?limit=100")
     local owner_id
-    owner_id=$(echo "$result" | python3 -c "
+    owner_id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    o = item.get('owner', item)
-    if o.get('name', '') == name or o.get('email', '') == name:
-        print(o.get('id', '')); break
-" 2>/dev/null)
+    o = item.get("owner", item)
+    if o.get("name", "") == name or o.get("email", "") == name:
+        print(o.get("id", "")); break
+' "$name_or_id" 2>/dev/null)
     if [[ -z "$owner_id" ]]; then
         echo "Error: Owner '$name_or_id' not found (try \`agent-render owners\`)" >&2
         return 1
@@ -2014,14 +2015,14 @@ resolve_kv() {
     fi
     local result; result=$(render_request GET "/key-value?limit=100")
     local id
-    id=$(echo "$result" | python3 -c "
+    id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    kv = item.get('keyValue', item)
-    if kv.get('name', '') == name: print(kv.get('id', '')); break
-" 2>/dev/null)
+    kv = item.get("keyValue", item)
+    if kv.get("name", "") == name: print(kv.get("id", "")); break
+' "$name_or_id" 2>/dev/null)
     if [[ -z "$id" ]]; then
         echo "Error: Key Value '$name_or_id' not found" >&2; return 1
     fi
@@ -2125,14 +2126,14 @@ resolve_env_group() {
     if [[ "$name_or_id" == evg-* ]]; then echo "$name_or_id"; return 0; fi
     local result; result=$(render_request GET "/env-groups?limit=100")
     local id
-    id=$(echo "$result" | python3 -c "
+    id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    g = item.get('envGroup', item)
-    if g.get('name', '') == name: print(g.get('id', '')); break
-" 2>/dev/null)
+    g = item.get("envGroup", item)
+    if g.get("name", "") == name: print(g.get("id", "")); break
+' "$name_or_id" 2>/dev/null)
     [[ -z "$id" ]] && { echo "Error: env group '$name_or_id' not found" >&2; return 1; }
     echo "$id"
 }
@@ -2277,14 +2278,14 @@ resolve_blueprint() {
     if [[ "$name_or_id" == bp-* || "$name_or_id" == exs-* ]]; then echo "$name_or_id"; return 0; fi
     local result; result=$(render_request GET "/blueprints?limit=100")
     local id
-    id=$(echo "$result" | python3 -c "
+    id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    b = item.get('blueprint', item)
-    if b.get('name', '') == name: print(b.get('id', '')); break
-" 2>/dev/null)
+    b = item.get("blueprint", item)
+    if b.get("name", "") == name: print(b.get("id", "")); break
+' "$name_or_id" 2>/dev/null)
     [[ -z "$id" ]] && { echo "Error: blueprint '$name_or_id' not found" >&2; return 1; }
     echo "$id"
 }
@@ -2540,14 +2541,14 @@ resolve_disk() {
     if [[ "$name_or_id" == dsk-* ]]; then echo "$name_or_id"; return 0; fi
     local result; result=$(render_request GET "/disks?limit=100")
     local id
-    id=$(echo "$result" | python3 -c "
+    id=$(echo "$result" | python3 -c '
 import sys, json
-name = '$name_or_id'
+name = sys.argv[1]
 items = json.load(sys.stdin)
 for item in items:
-    d = item.get('disk', item)
-    if d.get('name', '') == name: print(d.get('id', '')); break
-" 2>/dev/null)
+    d = item.get("disk", item)
+    if d.get("name", "") == name: print(d.get("id", "")); break
+' "$name_or_id" 2>/dev/null)
     [[ -z "$id" ]] && { echo "Error: disk '$name_or_id' not found" >&2; return 1; }
     echo "$id"
 }

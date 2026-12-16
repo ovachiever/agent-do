@@ -556,7 +556,7 @@ PYTHON
     local token_count description meta_json skill_tags
     token_count=$(_context_count_tree_tokens "$cache_path")
     meta_json=$(extract_frontmatter "$skill_file")
-    description=$(echo "$meta_json" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('description','Skill: $name'))" 2>/dev/null || echo "Skill: $name")
+    description=$(echo "$meta_json" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(d.get("description",f"Skill: {sys.argv[1]}"))' "$name" 2>/dev/null || echo "Skill: $name")
     skill_tags=$(echo "$meta_json" | python3 -c "import sys,json; d=json.load(sys.stdin); tags=d.get('tags', []); print(','.join(tags) if isinstance(tags, list) else (tags if isinstance(tags, str) else ''))" 2>/dev/null || echo "$tags")
     [[ -n "$skill_tags" ]] || skill_tags="$tags"
     write_meta "$cache_path" "$name" "skill" "$description" "$skills_root" "$token_count" "$trust" "$skill_tags"

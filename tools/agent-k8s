@@ -308,10 +308,11 @@ cmd_snapshot() {
         esac
     done
 
-    python3 -c "
+    python3 - "$namespace" <<'PY'
+import sys
 import subprocess, json
 
-ns = '$namespace'
+ns = sys.argv[1]
 
 def run(cmd):
     r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
@@ -347,13 +348,13 @@ def extract_status(item, resource):
     elif resource in ('services', 'svc'):
         stype = item.get('spec', {}).get('type', 'ClusterIP')
         ports = item.get('spec', {}).get('ports', [])
-        port_str = ','.join(f\"{p.get('port')}/{p.get('protocol','TCP')}\" for p in ports)
+        port_str = ','.join(f"{p.get('port')}/{p.get('protocol','TCP')}" for p in ports)
         return f'{stype} [{port_str}]'
     return ''
 
 # Current context
 context = run('kubectl config current-context 2>/dev/null') or 'unknown'
-current_ns = run('kubectl config view --minify -o jsonpath=\"{..namespace}\" 2>/dev/null') or 'default'
+current_ns = run('kubectl config view --minify -o jsonpath="{..namespace}" 2>/dev/null') or 'default'
 
 pods = kubectl_json('pods')
 deployments = kubectl_json('deployments')
@@ -369,7 +370,7 @@ snapshot = {
     'services': {'count': len(services), 'items': services},
 }
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # Main

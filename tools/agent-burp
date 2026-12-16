@@ -156,14 +156,14 @@ cmd_issues() {
     issues=$(curl -s "$BURP_API/burp/scanner/issues")
 
     if [[ -n "$severity" ]]; then
-        echo "$issues" | python3 -c "
+        echo "$issues" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-for issue in data.get('issues', []):
-    if issue.get('severity', '').lower() == '$severity'.lower():
-        print(f\"[{issue['severity']}] {issue['name']}\")
-        print(f\"  URL: {issue.get('url', 'N/A')}\")
-"
+for issue in data.get("issues", []):
+    if issue.get("severity", "").lower() == sys.argv[1].lower():
+        print(f"""[{issue["severity"]}] {issue["name"]}""")
+        print(f"""  URL: {issue.get("url", "N/A")}""")
+' "$severity"
     else
         echo "$issues" | python3 -c "
 import sys, json

@@ -105,7 +105,7 @@ get_all_booted_udids() {
 find_device() {
     local name="$1"
     xcrun simctl list devices available -j 2>/dev/null | \
-        python3 -c "import sys,json; d=json.load(sys.stdin); print(next((dev['udid'] for devs in d['devices'].values() for dev in devs if '$name'.lower() in dev['name'].lower()), ''))" 2>/dev/null || echo ""
+        python3 -c 'import sys,json; d=json.load(sys.stdin); print(next((dev["udid"] for devs in d["devices"].values() for dev in devs if sys.argv[1].lower() in dev["name"].lower()), ""))' "$name" 2>/dev/null || echo ""
 }
 
 require_booted() {
@@ -384,16 +384,16 @@ cmd_listapps() {
     
     echo "Installed applications:"
     # simctl listapps outputs NeXT-style plist, parse with regex
-    xcrun simctl listapps "$udid" 2>/dev/null | python3 -c "
+    xcrun simctl listapps "$udid" 2>/dev/null | python3 -c '
 import sys
 import re
 
 content = sys.stdin.read()
-show_all = '$show_system' == '--all'
+show_all = sys.argv[1] == "--all"
 
 # Parse the NeXT-style plist format
 # Find each app block
-app_pattern = r'\"([^\"]+)\"\s*=\s*\{([^}]+(?:\{[^}]*\}[^}]*)*)\}'
+app_pattern = "\"([^\"]+)\"\\s*=\\s*\\{([^}]+(?:\\{[^}]*\\}[^}]*)*)\\}"
 
 for match in re.finditer(app_pattern, content, re.DOTALL):
     bundle_id = match.group(1)
@@ -401,22 +401,22 @@ for match in re.finditer(app_pattern, content, re.DOTALL):
     
     # Extract fields
     def get_field(name):
-        m = re.search(rf'{name}\s*=\s*(?:\"([^\"]*)\"|([^;]+));', block)
+        m = re.search(rf"""{name}\s*=\s*(?:"([^"]*)"|([^;]+));""", block)
         if m:
-            return (m.group(1) or m.group(2) or '').strip()
-        return ''
+            return (m.group(1) or m.group(2) or "").strip()
+        return ""
     
-    app_type = get_field('ApplicationType')
-    name = get_field('CFBundleName') or get_field('CFBundleDisplayName') or 'Unknown'
-    version = get_field('CFBundleShortVersionString') or get_field('CFBundleVersion') or '?'
+    app_type = get_field("ApplicationType")
+    name = get_field("CFBundleName") or get_field("CFBundleDisplayName") or "Unknown"
+    version = get_field("CFBundleShortVersionString") or get_field("CFBundleVersion") or "?"
     
     # Skip system apps unless --all
-    if not show_all and app_type == 'System':
+    if not show_all and app_type == "System":
         continue
     
-    marker = ' [system]' if app_type == 'System' else ''
-    print(f'  {name} ({bundle_id}) v{version}{marker}')
-"
+    marker = " [system]" if app_type == "System" else ""
+    print(f"  {name} ({bundle_id}) v{version}{marker}")
+' "$show_system"
     if [[ -z "$show_system" ]]; then
         echo
         echo "  (User apps only. Use 'agent-ios listapps --all' for system apps)"
@@ -660,26 +660,26 @@ cmd_find() {
         return 1
     fi
     
-    idb ui describe-all --udid "$udid" 2>/dev/null | python3 -c "
+    idb ui describe-all --udid "$udid" 2>/dev/null | python3 -c '
 import sys, json
-search = '''$search'''.lower()
+search = sys.argv[1].lower()
 data = json.load(sys.stdin)
 found = []
 for el in data:
-    label = el.get('AXLabel') or ''
+    label = el.get("AXLabel") or ""
     if search in label.lower():
-        frame = el.get('frame', {})
-        x = frame.get('x', 0) + frame.get('width', 0) / 2
-        y = frame.get('y', 0) + frame.get('height', 0) / 2
-        found.append((label, int(x), int(y), el.get('type', '')))
+        frame = el.get("frame", {})
+        x = frame.get("x", 0) + frame.get("width", 0) / 2
+        y = frame.get("y", 0) + frame.get("height", 0) / 2
+        found.append((label, int(x), int(y), el.get("type", "")))
 
 if found:
     for label, x, y, el_type in found:
-        print(f'{el_type}: \"{label}\" at ({x}, {y})')
+        print(f"""{el_type}: "{label}" at ({x}, {y})""")
 else:
-    print(f'No element found matching: {search}')
+    print(f"No element found matching: {search}")
     sys.exit(1)
-"
+' "$search"
 }
 
 # Tap element by accessibility label
@@ -699,20 +699,20 @@ cmd_tap_label() {
     
     # Find element and get center coordinates
     local coords
-    coords=$(idb ui describe-all --udid "$udid" 2>/dev/null | python3 -c "
+    coords=$(idb ui describe-all --udid "$udid" 2>/dev/null | python3 -c '
 import sys, json
-search = '''$label'''.lower()
+search = sys.argv[1].lower()
 data = json.load(sys.stdin)
 for el in data:
-    el_label = el.get('AXLabel') or ''
+    el_label = el.get("AXLabel") or ""
     if search in el_label.lower():
-        frame = el.get('frame', {})
-        x = int(frame.get('x', 0) + frame.get('width', 0) / 2)
-        y = int(frame.get('y', 0) + frame.get('height', 0) / 2)
-        print(f'{x} {y}')
+        frame = el.get("frame", {})
+        x = int(frame.get("x", 0) + frame.get("width", 0) / 2)
+        y = int(frame.get("y", 0) + frame.get("height", 0) / 2)
+        print(f"{x} {y}")
         sys.exit(0)
 sys.exit(1)
-")
+' "$label")
     
     if [[ -z "$coords" ]]; then
         echo "Error: Element not found: $label"

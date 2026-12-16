@@ -576,10 +576,11 @@ cmd_list() {
     done
 
     if [[ $json_output -eq 1 ]]; then
-        python3 -c "
+        python3 - "$TAIL_STATE_DIR" <<'PY'
+import sys
 import json, os, glob
 
-state_dir = '$TAIL_STATE_DIR'
+state_dir = sys.argv[1]
 sessions = []
 if os.path.isdir(state_dir):
     for session_id in sorted(os.listdir(state_dir)):
@@ -608,7 +609,7 @@ if os.path.isdir(state_dir):
             sessions.append({'id': session_id, 'running': running, 'services': services})
 
 print(json.dumps({'sessions': sessions, 'count': len(sessions)}, indent=2))
-"
+PY
         return
     fi
 
@@ -663,10 +664,11 @@ cmd_sessions() {
     done
 
     if [[ $json_output -eq 1 ]]; then
-        python3 -c "
+        python3 - "$base_dir" <<'PY'
+import sys
 import json, os, glob, re
 
-base_dir = '$base_dir'
+base_dir = sys.argv[1]
 sessions = []
 if os.path.isdir(base_dir):
     latest = ''
@@ -694,7 +696,7 @@ if os.path.isdir(base_dir):
         })
 
 print(json.dumps({'base_dir': os.path.abspath(base_dir), 'sessions': sessions, 'count': len(sessions)}, indent=2))
-"
+PY
         return
     fi
 
@@ -780,11 +782,12 @@ cmd_snapshot() {
         esac
     done
 
-    python3 -c "
+    python3 - "$TAIL_STATE_DIR" "$base_dir" <<'PY'
+import sys
 import json, os, glob
 
-state_dir = '$TAIL_STATE_DIR'
-log_base = '$base_dir'
+state_dir = sys.argv[1]
+log_base = sys.argv[2]
 
 # Running services
 services = []
@@ -840,7 +843,7 @@ snapshot = {
     'state_dir': state_dir,
 }
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # --- Main ---

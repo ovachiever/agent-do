@@ -155,20 +155,20 @@ clerk_request() {
 
     # Check for API errors
     if [[ "$http_code" -ge 400 ]]; then
-        echo "$body" | python3 -c "
+        echo "$body" | python3 -c '
 import sys, json
 try:
     data = json.load(sys.stdin)
-    errors = data.get('errors', [])
+    errors = data.get("errors", [])
     if errors:
         for e in errors:
-            msg = e.get('long_message', e.get('message', e.get('code', 'Unknown error')))
-            print(f'Error: {msg}', file=sys.stderr)
+            msg = e.get("long_message", e.get("message", e.get("code", "Unknown error")))
+            print(f"Error: {msg}", file=sys.stderr)
     else:
-        print(f'Error: HTTP {$http_code}', file=sys.stderr)
+        print(f"Error: HTTP {sys.argv[1]}", file=sys.stderr)
 except:
-    print(f'Error: HTTP {$http_code}', file=sys.stderr)
-" 2>&1 >&2
+    print(f"Error: HTTP {sys.argv[1]}", file=sys.stderr)
+' "$http_code" 2>&1 >&2
         return 1
     fi
 
@@ -185,13 +185,14 @@ clerk_list() {
         return 1
     fi
 
-    python3 -c "
+    python3 - "$CLERK_API" "$endpoint" "$limit" <<'PY'
+import sys
 import urllib.request, json, ssl, os
 
 key = os.environ.get('CLERK_SECRET_KEY', '')
-base = '$CLERK_API'
-endpoint = '$endpoint'
-limit = int('$limit')
+base = sys.argv[1]
+endpoint = sys.argv[2]
+limit = int(sys.argv[3])
 ctx = ssl.create_default_context()
 
 sep = '&' if '?' in endpoint else '?'
@@ -228,7 +229,7 @@ while True:
     offset += limit
 
 print(json.dumps(all_items))
-"
+PY
 }
 
 resolve_org() {
@@ -398,14 +399,17 @@ cmd_user_create() {
     [[ -z "$email" ]] && { echo "Usage: agent-clerk user-create --email <e> --first <f> --last <l>" >&2; return 1; }
 
     local body
-    body=$(python3 -c "
+    body=$(AGENT_DO_INLINE_PASSWORD="$password" python3 - "$email" "$first" "$last" <<'PY'
+import os
+import sys
 import json
-data = {'email_address': ['$email']}
-if '$first': data['first_name'] = '$first'
-if '$last': data['last_name'] = '$last'
-if '$password': data['password'] = '$password'
+data = {'email_address': [sys.argv[1]]}
+if sys.argv[2]: data['first_name'] = sys.argv[2]
+if sys.argv[3]: data['last_name'] = sys.argv[3]
+if os.environ["AGENT_DO_INLINE_PASSWORD"]: data['password'] = os.environ["AGENT_DO_INLINE_PASSWORD"]
 print(json.dumps(data))
-")
+PY
+)
 
     local result
     result=$(clerk_request POST "/users" "$body") || return 1
@@ -435,13 +439,15 @@ cmd_user_update() {
     user_id=$(resolve_user "$name_or_id") || return 1
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$first" "$last" <<'PY'
+import sys
 import json
 data = {}
-if '$first': data['first_name'] = '$first'
-if '$last': data['last_name'] = '$last'
+if sys.argv[1]: data['first_name'] = sys.argv[1]
+if sys.argv[2]: data['last_name'] = sys.argv[2]
 print(json.dumps(data))
-")
+PY
+)
 
     local result
     result=$(clerk_request PATCH "/users/$user_id" "$body") || return 1
@@ -683,13 +689,15 @@ cmd_org_update() {
     org_id=$(resolve_org "$name_or_id") || return 1
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$name" "$slug" <<'PY'
+import sys
 import json
 data = {}
-if '$name': data['name'] = '$name'
-if '$slug': data['slug'] = '$slug'
+if sys.argv[1]: data['name'] = sys.argv[1]
+if sys.argv[2]: data['slug'] = sys.argv[2]
 print(json.dumps(data))
-")
+PY
+)
 
     clerk_request PATCH "/organizations/$org_id" "$body" > /dev/null || return 1
     echo "Updated: $org_id"
@@ -882,13 +890,15 @@ cmd_role_create() {
     [[ -z "$name" || -z "$key" ]] && { echo "Usage: agent-clerk role-create <name> --key <key> [--description d] [--permissions p1,p2]" >&2; return 1; }
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$name" "$key" "$desc" "$perms" <<'PY'
+import sys
 import json
-data = {'name': '$name', 'key': '$key'}
-if '$desc': data['description'] = '$desc'
-if '$perms': data['permissions'] = ['$p'.strip() for p in '$perms'.split(',') if p.strip()]
+data = {'name': sys.argv[1], 'key': sys.argv[2]}
+if sys.argv[3]: data['description'] = sys.argv[3]
+if sys.argv[4]: data['permissions'] = [p.strip() for p in sys.argv[4].split(',') if p.strip()]
 print(json.dumps(data))
-")
+PY
+)
 
     local result
     result=$(clerk_request POST "/organization_roles" "$body") || return 1
@@ -1089,14 +1099,16 @@ cmd_oauth_app_update() {
     done
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$name" "$callback" "$scopes" <<'PY'
+import sys
 import json
 data = {}
-if '$name': data['name'] = '$name'
-if '$callback': data['callback_url'] = '$callback'
-if '$scopes': data['scopes'] = '$scopes'
+if sys.argv[1]: data['name'] = sys.argv[1]
+if sys.argv[2]: data['callback_url'] = sys.argv[2]
+if sys.argv[3]: data['scopes'] = sys.argv[3]
 print(json.dumps(data))
-")
+PY
+)
 
     clerk_request PATCH "/oauth_applications/$app_id" "$body" > /dev/null || return 1
     echo "Updated: $app_id"
@@ -1188,13 +1200,15 @@ cmd_enterprise_connection_update() {
     done
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$name" "$domain" <<'PY'
+import sys
 import json
 data = {}
-if '$name': data['name'] = '$name'
-if '$domain': data['domain'] = '$domain'
+if sys.argv[1]: data['name'] = sys.argv[1]
+if sys.argv[2]: data['domain'] = sys.argv[2]
 print(json.dumps(data))
-")
+PY
+)
     clerk_request PATCH "/enterprise_connections/$conn_id" "$body" > /dev/null || return 1
     echo "Updated: $conn_id"
 }
@@ -1250,13 +1264,15 @@ cmd_jwt_template_create() {
     [[ -z "$name" ]] && { echo "Usage: agent-clerk jwt-template-create --name <n> --claims '{}'" >&2; return 1; }
 
     local body
-    body=$(python3 -c "
+    body=$(python3 - "$name" "$claims" <<'PY'
+import sys
 import json
-data = {'name': '$name'}
-claims = '$claims'
+data = {'name': sys.argv[1]}
+claims = sys.argv[2]
 if claims: data['claims'] = json.loads(claims)
 print(json.dumps(data))
-")
+PY
+)
 
     local result
     result=$(clerk_request POST "/jwt_templates" "$body") || return 1

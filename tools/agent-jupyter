@@ -268,7 +268,7 @@ cmd_kernels() {
 cmd_snapshot() {
     local notebook="${1:-}"
 
-    python3 -c "
+    python3 - "$notebook" <<'PY'
 import subprocess, json, os, sys
 
 def run(cmd):
@@ -311,7 +311,7 @@ except:
 snapshot['kernels'] = {'count': len(kernels), 'items': kernels}
 
 # Notebook info (if path provided)
-notebook_path = '$notebook'
+notebook_path = sys.argv[1]
 if notebook_path and os.path.exists(notebook_path):
     try:
         with open(notebook_path) as f:
@@ -357,7 +357,7 @@ snapshot['local_notebooks'] = {'count': len(local_notebooks), 'items': local_not
 snapshot['jupyter_available'] = bool(run('which jupyter 2>/dev/null'))
 
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # Main

@@ -532,15 +532,15 @@ cmd_env_set() {
     local result
     result=$(vercel_request POST "/v10/projects/$name/env" "$body")
 
-    echo "$result" | python3 -c "
+    echo "$result" | python3 -c '
 import sys, json
 d = json.load(sys.stdin)
-if 'error' in d:
-    print(f\"Error: {d['error'].get('message', d['error'])}\")
+if "error" in d:
+    print(f"""Error: {d["error"].get("message", d["error"])}""")
     sys.exit(1)
-targets = ','.join(d.get('target', []))
-print(f\"Set {d.get('key', '$key')} on $name [{targets}]\")
-" 2>/dev/null || echo "Set $key on $name"
+targets = ",".join(d.get("target", []))
+print(f"""Set {d.get("key", sys.argv[1])} on {sys.argv[2]} [{targets}]""")
+' "$key" "$name" 2>/dev/null || echo "Set $key on $name"
 }
 
 cmd_env_del() {
@@ -629,14 +629,15 @@ cmd_snapshot() {
         tq_param="?teamId=${TEAM_ID}"
     fi
 
-    python3 -c "
+    AGENT_DO_INLINE_TOKEN="$token" python3 - "$tq_param" <<'PY'
+import os
 import json, sys
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 API = 'https://api.vercel.com'
-TOKEN = '$token'
-TQ = '$tq_param'
+TOKEN = os.environ["AGENT_DO_INLINE_TOKEN"]
+TQ = sys.argv[1]
 
 def api_get(path):
     sep = '&' if '?' in path else '?'
@@ -679,7 +680,7 @@ if isinstance(raw_projects, dict) and 'projects' in raw_projects:
             'id': p.get('id', ''),
             'name': p.get('name', ''),
             'framework': fw,
-            'repo': f\"{link.get('org','')}/{link.get('repo','')}\" if link else '',
+            'repo': f"{link.get('org','')}/{link.get('repo','')}" if link else '',
             'branch': link.get('productionBranch', '') if link else '',
             'node_version': p.get('nodeVersion', ''),
             'updated': ts,
@@ -736,7 +737,7 @@ snapshot = {
     'token_valid': token_valid,
 }
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # --- Main ---

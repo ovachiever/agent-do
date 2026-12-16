@@ -350,7 +350,8 @@ cmd_snapshot() {
     local days="${1:-7}"
 
     if [[ "$(uname)" == "Darwin" ]]; then
-        python3 -c "
+        python3 - "$days" <<'PY'
+import sys
 import subprocess, json
 from datetime import datetime
 
@@ -360,17 +361,17 @@ def osascript(script):
     r = subprocess.run(['osascript', '-e', script], capture_output=True, text=True, timeout=6)
     return r.stdout.strip()
 
-days = $days
+days = int(sys.argv[1])
 
 try:
     # Get calendars
     cal_script = '''
-    tell application \"Calendar\"
-        set output to \"\"
+    tell application "Calendar"
+        set output to ""
         repeat with cal in calendars
             set calName to name of cal
             set calColor to color of cal
-            set output to output & calName & \"\n\"
+            set output to output & calName & "\n"
         end repeat
         return output
     end tell
@@ -380,11 +381,11 @@ try:
 
     # Get events for next N days
     event_script = f'''
-    set output to \"\"
+    set output to ""
     set today to current date
     set endDate to today + ({days} * days)
 
-    tell application \"Calendar\"
+    tell application "Calendar"
         repeat with cal in calendars
             set calName to name of cal
             set calEvents to (every event of cal whose start date >= today and start date <= endDate)
@@ -393,9 +394,9 @@ try:
                 set evtStart to start date of evt
                 set evtEnd to end date of evt
                 set evtLoc to location of evt
-                if evtLoc is missing value then set evtLoc to \"\"
+                if evtLoc is missing value then set evtLoc to ""
                 set evtAllDay to allday event of evt
-                set output to output & evtTitle & \"\t\" & (evtStart as string) & \"\t\" & (evtEnd as string) & \"\t\" & evtLoc & \"\t\" & calName & \"\t\" & evtAllDay & \"\n\"
+                set output to output & evtTitle & "\t" & (evtStart as string) & "\t" & (evtEnd as string) & "\t" & evtLoc & "\t" & calName & "\t" & evtAllDay & "\n"
             end repeat
         end repeat
     end tell
@@ -437,7 +438,7 @@ except subprocess.TimeoutExpired:
     print(json.dumps({'error': 'Calendar.app did not respond - grant Automation permission (System Settings > Privacy & Security > Automation) and ensure Calendar.app can launch'}))
 except Exception as e:
     print(json.dumps({'error': str(e)}))
-"
+PY
     else
         if command -v gcalcli &> /dev/null; then
             # gcalcli fallback

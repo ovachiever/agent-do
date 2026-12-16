@@ -155,7 +155,8 @@ cmd_kill() {
 cmd_snapshot() {
     local session="${1:-}"
 
-    python3 -c "
+    python3 - "$session" <<'PY'
+import sys
 import subprocess, json, shutil, os
 
 def run(cmd):
@@ -188,7 +189,7 @@ for name, cmd in [
 
 # Active tmux sessions (agent-tui prefix)
 sessions = []
-raw = run('tmux list-sessions -F \"#{session_name}\t#{session_created}\t#{session_attached}\" 2>/dev/null')
+raw = run('tmux list-sessions -F "#{session_name}\t#{session_created}\t#{session_attached}" 2>/dev/null')
 for line in raw.split('\n'):
     if not line.strip():
         continue
@@ -202,7 +203,7 @@ for line in raw.split('\n'):
         })
 
 # If specific session requested, get its current output
-session_id = '$session'
+session_id = sys.argv[1]
 session_output = None
 if session_id:
     raw = run(f'tmux capture-pane -t agent-tui-{session_id} -p 2>/dev/null')
@@ -222,7 +223,7 @@ if session_output:
     snapshot['session_output'] = session_output
 
 print(json.dumps(snapshot, indent=2))
-"
+PY
 }
 
 # Main

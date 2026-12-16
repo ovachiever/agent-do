@@ -87,7 +87,7 @@ EXAMPLES
   agent-vision snapshot --yolo
   
   # Security monitoring (use RTSP URL from camera)
-  agent-vision source rtsp://192.168.1.100/stream
+  agent-vision source rtsp://192.0.2.100/stream
   agent-vision watch "person" --timeout 3600
   agent-vision describe
   

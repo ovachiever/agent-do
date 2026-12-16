@@ -766,24 +766,24 @@ _set_hosts() {
 
     # Build the indexed POST data from JSON
     local post_data
-    post_data=$(echo "$json_data" | python3 -c "
+    post_data=$(echo "$json_data" | python3 -c '
 import sys, json, urllib.parse
 
 data = json.load(sys.stdin)
-records = data.get('records', [])
-email_type = data.get('emailType', 'NONE')
+records = data.get("records", [])
+email_type = data.get("emailType", "NONE")
 
-params = [f'SLD=$sld', f'TLD=$tld', f'EmailType={email_type}']
+params = [f"SLD={sys.argv[1]}", f"TLD={sys.argv[2]}", f"EmailType={email_type}"]
 
 for i, r in enumerate(records, 1):
-    params.append(f'HostName{i}={urllib.parse.quote(r[\"HostName\"])}')
-    params.append(f'RecordType{i}={urllib.parse.quote(r[\"RecordType\"])}')
-    params.append(f'Address{i}={urllib.parse.quote(r[\"Address\"])}')
-    params.append(f'MXPref{i}={r.get(\"MXPref\", \"10\")}')
-    params.append(f'TTL{i}={r.get(\"TTL\", \"1800\")}')
+    params.append(f"""HostName{i}={urllib.parse.quote(r["HostName"])}""")
+    params.append(f"""RecordType{i}={urllib.parse.quote(r["RecordType"])}""")
+    params.append(f"""Address{i}={urllib.parse.quote(r["Address"])}""")
+    params.append(f"""MXPref{i}={r.get("MXPref", "10")}""")
+    params.append(f"""TTL{i}={r.get("TTL", "1800")}""")
 
-print('&'.join(params))
-")
+print("&".join(params))
+' "$sld" "$tld")
 
     nc_post "namecheap.domains.dns.setHosts" "$post_data"
 }
@@ -813,38 +813,38 @@ cmd_dns_add() {
     fi
 
     local updated
-    updated=$(echo "$current" | python3 -c "
+    updated=$(echo "$current" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-data['records'].append({
-    'HostName': '$host',
-    'RecordType': '${rtype^^}',
-    'Address': '$addr',
-    'MXPref': '$DNS_MX_PREF',
-    'TTL': '$DNS_TTL',
+data["records"].append({
+    "HostName": sys.argv[1],
+    "RecordType": sys.argv[2],
+    "Address": sys.argv[3],
+    "MXPref": sys.argv[4],
+    "TTL": sys.argv[5],
 })
 print(json.dumps(data))
-")
+' "$host" "${rtype^^}" "$addr" "$DNS_MX_PREF" "$DNS_TTL")
 
     local result
     result=$(_set_hosts "$domain" "$updated")
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetHostsResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetHostsResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetHostsResult')
-if res is not None and res.get('IsSuccess', '').lower() == 'true':
-    print(f'Added: ${rtype^^} ${host} → ${addr}  (TTL: ${DNS_TTL})')
+    res = root.find(".//DomainDNSSetHostsResult")
+if res is not None and res.get("IsSuccess", "").lower() == "true":
+    print(f"Added: {sys.argv[1]} {sys.argv[2]} → {sys.argv[3]}  (TTL: {sys.argv[4]})")
 else:
-    print('Failed to set DNS records', file=sys.stderr)
+    print("Failed to set DNS records", file=sys.stderr)
     sys.exit(1)
-" || return 1
+' "${rtype^^}" "${host}" "${addr}" "${DNS_TTL}" || return 1
 
     if [[ "$DNS_VERIFY_WRITE" == "true" ]]; then
         verify_record_provider_exact "$domain" "${rtype^^}" "$host" "$addr" "$DNS_MX_PREF" >/dev/null || {
@@ -877,27 +877,27 @@ cmd_dns_update() {
     current=$(_get_hosts_json "$domain")
 
     local updated
-    updated=$(echo "$current" | python3 -c "
+    updated=$(echo "$current" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-host = '$host'
-rtype = '${rtype^^}'
-addr = '$addr'
-ttl = '$DNS_TTL'
-mx = '$DNS_MX_PREF'
+host = sys.argv[1]
+rtype = sys.argv[2]
+addr = sys.argv[3]
+ttl = sys.argv[4]
+mx = sys.argv[5]
 found = False
-for r in data['records']:
-    if r['HostName'] == host and r['RecordType'] == rtype:
-        r['Address'] = addr
-        if ttl: r['TTL'] = ttl
-        if mx: r['MXPref'] = mx
+for r in data["records"]:
+    if r["HostName"] == host and r["RecordType"] == rtype:
+        r["Address"] = addr
+        if ttl: r["TTL"] = ttl
+        if mx: r["MXPref"] = mx
         found = True
         break
 if not found:
-    print(json.dumps({'error': f'No {rtype} record found for host {host}'}))
+    print(json.dumps({"error": f"No {rtype} record found for host {host}"}))
     sys.exit(1)
 print(json.dumps(data))
-")
+' "$host" "${rtype^^}" "$addr" "$DNS_TTL" "$DNS_MX_PREF")
 
     if echo "$updated" | grep -q '"error"'; then
         echo "$updated" | python3 -c "import sys,json; print(json.load(sys.stdin).get('error','Update failed'))" >&2
@@ -909,20 +909,20 @@ print(json.dumps(data))
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetHostsResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetHostsResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetHostsResult')
-if res is not None and res.get('IsSuccess', '').lower() == 'true':
-    print(f'Updated: ${rtype^^} ${host} → ${addr}')
+    res = root.find(".//DomainDNSSetHostsResult")
+if res is not None and res.get("IsSuccess", "").lower() == "true":
+    print(f"Updated: {sys.argv[1]} {sys.argv[2]} → {sys.argv[3]}")
 else:
-    print('Failed to update DNS record', file=sys.stderr)
+    print("Failed to update DNS record", file=sys.stderr)
     sys.exit(1)
-" || return 1
+' "${rtype^^}" "${host}" "${addr}" || return 1
 
     if [[ "$DNS_VERIFY_WRITE" == "true" ]]; then
         verify_record_provider_exact "$domain" "${rtype^^}" "$host" "$addr" "$DNS_MX_PREF" >/dev/null || {
@@ -979,20 +979,20 @@ cmd_dns_del() {
     current=$(_get_hosts_json "$domain")
 
     local updated removed_count
-    read -r updated removed_count < <(echo "$current" | python3 -c "
+    read -r updated removed_count < <(echo "$current" | python3 -c '
 import sys, json
 data = json.load(sys.stdin)
-host = '$host'
-rtype = '${rtype^^}' if '$rtype' else ''
-original = len(data['records'])
+host = sys.argv[1]
+rtype = sys.argv[2] if sys.argv[3] else ""
+original = len(data["records"])
 if rtype:
-    data['records'] = [r for r in data['records'] if not (r['HostName'] == host and r['RecordType'] == rtype)]
+    data["records"] = [r for r in data["records"] if not (r["HostName"] == host and r["RecordType"] == rtype)]
 else:
-    data['records'] = [r for r in data['records'] if r['HostName'] != host]
-removed = original - len(data['records'])
+    data["records"] = [r for r in data["records"] if r["HostName"] != host]
+removed = original - len(data["records"])
 import os
-os.write(1, f'{json.dumps(data)} {removed}'.encode())
-")
+os.write(1, f"{json.dumps(data)} {removed}".encode())
+' "$host" "${rtype^^}" "$rtype")
 
     if [[ "$removed_count" == "0" ]]; then
         echo "No matching records found for host '$host'" >&2
@@ -1004,20 +1004,20 @@ os.write(1, f'{json.dumps(data)} {removed}'.encode())
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetHostsResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetHostsResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetHostsResult')
-if res is not None and res.get('IsSuccess', '').lower() == 'true':
-    print(f'Deleted $removed_count record(s) for host ${host}')
+    res = root.find(".//DomainDNSSetHostsResult")
+if res is not None and res.get("IsSuccess", "").lower() == "true":
+    print(f"Deleted {sys.argv[1]} record(s) for host {sys.argv[2]}")
 else:
-    print('Failed to update DNS records', file=sys.stderr)
+    print("Failed to update DNS records", file=sys.stderr)
     sys.exit(1)
-" || return 1
+' "$removed_count" "${host}" || return 1
 }
 
 cmd_dns_set_all() {
@@ -1037,20 +1037,20 @@ cmd_dns_set_all() {
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetHostsResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetHostsResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetHostsResult')
-if res is not None and res.get('IsSuccess', '').lower() == 'true':
-    print(f'All DNS records replaced for $domain')
+    res = root.find(".//DomainDNSSetHostsResult")
+if res is not None and res.get("IsSuccess", "").lower() == "true":
+    print(f"All DNS records replaced for {sys.argv[1]}")
 else:
-    print('Failed to set DNS records', file=sys.stderr)
+    print("Failed to set DNS records", file=sys.stderr)
     sys.exit(1)
-"
+' "$domain"
 }
 
 # --- Nameserver Commands ---
@@ -1120,20 +1120,20 @@ cmd_nameservers_set() {
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetCustomResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetCustomResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetCustomResult')
-if res is not None and res.get('Update', '').lower() == 'true':
-    print(f'Nameservers updated for $domain: $ns_list')
+    res = root.find(".//DomainDNSSetCustomResult")
+if res is not None and res.get("Update", "").lower() == "true":
+    print(f"Nameservers updated for {sys.argv[1]}: {sys.argv[2]}")
 else:
-    print('Failed to update nameservers', file=sys.stderr)
+    print("Failed to update nameservers", file=sys.stderr)
     sys.exit(1)
-"
+' "$domain" "$ns_list"
 }
 
 cmd_nameservers_reset() {
@@ -1150,20 +1150,20 @@ cmd_nameservers_reset() {
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-res = root.find('.//nc:DomainDNSSetDefaultResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+res = root.find(".//nc:DomainDNSSetDefaultResult", ns)
 if res is None:
-    res = root.find('.//DomainDNSSetDefaultResult')
-if res is not None and res.get('Updated', '').lower() == 'true':
-    print(f'Nameservers reset to Namecheap defaults for $domain')
+    res = root.find(".//DomainDNSSetDefaultResult")
+if res is not None and res.get("Updated", "").lower() == "true":
+    print(f"Nameservers reset to Namecheap defaults for {sys.argv[1]}")
 else:
-    print('Failed to reset nameservers', file=sys.stderr)
+    print("Failed to reset nameservers", file=sys.stderr)
     sys.exit(1)
-"
+' "$domain"
 }
 
 # --- SSL Commands ---
@@ -1253,23 +1253,23 @@ cmd_whoami() {
 
     local checked
     checked=$(echo "$result" | nc_check_error) || return 1
-    echo "$checked" | python3 -c "
+    echo "$checked" | python3 -c '
 import sys, xml.etree.ElementTree as ET
 raw = sys.stdin.read()
 root = ET.fromstring(raw)
-ns = {'nc': 'http://api.namecheap.com/xml.response'}
-bal = root.find('.//nc:UserGetBalancesResult', ns)
+ns = {"nc": "http://api.namecheap.com/xml.response"}
+bal = root.find(".//nc:UserGetBalancesResult", ns)
 if bal is None:
-    bal = root.find('.//UserGetBalancesResult')
+    bal = root.find(".//UserGetBalancesResult")
 if bal is not None:
-    print(f\"Account:         ${NAMECHEAP_API_USER:-}\")
-    print(f\"Balance:         \${bal.get('AvailableBalance', '?')}\")
-    print(f\"Account Balance: \${bal.get('AccountBalance', '?')}\")
-    print(f\"Earned:          \${bal.get('EarnedAmount', '?')}\")
-    print(f\"Funds Required:  \${bal.get('FundsRequiredForAutoRenew', '?')}\")
+    print(f"Account:         {sys.argv[1]}")
+    print(f"""Balance:         ${bal.get("AvailableBalance", "?")}""")
+    print(f"""Account Balance: ${bal.get("AccountBalance", "?")}""")
+    print(f"""Earned:          ${bal.get("EarnedAmount", "?")}""")
+    print(f"""Funds Required:  ${bal.get("FundsRequiredForAutoRenew", "?")}""")
 else:
-    print('Could not retrieve account info')
-"
+    print("Could not retrieve account info")
+' "${NAMECHEAP_API_USER:-}"
 }
 
 cmd_snapshot() {
