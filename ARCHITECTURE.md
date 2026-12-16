@@ -811,7 +811,7 @@ Exit 2 tells the orchestrator to answer the question and retry with `--context "
 
 GitHub workflows:
 
-- **ci.yml** (push to main, PRs): bash/python syntax sweep, then the full `./test.sh` suite on macOS 14 with GNU Bash 4.4+ shadowed in
+- **ci.yml** (push to main, PRs): bash/python syntax sweep, then the full `./test.sh` suite on `macos-latest` with GNU Bash 4.4+ shadowed in
 - **contracts-gate.yml** (push to main, PRs): `tests/test_contracts_gate.py` plus the harness inventory test; a tool without contracts cannot merge
 - **nightly-audit.yml** (daily 08:00 UTC, manual dispatch): `harness contracts audit --schema-check` on macOS, network probing off; any `fail` outcome fails the job, schema drift is surfaced but non-fatal, and the report uploads as an artifact
 
