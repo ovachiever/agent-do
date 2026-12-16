@@ -2,7 +2,7 @@
 
 <h3 align="center">The execution, coordination, and quality runtime for AI coding fleets.</h3>
 
-`agent-do` turns individual AI coding sessions into a coordinated engineering system. One install puts **103 production tools** (`973` commands) behind a single CLI, injects secrets directly from the OS keychain without exposing them to prompts or shell logs, prevents parallel agents from overwriting each other's files, and enforces automated frontend design and prose quality gates across **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, and **OpenCode 2.x**.
+`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **103 production tools** (`973` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design and anti-slop prose gates.
 
 ---
 
