@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   syntax:
     name: Syntax (bash -n, py_compile)
@@ -72,6 +75,7 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:

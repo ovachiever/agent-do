@@ -11,6 +11,9 @@ on:
     - cron: "0 8 * * *"   # 08:00 UTC daily
   workflow_dispatch:
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   audit:
     name: Contracts behavioral audit (macOS)
