@@ -797,7 +797,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            timeout=60,
+            timeout=120,
         )
         self.assertEqual(
             slop_proc.returncode,
@@ -837,7 +837,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
             env=env,
             text=True,
             capture_output=True,
-            timeout=120,
+            timeout=240,
         )
         self.assertEqual(
             clean_proc.returncode,

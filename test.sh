@@ -264,14 +264,15 @@ run_suite() {
     throttle_suite_jobs
     local idx="$SUITE_IDX"
     local suite_home="$TEST_HOME/suite-$idx"
-    mkdir -p "$suite_home" "$RESULTS_DIR"
+    local suite_tmp="$suite_home/tmp"
+    mkdir -p "$suite_home" "$suite_tmp" "$RESULTS_DIR"
     printf '%s\n' "$desc" > "$RESULTS_DIR/$idx.desc"
     printf '%s\n' "$*" > "$RESULTS_DIR/$idx.cmd"
     QUEUE_INDICES+=("$idx")
     (
         local start_s=$SECONDS
         local rc=0
-        AGENT_DO_HOME="$suite_home" "$@" >"$RESULTS_DIR/$idx.out" 2>&1 || rc=$?
+        AGENT_DO_HOME="$suite_home" TMPDIR="$suite_tmp" "$@" >"$RESULTS_DIR/$idx.out" 2>&1 || rc=$?
         printf '%s %s\n' "$rc" "$((SECONDS - start_s))" > "$RESULTS_DIR/$idx.rc.tmp"
         mv -f "$RESULTS_DIR/$idx.rc.tmp" "$RESULTS_DIR/$idx.rc"
     ) &
@@ -417,8 +418,8 @@ run_suite "coord v2 tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_v2.py"
 run_suite "Manna Teams protocol tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_teams.py"
 run_suite "coord anchor tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_coord_anchor.py"
 run_suite "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_identity.py"
-run_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
 run_suite "launch identity preflight tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_launch_identity.py"
+run_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
 run_suite "antigravity lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_lifecycle.py"
 run_suite "obsidian tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_obsidian.py"
 run_suite "browser import tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browser_import.py"

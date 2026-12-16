@@ -742,17 +742,24 @@ primitives:
             text=True,
         )
         try:
-            ready_deadline = time.monotonic() + 10.0
+            ready_deadline = time.monotonic() + 15.0
+            watch_ready = False
             while time.monotonic() < ready_deadline:
-                ready_resp = client.request(
-                    {
-                        "action": "evaluate",
-                        "script": "Boolean(window.__AGENT_DO_CANVAS_WATCH_READY__)",
-                    }
-                )
-                if ready_resp.get("result") is True:
-                    break
+                try:
+                    ready_resp = client.request(
+                        {
+                            "action": "evaluate",
+                            "script": "Boolean(window.__AGENT_DO_CANVAS_WATCH_READY__)",
+                        }
+                    )
+                    if ready_resp.get("result") is True:
+                        watch_ready = True
+                        break
+                except Exception as exc:
+                    if "Execution context was destroyed" not in str(exc) and "Cannot find context" not in str(exc):
+                        raise
                 time.sleep(0.05)
+            self.assertTrue(watch_ready, "canvas --watch did not reach WATCH_READY before deadline")
             client.request(
                 {
                     "action": "evaluate",

@@ -1740,7 +1740,13 @@ def derive_identity(
         return minted_identity(coord_root, anchor) | {"native": native}
 
     pinned = anchor.get("pinned")
-    if isinstance(pinned, dict):
+    unmarked_detached_hook = (
+        bool(payload_session)
+        and anchor.get("nearest_runtime") is None
+        and anchor.get("host_runtime") is None
+        and not os.environ.get(ANTIGRAVITY_MARKER_ENV, "").strip()
+    )
+    if isinstance(pinned, dict) and not unmarked_detached_hook:
         return pinned_identity(coord_root, pinned, payload_session=payload_session)
 
     if anchor.get("nearest_runtime") == "codex":
@@ -2649,7 +2655,8 @@ class CoordStore:
         if held is None and (
             self._pin_names is None
             or (
-                self.anchor.get("host_runtime") is None
+                self.anchor.get("nearest_runtime") is None
+                and self.anchor.get("host_runtime") is None
                 and self._pin_names == "AGENT_DO_COORD_SESSION"
                 and bool(self.session)
                 and self.session == self._pin.get("session")
