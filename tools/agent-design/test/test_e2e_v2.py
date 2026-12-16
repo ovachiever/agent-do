@@ -920,6 +920,7 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
             {
                 "action": "evaluate",
                 "script": f"""(() => {{
+                    window.__AGENT_DO_CANVAS__.setMode('click');
                     const el = document.getElementById('hero-cta');
                     el.dispatchEvent(new MouseEvent('click', {{
                       bubbles: true, cancelable: true, clientX: {cta_box["cx"]}, clientY: {cta_box["cy"]}

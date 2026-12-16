@@ -43,20 +43,30 @@ resolve_agent_do_python() {
             return 0
         fi
     fi
-    for pin_file in "$AGENT_DO_HOME/python-path" "$HOME/.agent-do/python-path"; do
-        if [[ -r "$pin_file" ]]; then
-            IFS= read -r candidate < "$pin_file" || candidate=""
-            if [[ -n "$candidate" && -x "$candidate" ]]; then
+    local pin_file="$AGENT_DO_HOME/python-path"
+    if [[ -r "$pin_file" ]]; then
+        IFS= read -r candidate < "$pin_file" || candidate=""
+        if [[ -n "$candidate" && -x "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return 0
+        fi
+    fi
+    candidate="$(command -v python3 2>/dev/null || true)"
+    case "$candidate" in
+        ""|/usr/bin/*|/bin/*|/usr/local/bin/*|/opt/homebrew/bin/*|/home/linuxbrew/*)
+            ;;
+        *)
+            if [[ -x "$candidate" ]]; then
                 printf '%s\n' "$candidate"
                 return 0
             fi
-        fi
-    done
+            ;;
+    esac
     if [[ -x "$SCRIPT_DIR/.venv/bin/python3" ]]; then
         printf '%s\n' "$SCRIPT_DIR/.venv/bin/python3"
         return 0
     fi
-    command -v python3 2>/dev/null || printf 'python3\n'
+    printf '%s\n' "${candidate:-python3}"
 }
 
 AGENT_DO_PYTHON_BIN="$(resolve_agent_do_python)"

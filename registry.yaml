@@ -1,6 +1,6 @@
 tools:
   design:
-    description: 'Stateless design invariant engine: root DESIGN.md tokens and archetypes, composable vector/depth/photo assets, Shadow-DOM live canvas HUD, and 3-pass rendered DOM physics + spatial vision audit'
+    description: 'Design invariant engine: DESIGN.md tokens/archetypes, vector/depth/photo assets, live canvas HUD, and DOM + vision audit'
     capabilities:
     - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
     - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
@@ -3724,7 +3724,7 @@ tools:
         - long_running
     concurrency: mixed
   transcribe:
-    description: Source-to-transcript ingestion pipeline (YouTube URLs, authenticated downloads, Whisper API + local Whisper + caption fallbacks, batch, cost preflight, structured JSON)
+    description: Source-to-transcript pipeline (YouTube, local media, Whisper API/local + captions, batch, cost preflight)
     capabilities:
     - transcribe YouTube videos by URL or ID (public and members-only)
     - transcribe local audio/video files
@@ -5721,7 +5721,7 @@ tools:
         - sensitive
     concurrency: mixed
   render:
-    description: 'Full-surface Render.com control: services (create/update/delete/lifecycle), deploys (trigger/show/cancel/rollback), one-off jobs, cron runs, env vars + secret files, env groups, postgres lifecycle + creds + recovery, key value, blueprints, custom domains + headers + routes, persistent disks + snapshots, dedicated IPs, registry credentials, projects + environments, webhooks, notifications, maintenance, audit logs, owners, observability (logs + metrics)'
+    description: 'Full-surface Render.com control: services, deploys, jobs, cron, env vars/groups, Postgres, Key Value, blueprints, domains, disks, and observability'
     capabilities:
     - create and manage services (web, worker, static, private, cron)
     - trigger, view, cancel, and roll back deploys
