@@ -64,13 +64,13 @@ Every event binds first (the same conversation again changes nothing and checks 
 |---|---|
 | `SessionStart` | `coord touch`; agent-do's session-start context, injected. Fires for a new conversation only |
 | `PreInvocation` | pulse `working` (this is the first event of a resumed conversation). Once per prompt: the prose turn watermark (`agent-do-prose-lint.py`), the coord doorbell, the prompt router and the zpc trigger, their context injected; current wake mode and builder question/return grammar |
-| `PreToolUse` (`run_command`) | pulse activity; agent-do's command check and zpc trigger. Advice rides on `allow`; a refusal is `deny` |
+| `PreToolUse` | pulse activity and hygiene snapshot; command check for shell tools and zpc trigger for named files. Advice rides on `allow`; a refusal is `deny` |
 | `PostToolUse` (every tool) | pulse activity; current wake mode and builder question/return grammar; for file edits (`write_file`, `edit_file`), `agent-do-touch-ledger.py` and `agent-do-design-check.py` (`design audit --fast`); for file reads/edits, `agent-do-zpc-trigger.py`; for `run_command`, `write_file` and `edit_file`, `agent-do-prose-lint.py` records the documents, generator scripts and output directories the call touched |
 | `Stop` | pulse `finished` (`failed` when the payload's `error` is set). A turn the model ended itself may be continued by `agent-do-coord-doorbell.py` (unread coord bell), `agent-do-design-stop-gate.py` (unaudited UI edits in the session touch ledger) or `agent-do-prose-stop-gate.py` (documents this turn wrote that still carry `deai` findings; at most two blocks) |
 
 The scripts are the files Claude Code runs (`hooks/claude/`), fed the same payload shape with the conversation id as `session_id`, each with the timeout it is registered with for Claude. They run with every variable a launcher must clear removed, so a script beneath `agy` is the bound conversation by ancestry and one that has lost that ancestry is nobody. Nothing gives them the conversation as `CLAUDE_SESSION_ID`.
 
-`PreToolUse` is scoped to `run_command` so no other tool call waits on the hook before it runs. A handler sets a timeout of its own only where the hook may need longer than Antigravity's default: prompt entry (`PreInvocation`), which runs four scripts and a bounded Coord wake-context read, and `Stop`, which runs the three Stop gates including the 30s prose Stop gate. The other events take the default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
+`PreToolUse` records file and shell tool boundaries for session attribution. A handler sets a timeout of its own only where the hook may need longer than Antigravity's default: prompt entry (`PreInvocation`), which runs five scripts and a bounded Coord wake-context read, and `Stop`, which runs the four Stop gates including the prose and hygiene gates. The other events take the default. Keep all five events: an entry trimmed to fewer can let a second conversation's command run before anything has marked the process.
 
 Antigravity has no session-end, prompt-submit or notification event. So there is no `coord stop` when a session exits (coord verifies the `agy` process gone instead), and this hook never sets coord's `needs-user` pulse state.
 
@@ -166,3 +166,17 @@ AGENT_DO_ANTIGRAVITY_HOOK_LOG=/tmp/agy-hook.log agy   # one line per hook run: e
 ```
 
 The trace records event names, the conversation id and outcomes, and for a bound event the pane check: the pane taken as the session's, or the check that failed (`pane_check`). When a bind is refused it records which refusal it was (`bind_state`: `not-a-hook`, `nested`, `not-genuine`, `not-this-process`, `elsewhere`, `subagent`, legacy `conflict`, `unavailable`, `payload`). A subagent's events show as `subagent`; the parent remains bound. It never records the prompt or a tool's arguments.
+
+## Repository hygiene
+
+The shared touch recorder also records hygiene baselines at prompt entry and
+before tools, then attributes edits and shell output after tools. The Stop
+gate checks this session's turn manifest with `agent-do hygiene lint` and
+checks documentation links after canonical document edits or tracked file
+moves and deletions. Overlapping shell output without a clear owner stays
+unattributed; Git guards still check staged content.
+
+The gate blocks at most twice, with the second block requiring fewer findings.
+A clean result clears the ledger. A waiver receipt or residual-findings
+receipt adds context without continuing the turn. `AGENT_DO_HYGIENE=0` opts out.
+SessionStart installs the Git guard idempotently and preserves existing hooks.

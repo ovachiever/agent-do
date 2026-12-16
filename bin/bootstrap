@@ -456,6 +456,11 @@ fi
 
 executed=()
 
+if [[ "${AGENT_DO_HYGIENE:-1}" != "0" ]] && git -C "$project_root" rev-parse --git-dir >/dev/null 2>&1; then
+    (cd "$project_root" && "$AGENT_DO" hygiene guard install >/dev/null)
+    executed+=("hygiene")
+fi
+
 for action in "${pending_actions[@]}"; do
     case "$action" in
         context_init)

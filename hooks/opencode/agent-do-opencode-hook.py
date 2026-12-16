@@ -171,7 +171,7 @@ def handle(event: str, payload: dict) -> dict:
         arguments = payload.get("input") if isinstance(payload.get("input"), dict) else {}
         base["tool_name"], base["tool_input"] = tool_call(tool, arguments, cwd)
         if event == "PreToolUse":
-            hooks = hooks if tool == COMMAND_TOOL else hook_runner.FILE_HOOKS if tool in FILE_TOOLS else ()
+            hooks = hooks if tool == COMMAND_TOOL else hook_runner.FILE_HOOKS if tool in FILE_TOOLS else (("agent-do-touch-ledger.py", 5),) if tool == PATCH_TOOL else ()
         elif tool == COMMAND_TOOL:
             # The prose ledger records documents a finished command wrote.
             hooks = hook_runner.SHELL_POST_HOOKS if text(arguments.get("command")) else ()
@@ -192,6 +192,8 @@ def handle(event: str, payload: dict) -> dict:
 
     contexts: list[str] = []
     for name, seconds in hooks:
+        if event == "Stop" and base.get("stop_hook_active") and name != "agent-do-hygiene-stop-gate.py":
+            continue
         answer = hook_runner.run_script(ROOT, name, seconds, base, cwd, env)
         message = hook_runner.context_of(answer)
         if event == "PreToolUse":
@@ -200,7 +202,10 @@ def handle(event: str, payload: dict) -> dict:
                 return {"deny": text(specific.get("permissionDecisionReason")) or message or "Blocked by an agent-do hook"}
         # Only an explicit block continues a turn; a receipt alone never loops it.
         if event == "Stop" and answer.get("decision") == "block":
-            return {"continue": message or "agent-do has something for this session before it stops"}
+            reply = {"continue": message or "agent-do has something for this session before it stops"}
+            if name == "agent-do-hygiene-stop-gate.py":
+                reply["hygieneContinuation"] = True
+            return reply
         contexts.append(message)
     if event == "UserPromptSubmit" and hook_runner.uses_project_coord(cwd):
         contexts.append(hook_runner.wake_context(ROOT, cwd, env))

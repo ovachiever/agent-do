@@ -237,8 +237,10 @@ def test_what_the_scripts_are_handed(root: Path, base: dict[str, str], estate: f
     reply, rows = fire("Stop", **normal)
     require(reply == {"decision": "continue", "reason": "A-DROP-IS-WAITING"}, f"a waiting drop continues the turn: {reply}")
     require([row["script"] for row in rows] == ["agent-do-coord-doorbell.py"], f"and the second stop hook is not asked: {[row['script'] for row in rows]}")
-    for label, stop in (("already continuing", dict(normal, continuationActive=True)),
-                        ("failed", dict(normal, terminationReason="error", error="quota exceeded")),
+    answers.write_text("{}", encoding="utf-8")
+    reply, rows = fire("Stop", **dict(normal, continuationActive=True))
+    require([row["script"] for row in rows] == ["agent-do-hygiene-stop-gate.py"] and reply == {"decision": "allow"}, "continued turns run only the hygiene progress gate")
+    for label, stop in (("failed", dict(normal, terminationReason="error", error="quota exceeded")),
                         ("out of steps", dict(normal, terminationReason="max_steps_exceeded"))):
         reply, rows = fire("Stop", **stop)
         require(rows == [] and reply == {"decision": "allow"}, f"a turn that is {label} is never pushed further: {[row['script'] for row in rows]} {reply}")

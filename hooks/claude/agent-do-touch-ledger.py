@@ -1,18 +1,10 @@
 #!/usr/bin/env python3
-"""
-PostToolUse hook (matcher: Edit|Write|MultiEdit|NotebookEdit on Claude; every
-tool on Codex, filtered here): record which files THIS agent just edited.
+"""Record session-owned file changes without linting or blocking a tool.
 
-One line per touched file, keyed by session, under
-~/.agent-do/hooks/touched/. The Stop-time quality gate reads its own session's
-ledger instead of `git status`, so "UI files changed without a browser
-session" can only ever mean: this agent edited that file, this turn. Worktree
-drift — another lane's edits, a dropped-in source document, pre-existing
-untracked files — never reaches the gate through this path.
-
-Runtime-agnostic: reads stdin, writes under AGENT_DO_HOME, imports only
-lib/touch_ledger.py resolved relative to this file. Silent exit 0 on any
-error; never blocks, never emits output.
+Prompt and pre-tool events initialize hygiene snapshots; post-tool events
+record the delta. The design touch ledger still records explicit edits only.
+Both ledgers live under AGENT_DO_HOME and use the runtime's session identity.
+Malformed payloads and recording errors do not interrupt a completed tool.
 """
 
 from __future__ import annotations
@@ -47,6 +39,13 @@ def main() -> None:
             runtime = "claude"
         elif os.environ.get("CURSOR_TRACE_ID") or os.environ.get("CURSOR_SESSION_ID"):
             runtime = "cursor"
+    try:
+        import hygiene_turn_ledger
+        hygiene_turn_ledger.record(payload)
+    except Exception:
+        pass
+    if payload.get("hook_event_name") in {"UserPromptSubmit", "PreInvocation", "beforeSubmitPrompt", "PreToolUse", "preToolUse"}:
+        return
     try:
         touch_ledger.record(payload, runtime=runtime)
     except Exception:

@@ -66,3 +66,17 @@ python3 tests/test_opencode_hooks.py
 ```
 
 The suite writes only to temporary directories and does not start OpenCode. The plugin part needs Node.
+
+## Repository hygiene
+
+The shared touch recorder also records hygiene baselines at prompt entry and
+before tools, then attributes edits and shell output after tools. The Stop
+gate checks this session's turn manifest with `agent-do hygiene lint` and
+checks documentation links after canonical document edits or tracked file
+moves and deletions. Overlapping shell output without a clear owner stays
+unattributed; Git guards still check staged content.
+
+The gate blocks at most twice, with the second block requiring fewer findings.
+A clean result clears the ledger. A waiver receipt or residual-findings
+receipt adds context without continuing the turn. `AGENT_DO_HYGIENE=0` opts out.
+SessionStart installs the Git guard idempotently and preserves existing hooks.

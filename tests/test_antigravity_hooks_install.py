@@ -58,7 +58,7 @@ def test_apply_and_remove_touch_only_their_entry(root: Path) -> None:
     require(list(data) == ["agent-do"], f"a new file holds only the agent-do entry: {list(data)}")
     entry = data["agent-do"]
     require(sorted(entry) == ["PostToolUse", "PreInvocation", "PreToolUse", "SessionStart", "Stop"], f"the registered events: {sorted(entry)}")
-    require(entry["PreToolUse"][0]["matcher"] == "run_command", f"the gate before a tool is scoped to the shell tool: {entry['PreToolUse']}")
+    require(entry["PreToolUse"][0]["matcher"] == "*", f"pre-tool snapshots cover edits and shell tools: {entry['PreToolUse']}")
     require(entry["PostToolUse"][0]["matcher"] == "*", f"every finished tool is activity: {entry['PostToolUse']}")
     event_handlers = [
         ("SessionStart", entry["SessionStart"][0]),

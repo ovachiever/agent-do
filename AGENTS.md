@@ -26,7 +26,7 @@ Applies to `agent-do/`.
 - `hooks/`: Claude Code, Codex, Cursor, Antigravity CLI and OpenCode integration hooks
 - `lib/`: shared library code (Python, Bash, Node.js)
 - `tests/`: test scripts
-- `tools/`: 103 tools (standalone scripts + directory-based tools)
+- `tools/`: 104 tools (standalone scripts + directory-based tools)
 - `agent-do`: main entry point (bash)
 - `registry.yaml`: master tool catalog
 - `models.yaml`: model roles and capability records for agent-do's own internal LLM calls
@@ -48,6 +48,7 @@ Applies to `agent-do/`.
 - Keep unrelated non-engineering language out of this file.
 - Use the nearest scoped `AGENTS.md` before changing a deeper package, app, or subsystem.
 - Prefer small, local changes and validate through the manifest that owns the touched code.
+- Quality tools: `design` checks UI, `deai` checks prose, and `hygiene` checks repository files and documentation links. Hygiene records session-owned tool changes and checks them at Stop; bootstrap and SessionStart install its Git guards.
 - Every registry tool declares a `contracts:` block mapping each command verb to the five beats (Connect → Snapshot → Interact → Verify → Save), with `attributes:` flags (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`, `own_state`) for verbs a single beat cannot express. Draft with `agent-do harness contracts propose --tool <name>`; validate with `agent-do harness contracts validate`. The gate runs in `./test.sh` and CI, enforces full coverage (no tool may merge without a block), and requires zero warnings. Companion subcommands: `contracts surface` (machine-readable safety buckets for parallel scheduling), `contracts drift` (registry promises vs each tool's `--help`), and `contracts audit` (bounded behavioral probe of the read surface).
 
 ## Work Tracking
@@ -63,6 +64,7 @@ Applies to `agent-do/`.
 
 ```bash
 ./test.sh                                      # Root smoke tests
+python3 tests/test_hygiene_hooks.py             # Turn ledger and runtime Stop gates
 cd tools/agent-browse && npm test              # Browser tool tests
 cd tools/agent-manna && cargo test             # Issue tracker unit tests
 bash tools/agent-context/test/integration.sh   # Context tool integration tests

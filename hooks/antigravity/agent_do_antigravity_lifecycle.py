@@ -98,6 +98,9 @@ def is_new_prompt(
     digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     try:
         previous = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
+        if previous.startswith("continue:") and (previous[9:] == digest or "Hygiene gate (agent-do hygiene)" in prompt):
+            stamp.write_text(digest, encoding="utf-8")
+            return False
         if previous == digest and invocation != 0:
             return False
         stamp.parent.mkdir(parents=True, exist_ok=True)
@@ -275,7 +278,6 @@ def run(
         return None
 
     if event == "Stop":
-        forget_prompt(home, conversation)
         reason = (
             (
                 payload.get("terminationReason")
@@ -291,22 +293,37 @@ def run(
         canceled = reason == CANCELED_REASON
         # A turn the model ended on its own may be asked to go on by a waiting
         # coord drop. One that ran out of steps, failed or was canceled is never
-        # pushed further, and a turn already continuing is not continued again.
+        # pushed further. Hygiene owns its two-block progress limit even on a
+        # continuation; the other hooks retain their single-continuation guard.
         if (
             reason in OWN_STOP_REASONS
             and not failed
-            and not payload.get("continuationActive")
         ):
-            claude = dict(base, hook_event_name="Stop", stop_hook_active=False)
+            claude = dict(base, hook_event_name="Stop", stop_hook_active=bool(payload.get("continuationActive")))
+            receipts = []
             for (name, seconds), why_continue in zip(STOP_HOOKS, STOP_HOOK_PURPOSES):
+                if payload.get("continuationActive") and why_continue != "hygiene-gate":
+                    continue
                 answer = run_script(root, name, seconds, claude, cwd, env)
                 message = context_of(answer)
+                if why_continue == "hygiene-gate" and answer.get("systemMessage"):
+                    receipts.append(message)
                 if answer.get("decision") == "block":
+                    if why_continue == "hygiene-gate":
+                        stamp = turn_stamp(home, conversation)
+                        try:
+                            previous = stamp.read_text(encoding="utf-8").removeprefix("continue:")
+                            stamp.write_text("continue:" + previous, encoding="utf-8")
+                        except OSError:
+                            pass
                     return {
                         "decision": "continue",
                         "reason": message
                         or "agent-do has something for this session before it stops",
                     }
+            forget_prompt(home, conversation)
+            return inject(receipts) or None
+        forget_prompt(home, conversation)
         return None
 
     return None

@@ -14,8 +14,8 @@ From the `agent-do` repo root:
 
 `install.sh --cursor` stages and installs 4 adapter files (`agent-do-session-start.py`,
 `agent-do-prompt-router.py`, `agent-do-pretooluse-check.py`, `cursor_compat.py`)
-plus 5 generated wrappers (`agent-do-touch-ledger.py`, `agent-do-design-check.py`,
-`agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, `agent-do-prose-stop-gate.py`)
+plus 6 generated wrappers (`agent-do-touch-ledger.py`, `agent-do-design-check.py`,
+`agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, `agent-do-prose-stop-gate.py`, `agent-do-hygiene-stop-gate.py`)
 into `~/.cursor/hooks/`, then prints the
 `hooks/cursor/hooks.json.example` snippet to merge into `~/.cursor/hooks.json`.
 
@@ -25,23 +25,24 @@ If `~/.cursor/hooks.json` does not exist yet:
 cp -n hooks/cursor/hooks.json.example ~/.cursor/hooks.json
 ```
 
-If `~/.cursor/hooks.json` already exists, merge the ten hook registrations from
+If `~/.cursor/hooks.json` already exists, merge the fourteen hook registrations from
 `hooks/cursor/hooks.json.example` into your existing configuration rather than
 overwriting the file. Restart Cursor after changes and open **Settings → Hooks**
-to confirm all ten `agent-do` entries appear under **User config**.
+to confirm all fourteen `agent-do` entries appear under **User config**.
 
-## Files (9 installed files, 10 active hook registrations)
+## Files (10 installed files, 14 active hook registrations)
 
 | File | Cursor event | Delegates to |
 |------|--------------|--------------|
 | `agent-do-session-start.py` | `sessionStart` | `hooks/claude/agent-do-session-start.sh` |
 | `agent-do-prompt-router.py` | `beforeSubmitPrompt` | `hooks/claude/agent-do-prompt-router.py` |
 | `agent-do-pretooluse-check.py` | `preToolUse` (matcher: `Shell`) | `hooks/claude/agent-do-pretooluse-check.py` |
-| `agent-do-touch-ledger.py` | `afterFileEdit` | `hooks/claude/agent-do-touch-ledger.py` |
+| `agent-do-touch-ledger.py` | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution` | `hooks/claude/agent-do-touch-ledger.py` |
 | `agent-do-design-check.py` | `afterFileEdit` | `hooks/claude/agent-do-design-check.py` |
 | `agent-do-design-stop-gate.py` | `stop` | `hooks/claude/agent-do-design-stop-gate.py` |
 | `agent-do-prose-lint.py` | `beforeSubmitPrompt`, `afterFileEdit`, `afterShellExecution` | `hooks/claude/agent-do-prose-lint.py` |
 | `agent-do-prose-stop-gate.py` | `stop` | `hooks/claude/agent-do-prose-stop-gate.py` |
+| `agent-do-hygiene-stop-gate.py` | `stop` | `hooks/claude/agent-do-hygiene-stop-gate.py` |
 | `cursor_compat.py` | shared helper | JSON translation + repo resolution |
 | `hooks.json.example` | registration template | copy/merge into `~/.cursor/hooks.json` |
 
@@ -80,7 +81,7 @@ Cursor's **Agent** mode uses the registered lifecycle events:
 - each user message → `beforeSubmitPrompt`
 - each `Shell` tool call → `preToolUse`, then `afterShellExecution` (`agent-do-prose-lint.py` records documents and generator scripts the command touched)
 - each file edit → `afterFileEdit` (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-prose-lint.py`)
-- turn completion → `stop` (`agent-do-design-stop-gate.py`, `agent-do-prose-stop-gate.py`)
+- turn completion → `stop` (`agent-do-design-stop-gate.py`, `agent-do-prose-stop-gate.py`, `agent-do-hygiene-stop-gate.py`)
 
 Tab inline completions use separate events (`beforeTabFileRead`, `afterTabFileEdit`);
 `agent-do` does not register Tab hooks.
@@ -105,3 +106,17 @@ MainThreadShellExec not initialized`). Keep Cursor's hooks registered in
 `~/.cursor/hooks.json`, or disable Claude hook importing in Cursor's settings.
 See [docs/INTEGRATION.md](../../docs/INTEGRATION.md) for overall multi-runtime
 hook registration.
+
+## Repository hygiene
+
+The shared touch recorder also records hygiene baselines at prompt entry and
+before tools, then attributes edits and shell output after tools. The Stop
+gate checks this session's turn manifest with `agent-do hygiene lint` and
+checks documentation links after canonical document edits or tracked file
+moves and deletions. Overlapping shell output without a clear owner stays
+unattributed; Git guards still check staged content.
+
+The gate blocks at most twice, with the second block requiring fewer findings.
+A clean result clears the ledger. A waiver receipt or residual-findings
+receipt adds context without continuing the turn. `AGENT_DO_HYGIENE=0` opts out.
+SessionStart installs the Git guard idempotently and preserves existing hooks.

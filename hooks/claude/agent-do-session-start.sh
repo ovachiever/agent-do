@@ -45,6 +45,12 @@ if [ -z "$AGENT_DO_DIR" ]; then
     fi
 fi
 
+# Install the repository guard through its canonical, idempotent command.
+if [ "${AGENT_DO_HYGIENE:-1}" != "0" ] && [ -n "$AGENT_DO_DIR" ] && [ -n "$CWD" ]; then
+    (cd "$CWD" && git rev-parse --git-dir >/dev/null 2>&1 &&
+        "$AGENT_DO_DIR/agent-do" hygiene guard install >/dev/null 2>&1) || true
+fi
+
 # --- Add to PATH if found ---
 if [ -n "$AGENT_DO_DIR" ] && [ -n "$CLAUDE_ENV_FILE" ]; then
     echo "export PATH=\"$AGENT_DO_DIR:\$PATH\"" >> "$CLAUDE_ENV_FILE"

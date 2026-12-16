@@ -48,6 +48,7 @@ own dotfiles, not in this repository.
 | `agent-do-design-stop-gate.py` | `Stop` | `hooks/claude/agent-do-design-stop-gate.py` | Holds turn completion once (`decision: "block"`) when modified UI files in the session touch ledger lack a fresh `design audit` receipt. |
 | `agent-do-prose-lint.py` | `UserPromptSubmit` (5s), `PostToolUse` (10s) | `hooks/claude/agent-do-prose-lint.py` | Marks the turn watermark at prompt entry; after each tool call records touched documents, generator scripts, and output directories, and reports every `deai` finding for a directly written document with anchors and `cuts_needed`. |
 | `agent-do-prose-stop-gate.py` | `Stop` (30s) | `hooks/claude/agent-do-prose-stop-gate.py` | Lints every document the turn produced (`--register auto`), blocks with the full report while findings remain and hits keep falling, and releases after at most two blocks. |
+| `agent-do-hygiene-stop-gate.py` | `Stop` (30s) | `hooks/claude/agent-do-hygiene-stop-gate.py` | Checks the session turn manifest, with at most two blocks and visible waiver or residual receipts. |
 | `agent-do-pulse-record.sh` | `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop` | `hooks/claude/agent-do-pulse-record.sh` | Records non-blocking six-state session pulse telemetry into Coord. |
 
 `hooks.json.example` in this directory is the canonical Codex registration
@@ -61,3 +62,17 @@ order:
 1. `AGENT_DO_REPO` environment variable
 2. `~/.agent-do/install-path` breadcrumb (written by `install.sh`)
 3. Dynamic relative path / `PATH` resolution from the canonical checkout (falling back to exiting `0` cleanly if the repository was moved without re-running `install.sh`)
+
+## Repository hygiene
+
+The shared touch recorder also records hygiene baselines at prompt entry and
+before tools, then attributes edits and shell output after tools. The Stop
+gate checks this session's turn manifest with `agent-do hygiene lint` and
+checks documentation links after canonical document edits or tracked file
+moves and deletions. Overlapping shell output without a clear owner stays
+unattributed; Git guards still check staged content.
+
+The gate blocks at most twice, with the second block requiring fewer findings.
+A clean result clears the ledger. A waiver receipt or residual-findings
+receipt adds context without continuing the turn. `AGENT_DO_HYGIENE=0` opts out.
+SessionStart installs the Git guard idempotently and preserves existing hooks.

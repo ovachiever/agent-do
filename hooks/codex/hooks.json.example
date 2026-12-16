@@ -52,6 +52,12 @@
             "command": "python3 ~/.codex/hooks/agent-do-zpc-trigger.py",
             "timeout": 5,
             "statusMessage": "Checking dated project tripwires"
+          },
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-touch-ledger.py",
+            "timeout": 5,
+            "statusMessage": "Recording repository changes"
           }
         ]
       }
@@ -86,6 +92,16 @@
             "command": "python3 ~/.codex/hooks/agent-do-zpc-trigger.py",
             "timeout": 5,
             "statusMessage": "Checking dated project tripwires"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-touch-ledger.py",
+            "timeout": 5,
+            "statusMessage": "Recording repository changes"
           }
         ]
       }
@@ -140,6 +156,12 @@
             "command": "python3 ~/.codex/hooks/agent-do-prose-stop-gate.py",
             "timeout": 30,
             "statusMessage": "Verifying this turn's prose with deai"
+          },
+          {
+            "type": "command",
+            "command": "python3 ~/.codex/hooks/agent-do-hygiene-stop-gate.py",
+            "timeout": 30,
+            "statusMessage": "Checking repository hygiene"
           },
           {
             "type": "command",

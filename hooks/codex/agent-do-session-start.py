@@ -613,6 +613,8 @@ def main() -> None:
     # the store walk answers its own.
     toplevel = git_toplevel(cwd)
     zpc_autoinit(agent_do, cwd, toplevel)
+    if agent_do and toplevel is not None and os.environ.get("AGENT_DO_HYGIENE") != "0":
+        run_capture([agent_do, "hygiene", "guard", "install"], cwd=cwd, timeout=JSON_READ_TIMEOUT)
 
     sections = [
         "## TOOLING REMINDER - agent-do\n\n"

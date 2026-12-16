@@ -139,9 +139,9 @@ What the installer actually does, in order:
 1. Symlinks `agent-do` into `~/.local/bin` (warns if that directory is not on `PATH`)
 2. Writes the repo path to `~/.agent-do/install-path` (the breadcrumb wrappers and hooks resolve)
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
-4. Writes the 16 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
+4. Writes the 17 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
 5. Optionally writes the 12 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
-5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `5` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, and `agent-do-prose-stop-gate.py`, totaling `10` active hook registrations)
+5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `6` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, `agent-do-prose-stop-gate.py`, and `agent-do-hygiene-stop-gate.py`, totaling `14` active hook registrations)
 5c. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
 6. Provisions `$REPO_DIR/.venv` (when no explicit `--python` is passed), installs `requirements.txt`, and records the selected Python 3.10+ runtime at `~/.agent-do/python-path`
@@ -231,7 +231,46 @@ The example above shows selected registrations; `CLAUDE_SETTINGS_SPECS` in
 budget shorter than their registered timeouts, leaving time to report a
 failure before the host deadline.
 
-Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEnd`. On `Stop`, `install.sh` registers only bounded turn continuations (`agent-do-coord-doorbell.py` for pending coord bells, `agent-do-design-stop-gate.py` when UI files in `touch_ledger` lack a fresh clean `agent-do design audit` receipt, and `agent-do-prose-stop-gate.py` when documents the turn wrote still carry `deai` findings) plus pulse recording. Auto-commit, formatters, notifications, and other turn-end behavior remain personal workflow for your own dotfiles.
+Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEnd`. On `Stop`, `install.sh` registers only bounded turn continuations (`agent-do-coord-doorbell.py` for pending coord bells, `agent-do-design-stop-gate.py` when UI files in `touch_ledger` lack a fresh clean `agent-do design audit` receipt, and `agent-do-prose-stop-gate.py` when documents the turn wrote still carry `deai` findings) plus the hygiene Stop gate and pulse recording. Auto-commit, formatters, notifications, and other turn-end behavior remain personal workflow for your own dotfiles.
+
+## Repository hygiene at tool boundaries and Stop
+
+`agent-do-touch-ledger.py` records hygiene state at prompt entry, before tools,
+and after tools. It uses `lib/hygiene_turn_ledger.py`, with locked session files
+under `$AGENT_DO_HOME/hooks/hygiene/`. The baseline includes untracked paths,
+deleted paths, and HEAD. No commands or file contents are saved in the ledger.
+
+Explicit edits, patches, redirects, and removal or move operands establish
+ownership. Shell output is discovered between that call's pre/post snapshots.
+When sibling calls overlap, unnamed output remains unattributed; a whole-turn
+Git delta never assigns a peer's files to this session. Existing Git guards
+still check staged content. A runtime without a session identity does not
+share a ledger keyed only by directory.
+
+`agent-do-hygiene-stop-gate.py` calls `agent-do hygiene lint --turn-manifest`
+with the session's touched, created, and deleted paths. Canonical document
+edits and tracked deletions or moves add `--check-docs`. A quiet turn performs
+no Git scan or linter invocation. Tool recorders never block or lint mid-turn.
+
+The first dirty Stop blocks with every file:line finding. A second block
+requires a lower finding count. No progress, or reaching two blocks, releases
+the turn with a residual-findings receipt. Clean checks clear the ledger and
+emit a receipt only when an explicit `hygiene-allow` waiver was used. Linter
+errors are reported through the same bounded gate, never described as clean.
+
+Claude and Codex register prompt, pre/post tool, and Stop events. Cursor uses
+`beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, and
+`stop`, including its `followup_message` continuation field. Antigravity uses
+`PreInvocation`, both tool events, and `Stop`; its hygiene gate retains its
+progress counter during continuations. OpenCode's plugin waits for queued
+post-tool recording before the next pre-tool snapshot or Stop, including when
+a tool reports failure after modifying files.
+
+Bootstrap and SessionStart run `agent-do hygiene guard install` inside Git
+repositories. Installation preserves existing pre-commit and pre-push hooks.
+SessionStart setup is silent best effort; explicit bootstrap reports failure.
+`AGENT_DO_HYGIENE=0` opts out of automatic setup and turn checks. Verification:
+`python3 tests/test_hygiene.py` and `python3 tests/test_hygiene_hooks.py`.
 
 ## Prose feedback and the prose Stop gate
 
@@ -350,7 +389,7 @@ The Antigravity CLI (`agy`) reads its global hooks from `~/.gemini/config/hooks.
 ./install.sh --antigravity --print-only       # install the wrapper and print the entry to merge by hand
 ```
 
-The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for `run_command`, `PostToolUse`, and `Stop`, each running the one wrapper with the event name as its argument (setting explicit timeouts of `44` seconds on `PreInvocation` and `50` seconds on `Stop` where the inner hook budgets exceed Antigravity's default timeout, and taking the default timeout on the remaining events).
+The merge (`hooks/antigravity/agent-do-antigravity-register.py`) adds or updates that one entry, backs the file up first, writes nothing when nothing changes, keeps an `"enabled": false` you set, and refuses a file that is not a JSON object rather than replace it. The entry registers `SessionStart`, `PreInvocation`, `PreToolUse` for tool snapshots, `PostToolUse`, and `Stop`, each running the one wrapper with the event name as its argument (setting explicit timeouts of derived timeouts on `PreInvocation` and `Stop` where the inner hook budgets exceed Antigravity's default timeout, and taking the default timeout on the remaining events).
 
 This hook is how an Antigravity session gets an agent-do identity at all. `agy` names its conversation to its hooks, so the hook nominates that `conversationId` for the `agy` process above it, and every `agent-do manna` or `agent-do coord` call beneath that process resolves it by ancestry (requiring a valid `ANTIGRAVITY_CONVERSATION_ID` matching that bound root). Without the hook a session is unbound: Manna refuses with exit 2 and coord reports `native_identity.status: "unbound"`. [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) has the full contract, including what a launcher must clear from the environment.
 
