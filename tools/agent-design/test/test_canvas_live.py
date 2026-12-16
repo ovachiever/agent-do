@@ -396,6 +396,358 @@ class LiveEditTests(unittest.TestCase):
                     os.environ[k] = v
 
 
+PAGE_TSX = """import { Header } from "@/components/Header";
+
+export default function Page() {
+  return (
+    <main className="grid gap-6">
+      <Header />
+      <section id="stats">Stats</section>
+    </main>
+  );
+}
+"""
+
+HEADER_TSX = """export function Header() {
+  return <header className="flex gap-4">Studio</header>;
+}
+"""
+
+TOKENS_CSS = ":root {\n  --space-sm: 8px;\n  --space-lg: 24px;\n}\n"
+
+PAGE_PLAN = {
+    "edits": [
+        {"file": "app/page.tsx", "search": '<main className="grid gap-6">', "replace": '<main className="grid gap-4">'},
+        {"file": "app/page.tsx", "search": "      <Header />\n", "replace": "      <Header />\n      <FilterBar />\n"},
+        {"file": "components/Header.tsx", "search": 'className="flex gap-4"', "replace": 'className="flex gap-2"'},
+        {"file": ".design/tokens.css", "search": "--space-lg: 24px;", "replace": "--space-lg: 20px;"},
+    ],
+    "create_files": [
+        {"file": "components/filters/FilterBar.tsx", "content": "export const FilterBar = () => <nav>All</nav>;\n"}
+    ],
+    "summary": "Added a filter bar and tightened spacing",
+}
+
+
+def page_prompt(prompt: str, **extra) -> dict:
+    return {
+        "kind": "page_prompt",
+        "captureMode": "page_prompt",
+        "turnId": "turn-1",
+        "prompt": prompt,
+        "comment": prompt,
+        "pathname": "/",
+        "url": "http://fake.test/",
+        "title": "Studio",
+        "viewport": {"width": 1280, "height": 800},
+        "sourceFiles": [
+            {"sourceFile": "app/page.tsx", "reactComponents": "<Page>", "elementCount": 4},
+            {"sourceFile": "components/Header.tsx", "reactComponents": "<Page> <Header>", "elementCount": 1},
+        ],
+        "landmarks": [
+            {"tag": "main", "elementPath": "main", "boundingBox": {"x": 0, "y": 0, "width": 1280, "height": 640}}
+        ],
+        "selectedElements": [],
+        **extra,
+    }
+
+
+class PageEditTests(unittest.TestCase):
+    """Whole-page `page_prompt` turns: resolution, transactional writes, memory, and undo."""
+
+    def setUp(self) -> None:
+        self.project = LiveProject()
+        self.page = self.project.write("app/page.tsx", PAGE_TSX)
+        self.layout = self.project.write("app/layout.tsx", "export default function L({ children }) { return children; }\n")
+        self.header = self.project.write("components/Header.tsx", HEADER_TSX)
+        self.css = self.project.write(".design/tokens.css", TOKENS_CSS)
+        os.chmod(self.header, 0o640)
+        self.created = self.project.root / "components/filters/FilterBar.tsx"
+        self.before = self.snapshot()
+
+    def tearDown(self) -> None:
+        self.project.cleanup()
+
+    def snapshot(self) -> dict[str, tuple[bytes, int]]:
+        return {
+            p.relative_to(self.project.root).as_posix(): (p.read_bytes(), stat.S_IMODE(p.stat().st_mode))
+            for p in sorted(self.project.root.rglob("*"))
+            if p.is_file()
+        }
+
+    def resolve(self, payload: dict) -> list[str]:
+        paths = dc.resolve_page_source_files(payload, self.project.root, self.project.root)
+        return [p.relative_to(self.project.root).as_posix() for p in paths]
+
+    def test_packet_recognition_human_line_and_tweak_barrier(self) -> None:
+        self.assertTrue(dc._is_edit_packet(page_prompt("tighten density")))
+        self.assertTrue(dc._is_edit_packet({"kind": "page_prompt", "comment": "from comment"}))
+        self.assertFalse(dc._is_edit_packet(page_prompt("   ")))
+        self.assertEqual(
+            dc.format_human_event({"seq": 1, "payload": page_prompt("tighten density")}),
+            '[page_prompt] / (2 mounted files) - "tighten density"',
+        )
+        kinds = [
+            p["kind"]
+            for p in dc.coalesce_live_events(
+                [tweak("gap", "16px", "20px"), page_prompt("restructure"), tweak("gap", "20px", "24px")]
+            )
+        ]
+        self.assertEqual(kinds, ["token_tweak", "page_prompt", "token_tweak"])
+
+    def test_resolves_every_mounted_file_route_layout_and_stylesheet(self) -> None:
+        self.project.write("app/login/layout.tsx", "export default function A({ children }) { return children; }\n")
+        self.project.write("src/index.css", "body { margin: 0 }\n")
+        self.project.write("node_modules/ui/theme.css", "a {}\n")
+        self.project.write("build/Out.tsx", "export {}\n")
+        resolved = self.resolve(
+            page_prompt(
+                "x",
+                pathname="/login",
+                sourceFiles=[
+                    {"sourceFile": "(app-pages-browser)/./components/Header.tsx:2:10"},
+                    {"sourceFile": "components/Header.tsx"},
+                    {"sourceFile": None, "reactComponents": "<App> <PlanBadge>"},
+                    {"sourceFile": "node_modules/pkg/index.js", "reactComponents": "<Unknown>"},
+                    {"sourceFile": "node_modules/ui/theme.css"},
+                    {"sourceFile": "build/Out.tsx"},
+                    {"sourceFile": "DESIGN.md"},
+                    "garbage",
+                ],
+                selectedElements=[
+                    {"sourceFile": "src/components/Hero.tsx:6:7", "primitive": "import { Card } from '@/components/Card'"}
+                ],
+            )
+        )
+        self.assertEqual(
+            resolved,
+            [
+                "components/Header.tsx",
+                "src/widgets/misc.tsx",
+                "src/components/Hero.tsx",
+                "src/components/Card/index.tsx",
+                "app/login/page.tsx",
+                "app/layout.tsx",
+                "app/login/layout.tsx",
+                ".design/tokens.css",
+                "src/index.css",
+            ],
+        )
+
+    def test_one_turn_edits_three_files_creates_one_and_one_undo_reverts_all(self) -> None:
+        rec = RecordingSession(self.project, [PAGE_PLAN])
+        result = dc.apply_live_canvas_event(page_prompt("add a filter bar, tighten"), rec.session)
+        files = ["components/filters/FilterBar.tsx", ".design/tokens.css", "app/page.tsx", "components/Header.tsx"]
+        self.assertEqual((result["ok"], result.get("files")), (True, files), result)
+        page = self.page.read_text(encoding="utf-8")
+        self.assertIn('<main className="grid gap-4">', page)
+        self.assertIn("      <Header />\n      <FilterBar />\n", page)
+        self.assertIn('className="flex gap-2"', self.header.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(self.header.stat().st_mode), 0o640)
+        self.assertIn("--space-lg: 20px;", self.css.read_text(encoding="utf-8"))
+        self.assertIn("FilterBar", self.created.read_text(encoding="utf-8"))
+        self.assertEqual(len(rec.session.undo_stack), 1)
+        self.assertEqual(
+            rec.session.page_history,
+            [{"prompt": "add a filter bar, tighten", "files": files, "summary": PAGE_PLAN["summary"]}],
+        )
+        self.assertEqual(
+            rec.hud_calls("onLiveApplied"),
+            [
+                {
+                    "files": files,
+                    "summary": PAGE_PLAN["summary"],
+                    "prompt": "add a filter bar, tighten",
+                    "canUndo": True,
+                    "turnId": "turn-1",
+                }
+            ],
+        )
+
+        undo = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual((undo["ok"], undo["canUndo"], sorted(undo["files"])), (True, False, sorted(files)))
+        self.assertFalse(self.created.exists())
+        self.assertEqual(self.snapshot(), self.before)
+        self.assertEqual(rec.session.page_history, [])
+        self.assertEqual(
+            rec.hud_calls("setLiveStatus")[-1],
+            {"state": "saved", "message": "Reverted 4 files", "canUndo": False, "turnId": "turn-1", "reverted": True},
+        )
+        for rel in files:
+            self.assertIn(rel, rec.lines[-1][0])
+
+    def test_one_failing_block_leaves_every_file_untouched(self) -> None:
+        missing = {"file": ".design/tokens.css", "search": "--space-xxl: 99px;", "replace": "x"}
+        bad_plans = {
+            "not found verbatim": {**PAGE_PLAN, "edits": PAGE_PLAN["edits"][:3] + [missing]},
+            "does not exist": {"edits": PAGE_PLAN["edits"][:1] + [{"file": "app/nope.tsx", "search": "a", "replace": "b"}], "summary": "s"},
+            "already exists": {"edits": PAGE_PLAN["edits"][:1], "create_files": [{"file": "components/Header.tsx", "content": "x"}], "summary": "s"},
+            "created twice": {"edits": [], "create_files": PAGE_PLAN["create_files"] * 2, "summary": "s"},
+            "non-empty content": {"edits": PAGE_PLAN["edits"][:1], "create_files": [{"file": "a.tsx", "content": " "}], "summary": "s"},
+            "no edits: Already centered": {"edits": [], "create_files": [], "summary": "Already centered"},
+        }
+        for needle, plan in bad_plans.items():
+            with self.subTest(needle):
+                rec = RecordingSession(self.project, [plan])
+                result = dc.apply_live_canvas_event(page_prompt("go"), rec.session)
+                self.assertEqual(result["ok"], False)
+                self.assertIn(needle, result["error"])
+                self.assertEqual(self.snapshot(), self.before)
+                self.assertEqual((rec.session.undo_stack, rec.session.page_history), ([], []))
+                status = rec.hud_calls("setLiveStatus")[-1]
+                self.assertEqual((status["state"], status["turnId"]), ("error", "turn-1"))
+
+    def test_plan_paths_never_leave_the_editable_project(self) -> None:
+        with tempfile.TemporaryDirectory() as outside:
+            stray = Path(outside).resolve() / "Stray.tsx"
+            stray.write_text("secret\n", encoding="utf-8")
+            (self.project.root / "components/link").symlink_to(Path(outside).resolve())
+            targets = [
+                os.path.relpath(stray, self.project.root),
+                str(stray),
+                "components/link/Stray.tsx",
+                "node_modules/pkg/index.js",
+                ".next/static/chunks/webpack.js",
+                "dist/bundle.js",
+                "build/New.tsx",
+                "DESIGN.md",
+                ".env",
+                "",
+            ]
+            for target in targets:
+                for plan in (
+                    {"edits": [{"file": target, "search": "s", "replace": "x"}], "summary": "s"},
+                    {"edits": [], "create_files": [{"file": target, "content": "x"}], "summary": "s"},
+                ):
+                    with self.subTest(target=target, create=bool(plan.get("create_files"))):
+                        rec = RecordingSession(self.project, [plan])
+                        result = dc.apply_live_canvas_event(page_prompt("go"), rec.session)
+                        self.assertEqual(result["ok"], False)
+                        self.assertIn("not an editable source file", result["error"])
+            self.assertEqual(stray.read_text(encoding="utf-8"), "secret\n")
+            self.assertEqual([p.name for p in Path(outside).iterdir()], ["Stray.tsx"])
+
+    def test_disk_failure_midway_restores_files_already_replaced(self) -> None:
+        real_replace = os.replace
+        calls: list[str] = []
+
+        def flaky_replace(src, dst):
+            calls.append(str(dst))
+            if len(calls) == 3:
+                raise OSError("disk full")
+            return real_replace(src, dst)
+
+        rec = RecordingSession(self.project, [PAGE_PLAN])
+        dc.os.replace = flaky_replace
+        try:
+            result = dc.apply_live_canvas_event(page_prompt("go"), rec.session)
+        finally:
+            dc.os.replace = real_replace
+        self.assertEqual((result["ok"], result["error"]), (False, "disk full"))
+        self.assertGreater(len(calls), 3, "the files already replaced must be put back")
+        self.assertEqual(self.snapshot(), self.before, "no partial write and no stray temp files")
+        self.assertEqual(rec.session.undo_stack, [])
+
+    def test_follow_up_turn_carries_history_blueprint_and_current_files(self) -> None:
+        second = {
+            "edits": [{"file": "components/Header.tsx", "search": 'className="flex gap-2"', "replace": 'className="flex gap-1"'}],
+            "create_files": [],
+            "summary": "Header gap down one step",
+        }
+        rec = RecordingSession(self.project, [PAGE_PLAN, second, second])
+        dc.apply_live_canvas_event(page_prompt("add a filter bar"), rec.session)
+        first_user = rec.requests[0]["messages"][1]["content"]
+        self.assertNotIn("Earlier turns", first_user)
+        for needle in (
+            "Direction for the whole page: add a filter bar",
+            '"landmarks"',
+            '"viewport"',
+            "--space-lg: 24px",
+            f'<<<FILE path="app/page.tsx">>>\n{PAGE_TSX}\n<<<END_FILE>>>',
+            f'<<<FILE path=".design/tokens.css">>>\n{TOKENS_CSS}\n<<<END_FILE>>>',
+            '<<<FILE path="app/layout.tsx">>>',
+        ):
+            self.assertIn(needle, first_user)
+        self.assertNotIn("attached the elements", first_user)
+
+        picked = [{"element": "header", "elementPath": "header", "sourceFile": "components/Header.tsx:2:10"}]
+        dc.apply_live_canvas_event(page_prompt("now tighten the header gap", selectedElements=picked), rec.session)
+        follow_up = rec.requests[1]["messages"][1]["content"]
+        self.assertIn('"prompt": "add a filter bar"', follow_up)
+        self.assertIn(PAGE_PLAN["summary"], follow_up)
+        self.assertIn('className="flex gap-2"', follow_up, "follow-ups read the files as the last turn left them")
+        self.assertIn("attached the elements", follow_up)
+        self.assertEqual(len(rec.session.page_history), 2)
+
+        # An undone turn leaves the conversation as well as the disk.
+        dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual([t["prompt"] for t in rec.session.page_history], ["add a filter bar"])
+        dc.apply_live_canvas_event(page_prompt("try again"), rec.session)
+        self.assertNotIn("now tighten the header gap", rec.requests[2]["messages"][1]["content"])
+
+    def test_undo_of_a_single_edit_keeps_page_history(self) -> None:
+        rec = RecordingSession(self.project, [PAGE_PLAN, _plan('className="gap-4 flex"', 'className="gap-6 flex"')])
+        dc.apply_live_canvas_event(page_prompt("add a filter bar"), rec.session)
+        after_page = self.snapshot()
+        hero_before = self.project.hero.read_bytes()
+        hero_mode = stat.S_IMODE(self.project.hero.stat().st_mode)
+        dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
+        self.assertEqual(rec.session.undo_stack[-1], [(self.project.hero, hero_before, hero_mode)])
+        undo = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual(undo["files"], ["src/components/Hero.tsx"])
+        self.assertEqual(self.snapshot(), after_page)
+        self.assertEqual(len(rec.session.page_history), 1)
+        self.assertNotIn("reverted", rec.hud_calls("setLiveStatus")[-1])
+        dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_selected_line_picks_the_repeated_block_the_designer_meant(self) -> None:
+        self.project.write("components/List.tsx", "<li>row</li>\n<li>row</li>\n<li>row</li>\n")
+        plan = {"edits": [{"file": "components/List.tsx", "search": "<li>row</li>", "replace": "<li>new</li>"}], "create_files": [], "summary": "s"}
+        rec = RecordingSession(self.project, [plan])
+        result = dc.apply_live_canvas_event(
+            page_prompt("change this", selectedElements=[{"sourceFile": "components/List.tsx:3:1"}]), rec.session
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(
+            (self.project.root / "components/List.tsx").read_text(encoding="utf-8"),
+            "<li>row</li>\n<li>row</li>\n<li>new</li>\n",
+        )
+
+    def test_default_patcher_sends_page_schema_every_strict_provider_accepts(self) -> None:
+        import ai_router
+
+        def assert_strict(node: dict) -> None:
+            if node.get("type") == "object":
+                self.assertEqual(sorted(node["required"]), sorted(node["properties"]))
+                self.assertIs(node["additionalProperties"], False)
+                for child in node["properties"].values():
+                    assert_strict(child)
+            elif node.get("type") == "array":
+                assert_strict(node["items"])
+
+        assert_strict(dc.PAGE_EDIT_SCHEMA)
+        captured: dict = {}
+
+        def fake_llm_call(role, messages, **kwargs):
+            captured.update(role=role, **kwargs)
+            return ai_router.LLMResponse(text=json.dumps(PAGE_PLAN), provider="anthropic", model="test", raw=None)
+
+        original = ai_router.llm_call
+        ai_router.llm_call = fake_llm_call
+        try:
+            rec = RecordingSession(self.project)
+            rec.session.patcher = None
+            rec.session.creds_hydrated = True
+            result = dc.apply_live_canvas_event(page_prompt("go"), rec.session)
+        finally:
+            ai_router.llm_call = original
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(captured["role"], "code")
+        self.assertIs(captured["json_schema"], dc.PAGE_EDIT_SCHEMA)
+        self.assertNotIn("timeout_seconds", captured, "code role timeout must come from models.yaml")
+
+
 class RoleTimeoutAndCliTests(unittest.TestCase):
     def test_vision_role_timeout_resolves_to_150s(self) -> None:
         import ai_router
