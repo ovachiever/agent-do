@@ -70,9 +70,13 @@ jobs:
           exit $fails
 
   test-suite:
-    name: Full test suite (macOS)
-    runs-on: macos-latest
-    timeout-minutes: 90
+    name: Full test suite (macOS ${{ matrix.shard }})
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/3", "2/3", "3/3"]
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -126,5 +130,5 @@ jobs:
         run: |
           cd tools/agent-browse
           npx -y "playwright@${{ steps.pw.outputs.version }}" install chromium chromium-headless-shell
-      - name: Run test suite
-        run: ./test.sh --jobs 2
+      - name: Run test suite shard ${{ matrix.shard }}
+        run: ./test.sh --shard "${{ matrix.shard }}" --jobs 2
