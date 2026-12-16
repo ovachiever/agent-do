@@ -6,11 +6,12 @@
     ·
     <a href="#five-core-subsystems">Five Subsystems</a>
     ·
-    <a href="#companion-macos-workspace-holy-ghostty">macOS App: Holy Ghostty</a>
-    ·
     <a href="#all-104-bundled-tools-by-domain">104 Tools</a>
     ·
     <a href="#native-hooks-across-five-agent-runtimes">5 Runtimes</a>
+  </p>
+  <p>
+    <kbd><strong>Companion App:</strong> <a href="#companion-macos-workspace-holy-ghostty"><strong>Holy Ghostty</strong></a> &nbsp;·&nbsp; Steer 50+ AI coding sessions from one native macOS window</kbd>
   </p>
 </div>
 
@@ -25,9 +26,6 @@ git clone https://github.com/ovachiever/agent-do.git
 cd agent-do
 ./install.sh --yes --register-hooks
 ```
-
-> [!IMPORTANT]
-> **Running on macOS?** Pair `agent-do` with **[Holy Ghostty](https://github.com/ovachiever/holy-ghostty)**: one native Ghostty window for all your Claude Code / Codex / Antigravity / OpenCode sessions, built to kill tab explosion and make every next move obvious ([see the workspace card below](#companion-macos-workspace-holy-ghostty)).
 
 Once installed, every agent (and human) on the machine uses one uniform command contract:
 
