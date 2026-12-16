@@ -743,9 +743,154 @@ class PageEditTests(unittest.TestCase):
         finally:
             ai_router.llm_call = original
         self.assertTrue(result["ok"], result)
-        self.assertEqual(captured["role"], "code")
+        self.assertEqual(captured["role"], "page_edit")
         self.assertIs(captured["json_schema"], dc.PAGE_EDIT_SCHEMA)
-        self.assertNotIn("timeout_seconds", captured, "code role timeout must come from models.yaml")
+        self.assertNotIn("timeout_seconds", captured, "page_edit role timeout must come from models.yaml")
+        self.assertEqual(result.get("model"), "anthropic/test")
+
+    def test_page_prompt_passes_live_viewport_screenshot_and_hud_model_override(self) -> None:
+        import ai_router
+
+        calls: list[dict] = []
+
+        def fake_llm_call(role, messages, **kwargs):
+            calls.append({"role": role, **kwargs})
+            return ai_router.LLMResponse(
+                text=json.dumps(PAGE_PLAN),
+                provider="google",
+                model="gemini-4-neon",
+                raw=None,
+            )
+
+        original = ai_router.llm_call
+        ai_router.llm_call = fake_llm_call
+        try:
+            rec = RecordingSession(self.project)
+            rec.session.patcher = None
+            rec.session.creds_hydrated = True
+            rec.session.browser_screenshot = lambda: {"mime_type": "image/png", "base64": "iVBORw0KGgo="}
+            result = dc.apply_live_canvas_event(
+                page_prompt("rebalance columns", model="google/gemini-4-neon"),
+                rec.session,
+            )
+            # Untrusted model strings from DOM payloads are ignored rather than forwarded.
+            dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+            dc.apply_live_canvas_event(
+                page_prompt("rebalance columns", model="evil/untrusted-model"),
+                rec.session,
+            )
+        finally:
+            ai_router.llm_call = original
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result.get("model"), "google/gemini-4-neon")
+        self.assertEqual(calls[0]["role"], "page_edit")
+        self.assertEqual(calls[0]["model_override"], "google/gemini-4-neon")
+        self.assertEqual(calls[0]["images"], [{"mime_type": "image/png", "base64": "iVBORw0KGgo="}])
+        self.assertNotIn("model_override", calls[1])
+        self.assertEqual(rec.hud_calls("onLiveApplied")[0].get("model"), "google/gemini-4-neon")
+
+    def test_react19_flight_rsc_chained_source_locations_resolve_cleanly(self) -> None:
+        self.project.write(
+            "components/ServerBanner.tsx",
+            "export function ServerBanner() { return <header>Run</header>; }\n",
+        )
+        loc, line = dc.split_source_location(
+            "about://React/Server/webpack-internal:///(rsc)/./components/ServerBanner.tsx:45:87"
+        )
+        self.assertEqual((loc, line), ("components/ServerBanner.tsx", 45))
+        resolved = self.resolve(
+            page_prompt(
+                "update banner",
+                pathname="/login",
+                sourceFiles=[
+                    {
+                        "sourceFile": "about://React/Server/webpack-internal:///(rsc)/./components/ServerBanner.tsx:12:4"
+                    },
+                    {
+                        "sourceFile": "rsc://React/Server/webpack-internal:///(ssr)/./app/login/page.tsx:5:1"
+                    },
+                ],
+            )
+        )
+        self.assertIn("components/ServerBanner.tsx", resolved)
+        self.assertIn("app/login/page.tsx", resolved)
+
+    def test_css_symbol_linker_blocks_orphan_jsx_classes_and_self_repairs_coupled_stylesheet(
+        self,
+    ) -> None:
+        self.project.write("app/globals.css", ":root { --color-login-canvas: #faf8f5; }\n")
+        before_with_css = self.snapshot()
+        # Attempt 1 reproduces the exact failure mode: custom classes added to JSX while forgetting globals.css.
+        orphan_plan = {
+            "edits": [
+                {
+                    "file": "app/page.tsx",
+                    "search": '<main className="grid gap-6">',
+                    "replace": (
+                        '<main className="login-psychedelic relative isolate min-h-[100dvh] '
+                        'overflow-hidden lg:grid lg:grid-cols-[minmax(0,1.12fr)_minmax(440px,0.88fr)]">\n'
+                        '      <div className="login-eggs" aria-hidden="true">'
+                        '<span className="login-egg login-egg-1 animate-egg-float" /></div>'
+                    ),
+                }
+            ],
+            "create_files": [],
+            "summary": "Swirling background without CSS rules",
+        }
+        # Single-plan failure leaves disk untouched and reports the exact unresolved classes.
+        single_rec = RecordingSession(self.project, [orphan_plan])
+        failed = dc.apply_live_canvas_event(
+            page_prompt("make the background psychedelic with floating eggs"), single_rec.session
+        )
+        self.assertFalse(failed["ok"])
+        for missing_cls in (".login-psychedelic", ".login-eggs", ".login-egg-1", ".animate-egg-float"):
+            self.assertIn(missing_cls, failed["error"])
+        self.assertEqual(self.snapshot(), before_with_css)
+
+        # Two-attempt self-repair: Attempt 1 is rejected in memory; Attempt 2 supplies the coupled globals.css rules
+        # plus valid Tailwind arbitrary/gradient/layout utilities and lands atomically.
+        repaired_plan = {
+            "edits": [
+                {
+                    "file": "app/page.tsx",
+                    "search": '<main className="grid gap-6">',
+                    "replace": (
+                        '<main className="login-psychedelic relative isolate min-h-[100dvh] '
+                        'overflow-hidden bg-gradient-to-br from-fuchsia-500/30 via-amber-300/25 to-cyan-400/30 '
+                        '[text-wrap:balance] lg:grid lg:grid-cols-[minmax(0,1.12fr)_minmax(440px,0.88fr)]">\n'
+                        '      <div className="login-eggs pointer-events-none absolute inset-0 overflow-hidden" aria-hidden="true">'
+                        '<svg className="login-egg login-egg-1" viewBox="0 0 60 80"><ellipse cx="30" cy="44" rx="22" ry="30" /></svg></div>'
+                    ),
+                },
+                {
+                    "file": "app/globals.css",
+                    "search": ":root { --color-login-canvas: #faf8f5; }",
+                    "replace": (
+                        ":root { --color-login-canvas: #faf8f5; }\n"
+                        ".login-psychedelic { background-size: 200% 200%; }\n"
+                        ".login-eggs { z-index: 0; }\n"
+                        ".login-egg { position: absolute; }\n"
+                        ".login-egg-1 { top: 12%; left: 18%; animation: eggFloat 9s ease-in-out infinite; }\n"
+                        "@keyframes eggFloat { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-18px); } }"
+                    ),
+                },
+            ],
+            "create_files": [],
+            "summary": "Added coupled psychedelic gradient and floating SVG egg keyframes",
+        }
+        repair_rec = RecordingSession(self.project, [orphan_plan, repaired_plan])
+        repaired = dc.apply_live_canvas_event(
+            page_prompt("make the background psychedelic with floating eggs"), repair_rec.session
+        )
+        self.assertTrue(repaired["ok"], repaired)
+        self.assertEqual(len(repair_rec.requests), 2)
+        self.assertIn(
+            "Unresolved custom CSS classes",
+            repair_rec.requests[1]["messages"][-1]["content"],
+        )
+        self.assertEqual(sorted(repaired["files"]), ["app/globals.css", "app/page.tsx"])
+        self.assertIn("@keyframes eggFloat", (self.project.root / "app/globals.css").read_text(encoding="utf-8"))
+        self.assertIn("pointer-events-none absolute inset-0", self.page.read_text(encoding="utf-8"))
 
 
 class RoleTimeoutAndCliTests(unittest.TestCase):
@@ -756,6 +901,7 @@ class RoleTimeoutAndCliTests(unittest.TestCase):
         try:
             self.assertEqual(ai_router.role_timeout_seconds("vision"), 150.0)
             self.assertEqual(ai_router.role_timeout_seconds("code"), 90.0)
+            self.assertEqual(ai_router.role_timeout_seconds("page_edit"), 150.0)
             self.assertEqual(ai_router.role_timeout_seconds("fast"), ai_router.DEFAULT_CLIENT_TIMEOUT_SECONDS)
         finally:
             if saved is not None:

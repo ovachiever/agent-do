@@ -72,6 +72,21 @@ roles:
     generation:
       effort: medium
       thinking: adaptive
+  page_edit:
+    chain:
+      - anthropic/claude-opus-5-5
+      - google/gemini-4-neon
+      - openrouter/openai/gpt-6.2-sol
+      - anthropic/claude-sonnet-5-5
+      - anthropic/claude-opus-4-6
+      - google/gemini-2.5-pro
+      - openai/gpt-4.1
+      - openrouter/openai/gpt-4.1
+    env: AGENT_DO_MODEL_PAGE_EDIT
+    timeout: 150
+    generation:
+      effort: high
+      thinking: adaptive
   deep:
     chain:
       - anthropic/claude-opus-5-5

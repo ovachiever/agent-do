@@ -25,6 +25,7 @@ VALID_ROLES = (
     "fast",
     "vision",
     "code",
+    "page_edit",
     "deep",
     "corpus_audit",
     "steward_intake",
@@ -115,7 +116,12 @@ def model_record(config: dict[str, Any], provider: str, model: str) -> dict[str,
     return record if isinstance(record, dict) else {}
 
 
-def _candidate_refs(role: str, config: dict[str, Any]) -> list[tuple[str, str]]:
+def _candidate_refs(
+    role: str,
+    config: dict[str, Any],
+    *,
+    model_override: str | None = None,
+) -> list[tuple[str, str]]:
     roles = config.get("roles") or {}
     role_config = roles.get(role) if isinstance(roles, dict) else None
     if not isinstance(role_config, dict):
@@ -124,6 +130,8 @@ def _candidate_refs(role: str, config: dict[str, Any]) -> list[tuple[str, str]]:
         )
 
     candidates: list[str] = []
+    if model_override and str(model_override).strip():
+        candidates.append(str(model_override).strip())
     env_name = str(role_config.get("env") or "").strip()
     env_value = os.environ.get(env_name) if env_name else None
     if not env_value and role == "fast":
@@ -145,10 +153,10 @@ def _candidate_refs(role: str, config: dict[str, Any]) -> list[tuple[str, str]]:
     return refs
 
 
-def candidates(role: str) -> list[dict[str, Any]]:
+def candidates(role: str, *, model_override: str | None = None) -> list[dict[str, Any]]:
     config = load_config()
     resolved: list[dict[str, Any]] = []
-    for provider, model in _candidate_refs(role, config):
+    for provider, model in _candidate_refs(role, config, model_override=model_override):
         if _retired(config, provider, model):
             continue
         resolved.append(

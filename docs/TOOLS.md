@@ -3098,7 +3098,7 @@ Concurrency: `mixed`
 
 **Capabilities**
 
-- resolve fast, steward_intake, steward_board, vision, code, deep, corpus_audit, and media internal model roles
+- resolve fast, steward_intake, steward_board, vision, code, page_edit, deep, corpus_audit, and media internal model roles
 - expose provider, endpoint, modality, and generation capability records
 - preserve explicit user-selected models outside agent-do internals
 

@@ -2063,6 +2063,51 @@ primitives:
         self.assertEqual(watch.returncode, 0, stderr)
         self.assertIn("[live_edit] Reverted 4 files", stderr)
 
+    def test_21_page_bar_model_pills_and_react19_rsc_stack_paths(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        res = self._eval(
+            """(async () => {
+                const api = window.__AGENT_DO_CANVAS__;
+                api.openPageChat();
+                const initial = api.getPageChatState();
+                api.setPageModel('neon');
+                const neonState = api.getPageChatState();
+                const pkt = await api.submitPagePrompt('switch palette');
+                api.onLiveApplied({
+                  turnId: pkt.turnId,
+                  files: ['app/page.tsx', 'app/globals.css'],
+                  summary: 'Updated palette and keyframes',
+                  model: 'google/gemini-4-neon',
+                  canUndo: true
+                });
+                const afterReply = api.getPageChatState();
+                api.setPageModel('auto');
+                const autoPkt = await api.submitPagePrompt('tighten grid');
+                const rscFrame = api.selectAuthoringReactFrame(
+                  'Error\\n    at LoginPage (about://React/Server/webpack-internal:///(rsc)/./app/login/page.tsx:45:87)'
+                );
+                const rscCleaned = api.cleanSourcePath(
+                  'about://React/Server/webpack-internal:///(rsc)/./app/login/page.tsx'
+                );
+                return { initial, neonState, pkt, afterReply, autoPkt, rscFrame, rscCleaned };
+            })()"""
+        )
+        self.assertEqual((res["initial"]["model"], res["initial"]["modelRef"]), ("auto", None))
+        self.assertEqual(
+            (res["neonState"]["model"], res["neonState"]["modelRef"]),
+            ("neon", "google/gemini-4-neon"),
+        )
+        self.assertEqual(res["pkt"].get("model"), "google/gemini-4-neon")
+        self.assertEqual(res["pkt"].get("pageModel"), "neon")
+        self.assertEqual(
+            res["afterReply"]["history"][-1]["reply"],
+            "Updated palette and keyframes (2 files \u00b7 Neon)",
+        )
+        self.assertNotIn("model", res["autoPkt"])
+        self.assertEqual(res["autoPkt"].get("pageModel"), "auto")
+        self.assertIsNotNone(res["rscFrame"])
+        self.assertEqual(res["rscCleaned"], "app/login/page.tsx")
+
 
 if __name__ == "__main__":
     unittest.main()

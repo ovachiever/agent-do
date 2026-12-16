@@ -792,17 +792,20 @@ def llm_call(
     timeout_seconds: float | None = None,
     max_retries: int = DEFAULT_CLIENT_RETRIES,
     effort: str | None = None,
+    model_override: str | None = None,
 ) -> LLMResponse:
     """Call an internal role, crossing providers only on model-not-found.
 
     `timeout_seconds=None` resolves the role's `timeout` from models.yaml
     (falling back to DEFAULT_CLIENT_TIMEOUT_SECONDS); an explicit number wins.
+    `model_override` optionally prepends one `provider/model` ref ahead of the
+    configured role chain while preserving the role's fallback chain and policy.
     """
     if timeout_seconds is None:
         timeout_seconds = role_timeout_seconds(role)
     chain = [
         selected
-        for selected in candidates(role)
+        for selected in candidates(role, model_override=model_override)
         if (
             selected["provider"] == "anthropic"
             and anthropic is not None

@@ -492,10 +492,19 @@ def check_bundled_chains_and_preview_doctor_guard(tmp: Path) -> None:
         "steward_board": "anthropic/claude-opus-5-5",
         "vision": "google/gemini-4-neon",
         "code": "anthropic/claude-sonnet-5-5",
+        "page_edit": "anthropic/claude-opus-5-5",
         "deep": "anthropic/claude-opus-5-5",
         "corpus_audit": "google/gemini-4-carbon",
         "media": "google/gemini-nano-banana-3",
     }
+    require(
+        roles["page_edit"]["chain"][1] == "google/gemini-4-neon",
+        f"page_edit #2 fallback must be google/gemini-4-neon: {roles['page_edit']['chain']}",
+    )
+    require(
+        roles["page_edit"].get("generation", {}).get("effort") == "high",
+        f"page_edit effort must be high: {roles['page_edit']}",
+    )
     for role, expected_primary in expected_primaries.items():
         chain = roles[role]["chain"]
         require(
@@ -646,12 +655,20 @@ def check_role_timeouts(tmp: Path) -> None:
             f"models.yaml roles.code.timeout must be 90: {roles['code']}",
         )
         require(
+            roles["page_edit"].get("timeout") == 150,
+            f"models.yaml roles.page_edit.timeout must be 150: {roles['page_edit']}",
+        )
+        require(
             ai_router.role_timeout_seconds("vision") == 150.0,
             "vision role timeout did not resolve to 150s",
         )
         require(
             ai_router.role_timeout_seconds("code") == 90.0,
             "code role timeout did not resolve to 90s",
+        )
+        require(
+            ai_router.role_timeout_seconds("page_edit") == 150.0,
+            "page_edit role timeout did not resolve to 150s",
         )
         require(
             ai_router.role_timeout_seconds("fast")

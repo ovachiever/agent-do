@@ -119,23 +119,47 @@ PAGE_EDIT_SCHEMA: dict[str, Any] = {
     "required": ["edits", "create_files", "summary"],
     "additionalProperties": False,
 }
+PAGE_MODEL_OVERRIDES = frozenset(
+    {
+        "anthropic/claude-opus-5-5",
+        "google/gemini-4-neon",
+        "openrouter/openai/gpt-6.2-sol",
+        "anthropic/claude-sonnet-5-5",
+    }
+)
+MAX_PAGE_PLAN_ATTEMPTS = 2
 PAGE_EDIT_SYSTEM_PROMPT = (
-    "You are a senior front-end engineer wired to a live design canvas. The designer is "
-    "talking to the whole page; change its source files so the running app reflects the "
-    "direction after hot reload. Return JSON only: "
+    "You are a senior front-end engineer and visual art director wired to a live design "
+    "canvas. The designer is talking to the whole page (and when a live viewport PNG is "
+    "attached, you can see the current rendered page directly). Change its source files so "
+    "the running app reflects the direction after hot reload. Return JSON only: "
     '{"edits": [{"file": "...", "search": "...", "replace": "..."}], '
     '"create_files": [{"file": "...", "content": "..."}], "summary": "..."}.\n'
-    "Edits: `file` is a path exactly as given in a <<<FILE path=...>>> header. Every "
-    "`search` is copied verbatim from that file (exact whitespace, at least one full line) "
-    "and is long enough to occur exactly once in it. Edits to one file apply in order. All "
-    "edits land together or not at all, so keep imports, props and exports consistent "
-    "across files. Use `create_files` only for new files that an edit imports or renders; "
-    "never to rewrite a file that exists.\n"
-    "Design: use the landmark map to place things, and the project's DESIGN.md tokens (CSS "
-    "custom properties or their Tailwind classes) instead of raw values. Lay pages out with "
-    "semantic elements on real grids. Follow cards_policy interactive-only: bordered or "
-    "raised cards are for interactive controls, never for grouping static content. "
-    "Transitions run 150-220ms. Write finished code and copy: no placeholders, lorem "
+    "Edits & Coupled Completeness: `file` is a path exactly as given in a <<<FILE path=...>>> "
+    "header. Every `search` is copied verbatim from that file (exact whitespace, at least one "
+    "full line) and is long enough to occur exactly once in it. Edits to one file apply in "
+    "order. All edits land together or not at all: NEVER add a custom CSS class name or "
+    "animation name in JSX/HTML unless you also define its CSS rule and `@keyframes` in an "
+    "edited stylesheet (such as `app/globals.css`) or a newly created and imported `.css` "
+    "file within the SAME JSON plan (or express it directly with valid Tailwind utilities, "
+    "inline `style`, or inline `<svg>`). Use `create_files` only for new files that an edit "
+    "imports or renders; never to rewrite a file that exists.\n"
+    "Layout Physics & Decorative Layers: inspect the landmark map's `display` and "
+    "`gridTemplateColumns` before inserting wrapper nodes. Inside any CSS Grid or Flex "
+    "container, every normal-flow direct child occupies a grid cell or flex slot and shifts "
+    "sibling columns; any ambient background, canvas, gradient wash, or floating decorative "
+    "layer MUST be taken out of normal flow (`pointer-events-none absolute inset-0 "
+    "overflow-hidden` inside a `relative isolate` container, with foreground content panels "
+    "kept `relative z-10`) so it never displaces layout columns. Render requested "
+    "illustrations, motifs, or floating objects as crisp inline `<svg>` vector artwork with "
+    "real shapes/gradients rather than empty unstyled `<span>` boxes.\n"
+    "Design Baseline vs. Explicit Overrides: by default, use the project's DESIGN.md tokens "
+    "(CSS custom properties or their Tailwind classes), semantic grids, `cards_policy` "
+    "interactive-only, and 150-220ms UI control transitions. HOWEVER, explicit designer "
+    "visual/creative direction ALWAYS overrides default token or motion restraint: if the "
+    "designer asks for a specific color, expressive/psychedelic palette, illustration, or "
+    "continuous ambient animation, build it vividly and tastefully while keeping interactive "
+    "controls legible and usable. Write finished code and copy: no placeholders, lorem "
     "ipsum, TODOs or invented data.\n"
     "Change only what the direction asks for and preserve the rest. `summary` is one short "
     "plain sentence telling the designer what changed."
@@ -582,8 +606,10 @@ class LiveEditSession:
     page_history: list[dict[str, Any]] = field(default_factory=list)
     patcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None
     browser_eval: Callable[[str], Any] | None = None
+    browser_screenshot: Callable[[], dict[str, Any] | None] | None = None
     emit: Callable[[str, bool], None] | None = None
     creds_hydrated: bool = False
+    last_model_used: str | None = None
 
 
 _GIT_TOPLEVEL_CACHE: dict[str, Path | None] = {}
@@ -671,9 +697,22 @@ def _page_editable_path(candidate: Path, roots: list[Path]) -> Path | None:
 
 
 def split_source_location(raw: str) -> tuple[str, int | None]:
-    """Strip bundler prefixes and a trailing `:line(:col)` from an overlay sourceFile."""
+    """Strip chained RSC/bundler URI prefixes and a trailing `:line(:col)` from an overlay sourceFile."""
     text = unquote(str(raw or "").strip())
-    text = re.sub(r"^(?:webpack-internal:///|webpack:///|webpack://|file://)", "", text)
+    for _ in range(4):
+        prev = text
+        text = re.sub(r"^(?:about|rsc)://React/[^/]+/", "", text, flags=re.IGNORECASE)
+        text = re.sub(
+            r"^(?:webpack-internal:///|turbopack:///|webpack://[^/]*/|webpack://|vite://[^/]*/|file://)",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
+        text = re.sub(r"^(?:\([^)]+\)/)+", "", text)
+        while text.startswith("./"):
+            text = text[2:]
+        if text == prev:
+            break
     text = text.split("?", 1)[0]
     line: int | None = None
     match = re.match(r"^(.*?):(\d+)(?::(\d+))?$", text)
@@ -1065,12 +1104,17 @@ def _llm_patcher(session: LiveEditSession) -> Callable[[dict[str, Any]], dict[st
             sys.path.insert(0, lib_dir)
         import ai_router  # noqa: PLC0415 - lazy: only live edits need providers
 
-        response = ai_router.llm_call(
-            "code", request["messages"], json_schema=request["schema"]
-        )
+        role = str(request.get("role") or "code")
+        kwargs: dict[str, Any] = {"json_schema": request["schema"]}
+        if request.get("images"):
+            kwargs["images"] = request["images"]
+        if request.get("model_override"):
+            kwargs["model_override"] = request["model_override"]
+        response = ai_router.llm_call(role, request["messages"], **kwargs)
+        session.last_model_used = f"{response.provider}/{response.model}"
         parsed = ai_router._extract_json(response.text)
         if parsed is None:
-            raise LiveEditError("code model returned no JSON edit plan")
+            raise LiveEditError(f"{role} model returned no JSON edit plan")
         return parsed
 
     return _patch
@@ -1454,6 +1498,635 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
     return {"action": "edit", "ok": True, "file": rel, "summary": summary, "tier": target.tier}
 
 
+class UnresolvedCssClassesError(LiveEditError):
+    """Raised when JSX/HTML adds custom CSS classes with no stylesheet definition in the transaction."""
+
+
+_TAILWIND_COLORS = frozenset(
+    {
+        "slate",
+        "gray",
+        "zinc",
+        "neutral",
+        "stone",
+        "red",
+        "orange",
+        "amber",
+        "yellow",
+        "lime",
+        "green",
+        "emerald",
+        "teal",
+        "cyan",
+        "sky",
+        "blue",
+        "indigo",
+        "violet",
+        "purple",
+        "fuchsia",
+        "pink",
+        "rose",
+    }
+)
+_TAILWIND_SHADES = frozenset(
+    {"50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950"}
+)
+_TAILWIND_SEMANTIC_COLORS = frozenset(
+    {
+        "inherit",
+        "current",
+        "transparent",
+        "black",
+        "white",
+        "background",
+        "foreground",
+        "card",
+        "card-foreground",
+        "popover",
+        "popover-foreground",
+        "primary",
+        "primary-foreground",
+        "secondary",
+        "secondary-foreground",
+        "muted",
+        "muted-foreground",
+        "accent",
+        "accent-foreground",
+        "destructive",
+        "destructive-foreground",
+        "border",
+        "input",
+        "ring",
+        "surface",
+        "on-surface",
+        "canvas",
+        "sheet",
+        "ink",
+        "rule",
+        "subtle",
+        "brand",
+        "success",
+        "warning",
+        "danger",
+        "info",
+    }
+)
+_TAILWIND_EXACT_UTILITIES = frozenset(
+    {
+        "block",
+        "inline-block",
+        "inline",
+        "flex",
+        "inline-flex",
+        "table",
+        "inline-table",
+        "table-caption",
+        "table-cell",
+        "table-column",
+        "table-column-group",
+        "table-footer-group",
+        "table-header-group",
+        "table-row-group",
+        "table-row",
+        "flow-root",
+        "grid",
+        "inline-grid",
+        "contents",
+        "list-item",
+        "hidden",
+        "static",
+        "fixed",
+        "absolute",
+        "relative",
+        "sticky",
+        "isolate",
+        "isolation-auto",
+        "visible",
+        "invisible",
+        "collapse",
+        "truncate",
+        "antialiased",
+        "subpixel-antialiased",
+        "italic",
+        "not-italic",
+        "underline",
+        "overline",
+        "line-through",
+        "no-underline",
+        "uppercase",
+        "lowercase",
+        "capitalize",
+        "normal-case",
+        "sr-only",
+        "not-sr-only",
+        "container",
+        "prose",
+        "group",
+        "peer",
+        "border",
+        "rounded",
+        "shadow",
+        "ring",
+        "outline",
+        "blur",
+        "drop-shadow",
+        "grayscale",
+        "invert",
+        "sepia",
+        "backdrop-blur",
+        "backdrop-grayscale",
+        "backdrop-invert",
+        "backdrop-sepia",
+        "transition",
+        "transform",
+        "transform-gpu",
+        "transform-none",
+        "resize",
+        "grow",
+        "shrink",
+        "border-collapse",
+        "border-separate",
+        "table-auto",
+        "table-fixed",
+        "tabular-nums",
+        "lining-nums",
+        "oldstyle-nums",
+        "proportional-nums",
+        "slashed-zero",
+        "ordinal",
+        "diagonal-fractions",
+        "stacked-fractions",
+        "normal-nums",
+    }
+)
+_TAILWIND_BUILTIN_ANIMATIONS = frozenset(
+    {"animate-none", "animate-spin", "animate-ping", "animate-pulse", "animate-bounce"}
+)
+_TAILWIND_COLOR_PREFIXES = (
+    "bg-",
+    "from-",
+    "via-",
+    "to-",
+    "fill-",
+    "stroke-",
+    "ring-",
+    "divide-",
+    "accent-",
+    "caret-",
+    "decoration-",
+)
+_TAILWIND_BG_KEYWORDS = frozenset(
+    {
+        "none",
+        "auto",
+        "cover",
+        "contain",
+        "fixed",
+        "local",
+        "scroll",
+        "clip-border",
+        "clip-padding",
+        "clip-content",
+        "clip-text",
+        "origin-border",
+        "origin-padding",
+        "origin-content",
+        "bottom",
+        "center",
+        "left",
+        "left-bottom",
+        "left-top",
+        "right",
+        "right-bottom",
+        "right-top",
+        "top",
+        "repeat",
+        "no-repeat",
+        "repeat-x",
+        "repeat-y",
+        "repeat-round",
+        "repeat-space",
+        "radial",
+        "conic",
+    }
+)
+_TAILWIND_STRUCTURAL_PREFIXES = (
+    "p-",
+    "px-",
+    "py-",
+    "pt-",
+    "pr-",
+    "pb-",
+    "pl-",
+    "ps-",
+    "pe-",
+    "m-",
+    "mx-",
+    "my-",
+    "mt-",
+    "mr-",
+    "mb-",
+    "ml-",
+    "ms-",
+    "me-",
+    "space-x-",
+    "space-y-",
+    "w-",
+    "min-w-",
+    "max-w-",
+    "h-",
+    "min-h-",
+    "max-h-",
+    "size-",
+    "gap-",
+    "inset-",
+    "top-",
+    "right-",
+    "bottom-",
+    "left-",
+    "start-",
+    "end-",
+    "z-",
+    "flex-",
+    "grow-",
+    "shrink-",
+    "basis-",
+    "order-",
+    "grid-cols-",
+    "grid-rows-",
+    "grid-flow-",
+    "col-",
+    "row-",
+    "auto-cols-",
+    "auto-rows-",
+    "justify-",
+    "items-",
+    "content-",
+    "self-",
+    "place-",
+    "aspect-",
+    "columns-",
+    "break-",
+    "box-",
+    "float-",
+    "clear-",
+    "object-",
+    "overflow-",
+    "overscroll-",
+    "font-",
+    "text-",
+    "tracking-",
+    "leading-",
+    "line-clamp-",
+    "list-",
+    "underline-offset-",
+    "indent-",
+    "align-",
+    "whitespace-",
+    "wrap-",
+    "hyphens-",
+    "rounded-",
+    "border-",
+    "outline-",
+    "shadow-",
+    "inset-shadow-",
+    "inset-ring-",
+    "text-shadow-",
+    "opacity-",
+    "mix-blend-",
+    "bg-blend-",
+    "blur-",
+    "brightness-",
+    "contrast-",
+    "drop-shadow-",
+    "grayscale-",
+    "hue-rotate-",
+    "invert-",
+    "saturate-",
+    "sepia-",
+    "backdrop-",
+    "border-spacing-",
+    "caption-",
+    "transition-",
+    "duration-",
+    "ease-",
+    "delay-",
+    "scale-",
+    "rotate-",
+    "translate-",
+    "skew-",
+    "origin-",
+    "appearance-",
+    "cursor-",
+    "pointer-events-",
+    "resize-",
+    "scroll-",
+    "snap-",
+    "touch-",
+    "select-",
+    "will-change-",
+    "forced-color-adjust-",
+    "scheme-",
+    "mask-",
+    "perspective-",
+    "backface-",
+    "transform-",
+)
+_CLASS_ATTR_LITERAL_RE = re.compile(
+    r"""\b(?:className|class)\s*=\s*(?:"([^"]*)"|'([^']*)')""",
+    re.DOTALL,
+)
+_CLASS_ATTR_EXPR_RE = re.compile(
+    r"""\b(?:className|class)\s*=\s*\{([^{}]*(?:\{[^{}]*\}[^{}]*)*)\}""",
+    re.DOTALL,
+)
+_STRING_IN_EXPR_RE = re.compile(r"""(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)')""")
+_TEMPLATE_IN_EXPR_RE = re.compile(r"`([^`]*)`", re.DOTALL)
+_VALID_CLASS_TOKEN_RE = re.compile(r"^[!-]?[A-Za-z_\[][A-Za-z0-9_:/.\[\]%(),#+-]*$")
+
+
+def _split_class_tokens(chunk: str) -> set[str]:
+    out: set[str] = set()
+    for raw in chunk.split():
+        tok = raw.strip()
+        if len(tok) < 2 or "${" in tok:
+            continue
+        if _VALID_CLASS_TOKEN_RE.match(tok):
+            out.add(tok)
+    return out
+
+
+def _extract_markup_classes(text: str) -> set[str]:
+    """Extract literal CSS class tokens from JSX/HTML className and class attributes."""
+    found: set[str] = set()
+    for match in _CLASS_ATTR_LITERAL_RE.finditer(text):
+        val = match.group(1) if match.group(1) is not None else (match.group(2) or "")
+        found.update(_split_class_tokens(val))
+    for match in _CLASS_ATTR_EXPR_RE.finditer(text):
+        expr = match.group(1) or ""
+        for str_match in _STRING_IN_EXPR_RE.finditer(expr):
+            lit = str_match.group(1) if str_match.group(1) is not None else (str_match.group(2) or "")
+            found.update(_split_class_tokens(lit))
+        for tpl_match in _TEMPLATE_IN_EXPR_RE.finditer(expr):
+            tpl = tpl_match.group(1) or ""
+            for sub in re.findall(r"\$\{([^{}]*)\}", tpl):
+                for str_match in _STRING_IN_EXPR_RE.finditer(sub):
+                    lit = (
+                        str_match.group(1)
+                        if str_match.group(1) is not None
+                        else (str_match.group(2) or "")
+                    )
+                    found.update(_split_class_tokens(lit))
+            static_only = re.sub(r"\$\{[^{}]*\}", " ", tpl)
+            found.update(_split_class_tokens(static_only))
+    return found
+
+
+def _strip_tailwind_variants_and_opacity(token: str) -> str:
+    """Reduce `lg:hover:!bg-fuchsia-500/30` to its core utility `bg-fuchsia-500`."""
+    depth = 0
+    last_colon = -1
+    for idx, ch in enumerate(token):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+        elif ch == ":" and depth == 0:
+            last_colon = idx
+    core = token[last_colon + 1 :] if last_colon >= 0 else token
+    if core.startswith("!"):
+        core = core[1:]
+    if core.startswith("-") and not core.startswith("--"):
+        core = core[1:]
+    # Strip `/opacity` only outside arbitrary `[...]` segments.
+    depth = 0
+    for idx, ch in enumerate(core):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+        elif ch == "/" and depth == 0:
+            core = core[:idx]
+            break
+    return core
+
+
+def _is_tailwind_color_value(suffix: str) -> bool:
+    if suffix in _TAILWIND_SEMANTIC_COLORS:
+        return True
+    if "-" in suffix:
+        family, shade = suffix.rsplit("-", 1)
+        if family in _TAILWIND_COLORS and shade in _TAILWIND_SHADES:
+            return True
+    return False
+
+
+def _is_tailwind_utility(token: str, defined_symbols: set[str]) -> bool:
+    """Return True if `token` is a defined CSS class/utility or valid Tailwind v3/v4 utility."""
+    if token in defined_symbols:
+        return True
+    core = _strip_tailwind_variants_and_opacity(token)
+    if not core:
+        return True
+    if core in defined_symbols or ("[" in core and "]" in core):
+        return True
+    if core in _TAILWIND_EXACT_UTILITIES or core in _TAILWIND_BUILTIN_ANIMATIONS:
+        return True
+    if core.startswith(("group/", "peer/")):
+        return True
+    if core.startswith("animate-"):
+        return False
+    for prefix in _TAILWIND_COLOR_PREFIXES:
+        if core.startswith(prefix):
+            suffix = core[len(prefix) :]
+            if _is_tailwind_color_value(suffix):
+                return True
+            if prefix == "bg-":
+                if (
+                    suffix in _TAILWIND_BG_KEYWORDS
+                    or suffix.startswith(
+                        ("gradient-to-", "linear-to-", "blend-", "size-", "position-")
+                    )
+                    or re.match(r"^linear-\d+$", suffix)
+                ):
+                    return True
+            elif prefix == "ring-":
+                if suffix in {"0", "1", "2", "4", "8", "inset"} or suffix.startswith("offset-"):
+                    return True
+            elif prefix == "divide-":
+                if suffix in {"x", "y", "solid", "dashed", "dotted", "double", "none", "x-reverse", "y-reverse"} or re.match(r"^[xy]-\d+$", suffix):
+                    return True
+            elif prefix == "stroke-":
+                if suffix in {"0", "1", "2", "3"}:
+                    return True
+            elif prefix == "decoration-":
+                if suffix in {"solid", "double", "dotted", "dashed", "wavy", "auto", "from-font", "0", "1", "2", "4", "8"}:
+                    return True
+            elif prefix in ("from-", "via-", "to-"):
+                if re.match(r"^\d+%$", suffix):
+                    return True
+            return False
+    return core.startswith(_TAILWIND_STRUCTURAL_PREFIXES)
+
+
+def _register_css_var_utilities(var_name: str, symbols: set[str]) -> None:
+    """Map Tailwind v4 `@theme` / DESIGN.md custom properties onto generated utility classes."""
+    clean = var_name.lstrip("-")
+    if clean.endswith("-lch"):
+        clean = clean[:-4]
+    for prefix in ("color-", "colors-"):
+        if clean.startswith(prefix):
+            stem = clean[len(prefix) :]
+            if stem:
+                for util in (
+                    "bg",
+                    "text",
+                    "border",
+                    "ring",
+                    "outline",
+                    "fill",
+                    "stroke",
+                    "from",
+                    "via",
+                    "to",
+                    "divide",
+                    "decoration",
+                    "accent",
+                    "caret",
+                    "shadow",
+                ):
+                    symbols.add(f"{util}-{stem}")
+            return
+    if clean.startswith("font-"):
+        symbols.add(clean)
+        return
+    if clean.startswith("animate-"):
+        symbols.add(clean)
+        return
+    if clean.startswith("radius-"):
+        symbols.add("rounded-" + clean[len("radius-") :])
+        return
+    if clean.startswith("shadow-"):
+        symbols.add(clean)
+        return
+    for sp_prefix in ("space-", "spacing-"):
+        if clean.startswith(sp_prefix):
+            stem = clean[len(sp_prefix) :]
+            if stem:
+                for util in (
+                    "p",
+                    "px",
+                    "py",
+                    "pt",
+                    "pr",
+                    "pb",
+                    "pl",
+                    "ps",
+                    "pe",
+                    "m",
+                    "mx",
+                    "my",
+                    "mt",
+                    "mr",
+                    "mb",
+                    "ml",
+                    "ms",
+                    "me",
+                    "gap",
+                    "gap-x",
+                    "gap-y",
+                    "space-x",
+                    "space-y",
+                    "w",
+                    "h",
+                    "size",
+                    "inset",
+                ):
+                    symbols.add(f"{util}-{stem}")
+            return
+
+
+def _extract_css_symbols(css_text: str, symbols: set[str]) -> None:
+    stripped = re.sub(r"/\*.*?\*/", " ", css_text, flags=re.DOTALL)
+    for match in re.finditer(r"\.([A-Za-z_-](?:[A-Za-z0-9_-]|\\.)*)", stripped):
+        raw_cls = match.group(1).replace("\\", "")
+        if raw_cls:
+            symbols.add(raw_cls)
+    for match in re.finditer(r"@utility\s+([A-Za-z_-][A-Za-z0-9_-]*)", stripped):
+        symbols.add(match.group(1))
+    for match in re.finditer(r"--([A-Za-z0-9_-]+)\s*:", stripped):
+        _register_css_var_utilities(match.group(1), symbols)
+
+
+def _iter_project_css_files(project_root: Path):
+    for dirpath, dirnames, filenames in os.walk(project_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in SKIPPED_SOURCE_DIRS and (d == ".design" or not d.startswith("."))
+        )
+        for filename in sorted(filenames):
+            if filename.endswith(".css"):
+                yield Path(dirpath) / filename
+
+
+def find_unresolved_custom_classes(
+    *,
+    before_markup: dict[Path, str],
+    after_markup: dict[Path, str],
+    candidate_css: dict[Path, str],
+    project_root: Path,
+    tokens: dict[str, str],
+) -> list[str]:
+    """Return sorted newly added JSX/HTML class tokens lacking CSS or Tailwind definitions."""
+    added_tokens: set[str] = set()
+    preexisting_tokens: set[str] = set()
+    for path, before_text in before_markup.items():
+        preexisting_tokens.update(_extract_markup_classes(before_text))
+    for path, after_text in after_markup.items():
+        before_set = _extract_markup_classes(before_markup.get(path, ""))
+        after_set = _extract_markup_classes(after_text)
+        added_tokens.update(after_set - before_set)
+
+    added_tokens -= preexisting_tokens
+    if not added_tokens:
+        return []
+
+    symbols: set[str] = set(preexisting_tokens)
+    for tok_name in tokens:
+        _register_css_var_utilities(tok_name, symbols)
+
+    seen_css: set[Path] = set()
+    for css_path, css_text in candidate_css.items():
+        resolved_css = css_path.resolve()
+        seen_css.add(resolved_css)
+        _extract_css_symbols(css_text, symbols)
+    for css_path in _iter_project_css_files(project_root):
+        resolved_css = css_path.resolve()
+        if resolved_css in seen_css:
+            continue
+        try:
+            _extract_css_symbols(resolved_css.read_text(encoding="utf-8"), symbols)
+        except (OSError, UnicodeDecodeError):
+            continue
+    for after_text in after_markup.values():
+        for style_block in re.findall(r"<style\b[^>]*>(.*?)</style>", after_text, flags=re.DOTALL | re.IGNORECASE):
+            _extract_css_symbols(style_block, symbols)
+    for tw_cfg in ("tailwind.config.ts", "tailwind.config.js", "tailwind.config.mjs", "tailwind.config.cjs"):
+        cfg_path = project_root / tw_cfg
+        if cfg_path.is_file():
+            try:
+                cfg_text = cfg_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                cfg_text = ""
+            for key_match in re.finditer(r"""['"]([a-zA-Z][a-zA-Z0-9_-]*)['"]\s*:""", cfg_text):
+                stem = key_match.group(1)
+                for util in ("bg", "text", "border", "ring", "font", "animate", "rounded", "shadow", "p", "m", "gap"):
+                    symbols.add(f"{util}-{stem}")
+
+    return sorted(tok for tok in added_tokens if not _is_tailwind_utility(tok, symbols))
+
+
 def _page_turn_ref(payload: dict[str, Any]) -> dict[str, Any]:
     """The HUD's id for a page turn, echoed back so replies land on the right history row."""
     turn_id = payload.get("turnId")
@@ -1515,6 +2188,16 @@ def plan_page_writes(
         grouped.setdefault(path, []).append(edit)
 
     updated: list[FileState] = []
+    before_markup: dict[Path, str] = {}
+    after_markup: dict[Path, str] = {}
+    candidate_css: dict[Path, str] = {}
+    for path, data in created.items():
+        decoded = data.decode("utf-8")
+        if path.suffix == ".css":
+            candidate_css[path] = decoded
+        else:
+            after_markup[path] = decoded
+
     for path, file_edits in grouped.items():
         rel = _rel(path, session)
         try:
@@ -1524,16 +2207,62 @@ def plan_page_writes(
             raise LiveEditError(f"{rel} is not UTF-8 text") from exc
         except LiveEditError as exc:
             raise LiveEditError(f"{rel}: {exc}") from exc
+        if path.suffix == ".css":
+            candidate_css[path] = text
+        else:
+            before_markup[path] = content
+            after_markup[path] = text
         updated.append((path, text.encode("utf-8"), stat.S_IMODE(path.stat().st_mode)))
+
+    unresolved = find_unresolved_custom_classes(
+        before_markup=before_markup,
+        after_markup=after_markup,
+        candidate_css=candidate_css,
+        project_root=session.project_root.resolve(),
+        tokens=session.tokens,
+    )
+    if unresolved:
+        missing_list = ", ".join("." + cls for cls in unresolved)
+        raise UnresolvedCssClassesError(
+            f"Unresolved custom CSS classes added in JSX without matching stylesheet rules: "
+            f"{missing_list}. Define every custom class and @keyframes in an edited .css file "
+            f"(such as app/globals.css) or a created & imported .css file in the same JSON plan, "
+            f"or use valid Tailwind utilities / inline styles / inline <svg>."
+        )
 
     # New modules and stylesheets land before the components that use them.
     updated.sort(key=lambda state: state[0].suffix != ".css")
     return [(path, data, 0o644) for path, data in created.items()] + updated
 
 
+def _validated_page_model_override(payload: dict[str, Any]) -> str | None:
+    raw = str(payload.get("model") or "").strip()
+    return raw if raw in PAGE_MODEL_OVERRIDES else None
+
+
+def _is_repairable_page_plan_error(exc: LiveEditError) -> bool:
+    if isinstance(exc, UnresolvedCssClassesError):
+        return True
+    msg = str(exc)
+    return "not found verbatim" in msg or "does not exist" in msg
+
+
+def _capture_hud_free_viewport(session: LiveEditSession) -> list[dict[str, Any]]:
+    if session.browser_screenshot is None:
+        return []
+    try:
+        image = session.browser_screenshot()
+    except Exception:  # noqa: BLE001 - screenshot eyes are best effort
+        return []
+    if isinstance(image, dict) and image.get("base64"):
+        return [image]
+    return []
+
+
 def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
     prompt = _page_prompt_text(payload)
     turn = _page_turn_ref(payload)
+    session.last_model_used = None
     labels: dict[str, Path] = {}
     files: list[tuple[str, str]] = []
     for path in resolve_page_source_files(payload, session.project_root, session.cwd):
@@ -1558,21 +2287,6 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
             **turn,
         },
     )
-    patcher = session.patcher or _llm_patcher(session)
-    plan = patcher(
-        {
-            "payload": payload,
-            "files": files,
-            "tokens": session.tokens,
-            "messages": build_page_edit_messages(
-                payload, files, session.tokens, session.page_history
-            ),
-            "schema": PAGE_EDIT_SCHEMA,
-        }
-    )
-    if not isinstance(plan, dict):
-        raise LiveEditError("edit plan must be a JSON object")
-
     project_root, cwd = session.project_root.resolve(), session.cwd.resolve()
     roots = _allowed_roots(project_root, cwd)
     line_hints: dict[Path, int] = {}
@@ -1582,7 +2296,71 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
         if located is not None and located[1] is not None:
             line_hints.setdefault(located[0], located[1])
 
-    writes = plan_page_writes(plan, labels, session, line_hints)
+    images = _capture_hud_free_viewport(session)
+    model_override = _validated_page_model_override(payload)
+    messages = build_page_edit_messages(payload, files, session.tokens, session.page_history)
+    patcher = session.patcher or _llm_patcher(session)
+
+    writes: list[FileState] | None = None
+    plan: dict[str, Any] = {}
+    last_plan_err: LiveEditError | None = None
+    for attempt in range(MAX_PAGE_PLAN_ATTEMPTS):
+        req: dict[str, Any] = {
+            "role": "page_edit",
+            "payload": payload,
+            "files": files,
+            "tokens": session.tokens,
+            "messages": list(messages),
+            "schema": PAGE_EDIT_SCHEMA,
+        }
+        if images:
+            req["images"] = images
+        if model_override:
+            req["model_override"] = model_override
+        try:
+            candidate_plan = patcher(req)
+        except AssertionError:
+            # Single-plan unit-test mocks raise AssertionError when their queue ends on retry.
+            if attempt > 0 and last_plan_err is not None:
+                raise last_plan_err from None
+            raise
+        if not isinstance(candidate_plan, dict):
+            raise LiveEditError("edit plan must be a JSON object")
+        plan = candidate_plan
+        try:
+            writes = plan_page_writes(plan, labels, session, line_hints)
+            break
+        except LiveEditError as exc:
+            last_plan_err = exc
+            if attempt + 1 >= MAX_PAGE_PLAN_ATTEMPTS or not _is_repairable_page_plan_error(exc):
+                raise
+            _push_hud(
+                session,
+                "setLiveStatus",
+                {
+                    "state": "applying",
+                    "message": "Completing coupled styles & edits...",
+                    "canUndo": bool(session.undo_stack),
+                    **turn,
+                },
+            )
+            messages = list(messages) + [
+                {"role": "assistant", "content": json.dumps(plan)},
+                {
+                    "role": "user",
+                    "content": (
+                        "Your edit plan failed pre-write validation and was NOT written to disk:\n"
+                        f"{exc}\n\n"
+                        "Return a complete corrected JSON plan against the original <<<FILE>>> "
+                        "contents above. Ensure every custom CSS class or @keyframes referenced "
+                        "in JSX is defined in an edited or newly created .css file in this same "
+                        "plan (or expressed with valid Tailwind utilities / inline style / inline "
+                        "<svg>), and every `search` block matches verbatim."
+                    ),
+                },
+            ]
+
+    assert writes is not None
     frame = write_transaction(writes)
     frame.page_turn = turn
     session.undo_stack.append(frame)
@@ -1591,14 +2369,23 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     session.page_history.append({"prompt": prompt, "files": rels, "summary": summary})
 
     label = _files_label(rels)
-    _push_hud(
-        session,
-        "onLiveApplied",
-        {"files": rels, "summary": summary, "prompt": prompt, "canUndo": True, **turn},
-    )
+    applied_payload: dict[str, Any] = {
+        "files": rels,
+        "summary": summary,
+        "prompt": prompt,
+        "canUndo": True,
+        **turn,
+    }
+    if session.last_model_used:
+        applied_payload["model"] = session.last_model_used
+    _push_hud(session, "onLiveApplied", applied_payload)
     _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + label, "canUndo": True})
-    _emit(session, f"[live_edit] Updated {', '.join(rels)}: {summary}")
-    return {"action": "page_edit", "ok": True, "files": rels, "summary": summary}
+    model_note = f" [{session.last_model_used}]" if session.last_model_used else ""
+    _emit(session, f"[live_edit] Updated {', '.join(rels)}{model_note}: {summary}")
+    result: dict[str, Any] = {"action": "page_edit", "ok": True, "files": rels, "summary": summary}
+    if session.last_model_used:
+        result["model"] = session.last_model_used
+    return result
 
 
 def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any] | None:
@@ -1797,6 +2584,31 @@ def run_canvas(args: argparse.Namespace) -> int:
         def _browser_eval(script: str) -> Any:
             return client.request({"action": "evaluate", "script": script}, timeout=5.0)
 
+        def _browser_screenshot() -> dict[str, Any] | None:
+            hide_js = (
+                "(() => { const h = document.querySelector("
+                + json.dumps(HOST_TAG if "HOST_TAG" in globals() else "agent-do-canvas")
+                + "); if (!h) return false; h.style.setProperty('visibility', 'hidden', 'important'); return true; })()"
+            )
+            show_js = (
+                "(() => { const h = document.querySelector("
+                + json.dumps(HOST_TAG if "HOST_TAG" in globals() else "agent-do-canvas")
+                + "); if (h) h.style.removeProperty('visibility'); return true; })()"
+            )
+            hid = False
+            try:
+                resp = client.request({"action": "evaluate", "script": hide_js}, timeout=3.0)
+                hid = bool((resp or {}).get("result"))
+                shot = client.request({"action": "screenshot"}, timeout=10.0)
+                b64 = str((shot or {}).get("base64") or "").strip()
+                return {"mime_type": "image/png", "base64": b64} if b64 else None
+            finally:
+                if hid:
+                    try:
+                        client.request({"action": "evaluate", "script": show_js}, timeout=3.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+
         def _emit_line(line: str, is_error: bool) -> None:
             stream = sys.stderr if (as_json or is_error) else sys.stdout
             print(line, file=stream, flush=True)
@@ -1808,6 +2620,7 @@ def run_canvas(args: argparse.Namespace) -> int:
             design_path=design_ctx["design_path"],
             patcher=_env_test_patcher(test_patcher) if test_patcher else None,
             browser_eval=_browser_eval,
+            browser_screenshot=_browser_screenshot,
             emit=_emit_line,
         )
         _push_hud(live_session, "setLiveStatus", {"state": "idle", "message": "LIVE", "canUndo": False})

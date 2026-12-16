@@ -53,6 +53,7 @@
     pageChatOpen: false,
     pageChatHistory: [],
     pageChatReturnFocus: null,
+    pageModel: "auto",
   };
 
   const CANVAS_MODES = [
@@ -86,6 +87,26 @@
     /mac|iphone|ipad/i.test(navigator.platform || "")
       ? "\u2318K"
       : "Ctrl K";
+  const PAGE_MODELS = [
+    {
+      id: "auto",
+      label: "Opus 5.5",
+      ref: null,
+      hint: "Claude Opus 5.5 (high) with Gemini 4 Neon fallback",
+    },
+    {
+      id: "neon",
+      label: "Neon",
+      ref: "google/gemini-4-neon",
+      hint: "Gemini 4 Neon (high)",
+    },
+    {
+      id: "sonnet",
+      label: "Sonnet",
+      ref: "anthropic/claude-sonnet-5-5",
+      hint: "Claude Sonnet 5.5 (fast)",
+    },
+  ];
   const LANDMARK_SELECTOR =
     'header, nav, main, aside, section, form, table, footer, dialog, [role="tablist"], [role="dialog"]';
   const UNRENDERED_TAGS = /^(?:script|style|noscript|template|link|meta)$/;
@@ -298,21 +319,34 @@
     if (!joined) {
       return "";
     }
-    if (sourceRoot && !/^(https?:|webpack:|vite:|file:|\/)/i.test(joined)) {
+    if (
+      sourceRoot &&
+      !/^(https?:|webpack-internal:|webpack:|turbopack:|vite:|file:|about:|rsc:|\/)/i.test(
+        joined,
+      )
+    ) {
       const rootClean = String(sourceRoot).replace(/\/+$/, "");
       joined = rootClean
         ? rootClean + "/" + joined.replace(/^\/+/, "")
         : joined;
     }
-    joined = joined
-      .replace(/^webpack-internal:\/\/\/(\.\/)?/i, "")
-      .replace(/^webpack:\/\/[^/]*\//i, "")
-      .replace(/^vite:\/\/[^/]*\//i, "")
-      .replace(/^file:\/\//i, "")
-      .replace(/^https?:\/\/[^/]+\/@fs\//i, "/")
-      .replace(/^https?:\/\/[^/]+\//i, "")
-      .replace(/^\/@fs\//, "/");
-    joined = stripBundlerLayerPrefixes(joined);
+    for (let pass = 0; pass < 4; pass += 1) {
+      const prev = joined;
+      joined = joined
+        .replace(/^(?:about|rsc):\/\/React\/[^/]+\//i, "")
+        .replace(/^webpack-internal:\/\/\/(\.\/)?/i, "")
+        .replace(/^turbopack:\/\/\/(\.\/)?/i, "")
+        .replace(/^webpack:\/\/[^/]*\//i, "")
+        .replace(/^vite:\/\/[^/]*\//i, "")
+        .replace(/^file:\/\//i, "")
+        .replace(/^https?:\/\/[^/]+\/@fs\//i, "/")
+        .replace(/^https?:\/\/[^/]+\//i, "")
+        .replace(/^\/@fs\//, "/");
+      joined = stripBundlerLayerPrefixes(joined);
+      if (joined === prev) {
+        break;
+      }
+    }
 
     const repoRoot = state.config.repoRoot
       ? state.config.repoRoot.replace(/\/+$/, "")
@@ -2886,14 +2920,20 @@
     renderPageTurns();
     try {
       const blueprint = await collectPageBlueprint(attached);
-      const packet = await emitPacket({
+      const activeModel = currentPageModelOption();
+      const packetPayload = {
         kind: "page_prompt",
         captureMode: "page_prompt",
         turnId: turn.id,
         prompt,
         comment: prompt,
+        pageModel: activeModel.id,
         ...blueprint,
-      });
+      };
+      if (activeModel.ref) {
+        packetPayload.model = activeModel.ref;
+      }
+      const packet = await emitPacket(packetPayload);
       if (turn.status === "reading") {
         turn.status = "sent";
         renderPageTurns();
@@ -2964,6 +3004,12 @@
     ".ask-btn kbd { font: inherit; font-weight: 400; color: #94a3b8; margin-left: 6px; }",
     ".page-bar { display: flex; flex-direction: column; gap: 8px; width: 100vw; max-width: min(640px, calc(100vw - 32px)); background: rgba(12, 15, 22, 0.96); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); backdrop-filter: blur(10px); font-size: 12px; line-height: 1.5; }",
     ".page-bar[hidden], .page-turns:empty, .page-chip[hidden] { display: none !important; }",
+    ".page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: #94a3b8; }",
+    ".page-head-label { font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #67e8f9; }",
+    ".page-models { display: inline-flex; align-items: center; gap: 3px; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 6px; padding: 2px; }",
+    "button.model-pill { appearance: none; border: 1px solid transparent; background: transparent; color: #94a3b8; font: inherit; font-size: 10px; line-height: 1.2; padding: 3px 7px; border-radius: 4px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease; }",
+    "button.model-pill:hover { color: #f8fafc; background: rgba(255, 255, 255, 0.06); }",
+    'button.model-pill[data-active="true"] { background: rgba(34, 211, 238, 0.18); color: #67e8f9; border-color: rgba(34, 211, 238, 0.42); font-weight: 600; }',
     ".page-turns { display: flex; flex-direction: column; gap: 8px; max-height: 28vh; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }",
     ".page-turn { flex: none; overflow-wrap: anywhere; }",
     ".page-turn-prompt { color: #f1f5f9; white-space: pre-wrap; }",
@@ -3352,6 +3398,36 @@
     strip.scrollTop = strip.scrollHeight;
   }
 
+  function currentPageModelOption() {
+    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
+      if (PAGE_MODELS[i].id === state.pageModel) {
+        return PAGE_MODELS[i];
+      }
+    }
+    return PAGE_MODELS[0];
+  }
+
+  function setPageModel(nextModel) {
+    const raw = String(nextModel || "")
+      .trim()
+      .toLowerCase();
+    let matched = PAGE_MODELS[0];
+    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
+      const opt = PAGE_MODELS[i];
+      if (
+        opt.id === raw ||
+        (opt.ref && opt.ref.toLowerCase() === raw) ||
+        opt.label.toLowerCase() === raw
+      ) {
+        matched = opt;
+        break;
+      }
+    }
+    state.pageModel = matched.id;
+    renderPageChat();
+    return getPageChatState();
+  }
+
   function renderPageChat() {
     if (!els) return;
     els.pageBar.hidden = !state.pageChatOpen;
@@ -3361,6 +3437,14 @@
     els.pageChip.hidden = !label;
     els.pageChipLabel.textContent = label;
     els.pageSend.disabled = pageSendDisabled();
+    if (els.pageModelBtns) {
+      for (let i = 0; i < els.pageModelBtns.length; i += 1) {
+        const btn = els.pageModelBtns[i];
+        const active = btn.getAttribute("data-model-id") === state.pageModel;
+        btn.setAttribute("data-active", String(active));
+        btn.setAttribute("aria-pressed", String(active));
+      }
+    }
   }
 
   function openPageChat() {
@@ -3415,11 +3499,14 @@
   }
 
   function getPageChatState() {
+    const activeModel = currentPageModelOption();
     return {
       open: state.pageChatOpen,
       focused: Boolean(els && shadowRootRef.activeElement === els.pageInput),
       draft: els ? els.pageInput.value : "",
       sendDisabled: els ? pageSendDisabled() : true,
+      model: activeModel.id,
+      modelRef: activeModel.ref,
       attached: attachedElements().map(buildElementPath),
       attachedLabel: attachedLabel(),
       history: state.pageChatHistory.map(function (turn) {
@@ -3850,6 +3937,19 @@
     return removed;
   }
 
+  function shortModelBadge(rawModel) {
+    const text = String(rawModel || "").trim();
+    if (!text) {
+      return "";
+    }
+    const slug = text.split("/").pop() || text;
+    if (/opus-5-5/i.test(slug)) return "Opus 5.5";
+    if (/gemini-4-neon/i.test(slug)) return "Neon";
+    if (/sonnet-5-5/i.test(slug)) return "Sonnet 5.5";
+    if (/gpt-6\.2-sol/i.test(slug)) return "GPT-6.2 Sol";
+    return slug;
+  }
+
   function recordPageReply(opts, files, summary) {
     let turn = opts.turnId
       ? findPageTurn(opts.turnId)
@@ -3861,12 +3961,17 @@
     }
     if (turn) {
       turn.status = "saved";
+      const filePart = files.length === 1 ? files[0] : files.length + " files";
+      const modelPart = shortModelBadge(opts.model);
       turn.reply =
         summary +
         " (" +
-        (files.length === 1 ? files[0] : files.length + " files") +
+        (modelPart ? filePart + " \u00b7 " + modelPart : filePart) +
         ")";
       turn.files = files;
+      if (opts.model) {
+        turn.model = String(opts.model);
+      }
       renderPageTurns();
     }
   }
@@ -4486,6 +4591,36 @@
     pageBar.setAttribute("role", "dialog");
     pageBar.setAttribute("aria-label", "Ask Page");
 
+    const pageHead = document.createElement("div");
+    pageHead.className = "page-head";
+    const pageHeadLabel = document.createElement("span");
+    pageHeadLabel.className = "page-head-label";
+    pageHeadLabel.textContent = "Ask Page \u00b7 Live Eyes + Hands";
+    const pageModels = document.createElement("div");
+    pageModels.className = "page-models";
+    pageModels.setAttribute("role", "group");
+    pageModels.setAttribute("aria-label", "Page editor model");
+    const pageModelBtns = [];
+    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
+      const opt = PAGE_MODELS[i];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "model-pill";
+      btn.textContent = opt.label;
+      btn.title = opt.hint;
+      btn.setAttribute("data-model-id", opt.id);
+      btn.setAttribute("data-active", String(opt.id === state.pageModel));
+      btn.setAttribute("aria-pressed", String(opt.id === state.pageModel));
+      btn.addEventListener("click", function () {
+        setPageModel(opt.id);
+        els.pageInput.focus({ preventScroll: true });
+      });
+      pageModels.appendChild(btn);
+      pageModelBtns.push(btn);
+    }
+    pageHead.appendChild(pageHeadLabel);
+    pageHead.appendChild(pageModels);
+
     const pageTurns = document.createElement("div");
     pageTurns.className = "page-turns";
     pageTurns.setAttribute("role", "log");
@@ -4530,6 +4665,7 @@
     pageRow.appendChild(pageInput);
     pageRow.appendChild(pageSend);
 
+    pageBar.appendChild(pageHead);
     pageBar.appendChild(pageTurns);
     pageBar.appendChild(pageChip);
     pageBar.appendChild(pageRow);
@@ -4541,6 +4677,7 @@
       pageChipRemove,
       pageInput,
       pageSend,
+      pageModelBtns,
     };
   }
 
@@ -4836,6 +4973,7 @@
     openPageChat,
     closePageChat,
     togglePageChat,
+    setPageModel,
     getPageChatState,
     submitPagePrompt,
     collectPageBlueprint: function () {
