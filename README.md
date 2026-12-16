@@ -63,15 +63,11 @@ agent-do find playwright
 
 Running five or ten agents against one repository requires separating *what work exists* (`manna`) from *who is touching which files right now* (`coord`).
 
-[![Manna web console: active waves, work order inspector, and verification receipts](assets/manna-serve-board.png)](assets/manna-serve-board.png)
-
 - **Structured work board (`manna`):** Stored in `.manna/` with paired `.handoff/` work orders. Every entry is a **track** (multi-item program), an **item** (claimable work order), or a **dream** (parked idea that `manna claim` refuses with exit code `2` until the operator promotes it).
 - **Automatic private vs. public repo mode:** On private repositories (`git_tracked: true`), `.manna/` and `.handoff/` travel with git history. On public repositories (`git_tracked: false`, auto-detected by `agent-do bootstrap` and `manna init --git-tracked auto`), both directories stay local on disk and gitignored so internal ticket history never leaks into public commits.
 - **Cryptographic session ownership & native dispatch:** Claims bind to an HMAC proof of the host runtime's verified session identity rather than a spoofable display name. `manna plan` computes parallel execution waves from dependency edges and file footprints; `manna dispatch` launches isolated `tmux` workers (recording Lead-to-worker spawn parentage so worker questions route straight back to the spawning Lead); `manna done` verifies landed `Manna: mn-xxxxxx` commit receipts and unblocks dependents atomically; and `manna reap` cleans up finished worktrees.
 - **Kernel-verified live coordination (`coord`):** Stored in common-Git `.git/coord` across linked worktrees. `coord` verifies session liveness against the OS kernel (`kill -0` plus exact process start time, defeating recycled PIDs and reused `tmux` panes). Agents declare roles (`builder`, `auditor`, `researcher`, `overseer`) and owned paths; overlapping builders receive immediate contention interrupts, and review artifacts or approvals move via durable file-pointer drops (`drp-*`) with host wakeup support (`coord-wake/1`).
 - **Loopback web cockpit (`manna serve`):** Local HTTP + Server-Sent Events console rendering every board on the machine, live wave progress, reconciliation actions, and real-time `coord` session health.
-
-[![Coordination console: kernel-verified agent sessions, path ownership, and active focus](assets/manna-serve-coord.png)](assets/manna-serve-coord.png)
 
 ---
 
