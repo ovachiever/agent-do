@@ -9,6 +9,16 @@ set -euo pipefail
 # ============================================================================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+if [[ -x "$REPO_ROOT/.venv/bin/python3" ]]; then
+    export PATH="$REPO_ROOT/.venv/bin:$PATH"
+fi
+for _sys_dir in /usr/sbin /sbin; do
+    if [[ -d "$_sys_dir" && ":$PATH:" != *":$_sys_dir:"* ]]; then
+        export PATH="$PATH:$_sys_dir"
+    fi
+done
+unset _sys_dir
 
 # Individual cases supply runtime identities explicitly. Clear outer agent
 # harness variables and detach from any outer host-bound runtime process tree
@@ -16,6 +26,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 unset CLAUDE_CODE_SESSION_ID CLAUDE_SESSION_ID CLAUDE_THREAD_ID CLAUDE_AGENT_ID CLAUDECODE
 unset CODEX_THREAD_ID CODEX_SESSION_ID CODEX_SANDBOX
 unset ANTIGRAVITY_CONVERSATION_ID AGY_SESSION_ID OPENCODE_SESSION_ID OPENCODE OPENCODE_CLIENT
+unset MANNA_SESSION_ID MANNA_SESSION_TOKEN AGENT_DO_COORD_SESSION
 
 if [[ "${MANNA_INTEGRATION_ORPHANED:-}" != "1" ]] && command -v python3 >/dev/null 2>&1; then
     exec python3 - "$0" "$@" <<'PY'
@@ -2305,14 +2316,14 @@ Manna: $M_ID"
     # the claim proof on the record; the lifecycle matches the claim to that
     # binding, never by respelling the label (mn-4e7229).
     MANNA_SESSION_ID="$WORKER_ID" MANNA_SESSION_TOKEN="$WORKER_TOKEN" AGENT_DO_COORD_SESSION="$WORKER_ID" AGENT_DO_COORD_ACTIVE_SECONDS=1 "$COORD" touch --json >/dev/null 2>&1
-    bound_label=$(AGENT_DO_COORD_SESSION="$LEAD_ID" "$COORD" peers --all --json 2>/dev/null | json_field '[(p.get("manna") or {}).get("session") for p in d["peers"] if p["agent_id"].startswith("session-sesmworker")][0]')
+    bound_label=$(MANNA_SESSION_ID="$LEAD_ID" MANNA_SESSION_TOKEN="$LEAD_TOKEN" AGENT_DO_COORD_SESSION="$LEAD_ID" "$COORD" peers --all --json 2>/dev/null | json_field '[(p.get("manna") or {}).get("session") for p in d["peers"] if p["agent_id"].startswith("session-sesmworker")][0]')
     if [[ "$bound_label" == "$WORKER_ID" ]]; then
         pass "the worker's coord record carries its bound Manna label"
     else
         fail "the worker's coord record carries its bound Manna label" "got: $bound_label"
     fi
     sleep 2
-    stale_status=$(AGENT_DO_COORD_SESSION="$LEAD_ID" AGENT_DO_COORD_IDLE_SECONDS=0 "$COORD" peers --all --json 2>/dev/null | json_field '[p["status"] for p in d["peers"] if p["agent_id"].startswith("session-sesmworker")][0]')
+    stale_status=$(MANNA_SESSION_ID="$LEAD_ID" MANNA_SESSION_TOKEN="$LEAD_TOKEN" AGENT_DO_COORD_SESSION="$LEAD_ID" AGENT_DO_COORD_IDLE_SECONDS=0 "$COORD" peers --all --json 2>/dev/null | json_field '[p["status"] for p in d["peers"] if p["agent_id"].startswith("session-sesmworker")][0]')
     if [[ "$stale_status" == "stale" ]]; then
         pass "coord classifies the live worker's aged lease as stale"
     else
@@ -2359,7 +2370,7 @@ Manna: $M_ID"
         "$MANNA" coordinator grant --session "$LEAD_ID" --proof "$LEAD_PROOF" --item "$S_ID" --reason "lead for stop item" >/dev/null 2>&1 </dev/null
     MANNA_SESSION_ID="$LEAD_ID" MANNA_SESSION_TOKEN="$LEAD_TOKEN" "$MANNA" managed require "$S_ID" --check integration >/dev/null 2>&1
     MANNA_SESSION_ID="$WORKER_ID" MANNA_SESSION_TOKEN="$WORKER_TOKEN" "$MANNA" claim "$S_ID" >/dev/null 2>&1
-    AGENT_DO_COORD_SESSION="$WORKER_ID" "$COORD" stop --note "lane ended" --json >/dev/null 2>&1
+    MANNA_SESSION_ID="$WORKER_ID" MANNA_SESSION_TOKEN="$WORKER_TOKEN" AGENT_DO_COORD_SESSION="$WORKER_ID" "$COORD" stop --note "lane ended" --json >/dev/null 2>&1
     output=$(MANNA_SESSION_ID="$LEAD_ID" MANNA_SESSION_TOKEN="$LEAD_TOKEN" "$MANNA" managed release "$S_ID" --reason "worker retired" 2>&1) || true
     check_yaml "$output" "basis: coord_dead" "a coord-verified stop releases without isolation"
     check_yaml "$output" "worker_liveness: stopped" "the release records the verified verdict"

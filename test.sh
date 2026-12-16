@@ -44,7 +44,12 @@ _test_py_dir="$(dirname "$PYTHON_BIN")"
 if [[ -d "$_test_py_dir" && "$_test_py_dir" != "." ]]; then
     export PATH="$_test_py_dir:$PATH"
 fi
-unset _test_py_dir
+for _sys_dir in /usr/sbin /sbin; do
+    if [[ -d "$_sys_dir" && ":$PATH:" != *":$_sys_dir:"* ]]; then
+        export PATH="$PATH:$_sys_dir"
+    fi
+done
+unset _test_py_dir _sys_dir
 
 AGENT_DO="$SCRIPT_DIR/agent-do"
 TEST_HOME="$(mktemp -d)"

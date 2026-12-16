@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -49,7 +50,8 @@ def git_bytes(path: Path, *args: str) -> bytes:
 def cwd_holders(path: Path) -> list[int]:
     """A positive cwd handle blocks. Absence does not establish owner consent."""
     if sys.platform == "darwin":
-        result = subprocess.run(["lsof", "-nP", "-a", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
+        lsof_bin = shutil.which("lsof") or "/usr/sbin/lsof"
+        result = subprocess.run([lsof_bin, "-nP", "-a", "-d", "cwd", "-Fpn"], capture_output=True, text=True)
         if result.returncode not in (0, 1) or result.stderr:
             raise WorktreeError("Cannot establish local cwd handles; inspect the lsof failure before relocation")
         found = []; pid = None

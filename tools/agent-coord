@@ -2646,7 +2646,15 @@ class CoordStore:
         if proof and proof == self._pin.get("proof"):
             self._pin["identity_health"] = health
             return
-        if held is None and self._pin_names is None:
+        if held is None and (
+            self._pin_names is None
+            or (
+                self.anchor.get("host_runtime") is None
+                and self._pin_names == "AGENT_DO_COORD_SESSION"
+                and bool(self.session)
+                and self.session == self._pin.get("session")
+            )
+        ):
             return
         if held is None:
             what = "has no record here"
