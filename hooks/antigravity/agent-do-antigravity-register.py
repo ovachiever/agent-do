@@ -92,13 +92,10 @@ CONTRACT = Path(__file__).resolve().parents[2] / "lib" / "launch-identity.json"
 
 # Events agent-do registers, in the two shapes the hooks schema defines: a
 # list of handlers for session and invocation events, and matcher groups for
-# tool events. PreToolUse is scoped to `run_command`, the one tool that starts
-# the shells agent-do commands run in, so no other tool call pays for the hook
-# before it runs. PostToolUse takes every tool: a finished tool call is the
-# activity coord's pulse is fed from, and an edit is
-# what the touch ledger records.
+# tool events. Both tool boundaries are registered so the hygiene ledger can
+# distinguish this session's edits from overlapping sibling commands.
 PLAIN_EVENTS = ("SessionStart", "PreInvocation", "Stop")
-TOOL_EVENTS = {"PreToolUse": "run_command", "PostToolUse": "*"}
+TOOL_EVENTS = {"PreToolUse": "*", "PostToolUse": "*"}
 
 # Where a hook can be loaded from, by the documentation bundled with the CLI
 # (`builtin/skills/agy-customizations/`: SKILL.md "Discovery Locations",

@@ -108,6 +108,53 @@ tools:
       - guard check
       interact:
       - guard install
+  hygiene:
+    description: Deterministic repository hygiene checks and enforcing Git guards
+    capabilities:
+    - detect source leaks, scratch-file sprawl, unsafe code patterns, broken documentation links, and public history identity findings
+    - check session-owned turn manifests without attributing unrelated dirty files to the caller
+    - report all findings and explicit reasoned waivers without truncation
+    - install idempotent pre-commit and pre-push guards that preserve existing hooks
+    commands:
+      init: 'init [--public|--private] [--org-token TOKEN] [--rig-token TOKEN] [--public-email EMAIL] [--write-repo] [--json]'
+      lint: 'lint [paths...] [--staged|--unpushed|--turn-manifest PATH] [--check-docs] [--rev-range RANGE] [--public|--private] [--json]'
+      audit: 'audit [--history] [--rev-range RANGE] [--max-commits N] [--check-docs] [--public|--private] [--json]'
+      guard: 'guard check|install|status|remove [--hook pre-commit|pre-push|all] [--stdin-file PATH] [--json]'
+    examples:
+    - intent: check changed repository files and documentation links
+      command: agent-hygiene lint --check-docs --json
+    - intent: audit all tracked and non-ignored untracked files for public release
+      command: agent-hygiene audit --public --json
+    - intent: install repository Git guards
+      command: agent-hygiene guard install
+    routing:
+      discover_keywords: [hygiene, repository, sprawl, leakage, scratch, guard, doc-rot]
+      prompt_patterns:
+      - '\b(hygiene|repo(?:sitory)? hygiene|source leaks?|scratch.files?)\b'
+      recommended_entrypoints:
+      - agent-do hygiene lint
+      - agent-do hygiene audit
+      - agent-do hygiene guard status
+      default_command: lint
+    dependencies: [python3, git]
+    concurrency: mixed
+    contracts:
+      interact:
+      - init
+      - guard install
+      - guard remove
+      snapshot:
+      - guard status
+      verify:
+      - lint
+      - audit
+      - guard check
+      attributes:
+        guard remove: [destructive]
+    bounds:
+      audit:
+        source: none
+        why: '--max-commits is an optional caller-selected history cap; no cap applies by default. All findings from selected commits are returned, with the checked_commits count.'
   brief:
     description: 'Estate briefing engine: joins GitHub PRs, the manna board, live coord sessions,
       and git into ranked threads, a delta since last look, one-tap suggestions carried as data,

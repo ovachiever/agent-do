@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Real Git and lint receipts for session ownership and runtime Stop parity."""
+
+from __future__ import annotations
+
+import importlib.util
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+import hygiene_turn_ledger as ledger
+import hook_runner
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+gate = load("hygiene_gate", "hooks/claude/agent-do-hygiene-stop-gate.py")
+agy = load("hygiene_agy", "hooks/antigravity/agent_do_antigravity_lifecycle.py")
+opencode = load("hygiene_opencode", "hooks/opencode/agent-do-opencode-hook.py")
+codex_start = load("hygiene_codex_start", "hooks/codex/agent-do-session-start.py")
+
+
+class HygieneHooks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="hygiene-hooks-")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.repo = self.base / "project"
+        self.repo.mkdir()
+        self.env = patch.dict(os.environ, {"AGENT_DO_HOME": str(self.base / "state"),
+                                         "AGENT_DO_HYGIENE": "1", "AGENT_DO_REPO": str(ROOT)})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.org")
+        self.git("config", "core.hooksPath", str(self.base / "empty-hooks"))
+        (self.repo / ".gitignore").write_text(".dev/\n")
+        (self.repo / "README.md").write_text("# Fixture\n\n[Source](source.py)\n")
+        (self.repo / "source.py").write_text("value = 1\n")
+        self.git("add", ".gitignore", "README.md", "source.py")
+        self.git("commit", "-qm", "fixture")
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", str(self.repo), *args], capture_output=True, check=True)
+
+    def payload(self, session="a", event="Stop", **extra):
+        return {"session_id": session, "cwd": str(self.repo), "hook_event_name": event, **extra}
+
+    def start(self, session="a"):
+        ledger.record(self.payload(session, "UserPromptSubmit", prompt="build"))
+
+    def tool(self, session, event, command):
+        ledger.record(self.payload(session, event, tool_name="Bash", tool_input={"command": command}))
+
+    def write(self, name="debug_tmp.py", session="a"):
+        body = self.payload(session, "PreToolUse", tool_name="Write", tool_input={"file_path": name})
+        ledger.record(body)
+        (self.repo / name).write_text("value = 2\n")
+        ledger.record({**body, "hook_event_name": "PostToolUse"})
+
+    def test_turn_created_scratch_blocks_then_move_to_ignored_directory_clears(self):
+        self.start()
+        command = "generate-fixture"
+        self.tool("a", "PreToolUse", command)
+        (self.repo / "debug_tmp.py").write_text("value = 2\n")
+        self.tool("a", "PostToolUse", command)
+        answer = gate.run(self.payload())
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("debug_tmp.py:1", answer["reason"])
+        (self.repo / ".dev").mkdir()
+        (self.repo / "debug_tmp.py").rename(self.repo / ".dev/debug_tmp.py")
+        self.assertEqual(gate.run(self.payload()), {})
+        self.assertIsNone(ledger.load_state(ledger.session_key(self.payload())))
+
+    def test_other_sessions_scratch_never_blocks_read_only_session(self):
+        self.start("a")
+        self.start("b")
+        self.tool("b", "PreToolUse", "cat README.md")
+        self.write(session="a")
+        self.tool("b", "PostToolUse", "cat README.md")
+        self.assertEqual(gate.run(self.payload("b")), {})
+        self.assertEqual(gate.run(self.payload("a"))["decision"], "block")
+
+    def test_preexisting_untracked_file_is_not_claimed_by_shell(self):
+        (self.repo / "debug_tmp.py").write_text("old\n")
+        self.start()
+        self.tool("a", "PreToolUse", "cat README.md")
+        self.tool("a", "PostToolUse", "cat README.md")
+        self.assertEqual(gate.run(self.payload()), {})
+
+    def test_read_tool_without_post_event_leaves_no_pending_mutation(self):
+        self.start("a")
+        self.start("b")
+        ledger.record(self.payload("b", "PreToolUse", tool_name="Read", tool_input={"file_path": "README.md"}))
+        self.tool("a", "PreToolUse", "generator")
+        (self.repo / "debug_tmp.py").write_text("value = 2\n")
+        self.tool("a", "PostToolUse", "generator")
+        self.assertEqual(gate.run(self.payload("a"))["decision"], "block")
+
+    def test_overlapping_unnamed_shell_output_is_not_attributed(self):
+        self.start("a")
+        self.start("b")
+        self.tool("a", "PreToolUse", "generator-a")
+        self.tool("b", "PreToolUse", "generator-b")
+        (self.repo / "debug_tmp.py").write_text("value = 2\n")
+        self.tool("a", "PostToolUse", "generator-a")
+        self.tool("b", "PostToolUse", "generator-b")
+        for session in ("a", "b"):
+            self.assertEqual(gate.run(self.payload(session)), {})
+
+    def test_overlapping_explicit_redirect_still_has_an_owner(self):
+        self.start("a")
+        self.start("b")
+        self.tool("a", "PreToolUse", "echo value > debug_tmp.py")
+        self.tool("b", "PreToolUse", "cat README.md")
+        (self.repo / "debug_tmp.py").write_text("value\n")
+        self.tool("a", "PostToolUse", "echo value > debug_tmp.py")
+        self.tool("b", "PostToolUse", "cat README.md")
+        self.assertEqual(gate.run(self.payload("b")), {})
+        self.assertEqual(gate.run(self.payload("a"))["decision"], "block")
+
+    def test_read_operand_changed_by_peer_is_not_owned(self):
+        self.start("a")
+        self.start("b")
+        self.tool("b", "PreToolUse", "cat source.py")
+        self.write("source.py", session="a")
+        self.tool("b", "PostToolUse", "cat source.py")
+        _, manifest = ledger.manifest(ledger.session_key(self.payload("b")))
+        self.assertFalse(any(manifest.values()))
+
+    def test_cursor_shell_event_names_share_one_tool_boundary(self):
+        self.start()
+        ledger.record(self.payload(event="preToolUse", tool_name="Shell", tool_input={"command": "generator"}))
+        (self.repo / "debug_tmp.py").write_text("value = 2\n")
+        ledger.record(self.payload(event="afterShellExecution", command="generator"))
+        self.assertEqual(gate.run(self.payload())["decision"], "block")
+
+    def test_cursor_file_event_consumes_its_named_pre_tool_snapshot(self):
+        self.start()
+        ledger.record(self.payload(event="preToolUse", tool_name="Edit", tool_input={"file_path": "source.py", "new_string": "value = 2"}))
+        (self.repo / "source.py").write_text("value = 2\n")
+        ledger.record(self.payload(event="afterFileEdit", file_path="source.py"))
+        state, manifest = ledger.manifest(ledger.session_key(self.payload()))
+        self.assertFalse(state["pending"])
+        self.assertIn("source.py", manifest["touched"])
+
+    def test_delete_committed_within_tool_still_checks_docs(self):
+        self.start()
+        self.tool("a", "PreToolUse", "remove-and-commit")
+        self.git("rm", "source.py")
+        self.git("commit", "-qm", "remove source")
+        self.tool("a", "PostToolUse", "remove-and-commit")
+        self.assertIn("README.md:3", gate.run(self.payload())["reason"])
+
+    def test_delete_and_rename_check_canonical_document_links(self):
+        for command in ("rm source.py", "mv source.py renamed.py"):
+            with self.subTest(command=command):
+                self.git("checkout", "--", "source.py")
+                self.start()
+                self.tool("a", "PreToolUse", command)
+                if command.startswith("rm"):
+                    (self.repo / "source.py").unlink()
+                else:
+                    (self.repo / "source.py").rename(self.repo / "renamed.py")
+                self.tool("a", "PostToolUse", command)
+                state, manifest = ledger.manifest(ledger.session_key(self.payload()))
+                self.assertIn("source.py", manifest["deleted_or_moved"])
+                answer = gate.run(self.payload())
+                self.assertEqual(answer["decision"], "block")
+                self.assertIn("README.md:3", answer["reason"])
+
+    def test_zero_progress_releases_and_next_prompt_starts_fresh(self):
+        self.start()
+        self.write()
+        first = gate.run(self.payload())
+        ledger.record(self.payload(event="UserPromptSubmit", prompt=first["reason"]))
+        second = gate.run(self.payload())
+        self.assertNotIn("decision", second)
+        self.assertIn("no reduction", second["systemMessage"])
+        self.start()
+        self.write()
+        self.assertEqual(gate.run(self.payload())["decision"], "block")
+
+    def test_decreasing_findings_block_only_twice(self):
+        self.start()
+        for name in ("debug_tmp.py", "debug_probe.py", "debug_check.py"):
+            self.write(name)
+        first = gate.run(self.payload())
+        self.assertIn("block 1/2", first["reason"])
+        (self.repo / "debug_tmp.py").unlink()
+        self.assertIn("block 2/2", gate.run(self.payload())["reason"])
+        (self.repo / "debug_probe.py").unlink()
+        self.assertIn("two-block limit", gate.run(self.payload())["systemMessage"])
+
+    def test_cli_failure_is_not_reported_clean(self):
+        self.start()
+        self.write()
+        with patch.object(gate, "lint", side_effect=ValueError("failed")):
+            self.assertIn("lint-error", gate.run(self.payload())["reason"])
+            self.assertIn("residual", gate.run(self.payload())["systemMessage"])
+
+    def test_fast_no_activity_and_opt_out(self):
+        start = time.perf_counter()
+        for _ in range(100):
+            self.assertEqual(gate.run(self.payload()), {})
+
+        self.assertLess((time.perf_counter() - start) / 100, 0.015)
+        self.start()
+        self.write()
+        with patch.dict(os.environ, {"AGENT_DO_HYGIENE": "0"}):
+            self.assertEqual(gate.run(self.payload()), {})
+
+    def test_clean_waiver_receipt_does_not_continue_turn(self):
+        self.start()
+        body = self.payload(event="PreToolUse", tool_name="Write", tool_input={"file_path": "source.py"})
+        ledger.record(body)
+        # Deliberately unsafe TLS configuration, explicitly attributed as a fixture.
+        (self.repo / "source.py").write_text(
+            "# hygiene-allow-file: tls-verification-disabled -- Deliberate scanner fixture.\n"
+            "requests.get(url, verify=False)\n")
+        ledger.record({**body, "hook_event_name": "PostToolUse"})
+        answer = gate.run(self.payload())
+        self.assertNotIn("decision", answer)
+        self.assertIn("waivers", answer["systemMessage"])
+        self.assertIsNone(ledger.load_state(ledger.session_key(body)))
+
+    def test_codex_session_start_installs_guard_only_in_git_without_opt_out(self):
+        for toplevel, enabled, expected in ((self.repo, "1", 1), (None, "1", 0), (self.repo, "0", 0)):
+            with patch.object(codex_start, "read_payload", return_value={"cwd": str(self.repo)}), \
+                 patch.object(codex_start, "resolve_agent_do", return_value=str(ROOT / "agent-do")), \
+                 patch.object(codex_start, "git_toplevel", return_value=toplevel), \
+                 patch.object(codex_start, "zpc_autoinit"), \
+                 patch.object(codex_start, "bootstrap", return_value=""), \
+                 patch.object(codex_start, "coord", return_value=""), \
+                 patch.object(codex_start, "frontend_context", return_value=""), \
+                 patch.object(codex_start, "run_capture") as run, \
+                 patch.dict(os.environ, {"AGENT_DO_HYGIENE": enabled}), contextlib.redirect_stdout(io.StringIO()):
+                codex_start.main()
+            self.assertEqual(run.call_count, expected)
+            if expected:
+                self.assertEqual(run.call_args.args[0][-3:], ["hygiene", "guard", "install"])
+
+    def test_no_identity_does_not_share_a_cwd_ledger(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(ledger.session_key({"cwd": str(self.repo)}))
+
+    def test_patch_and_namespaced_tools_record_both_move_paths(self):
+        self.start()
+        body = self.payload(event="PreToolUse", tool_name="functions.apply_patch",
+                            tool_input="*** Begin Patch\n*** Update File: source.py\n*** Move to: renamed.py\n*** End Patch")
+        ledger.record(body)
+        (self.repo / "source.py").rename(self.repo / "renamed.py")
+        ledger.record({**body, "hook_event_name": "PostToolUse"})
+        _, manifest = ledger.manifest(ledger.session_key(body))
+        self.assertIn("renamed.py", manifest["touched"])
+        self.assertIn("source.py", manifest["deleted_or_moved"])
+
+    def test_five_runtime_stop_payloads_reach_real_gate(self):
+        def only_hygiene(root, name, seconds, payload, cwd, env):
+            if name == "agent-do-hygiene-stop-gate.py":
+                return gate.run(payload)
+            return {}
+
+        for runtime in ("claude", "codex", "cursor", "agy", "opencode"):
+            with self.subTest(runtime=runtime):
+                self.start(runtime)
+                self.write(session=runtime)
+                if runtime in {"claude", "codex", "cursor"}:
+                    payload = self.payload(runtime, "stop" if runtime == "cursor" else "Stop")
+                    if runtime == "cursor":
+                        payload["conversation_id"] = payload.pop("session_id")
+                        payload["workspace_roots"] = [payload.pop("cwd")]
+                    answer = gate.run(payload)
+                    self.assertEqual(answer["decision"], "block")
+                    if runtime == "cursor":
+                        self.assertIn("followup_message", answer)
+                elif runtime == "agy":
+                    with patch.object(agy, "run_script", side_effect=only_hygiene):
+                        answer = agy.run(ROOT, "Stop", {"terminationReason": "NO_TOOL_CALL"}, runtime,
+                                         self.repo, dict(os.environ), None, {})
+                        self.assertEqual(answer["decision"], "continue")
+                        release = agy.run(ROOT, "Stop", {"terminationReason": "NO_TOOL_CALL", "continuationActive": True},
+                                          runtime, self.repo, dict(os.environ), None, {})
+                        self.assertNotEqual((release or {}).get("decision"), "continue")
+                else:
+                    with patch.object(hook_runner, "run_script", side_effect=only_hygiene), patch.object(opencode, "pulse"), patch.object(opencode, "child_env", return_value=dict(os.environ)):
+                        answer = opencode.handle("Stop", {"sessionID": runtime, "cwd": str(self.repo), "outcome": "succeeded"})
+                        self.assertIn("continue", answer)
+                (self.repo / "debug_tmp.py").unlink()
+
+    def test_codex_recorder_executes_canonical_ledger(self):
+        command = [sys.executable, str(ROOT / "hooks/codex/agent-do-touch-ledger.py")]
+        payload = self.payload("codex-hook", "UserPromptSubmit", prompt="build")
+        subprocess.run(command, input=json.dumps(payload), text=True, check=True)
+        (self.repo / "debug_tmp.py").write_text("value = 2\n")
+        payload.update(hook_event_name="PostToolUse", tool_name="functions.apply_patch",
+                       tool_input="*** Add File: debug_tmp.py\n+value = 2")
+        subprocess.run(command, input=json.dumps(payload), text=True, check=True)
+        self.assertIn("debug_tmp.py", gate.run(self.payload("codex-hook"))["reason"])
+
+    def test_runtime_adapters_record_shell_boundaries(self):
+        real_runner = hook_runner.run_script
+
+        def recorder_only(root, name, seconds, payload, cwd, env):
+            if name == "agent-do-touch-ledger.py":
+                return real_runner(root, name, seconds, payload, cwd, env)
+            return {}
+
+        for runtime in ("agy", "opencode"):
+            with self.subTest(runtime=runtime):
+                self.start(runtime)
+                if runtime == "agy":
+                    def call(event):
+                        return agy.run(ROOT, event, {"toolCall": {"name": "run_command", "args": {"CommandLine": "generator"}}},
+                                       runtime, self.repo, dict(os.environ), None, {})
+                    manager = patch.object(agy, "run_script", side_effect=recorder_only)
+                else:
+                    def call(event):
+                        return opencode.handle(event, {"sessionID": runtime, "cwd": str(self.repo), "tool": "shell", "input": {"command": "generator"}})
+                    manager = patch.object(hook_runner, "run_script", side_effect=recorder_only)
+                with manager, patch.object(opencode, "pulse"), patch.object(opencode, "child_env", return_value=dict(os.environ)):
+                    call("PreToolUse")
+                    (self.repo / "debug_tmp.py").write_text("value = 2\n")
+                    call("PostToolUse")
+                self.assertIn("debug_tmp.py", gate.run(self.payload(runtime))["reason"])
+                (self.repo / "debug_tmp.py").unlink()
+
+    def test_antigravity_continuation_prompt_does_not_reset_progress(self):
+        def shared(root, name, seconds, payload, cwd, env):
+            if name == "agent-do-touch-ledger.py":
+                ledger.record(payload)
+            if name == "agent-do-hygiene-stop-gate.py":
+                return gate.run(payload)
+            return {}
+
+        def call(event, **payload):
+            return agy.run(ROOT, event, payload, "a", self.repo, dict(os.environ), None, {})
+
+        with patch.object(agy, "run_script", side_effect=shared):
+            call("PreInvocation", lastUserInput="build", invocationNum=0)
+            self.write("debug_tmp.py")
+            self.write("debug_check.py")
+            self.assertIn("block 1/2", call("Stop", terminationReason="NO_TOOL_CALL")["reason"])
+            call("PreInvocation", lastUserInput="build", invocationNum=0)
+            (self.repo / "debug_tmp.py").unlink()
+            self.assertIn("block 2/2", call("Stop", terminationReason="NO_TOOL_CALL", continuationActive=True)["reason"])
+            call("PreInvocation", lastUserInput="build", invocationNum=0)
+            answer = call("Stop", terminationReason="NO_TOOL_CALL", continuationActive=True)
+            self.assertNotIn("decision", answer)
+            self.assertIn("two-block limit", json.dumps(answer))
+
+
+if __name__ == "__main__":
+    unittest.main()

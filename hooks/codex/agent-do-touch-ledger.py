@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Codex PostToolUse shim for the checked-in touch ledger.
+"""Codex prompt and tool-boundary adapter for the checked-in touch ledger.
 
 Runs hooks/claude/agent-do-touch-ledger.py with stdin pass-through, setting
 AGENT_DO_HOOK_RUNTIME=codex so the ledger's provenance label is stated, not
-guessed. Codex registers PostToolUse without a matcher, so this fires for
-every tool; the canonical hook records only edit tools and ignores the rest.
+guessed. Codex registers both tool boundaries without a matcher. The canonical hook
+records repository deltas for hygiene and explicit edits for the design gate.
 
 The repo location is resolved in priority order:
     1. AGENT_DO_REPO env var

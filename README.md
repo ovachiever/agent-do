@@ -8,13 +8,13 @@
     ·
     <a href="#companion-macos-workspace-holy-ghostty">macOS App: Holy Ghostty</a>
     ·
-    <a href="#all-103-bundled-tools-by-domain">103 Tools</a>
+    <a href="#all-104-bundled-tools-by-domain">104 Tools</a>
     ·
     <a href="#native-hooks-across-five-agent-runtimes">5 Runtimes</a>
   </p>
 </div>
 
-`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **103 production tools** (`973` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design and anti-slop prose gates.
+`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **104 production tools** (`977` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design and anti-slop prose gates.
 
 ---
 
@@ -63,7 +63,7 @@ agent-do find playwright
 
 | What breaks with raw coding agents | What `agent-do` replaces it with |
 | :--- | :--- |
-| **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **103 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
+| **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **104 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
 | **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live browser HUD that edits `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
@@ -137,9 +137,9 @@ agent-do design audit http://localhost:3000 --json
 
 Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapping each verb to five execution beats (**Connect -> Snapshot -> Interact -> Verify -> Save**) and seven behavioral attributes (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`, `own_state`).
 
-- **Quantified safety surface (`harness contracts surface --json`):** Across `103` tools and `973` declared commands, `550` verbs are read-only (safe for parallel fan-out), `570` perform writes, `62` are marked `destructive` (gated in natural-language mode unless authorized), `32` are `sensitive`, and `11` are `passthrough`.
+- **Quantified safety surface (`harness contracts surface --json`):** Across `104` tools and `977` declared commands, `554` verbs are read-only (safe for parallel fan-out), `573` perform writes, `63` are marked `destructive` (gated in natural-language mode unless authorized), `32` are `sensitive`, and `11` are `passthrough`.
 - **Four continuous CI gates (`./test.sh`):**
-  1. `harness contracts validate --strict`: Enforces 100% contract coverage (`103/103`, zero warnings), concurrency alignment (`16` `read`, `17` `write`, `70` `mixed`), and output-cap provenance (`bounds:`).
+  1. `harness contracts validate --strict`: Enforces 100% contract coverage (`104/104`, zero warnings), concurrency alignment (`16` `read`, `17` `write`, `71` `mixed`), and output-cap provenance (`bounds:`).
   2. `harness contracts drift`: Diffs every tool's declared commands against its live `--help` output so undocumented or unimplemented promises fail CI.
   3. `harness contracts audit`: Probes read-only verbs in an isolated sandbox to verify valid `--json` output and zero stray writes.
   4. `harness bounds drift`: Verifies that declared output and token limits match published model/API ceilings in `models.yaml`.
@@ -177,7 +177,7 @@ Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapp
 
 ---
 
-## All 103 Bundled Tools by Domain
+## All 104 Bundled Tools by Domain
 
 Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.md)**.
 
@@ -185,7 +185,7 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 | :--- | :--- |
 | **Multi-Agent Core & Governance** (`12`) | `manna`, `coord`, `zpc`, `context`, `brief`, `harness`, `models`, `spec`, `swarm`, `agent`, `sessions`, `learn` |
 | **Browser, Web & API Capture** (`4`) | `browse` (headless/headed Playwright + `@ref` snapshots + SSO login), `unbrowse` (traffic-to-skill capture), `api`, `auth` (encrypted SSO/TOTP/passkey/mailbox auth orchestrator) |
-| **Frontend Design & Prose Quality** (`3`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (345-rule prose/PDF/Office linter), `figma` |
+| **Design, Prose & Repository Quality** (`4`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (345-rule prose/PDF/Office linter), `hygiene` (source leaks, scratch files, code checks, documentation links, Git guards), `figma` |
 | **Git, GitHub, Reviews & CI** (`5`) | `git` (secret-scanned commits, worktrees, Managed Integration), `gh` (inbox, PRs, threads, checks, merge), `ci` (failure triage), `coderabbit`, `linear` |
 | **Cloud, Hosting, DNS & Observability** (`12`) | `cloudflare`, `vercel`, `render`, `supabase`, `gcp`, `cloud`, `docker`, `k8s`, `vm`, `namecheap`, `dns`, `ssh` |
 | **Monitoring, Logs & Incident Response** (`5`) | `sentry`, `betterstack`, `cronitor`, `logs`, `metrics` |
@@ -199,15 +199,22 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 
 ## Native Hooks Across Five Agent Runtimes
 
-`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and UI/prose `Stop` gates fire automatically without prompt reminders:
+`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and UI, prose, and repository hygiene `Stop` gates fire automatically without prompt reminders:
 
 | Runtime | Installed Hook Surface | Lifecycle Coverage |
 | :--- | :--- | :--- |
-| **Claude Code** | `16` hook scripts across `26` registrations in `~/.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd` |
-| **Codex** | `12` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (UI & prose ledgers), `Stop` (doorbell, design, prose gates + pulse) |
-| **Cursor** | `10` active hook registrations (`9` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design & prose gates) |
+| **Claude Code** | `17` hook scripts across `29` registrations in `~/.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd` |
+| **Codex** | `13` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (UI, prose, and hygiene ledgers), `Stop` (doorbell, design, prose, hygiene gates + pulse) |
+| **Cursor** | `14` active hook registrations (`10` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design, prose, and hygiene gates) |
 | **Antigravity CLI (`agy`)** | `1` kernel-bound adapter (`~/.gemini/config/hooks.json`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` (preserves root conversation identity across subagents) |
-| **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, UI/prose `PostToolUse` ledgers, `Stop` gates, retirement |
+| **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, UI, prose, and hygiene tool ledgers, `Stop` gates, retirement |
+
+The hygiene recorder snapshots Git at prompt entry and tool boundaries. At
+turn end, `hygiene lint --turn-manifest` checks only attributed files and checks
+documentation links after canonical document edits or file deletions. The gate
+blocks at most twice, requiring fewer findings before the second block.
+`AGENT_DO_HYGIENE=0` disables it. Bootstrap and SessionStart install idempotent
+Git guards that preserve existing hooks.
 
 Any shell-capable agent or CI runner can also call `agent-do` directly with zero hooks installed.
 
@@ -260,7 +267,7 @@ bash tools/agent-context/test/integration.sh   # Context FTS5 integration tests
 ## Documentation
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)**: Dispatcher routing flow, contract/bounds enforcement math, Manna state machine, and runtime adapters
-- **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 103 tools, command verbs, and safety classifications
+- **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 104 tools, command verbs, and safety classifications
 - **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: Hook wiring, coordination doorbell protocol, and turn-end `Stop` gates across all five runtimes
 - **[docs/LAUNCH-IDENTITY.md](docs/LAUNCH-IDENTITY.md)**: Host-anchored session identity and launcher environment-clearing contract
 - **[docs/ZPC-V2.md](docs/ZPC-V2.md)**: Sensor-tripwire memory design and offline curation workflow

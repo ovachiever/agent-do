@@ -105,7 +105,7 @@ class Adapter(Scratch):
              {"tool_name": "Bash", "tool_input": {"command": "ls -la"}}),
             ("PostToolUse", {"tool": "grep", "input": {"pattern": "x"}}, [], None, {}),
             ("Stop", {"outcome": "succeeded"}, names(hook_runner.STOP_HOOKS), "Stop", {"stop_hook_active": False}),
-            ("Stop", {"outcome": "succeeded", "stopHookActive": True}, names(hook_runner.STOP_HOOKS), "Stop", {"stop_hook_active": True}),
+            ("Stop", {"outcome": "succeeded", "stopHookActive": True}, ["agent-do-hygiene-stop-gate.py"], "Stop", {"stop_hook_active": True}),
             ("Stop", {"outcome": "failed"}, [], None, {}),
             ("SessionEnd", {}, names([hook_runner.SESSION_END_HOOK]), "SessionEnd", {}),
         ]
@@ -370,11 +370,30 @@ class PluginInNode(Scratch):
         self.assertEqual(stops, [("succeeded", False), ("succeeded", True), ("failed", False)])
         self.assertEqual(result["sent"][0], {"sessionID": "root", "text": "read coord", "description": "agent-do"})
 
-    def test_edits_are_recorded_before_the_turn_stops_and_failures_are_not(self) -> None:
+    def test_edits_and_partial_failures_are_recorded_before_stop(self) -> None:
         result = self.run_plugin("""
             await prompt("root", "x"); await tool("after", "root", { tool: "edit", status: "completed" }); await tool("after", "root", { status: "error" })
             await emit("session.execution.succeeded", "root"); await emit("session.deleted", "root"); await emit("session.deleted", "root")""")
-        self.assertEqual(result["events"], ["SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "SessionEnd"])
+        self.assertEqual(result["events"], ["SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUse", "Stop", "SessionEnd"])
+
+    def test_hygiene_continuations_have_a_two_block_ceiling(self) -> None:
+        result = self.run_plugin("""
+            await prompt("root", "build"); await step("root")
+            await emit("session.execution.succeeded", "root")
+            await step("root"); await emit("session.execution.succeeded", "root")
+            await step("root"); await emit("session.execution.succeeded", "root")
+            await step("root"); await emit("session.execution.succeeded", "root")""",
+            {"Stop": {"continue": "Hygiene gate (agent-do hygiene): findings", "hygieneContinuation": True}})
+        self.assertEqual(len(result["sent"]), 2)
+
+    def test_post_tool_queue_finishes_before_next_snapshot(self) -> None:
+        result = self.run_plugin("""
+            await prompt("root", "build")
+            await tool("after", "root", {tool: "edit", status: "completed"})
+            await tool("before", "root", {tool: "shell", input: {command: "pwd"}})
+            await emit("session.execution.succeeded", "root")""")
+        events = result["events"]
+        self.assertLess(events.index("PostToolUse"), events.index("PreToolUse"))
 
     def test_shell_environment(self) -> None:
         env = json.dumps({"CLAUDE_SESSION_ID": "leak", "MANNA_SESSION_ID": "half", "TMUX": "t", "TMUX_PANE": "%9", "KEEP": "1"})

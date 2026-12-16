@@ -18,7 +18,7 @@ commands. Per-verb truth lives in each tool's safety note, derived
 from its `contracts:` block: verbs touching only the snapshot and
 verify beats are read-only; connect, interact, and save verbs write.
 
-## Summary (103 tools)
+## Summary (104 tools)
 
 | Tool | Description | Concurrency | Commands |
 |------|-------------|-------------|----------|
@@ -66,6 +66,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
 | [homekit](#homekit) | HomeKit/smart home control | mixed | 3 |
+| [hygiene](#hygiene) | Deterministic repository hygiene checks and enforcing Git guards | mixed | 4 |
 | [ide](#ide) | Control VS Code/Cursor editor | read | 5 |
 | [image](#image) | Image processing | mixed | 3 |
 | [ios](#ios) | Control iOS Simulator | mixed | 10 |
@@ -2350,6 +2351,43 @@ agent-do homekit set 'Living Room' on
 
 - Read-only (snapshot/verify; safe to parallelize): `list`
 - Write (connect/interact/save): `scene`, `set`
+
+### hygiene
+
+Deterministic repository hygiene checks and enforcing Git guards
+
+Concurrency: `mixed`
+
+**Capabilities**
+
+- detect source leaks, scratch-file sprawl, unsafe code patterns, broken documentation links, and public history identity findings
+- check session-owned turn manifests without attributing unrelated dirty files to the caller
+- report all findings and explicit reasoned waivers without truncation
+- install idempotent pre-commit and pre-push guards that preserve existing hooks
+
+**Commands**
+
+- `init`: init [--public|--private] [--org-token TOKEN] [--rig-token TOKEN] [--public-email EMAIL] [--write-repo] [--json]
+- `lint`: lint [paths...] [--staged|--unpushed|--turn-manifest PATH] [--check-docs] [--rev-range RANGE] [--public|--private] [--json]
+- `audit`: audit [--history] [--rev-range RANGE] [--max-commits N] [--check-docs] [--public|--private] [--json]
+- `guard`: guard check|install|status|remove [--hook pre-commit|pre-push|all] [--stdin-file PATH] [--json]
+
+**Examples**
+
+```bash
+# check changed repository files and documentation links
+agent-do hygiene lint --check-docs --json
+# audit all tracked and non-ignored untracked files for public release
+agent-do hygiene audit --public --json
+# install repository Git guards
+agent-do hygiene guard install
+```
+
+**Safety (from contracts)**
+
+- Read-only (snapshot/verify; safe to parallelize): `audit`, `guard check`, `guard status`, `lint`
+- Write (connect/interact/save): `guard install`, `guard remove`, `init`
+- destructive (irreversible data loss; confirm before auto-running): `guard remove`
 
 ### ide
 

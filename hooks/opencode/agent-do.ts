@@ -20,7 +20,7 @@ const CONTRACT = "agent-do-opencode/1"
 // process table and tmux, each bounded at two seconds by the adapter.
 const CONTRACT_BUDGET_MS = 10_000
 
-type Reply = { context?: string; deny?: string; continue?: string }
+type Reply = { context?: string; deny?: string; continue?: string; hygieneContinuation?: boolean }
 type Contract = {
   contract: string
   clear: string[]
@@ -41,6 +41,7 @@ type Root = {
   open: boolean
   // This turn runs because a Stop hook asked for it.
   continued: boolean
+  hygieneContinues: number
   // Hook calls for one session run one after another, off OpenCode's path
   // until the next model step waits for them.
   tail: Promise<void>
@@ -118,6 +119,7 @@ export default Plugin.define({
         turn: [],
         open: false,
         continued: false,
+        hygieneContinues: 0,
         tail: Promise.resolve(),
       }
       roots.set(id, root)
@@ -141,13 +143,17 @@ export default Plugin.define({
       root.open = false
       const stopHookActive = root.continued
       queue(root, async () => {
-        const reason = (await ask(root, "Stop", { outcome, stopHookActive })).continue
-        if (!reason || stopHookActive) return
+        const reply = await ask(root, "Stop", { outcome, stopHookActive })
+        if (reply.context) root.turn.push(reply.context)
+        const reason = reply.continue
+        const hygiene = reply.hygieneContinuation === true
+        if (!reason || (hygiene ? root.hygieneContinues >= 2 : stopHookActive)) return
         if (root.open) {
           root.turn.push(reason) // a new turn is already running and will read it
           return
         }
         root.continued = true
+        if (hygiene) root.hygieneContinues += 1
         await ctx.session.synthetic({ sessionID: root.id, text: reason, description: "agent-do" })
       })
     }
@@ -157,7 +163,12 @@ export default Plugin.define({
       if (!root) return
       start(root)
       root.open = true
-      root.continued = false
+      const prompt = event.prompt?.text ?? ""
+      const hygieneFollowup = root.continued && prompt.startsWith("Hygiene gate (agent-do hygiene)")
+      if (!hygieneFollowup) {
+        root.continued = false
+        root.hygieneContinues = 0
+      }
       root.turn = []
       queue(root, async () => {
         const { context } = await ask(root, "UserPromptSubmit", { prompt: event.prompt?.text ?? "" })
@@ -180,6 +191,7 @@ export default Plugin.define({
     await ctx.tool.hook("execute.before", async (event: any) => {
       const root = await rootOf(event.sessionID)
       if (!root) return
+      await root.tail
       const { deny, context } = await ask(root, "PreToolUse", { tool: event.tool, input: event.input })
       if (deny) throw new Error(deny)
       if (context) root.turn.push(context)
@@ -187,7 +199,7 @@ export default Plugin.define({
 
     await ctx.tool.hook("execute.after", async (event: any) => {
       const root = await rootOf(event.sessionID)
-      if (!root || event.status === "error") return
+      if (!root) return
       queue(root, async () => {
         const { context } = await ask(root, "PostToolUse", { tool: event.tool, input: event.input })
         if (context) root.turn.push(context)
