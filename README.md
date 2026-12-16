@@ -42,13 +42,15 @@ agent-do manna dispatch --ready
 agent-do coord peers --active-only
 agent-do manna serve --open
 
-# Live-editing frontend design system and rendered 3-viewport UI audit
+# Live-editing frontend design system (Cmd+K Ask Page + element HUD) and 3-viewport UI audit
 agent-do design init --explore 3
 agent-do design canvas http://localhost:3000 --watch
 agent-do design audit http://localhost:3000 --json
 
-# Offline anti-slop prose linter across Markdown, HTML, PDF, Word, and PowerPoint
+# Offline anti-slop prose linter (PDF/Office/Markdown, whole-manuscript --pool) & repo hygiene
 agent-do deai lint quarterly-briefing.pdf --register auto
+agent-do deai lint chapters/*.md --register essay --pool
+agent-do hygiene audit --public
 
 # Tool discovery (deterministic or natural-language)
 agent-do suggest "check DKIM and SPF records for our mail domain"
@@ -57,15 +59,15 @@ agent-do find playwright
 
 ---
 
-## Why Teams Run `agent-do`
+## Why My Team runs `agent-do`
 
 | What breaks with raw coding agents | What `agent-do` replaces it with |
 | :--- | :--- |
 | **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **104 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
-| **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live browser HUD that edits `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
-| **AI filler in docs & repo mess:** Agents ship em-dash chains and buzzwords in docs/PDFs, or leave behind scratch files, broken doc links, and hardcoded local paths. | **Turn-end prose & repository hygiene gates (`deai` + `hygiene`):** `352` prose rules across `.md`/`.pdf`/`.docx`/`.pptx` plus sub-100ms leak, scratch-sprawl, code-safety, doc-link, and Git `pre-commit`/`pre-push` guards. |
+| **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live `Ask Page` (`Cmd+K`) browser chat with viewport screenshot eyes + Opus 5.5 / Gemini 4 Neon hands editing `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
+| **AI filler in docs & repo mess:** Agents ship em-dash chains and buzzwords in docs/PDFs, or leave behind scratch files, broken doc links, and hardcoded local paths. | **Turn-end prose & repository hygiene gates (`deai` + `hygiene`):** `352` human-calibrated prose rules (with `--pool` manuscript pooling and 3-sentence rewrite context) across `.md`/`.pdf`/`.docx`/`.pptx`, plus sub-100ms leak, scratch-sprawl, code-safety, doc-link, and Git `pre-commit`/`pre-push` guards. |
 | **Context bloat from memory dumps:** Injecting thousands of tokens of old lessons at session start wastes context and gets ignored mid-turn. | **Zero-dump sensor tripwires (`zpc`):** Zero bytes injected at startup; leased, code-anchored warnings fire right before a matching command, file path, or prompt. |
 
 ---
@@ -116,9 +118,19 @@ agent-do design audit http://localhost:3000 --json
 
 `agent-do deai` and `agent-do hygiene` keep both outward writing and repository state clean before a turn ends or a commit pushes:
 
-- **Prose registers (`deai --register auto`):** Selects the policy for each file. Repository docs use `default`; deliverables use `briefing`; long-form writing uses `all`. The catalog has `352` rules across `5` packs.
-- **Context and shared allowances:** Each finding includes an anchor and a 3-sentence context window. Rewrite whole sentences and keep only the strongest nouns. Use `--pool` to measure rates across files within each register. Stop enables pooling for turns with multiple documents and reports the total cuts needed across each pool.
-- **PDF & Office extraction (`deai`):** Reads text and Office files with the Python standard library, and PDFs through `pdftotext`. Findings identify the page or paragraph. Attributed quotations can be masked; reasoned waivers remain visible in the results.
+```bash
+# Lint exported deliverables or pool statistical rate budgets across a multi-chapter manuscript
+agent-do deai lint quarterly-briefing.pdf --register auto
+agent-do deai lint chapters/*.md --register essay --pool
+
+# Audit a repository against public release rules and install chain-safe Git pre-commit/pre-push guards
+agent-do hygiene audit --public
+agent-do hygiene guard install
+```
+
+- **Context-aware prose registers & anti-evasion ceilings (`deai`):** `--register auto` routes repository documentation to `default` (keeping technical vocabulary legal), exported memos and slide decks to `briefing`, and long-form writing to `all` (`352` rules across `5` packs). Rate ceilings calibrated against a 96,697-word human reference corpus catch both classic AI cliches and lazy rewrite workarounds (such as padding 3-item lists to 4 items, substituting filler connectors like *"as well as"* or *"alongside"*, or stacking 45+-word comma chains).
+- **3-sentence rewrite windows & `--pool` manuscript budgets (`deai`):** Every finding includes an exact location anchor plus a 3-sentence context window instructing the agent to rebuild whole sentences cleanly rather than patching single words in place. Passing `--pool` (enabled automatically at `Stop` whenever a turn touches two or more prose documents) pools word denominators and rate counts across all chapters in a register while reporting exact `file:line` locations.
+- **Zero-pip PDF & Office extraction (`deai`):** Reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` via `pdftotext`, identifying exact pages, slides, or paragraphs. Attributed `deai-quote` blocks are masked, and reasoned `deai-allow` / `deai-allow-doc` waivers remain visible in every output receipt.
 - **Deterministic repository hygiene (`hygiene`):** Zero-dependency checks (`init`, `lint`, `audit`, `guard`) across five objective categories: credential/machine-path/public-identity `leakage` (`private` vs. `public` posture aware), scratch and root-clutter `sprawl` (`.dev/` stays open as the local scratch sandbox), unsafe inline shell-to-code interpolation and stub `code_slop`, broken relative Markdown `doc_rot` (triggered automatically when files are moved or deleted), and unpushed commit `history`.
 - **5-runtime `Stop` gates & enforcing Git guards:** Session-isolated turn ledgers (`lib/prose_turn_ledger.py` and `lib/hygiene_turn_ledger.py`) check only files attributed to the active session so concurrent workers never block each other, while `bootstrap` and `SessionStart` install chain-safe Git `pre-commit` and `pre-push` guards.
 
@@ -209,12 +221,7 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 | **Antigravity CLI (`agy`)** | `1` kernel-bound adapter (`~/.gemini/config/hooks.json`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` (preserves root conversation identity across subagents) |
 | **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, quality tool ledgers, `Stop` gates, retirement |
 
-The hygiene recorder snapshots Git at prompt entry and tool boundaries. At
-turn end, `hygiene lint --turn-manifest` checks only attributed files and checks
-documentation links after canonical document edits or file deletions. The gate
-blocks at most twice, requiring fewer findings before the second block.
-`AGENT_DO_HYGIENE=0` disables it. Bootstrap and SessionStart install idempotent
-Git guards that preserve existing hooks.
+All three turn-end quality gates (`design`, `deai`, and `hygiene`) run against `fcntl.flock`-synchronized, session-attributed turn ledgers (`lib/touch_ledger.py`, `lib/prose_turn_ledger.py`, and `lib/hygiene_turn_ledger.py`): each agent is held responsible only for files it modified during its own turn (automatically re-checking documentation links when canonical docs or referenced files move), and bounded retry caps release cleanly if a count stagnates so parallel workers never deadlock. `bootstrap` and `SessionStart` also install idempotent Git `pre-commit` and `pre-push` guards that chain any existing repository hooks.
 
 Any shell-capable agent or CI runner can also call `agent-do` directly with zero hooks installed.
 
