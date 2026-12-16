@@ -24,8 +24,9 @@ The merge is idempotent and additive: it backs the file up to
 `settings.json.bak.<epoch>` before writing, adds only registrations that are
 missing, leaves your own hooks and every other settings key untouched, and
 makes no write at all on a second run. `--uninstall` removes the entries the
-installer added in `~/.claude/settings.json`, `~/.codex/hooks.json`, and
-`~/.gemini/config/hooks.json` (`~/.cursor/hooks.json` remains manual). A piped
+installer added in `~/.claude/settings.json`, `~/.codex/hooks.json`,
+`~/.gemini/config/hooks.json`, and OpenCode's `plugins/agent-do.ts`
+(`~/.cursor/hooks.json` remains manual). A piped
 or non-interactive run never modifies hook configuration files unless
 `--register-hooks` says so.
 
@@ -36,7 +37,7 @@ agent-do              # Main entry point (bash)
 bin/                  # Core routing, discovery, bootstrap, and doc-gen scripts
 lib/                  # Shared libraries (Python, bash, Node.js)
 tools/agent-*         # 103 tools (standalone scripts or directory-based)
-hooks/                # Claude Code, Codex, Cursor, and Antigravity CLI hooks
+hooks/                # Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x hooks
 models.yaml           # Internal capability-aware model roles and limits
 registry.yaml         # Master tool catalog with contracts and bounds
 test.sh               # Full validation and contract-gate runner

@@ -3,7 +3,7 @@
 agent-do works with any coding agent that can execute shell commands. Two integration depths exist:
 
 1. **Instructions only**: document the CLI in the harness's instruction file (CLAUDE.md, .cursorrules, AGENTS.md). No hooks, no state; the agent simply knows the tools exist.
-2. **The ambient loop**: install the shipped Claude Code, Codex, Cursor, and Antigravity CLI hooks. Sessions then start with the project's work board and drift report injected (with zero bulk ZPC memory dumped at startup), prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, mid-session ZPC sensor tripwires fire before matching actions, UI edits are tracked and verified against `DESIGN.md`, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
+2. **The ambient loop**: install the shipped Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x hooks. Sessions then start with the project's work board and drift report injected (with zero bulk ZPC memory dumped at startup), prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, mid-session ZPC sensor tripwires fire before matching actions, UI edits and written documents are tracked and verified against `DESIGN.md` and `deai`, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
 
 Everything below is presence-gated: repos without a `.manna/` board or a coord board see none of the board machinery, and the hooks degrade to the plain tooling reminder.
 
@@ -245,7 +245,7 @@ documents. Existing installations need the new wrappers and registrations;
 adding source code alone does not activate a hook.
 
 **Turn watermark.** On prompt entry (`UserPromptSubmit`, Cursor
-`beforeSubmitPrompt`, Antigravity `PreInvocation`) the lint hook records the
+`beforeSubmitPrompt`, Antigravity `PreInvocation`, OpenCode `chat.message`) the lint hook records the
 turn's start time and a bounded snapshot of the modification time and size of
 every document already in the working directory, then exits silently. Documents
 are files ending in `.md`, `.markdown`, `.txt`, `.rst`, `.pdf`, `.docx`,

@@ -9,7 +9,7 @@ agent-do is a universal automation layer for AI coding agents. One bash dispatch
 3. **Natural language mode**: LLM-routed intent resolution for humans, with cached route memory
 4. **Credential resolution**: secure-store and env-var loading driven by registry metadata
 5. **Internal model roles**: capability-driven model selection for agent-do's own LLM calls
-6. **Discovery, nudges, and hooks**: task suggestions, project-scoped ranking, and an ambient Claude Code, Codex, Cursor, and Antigravity CLI hook loop
+6. **Discovery, nudges, and hooks**: task suggestions, project-scoped ranking, and an ambient Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x hook loop
 
 ## Routing Flow
 
@@ -141,6 +141,7 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── git_worktree_relocate.py # Safe worktree relocation helpers
 │   ├── worktree_bindings.py # Primary-checkout board and ZPC binding resolution
 │   ├── hook_identity.py    # Runtime session identity extraction for hooks
+│   ├── hook_runner.py      # Shared hook execution engine for Antigravity and OpenCode adapters
 │   ├── launch-identity.json # Launcher environment-clearing and identity contract
 │   ├── ci_triage.py        # Deterministic CI failure classification and secret scrubbing
 │   ├── notify.py           # Notification delivery, templates, cooldowns, and history
@@ -162,9 +163,10 @@ agent-do                    # Main entry (bash): mode selection + tool dispatch
 │   ├── claude/             # Canonical Claude Code hooks (16 scripts, 26 registrations)
 │   ├── codex/              # Codex hook adapters and registration template (12 hooks)
 │   ├── cursor/             # Cursor protocol adapters and wrappers (10 active hooks)
-│   └── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
+│   ├── antigravity/        # Antigravity CLI lifecycle adapter (1 hook, 5 events)
+│   └── opencode/           # OpenCode 2.x plugin and lifecycle adapter
 ├── tools/agent-*           # 103 tools (standalone scripts + directory-based tools)
-├── models.yaml             # 7 internal model roles across 4 providers + published limits
+├── models.yaml             # 8 internal model roles across 4 providers + published limits
 ├── registry.yaml           # Master tool catalog with contracts and bounds
 └── test.sh                 # Test suite (gate inventory below)
 ```

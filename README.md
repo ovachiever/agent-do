@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/agent-do-logo.png" alt="agent-do" width="360"></p>
 
-`agent-do` is a command-line runtime and tool suite for fleets of AI coding agents. It puts 103 tools behind one dispatcher, `agent-do <tool> <command>`, alongside the coordination primitives multi-agent engineering requires: a work board with cryptographically authenticated claims (`manna`), an OS-verified session and file-ownership broker (`coord`), a sensor-driven project knowledge store (`zpc`), a curated external documentation index (`context`), and lifecycle hooks for four agent runtimes. Install it once on a workstation or build host, and every agent session operates through the same shell contract.
+`agent-do` is a command-line runtime and tool suite for fleets of AI coding agents. It puts 103 tools behind one dispatcher, `agent-do <tool> <command>`, alongside the coordination primitives multi-agent engineering requires: a work board with cryptographically authenticated claims (`manna`), an OS-verified session and file-ownership broker (`coord`), a sensor-driven project knowledge store (`zpc`), a curated external documentation index (`context`), and lifecycle hooks for five agent runtimes. Install it once on a workstation or build host, and every agent session operates through the same shell contract.
 
 ## Why it exists
 
@@ -16,7 +16,7 @@ Second, the moment an agent reaches outside local files (to inspect a web applic
 agent-do <tool> <command> [args...]
 ```
 
-Behind that entrypoint sit **103 tools** and **973 declared commands**, backed by machine-readable safety contracts, OS-keychain credential injection, liveness-verified coordination, and hooks for **Claude Code**, **Codex**, **Cursor**, and **Antigravity CLI**.
+Behind that entrypoint sit **103 tools** and **973 declared commands**, backed by machine-readable safety contracts, OS-keychain credential injection, liveness-verified coordination, and hooks for **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, and **OpenCode 2.x**.
 
 ## The tools on the bench
 
@@ -48,7 +48,7 @@ Verification is built into tool workflows rather than left to caller discipline.
 Frontend engineering uses the same closed-loop verification through `agent-do design`, a stateless four-verb invariant engine (`init`, `asset`, `canvas`, `audit`) anchored on a root `DESIGN.md` specification:
 - `design init` compiles and lints perceptual OKLCH tokens, typography scales, and WCAG contrast rules into CSS custom properties and Tailwind `@theme` blocks, or deals mode-aware orthogonal design archetypes across live `/proto-1..3` routes using monorepo and route-topology context (`--mode`, `--brief`; `--lock` prunes losing prototype routes once a direction is chosen).
 - `design asset` generates token-bound layered SVGs, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY photography.
-- `design canvas` mounts a Shadow-DOM live canvas HUD over Chrome DevTools Protocol with React 18/19 V3 SourceMap resolution and token-snapped CSS drags; with `--watch` it live-edits the resolved source file from each note, token tweak, or reorder (atomic writes for Fast Refresh, HUD undo, `--passive` to only log).
+- `design canvas` mounts a Shadow-DOM live canvas HUD over Chrome DevTools Protocol (defaulting to `Interact` passthrough so forms and navigation work natively) with React 18/19 V3 SourceMap resolution, Next.js frame filtering, context-aware token controls, and intentional `Alt+Drag` / `Alt+Click` gestures; with `--watch` it live-edits the resolved source file from each surgical note, token tweak, or sibling reorder via the `code` model role (atomic writes for Next.js and Vite Fast Refresh, in-browser `Undo`, or `--passive` for log-only capture).
 - `design audit` runs sub-100ms offline AST template-cliche checks (`--fast`) or 63 rendered DOM line-box physics, quality, and template-cliche checks across 375/768/1440 viewports joined with per-route parallel spatial vision critique, writing turn receipts verified by runtime Stop gates.
 
 Written prose gets the same treatment through `agent-do deai`, an offline linter with measured ceilings. `--register auto` routes each file to a pack: code-repository docs to `default` (technical terms stay legal), PDFs, Office files, memos, and standalone notes to `briefing` (literal nouns stay legal, corporate filler does not), and essays, drafts, and readings to `all`. It reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` through `pdftotext`, anchors each finding to a page, slide, or paragraph, and states how many cuts a statistical finding needs to pass. Attributed quotes are masked, and every waiver must carry a visible reason. A per-session turn watermark lets the prose Stop gate check exactly the documents a turn wrote, including ones a shell command or generator script produced.
@@ -88,14 +88,15 @@ Presence is verified against the operating system kernel (`kill -0` plus exact p
 - **ZPC v2 zero-startup-dump architecture:** Sessions start with zero bytes of bulk memory dumped into context, and turn-end hooks never nag workers to write diary entries. Instead, `zpc` operates on **leased, code-anchored sensor tripwires** (`--when prompt:...|command:...|path:...`). Right before a matching prompt, shell command, or file edit, `zpc` verifies that the tripwire's lease is active and its `code_anchor` still matches disk, then injects only that targeted warning. Architectural verdicts are recorded as `positions` carrying an explicit falsifier (`retract` appends evidence-backed tombstones, and evidence-free flips are refused and routed to a clean-context `zpc counsel` pass). An offline daily curator mines recurring cross-session friction as operator-reviewed proposals.
 - **External reference library (`context`):** Fetches, caches, version-checks, and indexes external docs (`llms.txt`, HTML sites, Markdown URLs, GitHub repositories) into a local SQLite FTS5 store with trust-tier ranking and token-budgeted retrieval (`context retrieve` / `context budget`).
 
-## Lifecycle hooks across four runtimes
+## Lifecycle hooks across five runtimes
 
-`install.sh` ships native hook integrations for **four** agent harnesses so tool routing, identity binding, coordination, tripwires, and UI quality gates run automatically without prompt reminders:
+`install.sh` ships native hook integrations for **five** agent harnesses so tool routing, identity binding, coordination, tripwires, and UI/prose quality gates run automatically without prompt reminders:
 
 - **Claude Code:** **16** hook scripts across **26** event registrations (`SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd`).
 - **Codex:** **12** hook wrappers wired into `~/.codex/hooks.json` covering session start, prompt routing, timestamping, coordination doorbells, `PreToolUse` command checks, ZPC sensor triggers, UI touch-ledger tracking, design checks, design Stop gating, prose linting, the prose Stop gate, and pulse telemetry.
 - **Cursor:** **10** active hook registrations (`9` installed files in `~/.cursor/hooks/`: `3` self-contained protocol adapters, `cursor_compat.py`, and `5` wrappers for the UI touch ledger, design check, design Stop gate, prose lint, and prose Stop gate).
 - **Antigravity CLI (`agy`):** **1** lifecycle hook wrapper (`agent-do-antigravity-hook.py`) registered across **5** events (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), binding the signed `agy` process to its root conversation while preserving parent identity across subagent calls.
+- **OpenCode 2.x:** **1** TypeScript plugin (`agent-do.ts`) paired with `agent-do-opencode-hook.py` and the shared `lib/hook_runner.py` engine, executing session start, prompt routing, environment sanitization, `PreToolUse`, UI/prose `PostToolUse` ledgers, `Stop` gates, and session retirement across OpenCode 2.0+ sessions.
 
 Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` guards raw command equivalents and quantity literals; and `Stop` gates (`coord-doorbell`, `design-stop-gate` backed by the per-session `touch_ledger`, and `prose-stop-gate` backed by the per-session prose turn ledger) hold turn completion only when an agent has unacknowledged action drops, unaudited UI edits in a `DESIGN.md` project, or documents from this turn that still carry `deai` findings. The prose gate releases after at most two blocks, and repeats a block only while hits keep falling. Any shell-capable agent can also invoke `agent-do` directly without hooks.
 
@@ -119,7 +120,7 @@ Requirements:
 - **Node.js 18+** (builds `agent-browse` / `agent-unbrowse` and installs Playwright headless Chromium)
 - **Rust stable toolchain** (builds the native `manna-core` binary)
 
-Interactive `./install.sh` prompts before building optional runtimes or merging hook registrations into `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json` (and prints the merge snippet for `~/.cursor/hooks.json`). Run `./test.sh` to execute the full validation suite, including contract validation, `--help` drift checks, bounds provenance, Rust unit/integration suites, and Python tool tests.
+Interactive `./install.sh` prompts before building optional runtimes or merging hook registrations into `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`, and OpenCode's `plugins/agent-do.ts` (and prints the merge snippet for `~/.cursor/hooks.json`). Run `./test.sh` to execute the full validation suite, including contract validation, `--help` drift checks, bounds provenance, Rust unit/integration suites, and Python tool tests.
 
 ## Internal model routing (`models`)
 
