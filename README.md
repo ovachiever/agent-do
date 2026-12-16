@@ -59,7 +59,7 @@ agent-do find playwright
 
 ---
 
-## Why My Team runs `agent-do`
+## Why My Teams Run `agent-do`
 
 | What breaks with raw coding agents | What `agent-do` replaces it with |
 | :--- | :--- |
