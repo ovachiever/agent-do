@@ -78,6 +78,7 @@ Inflection families included (delve/delves/delved/delving).
 | pivotal*, robust*, leverage*, nuanced, seamless*, holistic*, paradigm*, foundational, load-bearing, structural(-as-praise), deep dive, unpack, at its core | [MEASURED] house ban 2026-08-31; robust/leverage also J&W ChatGPT favorites |
 | myriad, plethora, nestled, transformative, unwavering, indelible | [MEASURED] WP AI vocabulary / puffery |
 | dogfood / dogfooded / dogfooding (including hyphenated forms) | House/editorial ban on insider product-testing jargon across all registers. Say "test on our own work", "use in production", or "verify against the repository", as appropriate. Literal two-word "dog food" is allowed. |
+| clean-sheet (and "on/from/with a clean sheet") | House/editorial ban on consultant/aerospace compound jargon across all registers ([COMPUTED] 0 in 96,697 human words vs 28.8/10k in AI executive prose). Say "from scratch", "from the ground up", "new design", or "fresh start". Literal physical uses ("a clean sheet of paper", "clean sheets" on a bed) are allowed. |
 | a/the testament to; stands as a | [MEASURED] Pangram AI phrase; WP puffery |
 | plays a crucial/vital/key/pivotal/significant role | [MEASURED] WP puffery |
 | in today's ... world/landscape/era; fast-paced; rapidly evolving; ever-evolving | [MEASURED] Pangram AI phrase; WP buzzspeak |

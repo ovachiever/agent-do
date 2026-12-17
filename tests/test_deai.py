@@ -39,7 +39,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [262, 70, 20])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [263, 70, 20])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -100,6 +100,35 @@ class DeaiTests(unittest.TestCase):
                 self.assertEqual(waiver["reason"], reason)
                 self.assertEqual(waiver["scope"], "line")
                 self.assertEqual(waiver["waived_occurrences"], 1)
+
+    def test_clean_sheet_forms_flag_in_every_register(self):
+        flagged = (
+            "We built a clean-sheet replacement.",
+            "Clean-Sheet Systems Architect",
+            "He redrew the problem on a clean sheet.",
+            "Starting from a clean sheet changed the layout.",
+            "Begin with a clean sheet before coding.",
+        )
+        for register in deai.REGISTERS:
+            for text in flagged:
+                with self.subTest(register=register, text=text):
+                    result = self.lint(text, register)
+                    self.assertFalse(result["clean"])
+                    self.assertEqual({f["rule"] for f in result["findings"]}, {"clean-sheet"})
+                    self.assertEqual(result["findings"][0]["tier"], 1)
+
+    def test_clean_sheet_literal_physical_uses_pass_cleanly(self):
+        allowed = (
+            "She took a clean sheet of paper from the drawer.",
+            "Start on a clean sheet of graph paper.",
+            "He pulled a clean sheet over the mattress and folded clean sheets.",
+        )
+        for register in deai.REGISTERS:
+            for text in allowed:
+                with self.subTest(register=register, text=text):
+                    result = self.lint(text, register)
+                    self.assertTrue(result["clean"])
+                    self.assertEqual(result["findings"], [])
 
     def test_recent_tells_keep_their_own_resolution_floor(self):
         cases = {"tour-guide": "Let me explain the result.",
