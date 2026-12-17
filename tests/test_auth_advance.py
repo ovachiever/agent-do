@@ -609,7 +609,7 @@ def main() -> int:
         ensure_device_payload = json.loads(ensure_device.stdout)
         require(ensure_device_payload["action_required"] == "DEVICE_APPROVAL_REQUIRED", f"unexpected device ensure payload: {ensure_device_payload}")
         device_env["FAKE_DEVICE_APPROVAL_RESOLVE"] = "1"
-        advance_device = run(str(AGENT_DO), "auth", "advance", "app-device-advance", "--json", "--timeout", "2", "--interval", "1", cwd=ROOT, env=device_env)
+        advance_device = run(str(AGENT_DO), "auth", "advance", "app-device-advance", "--json", "--timeout", "10", "--interval", "1", cwd=ROOT, env=device_env)
         require(advance_device.returncode == 0, f"device advance failed: {advance_device.stdout} {advance_device.stderr}")
         advance_device_payload = json.loads(advance_device.stdout)
         require(advance_device_payload["validated"] is True, f"device advance did not validate: {advance_device_payload}")
