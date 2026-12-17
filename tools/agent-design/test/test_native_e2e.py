@@ -1,0 +1,662 @@
+"""Native CLI integration through real editor/audit owners, with GUI/provider I/O mocked."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack, redirect_stdout, redirect_stderr
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+TOOL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(TOOL.parents[1] / "lib"))
+import ai_router
+import design
+import design_canvas as canvas
+import design_audit as audit
+from design_native_bridge import NativeTarget, NativeBridgeError
+from test_mobile_audit import png
+
+
+class NativeIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(
+            self.stack.enter_context(tempfile.TemporaryDirectory())
+        ).resolve()
+        self.stack.enter_context(patch.object(Path, "cwd", return_value=self.root))
+        self.stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "AGENT_DO_HOME": str(self.root / "home"),
+                    "AGENT_DO_CANVAS_SINK": str(
+                        self.root / ".dev/design/canvas-events.jsonl"
+                    ),
+                    "AGENT_DO_CANVAS_HISTORY": str(
+                        self.root / ".dev/design/canvas-history.json"
+                    ),
+                    "AGENT_DO_CANVAS_TEST_PATCHER": "",
+                },
+            )
+        )
+        self.output = self.stack.enter_context(redirect_stdout(io.StringIO()))
+        self.stack.enter_context(redirect_stderr(io.StringIO()))
+        self.stack.enter_context(
+            patch.object(canvas, "hydrate_live_edit_credentials", return_value=[])
+        )
+        self.write(
+            "DESIGN.md",
+            '---\ncolors:\n  primary: "#223344"\nspacing:\n  sm: 8\n---\n# Native contract\n',
+        )
+        self.write(".design/tokens.ts", "export const spacing = { sm: 8 };\n")
+        self.write(
+            ".design/DesignTokens.swift", "enum DesignTokens { static let sm = 8 }\n"
+        )
+        self.target = NativeTarget(
+            42,
+            99,
+            "Simulator",
+            "Phone",
+            {"width": 400, "height": 800},
+            udid="device-1",
+            name="iPhone",
+        )
+        self.hierarchy = {
+            "content_bounds": {"x": 0, "y": 0, "width": 400, "height": 800},
+            "elements": [
+                {
+                    "id": "screen",
+                    "role": "AXGroup",
+                    "label": "Screen",
+                    "frame": {"x": 20, "y": 120, "width": 360, "height": 600},
+                }
+            ],
+        }
+        self.png = png(400, 800, lambda x, y: (255, 255, 255, 255))
+        self.requests = []
+        self.plans = []
+        self.commands = []
+        self.events = []
+        self.observed = []
+        self.closed = False
+        self.stack.enter_context(
+            patch.object(ai_router, "llm_call", side_effect=self.model)
+        )
+        for module in (canvas, audit):
+            self.stack.enter_context(
+                patch.object(module, "discover_native_target", return_value=self.target)
+            )
+            self.stack.enter_context(
+                patch.object(
+                    module,
+                    "inspect_native_hierarchy",
+                    side_effect=lambda *a, **kw: self.hierarchy,
+                )
+            )
+            self.stack.enter_context(
+                patch.object(
+                    module, "capture_target_screenshot", side_effect=self.capture
+                )
+            )
+        owner = self
+
+        class Hud:
+            def __init__(self, target):
+                self.target = target
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                owner.closed = True
+
+            def send(self, command):
+                owner.commands.append(command)
+
+            def receive(self):
+                event = owner.events.pop(0)
+                return event() if callable(event) else event
+
+        self.stack.enter_context(patch.object(canvas, "GlassHudProcess", Hud))
+
+    def write(self, rel, text):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def capture(self, target, out):
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(self.png)
+        return {"path": str(out), "pixel_width": 400, "pixel_height": 800, "scale": 1}
+
+    def model(self, role, messages, **kwargs):
+        self.requests.append({"role": role, "messages": messages, **kwargs})
+        return SimpleNamespace(
+            text=json.dumps(self.plans.pop(0)), provider="test", model=role
+        )
+
+    def undo(self, index=0):
+        def event():
+            self.observed.append(
+                {
+                    p.name: p.read_text()
+                    for p in self.root.rglob("*")
+                    if p.suffix in {".tsx", ".swift"}
+                }
+            )
+            history = [c for c in self.commands if c["type"] == "history"][-1]
+            return {"kind": "undo_entry", "tx_id": history["entries"][index]["tx_id"]}
+
+        return event
+
+    def test_exact_verbs_and_native_defaults(self):
+        parser = design.build_parser()
+        self.assertEqual(
+            set(parser._subparsers._group_actions[0].choices),
+            {"init", "asset", "canvas", "audit"},
+        )
+        self.assertEqual(parser.parse_args(["init"]).target, "auto")
+        args = parser.parse_args(["canvas", "--ios", "--metro"])
+        self.assertIs(args.ios, True)
+        self.assertEqual(args.metro, "http://localhost:8081")
+        self.assertIsNone(args.url)
+        self.assertEqual(
+            parser.parse_args(["audit", "--app", "Notes"]).appearances, "current"
+        )
+
+    def test_init_native_targets_reach_compilers(self):
+        target = self.root / "new"
+        target.mkdir()
+        self.assertEqual(
+            design.main(
+                [
+                    "init",
+                    "--target",
+                    "all",
+                    "--archetype",
+                    "almanac",
+                    "--dir",
+                    str(target),
+                    "--json",
+                ]
+            ),
+            0,
+        )
+        for name in ("tokens.css", "tokens.ts", "DesignTokens.swift"):
+            self.assertTrue((target / ".design" / name).is_file())
+
+    def test_native_cli_routing_and_conflicting_targets(self):
+        for argv in (
+            ["canvas", "--ios"],
+            ["canvas", "--metro"],
+            ["canvas", "--app", "Notes"],
+        ):
+            with patch.object(canvas, "run_native_canvas", return_value=0) as run:
+                self.assertEqual(design.main(argv), 0)
+                run.assert_called_once()
+        for argv in (
+            ["canvas"],
+            ["canvas", "http://localhost", "--ios"],
+            ["canvas", "--app", "Notes", "--ios"],
+            ["canvas", "http://localhost", "--metro"],
+            ["audit", "--ios", "--fast", "View.swift"],
+            ["audit", "--app", "Notes", "--appearances", "dark"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertNotEqual(design.main(argv), 0)
+
+    def test_glass_annotations_edit_and_undo_tsx_and_swift(self):
+        for ext, content in (
+            ("tsx", "export const Screen = () => <Text>Before</Text>;\n"),
+            (
+                "swift",
+                'import SwiftUI\nstruct Screen: View { var body: some View { Text("Before") } }\n',
+            ),
+        ):
+            with self.subTest(ext=ext):
+                path = self.write(f"Screens/Screen.{ext}", content)
+                self.hierarchy["elements"][0]["source_file"] = str(path)
+                self.plans = [
+                    {
+                        "edits": [{"search": "Before", "replace": "After"}],
+                        "summary": "Update copy",
+                    }
+                ]
+                self.events = [
+                    {
+                        "kind": "annotation",
+                        "capture_mode": "click",
+                        "element": {"id": "screen"},
+                        "note": "Update copy",
+                    },
+                    self.undo(),
+                    {"kind": "closed"},
+                ]
+                self.assertEqual(design.main(["canvas", "--ios", "--json"]), 0)
+                self.assertEqual(path.read_text(), content)
+                self.assertIn("After", self.observed[-1][path.name])
+                self.assertEqual(self.requests[-1]["role"], "code")
+                self.assertEqual(self.requests[-1]["images"], [self.png])
+                self.assertIn(
+                    "DesignTokens", self.requests[-1]["messages"][-1]["content"]
+                )
+                self.assertIn("tokens.ts", self.requests[-1]["messages"][-1]["content"])
+                self.assertTrue(self.closed)
+        log = (self.root / ".dev/design/canvas-events.jsonl").read_text().splitlines()
+        self.assertEqual(len(log), 6)
+        self.assertEqual(json.loads(log[1])["payload"]["kind"], "undo_entry")
+
+    def test_page_edit_multifile_and_model_choices(self):
+        first = self.write(
+            "Screens/Screen.tsx", "export const Screen = () => <Text>Before</Text>;\n"
+        )
+        second = self.write(
+            "Views/Details.swift",
+            'import SwiftUI\nstruct Details: View { var body: some View { Text("Before") } }\n',
+        )
+        self.hierarchy["elements"][0]["source_file"] = str(first)
+        self.hierarchy["elements"].append(
+            {
+                **self.hierarchy["elements"][0],
+                "id": "details",
+                "source_file": str(second),
+            }
+        )
+        for choice, model in (
+            ("opus", "anthropic/claude-opus-5-5"),
+            ("neon", "google/gemini-4-neon"),
+            ("sonnet", "anthropic/claude-sonnet-5-5"),
+        ):
+            self.plans = [
+                {
+                    "edits": [
+                        {
+                            "file": str(p.relative_to(self.root)),
+                            "search": "Before",
+                            "replace": "After",
+                        }
+                        for p in (first, second)
+                    ],
+                    "summary": "Both screens",
+                    "create_files": [],
+                }
+            ]
+            self.events = [
+                {
+                    "kind": "page_prompt",
+                    "prompt": "Change both",
+                    "model_choice": choice,
+                },
+                self.undo(),
+                {"kind": "closed"},
+            ]
+            self.assertEqual(design.main(["canvas", "--app", "99", "--json"]), 0)
+            self.assertIn("Before", first.read_text())
+            self.assertIn("Before", second.read_text())
+            self.assertEqual(self.requests[-1]["role"], "page_edit")
+            self.assertEqual(self.requests[-1]["model_override"], model)
+            self.assertEqual(self.requests[-1]["images"], [self.png])
+            self.assertIn('"landmarks"', self.requests[-1]["messages"][-1]["content"])
+
+    def test_unresolved_annotation_uses_vision_candidates_without_guessing(self):
+        a = self.write(
+            "Views/Alpha.swift",
+            'import SwiftUI\nstruct Alpha: View { var body: some View { Text("Before") } }\n',
+        )
+        b = self.write(
+            "Views/Beta.swift",
+            'import SwiftUI\nstruct Beta: View { var body: some View { Text("Other") } }\n',
+        )
+        self.plans = [
+            {
+                "edits": [
+                    {
+                        "file": "Views/Alpha.swift",
+                        "search": "Before",
+                        "replace": "After",
+                    }
+                ],
+                "summary": "Alpha",
+                "create_files": [],
+            }
+        ]
+        self.events = [
+            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change this"},
+            {"kind": "closed"},
+        ]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("After", a.read_text())
+        self.assertIn("Other", b.read_text())
+        self.assertEqual(self.requests[-1]["role"], "code")
+        self.assertEqual(self.requests[-1]["images"], [self.png])
+        self.assertIn("Views/Beta.swift", self.requests[-1]["messages"][-1]["content"])
+
+    def test_marquee_uses_all_intersecting_sources(self):
+        a = self.write("Screens/A.tsx", "export const A = () => <Text>A</Text>;\n")
+        b = self.write("Screens/B.tsx", "export const B = () => <Text>B</Text>;\n")
+        self.hierarchy["elements"] = [
+            {**self.hierarchy["elements"][0], "id": p.stem, "source_file": str(p)}
+            for p in (a, b)
+        ]
+        self.plans = [
+            {
+                "edits": [
+                    {"file": "Screens/A.tsx", "search": ">A<", "replace": ">C<"},
+                    {"file": "Screens/B.tsx", "search": ">B<", "replace": ">D<"},
+                ],
+                "summary": "Both",
+                "create_files": [],
+            }
+        ]
+        self.events = [
+            {
+                "kind": "annotation",
+                "capture_mode": "marquee",
+                "rect": {"x": 0, "y": 0, "width": 400, "height": 800},
+                "note": "Both",
+            },
+            self.undo(),
+            {"kind": "closed"},
+        ]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn(">C<", self.observed[-1]["A.tsx"])
+        self.assertIn(">D<", self.observed[-1]["B.tsx"])
+        self.assertIn(">A<", a.read_text())
+        self.assertIn(">B<", b.read_text())
+
+    def test_remove_older_edit_preserves_later_disjoint_edit(self):
+        path = self.write(
+            "Views/Screen.swift", "import SwiftUI\n// First\n\n\n\n\n\n// Second\n"
+        )
+        self.hierarchy["elements"][0]["source_file"] = str(path)
+        self.plans = [
+            {"edits": [{"search": old, "replace": new}], "summary": old}
+            for old, new in (("First", "One"), ("Second", "Two"))
+        ]
+        annotation = {"kind": "annotation", "element": {"id": "screen"}, "note": "Edit"}
+        self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("First", path.read_text())
+        self.assertIn("Two", path.read_text())
+        self.assertEqual(len(self.requests), 2)
+        history = json.loads(
+            (self.root / ".dev/design/canvas-history.json").read_text()
+        )
+        self.assertTrue(history)
+
+    def test_native_multifile_annotation_conflict_replays_with_code_role(self):
+        path = self.write("Views/Alpha.swift", "import SwiftUI\n// Before\n")
+        other = self.write("Views/Beta.swift", "import SwiftUI\n// Other\n")
+        self.plans = [
+            {
+                "edits": [
+                    {"file": "Views/Alpha.swift", "search": "Before", "replace": "One"}
+                ],
+                "summary": "First",
+                "create_files": [],
+            },
+            {
+                "edits": [
+                    {"file": "Views/Alpha.swift", "search": "One", "replace": "Two"}
+                ],
+                "summary": "Second",
+                "create_files": [],
+            },
+            {
+                "edits": [
+                    {"file": "Views/Alpha.swift", "search": "Before", "replace": "Two"}
+                ],
+                "summary": "Replayed second",
+                "create_files": [],
+            },
+        ]
+        annotation = {
+            "kind": "annotation",
+            "element": {"id": "screen"},
+            "note": "Change this",
+        }
+        self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("Two", path.read_text())
+        self.assertIn("Other", other.read_text())
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[-1]["role"], "code")
+        self.assertIn("DesignTokens", self.requests[-1]["messages"][-1]["content"])
+        self.assertFalse(any(c.get("state") == "error" for c in self.commands))
+
+    def test_source_resolution_preserves_lines_and_root_entrypoints(self):
+        path = self.write("App.tsx", "export const App = () => <Text>Before</Text>;\n")
+        self.write("screens/Unused.tsx", "export const Unused = () => null;\n")
+        self.hierarchy["elements"][0].update(
+            source_file="App.tsx", source_line=1, component_name="App"
+        )
+        packet = canvas._native_packet(
+            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            self.hierarchy,
+            self.root,
+        )
+        self.assertEqual(packet["sourceFile"], "App.tsx:1")
+        self.assertEqual(packet["elements"][0]["reactComponents"], "App")
+        self.assertIn(path, list(canvas._iter_source_files(self.root)))
+
+    def test_native_history_survives_reattach_and_undo(self):
+        path = self.write("Views/Screen.swift", "import SwiftUI\n// Before\n")
+        self.hierarchy["elements"][0]["source_file"] = str(path)
+        self.plans = [
+            {"edits": [{"search": "Before", "replace": "After"}], "summary": "Copy"}
+        ]
+        self.events = [
+            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            {"kind": "closed"},
+        ]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("After", path.read_text())
+        self.events = [self.undo(), {"kind": "closed"}]
+        self.commands = []
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("Before", path.read_text())
+        self.assertEqual(len(self.requests), 1)
+
+    def test_token_only_workspace_never_becomes_a_screen_edit(self):
+        self.events = [{"kind": "page_prompt", "prompt": "Change"}, {"kind": "closed"}]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertFalse(self.requests)
+        self.assertTrue(any(c.get("state") == "error" for c in self.commands))
+        self.assertFalse(any(c.get("state") == "saved" for c in self.commands))
+
+    def test_ambiguous_bridge_candidates_remain_available_to_vision(self):
+        a = self.write("Views/A.swift", "import SwiftUI\n// A\n")
+        b = self.write("Views/B.swift", "import SwiftUI\n// B\n")
+        self.hierarchy["elements"][0].update(
+            source_resolution="ambiguous",
+            source_candidates=[
+                {"source_file": "Views/A.swift"},
+                {"source_file": "Views/B.swift"},
+            ],
+        )
+        packet = canvas._native_packet(
+            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            self.hierarchy,
+            self.root,
+        )
+        self.assertEqual(
+            {e["sourceFile"] for e in packet["sourceFiles"]}, {str(a), str(b)}
+        )
+        self.assertNotIn("sourceFile", packet)
+
+    def test_failed_multifile_edit_is_atomic_and_watch_continues(self):
+        a = self.write("Views/A.swift", "import SwiftUI\n// Before\n")
+        b = self.write("Views/B.swift", "import SwiftUI\n// Untouched\n")
+        self.plans = [
+            {
+                "edits": [
+                    {"file": "Views/A.swift", "search": "Before", "replace": "After"},
+                    {"file": "Views/B.swift", "search": "Missing", "replace": "After"},
+                ],
+                "summary": "Bad",
+                "create_files": [],
+            }
+        ] * 2
+        self.events = [{"kind": "page_prompt", "prompt": "Both"}, {"kind": "closed"}]
+        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("Before", a.read_text())
+        self.assertIn("Untouched", b.read_text())
+        self.assertTrue(any(c.get("state") == "error" for c in self.commands))
+        self.assertFalse(any(c.get("state") == "saved" for c in self.commands))
+
+    def test_passive_never_captures_calls_models_or_edits(self):
+        path = self.write("Views/Screen.swift", "import SwiftUI\n// Before\n")
+        self.events = [
+            {"kind": "annotation", "note": "Change"},
+            {"kind": "page_prompt", "prompt": "Change"},
+            {"kind": "undo_entry", "tx_id": "unknown"},
+            {"kind": "closed"},
+        ]
+        with patch.object(canvas, "capture_target_screenshot") as capture:
+            self.assertEqual(design.main(["canvas", "--ios", "--passive"]), 0)
+            capture.assert_not_called()
+        self.assertFalse(self.requests)
+        self.assertIn("Before", path.read_text())
+
+    def test_capture_failure_keeps_source_and_reports_error(self):
+        path = self.write("Views/Screen.swift", "import SwiftUI\n// Before\n")
+        self.hierarchy["elements"][0]["source_file"] = str(path)
+        self.events = [
+            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            {"kind": "closed"},
+        ]
+        with patch.object(
+            canvas, "capture_target_screenshot", side_effect=NativeBridgeError("denied")
+        ):
+            self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertIn("Before", path.read_text())
+        self.assertFalse(self.requests)
+        self.assertTrue(any(c.get("state") == "error" for c in self.commands))
+
+    def test_fast_mixed_native_web_and_generated_files(self):
+        rn = self.write(
+            "Screens/Small.tsx",
+            'import { Pressable } from "react-native";\nexport const Small = () => <Pressable style={{width: 20, height: 20}} />;\n',
+        )
+        swift = self.write(
+            "Views/Small.swift",
+            'import SwiftUI\nText("Tap").frame(width: 20, height: 20).onTapGesture {}\n',
+        )
+        web = self.write(
+            "src/page.tsx",
+            'export const Page = () => <div className="transition-all">Hi</div>;\n',
+        )
+        self.assertEqual(
+            design.main(["audit", "--fast", str(rn), str(swift), str(web), "--json"]), 1
+        )
+        report = json.loads(self.output.getvalue())
+        native_files = {
+            d["file"]
+            for d in report["defects"]
+            if d["rule_id"] == "tiny-native-hit-target"
+        }
+        self.assertEqual(native_files, {str(rn), str(swift)})
+        self.assertTrue(any(d["file"] == str(web) for d in report["defects"]))
+        generated = self.root / ".design/DesignTokens.swift"
+        generated.write_text("let color = Color(red: 1, green: 0, blue: 0)\n")
+        self.assertTrue(audit.fast_audit_files([generated])["clean"])
+
+    def test_native_audit_sweeps_restores_and_writes_real_receipt(self):
+        self.plans = [{"findings": []}, {"findings": []}]
+        with patch.object(
+            audit.subprocess, "run", return_value=SimpleNamespace(stdout="Dark\n")
+        ) as run:
+            self.assertEqual(
+                design.main(
+                    ["audit", "--ios", "--appearances", "light,dark", "--json"]
+                ),
+                0,
+            )
+        self.assertEqual(
+            [c.args[0][-1] for c in run.call_args_list],
+            ["appearance", "light", "dark", "dark"],
+        )
+        report = json.loads(self.output.getvalue())
+        receipt = json.loads(Path(report["receipt_path"]).read_text())
+        self.assertTrue(receipt["clean"])
+        self.assertEqual(receipt["rules_checked"], 10)
+        self.assertEqual(receipt["viewports"], ["light", "dark"])
+        for request in self.requests:
+            self.assertEqual(request["role"], "vision")
+            self.assertEqual(request["model_override"], "google/gemini-4-neon")
+            self.assertEqual(request["images"], [self.png])
+            self.assertNotIn("element_index", request["messages"][0]["content"])
+
+    def test_native_audit_failure_restores_and_invalidates_receipt(self):
+        for failure in (
+            RuntimeError("provider failed"),
+            ValueError("invalid response"),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                ai_router, "llm_call", side_effect=failure
+            ), patch.object(
+                audit.subprocess, "run", return_value=SimpleNamespace(stdout="dark\n")
+            ) as run:
+                self.assertNotEqual(
+                    design.main(
+                        ["audit", "--ios", "--appearances", "light,dark", "--json"]
+                    ),
+                    0,
+                )
+                self.assertEqual(run.call_args_list[-1].args[0][-1], "dark")
+                receipts = list((self.root / "home/design/receipts").glob("*.json"))
+                self.assertEqual(len(receipts), 1)
+                self.assertFalse(json.loads(receipts[0].read_text())["clean"])
+
+    def test_native_vision_findings_and_physics_both_block_clean(self):
+        self.hierarchy["elements"][0].update(
+            role="AXButton",
+            frame={"x": 20, "y": 120, "width": 20, "height": 20},
+            source_file="Screens/Screen.tsx",
+        )
+        self.plans = [
+            {
+                "findings": [
+                    {
+                        "defect_class": "visual-hierarchy",
+                        "severity": "P1",
+                        "visual_diagnosis": "Tiny action",
+                        "fix_hint": "Enlarge it",
+                        "box_2d": [150, 50, 175, 100],
+                    }
+                ]
+            }
+        ]
+        self.assertEqual(design.main(["audit", "--ios", "--json"]), 1)
+        report = json.loads(self.output.getvalue())
+        self.assertGreaterEqual(report["error_count"], 2)
+        vision = next(f for f in report["findings"] if f["rule"] == "visual-hierarchy")
+        self.assertEqual(vision["source_file"], "Screens/Screen.tsx")
+        self.assertFalse(json.loads(Path(report["receipt_path"]).read_text())["clean"])
+
+    def test_empty_hierarchy_and_malformed_vision_fail_closed(self):
+        for hierarchy, plan in (
+            ({**self.hierarchy, "elements": []}, {"findings": []}),
+            (self.hierarchy, {"findings": [{}]}),
+            ({**self.hierarchy, "truncated": True}, {"findings": []}),
+        ):
+            with self.subTest(plan=plan), patch.object(
+                audit, "inspect_native_hierarchy", return_value=hierarchy
+            ):
+                self.plans = [plan]
+                self.assertNotEqual(design.main(["audit", "--ios", "--json"]), 0)
+                receipt = next((self.root / "home/design/receipts").glob("*.json"))
+                self.assertFalse(json.loads(receipt.read_text())["clean"])
+
+
+if __name__ == "__main__":
+    unittest.main()

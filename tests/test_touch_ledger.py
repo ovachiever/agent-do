@@ -415,5 +415,110 @@ class TouchLedgerUnittestBridge(unittest.TestCase):
         self._run_case(test_concurrent_flock_writers_and_consumers_lose_zero_entries)
 
 
+class NativeDesignHookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.check = _load(
+            "native_design_check", REPO / "hooks/claude/agent-do-design-check.py"
+        )
+        (self.root / ".git").mkdir()
+        (self.root / "DESIGN.md").write_text("# Native design contract\n")
+
+    def write(self, rel, text="import SwiftUI\nstruct Screen: View {}\n"):
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_swift_classification_requires_ui_import_and_local_contract(self):
+        screen = self.write("Sources/Screen.swift")
+        self.assertTrue(self.check.is_ui_file(screen, cwd=self.root))
+        self.assertTrue(self.check.is_ui_file("Sources/Screen.swift", cwd=self.root))
+        self.assertTrue(
+            self.check.is_ui_file(
+                self.write("Sources/Controller.swift", "import UIKit\n"), cwd=self.root
+            )
+        )
+        for rel, content in (
+            ("Package.swift", "import SwiftUI\n"),
+            (".design/DesignTokens.swift", "import SwiftUI\n"),
+            ("Tests/Screen.swift", "import SwiftUI\n"),
+            ("Sources/ScreenTests.swift", "import SwiftUI\n"),
+            ("fixtures/Screen.swift", "import SwiftUI\n"),
+            ("Sources/Server.swift", "import Foundation\n"),
+            ("Sources/Comments.swift", "/*\nimport SwiftUI\n*/\n"),
+        ):
+            with self.subTest(rel=rel):
+                self.assertFalse(
+                    self.check.is_ui_file(self.write(rel, content), cwd=self.root)
+                )
+        (self.root / "DESIGN.md").rename(self.root / "contract.saved")
+        self.assertFalse(self.check.is_ui_file(screen, cwd=self.root))
+
+    def test_missing_view_paths_and_nested_repo_boundary(self):
+        self.assertTrue(
+            self.check.is_ui_file(self.root / "Views/MissingView.swift", cwd=self.root)
+        )
+        self.assertFalse(
+            self.check.is_ui_file(self.root / "Sources/Missing.swift", cwd=self.root)
+        )
+        nested = self.root / "nested"
+        nested.mkdir()
+        (nested / ".git").write_text("gitdir: elsewhere\n")
+        path = self.write("nested/Screen.swift")
+        self.assertFalse(self.check.is_ui_file(path, cwd=self.root))
+
+    def test_real_posttooluse_and_stop_native_path(self):
+        path = self.write(
+            "Views/SmallView.swift",
+            'import SwiftUI\nText("Tap").frame(width: 20, height: 20).onTapGesture {}\n',
+        )
+        env = dict(os.environ, AGENT_DO_HOME=str(self.root / "home"))
+        payload = {
+            "cwd": str(self.root),
+            "session_id": "native-hook-test",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": str(path)},
+        }
+
+        def run(script, data):
+            result = subprocess.run(
+                [sys.executable, str(REPO / "hooks/claude" / script)],
+                input=json.dumps(data),
+                text=True,
+                capture_output=True,
+                env=env,
+                check=True,
+            )
+            return json.loads(result.stdout) if result.stdout.strip() else None
+
+        run("agent-do-touch-ledger.py", payload)
+        advisory = run("agent-do-design-check.py", payload)
+        self.assertIn("tiny-native-hit-target", json.dumps(advisory))
+        blocked = run(
+            "agent-do-design-stop-gate.py",
+            {"cwd": str(self.root), "session_id": "native-hook-test"},
+        )
+        self.assertEqual(blocked["decision"], "block")
+        self.assertIn("--ios", blocked["reason"])
+        self.assertIn("--app", blocked["reason"])
+        # Use the production receipt writer with the same session as both hooks.
+        script = "import sys; sys.path.insert(0, sys.argv[1]); import design_audit; design_audit.write_audit_receipt(clean=True, target='Simulator', routes=['Simulator'], viewports=['current'], error_count=0, warning_count=0, rules_checked=10)"
+        subprocess.run(
+            [sys.executable, "-c", script, str(REPO / "tools/agent-design")],
+            env={**env, "CLAUDE_SESSION_ID": "native-hook-test"},
+            cwd=self.root,
+            check=True,
+        )
+        self.assertIsNone(
+            run(
+                "agent-do-design-stop-gate.py",
+                {"cwd": str(self.root), "session_id": "native-hook-test"},
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

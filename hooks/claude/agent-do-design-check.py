@@ -97,6 +97,35 @@ def is_ui_file(raw_path: str | Path, cwd: Path | None = None) -> bool:
     if NON_UI_DIR_RE.search(framed) or NON_UI_DOC_DIR_RE.search(framed):
         return False
 
+    if suffix == ".swift":
+        if (
+            lower_name == "package.swift"
+            or lower_name.endswith("tests.swift")
+            or "/.design/" in framed
+        ):
+            return False
+        absolute = (Path(cwd or Path.cwd()) / path).resolve()
+        has_design = False
+        for directory in (absolute.parent, *absolute.parent.parents):
+            if (directory / "DESIGN.md").is_file():
+                has_design = True
+                break
+            if (directory / ".git").exists():
+                break
+        if not has_design:
+            return False
+        if not absolute.exists():
+            return base_name.endswith("View.swift")
+        try:
+            source = absolute.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return False
+        # Comments and string literals do not establish a UI framework dependency.
+        source = re.sub(r'/\*[\s\S]*?\*/|//[^\n]*|"(?:\\.|[^"\\])*"', "", source)
+        return bool(
+            re.search(r"^\s*(?:@\w+\s+)?import\s+(?:SwiftUI|UIKit)\b", source, re.M)
+        )
+
     if suffix in UI_EXTENSIONS:
         return True
 

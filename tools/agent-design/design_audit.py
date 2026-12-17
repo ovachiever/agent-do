@@ -26,12 +26,26 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
+import uuid
 import tempfile
 import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
 from design_browser import Browser, DesignError, PageNotReady, settle_options
+from design_native_bridge import (
+    discover_native_target,
+    capture_target_screenshot,
+    inspect_native_hierarchy,
+    NativeBridgeError,
+)
+from design_mobile_audit import (
+    audit_native_fast_files,
+    build_native_vision_prompt,
+    evaluate_native_physics,
+    fuse_native_vision_and_physics,
+)
 from design_spec import (
     MAX_REF_DEPTH,
     contrast_ratio,
@@ -485,6 +499,30 @@ def fast_audit_files(
 
         text = file_path.read_text(encoding="utf-8", errors="replace")
         suffix = file_path.suffix.lower()
+        if suffix == ".swift" or (
+            suffix in {".tsx", ".jsx", ".ts"}
+            and re.search(r"react-native|StyleSheet\s*\.\s*create", text)
+        ):
+            native = audit_native_fast_files(
+                [file_path], design_path=located_design, cwd=cwd
+            )
+            for finding in native["findings"]:
+                defects.append(
+                    {
+                        **finding,
+                        "rule_id": finding["rule"],
+                        "category": "native",
+                        "severity": (
+                            "error"
+                            if finding["severity"] in {"P0", "P1"}
+                            else "warning"
+                        ),
+                        "file": finding["source_file"],
+                        "line": finding["source_line"],
+                        "snippet": text.splitlines()[finding["source_line"] - 1],
+                    }
+                )
+            continue
         fstr = str(file_path)
 
         def _emit(
@@ -1326,6 +1364,7 @@ def write_audit_receipt(
     error_count: int,
     warning_count: int,
     cwd: Path | None = None,
+    rules_checked: int = PROBE_RULE_COUNT,
 ) -> Path:
     payload: dict[str, Any] = {"cwd": str((cwd or Path.cwd()).resolve())}
     key, scope = touch_ledger.session_key(payload)
@@ -1345,7 +1384,7 @@ def write_audit_receipt(
         "target": target,
         "routes": routes,
         "viewports": viewports,
-        "rules_checked": PROBE_RULE_COUNT,
+        "rules_checked": rules_checked,
         "error_count": error_count,
         "warning_count": warning_count,
     }
@@ -1514,7 +1553,245 @@ def _probe_config_for_route(
     return base_config
 
 
+NATIVE_VISION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "defect_class": {"type": "string"},
+                    "severity": {"type": "string", "enum": ["P0", "P1", "P2", "P3"]},
+                    "visual_diagnosis": {"type": "string"},
+                    "fix_hint": {"type": "string"},
+                    "box_2d": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                    },
+                },
+                "required": [
+                    "defect_class",
+                    "severity",
+                    "visual_diagnosis",
+                    "fix_hint",
+                    "box_2d",
+                ],
+            },
+        }
+    },
+    "required": ["findings"],
+}
+
+
+def run_native_audit(args: argparse.Namespace) -> int:
+    ios, app = getattr(args, "ios", False), getattr(args, "app", None)
+    appearances = str(getattr(args, "appearances", "current")).split(",")
+    appearances = list(dict.fromkeys(a.strip() for a in appearances))
+    if not appearances or any(
+        a not in {"current", "light", "dark"} for a in appearances
+    ):
+        raise DesignError("--appearances accepts current or light,dark")
+    if "current" in appearances and len(appearances) != 1:
+        raise DesignError("current cannot be combined with other appearances")
+    if app and appearances != ["current"]:
+        raise DesignError("Appearance sweeps require --ios")
+    target_label = str(app or (ios if isinstance(ios, str) else "booted Simulator"))
+    receipt_args = dict(
+        target=target_label,
+        routes=[target_label],
+        viewports=appearances,
+        rules_checked=10,
+    )
+    # Invalidate any earlier clean receipt before target discovery or capture can fail.
+    write_audit_receipt(clean=False, error_count=1, warning_count=0, **receipt_args)
+    try:
+        target = discover_native_target(ios=ios, app=app)
+        located = locate_design_md(getattr(args, "design", None), anchor=Path.cwd())
+        spec = (
+            parse_design_md(located.read_text(), source=located, strict_yaml=True)[
+                "tokens"
+            ]
+            if located
+            else {}
+        )
+        output = Path.cwd() / ".dev/design" / ("native-audit-" + uuid.uuid4().hex)
+        output.mkdir(parents=True, exist_ok=True)
+        original = None
+        findings, runs = [], []
+        try:
+            if appearances != ["current"]:
+                if not target.udid:
+                    raise DesignError("Appearance sweep has no Simulator device")
+                original = (
+                    subprocess.run(
+                        ["xcrun", "simctl", "ui", target.udid, "appearance"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    .stdout.strip()
+                    .lower()
+                )
+                if original not in {"light", "dark"}:
+                    raise DesignError(
+                        "Could not determine original Simulator appearance"
+                    )
+            for appearance in appearances:
+                if appearance != "current":
+                    subprocess.run(
+                        [
+                            "xcrun",
+                            "simctl",
+                            "ui",
+                            target.udid,
+                            "appearance",
+                            appearance,
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                shot = output / f"{appearance}.png"
+                capture = capture_target_screenshot(target, shot)
+                hierarchy = inspect_native_hierarchy(
+                    target, project_root=Path.cwd(), metro_url=None
+                )
+                if not hierarchy.get("elements") or hierarchy.get("truncated"):
+                    raise DesignError("Native AX hierarchy is empty or truncated")
+                png = shot.read_bytes()
+                platform = "ios" if target.udid else "macos"
+                device = target.name or target.owner_name
+                vision = []
+                if not getattr(args, "no_vision", False):
+                    import ai_router
+
+                    response = ai_router.llm_call(
+                        "vision",
+                        [
+                            {
+                                "role": "user",
+                                "content": build_native_vision_prompt(
+                                    platform, device, spec
+                                ),
+                            }
+                        ],
+                        images=[png],
+                        json_schema=NATIVE_VISION_SCHEMA,
+                        model_override="google/gemini-4-neon",
+                    )
+                    parsed = ai_router._extract_json(response.text)
+                    if not isinstance(parsed, dict) or not isinstance(
+                        parsed.get("findings"), list
+                    ):
+                        raise DesignError("Native vision returned no findings array")
+                    vision = parsed["findings"]
+                    for item in vision:
+                        if not isinstance(item, dict) or not all(
+                            k in item
+                            for k in NATIVE_VISION_SCHEMA["properties"]["findings"][
+                                "items"
+                            ]["required"]
+                        ):
+                            raise DesignError(
+                                "Native vision returned a malformed finding"
+                            )
+                        box = item["box_2d"]
+                        if (
+                            item["severity"] not in {"P0", "P1", "P2", "P3"}
+                            or not isinstance(box, list)
+                            or len(box) != 4
+                            or not all(
+                                isinstance(v, (float, int)) and 0 <= v <= 1000
+                                for v in box
+                            )
+                            or box[0] > box[2]
+                            or box[1] > box[3]
+                        ):
+                            raise DesignError(
+                                "Native vision returned invalid severity or bounds"
+                            )
+                physics = evaluate_native_physics(
+                    hierarchy,
+                    png_bytes=png,
+                    platform=platform,
+                    device_name=device,
+                    spec_tokens=spec,
+                )
+                if not physics["contrast_available"]:
+                    raise DesignError("Native PNG contrast analysis is unavailable")
+                fused = fuse_native_vision_and_physics(vision, physics)
+                findings.extend({**f, "appearance": appearance} for f in fused)
+                runs.append(
+                    {
+                        "appearance": appearance,
+                        "capture": capture,
+                        "rules_checked": physics["rule_count"],
+                        "vision": (
+                            "skipped"
+                            if getattr(args, "no_vision", False)
+                            else "complete"
+                        ),
+                    }
+                )
+        finally:
+            if original in {"light", "dark"}:
+                subprocess.run(
+                    ["xcrun", "simctl", "ui", target.udid, "appearance", original],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+        errors = sum(f["severity"] in {"P0", "P1"} for f in findings)
+        warnings = len(findings) - errors
+        receipt = write_audit_receipt(
+            clean=errors == 0,
+            error_count=errors,
+            warning_count=warnings,
+            **receipt_args,
+        )
+        report = {
+            "mode": "native",
+            "clean": errors == 0,
+            "target": target_label,
+            "rules_checked": 10,
+            "appearances": appearances,
+            "runs": runs,
+            "findings": findings,
+            "error_count": errors,
+            "warning_count": warnings,
+            "receipt_path": str(receipt),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            print(f"Native audit: {errors} error(s), {warnings} warning(s)")
+            for finding in findings:
+                print(
+                    f"  [{finding['severity']}] {finding['appearance']}: {finding['message']}"
+                )
+        return 0 if report["clean"] else 1
+    except (NativeBridgeError, subprocess.SubprocessError, RuntimeError) as exc:
+        raise DesignError(str(exc)) from exc
+
+
 def run_audit(args: argparse.Namespace) -> int:
+    native = bool(getattr(args, "ios", False) or getattr(args, "app", None))
+    if native:
+        if getattr(args, "url", None) or getattr(args, "fast", None):
+            raise DesignError("Choose a native target, a web URL, or --fast files")
+        if getattr(args, "ios", False) and getattr(args, "app", None):
+            raise DesignError("Choose --ios or --app")
+        return run_native_audit(args)
+    if getattr(args, "appearances", "current") != "current":
+        raise DesignError("--appearances requires --ios")
     if getattr(args, "fast", None):
         report = fast_audit_files(
             list(args.fast),

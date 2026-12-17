@@ -11,6 +11,7 @@ from typing import Sequence
 from design_asset import run_asset
 from design_audit import run_audit
 from design_browser import DesignError
+from design_native_bridge import NativeBridgeError
 from design_canvas import run_canvas
 from design_init import run_init
 
@@ -85,6 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     init_cmd.add_argument(
         "--json", action="store_true", help="Emit structured JSON output"
     )
+    init_cmd.add_argument(
+        "--target", choices=("auto", "web", "rn", "swiftui", "all"), default="auto"
+    )
 
     asset_cmd = commands.add_parser(
         "asset",
@@ -137,7 +141,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Inject Shadow-DOM live canvas HUD with React 18/19 source mapping and token-snapped CSS drags",
     )
     canvas_cmd.add_argument(
-        "url", help="Live application URL to open with the canvas HUD"
+        "url", nargs="?", help="Live application URL to open with the canvas HUD"
+    )
+    canvas_cmd.add_argument(
+        "--ios",
+        nargs="?",
+        const=True,
+        default=False,
+        metavar="BUNDLE_ID",
+        help="Attach transparent macOS Glass HUD to booted iOS Simulator (optionally launching BUNDLE_ID)",
+    )
+    canvas_cmd.add_argument(
+        "--metro",
+        nargs="?",
+        const="http://localhost:8081",
+        default=None,
+        metavar="URL",
+        help="Connect Metro inspector/SourceMap bridge for React Native / Expo live component resolution",
+    )
+    canvas_cmd.add_argument(
+        "--app",
+        metavar="NAME_OR_PID",
+        help="Attach transparent macOS Glass HUD to any macOS desktop app window by name or PID",
     )
     canvas_cmd.add_argument(
         "--watch",
@@ -220,6 +245,16 @@ def build_parser() -> argparse.ArgumentParser:
     audit_cmd.add_argument(
         "--json", action="store_true", help="Emit structured JSON output"
     )
+    audit_cmd.add_argument(
+        "--ios", nargs="?", const=True, default=False, metavar="BUNDLE_ID"
+    )
+    audit_cmd.add_argument("--app", metavar="NAME_OR_PID")
+    audit_cmd.add_argument(
+        "--appearances",
+        metavar="CSV",
+        default="current",
+        help="Simulator appearances to audit (current or light,dark)",
+    )
 
     return parser
 
@@ -235,7 +270,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     try:
         return int(dispatch[args.verb](args))
-    except (DesignError, NotImplementedError, OSError, ValueError) as exc:
+    except (
+        DesignError,
+        NativeBridgeError,
+        NotImplementedError,
+        OSError,
+        ValueError,
+    ) as exc:
         print(
             json.dumps({"success": False, "verb": args.verb, "error": str(exc)}),
             file=sys.stderr,

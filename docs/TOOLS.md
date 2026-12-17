@@ -1541,6 +1541,8 @@ Concurrency: `mixed`
 **Capabilities**
 
 - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
+- compile React Native tokens.ts and SwiftUI DesignTokens.swift with --target; attach Glass HUD to Simulator (--ios), Metro/Expo (--metro), or macOS (--app) for screenshot-assisted live edits and shared cherry-pick Undo
+- audit native AX geometry and PNG contrast with spatial vision, Simulator appearance sweeps (--appearances), and offline RN/SwiftUI checks (--fast)
 - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
 - inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
 - live-edit source files from whole-page Ask Page prompts (Cmd+K multi-file), element notes, token tweaks, and reorders during --watch (atomic writes, non-linear Changes drawer with 3-way cherry-pick merge, --passive to log)
@@ -1548,10 +1550,10 @@ Concurrency: `mixed`
 
 **Commands**
 
-- `init`: init [--explore \<n>] [--branch \<idx>] [--lock \<idx>] [--archetype \<slug>] [--mode \<operate|persuade|read|experience>] [--brief \<text>] [--lint] [--dir \<path>] [--json]
+- `init`: init [--target \<auto|web|rn|swiftui|all>] [--explore \<n>] [--branch \<idx>] [--lock \<idx>] [--archetype \<slug>] [--mode \<operate|persuade|read|experience>] [--brief \<text>] [--lint] [--dir \<path>] [--json]
 - `asset`: asset \<svg|layers|photo> \<query> [--out \<dir>] [--design \<path>] [--aspect \<ratio>] [--plates \<n>] [--pure-vector] [--from \<dir>] [--json]
-- `canvas`: canvas \<url> [--watch] [--apply|--passive] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
-- `audit`: audit [\<url>] [--fast \<files...>] [--routes \<csv>] [--bolder \<selector>] [--design \<path>] [--viewports \<csv>] [--no-vision] [--json]
+- `canvas`: canvas [\<url>] [--ios [BUNDLE_ID]] [--metro [URL]] [--app \<NAME_OR_PID>] [--watch] [--apply|--passive] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
+- `audit`: audit [\<url>] [--ios [BUNDLE_ID]] [--app \<NAME_OR_PID>] [--appearances \<CSV>] [--fast \<files...>] [--routes \<csv>] [--bolder \<selector>] [--design \<path>] [--viewports \<csv>] [--no-vision] [--json]
 
 **Examples**
 

@@ -157,9 +157,12 @@ def run(payload: object) -> None:
     if len(rel_names) > len(shown):
         file_summary += f" (+{len(rel_names) - len(shown)} more)"
 
+    native_ui = any(path.suffix.lower() == ".swift" for path in existing_ui)
+    audit_scope = "native" if native_ui else "375/768/1440"
     reason = (
-        f"Touched UI files ({file_summary}) lack a passing post-edit 375/768/1440 design audit "
+        f"Touched UI files ({file_summary}) lack a passing post-edit {audit_scope} design audit "
         f"({why_failed}). Run `agent-do design audit <localhost-url-or-html>` "
+        "(native UI: `agent-do design audit --ios` or `agent-do design audit --app NAME_OR_PID`) "
         f"(include `--routes /proto-1,/proto-2,/proto-3` when exploring prototype routes), "
         f"fix every reported `file:line` defect, and re-run until `exit 0`."
     )

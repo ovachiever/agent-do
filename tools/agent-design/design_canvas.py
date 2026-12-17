@@ -23,6 +23,15 @@ import uuid
 
 from design_browser import DesignError
 from design_spec import parse_design_md
+from design_native_bridge import (
+    GlassHudProcess,
+    NativeBridgeError,
+    NativeTarget,
+    capture_target_screenshot,
+    discover_native_target,
+    hit_test_marquee,
+    inspect_native_hierarchy,
+)
 
 TOOL = Path(__file__).resolve().parent
 ROOT = TOOL.parent.parent
@@ -34,15 +43,39 @@ TEST_PATCHER_ENV = "AGENT_DO_CANVAS_TEST_PATCHER"
 # Provider keys hydrated from `agent-do creds` for live edits. OPENAI_API_KEY is
 # deliberately absent: it is never exported implicitly (see tests/test_creds.py).
 LIVE_EDIT_CRED_KEYS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY")
-SOURCE_EXTENSIONS = (".tsx", ".ts", ".jsx", ".js", ".vue", ".svelte", ".astro")
+SOURCE_EXTENSIONS = (
+    ".tsx",
+    ".ts",
+    ".jsx",
+    ".js",
+    ".vue",
+    ".svelte",
+    ".astro",
+    ".swift",
+)
 PAGE_EDIT_EXTENSIONS = SOURCE_EXTENSIONS + (".css",)
 PAGE_STYLESHEETS = (
     ".design/tokens.css",
+    ".design/tokens.ts",
+    ".design/DesignTokens.swift",
     "app/globals.css",
     "src/app/globals.css",
     "src/index.css",
 )
-SOURCE_SCAN_DIRS = ("src", "app", "components", "pages", "lib")
+SOURCE_SCAN_DIRS = (
+    "src",
+    "app",
+    "components",
+    "pages",
+    "lib",
+    "screens",
+    "navigation",
+    "Sources",
+    "App",
+    "Views",
+    "Screens",
+    "Components",
+)
 SKIPPED_SOURCE_DIRS = {
     "node_modules",
     ".next",
@@ -641,6 +674,9 @@ class LiveEditSession:
     next_change_seq: int = 1
     history_path: Path | None = None
     patcher: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+    native_hud: GlassHudProcess | None = None
+    native_target: NativeTarget | None = None
+    native_screenshot_path: Path | None = None
     browser_eval: Callable[[str], Any] | None = None
     browser_screenshot: Callable[[], dict[str, Any] | None] | None = None
     emit: Callable[[str, bool], None] | None = None
@@ -874,6 +910,13 @@ def _iter_source_files(project_root: Path):
     scan_roots = [project_root / d for d in SOURCE_SCAN_DIRS if (project_root / d).is_dir()]
     if not scan_roots:
         scan_roots = [project_root]
+    else:
+        # Expo App.tsx and Swift app entry points can sit beside Sources/screens.
+        yield from sorted(
+            p
+            for p in project_root.iterdir()
+            if p.is_file() and p.suffix in SOURCE_EXTENSIONS
+        )
     for scan_root in scan_roots:
         for dirpath, dirnames, filenames in os.walk(scan_root):
             dirnames[:] = sorted(
@@ -918,7 +961,11 @@ class _SourceScan:
 def _find_component_file(comp: str, scan: _SourceScan, roots: list[Path]) -> ResolvedSource | None:
     stems = {comp, _kebab(comp)}
     definition = re.compile(
-        r"(?:function\s+" + re.escape(comp) + r"\b|(?:const|let|var|class)\s+" + re.escape(comp) + r"\b)"
+        r"(?:function\s+"
+        + re.escape(comp)
+        + r"\b|(?:const|let|var|class|struct)\s+"
+        + re.escape(comp)
+        + r"\b)"
     )
     for path in scan.files:
         stem = path.name.split(".", 1)[0]
@@ -1301,6 +1348,9 @@ def build_live_edit_messages(
         "textRange",
         "comment",
         "activeTokens",
+        "landmarks",
+        "selectedElements",
+        "viewport",
         "pathname",
     )
     context = {k: payload.get(k) for k in context_keys if payload.get(k) not in (None, "", [], {})}
@@ -1444,6 +1494,20 @@ def _rel(path: Path, session: LiveEditSession) -> str:
 
 
 def _push_hud(session: LiveEditSession, method: str, arg: dict[str, Any]) -> None:
+    if session.native_hud is not None:
+        if method == "setChangeHistory":
+            session.native_hud.send(
+                {
+                    "type": "history",
+                    "entries": [{**row, "tx_id": row["id"]} for row in arg["changes"]],
+                }
+            )
+        elif method == "setLiveStatus":
+            state = "editing" if arg["state"] == "applying" else arg["state"]
+            session.native_hud.send(
+                {"type": "status", "state": state, "message": arg.get("message", "")}
+            )
+        return
     if session.browser_eval is None:
         return
     script = (
@@ -1777,6 +1841,12 @@ def _undo_last(session: LiveEditSession) -> dict[str, Any]:
 
 def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
     target = resolve_target_source_file(payload, session.project_root, session.cwd)
+    if session.native_target is not None and (
+        target is None or len(payload.get("sourceFiles") or []) > 1
+    ):
+        # Vision can select among bounded native candidates using the same atomic
+        # multi-file planner. An unresolved AX label never picks an arbitrary file.
+        return _apply_page_prompt({**payload, "nativeMultiFile": True}, session)
     if target is None:
         raise LiveEditError("could not resolve a source file for this element")
     rel = _rel(target.path, session)
@@ -1793,6 +1863,8 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
         raise LiveEditError(f"{rel} is not UTF-8 text") from exc
     session.last_model_used = None
     messages = build_live_edit_messages(payload, rel, content, target.line, session.tokens)
+    _append_native_context(messages, session)
+    images = _capture_hud_free_viewport(session) if session.native_target else []
     patcher = session.patcher or _llm_patcher(session)
     plan = patcher(
         {
@@ -1805,6 +1877,8 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
             "tokens": session.tokens,
             "messages": messages,
             "schema": LIVE_EDIT_SCHEMA,
+            "role": "code",
+            **({"images": images} if images else {}),
         }
     )
     if not isinstance(plan, dict):
@@ -2618,7 +2692,30 @@ def _is_repairable_page_plan_error(exc: LiveEditError) -> bool:
     return "not found verbatim" in msg or "does not exist" in msg
 
 
-def _capture_hud_free_viewport(session: LiveEditSession) -> list[dict[str, Any]]:
+def _append_native_context(
+    messages: list[dict[str, Any]], session: LiveEditSession
+) -> None:
+    if session.native_target is None:
+        return
+    sections = [
+        "Native app source: use React Native StyleSheet or SwiftUI APIs and the native tokens below; CSS/DOM instructions apply only to web files."
+    ]
+    roots = _allowed_roots(session.project_root, session.cwd)
+    for rel in ("DESIGN.md", ".design/tokens.ts", ".design/DesignTokens.swift"):
+        path = _contained_file(session.project_root / rel, roots)
+        if path is not None:
+            sections.append(
+                f"Native design context ({rel}):\n{path.read_text(encoding='utf-8')}"
+            )
+    messages[-1]["content"] += "\n\n" + "\n\n".join(sections)
+
+
+def _capture_hud_free_viewport(session: LiveEditSession) -> list[Any]:
+    if session.native_target is not None:
+        if session.native_screenshot_path is None:
+            raise LiveEditError("Native capture path is missing")
+        capture_target_screenshot(session.native_target, session.native_screenshot_path)
+        return [session.native_screenshot_path.read_bytes()]
     if session.browser_screenshot is None:
         return []
     try:
@@ -2670,6 +2767,7 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     images = _capture_hud_free_viewport(session)
     model_override = _validated_page_model_override(payload)
     messages = build_page_edit_messages(payload, files, session.tokens, session.page_history)
+    _append_native_context(messages, session)
     patcher = session.patcher or _llm_patcher(session)
 
     writes: list[FileState] | None = None
@@ -2677,7 +2775,11 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     last_plan_err: LiveEditError | None = None
     for attempt in range(MAX_PAGE_PLAN_ATTEMPTS):
         req: dict[str, Any] = {
-            "role": "page_edit",
+            "role": (
+                "code"
+                if session.native_target and payload.get("kind") == "annotation"
+                else "page_edit"
+            ),
             "payload": payload,
             "files": files,
             "tokens": session.tokens,
@@ -2890,7 +2992,7 @@ def _resynthesize_entry_on_vfs(
         },
     )
 
-    if entry.kind != "page_prompt":
+    if entry.kind != "page_prompt" and not payload.get("nativeMultiFile"):
         target = resolve_target_source_file(payload, session.project_root, session.cwd)
         if target is None:
             raise LiveEditError(f"cannot replay '{entry.intent}': target source file no longer resolves")
@@ -2901,6 +3003,7 @@ def _resynthesize_entry_on_vfs(
         content = cur_bytes.decode("utf-8")
         rel = _rel(target.path, session)
         messages = build_live_edit_messages(payload, rel, content, target.line, session.tokens)
+        _append_native_context(messages, session)
         plan = patcher(
             {
                 "payload": payload,
@@ -2959,8 +3062,9 @@ def _resynthesize_entry_on_vfs(
 
     model_override = _validated_page_model_override(payload)
     messages = build_page_edit_messages(payload, files, session.tokens, prior_page_history)
+    _append_native_context(messages, session)
     req: dict[str, Any] = {
-        "role": "page_edit",
+        "role": "code" if payload.get("nativeMultiFile") else "page_edit",
         "payload": payload,
         "files": files,
         "tokens": session.tokens,
@@ -3198,10 +3302,201 @@ def _is_lock_event(event: dict[str, Any]) -> bool:
     )
 
 
+def _native_packet(
+    event: dict[str, Any], hierarchy: dict[str, Any], root: Path
+) -> dict[str, Any]:
+    """Translate the Glass wire protocol at its owning consumer boundary."""
+    if event.get("kind") == "undo_entry":
+        return {"kind": "remove_change", "changeId": event.get("tx_id")}
+    packet = dict(event)
+    packet["comment"] = event.get("note", "")
+    packet["captureMode"] = event.get("capture_mode", "click")
+    packet["landmarks"] = hierarchy.get("elements", [])
+    packet["viewport"] = hierarchy.get("content_bounds", {})
+    choices = {
+        "opus": "anthropic/claude-opus-5-5",
+        "neon": "google/gemini-4-neon",
+        "sonnet": "anthropic/claude-sonnet-5-5",
+    }
+    choice = event.get("model_choice")
+    if choice is not None:
+        if choice not in choices:
+            raise LiveEditError("Unknown native model choice")
+        packet["model"] = choices[choice]
+    elements = hierarchy.get("elements", [])
+    if event.get("kind") == "annotation":
+        if event.get("capture_mode") == "marquee":
+            elements = hit_test_marquee(elements, event["rect"])
+        else:
+            element = event.get("element") or {}
+            # Prefer the fresh source resolution for the same AX id.
+            element = next(
+                (e for e in elements if e.get("id") == element.get("id")), element
+            )
+            elements = [element]
+    entries = []
+    for element in elements:
+        source = element.get("source_file")
+        if source and element.get("source_line"):
+            source = f"{source}:{element['source_line']}"
+        entry = {
+            **element,
+            "sourceFile": source,
+            "reactComponents": element.get("component_name")
+            or element.get("component")
+            or "",
+        }
+        entries.append(entry)
+        for candidate in element.get("source_candidates") or []:
+            if isinstance(candidate, dict) and candidate.get("source_file"):
+                entries.append({**candidate, "sourceFile": candidate["source_file"]})
+    packet["selectedElements"] = entries if event.get("kind") == "annotation" else []
+    packet["elements"] = entries
+    packet["sourceFiles"] = entries
+    resolved = resolve_page_source_files(packet, root, root)
+    sources = [
+        p
+        for p in resolved
+        if p.suffix in SOURCE_EXTENSIONS and p.parent != root / ".design"
+    ]
+    if not sources:
+        candidates = [
+            p
+            for p in _iter_source_files(root)
+            if p.suffix in {".swift", ".tsx", ".jsx"}
+            and _contained_file(p, [root]) is not None
+        ]
+        if len(candidates) > 32:
+            raise LiveEditError(
+                "Native target is unresolved across more than 32 source files; add a component/source mapping"
+            )
+        sources = candidates
+    if not sources:
+        raise LiveEditError(
+            "No native screen source files resolved; token artifacts alone are not an editable screen"
+        )
+    packet["sourceFiles"] = [{"sourceFile": str(p)} for p in sources]
+    if len(sources) == 1:
+        packet["sourceFile"] = str(sources[0])
+        for entry in entries:
+            raw = entry.get("sourceFile")
+            located = (
+                _locate_raw_source(raw, root, root, _allowed_roots(root, root))
+                if raw
+                else None
+            )
+            if located and located[0] == sources[0]:
+                packet["sourceFile"] = raw
+                break
+    return packet
+
+
+def run_native_canvas(args: argparse.Namespace) -> int:
+    app, ios = getattr(args, "app", None), getattr(args, "ios", False)
+    if app and ios:
+        raise DesignError("Choose --ios or --app")
+    if getattr(args, "cdp", None) or getattr(args, "session", None):
+        raise DesignError("--cdp and --session are web canvas options")
+    metro = getattr(args, "metro", None)
+    ctx = load_design_context(getattr(args, "design", None), "")
+    root = ctx["project_root"]
+    # Metro alone attaches the already booted Simulator, never a random desktop window.
+    target = discover_native_target(
+        ios=ios or bool(metro and not app), app=app, metro_url=metro
+    )
+    sink = Path(
+        os.environ.get("AGENT_DO_CANVAS_SINK")
+        or root / ".dev/design/canvas-events.jsonl"
+    ).resolve()
+    sink.parent.mkdir(parents=True, exist_ok=True)
+    history = Path(
+        os.environ.get("AGENT_DO_CANVAS_HISTORY") or sink.parent / "canvas-history.json"
+    ).resolve()
+    passive = bool(getattr(args, "passive", False))
+    as_json = bool(getattr(args, "json", False))
+    test_patcher = os.environ.get(TEST_PATCHER_ENV)
+    with GlassHudProcess(target) as hud, sink.open("a", encoding="utf-8") as log:
+        session = LiveEditSession(
+            project_root=root,
+            cwd=Path.cwd(),
+            tokens=ctx["tokens"],
+            design_path=ctx["design_path"],
+            history_path=history,
+            native_hud=hud,
+            native_target=target,
+            native_screenshot_path=sink.parent / "canvas-native.png",
+            patcher=(
+                _env_test_patcher(test_patcher)
+                if test_patcher and not passive
+                else None
+            ),
+            emit=lambda line, error: print(
+                line, file=sys.stderr if as_json or error else sys.stdout, flush=True
+            ),
+        )
+        load_session_history(session)
+        _sync_change_history_hud(session)
+
+        def refresh() -> dict[str, Any]:
+            current = inspect_native_hierarchy(
+                target, project_root=root, metro_url=metro
+            )
+            hud.send({"type": "elements", "items": current["elements"]})
+            return current
+
+        refresh()
+        try:
+            while True:
+                event = hud.receive()
+                if event is None:
+                    continue
+                log.write(
+                    json.dumps({"payload": event, "timestamp": time.time()}) + "\n"
+                )
+                log.flush()
+                if as_json:
+                    print(json.dumps(event), flush=True)
+                if event.get("kind") in {"quit", "closed"}:
+                    return 0
+                if event.get("kind") == "request_elements":
+                    refresh()
+                elif not passive and event.get("kind") in {
+                    "annotation",
+                    "page_prompt",
+                    "undo_entry",
+                }:
+                    try:
+                        hud.send({"type": "status", "state": "editing"})
+                        hierarchy = refresh()
+                        packet = _native_packet(event, hierarchy, root)
+                        result = apply_live_canvas_event(packet, session)
+                        if result and result["ok"]:
+                            refresh()
+                            _sync_change_history_hud(session)
+                    except (
+                        NativeBridgeError,
+                        LiveEditError,
+                        OSError,
+                        ValueError,
+                    ) as exc:
+                        hud.send(
+                            {"type": "status", "state": "error", "message": str(exc)}
+                        )
+        except KeyboardInterrupt:
+            return 0
+
+
 def run_canvas(args: argparse.Namespace) -> int:
     url = str(getattr(args, "url", "") or "").strip()
+    native = bool(getattr(args, "ios", False) or getattr(args, "app", None))
+    if native and url:
+        raise DesignError("Choose a native target or a web URL")
+    if native or (getattr(args, "metro", None) and not url):
+        return run_native_canvas(args)
     if not url:
-        raise DesignError("canvas requires a target URL")
+        raise DesignError("canvas requires a target URL, --ios, --app, or --metro")
+    if getattr(args, "metro", None):
+        raise DesignError("--metro requires a native target without a web URL")
 
     cdp_port: int | None = getattr(args, "cdp", None)
     session = (
@@ -3344,12 +3639,12 @@ def run_canvas(args: argparse.Namespace) -> int:
         def _browser_screenshot() -> dict[str, Any] | None:
             hide_js = (
                 "(() => { const h = document.querySelector("
-                + json.dumps(HOST_TAG if "HOST_TAG" in globals() else "agent-do-canvas")
+                + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
                 + "); if (!h) return false; h.style.setProperty('visibility', 'hidden', 'important'); return true; })()"
             )
             show_js = (
                 "(() => { const h = document.querySelector("
-                + json.dumps(HOST_TAG if "HOST_TAG" in globals() else "agent-do-canvas")
+                + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
                 + "); if (h) h.style.removeProperty('visibility'); return true; })()"
             )
             hid = False
