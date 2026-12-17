@@ -32,7 +32,22 @@ except ModuleNotFoundError:
 # Code kills it and drops its output. The subprocess gets what is left of that
 # window minus the time already spent here, and a margin to print in.
 REGISTERED_HOOK_TIMEOUT_SECONDS = 5.0
+CI_HOOK_TIMEOUT_SECONDS = 12.0
 PRINT_MARGIN_SECONDS = 0.3
+
+
+def hook_timeout_seconds() -> float:
+    raw = os.environ.get("AGENT_DO_HOOK_DEADLINE_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed >= 1.0:
+                return parsed
+        except ValueError:
+            pass
+    if os.environ.get("CI"):
+        return CI_HOOK_TIMEOUT_SECONDS
+    return REGISTERED_HOOK_TIMEOUT_SECONDS
 
 EVENT_KINDS = {
     "UserPromptSubmit": "prompt",
@@ -167,8 +182,11 @@ def main() -> None:
     # Claim-time topic lookup reads Manna; it never runs the supplied command.
     command = next((v for k, v in sensors if k == "command"), "")
     claim = re.search(r"(?:^|[\s;&|])(?:agent-do\s+)?manna\s+claim\s+(mn-[0-9a-f]+)(?=\s|$|[;&|])", command)
+    total_timeout = hook_timeout_seconds()
     if claim:
-        raw = run_bounded([agent_do, "manna", "show", claim[1], "--json"], cwd, 1.5)
+        remaining = total_timeout - (time.monotonic() - HOOK_START) - PRINT_MARGIN_SECONDS
+        claim_budget = min(max(2.5, total_timeout * 0.5), remaining)
+        raw = run_bounded([agent_do, "manna", "show", claim[1], "--json"], cwd, claim_budget)
         try:
             item = json.loads(raw)
             item = item.get("result", item).get("issue", {})
@@ -193,7 +211,7 @@ def main() -> None:
         already = {item for values in seen.values() if isinstance(values, list) for item in values}
         fresh, contexts = [], []
         for kind, value in sensors:
-            budget = REGISTERED_HOOK_TIMEOUT_SECONDS - (time.monotonic() - HOOK_START) - PRINT_MARGIN_SECONDS
+            budget = total_timeout - (time.monotonic() - HOOK_START) - PRINT_MARGIN_SECONDS
             raw = run_bounded([agent_do, "zpc", "inject", "--trigger", kind, value, "--json"], cwd, budget)
             try:
                 payload = json.loads(raw)

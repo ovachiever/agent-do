@@ -84,6 +84,17 @@ class TestCIPlan(unittest.TestCase):
         self.assertIn("tests/test_hygiene_hooks.py", hygiene_plan.suites)
         self.assertFalse(hygiene_plan.needs_browser)
 
+        zpc_hook_plan = plan_ci(
+            REPO_ROOT,
+            changed_files=["hooks/claude/agent-do-zpc-trigger.py"],
+        )
+        self.assertEqual(zpc_hook_plan.tier, "targeted")
+        self.assertIn("tests/test_zpc_v2.py", zpc_hook_plan.suites)
+        self.assertIn("tests/test_install_specs.py", zpc_hook_plan.suites)
+        self.assertNotIn("tools/agent-design/test/test_audit.py", zpc_hook_plan.suites)
+        self.assertNotIn("tests/test_coord_v2.py", zpc_hook_plan.suites)
+        self.assertFalse(zpc_hook_plan.needs_browser)
+
     def test_browser_and_design_tools_enable_playwright(self) -> None:
         design_plan = plan_ci(
             REPO_ROOT,

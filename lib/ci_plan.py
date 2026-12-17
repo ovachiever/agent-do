@@ -428,18 +428,26 @@ def plan_ci(
         if top == "hooks":
             runtime = parts[1] if len(parts) >= 2 else ""
             stem = PurePosixPath(path).stem
-            hook_re = re.compile(
-                rf"(?:{re.escape(path)}|\b{re.escape(stem)}\b"
-                + (rf"|hooks/{re.escape(runtime)}\b" if runtime else "")
-                + r")"
-            )
+            hook_re = re.compile(rf"(?:{re.escape(path)}|\b{re.escape(stem)}\b)")
             for suite in suites:
-                if (
-                    "hook" in suite.key
-                    or (runtime and runtime in suite.key)
-                    or hook_re.search(corpora[suite.key])
-                ):
+                if hook_re.search(corpora[suite.key]):
                     selected.add(suite.key)
+            for core_hook_suite in (
+                "tests/test_install_specs.py",
+                "tests/test_global_hooks_nonblocking.py",
+                "tests/test_hook_outcome_telemetry.py",
+            ):
+                if core_hook_suite in suite_by_key:
+                    selected.add(core_hook_suite)
+            if runtime == "antigravity":
+                for agy_suite in (
+                    "tests/test_antigravity_hooks_install.py",
+                    "tests/test_antigravity_lifecycle.py",
+                ):
+                    if agy_suite in suite_by_key:
+                        selected.add(agy_suite)
+            elif runtime == "opencode" and "tests/test_opencode_hooks.py" in suite_by_key:
+                selected.add("tests/test_opencode_hooks.py")
             continue
 
         # 5. Core bin helpers: bin/<name>
