@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import re
@@ -732,7 +733,7 @@ def parse_color(value: str) -> ParsedColor:
         )
         if chroma < 0.0:
             raise ValueError(f"oklch() chroma '{c_tok}' cannot be negative")
-        achromatic = chroma < 1e-6 or h_tok.strip().lower() == "none"
+        achromatic = chroma == 0.0 or h_tok.strip().lower() == "none"
         hue_deg = 0.0 if achromatic else _parse_angle_deg(h_tok)
         rad = math.radians(hue_deg)
         ok_a = 0.0 if achromatic else chroma * math.cos(rad)
@@ -812,6 +813,85 @@ def parse_css_color_rgb(value: str) -> tuple[int, int, int] | None:
     except ValueError:
         return None
     return (round(parsed.r * 255), round(parsed.g * 255), round(parsed.b * 255))
+
+
+# CSS Color 4 sample conversion matrices, D65 throughout:
+# https://www.w3.org/TR/css-color-4/#color-conversion-code
+_SRGB_TO_XYZ = (
+    (506752 / 1228815, 87881 / 245763, 12673 / 70218),
+    (87098 / 409605, 175762 / 245763, 12673 / 175545),
+    (7918 / 409605, 87881 / 737289, 1001167 / 1053270),
+)
+_XYZ_TO_SRGB = (
+    (12831 / 3959, -329 / 214, -1974 / 3959),
+    (-851781 / 878810, 1648619 / 878810, 36519 / 878810),
+    (705 / 12673, -2585 / 12673, 705 / 667),
+)
+_XYZ_TO_P3 = (
+    (446124 / 178915, -333277 / 357830, -72051 / 178915),
+    (-14852 / 17905, 63121 / 35810, 423 / 17905),
+    (11844 / 330415, -50337 / 660830, 316169 / 330415),
+)
+
+
+def _matrix_rgb(matrix: Any, vector: Any) -> tuple[float, float, float]:
+    x, y, z = (sum(a * b for a, b in zip(row, vector)) for row in matrix)
+    return x, y, z
+
+
+def _oklab_to_xyz(lightness: float, a: float, b: float) -> tuple[float, float, float]:
+    lms = _matrix_rgb(
+        (
+            (1.0, 0.3963377773761749, 0.2158037573099136),
+            (1.0, -0.1055613458156586, -0.0638541728258133),
+            (1.0, -0.0894841775298119, -1.2914855480194092),
+        ),
+        (lightness, a, b),
+    )
+    return _matrix_rgb(
+        (
+            (1.2268798758459243, -0.5578149944602171, 0.2813910456659647),
+            (-0.0405757452148008, 1.1122868032803170, -0.0717110580655164),
+            (-0.0763729366746601, -0.4214933324022432, 1.5869240198367816),
+        ),
+        tuple(v**3 for v in lms),
+    )
+
+
+def _xyz_to_encoded_rgb(xyz: Any, matrix: Any) -> tuple[float, float, float]:
+    # Clamp only in the destination gamut, never in an intermediate sRGB space.
+    r, g, b = (_linear_to_srgb_channel(v) for v in _matrix_rgb(matrix, xyz))
+    return r, g, b
+
+
+def oklch_to_display_p3(l: float, c: float, h_deg: float) -> tuple[float, float, float]:  # noqa: E741 - public color-coordinate API
+    """Convert normalized OKLCH to encoded Display-P3, clipping destination channels."""
+    if not all(math.isfinite(v) for v in (l, c, h_deg)) or c < 0:
+        raise ValueError("OKLCH requires finite coordinates and nonnegative chroma")
+    angle = math.radians(h_deg)
+    xyz = _oklab_to_xyz(_clamp01(l), c * math.cos(angle), c * math.sin(angle))
+    return _xyz_to_encoded_rgb(xyz, _XYZ_TO_P3)
+
+
+def resolve_color_targets(value: str) -> dict[str, Any]:
+    """Resolve a literal after DTCG expansion into native sRGB and Display-P3."""
+    parsed = parse_color(value)
+    if not all(math.isfinite(v) for v in vars(parsed).values()):
+        raise ValueError(f"Non-finite color: {value!r}")
+    if value.strip().lower().startswith(("oklch(", "oklab(")):
+        xyz = _oklab_to_xyz(parsed.ok_l, parsed.ok_a, parsed.ok_b)
+        srgb = _xyz_to_encoded_rgb(xyz, _XYZ_TO_SRGB)
+    else:
+        srgb = (parsed.r, parsed.g, parsed.b)
+        xyz = _matrix_rgb(_SRGB_TO_XYZ, tuple(_srgb_to_linear_channel(v) for v in srgb))
+    p3 = _xyz_to_encoded_rgb(xyz, _XYZ_TO_P3)
+    r, g, b = (int(math.floor(v * 255 + 0.5)) for v in srgb)
+    native = (
+        f"rgba({r}, {g}, {b}, {parsed.a:.9g})"
+        if parsed.a < 1.0
+        else f"#{r:02X}{g:02X}{b:02X}"
+    )
+    return {"hex": native, "srgb": (*srgb, parsed.a), "display_p3": (*p3, parsed.a)}
 
 
 def _stdlib_yaml_load(text: str) -> Any:
@@ -2286,3 +2366,272 @@ def compile_tokens_css(
         )
 
     return "\n\n".join(blocks) + "\n"
+
+
+def dimension_to_points(value: Any, *, em_size: float = 16.0) -> float:
+    """Convert CSS lengths to points; fluid clamp sizes use the mobile-first minimum."""
+    raw = str(value).strip()
+    if raw.startswith("clamp(") and raw.endswith(")"):
+        parts = _split_top_level(raw[6:-1])
+        if len(parts) != 3:
+            raise DesignError(f"Invalid native clamp dimension: {value!r}")
+        minimum = dimension_to_points(parts[0], em_size=em_size)
+        maximum = dimension_to_points(parts[2], em_size=em_size)
+        if minimum > maximum or not re.fullmatch(
+            r"[\d.]+(?:vw|vh|rem|px|pt|em)", parts[1].strip()
+        ):
+            raise DesignError(f"Unsupported native clamp dimension: {value!r}")
+        return minimum
+    match = re.fullmatch(r"([+-]?(?:\d+(?:\.\d*)?|\.\d+))(rem|px|pt|em)?", raw)
+    if isinstance(value, bool) or not match:
+        raise DesignError(f"Native tokens require a numeric length, got {value!r}")
+    number = float(match.group(1))
+    scale = {"rem": 16.0, "em": em_size}.get(match.group(2), 1.0)
+    result = number * scale
+    if not math.isfinite(result):
+        raise DesignError(f"Non-finite native dimension: {value!r}")
+    return result
+
+
+def duration_to_milliseconds(value: Any) -> float:
+    result = _parse_duration_ms(value)
+    if result is None or not math.isfinite(result) or result < 0:
+        raise DesignError(
+            f"Native tokens require a nonnegative duration, got {value!r}"
+        )
+    return result
+
+
+def duration_to_seconds(value: Any) -> float:
+    return duration_to_milliseconds(value) / 1000.0
+
+
+def _native_token_values(spec: dict[str, Any]) -> dict[str, Any]:
+    tokens, errors, _ = resolve_dtcg_tokens(spec.get("tokens", spec))
+    if spec.get("broken_refs") or errors:
+        raise DesignError(
+            "Cannot compile native tokens with unresolved DTCG references"
+        )
+    result: dict[str, Any] = {}
+    try:
+        result["colors"] = {
+            key: resolve_color_targets(value)
+            for key, value in sorted(tokens.get("colors", {}).items())
+        }
+    except (ValueError, TypeError) as exc:
+        raise DesignError(f"Invalid native color: {exc}") from exc
+    for source, dest in (("spacing", "spacing"), ("rounded", "radii")):
+        result[dest] = {
+            key: dimension_to_points(value)
+            for key, value in sorted(tokens.get(source, {}).items())
+        }
+    typography = {}
+    for key, value in sorted(tokens.get("typography", {}).items()):
+        size = dimension_to_points(value.get("fontSize", "16px"))
+        leading = value.get("lineHeight", 1.0)
+        if re.fullmatch(r"[\d.]+", str(leading)):
+            line_height = float(leading) * size
+        elif str(leading).endswith("%"):
+            line_height = float(str(leading)[:-1]) * size / 100.0
+        else:
+            line_height = dimension_to_points(leading, em_size=size)
+        weight = str(value.get("fontWeight", "400"))
+        weight = {"normal": "400", "bold": "700"}.get(weight, weight)
+        if weight not in {str(i) for i in range(100, 1000, 100)}:
+            raise DesignError(f"Unsupported native font weight: {weight!r}")
+        if size <= 0 or not math.isfinite(line_height) or line_height < 0:
+            raise DesignError(f"Invalid native typography dimensions for {key!r}")
+        typography[key] = {
+            "fontFamily": str(value.get("fontFamily", "System"))
+            .split(",")[0]
+            .strip()
+            .strip("\"'"),
+            "fontSize": size,
+            "lineHeight": line_height,
+            "fontWeight": weight,
+            "letterSpacing": dimension_to_points(
+                value.get("letterSpacing", 0), em_size=size
+            ),
+        }
+    result["typography"] = typography
+    result["motion"] = {
+        key: {
+            "durationMs": duration_to_milliseconds(
+                value.get("duration", 0) if isinstance(value, dict) else value
+            ),
+            "delayMs": duration_to_milliseconds(
+                value.get("delay", 0) if isinstance(value, dict) else 0
+            ),
+            "easing": str(
+                value.get("timingFunction", "ease-in-out")
+                if isinstance(value, dict)
+                else "ease-in-out"
+            ),
+        }
+        for key, value in sorted(tokens.get("motion", {}).items())
+    }
+    return result
+
+
+def _rn_token_values(spec: dict[str, Any]) -> dict[str, Any]:
+    values = _native_token_values(spec)
+    values["colors"] = {key: value["hex"] for key, value in values["colors"].items()}
+    return values
+
+
+def compile_tokens_rn(
+    spec: dict[str, Any], *, proto_tokens: list[dict[str, Any]] | None = None
+) -> str:
+    """Emit dependency-free TypeScript tokens, with numeric native lengths and durations."""
+    values = _rn_token_values(spec)
+    blocks = [
+        "// Generated from DESIGN.md. Lengths are points; durations are milliseconds.\n"
+        "// Fluid clamp sizes use their minimum; 1rem = 16pt."
+    ]
+    for key, value in values.items():
+        blocks.append(
+            f"export const {key} = {json.dumps(value, indent=2, ensure_ascii=False)} as const;"
+        )
+    names = list(values)
+    if proto_tokens is not None:
+        themes = {i: _rn_token_values(proto) for i, proto in enumerate(proto_tokens, 1)}
+        blocks.append(
+            f"export const protoThemes = {json.dumps(themes, indent=2, ensure_ascii=False)} as const;"
+        )
+        names.append("protoThemes")
+    blocks.append("export const tokens = { " + ", ".join(names) + " } as const;")
+    blocks.append("export type DesignTokens = typeof tokens;")
+    return "\n\n".join(blocks) + "\n"
+
+
+def _swift_identifier(raw: str) -> str:
+    words = re.findall(r"[A-Za-z0-9]+", raw)
+    name = words[0][:1].lower() + words[0][1:] if words else "token"
+    name += "".join(word[:1].upper() + word[1:] for word in words[1:])
+    if name[0].isdigit():
+        name = "token" + name[:1].upper() + name[1:]
+    # Declarations backtick identifiers so Swift keywords remain valid token names.
+    return name
+
+
+def _swift_string(value: str) -> str:
+    # Escape one scalar at a time so literal backslashes cannot become interpolation.
+    escapes = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+    return (
+        '"'
+        + "".join(
+            escapes.get(c, f"\\u{{{ord(c):x}}}" if ord(c) < 32 else c) for c in value
+        )
+        + '"'
+    )
+
+
+def _swift_enum(name: str, declarations: list[tuple[str, str]]) -> list[str]:
+    seen: set[str] = set()
+    lines = [f"public enum {name} {{"]
+    for raw_name, declaration in declarations:
+        identifier = _swift_identifier(raw_name)
+        if identifier in seen:
+            raise DesignError(
+                f"Swift token identifier collision in {name}: {raw_name!r}"
+            )
+        seen.add(identifier)
+        lines.append(f"    public static let `{identifier}`{declaration}")
+    return lines + ["}"]
+
+
+def _swift_token_members(spec: dict[str, Any]) -> list[str]:
+    values = _native_token_values(spec)
+    groups: list[list[str]] = []
+    colors = []
+    for key, value in values["colors"].items():
+        r, g, b, a = value["display_p3"]
+        colors.append(
+            (
+                key,
+                f" = Color(.displayP3, red: {r:.12g}, green: {g:.12g}, blue: {b:.12g}, opacity: {a:.12g})",
+            )
+        )
+    groups.append(_swift_enum("Colors", colors))
+    for source, enum in (("spacing", "Spacing"), ("radii", "Radius")):
+        groups.append(
+            _swift_enum(
+                enum, [(k, f": CGFloat = {v:.12g}") for k, v in values[source].items()]
+            )
+        )
+    typography = []
+    weights = dict(
+        zip(
+            range(100, 1000, 100),
+            (
+                "ultraLight",
+                "thin",
+                "light",
+                "regular",
+                "medium",
+                "semibold",
+                "bold",
+                "heavy",
+                "black",
+            ),
+        )
+    )
+    for key, value in values["typography"].items():
+        size = value["fontSize"]
+        family = value["fontFamily"]
+        weight = weights[int(value["fontWeight"])]
+        font = (
+            f"Font.system(size: {size:.12g}, weight: .{weight})"
+            if family in {"System", "system-ui", "sans-serif", "-apple-system"}
+            else f"Font.custom({_swift_string(family)}, size: {size:.12g}).weight(.{weight})"
+        )
+        typography.extend(
+            [
+                (key, f": Font = {font}"),
+                (key + "-size", f": CGFloat = {size:.12g}"),
+                (
+                    key + "-line-spacing",
+                    f": CGFloat = {max(0.0, value['lineHeight'] - size):.12g}",
+                ),
+                (key + "-letter-spacing", f": CGFloat = {value['letterSpacing']:.12g}"),
+            ]
+        )
+    groups.append(_swift_enum("Typography", typography))
+    motion = []
+    for key, value in values["motion"].items():
+        seconds = value["durationMs"] / 1000.0
+        delay = value["delayMs"] / 1000.0
+        motion.extend(
+            [
+                (key + "-duration", f": Double = {seconds:.12g}"),
+                (key + "-delay", f": Double = {delay:.12g}"),
+                (
+                    key,
+                    f": Animation = Animation.easeInOut(duration: {seconds:.12g}).delay({delay:.12g})",
+                ),
+            ]
+        )
+    groups.append(_swift_enum("Motion", motion))
+    return [line for group in groups for line in group]
+
+
+def compile_tokens_swiftui(
+    spec: dict[str, Any], *, proto_tokens: list[dict[str, Any]] | None = None
+) -> str:
+    """Emit SwiftUI tokens with Display-P3 colors, point lengths and second durations."""
+    lines = [
+        "// Generated from DESIGN.md. Lengths are points; durations are seconds.",
+        "// Fluid clamp sizes use their minimum; 1rem = 16pt.",
+        "import SwiftUI",
+        "",
+        "public enum DesignTokens {",
+    ]
+    lines += ["    " + line for line in _swift_token_members(spec)]
+    if proto_tokens is not None:
+        lines.append("    public enum ProtoThemes {")
+        for index, proto in enumerate(proto_tokens, 1):
+            lines.append(f"        public enum Proto{index} {{")
+            lines += ["            " + line for line in _swift_token_members(proto)]
+            lines.append("        }")
+        lines.append("    }")
+    return "\n".join(lines + ["}", ""])

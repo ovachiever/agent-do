@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
 try:
     import tomllib  # type: ignore[import-not-found]
 except ModuleNotFoundError:  # pragma: no cover
@@ -25,6 +26,8 @@ from typing import Any
 from design_browser import DesignError
 from design_spec import (
     compile_tokens_css,
+    compile_tokens_rn,
+    compile_tokens_swiftui,
     contrast_ratio,
     lint_design_md,
     load_design_md,
@@ -61,6 +64,92 @@ ROUTE_FILE_EXTENSIONS: tuple[str, ...] = (
     ".astro",
     ".html",
 )
+
+SWIFT_PROTO_ROOTS: tuple[str, ...] = ("Protos", "Sources/Protos")
+
+
+def detect_project_targets(root: Path) -> list[str]:
+    """Inspect app and workspace sources, excluding generated/vendor trees and symlinks."""
+    found: set[str] = set()
+    excluded = {"node_modules", "vendor", "Pods", "build", "dist", "DerivedData"}
+    web_deps = {
+        "next",
+        "react-dom",
+        "react-native-web",
+        "vite",
+        "astro",
+        "nuxt",
+        "vue",
+        "svelte",
+        "@sveltejs/kit",
+        "@angular/core",
+    }
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        base = Path(directory)
+        dirs[:] = sorted(
+            d
+            for d in dirs
+            if not d.startswith(".")
+            and d not in excluded
+            and not (base / d).is_symlink()
+        )
+        if any(d.endswith((".xcodeproj", ".xcworkspace")) for d in dirs):
+            found.add("swiftui")
+        for name in sorted(files):
+            path = base / name
+            if path.is_symlink():
+                continue
+            if name == "package.json":
+                try:
+                    package = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(package, dict):
+                    continue
+                deps = set()
+                for section in ("dependencies", "devDependencies", "peerDependencies"):
+                    if isinstance(package.get(section), dict):
+                        deps.update(package[section])
+                if deps & {"react-native", "expo"}:
+                    found.add("rn")
+                if deps & web_deps:
+                    found.add("web")
+            elif name in {
+                "app.json",
+                "app.config.js",
+                "app.config.ts",
+                "app.config.mjs",
+                "app.config.cjs",
+                "expo.config.js",
+                "expo.config.ts",
+            }:
+                found.add("rn")
+            elif name == "Package.swift":
+                found.add("swiftui")
+            elif path.suffix == ".swift":
+                try:
+                    if re.search(
+                        r"\bimport\s+SwiftUI\b", path.read_text(encoding="utf-8")
+                    ):
+                        found.add("swiftui")
+                except (OSError, UnicodeError):
+                    pass
+            elif path.suffix.lower() in {
+                ".html",
+                ".htm",
+                ".css",
+                ".scss",
+                ".sass",
+                ".less",
+                ".vue",
+                ".svelte",
+                ".astro",
+            }:
+                found.add("web")
+    if not found or {"rn", "swiftui"}.issubset(found):
+        found.add("web")
+    return [target for target in ("web", "rn", "swiftui") if target in found]
+
 
 SAFE_PROTO_TREE_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -302,6 +391,9 @@ ROUTE_SCAN_DIRS: tuple[str, ...] = (
     "routes",
     "src/components",
     "components",
+    "Sources",
+    "Views",
+    "Protos",
 )
 
 ROUTE_SCAN_MAX_ENTRIES = 120
@@ -630,10 +722,18 @@ def _extract_toml_manifest(directory: Path) -> tuple[str, str, list[str]]:
                 wpkg = data["workspace"].get("package")
                 if isinstance(wpkg, dict):
                     pkg = wpkg
-            if not found_name and isinstance(pkg.get("name"), str) and pkg["name"].strip():
+            if (
+                not found_name
+                and isinstance(pkg.get("name"), str)
+                and pkg["name"].strip()
+            ):
                 found_name = pkg["name"].strip()
                 tokens.extend(_tokenize_words(found_name))
-            if not found_desc and isinstance(pkg.get("description"), str) and pkg["description"].strip():
+            if (
+                not found_desc
+                and isinstance(pkg.get("description"), str)
+                and pkg["description"].strip()
+            ):
                 found_desc = _sanitize_project_text(pkg["description"])
                 tokens.extend(_tokenize_words(found_desc))
             if isinstance(pkg.get("keywords"), list):
@@ -692,7 +792,7 @@ def _discover_route_stems(resolved: Path) -> list[str]:
                 if fname.startswith((".", "_", "+", "proto-")):
                     continue
                 p = Path(fname)
-                if p.suffix.lower() not in ROUTE_FILE_EXTENSIONS:
+                if p.suffix.lower() not in (*ROUTE_FILE_EXTENSIONS, ".swift"):
                     continue
                 stem = p.stem
                 if stem.endswith((".test", ".spec", ".stories", ".d")):
@@ -850,7 +950,9 @@ def discover_project_context(
 
     _harvest_package_json(resolved / "package.json", is_local=True)
 
-    local_toml_name, local_toml_desc, local_toml_tokens = _extract_toml_manifest(resolved)
+    local_toml_name, local_toml_desc, local_toml_tokens = _extract_toml_manifest(
+        resolved
+    )
     if local_toml_name and name_is_generic:
         name = _humanize_project_name(local_toml_name)
         name_is_generic = _is_generic_subpackage_name(local_toml_name)
@@ -877,7 +979,11 @@ def discover_project_context(
             was_generic_before_anc = name_is_generic
             _harvest_package_json(anc / "package.json", is_local=False)
             anc_toml_name, anc_toml_desc, anc_toml_tokens = _extract_toml_manifest(anc)
-            if anc_toml_name and name_is_generic and not _is_generic_subpackage_name(anc_toml_name):
+            if (
+                anc_toml_name
+                and name_is_generic
+                and not _is_generic_subpackage_name(anc_toml_name)
+            ):
                 name = _humanize_project_name(anc_toml_name)
                 name_is_generic = False
             if anc_toml_desc and not summary:
@@ -885,7 +991,11 @@ def discover_project_context(
             keywords.extend(anc_toml_tokens)
             for doc_name in ("README.md", "AGENTS.md", "CLAUDE.md"):
                 h1, para, doc_tokens = _extract_markdown_summary(anc / doc_name)
-                if doc_name == "README.md" and h1 and (name_is_generic or was_generic_before_anc):
+                if (
+                    doc_name == "README.md"
+                    and h1
+                    and (name_is_generic or was_generic_before_anc)
+                ):
                     name = h1
                     name_is_generic = False
                     was_generic_before_anc = False
@@ -1245,24 +1355,28 @@ def deal_orthogonal_briefs(
         # Fallback if a paper band was completely exhausted by synthetic history
         for band in ("light", "mid", "dark"):
             if not by_paper[band]:
-                fallback_band = [
-                    a
-                    for a in archetypes
-                    if a["paper_band"] == band
-                    and a["slug"] not in blocked_slugs
-                    and (
-                        mode_hint != "operate"
-                        or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
-                    )
-                ] or [
-                    a
-                    for a in archetypes
-                    if a["paper_band"] == band
-                    and (
-                        mode_hint != "operate"
-                        or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
-                    )
-                ] or [a for a in archetypes if a["paper_band"] == band]
+                fallback_band = (
+                    [
+                        a
+                        for a in archetypes
+                        if a["paper_band"] == band
+                        and a["slug"] not in blocked_slugs
+                        and (
+                            mode_hint != "operate"
+                            or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+                        )
+                    ]
+                    or [
+                        a
+                        for a in archetypes
+                        if a["paper_band"] == band
+                        and (
+                            mode_hint != "operate"
+                            or a["slug"] not in OPERATE_INCOMPATIBLE_SLUGS
+                        )
+                    ]
+                    or [a for a in archetypes if a["paper_band"] == band]
+                )
                 fallback_band.sort(key=lambda a: scores[a["slug"]], reverse=True)
                 by_paper[band] = fallback_band
 
@@ -1503,7 +1617,11 @@ def build_design_md_content(
             f'- **Route `{p["route"]}` (`[data-proto="{p["index"]}"]`):** '
             f"**{p['archetype_name']}** (`{p['archetype']}`, `{p['triple']}`) × "
             f"**{p['macrostructure_name']}** (`{p['macrostructure']}`, grid `{p['grid']}`). "
-            f"Scoped stylesheet: `{p['tokens_css']}`."
+            + (
+                f"Scoped stylesheet: `{p['tokens_css']}`."
+                if p.get("tokens_css")
+                else f"Native theme: `{p['native_themes']['swiftui']}`."
+            )
             for p in explore_protos
         )
         explore_banner = (
@@ -1914,11 +2032,32 @@ def _plan_losing_proto_cleanup(
                     if m_file:
                         discovered_indices.add(int(m_file.group(1)))
 
+    for rel_root in SWIFT_PROTO_ROOTS:
+        route_root = resolved_root / rel_root
+        if route_root.is_symlink() or not route_root.is_dir():
+            continue
+        for child in route_root.iterdir():
+            match = re.fullmatch(r"Proto([1-9]\d*)View\.swift", child.name)
+            if match:
+                discovered_indices.add(int(match.group(1)))
+
     losers = sorted(k for k in discovered_indices if k != winner_idx)
     plan: list[tuple[str, Path, bool]] = []
     seen_rels: set[str] = set()
 
     for k in losers:
+        for rel_root in SWIFT_PROTO_ROOTS:
+            candidate = resolved_root / rel_root / f"Proto{k}View.swift"
+            if candidate.exists() or candidate.is_symlink():
+                _assert_contained_non_symlink(resolved_root, candidate)
+                if candidate.is_file():
+                    plan.append(
+                        (
+                            candidate.relative_to(resolved_root).as_posix(),
+                            candidate,
+                            False,
+                        )
+                    )
         for rel_root in ROUTE_ROOT_CANDIDATES:
             route_root = resolved_root / rel_root
             if not route_root.exists() and not route_root.is_symlink():
@@ -2043,6 +2182,55 @@ def _run_lint_mode(target_dir: Path, as_json: bool) -> int:
     return 0 if valid else 1
 
 
+def _compile_token_artifacts(
+    target_dir: Path,
+    spec: dict[str, Any],
+    targets: list[str],
+    *,
+    proto_tokens: list[dict[str, Any]] | None = None,
+) -> list[str]:
+    """Compile all requested formats before writing any token artifact."""
+    if proto_tokens is None and spec.get("status") == "exploring":
+        proto_tokens = []
+        records = sorted(
+            (target_dir / ".design" / "protos").glob("proto-*.json"),
+            key=lambda path: int(path.stem.split("-")[-1]),
+        )
+        for path in records:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            proto_tokens.append(record["archetype_data"])
+        if not proto_tokens:
+            raise DesignError(
+                "Exploring DESIGN.md requires its prototype records before compilation"
+            )
+    artifacts: dict[str, str] = {}
+    if "web" in targets or "rn" in targets:
+        artifacts["tokens.css"] = compile_tokens_css(spec)
+    if "rn" in targets:
+        artifacts["tokens.ts"] = compile_tokens_rn(spec, proto_tokens=proto_tokens)
+    if "swiftui" in targets:
+        artifacts["DesignTokens.swift"] = compile_tokens_swiftui(
+            spec, proto_tokens=proto_tokens
+        )
+    output_dir = target_dir / ".design"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for name, content in artifacts.items():
+        (output_dir / name).write_text(content, encoding="utf-8")
+    return [str(output_dir / name) for name in artifacts]
+
+
+def _token_result_fields(
+    target_dir: Path, targets: list[str], compiled_files: list[str]
+) -> dict[str, Any]:
+    return {
+        "targets": targets,
+        "compiled_files": compiled_files,
+        "tokens_css": str(target_dir / ".design" / "tokens.css")
+        if {"web", "rn"}.intersection(targets)
+        else None,
+    }
+
+
 def _write_explore_bundle(
     *,
     target_dir: Path,
@@ -2050,13 +2238,15 @@ def _write_explore_bundle(
     project_summary: str,
     proto_tuples: list[tuple[dict[str, Any], dict[str, Any], str | None]],
     round_num: int,
-) -> list[dict[str, Any]]:
+    targets: list[str],
+) -> tuple[list[dict[str, Any]], list[str]]:
     protos_dir = target_dir / ".design" / "protos"
     if protos_dir.is_dir():
         shutil.rmtree(protos_dir)
     protos_dir.mkdir(parents=True, exist_ok=True)
 
     proto_summaries: list[dict[str, Any]] = []
+    scoped_files: list[str] = []
     for idx, (arch, macro, mutation_note) in enumerate(proto_tuples, start=1):
         record, scoped_css = _build_proto_record(
             index=idx,
@@ -2067,14 +2257,21 @@ def _write_explore_bundle(
             macrostructure=macro,
             mutation_note=mutation_note,
         )
+        record["native_themes"] = {}
+        if "rn" in targets:
+            record["native_themes"]["rn"] = f"protoThemes[{idx}]"
+        if "swiftui" in targets:
+            record["native_themes"]["swiftui"] = f"DesignTokens.ProtoThemes.Proto{idx}"
+        if not {"web", "rn"}.intersection(targets):
+            record["tokens_css"] = None
         (protos_dir / f"proto-{idx}.json").write_text(
             json.dumps(record, indent=2) + "\n",
             encoding="utf-8",
         )
-        (protos_dir / f"proto-{idx}.tokens.css").write_text(
-            scoped_css,
-            encoding="utf-8",
-        )
+        if "web" in targets or "rn" in targets:
+            scoped_path = protos_dir / f"proto-{idx}.tokens.css"
+            scoped_path.write_text(scoped_css, encoding="utf-8")
+            scoped_files.append(str(scoped_path))
         summary_entry = {
             k: v
             for k, v in record.items()
@@ -2096,9 +2293,9 @@ def _write_explore_bundle(
     design_path.write_text(root_md, encoding="utf-8")
 
     spec = load_design_md(design_path)
-    tokens_path = target_dir / ".design" / "tokens.css"
-    tokens_path.parent.mkdir(parents=True, exist_ok=True)
-    tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
+    compiled_files = _compile_token_artifacts(
+        target_dir, spec, targets, proto_tokens=[arch for arch, _, _ in proto_tuples]
+    )
 
     errors = [f for f in lint_design_md(design_path) if f["severity"] == "error"]
     if errors:
@@ -2106,7 +2303,7 @@ def _write_explore_bundle(
             f"Generated exploring DESIGN.md failed lint: {errors[0]['message']}"
         )
 
-    return proto_summaries
+    return proto_summaries, compiled_files + scoped_files
 
 
 def run_init(args: argparse.Namespace) -> int:
@@ -2120,6 +2317,16 @@ def run_init(args: argparse.Namespace) -> int:
     explicit_archetype: str | None = getattr(args, "archetype", None)
     mode_override: str | None = getattr(args, "mode", None)
     brief_override: str | None = getattr(args, "brief", None)
+    target = getattr(args, "target", None) or "auto"
+    if target not in {"auto", "web", "rn", "swiftui", "all"}:
+        raise DesignError(f"Unknown design target: {target!r}")
+    targets = (
+        detect_project_targets(target_dir)
+        if target == "auto"
+        else ["web", "rn", "swiftui"]
+        if target == "all"
+        else [target]
+    )
 
     if lint_only:
         return _run_lint_mode(target_dir, as_json)
@@ -2147,12 +2354,13 @@ def run_init(args: argparse.Namespace) -> int:
             explicit_slug=explicit_archetype,
         )
         proto_tuples = [(arch, macro, None) for arch, macro in dealt]
-        proto_summaries = _write_explore_bundle(
+        proto_summaries, compiled_files = _write_explore_bundle(
             target_dir=target_dir,
             project_name=context["name"],
             project_summary=context["summary"],
             proto_tuples=proto_tuples,
             round_num=1,
+            targets=targets,
         )
         append_design_history(
             [
@@ -2175,6 +2383,21 @@ def run_init(args: argparse.Namespace) -> int:
             f"2. Build live routes {', '.join(p['route'] for p in proto_summaries)} in the app router using real domain copy and each brief's `section_sequence` + `grid`.",
             "3. Inspect side-by-side via `agent-do design canvas <url>`, then narrow with `agent-do design init --branch <IDX>` or lock winner with `agent-do design init --lock <IDX>`.",
         ]
+        if "rn" in targets or "swiftui" in targets:
+            imports = []
+            if "rn" in targets:
+                imports.append(
+                    "Import protoThemes from `.design/tokens.ts` and use protoThemes[1..N] in each Expo Router screen"
+                )
+            if "swiftui" in targets:
+                imports.append(
+                    "Add `.design/DesignTokens.swift` to the app target and use DesignTokens.ProtoThemes.Proto1..N in each SwiftUI view"
+                )
+            if "web" in targets:
+                imports.append(
+                    "Use `.design/tokens.css` and scoped prototype stylesheets for web routes"
+                )
+            instructions[0] = "1. " + "; ".join(imports) + "."
 
         if as_json:
             print(
@@ -2186,7 +2409,7 @@ def run_init(args: argparse.Namespace) -> int:
                         "round": 1,
                         "count": explore_n,
                         "design_md": str(target_dir / "DESIGN.md"),
-                        "tokens_css": str(target_dir / ".design" / "tokens.css"),
+                        **_token_result_fields(target_dir, targets, compiled_files),
                         "prototypes": proto_summaries,
                         "instructions": instructions,
                     },
@@ -2200,7 +2423,7 @@ def run_init(args: argparse.Namespace) -> int:
             for p in proto_summaries:
                 print(
                     f"  {p['route']} [{p['scope_selector']}]: {p['archetype']} ({p['triple']}) "
-                    f"x {p['macrostructure']} [grid: {p['grid']}] -> {p['tokens_css']}"
+                    f"x {p['macrostructure']} [grid: {p['grid']}] -> {p['tokens_css'] or p['native_themes']}"
                 )
             print("\nNext steps:")
             for step in instructions:
@@ -2221,12 +2444,13 @@ def run_init(args: argparse.Namespace) -> int:
         proj_summary = survivor.get("project_summary") or context["summary"]
 
         mutations = _mutate_survivor_for_branch(survivor, catalog)
-        proto_summaries = _write_explore_bundle(
+        proto_summaries, compiled_files = _write_explore_bundle(
             target_dir=target_dir,
             project_name=proj_name,
             project_summary=proj_summary,
             proto_tuples=[(a, m, note) for a, m, note in mutations],
             round_num=next_round,
+            targets=targets,
         )
         instructions = [
             f"1. Update `/proto-1..3` to reflect Round {next_round} structural/proportion mutations around `{survivor['archetype']}`.",
@@ -2241,6 +2465,7 @@ def run_init(args: argparse.Namespace) -> int:
                         "status": "exploring",
                         "round": next_round,
                         "branched_from": branch_idx,
+                        **_token_result_fields(target_dir, targets, compiled_files),
                         "archetype": survivor["archetype"],
                         "design_md": str(target_dir / "DESIGN.md"),
                         "prototypes": proto_summaries,
@@ -2303,9 +2528,7 @@ def run_init(args: argparse.Namespace) -> int:
             )
 
         spec = load_design_md(design_path, strict_yaml=True)
-        tokens_path = target_dir / ".design" / "tokens.css"
-        tokens_path.parent.mkdir(parents=True, exist_ok=True)
-        tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
+        compiled_files = _compile_token_artifacts(target_dir, spec, targets)
 
         deleted_routes = _cleanup_losing_proto_routes(
             target_dir,
@@ -2342,7 +2565,7 @@ def run_init(args: argparse.Namespace) -> int:
                         "macrostructure": win_macro["id"],
                         "grid": win_macro.get("grid") or win_arch["grid"],
                         "design_md": str(design_path),
-                        "tokens_css": str(tokens_path),
+                        **_token_result_fields(target_dir, targets, compiled_files),
                         "deleted": deleted_routes,
                         "lint_errors": 0,
                     },
@@ -2353,14 +2576,13 @@ def run_init(args: argparse.Namespace) -> int:
             print(
                 f"Locked /proto-{lock_idx} -> DESIGN.md ({win_arch['slug']} / {win_macro['id']}, status: locked)"
             )
-            print(f"  Tokens compiled: {tokens_path}")
+            print(f"  Tokens compiled: {', '.join(compiled_files)}")
             if deleted_routes:
                 print(f"  Cleaned losing artifacts: {', '.join(deleted_routes)}")
         return 0
 
     # Gear 2: Default `agent-do design init [--archetype SLUG]`
     design_path = target_dir / "DESIGN.md"
-    tokens_path = target_dir / ".design" / "tokens.css"
 
     if (
         design_path.is_file()
@@ -2394,8 +2616,7 @@ def run_init(args: argparse.Namespace) -> int:
             return 1
 
         spec = load_design_md(design_path, strict_yaml=True)
-        tokens_path.parent.mkdir(parents=True, exist_ok=True)
-        tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
+        compiled_files = _compile_token_artifacts(target_dir, spec, targets)
         craft = spec.get("craft", {})
         if as_json:
             print(
@@ -2406,13 +2627,15 @@ def run_init(args: argparse.Namespace) -> int:
                         "status": spec.get("status", "locked"),
                         "archetype": craft.get("archetype", "custom"),
                         "design_md": str(design_path),
-                        "tokens_css": str(tokens_path),
+                        **_token_result_fields(target_dir, targets, compiled_files),
                     },
                     indent=2,
                 )
             )
         else:
-            print(f"Compiled tokens from existing DESIGN.md -> {tokens_path}")
+            print(
+                f"Compiled tokens from existing DESIGN.md -> {', '.join(compiled_files)}"
+            )
         return 0
 
     history = load_design_history()
@@ -2437,8 +2660,7 @@ def run_init(args: argparse.Namespace) -> int:
         raise DesignError(f"Generated DESIGN.md failed lint: {errors[0]['message']}")
 
     spec = load_design_md(design_path)
-    tokens_path.parent.mkdir(parents=True, exist_ok=True)
-    tokens_path.write_text(compile_tokens_css(spec), encoding="utf-8")
+    compiled_files = _compile_token_artifacts(target_dir, spec, targets)
 
     append_design_history(
         [
@@ -2470,7 +2692,7 @@ def run_init(args: argparse.Namespace) -> int:
                     "macrostructure": chosen_macro["id"],
                     "grid": chosen_macro.get("grid") or chosen_arch["grid"],
                     "design_md": str(design_path),
-                    "tokens_css": str(tokens_path),
+                    **_token_result_fields(target_dir, targets, compiled_files),
                     "lint_errors": 0,
                     "lint_warnings": len(
                         [f for f in findings if f["severity"] == "warning"]
@@ -2484,6 +2706,6 @@ def run_init(args: argparse.Namespace) -> int:
             f"Initialized DESIGN.md ({chosen_arch['slug']} [{chosen_arch['triple']}] "
             f"x {chosen_macro['id']}) -> {design_path}"
         )
-        print(f"Compiled CSS & Tailwind v4 @theme tokens -> {tokens_path}")
+        print(f"Compiled tokens -> {', '.join(compiled_files)}")
 
     return 0
