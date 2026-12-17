@@ -56,6 +56,8 @@ unset _test_py_dir _sys_dir
 
 SHARD_SPEC="${AGENT_DO_TEST_SHARD:-1/1}"
 TEST_JOBS="${AGENT_DO_TEST_JOBS:-1}"
+ONLY_KEYS=()
+SMOKE_MODE="auto"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --shard)
@@ -74,9 +76,58 @@ while [[ $# -gt 0 ]]; do
             TEST_JOBS="${1#*=}"
             shift
             ;;
+        --only)
+            if [[ -z "${2:-}" ]]; then
+                echo "test.sh: --only requires a suite path or description pattern" >&2
+                exit 2
+            fi
+            ONLY_KEYS+=("$2")
+            shift 2
+            ;;
+        --only=*)
+            ONLY_KEYS+=("${1#*=}")
+            shift
+            ;;
+        --only-list)
+            if [[ -z "${2:-}" || ! -r "${2:-}" ]]; then
+                echo "test.sh: --only-list requires a readable file path" >&2
+                exit 2
+            fi
+            while IFS= read -r _only_line || [[ -n "$_only_line" ]]; do
+                _only_line="${_only_line#"${_only_line%%[![:space:]]*}"}"
+                _only_line="${_only_line%"${_only_line##*[![:space:]]}"}"
+                [[ -z "$_only_line" || "$_only_line" == \#* ]] && continue
+                ONLY_KEYS+=("$_only_line")
+            done < "$2"
+            unset _only_line
+            shift 2
+            ;;
+        --only-list=*)
+            _only_file="${1#*=}"
+            if [[ -z "$_only_file" || ! -r "$_only_file" ]]; then
+                echo "test.sh: --only-list requires a readable file path" >&2
+                exit 2
+            fi
+            while IFS= read -r _only_line || [[ -n "$_only_line" ]]; do
+                _only_line="${_only_line#"${_only_line%%[![:space:]]*}"}"
+                _only_line="${_only_line%"${_only_line##*[![:space:]]}"}"
+                [[ -z "$_only_line" || "$_only_line" == \#* ]] && continue
+                ONLY_KEYS+=("$_only_line")
+            done < "$_only_file"
+            unset _only_file _only_line
+            shift
+            ;;
+        --smoke)
+            SMOKE_MODE="always"
+            shift
+            ;;
+        --no-smoke)
+            SMOKE_MODE="never"
+            shift
+            ;;
         *)
             echo "test.sh: unknown argument: $1" >&2
-            echo "usage: ./test.sh [--shard K/N] [--jobs J]" >&2
+            echo "usage: ./test.sh [--shard K/N] [--jobs J] [--only PATTERN] [--only-list FILE] [--smoke|--no-smoke]" >&2
             exit 2
             ;;
     esac
@@ -180,9 +231,35 @@ find_macos_test_python() {
 }
 
 SUITE_IDX=0
+MATCHED_SUITES=0
 RESULTS_DIR="$TEST_HOME/suite-results"
 ACTIVE_PIDS=()
 QUEUE_INDICES=()
+
+RUN_SMOKE=0
+if [[ "$SMOKE_MODE" == "always" ]]; then
+    if (( SHARD_INDEX == 1 )); then
+        RUN_SMOKE=1
+    fi
+elif [[ "$SMOKE_MODE" == "auto" && ${#ONLY_KEYS[@]} -eq 0 && $SHARD_INDEX -eq 1 ]]; then
+    RUN_SMOKE=1
+fi
+
+suite_matches_filter() {
+    local desc="$1"
+    shift
+    local cmd_str="$*"
+    if (( ${#ONLY_KEYS[@]} == 0 )); then
+        return 0
+    fi
+    local key
+    for key in "${ONLY_KEYS[@]}"; do
+        if [[ "$desc" == "$key" || "$cmd_str" == *"$SCRIPT_DIR/$key"* || "$cmd_str" == *"$key"* ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
 
 flush_completed_suites() {
     local idx rc_file
@@ -253,7 +330,11 @@ wait_all_suites() {
 run_suite() {
     local desc="$1"
     shift
+    if ! suite_matches_filter "$desc" "$@"; then
+        return 0
+    fi
     SUITE_IDX=$((SUITE_IDX + 1))
+    MATCHED_SUITES=$((MATCHED_SUITES + 1))
     if (( (SUITE_IDX - 1) % SHARD_TOTAL != SHARD_INDEX - 1 )); then
         return 0
     fi
@@ -281,7 +362,11 @@ run_suite() {
 run_serial_suite() {
     local desc="$1"
     shift
+    if ! suite_matches_filter "$desc" "$@"; then
+        return 0
+    fi
     SUITE_IDX=$((SUITE_IDX + 1))
+    MATCHED_SUITES=$((MATCHED_SUITES + 1))
     if (( (SUITE_IDX - 1) % SHARD_TOTAL != SHARD_INDEX - 1 )); then
         return 0
     fi
@@ -306,7 +391,7 @@ echo
 # suites and shards never race or read a stale artifact.
 check_cmd "manna release binary is current" cargo build --quiet --release --manifest-path "$SCRIPT_DIR/tools/agent-manna/Cargo.toml"
 
-if (( SHARD_INDEX == 1 )); then
+if (( RUN_SMOKE == 1 )); then
     check_cmd "--help works" "$AGENT_DO" --help
     check_cmd "--list works" "$AGENT_DO" --list
     check_cmd "creds help works" "$AGENT_DO" creds --help
@@ -328,6 +413,9 @@ run_suite "transcribe tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_transcribe.py
 run_suite "handbrake tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_handbrake.py"
 run_suite "substack tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_substack.py"
 run_suite "deai prose and register tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_deai.py"
+run_suite "hygiene repository and leak scanner tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hygiene.py"
+run_suite "hygiene turn-manifest and stop-gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hygiene_hooks.py"
+run_suite "Two-Tier CI planner and suite coverage tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ci_plan.py"
 run_suite "design readiness and v2 CLI skeleton unit tests (no browser)" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_settle.py"
 run_suite "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
 run_suite "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
@@ -457,7 +545,11 @@ run_serial_suite "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests
 run_serial_suite "prompt hook AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prompt_hook_ai.py"
 run_serial_suite "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
 
-if (( SHARD_INDEX == 1 )); then
+if (( ${#ONLY_KEYS[@]} > 0 && MATCHED_SUITES == 0 )); then
+    fail "suite filter matched at least one suite" "no registered suites matched --only/--only-list (${ONLY_KEYS[*]})"
+fi
+
+if (( RUN_SMOKE == 1 )); then
 
 # lib/snapshot.sh: AGENT_DO_SNAPSHOT_COMPACT=1 produces single-line JSON.
 snapshot_compact_output=$(

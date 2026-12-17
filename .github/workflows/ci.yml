@@ -3,20 +3,48 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
+  schedule:
+    - cron: "0 9 * * *"   # 09:00 UTC daily full 3-shard verification
+  workflow_dispatch:
+    inputs:
+      tier:
+        description: "Execution tier (full = 3-shard 100% suite; targeted = diff-scoped)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - targeted
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
-  syntax:
-    name: Syntax (bash -n, py_compile)
+  preflight:
+    name: Syntax, static gates & tier plan
     runs-on: ubuntu-latest
+    outputs:
+      tier: ${{ steps.plan.outputs.tier }}
+      reason: ${{ steps.plan.outputs.reason }}
+      shards: ${{ steps.plan.outputs.shards }}
+      needs_browser: ${{ steps.plan.outputs.needs_browser }}
+      suite_count: ${{ steps.plan.outputs.suite_count }}
+      suites_b64: ${{ steps.plan.outputs.suites_b64 }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Install PyYAML for static gates
+        run: python3 -m pip install -q pyyaml
       - name: Bash and Python syntax sweep
         run: |
           fails=0
@@ -68,15 +96,44 @@ jobs:
           raise SystemExit(failed)
           PY
           exit $fails
+      - name: Static repo gates (contracts, bounds, quantities, docs, public hygiene)
+        run: |
+          python3 tests/test_contracts_gate.py
+          python3 tests/test_bounds_gate.py
+          python3 tests/test_quantities.py
+          python3 tests/test_harness.py
+          python3 tests/test_ci_plan.py
+          ./bin/gen-tools-doc --check
+          ./agent-do hygiene audit --public
+      - name: Compute Two-Tier CI execution plan
+        id: plan
+        env:
+          PLAN_EVENT: ${{ github.event_name }}
+          PLAN_REF: ${{ github.ref }}
+          PLAN_DISPATCH_TIER: ${{ inputs.tier || 'full' }}
+          PLAN_BASE_REF: ${{ github.base_ref }}
+          PLAN_BEFORE: ${{ github.event.before }}
+          PLAN_HEAD: ${{ github.sha }}
+        run: |
+          python3 -m lib.ci_plan \
+            --event "$PLAN_EVENT" \
+            --ref "$PLAN_REF" \
+            --dispatch-tier "$PLAN_DISPATCH_TIER" \
+            --base-ref "$PLAN_BASE_REF" \
+            --before "$PLAN_BEFORE" \
+            --head "$PLAN_HEAD" \
+            --github-output "$GITHUB_OUTPUT"
 
   test-suite:
-    name: Full test suite (macOS ${{ matrix.shard }})
+    name: Test suite (${{ needs.preflight.outputs.tier }}, macOS ${{ matrix.shard }})
+    needs: preflight
+    if: needs.preflight.outputs.tier != 'none'
     runs-on: macos-15-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard: ["1/3", "2/3", "3/3"]
+        shard: ${{ fromJson(needs.preflight.outputs.shards) }}
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v6
@@ -105,7 +162,7 @@ jobs:
             rm -rf "$MM_TMP"
           fi
           # Shadow ONLY bash, tmux, and PostgreSQL client tools — never python3/node/git.
-          # Also link ~/.local/bin/bash so SPARSE_PATH runtime recovery finds GNU Bash 4.4+.
+          # Also link ~/.local/bin/bash and /usr/local/bin/bash so isolated-HOME and SPARSE_PATH tests find GNU Bash 4.4+.
           mkdir -p "$HOME/.cibin" "$HOME/.local/bin"
           ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.cibin/bash"
           ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.local/bin/bash"
@@ -130,6 +187,7 @@ jobs:
         run: cd tools/agent-manna && cargo build --release
       - name: Resolve Playwright browser version
         id: pw
+        if: needs.preflight.outputs.needs_browser == 'true'
         run: |
           (cd tools/agent-unbrowse && npm ci --omit=dev)
           (cd tools/agent-browse && npm ci --omit=dev)
@@ -137,14 +195,28 @@ jobs:
           echo "version=$PW_VERSION" >> "$GITHUB_OUTPUT"
       - name: Cache Playwright browsers
         id: pw-cache
+        if: needs.preflight.outputs.needs_browser == 'true'
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/ms-playwright
           key: playwright-macos-${{ runner.arch }}-${{ steps.pw.outputs.version }}
       - name: Install Playwright Chromium & headless shell
-        if: steps.pw-cache.outputs.cache-hit != 'true'
+        if: needs.preflight.outputs.needs_browser == 'true' && steps.pw-cache.outputs.cache-hit != 'true'
         run: |
           cd tools/agent-browse
           npx -y "playwright@${{ steps.pw.outputs.version }}" install chromium chromium-headless-shell
-      - name: Run test suite shard ${{ matrix.shard }}
-        run: ./test.sh --shard "${{ matrix.shard }}" --jobs 2
+      - name: Run ${{ needs.preflight.outputs.tier }} test suite (${{ matrix.shard }})
+        env:
+          CI_TIER: ${{ needs.preflight.outputs.tier }}
+          CI_SUITES_B64: ${{ needs.preflight.outputs.suites_b64 }}
+          CI_SHARD: ${{ matrix.shard }}
+          SUITES_FILE: ${{ runner.temp }}/targeted-suites.txt
+        run: |
+          if [ "$CI_TIER" = "targeted" ]; then
+            python3 -c 'import base64, os, pathlib; pathlib.Path(os.environ["SUITES_FILE"]).write_bytes(base64.b64decode(os.environ["CI_SUITES_B64"]))'
+            echo "Targeted suites ($(wc -l < "$SUITES_FILE" | tr -d ' ')):"
+            sed 's/^/  - /' "$SUITES_FILE"
+            ./test.sh --smoke --only-list "$SUITES_FILE" --jobs 2
+          else
+            ./test.sh --shard "$CI_SHARD" --jobs 2
+          fi
