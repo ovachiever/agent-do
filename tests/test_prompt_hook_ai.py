@@ -172,6 +172,7 @@ class Anthropic:
         env["PYTHONPATH"] = f"{tmp}:{env.get('PYTHONPATH', '')}"
         env["ANTHROPIC_API_KEY"] = "test-key"
         env["AGENT_DO_HOOK_AI"] = "1"
+        env["AGENT_DO_HOOK_DEADLINE_SECONDS"] = "15.0"
         env["AGENT_DO_CREDS_PLATFORM"] = "unknown"
         env.pop("OPENROUTER_API_KEY", None)
         env.pop("GOOGLE_API_KEY", None)

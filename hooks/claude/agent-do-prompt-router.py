@@ -230,6 +230,28 @@ COORD_DISCUSSION_PATTERNS = [
 
 BLOCKING_INTERRUPT_KINDS = {"contention", "dependency"}
 DEFAULT_HOOK_AI_CONFIDENCE = 0.86
+DEFAULT_HOOK_DEADLINE_SECONDS = 4.2
+DISABLED_AI_VALUES = {"0", "false", "no", "off", "disable", "disabled"}
+
+
+def hook_ai_explicitly_disabled() -> bool:
+    for var in ("AGENT_DO_HOOK_AI", "AGENT_DO_AI"):
+        raw = os.environ.get(var, "").strip().lower()
+        if raw in DISABLED_AI_VALUES:
+            return True
+    return False
+
+
+def hook_deadline_seconds() -> float:
+    raw = os.environ.get("AGENT_DO_HOOK_DEADLINE_SECONDS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed >= 1.0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_HOOK_DEADLINE_SECONDS
 
 CONTEXT_RETRIEVE_QUERY_MAX_CHARS = 280
 
@@ -622,12 +644,15 @@ Respond with JSON only:
     # budget is re-read after the import because the import spends from it.
     # max_tokens stays small: a routing decision is a tiny JSON object, and a
     # large cap invites generations that eat the deadline.
-    if 4.2 - (time.monotonic() - HOOK_START) < 1.8:
+    if hook_ai_explicitly_disabled():
+        return None
+    deadline = hook_deadline_seconds()
+    if deadline - (time.monotonic() - HOOK_START) < 1.8:
         return None
     call = _resolve_call_json_model()
     if call is None:
         return None
-    remaining = 4.2 - (time.monotonic() - HOOK_START)
+    remaining = deadline - (time.monotonic() - HOOK_START)
     if remaining < 0.9:
         return None
     return call(
@@ -978,7 +1003,11 @@ def main():
     cwd = input_data.get("cwd")
     session_id = input_data.get("session_id")
 
-    registry = load_registry() if load_registry is not None else {"tools": {}}
+    registry = (
+        load_registry()
+        if load_registry is not None and not hook_ai_explicitly_disabled()
+        else {"tools": {}}
+    )
     coord_state = load_coord_state(cwd, session_id)
     ai_decision = ai_route_prompt(
         prompt, cwd=cwd, coord_state=coord_state, registry=registry
