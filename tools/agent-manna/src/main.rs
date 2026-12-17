@@ -2053,6 +2053,12 @@ fn cmd_done(id: String, assessment: Option<String>) -> ! {
     ));
     unbind_session_claim(&store, &completed.issue.id, &session);
 
+    if let Some(warning) = managed_cli::teams_cli::route_work_if_enabled(
+        &manna_core::managed::ManagedStore::new(&board_root()),
+    ) {
+        warnings.push(warning);
+    }
+
     output_success(DoneData {
         completed: IssueData::new(completed.issue),
         released: completed.released,

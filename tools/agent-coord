@@ -4410,7 +4410,7 @@ class CoordStore:
         pin = {**event, "board_id": view["board_id"], "principal": principal}
         # Assignment discovery is a projection, not a revision of the source
         # report. Preserve the first delivery pin if staffing happens later.
-        source_event = {key: value for key, value in event.items() if key != "assignment_id"}
+        source_event = {key: value for key, value in event.items() if key not in {"assignment_id", "unmanaged"}}
         return self._lead_drop_locked(drops, event=event["event_id"] + ":" + route, pin=pin,
             owner=owner, path=event.get("path") or ".manna/issues.jsonl", note=note, kind="action",
             request_digest=hashlib.sha256(json.dumps([source_event, owner, note], sort_keys=True).encode()).hexdigest(), field="for_work")
@@ -4420,19 +4420,28 @@ class CoordStore:
         with self._work_locked(root, view, leads):
             drops = self._load_drops()
             events = self._sync_responsibility(drops, leads)
+            dispatched = self._read_json(self.coord_root / "dispatched.json", {"dispatched_by": {}})["dispatched_by"]
             # Durable lifecycle journal is the outbox. A crash after its write
             # and before this operation is repaired by the same semantic id.
             for obligation in view.get("obligations", []):
-                if not obligation.get("active"):
+                routing = self._routing_lead(obligation["item"], leads) if obligation.get("role") == "lead" else {}
+                principal = obligation.get("principal") or routing.get("principal")
+                settled = obligation.get("unmanaged") and (
+                    (dispatched.get(obligation["item"]) or {}).get("reaped_at") or any(
+                        (d.get("for_work") or {}).get("event_id") == obligation["event_id"]
+                        and d.get("status") == "resolved" for d in drops))
+                if not obligation.get("active") or settled:
                     for previous in drops:
                         if (previous.get("for_work") or {}).get("event_id") == obligation["event_id"] and previous.get("status") != "resolved":
                             previous["status"] = "resolved"
-                            previous["resolved"] = {"by": "manna", "at": now_iso(), "reason": "The canonical submission was superseded, corrected or accepted",
+                            previous["resolved"] = {"by": "manna", "at": now_iso(), "reason": "Completion resolved or reaped" if settled else "The canonical submission was superseded, corrected or accepted",
                                                     "evidence": obligation["source"], "revision": previous["revision"]}
                             previous["history"].append({"event": "resolved", **previous["resolved"]})
                     continue
+                if obligation.get("action") == "done" and not principal:
+                    continue
                 event = {key: value for key, value in obligation.items() if key not in {"principal", "active"}}
-                drop = self._work_drop(drops, view, event, obligation.get("principal"), "manna:" + obligation["author"],
+                drop = self._work_drop(drops, view, event, principal, "manna:" + obligation["author"],
                     "Work needs attention. Read the linked Manna report or correction; acknowledgment is not resolution or acceptance.")
                 events.append(drop["id"])
             # Questions live only in Coord. Read them even after acknowledgment;
@@ -4473,6 +4482,35 @@ class CoordStore:
             self._save_drops(drops)
             return {"success": True, "tool": "coord", "contract": "manna-teams/1", "events": sorted(set(events)),
                     "wake_contract": "coord-wake/1"}
+
+    def work_reap(self, item: str) -> dict[str, Any]:
+        """Settle completion only after the dispatcher has reaped the worker."""
+        root, view, leads = self._work_snapshot()
+        with self._work_locked(root, view, leads):
+            row = leads["work"].get(item) or {}
+            if (row.get("claim") or {}).get("status") != "done":
+                raise CoordinationRefused("invalid_work", "Only completed work can be settled by reap")
+            path = self.coord_root / "dispatched.json"
+            data = self._read_json(path, {"dispatched_by": {}})
+            record = data["dispatched_by"].get(item)
+            if record is not None:
+                self._routing_lead(item, {"work": {}})
+                record.setdefault("reaped_at", now_iso())
+                self._write_json(path, data)
+            unmanaged = any(o.get("item") == item and o.get("unmanaged") for o in view.get("obligations", []))
+            drops = self._load_drops()
+            settled = []
+            for drop in drops:
+                event = drop.get("for_work") or {}
+                if (unmanaged and event.get("item") == item and event.get("action") in {"report", "done"}
+                        and drop.get("status") != "resolved"):
+                    drop["status"] = "resolved"
+                    drop["resolved"] = {"by": "manna", "at": now_iso(), "reason": "Completed worker reaped",
+                                        "evidence": item, "revision": drop["revision"]}
+                    drop["history"].append({"event": "resolved", **drop["resolved"]})
+                    settled.append(drop["id"])
+            self._save_drops(drops)
+            return {"settled": settled}
 
     def work_ask(self, item: str, operation: str, note: str, reply_to: str | None) -> dict[str, Any]:
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", operation) or not note.strip():
@@ -6876,6 +6914,12 @@ class CoordStore:
             return {**result, "source": "unavailable", "reason": str(exc)}
         agents = self._load_agents()
         mine = agents.get(self.agent_id, {}).get("manna") or {}
+        def routing_lead(item):
+            try:
+                return self._routing_lead(item, leads)
+            except (CoordinationRefused, KeyError, TypeError, AttributeError) as exc:
+                result.update(source="partial", reason=str(exc))
+                return {}
         def is_me(principal):
             return bool(principal and mine.get("proof") and all(principal.get(k) == mine.get(k) for k in ("session", "proof")))
         for scope, history in leads.get("appointments", {}).items():
@@ -6901,7 +6945,7 @@ class CoordStore:
                 if not worker or row.get("phase") == "done":
                     continue
                 item = (assignment.get("selection") or {}).get("item")
-                lead = (leads.get("work", {}).get(item, {}).get("appointment") or {})
+                lead = routing_lead(item)
                 recipient = self._lead_recipient({"for_work": {"principal": worker, "item": item}}, agents)
                 worker_view = {"assignment_id": assignment_id, "item": item, "phase": row.get("phase"),
                                "agent_id": recipient.get("agent_id"), "presence": recipient.get("presence") or recipient.get("state"),
@@ -6919,7 +6963,7 @@ class CoordStore:
             claim = row.get("claim") or {}
             if item in represented or not claim.get("session") or not claim.get("proof") or claim.get("status") == "done":
                 continue
-            appointment = row.get("appointment") or {}
+            appointment = routing_lead(item)
             recipient = self._lead_recipient({"for_work": {"principal": claim, "item": item}}, agents)
             worker_view = {"item": item, "assignment_id": None, "phase": "awaiting_review" if row.get("review") else claim.get("status"),
                            "agent_id": recipient.get("agent_id"), "presence": recipient.get("presence") or recipient.get("state"),
@@ -6931,7 +6975,8 @@ class CoordStore:
                 result["bound_workers"].append(worker_view)
         result["owned_scopes"].sort()
         result["sibling_lead_count"] = len({r["agent_id"] for r in result["sibling_leads"]})
-        result["role"] = "Responsible Lead" if result["owned_scopes"] else "Builder" if result["assignments"] else "Standalone"
+        result["role"] = ("Responsible Lead" if result["owned_scopes"] else "Dispatching Lead" if result["bound_workers"]
+                          else "Builder" if result["assignments"] else "Standalone")
         return result
 
     def status(self) -> dict[str, Any]:

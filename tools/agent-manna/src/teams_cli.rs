@@ -272,11 +272,53 @@ pub(super) fn catch_up() -> Value {
     }
 }
 
-pub(super) fn route_work_if_enabled(store: &ManagedStore) -> Option<String> {
+fn dispatch_routing_exists(root: &Path) -> bool {
+    if std::env::var_os("AGENT_DO_COORD_HOME")
+        .is_some_and(|p| PathBuf::from(p).join("dispatched.json").exists())
+    {
+        return true;
+    }
+    let git = root.join(".git");
+    if git.is_dir() {
+        if ["agent-do/coord-canonical", "agent-do/coord"]
+            .iter()
+            .any(|p| git.join(p).join("dispatched.json").exists())
+        {
+            return true;
+        }
+    } else if git.is_file() {
+        if let Ok(out) = Command::new("git")
+            .args(["rev-parse", "--git-common-dir"])
+            .current_dir(root)
+            .output()
+        {
+            if out.status.success()
+                && root
+                    .join(String::from_utf8_lossy(&out.stdout).trim())
+                    .join("agent-do/coord-canonical/dispatched.json")
+                    .exists()
+            {
+                return true;
+            }
+        }
+    }
+    let home = std::env::var_os("AGENT_DO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".agent-do")));
+    home.and_then(|p| std::fs::read_dir(p.join("projects")).ok())
+        .is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().join("coord/dispatched.json").exists())
+        })
+}
+
+pub(crate) fn route_work_if_enabled(store: &ManagedStore) -> Option<String> {
     let enabled = store.load_managed().is_ok_and(|m| m.teams.is_some())
         || store
             .load_grants()
-            .is_ok_and(|g| !g.appointments.is_empty());
+            .is_ok_and(|g| !g.appointments.is_empty())
+        || dispatch_routing_exists(&crate::board_root());
     if !enabled {
         return None;
     }

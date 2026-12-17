@@ -244,6 +244,102 @@ class TeamsTests(unittest.TestCase):
                   if (d.get('for_work') or {}).get('event_id') == 'question:early']
         self.assertEqual({d['for_work']['principal']['session'] for d in routed if d['for_work']['principal']}, {'lead', 'successor'})
 
+    def test_unappointed_completion_routes_supervision_and_reap(self):
+        f = self.f
+        f.save("coordinators.json", {"version": 2, "grants": []})
+        pairs = [("lead", "worker", f.item), ("successor", "other-worker", f.other)]
+        recipients = {}
+        for lead, worker, item in pairs:
+            recipients[item] = f.coord(lead, ["whoami"])["agent_id"]
+            f.coord(lead, ["work", "dispatch-bind", item, "--parent-lead", "ses_" + lead])
+            f.manna(worker, ["claim", item])
+        for lead, worker, item in pairs:
+            status = f.coord(lead, ["status"])["supervision"]
+            self.assertEqual(status["role"], "Dispatching Lead")
+            self.assertEqual([r["item"] for r in status["bound_workers"]], [item])
+            self.assertEqual(status["owned_scopes"], [])
+            builder = f.coord(worker, ["status"])["supervision"]
+            self.assertEqual(builder["role"], "Builder")
+            self.assertEqual(builder["assignments"][0]["responsible_lead"], f.principal(lead))
+        self.assertEqual(f.coord("spectator", ["status"])["supervision"]["role"], "Standalone")
+        report = f.base / "completion.md"
+        report.write_text("Completion evidence.\n")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
+        reports = [d for d in f.coord("lead", ["drops", "--all"])["drops"]
+                   if (d.get("for_work") or {}).get("action") == "report"]
+        self.assertEqual(len(reports), 1)
+        for lead, worker, item in pairs:
+            f.manna(worker, ["done", item])
+        for _ in range(2):
+            f.coord("lead", ["work", "sync"])
+        wake = f.coord("fixture-host-consumer", ["drops", "--wake"])
+        completion = [d for d in wake["demands"]
+                      if (d.get("work") or {}).get("action") in {"report", "done"}]
+        self.assertEqual(len(completion), 2)
+        self.assertEqual({d["work"]["item"]: d["recipient"]["agent_id"] for d in completion}, recipients)
+        self.assertEqual({d["work"]["action"] for d in completion}, {"report", "done"})
+        self.assertTrue(all(d["drop"]["kind"] == "action" and d["drop"]["status"] == "open" for d in completion))
+        self.assertTrue(all(d["actionable"] for d in completion), completion)
+        f.coord("lead", ["drop", "ack", reports[0]["id"]])
+        f.coord("lead", ["work", "sync"])
+        self.assertEqual(next(d for d in f.coord("lead", ["drops", "--all"])["drops"]
+                              if d["id"] == reports[0]["id"])["status"], "open")
+        self.assertEqual(f.load("coordinators.json")["grants"], [])
+        coord_root = Path(f.coord("lead", ["whoami"])["coord_root"])
+        before = json.loads((coord_root / "dispatched.json").read_text())["dispatched_by"]
+        # Exercise the real reap CLI, with no app or native model worker.
+        for lead, worker, item in pairs:
+            reap = f.command(lead, [ROOT / "tools/agent-manna/agent-manna", "reap", item, "--json"])
+            self.assertEqual(len(json.loads(reap.stdout)["reaped"][0]["settled"]), 1)
+        after = json.loads((coord_root / "dispatched.json").read_text())["dispatched_by"]
+        for _, _, item in pairs:
+            self.assertTrue(after[item]["reaped_at"])
+            self.assertEqual({k: v for k, v in after[item].items() if k != "reaped_at"}, before[item])
+        f.coord("lead", ["work", "sync"])
+        wake = f.coord("fixture-host-consumer", ["drops", "--wake"])
+        self.assertFalse([d for d in wake["demands"] if (d.get("work") or {}).get("action") in {"report", "done"}])
+        for lead, _, _ in pairs:
+            self.assertFalse([d for d in f.coord(lead, ["drops", "--for-me"])["drops"]
+                              if d["status"] == "open" and (d.get("for_work") or {}).get("action") in {"report", "done"}])
+
+    def test_completion_appointment_precedence_and_explicit_resolution(self):
+        f = self.f
+        f.coord("lead", ["work", "dispatch-bind", f.item, "--parent-lead", "ses_lead"])
+        f.manna("worker", ["claim", f.item])
+        f.manna("worker", ["done", f.item])
+        original = next(d for d in f.coord("lead", ["drops", "--all"])["drops"]
+                        if (d.get("for_work") or {}).get("action") == "done")
+        self.assertEqual(original["for_work"]["principal"], f.principal("lead"))
+        f.lead("successor")
+        f.coord("successor", ["work", "sync"])
+        routed = [d for d in f.coord("lead", ["drops", "--all"])["drops"]
+                  if (d.get("for_work") or {}).get("event_id") == original["for_work"]["event_id"]]
+        self.assertEqual({d["for_work"]["principal"]["session"] for d in routed}, {"lead", "successor"})
+        self.assertEqual(next(d for d in routed if d["id"] == original["id"])["for_agent_id"], original["for_agent_id"])
+        successor = next(d for d in routed if d["for_work"]["principal"]["session"] == "successor")
+        f.coord("successor", ["drop", "resolve", successor["id"], "--reason", "Completion reviewed"])
+        f.coord("lead", ["work", "sync"])
+        self.assertTrue(all(d["status"] == "resolved" for d in f.coord("lead", ["drops", "--all"])["drops"]
+                            if (d.get("for_work") or {}).get("event_id") == original["for_work"]["event_id"]))
+
+    def test_solo_done_has_no_unaddressed_completion(self):
+        f = self.f
+        f.manna("worker", ["claim", f.item])
+        f.manna("worker", ["done", f.item])
+        f.coord("worker", ["work", "sync"])
+        self.assertFalse([d for d in f.coord("worker", ["drops", "--all"])["drops"]
+                          if (d.get("for_work") or {}).get("action") == "done"])
+
+    def test_malformed_dispatch_supervision_is_partial(self):
+        f = self.f
+        f.manna("worker", ["claim", f.item])
+        coord_root = Path(f.coord("worker", ["whoami"])["coord_root"])
+        for data in ({"dispatched_by": {f.item: {"principal": "invalid"}}}, {"dispatched_by": []}):
+            (coord_root / "dispatched.json").write_text(json.dumps(data))
+            supervision = f.coord("worker", ["status"])["supervision"]
+            self.assertEqual(supervision["source"], "partial")
+            self.assertEqual(supervision["role"], "Standalone")
+
     def test_dispatch_bind_rejects_invalid_and_does_not_grant_authority(self):
         f = self.f
         f.save('coordinators.json', {'version': 2, 'grants': []})

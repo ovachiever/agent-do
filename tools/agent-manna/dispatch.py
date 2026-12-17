@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import stat
@@ -525,7 +526,12 @@ def reap_one(root, item_id, issue, target):
             git(root, 'worktree', 'prune')
         if exists:
             git(root, 'branch', '-d', branch)
-    return {'id': item_id, 'working_directory': str(path), 'branch': branch, 'sessions': killed}
+    coord = runpy.run_path(str(ROOT / 'tools/agent-coord'))
+    try:
+        settlement = coord['CoordStore'](root, identify=False).work_reap(item_id)
+    except coord['CoordinationRefused'] as exc:
+        raise Refused(f'{item_id}: worker reaped but completion settlement failed: {exc}; rerun manna reap') from exc
+    return {'id': item_id, 'working_directory': str(path), 'branch': branch, 'sessions': killed, **settlement}
 
 
 def main(argv=None):
