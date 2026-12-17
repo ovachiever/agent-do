@@ -366,6 +366,46 @@
     "clause-pileup": {
       "per_10k": 6.204949481369639,
       "measurement": "reference-human-clean-2026-12-16:clause-pileup"
+    },
+    "friction": {
+      "per_10k": 0.103415824689494,
+      "measurement": "reference-human-clean-2026-12-17:friction"
+    },
+    "nervous-system": {
+      "per_10k": 0.103415824689494,
+      "measurement": "reference-human-clean-2026-12-17:nervous-system"
+    },
+    "discernment": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:discernment"
+    },
+    "candor": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:candor"
+    },
+    "durable": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:durable"
+    },
+    "guardrail": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:guardrail"
+    },
+    "bandwidth": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:bandwidth"
+    },
+    "bottleneck": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:bottleneck"
+    },
+    "stress-test": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:stress-test"
+    },
+    "throttle": {
+      "per_10k": 0.0,
+      "measurement": "reference-human-clean-2026-12-17:throttle"
     }
   },
   "whitelist": []

@@ -1,5 +1,7 @@
 # AI-speak lexicon v2: house rules and measured register contrasts
 
+<!-- deai-quote: ai-speak-lexicon-v2 canonical banned-term catalog -->
+
 The house rules below were established on 2026-09-08 and enforced by
 `scripts/lint-ai-speak.py`. Version 2 adds the full register-specific
 vocabulary study as a separate advisory feed. Its measured findings and
@@ -79,6 +81,7 @@ Inflection families included (delve/delves/delved/delving).
 | myriad, plethora, nestled, transformative, unwavering, indelible | [MEASURED] WP AI vocabulary / puffery |
 | dogfood / dogfooded / dogfooding (including hyphenated forms) | House/editorial ban on insider product-testing jargon across all registers. Say "test on our own work", "use in production", or "verify against the repository", as appropriate. Literal two-word "dog food" is allowed. |
 | clean-sheet (and "on/from/with a clean sheet") | House/editorial ban on consultant/aerospace compound jargon across all registers ([COMPUTED] 0 in 96,697 human words vs 28.8/10k in AI executive prose). Say "from scratch", "from the ground up", "new design", or "fresh start". Literal physical uses ("a clean sheet of paper", "clean sheets" on a bed) are allowed. |
+| overdrive; figurative gear metaphors ("action/high/second gear", "shift gears"); pep-rally; behind-the-curtain; burst-mode | House/editorial ban on second-wave engine, stage-prop, and CPU metaphors applied to people ([COMPUTED] 0 in 98,368 human words vs 3.5-7.8/10k across CPOR/Essence PDFs). `burst-mode` is exempted in code docs. |
 | a/the testament to; stands as a | [MEASURED] Pangram AI phrase; WP puffery |
 | plays a crucial/vital/key/pivotal/significant role | [MEASURED] WP puffery |
 | in today's ... world/landscape/era; fast-paced; rapidly evolving; ever-evolving | [MEASURED] Pangram AI phrase; WP buzzspeak |
@@ -216,3 +219,4 @@ source rate separately from house-rule violations. These descriptive ranks
 create no new automatic bans and make no authorship verdict. Public essays
 and forum posts are attributed to named accounts, not certified as unaided
 human writing. The reference human session register retains its own denominator.
+<!-- /deai-quote -->

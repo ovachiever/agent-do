@@ -39,7 +39,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [263, 70, 20])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [268, 80, 20])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -129,6 +129,42 @@ class DeaiTests(unittest.TestCase):
                     result = self.lint(text, register)
                     self.assertTrue(result["clean"])
                     self.assertEqual(result["findings"], [])
+
+    def test_second_wave_bucket_a_bans_and_literal_gear_safety(self):
+        universal_cases = {
+            "overdrive": "His analytical mind went into overdrive.",
+            "gear-metaphor": "She drops into an execution gear and shifts gears fast.",
+            "pep-rally": "He dislikes pep-rally slogans in executive meetings.",
+            "behind-the-curtain": "She watches the behind-the-curtain politics.",
+        }
+        for rule_id, text in universal_cases.items():
+            for register in deai.REGISTERS:
+                with self.subTest(rule=rule_id, register=register):
+                    res = self.lint(text, register)
+                    self.assertIn(rule_id, {f["rule"] for f in res["findings"]})
+        # burst-mode flags in prose/briefing/email, exempted in default & product-answer code docs
+        for reg in ("all", "briefing", "email"):
+            self.assertIn("burst-mode", self.ids("He works in burst-mode sprints.", reg))
+        for reg in ("default", "product-answer"):
+            self.assertNotIn("burst-mode", self.ids("The sensor supports burst-mode capture.", reg))
+        # Literal physical gear passes everywhere
+        for register in deai.REGISTERS:
+            self.assertTrue(self.lint("Pack your rain gear and climbing gear before dawn.", register)["clean"])
+
+    def test_second_wave_bucket_b_rate_ceilings_and_code_doc_exemptions(self):
+        # Single natural occurrence in a 5,300-word dossier/book passes Poisson gate; repetition flags
+        filler = "Plain everyday sentences describe what happened in the room without ornament. " * 480
+        self.assertTrue(self.lint(filler + "One moment of candor changed the talk.", "all")["clean"])
+        spammed = filler + ("Candor and discernment reduced friction in your nervous system with guardrails and bandwidth. " * 6)
+        for reg in ("all", "briefing"):
+            flagged = self.ids(spammed, reg)
+            self.assertTrue({"candor", "discernment", "friction", "nervous-system", "guardrail", "bandwidth"} <= flagged)
+        # Technical code docs allow literal systems vocabulary repeatedly
+        tech_doc = filler + ("Configure git guardrails, API throttling, durable storage, network bandwidth, stress-testing, and request bottlenecks. " * 6)
+        for reg in ("default", "product-answer"):
+            flagged_tech = self.ids(tech_doc, reg)
+            for exempted in ("guardrail", "throttle", "durable", "bandwidth", "stress-test", "bottleneck", "friction"):
+                self.assertNotIn(exempted, flagged_tech)
 
     def test_recent_tells_keep_their_own_resolution_floor(self):
         cases = {"tour-guide": "Let me explain the result.",
