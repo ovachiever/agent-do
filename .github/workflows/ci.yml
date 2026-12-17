@@ -109,6 +109,8 @@ jobs:
           mkdir -p "$HOME/.cibin" "$HOME/.local/bin"
           ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.cibin/bash"
           ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.local/bin/bash"
+          sudo mkdir -p /usr/local/bin
+          sudo ln -sf "$HOME/.ci-tools/bin/bash" /usr/local/bin/bash
           ln -sf "$HOME/.ci-tools/bin/tmux" "$HOME/.cibin/tmux"
           for pg_bin in psql pg_dump pg_dumpall pg_restore pg_isready pg_config; do
             if [ -x "$HOME/.ci-tools/bin/$pg_bin" ]; then

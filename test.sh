@@ -264,15 +264,14 @@ run_suite() {
     throttle_suite_jobs
     local idx="$SUITE_IDX"
     local suite_home="$TEST_HOME/suite-$idx"
-    local suite_tmp="$suite_home/tmp"
-    mkdir -p "$suite_home" "$suite_tmp" "$RESULTS_DIR"
+    mkdir -p "$suite_home" "$RESULTS_DIR"
     printf '%s\n' "$desc" > "$RESULTS_DIR/$idx.desc"
     printf '%s\n' "$*" > "$RESULTS_DIR/$idx.cmd"
     QUEUE_INDICES+=("$idx")
     (
         local start_s=$SECONDS
         local rc=0
-        AGENT_DO_HOME="$suite_home" TMPDIR="$suite_tmp" "$@" >"$RESULTS_DIR/$idx.out" 2>&1 || rc=$?
+        AGENT_DO_HOME="$suite_home" "$@" >"$RESULTS_DIR/$idx.out" 2>&1 || rc=$?
         printf '%s %s\n' "$rc" "$((SECONDS - start_s))" > "$RESULTS_DIR/$idx.rc.tmp"
         mv -f "$RESULTS_DIR/$idx.rc.tmp" "$RESULTS_DIR/$idx.rc"
     ) &
@@ -289,11 +288,10 @@ run_serial_suite() {
     wait_all_suites
     local idx="$SUITE_IDX"
     local suite_home="$TEST_HOME/suite-$idx"
-    local suite_tmp="$suite_home/tmp"
-    mkdir -p "$suite_home" "$suite_tmp"
+    mkdir -p "$suite_home"
     local start_s=$SECONDS
     local output
-    if output=$(AGENT_DO_HOME="$suite_home" TMPDIR="$suite_tmp" "$@" 2>&1); then
+    if output=$(AGENT_DO_HOME="$suite_home" "$@" 2>&1); then
         pass "$desc ($((SECONDS - start_s))s)"
     else
         fail "$desc ($((SECONDS - start_s))s)" "command failed: $*"
@@ -337,7 +335,6 @@ run_suite "design canvas live source editing, undo, and source resolution tests"
 run_suite "AI router structured schema and Nano Banana 3 media tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_ai_router_media.py"
 run_suite "touch ledger and 4-runtime UI edit tracking tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_touch_ledger.py"
 run_suite "suggest AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_suggest_ai.py"
-run_suite "prompt hook AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prompt_hook_ai.py"
 run_suite "model resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_models.py"
 run_suite "manna serve tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_serve.py"
 run_suite "install spec coherence" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_install_specs.py"
@@ -361,7 +358,6 @@ run_suite "zpc store walk bounds tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_zp
 run_suite "hook store resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_hook_store_resolution.py"
 run_suite "session-start read tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_start_reads.py"
 run_suite "now stamp hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_now_stamp.py"
-run_suite "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
 run_suite "prose lint, turn-watermark ledger, and stop-gate tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prose_lint_hook.py"
 run_suite "record age rendering tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_record_ages.py"
 run_suite "context retrieve authority tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_context_retrieve_authority.py"
@@ -458,6 +454,8 @@ run_serial_suite "antigravity identity tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/t
 run_serial_suite "session identity inheritance tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_session_identity_inheritance.py"
 run_serial_suite "browse daemon isolation tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_daemon_isolation.py"
 run_serial_suite "browse session default tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browse_session_defaults.py"
+run_serial_suite "prompt hook AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_prompt_hook_ai.py"
+run_serial_suite "quantity write-check hook tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_quantity_write_check.py"
 
 if (( SHARD_INDEX == 1 )); then
 

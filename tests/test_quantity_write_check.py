@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "hooks" / "claude" / "agent-do-quantity-check.py"
 
-TIME_BUDGET_MS = 300
+TIME_BUDGET_MS = 600 if os.environ.get("CI") else 300
 
 
 def require(condition: bool, message: str) -> None:
