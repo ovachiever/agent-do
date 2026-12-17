@@ -324,11 +324,24 @@ class TeamsTests(unittest.TestCase):
 
     def test_solo_done_has_no_unaddressed_completion(self):
         f = self.f
+        f.save("coordinators.json", {"version": 2, "grants": []})
         f.manna("worker", ["claim", f.item])
+        report = f.base / "solo-report.md"
+        report.write_text("Solo worker report.\n")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
         f.manna("worker", ["done", f.item])
         f.coord("worker", ["work", "sync"])
         self.assertFalse([d for d in f.coord("worker", ["drops", "--all"])["drops"]
-                          if (d.get("for_work") or {}).get("action") == "done"])
+                          if d["status"] == "open" and (d.get("for_work") or {}).get("action") in {"done", "report"}])
+        # Appointing a project Lead later must not retroactively resurrect closed historical items,
+        # nor should a Lead closing an item itself wake itself.
+        f.save("coordinators.json", f.grants)
+        f.lead("lead")
+        f.manna("lead", ["claim", f.other])
+        f.manna("lead", ["done", f.other])
+        f.coord("lead", ["work", "sync"])
+        self.assertFalse([d for d in f.coord("lead", ["drops", "--all"])["drops"]
+                          if d["status"] == "open" and (d.get("for_work") or {}).get("action") in {"done", "report"}])
 
     def test_malformed_dispatch_supervision_is_partial(self):
         f = self.f

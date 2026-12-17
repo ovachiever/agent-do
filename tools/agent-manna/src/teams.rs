@@ -1076,7 +1076,7 @@ pub fn obligations(
     let mut result = Vec::new();
     for event in events {
         let role = match event.action.as_str() {
-            "submit" | "report" => "lead",
+            "submit" | "report" | "done" => "lead",
             "correct" | "integration review" | "integration revoke" => "worker",
             _ => continue,
         };
@@ -1116,7 +1116,9 @@ pub fn obligations(
             events
                 .iter()
                 .rev()
-                .find(|e| e.issue_id == issue.id && e.action == "report")
+                .find(|e| {
+                    e.issue_id == issue.id && matches!(e.action.as_str(), "report" | "done")
+                })
                 .is_some_and(|e| e.txn == event.txn && issue.claimed_at.is_none_or(|at| e.at >= at))
         };
         result.push(
@@ -1125,33 +1127,10 @@ pub fn obligations(
             "role": role, "principal": principal, "author": event.actor, "action": event.action,
             "parent": event.detail.as_ref().and_then(|d| d.get("submission")),
             "path": ".manna/lifecycle.jsonl", "source": event.txn,
+            "at": event.at, "issue_done": issue.status == IssueStatus::Done,
             "unmanaged": !managed.items.contains_key(&issue.id),
             "active": active && (!managed.items.contains_key(&issue.id) || issue.status != IssueStatus::Done) }),
         );
-    }
-    // A closed ordinary claim is durable completion evidence even without a report.
-    for issue in issues.iter().filter(|i| {
-        i.issue_type == IssueType::Item
-            && i.status == IssueStatus::Done
-            && !managed.items.contains_key(&i.id)
-    }) {
-        if result
-            .iter()
-            .any(|r| r["item"] == issue.id && r["active"] == true)
-        {
-            continue;
-        }
-        let source = format!(
-            "done:{}:{}",
-            issue.id,
-            issue.claimed_at.unwrap_or(issue.updated_at)
-        );
-        result.push(json!({"event_id": source, "item": issue.id,
-            "assignment_id": null, "attempt": null, "role": "lead",
-            "principal": lead::resolve(grants, issue).and_then(|a| a.principal.clone()),
-            "author": issue.claimed_by.as_deref().unwrap_or("manna"), "action": "done",
-            "parent": null, "path": ".manna/issues.jsonl", "source": source,
-            "unmanaged": true, "active": true}));
     }
     result
 }

@@ -313,13 +313,16 @@ fn dispatch_routing_exists(root: &Path) -> bool {
         })
 }
 
-pub(crate) fn route_work_if_enabled(store: &ManagedStore) -> Option<String> {
-    let enabled = store.load_managed().is_ok_and(|m| m.teams.is_some())
+pub(crate) fn is_routing_enabled(store: &ManagedStore) -> bool {
+    store.load_managed().is_ok_and(|m| m.teams.is_some())
         || store
             .load_grants()
             .is_ok_and(|g| !g.appointments.is_empty())
-        || dispatch_routing_exists(&crate::board_root());
-    if !enabled {
+        || dispatch_routing_exists(&crate::board_root())
+}
+
+pub(crate) fn route_work_if_enabled(store: &ManagedStore) -> Option<String> {
+    if !is_routing_enabled(store) {
         return None;
     }
     let result = catch_up();

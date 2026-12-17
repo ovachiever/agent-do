@@ -2227,6 +2227,63 @@ pub struct IncompleteClose {
     pub error: String,
 }
 
+/// Record a durable completion event in `.manna/lifecycle.jsonl` for an
+/// unmanaged claimed item closed via `manna done` when routing is enabled and
+/// no ordinary report already covers the active claim, then synchronize Coord.
+pub fn record_unmanaged_done_if_routed(
+    issue: &Issue,
+    session: &SessionIdentity,
+    authority: &str,
+) -> Vec<String> {
+    let store = managed_store();
+    if !teams_cli::is_routing_enabled(&store) {
+        return Vec::new();
+    }
+    let mut warnings = Vec::new();
+    let is_managed = store
+        .load_managed()
+        .is_ok_and(|m| m.items.contains_key(&issue.id));
+    if !is_managed && issue.issue_type == IssueType::Item && issue.claimed_by.is_some() {
+        let append = || -> Result<(), String> {
+            let _project_guard = lead_cli::lock_recorded_authority(&store)?;
+            if let Some(refusal) = store.incomplete_transaction(&issue.id)? {
+                return Err(refusal);
+            }
+            let events = store.events_for(&issue.id)?;
+            let already_covered = events
+                .iter()
+                .rev()
+                .find(|e| matches!(e.action.as_str(), "report" | "done"))
+                .is_some_and(|e| issue.claimed_at.is_none_or(|at| e.at >= at));
+            if !already_covered {
+                let claim = serde_json::json!({"by": issue.claimed_by, "at": issue.claimed_at});
+                let event = lifecycle_event(
+                    "done",
+                    &issue.id,
+                    session,
+                    authority,
+                    None,
+                    None,
+                    None,
+                    Some(serde_json::json!({"claim": claim})),
+                );
+                let intent = intent_for(session, &issue.id, event, None, None);
+                store
+                    .run_transaction(intent.clone())
+                    .map_err(|error| transaction_failed(&intent, error))?;
+            }
+            Ok(())
+        };
+        if let Err(error) = append() {
+            warnings.push(format!("Completion outbox pending: {error}"));
+        }
+    }
+    if let Some(warning) = teams_cli::route_work_if_enabled(&store) {
+        warnings.push(warning);
+    }
+    warnings
+}
+
 /// Refuse or authorize a managed close. Returns `None` for unmanaged items.
 /// The decisive checks run under the board lock with the row, the grants and
 /// the sidecar re-read: authority, expected owner, attempt, every blocker,

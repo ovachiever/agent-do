@@ -4377,7 +4377,7 @@ class CoordStore:
         if item not in leads["work"]:
             raise CoordinationRefused("invalid_work", "Dispatch item is absent from the canonical board")
         record = {"item": item, "principal": {key: principal[key] for key in ("session", "proof")},
-                  "parent_lead": parent_lead, "at": now_iso()}
+                  "parent_lead": parent_lead, "at": now_iso(), "wake_contract": WAKE_CONTRACT}
         with self._lead_locked(root, leads):
             path = self.coord_root / "dispatched.json"
             data = self._read_json(path, {"dispatched_by": {}})
@@ -4410,7 +4410,8 @@ class CoordStore:
         pin = {**event, "board_id": view["board_id"], "principal": principal}
         # Assignment discovery is a projection, not a revision of the source
         # report. Preserve the first delivery pin if staffing happens later.
-        source_event = {key: value for key, value in event.items() if key not in {"assignment_id", "unmanaged"}}
+        source_event = {key: value for key, value in event.items()
+                        if key not in {"assignment_id", "unmanaged", "at", "issue_done"}}
         return self._lead_drop_locked(drops, event=event["event_id"] + ":" + route, pin=pin,
             owner=owner, path=event.get("path") or ".manna/issues.jsonl", note=note, kind="action",
             request_digest=hashlib.sha256(json.dumps([source_event, owner, note], sort_keys=True).encode()).hexdigest(), field="for_work")
@@ -4420,14 +4421,43 @@ class CoordStore:
         with self._work_locked(root, view, leads):
             drops = self._load_drops()
             events = self._sync_responsibility(drops, leads)
-            dispatched = self._read_json(self.coord_root / "dispatched.json", {"dispatched_by": {}})["dispatched_by"]
+            dispatched_path = self.coord_root / "dispatched.json"
+            dispatched_data = self._read_json(dispatched_path, {"dispatched_by": {}})
+            dispatched = dispatched_data["dispatched_by"]
+            dispatched_dirty = False
             # Durable lifecycle journal is the outbox. A crash after its write
             # and before this operation is repaired by the same semantic id.
             for obligation in view.get("obligations", []):
-                routing = self._routing_lead(obligation["item"], leads) if obligation.get("role") == "lead" else {}
+                item_id = obligation["item"]
+                routing = self._routing_lead(item_id, leads) if obligation.get("role") == "lead" else {}
                 principal = obligation.get("principal") or routing.get("principal")
+                dispatch_record = dispatched.get(item_id) if isinstance(dispatched.get(item_id), dict) else None
+                issue_done = bool(obligation.get("issue_done")) or obligation.get("action") == "done"
+                if (obligation.get("unmanaged") and issue_done and dispatch_record
+                        and not dispatch_record.get("reaped_at")
+                        and not dispatch_record.get("wake_contract")
+                        and not (root / ".dev/worktrees" / f"manna-{item_id}").exists()
+                        and watch_branch_sha(root, f"manna/{item_id}") is None):
+                    dispatch_record["reaped_at"] = now_iso()
+                    dispatched_dirty = True
+                has_existing_drop = any(
+                    (d.get("for_work") or {}).get("event_id") == obligation["event_id"] for d in drops)
+                appointment_at = parse_iso(routing.get("at")) if routing.get("source") != "dispatched_by" else None
+                obligation_at = parse_iso(obligation.get("at"))
+                predates_appointment = bool(
+                    obligation.get("unmanaged") and issue_done and not dispatch_record
+                    and not has_existing_drop and appointment_at and obligation_at
+                    and obligation_at < appointment_at)
+                self_closed = bool(
+                    obligation.get("unmanaged") and principal
+                    and principal.get("session") == obligation.get("author"))
+                unaddressed_closed = bool(obligation.get("unmanaged") and issue_done and not principal)
                 settled = obligation.get("unmanaged") and (
-                    (dispatched.get(obligation["item"]) or {}).get("reaped_at") or any(
+                    (dispatch_record or {}).get("reaped_at")
+                    or unaddressed_closed
+                    or self_closed
+                    or predates_appointment
+                    or any(
                         (d.get("for_work") or {}).get("event_id") == obligation["event_id"]
                         and d.get("status") == "resolved" for d in drops))
                 if not obligation.get("active") or settled:
@@ -4440,10 +4470,13 @@ class CoordStore:
                     continue
                 if obligation.get("action") == "done" and not principal:
                     continue
-                event = {key: value for key, value in obligation.items() if key not in {"principal", "active"}}
+                event = {key: value for key, value in obligation.items()
+                         if key not in {"principal", "active", "at", "issue_done"}}
                 drop = self._work_drop(drops, view, event, principal, "manna:" + obligation["author"],
                     "Work needs attention. Read the linked Manna report or correction; acknowledgment is not resolution or acceptance.")
                 events.append(drop["id"])
+            if dispatched_dirty:
+                self._write_json(dispatched_path, dispatched_data)
             # Questions live only in Coord. Read them even after acknowledgment;
             # a fresh watcher baseline cannot discard an unanswered question.
             questions: dict[str, dict[str, Any]] = {}
