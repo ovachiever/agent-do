@@ -10,6 +10,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -25,7 +26,15 @@ sys.modules[spec.name] = pdf
 spec.loader.exec_module(pdf)
 
 
-def fixture(path: Path, pages: list[list[str]], *, image: bool = False) -> None:
+def fixture(
+    path: Path,
+    pages: list[list[str]],
+    *,
+    image: bool = False,
+    form: bool = False,
+    dark: bool = False,
+    font_size: int = 14,
+) -> None:
     """Small real vector PDF, including a selectable table and optional RGB image."""
     objects: list[bytes] = [
         b"",
@@ -41,10 +50,19 @@ def fixture(path: Path, pages: list[list[str]], *, image: bool = False) -> None:
         resources = "/Font << /F1 3 0 R >>" + (
             f" /XObject << /Im1 {image_id} 0 R >>" if image else ""
         )
+        if form:
+            resources = f"/XObject << /Form1 {stream_id + 1} 0 R >>"
         objects.append(
             f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {resources} >> /Contents {stream_id} 0 R >>".encode()
         )
-        commands = ["BT /F1 14 Tf 40 740 Td 22 TL"]
+        commands = (
+            ["0.04 0.08 0.15 rg 0 0 612 792 re f 0.90 0.70 0.30 rg"] if dark else []
+        )
+        commands.append(
+            f"BT /F1 {font_size} Tf 40 720 Td 38 TL"
+            if dark
+            else f"BT /F1 {font_size} Tf 40 740 Td 22 TL"
+        )
         for i, line in enumerate(lines):
             text = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
             commands.append(("T* " if i else "") + f"({text}) Tj")
@@ -52,8 +70,19 @@ def fixture(path: Path, pages: list[list[str]], *, image: bool = False) -> None:
         if image:
             commands.append("q 80 0 0 60 40 440 cm /Im1 Do Q")
         stream = "\n".join(commands).encode()
+        if form:
+            objects.append(b"<< /Length 10 >>\nstream\n/Form1 Do\n\nendstream")
         objects.append(
-            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
+            (
+                (
+                    "<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> "
+                    if form
+                    else "<< "
+                )
+                + f"/Length {len(stream)} >>\nstream\n"
+            ).encode()
+            + stream
+            + b"\nendstream"
         )
         if image:
             pixels = zlib.compress(bytes([30, 100, 180]) * 4)
@@ -66,6 +95,10 @@ def fixture(path: Path, pages: list[list[str]], *, image: bool = False) -> None:
     objects[1] = (
         f"<< /Type /Pages /Count {len(pages)} /Kids [{' '.join(kids)}] >>".encode()
     )
+    write_fixture_objects(path, objects)
+
+
+def write_fixture_objects(path, objects):
     data = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for i, obj in enumerate(objects, 1):
@@ -79,6 +112,23 @@ def fixture(path: Path, pages: list[list[str]], *, image: bool = False) -> None:
         f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     )
     path.write_bytes(data)
+
+
+def raster_fixture(path, width, height, pixels):
+    image = zlib.compress(pixels)
+    stream = b"q 612 0 0 792 0 0 cm /Im1 Do Q"
+    write_fixture_objects(
+        path,
+        [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 5 0 R >> >> /Contents 4 0 R >>",
+            f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream",
+            f"<< /Type /XObject /Subtype /Image /Width {width} /Height {height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length {len(image)} >>\nstream\n".encode()
+            + image
+            + b"\nendstream",
+        ],
+    )
 
 
 class PdfIntegration(unittest.TestCase):
@@ -148,6 +198,306 @@ class PdfIntegration(unittest.TestCase):
                 text=True,
             ).stdout
         )
+
+    def pixels(self, path, page=1):
+        prefix = self.work / (path.stem + f"-render-{page}")
+        subprocess.run(
+            [
+                "pdftoppm",
+                "-r",
+                "72",
+                "-f",
+                str(page),
+                "-singlefile",
+                str(path),
+                str(prefix),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        header, size, depth, pixels = (
+            prefix.with_suffix(".ppm").read_bytes().split(b"\n", 3)
+        )
+        self.assertEqual((header, size, depth), (b"P6", b"612 792", b"255"))
+        return pixels
+
+    def test_form_xobjects_remain_vector_compact_and_selectable_after_mutate_merge_slice(
+        self,
+    ):
+        source = self.work / "forms.pdf"
+        lines = [
+            [
+                f"Member {i}",
+                *[
+                    f"Native vector line {n} contains selectable characters."
+                    for n in range(20)
+                ],
+            ]
+            for i in range(3)
+        ]
+        fixture(source, lines, form=True)
+        before = self.native("--inspect", source)
+        untouched = self.pixels(source, 2)
+        out = self.work / "forms-edited.pdf"
+        ops = self.work / "ops.json"
+        ops.write_text(
+            json.dumps(
+                [
+                    {
+                        "type": "replace_rect_text",
+                        "page": 1,
+                        "x": 40,
+                        "y": 37,
+                        "width": 300,
+                        "height": 22,
+                        "text": "Updated member",
+                        "font_size": 14,
+                    }
+                ]
+            )
+        )
+        self.native("--mutate", source, "--ops-json", ops, "--out", out)
+        after = self.native("--inspect", out)
+        self.assertEqual(after["pages"][1]["raw_text"], before["pages"][1]["raw_text"])
+        self.assertEqual(after["pages"][2]["raw_text"], before["pages"][2]["raw_text"])
+        self.assertEqual(self.pixels(out, 2), untouched)
+        self.assertIn("Updated member", after["pages"][0]["text"])
+        self.assertNotIn("Member 0", after["pages"][0]["text"])
+        self.assertNotRegex(out.read_bytes(), rb"/Subtype\s*/Image")
+        # The fixture uses unembedded Standard-14 Helvetica. CoreGraphics embeds
+        # its font subsets; allow that fixed cost, but never page-size rasters.
+        self.assertLess(out.stat().st_size, source.stat().st_size * 2 + 32768)
+        sliced = self.work / "sliced.pdf"
+        merged = self.work / "merged.pdf"
+        self.native("--slice-pdf", out, "--pages", "2,1", "--out", sliced)
+        self.native("--merge-pdfs", merged, sliced, source)
+        merged_data = self.native("--inspect", merged)
+        self.assertEqual(merged_data["page_count"], 5)
+        self.assertEqual(
+            merged_data["pages"][0]["raw_text"], before["pages"][1]["raw_text"]
+        )
+        self.assertEqual(
+            merged_data["pages"][1]["replacements"][0]["text"], "Updated member"
+        )
+        self.assertFalse(merged_data["pages"][2]["replacements"])
+        self.assertNotRegex(merged.read_bytes(), rb"/Subtype\s*/Image")
+
+    def test_scanned_gold_header_ink_font_inference_and_single_line_fit(self):
+        vector = self.work / "gold.pdf"
+        fixture(vector, [["STARRY LABS"]], dark=True, font_size=30)
+        scan = self.work / "scan.pdf"
+        raster_fixture(scan, 612, 792, self.pixels(vector))
+        op = {
+            "type": "replace_rect_text",
+            "page": 1,
+            "x": 36,
+            "y": 44,
+            "width": 240,
+            "height": 34,
+            "text": "STARRY LABS INSTITUTIONAL RESEARCH",
+            "color": "auto",
+            "fit_mode": "single_line",
+        }
+        pdf.apply_orphan_pdf_edit(scan, [op])
+        row = self.native("--inspect", scan)["pages"][0]
+        replacement = row["replacements"][0]
+        self.assertGreaterEqual(replacement["font_size"], 5.5)
+        self.assertLess(replacement["font_size"], 20)
+        self.assertEqual(replacement["fit_mode"], "single_line")
+        red, green, blue = replacement["color_rgb"]
+        self.assertGreater(red, 0.8)
+        self.assertGreater(green, 0.6)
+        self.assertLess(blue, 0.45)
+        self.assertIn(op["text"], row["raw_text"])
+        lines = [
+            line
+            for line in self.native("--inspect", scan)["pages"][0]["lines"]
+            if line["text"] == op["text"]
+        ]
+        self.assertEqual(len(lines), 1)
+        # Independent extraction sees one actual rendered line inside the rectangle.
+        bbox = subprocess.run(
+            ["pdftotext", "-bbox-layout", str(scan), "-"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        words = re.findall(
+            r'<word xMin="([\d.]+)" yMin="([\d.]+)" xMax="([\d.]+)" yMax="([\d.]+)"[^>]*>([^<]+)</word>',
+            bbox,
+        )
+        self.assertEqual(" ".join(w[4] for w in words), op["text"])
+        self.assertTrue(
+            all(
+                float(w[0]) >= 36
+                and float(w[2]) <= 276.1
+                and float(w[1]) >= 44
+                and float(w[3]) <= 78.1
+                for w in words
+            )
+        )
+        self.assertEqual(len({w[1] for w in words}), 1)
+        inferred = self.work / "inferred.pdf"
+        raster_fixture(inferred, 612, 792, self.pixels(vector))
+        pdf.apply_orphan_pdf_edit(inferred, [dict(op, text="NEW", single_line=True)])
+        inferred_record = self.native("--inspect", inferred)["pages"][0][
+            "replacements"
+        ][0]
+        self.assertGreater(inferred_record["font_size"], 14)
+
+    def test_wrap_strict_auto_shrink_and_invalid_fit_leave_original(self):
+        op = {
+            "type": "replace_rect_text",
+            "page": 1,
+            "x": 40,
+            "y": 40,
+            "width": 150,
+            "height": 18,
+            "text": "Updated budget",
+            "font_size": 20,
+            "fit_mode": "wrap",
+        }
+        before = self.binder.read_bytes()
+        with self.assertRaisesRegex(pdf.PdfError, "overflows"):
+            pdf.apply_orphan_pdf_edit(self.binder, [op])
+        self.assertEqual(self.binder.read_bytes(), before)
+        pdf.apply_orphan_pdf_edit(self.binder, [dict(op, fit_mode="auto")])
+        record = self.native("--inspect", self.binder)["pages"][0]["replacements"][0]
+        self.assertGreaterEqual(record["font_size"], 14)
+        self.assertLess(record["font_size"], 20)
+        before = self.binder.read_bytes()
+        with self.assertRaisesRegex(pdf.PdfError, "Invalid fit_mode"):
+            pdf.apply_orphan_pdf_edit(self.binder, [dict(op, fit_mode="bad")])
+        self.assertEqual(self.binder.read_bytes(), before)
+
+    def manifest_fixture(self):
+        first = self.work / "first.html"
+        second = self.work / "second.htm"
+        first.write_text(
+            "<!doctype html><html><head><link rel='stylesheet' href='shared.css'><style>@page {size:letter;margin:36pt} p {font:14pt Helvetica}</style></head><body><h1>First brief</h1><p>The team has twelve analysts.</p></body></html>"
+        )
+        second.write_text(
+            "<!doctype html><html><head><link rel='stylesheet' href='shared.css'><style>@page {size:letter;margin:36pt}</style></head><body><h1>Second brief</h1><p>Cash closes at $9,000 in June.</p></body></html>"
+        )
+        css = self.work / "shared.css"
+        css.write_text("body {color: #102030}")
+        target = self.work / "members.pdf"
+        pdf._compile_sources(
+            [(p, p.read_text()) for p in [first, second]],
+            css.read_text(),
+            target,
+            self.work,
+        )
+        manifest = target.with_suffix(".glass-sources.json")
+        manifest.write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {"path": first.name, "pages": [1], "label": "Keep me"},
+                        {"path": second.name, "pages": [2]},
+                    ],
+                    "stylesheets": [css.name],
+                    "version": 1,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+        return target, manifest, first, second, css
+
+    def test_incremental_manifest_page_shift_prepare_publish_and_journal_undo(self):
+        sys.path.insert(0, str(MODULE.parent))
+        from glass_core import TransactionJournal
+
+        target, manifest, first, second, css = self.manifest_fixture()
+        originals = {p: p.read_bytes() for p in [target, manifest, first, second, css]}
+        untouched = self.native("--inspect", target)["pages"][1]["raw_text"]
+        untouched_pixels = self.pixels(target, 2)
+        with patch.object(
+            pdf, "_compile_sources", wraps=pdf._compile_sources
+        ) as compile_sources:
+            result = pdf.apply_source_backed_pdf_edit(
+                target,
+                [
+                    {
+                        "path": str(first),
+                        "search": "</body>",
+                        "replacement": '<p style="break-before:page">The new page contains the revised staffing plan.</p></body>',
+                    }
+                ],
+                prepare_only=True,
+            )
+        self.assertEqual(compile_sources.call_count, 1)
+        self.assertEqual(compile_sources.call_args.args[0][0][0], first)
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+        self.assertTrue(
+            any(
+                u["path"] == str(manifest) and u["kind"] == "text_file"
+                for u in result["units"]
+            )
+        )
+        journal = TransactionJournal(self.work / "journal.json")
+        entry = journal.apply(
+            result["summary"],
+            "First brief",
+            result["units"],
+            verifications=result["verifications"],
+        )
+        manifest_after = json.loads(manifest.read_text())
+        self.assertEqual([m["pages"] for m in manifest_after["sources"]], [[1, 2], [3]])
+        self.assertEqual(manifest_after["sources"][0]["label"], "Keep me")
+        rows = self.native("--inspect", target)["pages"]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[2]["raw_text"], untouched)
+        self.assertEqual(self.pixels(target, 3), untouched_pixels)
+        self.assertIn("Second brief", rows[2]["text"])
+        self.assertNotIn("Second brief", rows[1]["text"])
+        self.assertTrue(result["verifications"]["deai"][str(first)]["clean"])
+        journal.undo(entry["tx_id"])
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+
+    def test_shared_stylesheet_recompiles_each_member_independently(self):
+        target, manifest, first, second, css = self.manifest_fixture()
+        with patch.object(
+            pdf, "_compile_sources", wraps=pdf._compile_sources
+        ) as compile_sources:
+            result = pdf.apply_source_backed_pdf_edit(
+                target,
+                [{"path": str(css), "search": "#102030", "replacement": "#203040"}],
+            )
+        self.assertEqual(compile_sources.call_count, 2)
+        self.assertEqual(
+            [call.args[0][0][0] for call in compile_sources.call_args_list],
+            [first, second],
+        )
+        self.assertEqual(result["verifications"]["preserved_members"], [])
+        rows = self.native("--inspect", target)["pages"]
+        self.assertEqual(len(rows), 2)
+        self.assertIn("First brief", rows[0]["text"])
+        self.assertNotIn("Second brief", rows[0]["text"])
+        self.assertIn("Second brief", rows[1]["text"])
+        pixels = self.pixels(target)
+        colors = {pixels[i : i + 3] for i in range(0, len(pixels), 3)}
+        self.assertIn(bytes([32, 48, 64]), colors)
+        self.assertNotIn(bytes([16, 32, 48]), colors)
+
+    def test_html_prose_lint_excludes_code_and_blocks_dirty_visible_copy(self):
+        target, manifest, first, second, css = self.manifest_fixture()
+        text = "<style>delve into tapestry</style><script>rich tapestry</script><svg><text>delve into</text></svg><p>Cash <strong>grew</strong> by 10%.</p><p hidden>delve into</p>"
+        self.assertEqual(pdf._lint_prose(first, text), "Cash grew by 10%.\n")
+        before = {p: p.read_bytes() for p in [target, manifest, first]}
+        with self.assertRaisesRegex(pdf.PdfError, "deai"):
+            pdf.apply_source_backed_pdf_edit(
+                target,
+                [
+                    {
+                        "path": str(first),
+                        "search": "The team has twelve analysts.",
+                        "replacement": "It is important to note that we delve into a rich tapestry of innovation.",
+                    }
+                ],
+            )
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
 
     def test_binary_cache_and_native_self_test(self):
         before = self.binary.stat().st_mtime_ns
