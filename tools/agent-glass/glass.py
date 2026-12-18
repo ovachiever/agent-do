@@ -118,7 +118,7 @@ def main(argv: Sequence[str] | None = None):
             result = session.history() if args.list else session.undo(args.tx_id)
         print(json.dumps({"success": True, "verb": args.verb, **result}, default=str))
         return 0
-    except (OSError, ValueError, RuntimeError) as exc:
+    except Exception as exc:
         print(
             json.dumps(
                 {

@@ -866,6 +866,60 @@ class RouterTests(TempCase):
         self.assertEqual(path.read_text(), "after")
         self.assertEqual(tx["verifications"], {"ok": True, "check": "domain"})
 
+    def test_strict_additional_properties_on_all_structured_schemas(self):
+        import glass_session as gs
+
+        def assert_closed_objects(node, trail="root"):
+            if isinstance(node, dict):
+                if node.get("type") == "object":
+                    self.assertIs(
+                        node.get("additionalProperties"),
+                        False,
+                        f"{trail} missing additionalProperties: False",
+                    )
+                    self.assertIn("properties", node, f"{trail} missing properties")
+                for k, v in node.items():
+                    assert_closed_objects(v, f"{trail}.{k}")
+            elif isinstance(node, list):
+                for idx, v in enumerate(node):
+                    assert_closed_objects(v, f"{trail}[{idx}]")
+
+        assert_closed_objects(core.SOCRATIC_SCHEMA, "SOCRATIC_SCHEMA")
+        for key in ("code", "pdf_source", "pdf_orphan", "excel"):
+            assert_closed_objects(gs.edit_plan_schema(key), f"edit_plan_schema({key})")
+        stripped = gs._strip_null_edit_fields(
+            [
+                {
+                    "type": "replace_rect_text",
+                    "page": 1,
+                    "quote": "Hi",
+                    "text": "Yo",
+                    "x": None,
+                },
+            ],
+            "pdf_orphan",
+        )
+        self.assertEqual(
+            stripped,
+            [{"type": "replace_rect_text", "page": 1, "quote": "Hi", "text": "Yo"}],
+        )
+        cleared_cell = gs._strip_null_edit_fields(
+            [
+                {
+                    "op": "set_cell",
+                    "sheet": "S1",
+                    "cell": "A1",
+                    "value": None,
+                    "formula": None,
+                }
+            ],
+            "excel",
+        )
+        self.assertEqual(
+            cleared_cell,
+            [{"op": "set_cell", "sheet": "S1", "cell": "A1", "value": None}],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
