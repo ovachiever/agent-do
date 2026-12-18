@@ -1,0 +1,893 @@
+"""PDFKit adapter and two-gear PDF editing engine.
+
+No model calls or GUI launches occur on import or in headless operations. Reflow
+uses the existing agent-browse headless print path; Markdown uses system pandoc.
+Mutations return Core's text_file/binary_artifact descriptors, never a second
+journal. Cover-and-redraw is editorial replacement, not security redaction.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Callable
+import uuid
+import xml.etree.ElementTree as ET
+
+TOOL = Path(__file__).resolve().parent
+REPO = TOOL.parents[1]
+
+
+class PdfError(RuntimeError):
+    """An unmet prerequisite or failed verification; no success is implied."""
+
+
+def _run(args: list[str], *, timeout: float = 120, input: str | None = None) -> str:
+    try:
+        result = subprocess.run(
+            args,
+            input=input,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=True,
+        )
+        return result.stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        try:
+            output = json.loads(getattr(exc, "stdout", "") or "{}")
+            if isinstance(output, dict) and output.get("error"):
+                detail = output["error"]
+        except (ValueError, TypeError):
+            pass
+        raise PdfError(f"{args[0]} failed: {detail}") from exc
+
+
+def ensure_pdf_glass_binary() -> Path:
+    source = TOOL / "pdf_glass.swift"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    cache = Path.home() / ".agent-do/cache/glass"
+    cache.mkdir(parents=True, exist_ok=True)
+    binary = cache / f"pdf-glass-{digest}"
+    if binary.is_file() and os.access(binary, os.X_OK):
+        return binary
+    fd, name = tempfile.mkstemp(prefix=".pdf-glass-", dir=cache)
+    os.close(fd)
+    temporary = Path(name)
+    try:
+        _run(["xcrun", "swiftc", "-O", str(source), "-o", str(temporary)], timeout=240)
+        temporary.chmod(0o755)
+        temporary.replace(binary)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return binary
+
+
+def _native(*args: str) -> dict[str, Any]:
+    try:
+        value = json.loads(_run([str(ensure_pdf_glass_binary()), *map(str, args)]))
+    except json.JSONDecodeError as exc:
+        raise PdfError("Native adapter returned invalid JSON") from exc
+    if value.get("ok") is False:
+        raise PdfError(value.get("error", "Native operation failed"))
+    return value
+
+
+def _tokens(value: str) -> set[str]:
+    return set(re.findall(r"[\w$%]+", value.casefold())) - {
+        "the",
+        "and",
+        "for",
+        "with",
+        "this",
+        "that",
+    }
+
+
+def _normal(value: str) -> str:
+    return " ".join(
+        re.findall(
+            r"[\w$%.,]+", html.unescape(re.sub(r"<[^>]*>", " ", value)).casefold()
+        )
+    )
+
+
+@dataclass
+class PdfPage:
+    page: int
+    text: str
+    width_pt: float
+    height_pt: float
+    lines: list[dict[str, Any]] = field(default_factory=list)
+    headings: list[str] = field(default_factory=list)
+    rotation: int = 0
+    replacements: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def word_count(self) -> int:
+        return len(self.text.split())
+
+    @property
+    def density(self) -> float:
+        return self.word_count / (self.width_pt * self.height_pt / 5184)
+
+    @property
+    def stub(self) -> bool:
+        return self.word_count < 30
+
+
+@dataclass
+class PdfIndex:
+    path: Path
+    pages: list[PdfPage]
+    metadata: dict[str, Any]
+    sha256: str
+
+    @property
+    def page_count(self) -> int:
+        return len(self.pages)
+
+    @property
+    def toc(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "page": p.page,
+                "headings": p.headings,
+                "word_count": p.word_count,
+                "stub": p.stub,
+                "words_per_square_inch": p.density,
+            }
+            for p in self.pages
+        ]
+
+    def page(self, number: int) -> PdfPage:
+        if not 1 <= number <= len(self.pages):
+            raise PdfError(f"Page out of range: {number}")
+        return self.pages[number - 1]
+
+    def retrieve(
+        self, query: str, *, page: int | None = None, limit: int = 5
+    ) -> list[PdfPage]:
+        terms = _tokens(query)
+        explicit = {
+            int(n) for n in re.findall(r"\b(?:p\.?|page)\s*(\d+)\b", query, re.I)
+        }
+        scored = []
+        for row in self.pages:
+            if row.page == page:
+                continue
+            score = len(terms & _tokens(row.text)) + 3 * len(
+                terms & _tokens(" ".join(row.headings))
+            )
+            if row.page in explicit:
+                score += 100
+            if score:
+                scored.append((score, row.page, row))
+        return [r for _, _, r in sorted(scored, key=lambda x: (-x[0], x[1]))[:limit]]
+
+    def selection_rect(self, page: int, quote: str) -> dict[str, float]:
+        rows = [
+            r for r in self.page(page).lines if _normal(quote) in _normal(r["text"])
+        ]
+        if len(rows) != 1:
+            raise PdfError(
+                "Quote does not identify one line; supply an explicit rect_pt"
+            )
+        return {k: float(rows[0][k]) for k in ("x", "y", "width", "height")}
+
+    def context(
+        self,
+        page: int,
+        query: str,
+        *,
+        crop: dict[str, float] | None = None,
+        output_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        _assert_unchanged(self.path, self.sha256)
+        selected = self.page(page)
+        directory = output_dir or self.path.parent / ".dev/glass/context"
+        directory.mkdir(parents=True, exist_ok=True)
+        png = directory / f"page-{page}-{uuid.uuid4().hex[:8]}.png"
+        render_pdf_page(self.path, page, png, crop=crop)
+        return {
+            "page": page,
+            "image_path": str(png),
+            "text": selected.text,
+            "toc": self.toc,
+            "cross_references": [
+                {"page": p.page, "text": p.text, "headings": p.headings}
+                for p in self.retrieve(query + " " + selected.text, page=page)
+            ],
+        }
+
+
+def _poppler_inspect(path: Path) -> dict[str, Any]:
+    # Only used on hosts without the macOS toolchain, never to mask a broken native path.
+    xml = _run(["pdftotext", "-bbox-layout", str(path), "-"])
+    root = ET.fromstring(xml)
+    ns = {"x": "http://www.w3.org/1999/xhtml"}
+    rows = []
+    for number, page in enumerate(root.findall(".//x:page", ns), 1):
+        w, h = float(page.attrib["width"]), float(page.attrib["height"])
+        lines = []
+        for line in page.findall(".//x:line", ns):
+            x, y, xmax, ymax = (
+                float(line.attrib[k]) for k in ("xMin", "yMin", "xMax", "yMax")
+            )
+            lines.append(
+                {
+                    "text": " ".join(
+                        "".join(word.itertext()) for word in line.findall("x:word", ns)
+                    ),
+                    "x": x,
+                    "y": y,
+                    "width": xmax - x,
+                    "height": ymax - y,
+                    "box_2d": [
+                        y / h * 1000,
+                        x / w * 1000,
+                        ymax / h * 1000,
+                        xmax / w * 1000,
+                    ],
+                }
+            )
+        rows.append(
+            {
+                "page": number,
+                "width_pt": w,
+                "height_pt": h,
+                "text": "\n".join(r["text"] for r in lines),
+                "lines": lines,
+            }
+        )
+    if not rows:
+        raise PdfError("Poppler found no PDF pages")
+    return {"page_count": len(rows), "pages": rows, "backend": "pdftotext"}
+
+
+def index_pdf_document(pdf_path: Path) -> PdfIndex:
+    path = Path(pdf_path).resolve()
+    digest = _sha(path)
+    data = (
+        _native("--inspect", str(path))
+        if shutil.which("xcrun")
+        else _poppler_inspect(path)
+    )
+    pages = []
+    for row in data["pages"]:
+        lines = row.get("lines", [])
+        # The first short lines are section candidates; keep the full page text separately.
+        headings = [
+            r["text"].strip() for r in lines[:6] if 0 < len(r["text"].split()) <= 14
+        ][:3]
+        pages.append(
+            PdfPage(
+                page=row["page"],
+                text=row["text"],
+                width_pt=row["width_pt"],
+                height_pt=row["height_pt"],
+                lines=lines,
+                headings=headings,
+                rotation=row.get("rotation", 0),
+                replacements=row.get("replacements", []),
+            )
+        )
+    _assert_unchanged(path, digest)
+    return PdfIndex(
+        path, pages, {k: v for k, v in data.items() if k != "pages"}, digest
+    )
+
+
+def render_pdf_page(
+    path: Path,
+    page: int,
+    out: Path,
+    *,
+    scale: float = 2,
+    crop: dict[str, float] | None = None,
+) -> Path:
+    out = Path(out).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    args = [
+        "--render",
+        str(path),
+        "--page",
+        str(page),
+        "--out",
+        str(out),
+        "--scale",
+        str(scale),
+    ]
+    if crop:
+        args += [
+            "--crop",
+            ",".join(str(crop[k]) for k in ("x", "y", "width", "height")),
+        ]
+    _native(*args)
+    if out.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+        raise PdfError("Render did not produce a PNG")
+    return out
+
+
+@dataclass(frozen=True)
+class SourceMatch:
+    path: Path
+    page: int
+    line_start: int
+    line_end: int
+    quote: str
+
+
+@dataclass
+class PdfSources:
+    paths: list[Path]
+    page_sources: dict[int, Path]
+    stylesheets: list[Path] = field(default_factory=list)
+    manifest: Path | None = None
+
+    def locate(self, index: PdfIndex, page: int, quote: str = "") -> SourceMatch:
+        source = self.page_sources.get(page)
+        if source is None:
+            raise PdfError(f"Page {page} has no unambiguous backing source")
+        lines = source.read_text().splitlines()
+        targets = [quote] if quote else index.page(page).headings
+        matches = set()
+        for target in targets:
+            target = _normal(target)
+            if not target:
+                continue
+            for start in range(len(lines)):
+                for end in range(start, min(len(lines), start + 20)):
+                    joined = _normal(" ".join(lines[start : end + 1]))
+                    if target in joined:
+                        matches.add((start + 1, end + 1))
+                        break
+        # Prefer the narrowest exact span. Duplicate quotes remain ambiguous.
+        if matches:
+            width = min(b - a for a, b in matches)
+            matches = {(a, b) for a, b in matches if b - a == width}
+        if len(matches) != 1:
+            raise PdfError(
+                "Selection has no unique source line range; provide a longer quote"
+            )
+        a, b = next(iter(matches))
+        return SourceMatch(source, page, a, b, quote)
+
+
+def discover_pdf_sources(
+    pdf_path: Path, source: Path | str | None = None, *, index: PdfIndex | None = None
+) -> PdfSources:
+    path = Path(pdf_path).resolve()
+    index = index or index_pdf_document(path)
+    manifests = [
+        path.with_suffix(".glass-sources.json"),
+        path.parent / ".glass-sources.json",
+    ]
+    manifest = (
+        next((p for p in manifests if p.is_file() and p.stat().st_size), None)
+        if source is None
+        else None
+    )
+    candidates: list[Path] = []
+    styles: list[Path] = []
+    ranges: dict[int, Path] = {}
+    explicit = source is not None or manifest is not None
+    if manifest:
+        data = json.loads(manifest.read_text())
+        for entry in data.get("sources", []):
+            item = {"path": entry} if isinstance(entry, str) else entry
+            p = (manifest.parent / item["path"]).resolve()
+            if not p.is_file() or p.suffix.lower() not in {".md", ".html", ".htm"}:
+                raise PdfError(f"Invalid manifest source: {p}")
+            candidates.append(p)
+            for n in item.get("pages", []):
+                index.page(n)
+                if n in ranges:
+                    raise PdfError(f"Duplicate manifest page mapping: {n}")
+                ranges[n] = p
+        styles = [(manifest.parent / p).resolve() for p in data.get("stylesheets", [])]
+        if any(not p.is_file() for p in styles):
+            raise PdfError("Manifest stylesheet is missing")
+    else:
+        roots = [Path(source).resolve()] if source else [path.parent]
+        if not source and os.environ.get("AGENT_OBSIDIAN_VAULT_PATH"):
+            roots.append(Path(os.environ["AGENT_OBSIDIAN_VAULT_PATH"]).expanduser())
+        for root in roots:
+            if not root.exists():
+                raise PdfError(f"Source location missing: {root}")
+            files = []
+            if root.is_file():
+                files = [root]
+            else:
+                for directory, dirs, names in os.walk(root):
+                    dirs[:] = sorted(
+                        d
+                        for d in dirs
+                        if not d.startswith(".") and not Path(directory, d).is_symlink()
+                    )
+                    files.extend(Path(directory, name) for name in sorted(names))
+            binder_range = re.search(r"\((\d{2})[-–](\d{2})\)", path.stem)
+            title_terms = _tokens(path.stem) | _tokens(
+                " ".join(h for page in index.pages for h in page.headings)
+            )
+            for p in files:
+                if any(
+                    part.startswith(".")
+                    for part in p.relative_to(
+                        root if root.is_dir() else root.parent
+                    ).parts
+                ):
+                    continue
+                if p.suffix.lower() in {".md", ".html", ".htm"} and p.is_file():
+                    numbered = re.match(r"(\d{2})[ ._-]", p.stem)
+                    member = (
+                        binder_range
+                        and numbered
+                        and int(binder_range[1])
+                        <= int(numbered[1])
+                        <= int(binder_range[2])
+                    )
+                    local = root == path.parent
+                    if (
+                        explicit
+                        or local
+                        or member
+                        or len(_tokens(p.stem) & title_terms) >= 2
+                    ):
+                        candidates.append(p.resolve())
+                if explicit and p.suffix.lower() == ".css" and p.is_file():
+                    styles.append(p.resolve())
+    candidates = list(dict.fromkeys(candidates))
+    texts = {p: _normal(p.read_text()) for p in candidates}
+    for page in index.pages:
+        if page.page in ranges:
+            continue
+        scored = []
+        phrases = [r["text"] for r in page.lines if len(_normal(r["text"])) >= 12]
+        for p, text in texts.items():
+            exact = sum(len(_normal(t).split()) for t in phrases if _normal(t) in text)
+            heading = sum(
+                8 for h in page.headings if len(_normal(h)) >= 8 and _normal(h) in text
+            )
+            lexical = len(_tokens(page.text) & _tokens(text)) / max(
+                1, len(_tokens(page.text))
+            )
+            same_name = p.stem.casefold() == path.stem.casefold()
+            if (
+                exact >= 3
+                or (explicit and len(candidates) == 1)
+                or (same_name and lexical > 0.5)
+            ):
+                scored.append((exact + heading + lexical, p))
+        scored.sort(key=lambda x: (-x[0], str(x[1])))
+        if scored and (len(scored) == 1 or scored[0][0] > scored[1][0] + 1):
+            ranges[page.page] = scored[0][1]
+    # Reflow only the positively matched binder members, in their original order.
+    ordered = list(dict.fromkeys(ranges[n] for n in sorted(ranges)))
+    return PdfSources(ordered, ranges, styles, manifest)
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _assert_unchanged(path: Path, digest: str) -> None:
+    if _sha(path) != digest:
+        raise PdfError(f"File changed since indexing: {path}")
+
+
+def _atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists():
+            os.chmod(name, path.stat().st_mode & 0o777)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _artifact_unit(
+    path: Path, before: bytes, after: bytes, store: Path
+) -> dict[str, Any]:
+    store.mkdir(parents=True, exist_ok=True)
+    hashes = [hashlib.sha256(b).hexdigest() for b in (before, after)]
+    blobs = [store / f"{h}.pdf" for h in hashes]
+    for p, data in zip(blobs, (before, after)):
+        _atomic(p, data)
+    return {
+        "kind": "binary_artifact",
+        "path": str(path),
+        "before_sha256": hashes[0],
+        "after_sha256": hashes[1],
+        "before_blob_path": str(blobs[0]),
+        "after_blob_path": str(blobs[1]),
+    }
+
+
+def _print_css(directory: Path) -> str:
+    tokens: dict[str, str] = {}
+    design = next(
+        (
+            p / "DESIGN.md"
+            for p in (directory, *directory.parents)
+            if (p / "DESIGN.md").is_file()
+        ),
+        None,
+    )
+    if design:
+        tokens = dict(re.findall(r"(--[\w-]+)\s*:\s*([^;\n`]+)", design.read_text()))
+        tokens = {
+            k: v for k, v in tokens.items() if re.fullmatch(r"[\w #.,%()'\"/-]+", v)
+        }
+    root = ";".join(f"{k}:{v}" for k, v in tokens.items())
+    return f"""/* DESIGN.md tokens: {design.name if design else 'no local token file'} */
+:root {{{root}}}
+@page {{ size: letter; margin: 0.7in; }}
+body {{ font-family: var(--font-body, Georgia), serif; color: var(--color-text, #202830); line-height: 1.45; font-size: 11pt; }}
+h1,h2,h3 {{ font-family: var(--font-heading, Helvetica), sans-serif; break-after: avoid; }}
+table {{ border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }}
+th,td {{ border-bottom: 1px solid #b9c2c9; padding: 6pt; text-align: left; }}
+tr,img {{ break-inside: avoid; }} img {{ max-width: 100%; }}
+.glass-section + .glass-section {{ break-before: page; }}
+"""
+
+
+def _to_html(path: Path, text: str) -> str:
+    if path.suffix.lower() == ".md":
+        if not shutil.which("pandoc"):
+            raise PdfError("Markdown reflow requires installed pandoc")
+        return _run(["pandoc", "--from", "markdown", "--to", "html5"], input=text)
+    return text
+
+
+def _compile_sources(
+    sources: list[tuple[Path, str]], css: str, output: Path, workspace: Path
+) -> None:
+    bodies = []
+    for source, text in sources:
+        body = _to_html(source, text)
+
+        # Each member keeps its own relative asset base when merged into a binder.
+        def absolute(match: re.Match) -> str:
+            attr, quote, value = match.groups()
+            if re.match(r"[a-zA-Z][\w+.-]*:|//|#|/", value):
+                return match.group(0)
+            return f"{attr}={quote}{html.escape((source.parent / value).resolve().as_uri(), quote=True)}{quote}"
+
+        body = re.sub(r"""\b(src|href)=(["'])(.*?)\2""", absolute, body)
+        bodies.append(f'<section class="glass-section">{body}</section>')
+    document = (
+        '<!doctype html><html><head><meta charset="utf-8"><style>'
+        + css
+        + "</style></head><body>"
+        + "\n".join(bodies)
+        + "</body></html>"
+    )
+    preview = workspace / "print.html"
+    preview.write_text(document)
+    session = "glass-pdf-" + uuid.uuid4().hex[:12]
+    command = ["agent-do", "browse", "--session", session]
+    # agent-browse owns the isolated headless Chromium lifecycle and print path.
+    try:
+        _run([*command, "open", preview.as_uri()])
+        _run([*command, "wait", "--stable", "--timeout-ms", "30000"])
+        _run(
+            [
+                *command,
+                "eval",
+                "document.fonts.ready.then(() => { if ([...document.images].some(i => !i.complete || !i.naturalWidth)) { throw new Error('Print asset failed to load'); } return true; })",
+            ]
+        )
+        _run([*command, "pdf", str(output)])
+    finally:
+        _run([*command, "close"])
+    if not output.is_file() or not output.read_bytes().startswith(b"%PDF-"):
+        raise PdfError("Headless print produced no PDF")
+    index_pdf_document(output)
+
+
+def _lint(path: Path) -> dict[str, Any]:
+    try:
+        result = subprocess.run(
+            ["agent-do", "deai", "lint", str(path), "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        data = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        raise PdfError(f"deai verification unavailable: {exc}") from exc
+    if result.returncode not in (0, 1) or not data.get("success"):
+        raise PdfError("deai verification failed")
+    return data
+
+
+def apply_source_backed_pdf_edit(
+    pdf_path: Path,
+    edits: list[dict[str, str]],
+    *,
+    source: Path | str | None = None,
+    index: PdfIndex | None = None,
+    sources: PdfSources | None = None,
+    rewrite: Callable[[str, dict[str, Any]], str] | None = None,
+    summary: str = "Reflow backing sources",
+) -> dict[str, Any]:
+    """Apply unique search/replace edits after lint and full-binder rebuild.
+
+    Each edit has path, search, replacement. A supplied rewrite callback gets one
+    whole-document pass on Tier-1 findings; it belongs to the caller's authorized
+    model turn. Absent that callback, dirty prose fails closed before any write.
+    """
+    path = Path(pdf_path).resolve()
+    index = index or index_pdf_document(path)
+    _assert_unchanged(path, index.sha256)
+    sources = sources or discover_pdf_sources(path, source, index=index)
+    if set(sources.page_sources) != set(range(1, index.page_count + 1)):
+        raise PdfError(
+            "Cannot reflow a partially mapped binder; supply complete source manifest"
+        )
+    allowed = set(sources.paths + sources.stylesheets)
+    before = {p: p.read_bytes() for p in allowed}
+    candidates = {p: data.decode() for p, data in before.items()}
+    if not edits:
+        raise PdfError("No source edits supplied")
+    for edit in edits:
+        p = Path(edit["path"]).resolve()
+        search = edit["search"]
+        if p not in allowed or not search or candidates[p].count(search) != 1:
+            raise PdfError(
+                f"Source edit must match exactly once in a discovered source: {p}"
+            )
+        candidates[p] = candidates[p].replace(search, edit["replacement"], 1)
+    css_path = path.with_suffix(".glass-print.css")
+    if not sources.stylesheets:
+        before[css_path] = css_path.read_bytes() if css_path.exists() else b""
+        candidates[css_path] = before[css_path].decode() or _print_css(path.parent)
+    workroot = path.parent / ".dev/glass"
+    workroot.mkdir(parents=True, exist_ok=True)
+    verifications: dict[str, Any] = {"deai": {}, "complete_binder": True}
+    with tempfile.TemporaryDirectory(prefix="reflow-", dir=workroot) as name:
+        work = Path(name)
+        for i, p in enumerate(sources.paths):
+            if candidates[p].encode() == before[p] or p.suffix.lower() != ".md":
+                continue
+            staged = work / f"source-{i}.md"
+            staged.write_text(candidates[p])
+            lint = _lint(staged)
+            if not lint.get("clean"):
+                if rewrite is None:
+                    raise PdfError(
+                        "Edited prose failed deai; supply one whole-sentence rewrite pass"
+                    )
+                candidates[p] = rewrite(candidates[p], lint)
+                staged.write_text(candidates[p])
+                lint = _lint(staged)
+            if not lint.get("clean"):
+                raise PdfError("Edited prose failed deai after the rewrite pass")
+            verifications["deai"][str(p)] = lint
+        css = (
+            "\n".join(candidates[p] for p in sources.stylesheets)
+            if sources.stylesheets
+            else candidates[css_path]
+        )
+        rebuilt = work / "rebuilt.pdf"
+        _compile_sources(
+            [(p, candidates[p]) for p in sources.paths], css, rebuilt, work
+        )
+        after_pdf = rebuilt.read_bytes()
+        units = [
+            {
+                "kind": "text_file",
+                "path": str(p),
+                "before_text": before[p].decode(),
+                "after_text": text,
+            }
+            for p, text in candidates.items()
+            if text.encode() != before[p]
+        ]
+        units.append(
+            _artifact_unit(path, path.read_bytes(), after_pdf, workroot / "blobs")
+        )
+        _assert_unchanged(path, index.sha256)
+        for p, data in before.items():
+            if (p.read_bytes() if p.exists() else b"") != data:
+                raise PdfError(f"Source changed during rebuild: {p}")
+        applied: list[Path] = []
+        try:
+            for p, text in candidates.items():
+                if text.encode() != before[p]:
+                    _atomic(p, text.encode())
+                    applied.append(p)
+            _atomic(path, after_pdf)
+        except Exception:
+            for p in reversed(applied):
+                _atomic(p, before[p])
+            raise
+    verifications["pdf_sha256"] = _sha(path)
+    return {"summary": summary, "verifications": verifications, "units": units}
+
+
+def apply_orphan_pdf_edit(
+    pdf_path: Path,
+    operations: list[dict[str, Any]],
+    *,
+    index: PdfIndex | None = None,
+    summary: str = "Edit PDF region",
+) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    index = index or index_pdf_document(path)
+    _assert_unchanged(path, index.sha256)
+    if not operations:
+        raise PdfError("No PDF operations supplied")
+    ops = []
+    for operation in operations:
+        op = dict(operation)
+        if (
+            op.get("type") in {"replace_rect_text", "add_highlight", "add_callout"}
+            and "rect_pt" not in op
+            and "x" not in op
+        ):
+            op["rect_pt"] = index.selection_rect(int(op["page"]), op.get("quote", ""))
+            if op["type"] == "replace_rect_text":
+                # PDF glyph boxes omit line leading. Allocate that leading only
+                # within verified whitespace, never across a neighboring line.
+                row = index.page(int(op["page"]))
+                rect = op["rect_pt"]
+                left, top = rect["x"], rect["y"]
+                right, bottom = left + rect["width"], top + rect["height"]
+                pad = rect["height"] / 4
+                new_top, new_bottom = max(0, top - pad), min(
+                    row.height_pt, bottom + pad
+                )
+                new_right = min(row.width_pt, right + 2)
+                for line in row.lines:
+                    x, y, w, h = (float(line[k]) for k in ("x", "y", "width", "height"))
+                    if x < right and x + w > left:
+                        if y + h <= top:
+                            new_top = max(new_top, y + h)
+                        elif y >= bottom:
+                            new_bottom = min(new_bottom, y)
+                    if y < bottom and y + h > top and x >= right:
+                        new_right = min(new_right, x)
+                op["rect_pt"] = {
+                    "x": left,
+                    "y": new_top,
+                    "width": new_right - left,
+                    "height": new_bottom - new_top,
+                }
+        ops.append(op)
+    root = path.parent / ".dev/glass"
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="surgery-", dir=root) as name:
+        work = Path(name)
+        spec = work / "ops.json"
+        out = work / "result.pdf"
+        spec.write_text(json.dumps(ops))
+        result = _native(
+            "--mutate", str(path), "--ops-json", str(spec), "--out", str(out)
+        )
+        inspected = index_pdf_document(out)
+        for op in ops:
+            if op["type"] == "replace_rect_text" and not any(
+                _normal(op["text"]) in _normal(p.text) for p in inspected.pages
+            ):
+                raise PdfError("Replacement text is not extractable from result")
+        _assert_unchanged(path, index.sha256)
+        unit = _artifact_unit(path, path.read_bytes(), out.read_bytes(), root / "blobs")
+        _atomic(path, out.read_bytes())
+    return {
+        "summary": summary,
+        "units": [unit],
+        "verifications": {
+            "native": result,
+            "security_redaction": False,
+            "method": "cover_and_redraw",
+            "page_count": inspected.page_count,
+            "pdf_sha256": _sha(path),
+        },
+    }
+
+
+def lift_orphan_pdf_to_html(
+    pdf_path: Path, *, index: PdfIndex | None = None, css: str | None = None
+) -> dict[str, Any]:
+    """Create an editable semantic source twin with extracted embedded images.
+
+    Reading order follows PDFKit blocks. Layout reconstruction is deliberately
+    explicit in metadata; complex tables require editorial review of the twin.
+    """
+    path = Path(pdf_path).resolve()
+    index = index or index_pdf_document(path)
+    _assert_unchanged(path, index.sha256)
+    root = path.parent / ".dev/glass/lifted" / (path.stem + "-" + uuid.uuid4().hex[:8])
+    root.mkdir(parents=True, exist_ok=False)
+    images: dict[int, list[Path]] = {}
+    if not shutil.which("pdftohtml"):
+        raise PdfError(
+            "HTML lift requires installed pdftohtml for embedded image extraction"
+        )
+    _run(["pdftohtml", "-xml", "-hidden", str(path), str(root / "extracted.xml")])
+    xml = ET.parse(root / "extracted.xml")
+    for page in xml.findall(".//page"):
+        for image in page.findall("image"):
+            image_path = Path(image.attrib["src"])
+            if not image_path.is_absolute():
+                image_path = root / image_path
+            if image_path.is_file():
+                images.setdefault(int(page.attrib["number"]), []).append(image_path)
+    source_paths = []
+    for p in index.pages:
+        source = root / f"{p.page:03d}-page.html"
+        blocks = []
+        for i, line in enumerate(p.lines):
+            tag = "h1" if i == 0 else "p"
+            blocks.append(f'<{tag}>{html.escape(line["text"])}</{tag}>')
+        for image in images.get(p.page, []):
+            blocks.append(
+                f'<figure><img src="{html.escape(image.name)}" alt="Image extracted from page {p.page}"></figure>'
+            )
+        source.write_text("\n".join(blocks))
+        source_paths.append(source)
+    style = root / "print.css"
+    style.write_text(css or _print_css(path.parent))
+    rebuilt = root / "lifted.pdf"
+    _compile_sources(
+        [(p, p.read_text()) for p in source_paths], style.read_text(), rebuilt, root
+    )
+    manifest = path.with_suffix(".glass-sources.json")
+    before_manifest = manifest.read_text() if manifest.exists() else ""
+    after_manifest = (
+        json.dumps(
+            {
+                "sources": [{"path": str(p)} for p in source_paths],
+                "stylesheets": [str(style)],
+                "method": "semantic_lift",
+            },
+            indent=2,
+        )
+        + "\n"
+    )
+    _assert_unchanged(path, index.sha256)
+    unit = _artifact_unit(
+        path, path.read_bytes(), rebuilt.read_bytes(), root.parent.parent / "blobs"
+    )
+    _atomic(manifest, after_manifest.encode())
+    try:
+        _atomic(path, rebuilt.read_bytes())
+    except Exception:
+        _atomic(manifest, before_manifest.encode())
+        raise
+    return {
+        "summary": "Lift orphan PDF to editable HTML",
+        "units": [
+            unit,
+            {
+                "kind": "text_file",
+                "path": str(manifest),
+                "before_text": before_manifest,
+                "after_text": after_manifest,
+            },
+        ],
+        "verifications": {
+            "method": "semantic_lift",
+            "layout_reconstructed": True,
+            "source_paths": [str(p) for p in source_paths],
+            "manifest": str(manifest),
+            "images_extracted": sum(map(len, images.values())),
+            "pdf_sha256": _sha(path),
+        },
+    }
