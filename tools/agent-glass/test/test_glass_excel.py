@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Executed stdlib fixtures and localhost API checks; no Excel or browser launch.
+
+Run: python3 -S -m unittest discover -s tools/agent-glass/test -p test_glass_excel.py -v
+"""
+
+import copy
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from unittest import mock
+from xml.etree import ElementTree as ET
+
+MODULE = Path(__file__).resolve().parents[1] / "glass_excel.py"
+spec = importlib.util.spec_from_file_location("glass_excel", MODULE)
+excel = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = excel
+spec.loader.exec_module(excel)
+
+
+def fixture(path, *, opaque=False):
+    ns, rel, pkg, ct = excel.NS, excel.REL, excel.PKG, excel.CT
+    entries = {
+        "[Content_Types].xml": f'<Types xmlns="{ct}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
+        + "".join(
+            f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            for i in (1, 2, 3)
+        )
+        + "</Types>",
+        "_rels/.rels": f'<Relationships xmlns="{pkg}"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<workbook xmlns="{ns}" xmlns:r="{rel}"><workbookPr date1904="0"/><bookViews><workbookView activeTab="0"/></bookViews><sheets><sheet name="Assumptions" sheetId="1" r:id="rId1"/><sheet name="Revenue &amp; Pipeline" sheetId="2" r:id="rId2"/><sheet name="36-Month P&amp;L" sheetId="3" r:id="rId3"/></sheets><calcPr calcId="191029"/></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{pkg}">'
+        + "".join(
+            f'<Relationship Id="rId{i}" Type="{rel}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+            for i in (1, 2, 3)
+        )
+        + f'<Relationship Id="rId4" Type="{rel}/styles" Target="styles.xml"/><Relationship Id="rId5" Type="{rel}/sharedStrings" Target="sharedStrings.xml"/></Relationships>',
+        "xl/sharedStrings.xml": f'<sst xmlns="{ns}" count="4" uniqueCount="4"><si><t>Monthly price</t></si><si><t>Monthly churn</t></si><si><r><t>Opening </t></r><r><t>cash</t></r></si><si><t>Units</t></si></sst>',
+        "xl/styles.xml": f'<styleSheet xmlns="{ns}"><numFmts count="1"><numFmt numFmtId="164" formatCode="$#,##0.00"/></numFmts><fonts count="1"><font><sz val="11"/><name val="Helvetica Neue"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0"/><xf numFmtId="10"/><xf numFmtId="1"/><xf numFmtId="14"/></cellXfs></styleSheet>',
+        "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{ns}"><dimension ref="A1:D12"/><cols><col min="1" max="1" width="24" customWidth="1"/></cols><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Scenario inputs</t></is></c></row><row r="4"><c r="A4" t="s"><v>0</v></c><c r="B4" s="1"><v>100</v></c></row><row r="6"><c r="A6" t="s"><v>1</v></c><c r="B6" s="2"><v>0.035</v></c></row><row r="8" ht="22" customHeight="1"><c r="A8" t="s"><v>2</v></c><c r="B8" s="1"><v>10000</v></c></row><row r="10"><c r="B10" t="b"><v>1</v></c><c r="C10" s="4"><v>46000</v></c></row><row r="12"><c r="D12" t="inlineStr"><is><r><t>rich </t></r><r><rPr><b/></rPr><t>text</t></r></is></c></row></sheetData><mergeCells count="1"><mergeCell ref="A1:D1"/></mergeCells><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>',
+        "xl/worksheets/sheet2.xml": f'<worksheet xmlns="{ns}"><dimension ref="A6:D7"/><sheetData><row r="6"><c r="A6" t="s"><v>3</v></c><c r="C6"><v>12</v></c><c r="D6"><v>24</v></c></row><row r="7"><c r="C7"><f>\'Assumptions\'!$B$4*C6</f><v>1200</v></c><c r="D7"><f>\'Assumptions\'!$B$4*D6</f><v>2400</v></c></row></sheetData></worksheet>',
+        "xl/worksheets/sheet3.xml": f'<worksheet xmlns="{ns}"><dimension ref="A6:D8"/><sheetData><row r="6"><c r="C6"><f>SUM(\'Revenue &amp; Pipeline\'!C7:D7)</f><v>3600</v></c></row><row r="7"><c r="C7"><f>IF(C6&gt;0,C6*(1-Assumptions!B6),0)</f><v>3474</v></c></row><row r="8"><c r="C8"><f>Assumptions!B8+C7</f><v>13474</v></c></row></sheetData></worksheet>',
+        "xl/theme/theme1.xml": b'<?xml version="1.0"?><opaque-preserved>theme bytes</opaque-preserved>',
+        "docProps/custom.xml": b"<custom>untouched</custom>",
+    }
+    if opaque:
+        entries["xl/charts/chart1.xml"] = (
+            b"<opaque-chart><formula>Assumptions!B4</formula></opaque-chart>"
+        )
+        entries["xl/drawings/drawing1.xml"] = b"<opaque-drawing/>"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.comment = b"Glass preservation fixture"
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    return path
+
+
+class FixtureCase(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.path = fixture(Path(self.temp.name) / "financial.xlsx")
+
+    def model(self):
+        return excel.load_workbook_model(self.path)
+
+    def write(self, *ops):
+        return excel.write_workbook_mutations(self.path, list(ops))
+
+    def set(self, cell, value=None, formula=None, sheet="Assumptions"):
+        return self.write(
+            {
+                "op": "set_cell",
+                "sheet": sheet,
+                "cell": cell,
+                "formula": formula,
+                "value": value,
+            }
+        )
+
+    def evaluate(self, formula):
+        model = self.model()
+        model.sheets["Assumptions"].cells["Z1"] = excel.Cell(formula=formula)
+        return excel.FormulaGraph(model).value("Assumptions", "Z1")
+
+
+class WorkbookTests(FixtureCase):
+    def test_reference_case_blank_coercion_and_reference_text_rules(self):
+        self.assertEqual(self.evaluate("=assumptions!b4"), 100)
+        self.assertEqual(self.evaluate("=Z99"), 0)
+        self.assertEqual(self.evaluate("=SUM(A4,B4,B10)"), 100)
+        self.assertEqual(self.evaluate("=COUNT(B10,B4,A4)"), 1)
+        self.assertEqual(self.evaluate('=COUNTA(A4,"")'), 2)
+        self.set("E4", 1)
+        self.set("E5", 2)
+        self.set("E6", 2)
+        self.assertEqual(self.evaluate("=MATCH(2.5,E4:E6,1)"), 3)
+        self.assertEqual(self.evaluate("=MATCH(2,E4:E6,1)"), 3)
+        self.assertEqual(self.evaluate("=MATCH(2,E4:E6,0)"), 2)
+
+    def test_csv_preserves_numeric_lexemes_bom_and_line_endings(self):
+        path = Path(self.temp.name) / "lexical.csv"
+        path.write_bytes(b"\xef\xbb\xbfprice,units\n3.00,2\n")
+        excel.write_workbook_mutations(
+            path, [{"op": "set_cell", "sheet": "lexical", "cell": "B2", "value": 4}]
+        )
+        self.assertEqual(path.read_bytes(), b"\xef\xbb\xbfprice,units\n3.00,4\n")
+
+    def test_rich_text_and_style_undo_restore_original_xml(self):
+        studio = excel.ExcelGlassServer(self.path)
+        before = ET.tostring(self.model().sheets["Assumptions"].cells["D12"].element)
+        tx = studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "D12",
+                        "value": "changed",
+                    }
+                ]
+            }
+        )
+        studio.undo({"transaction_id": tx["transaction_id"]})
+        self.assertEqual(
+            ET.tostring(self.model().sheets["Assumptions"].cells["D12"].element), before
+        )
+        tx = studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "number_format": "0%",
+                    }
+                ]
+            }
+        )
+        studio.undo({"transaction_id": tx["transaction_id"]})
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["B4"].number_format, "$#,##0.00"
+        )
+
+    def test_undo_rejects_new_integrity_error_and_external_drift(self):
+        studio = excel.ExcelGlassServer(self.path)
+        tx = studio.apply(
+            {
+                "ops": [
+                    {"op": "set_cell", "sheet": "Assumptions", "cell": "E4", "value": 2}
+                ]
+            }
+        )
+        studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "E5",
+                        "formula": "=10/E4",
+                    }
+                ]
+            }
+        )
+        original = self.path.read_bytes()
+        with self.assertRaises(excel.IntegrityError):
+            studio.undo({"transaction_id": tx["transaction_id"]})
+        self.assertEqual(original, self.path.read_bytes())
+        self.set("E4", 3)
+        with self.assertRaisesRegex(ValueError, "outside this transaction"):
+            studio.undo({"transaction_id": tx["transaction_id"]})
+
+    def test_calculation_chain_is_invalidated_without_touching_other_parts(self):
+        with zipfile.ZipFile(self.path) as archive:
+            entries = {n: archive.read(n) for n in archive.namelist()}
+        entries["xl/calcChain.xml"] = (
+            f'<calcChain xmlns="{excel.NS}"><c r="C7" i="2"/></calcChain>'.encode()
+        )
+        rels = ET.fromstring(entries["xl/_rels/workbook.xml.rels"])
+        ET.SubElement(
+            rels,
+            f"{{{excel.PKG}}}Relationship",
+            Id="chain",
+            Type=excel.REL + "/calcChain",
+            Target="calcChain.xml",
+        )
+        entries["xl/_rels/workbook.xml.rels"] = ET.tostring(rels)
+        types = ET.fromstring(entries["[Content_Types].xml"])
+        ET.SubElement(
+            types,
+            f"{{{excel.CT}}}Override",
+            PartName="/xl/calcChain.xml",
+            ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml",
+        )
+        entries["[Content_Types].xml"] = ET.tostring(types)
+        with zipfile.ZipFile(self.path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        self.set("B4", 200)
+        with zipfile.ZipFile(self.path) as archive:
+            self.assertNotIn("xl/calcChain.xml", archive.namelist())
+            self.assertNotIn(b"calcChain", archive.read("xl/_rels/workbook.xml.rels"))
+            self.assertNotIn(b"calcChain", archive.read("[Content_Types].xml"))
+
+    def test_namespace_extensions_survive_changed_worksheet(self):
+        with zipfile.ZipFile(self.path) as archive:
+            entries = {n: archive.read(n) for n in archive.namelist()}
+        source = entries["xl/worksheets/sheet1.xml"].decode()
+        source = source.replace(
+            "<worksheet ",
+            '<worksheet xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:x14ac="http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac" mc:Ignorable="x14ac" ',
+            1,
+        )
+        entries["xl/worksheets/sheet1.xml"] = source.encode()
+        with zipfile.ZipFile(self.path, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        self.set("B4", 200)
+        with zipfile.ZipFile(self.path) as archive:
+            output = archive.read("xl/worksheets/sheet1.xml")
+            self.assertIn(b"xmlns:x14ac=", output)
+            self.assertIn(b'mc:Ignorable="x14ac"', output)
+            ET.fromstring(output)
+
+    def test_read_typed_cells_styles_rich_text_and_bounds(self):
+        model = self.model()
+        self.assertEqual(
+            model.sheet_names, ["Assumptions", "Revenue & Pipeline", "36-Month P&L"]
+        )
+        sheet = model.sheets["Assumptions"]
+        self.assertEqual(sheet.cells["A8"].value, "Opening cash")
+        self.assertEqual(sheet.cells["D12"].value, "rich text")
+        self.assertIs(sheet.cells["B10"].value, True)
+        self.assertEqual(sheet.cells["B4"].format_hint, "currency")
+        self.assertEqual(sheet.cells["B6"].format_hint, "percent")
+        self.assertEqual(sheet.cells["C10"].format_hint, "date")
+        self.assertEqual(sheet.merged_ranges, ["A1:D1"])
+        self.assertEqual((sheet.max_row, sheet.max_column), (12, 4))
+        self.assertEqual(model.sheets["36-Month P&L"].cells["C8"].value, 13474)
+
+    def test_empty_batch_is_exact_byte_roundtrip(self):
+        original = self.path.read_bytes()
+        self.assertEqual(self.write()["diffs"], [])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_lossless_untouched_parts_and_cells(self):
+        fixture(self.path, opaque=True)
+        with zipfile.ZipFile(self.path) as z:
+            before = {n: z.read(n) for n in z.namelist()}
+        self.set("B8", 20000)
+        with zipfile.ZipFile(self.path) as z:
+            for name in before:
+                if name not in ("xl/worksheets/sheet1.xml", "xl/worksheets/sheet3.xml"):
+                    self.assertEqual(z.read(name), before[name], name)
+            self.assertEqual(z.comment, b"Glass preservation fixture")
+            root = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+            rich = root.find(f".//{excel.q('c')}[@r='D12']")
+            self.assertEqual(len(rich.findall(f"{excel.q('is')}/{excel.q('r')}")), 2)
+            self.assertEqual(root.find(f".//{excel.q('row')}[@r='8']").get("ht"), "22")
+
+    def test_cross_sheet_direct_transitive_edges_and_labels(self):
+        graph = excel.FormulaGraph(self.model())
+        direct = graph.precedents("'36-Month P&L'!C8")
+        self.assertEqual(
+            {(d["sheet"], d["cell"]) for d in direct},
+            {("Assumptions", "B8"), ("36-Month P&L", "C7")},
+        )
+        transitive = graph.precedents("'36-Month P&L'!C8", True)
+        price = next(
+            d for d in transitive if d["sheet"] == "Assumptions" and d["cell"] == "B4"
+        )
+        self.assertEqual(price["label"], "Monthly price")
+        dependents = graph.dependents("Assumptions!B4", True)
+        self.assertIn(
+            ("36-Month P&L", "C8"), {(d["sheet"], d["cell"]) for d in dependents}
+        )
+        self.assertEqual(graph.value("36-Month P&L", "C7"), 3474)
+
+    def test_formula_functions_and_lazy_branches(self):
+        cases = {
+            "=1+2*3^2": 19,
+            "=-2^2": 4,
+            "=2^3^2": 64,
+            "=50%*200": 100,
+            '=IF(1<2,"yes",1/0)': "yes",
+            "=IFERROR(1/0,42)": 42,
+            "=IFERROR(#REF!,7)": 7,
+            "=SUM(B4,B8)": 10100,
+            "=AVERAGE(B4,B8)": 5050,
+            "=MIN(B4,B8)": 100,
+            "=MAX(B4,B8)": 10000,
+            "=COUNT(B4:B8)": 3,
+            "=COUNTA(A4:A8)": 3,
+            "=ABS(-12)": 12,
+            "=ROUND(2.675,2)": 2.68,
+            "=ROUND(-2.5,0)": -3,
+            "=SUMPRODUCT(B4:B8,B4:B8)": 100010000.001225,
+            "=NPV(0.1,100,100)": 100 / 1.1 + 100 / 1.1**2,
+            "=INDEX(B4:B8,3)": 0.035,
+            "=INDEX('Revenue & Pipeline'!C6:D7,2,2)": 2400,
+            '=MATCH("Monthly churn",A4:A8,0)': 3,
+            '=INDEX(B4:B8,MATCH("Monthly churn",A4:A8,0))': 0.035,
+            "=IF(1<>2,3,4)": 3,
+            "=IF(2<=2,3,4)": 3,
+            "=IF(2>=2,3,4)": 3,
+            '=IF("FALSE",3,4)': 4,
+            "=IFERROR(UNKNOWN(2),5)": 5,
+        }
+        for formula, expected in cases.items():
+            with self.subTest(formula=formula):
+                actual = self.evaluate(formula)
+                if isinstance(expected, float):
+                    self.assertAlmostEqual(actual, expected)
+                else:
+                    self.assertEqual(actual, expected)
+
+    def test_errors_reject_atomically(self):
+        for formula, error in (
+            ("=1/0", "#DIV/0!"),
+            ("=#REF!", "#REF!"),
+            ("=Missing!A1", "#REF!"),
+            ("=NOPE(1)", "#NAME?"),
+            ('="text"*2', "#VALUE!"),
+        ):
+            with self.subTest(formula=formula):
+                before = self.path.read_bytes()
+                with self.assertRaises(excel.IntegrityError) as caught:
+                    self.set("C4", formula=formula)
+                self.assertIn(error, {d["error"] for d in caught.exception.diagnostics})
+                self.assertEqual(self.path.read_bytes(), before)
+                self.assertFalse(list(self.path.parent.glob(".glass-*")))
+
+    def test_cycle_including_unused_if_branch_is_rejected(self):
+        before = self.path.read_bytes()
+        with self.assertRaises(excel.IntegrityError) as caught:
+            self.write(
+                {
+                    "op": "set_cell",
+                    "sheet": "Assumptions",
+                    "cell": "E1",
+                    "formula": "=F1",
+                },
+                {
+                    "op": "set_cell",
+                    "sheet": "Assumptions",
+                    "cell": "F1",
+                    "formula": "=IF(TRUE,1,E1)",
+                },
+            )
+        self.assertIn("#CYCLE!", {d["error"] for d in caught.exception.diagnostics})
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_recalculated_caches_and_exact_diffs(self):
+        result = self.set("B4", 200)
+        model = self.model()
+        self.assertEqual(model.sheets["36-Month P&L"].cells["C8"].value, 16948)
+        diff = next(
+            d
+            for d in result["diffs"]
+            if d["sheet"] == "Assumptions" and d["cell"] == "B4"
+        )
+        self.assertEqual(
+            diff,
+            {
+                "sheet": "Assumptions",
+                "cell": "B4",
+                "before_value": 100,
+                "before_formula": None,
+                "after_value": 200,
+                "after_formula": None,
+            },
+        )
+        self.assertEqual(result["patch_unit"]["kind"], "sheet_cells")
+        self.assertIsNone(result["patch_unit"]["structure_snapshot_b64"])
+
+    def test_formula_cache_string_and_boolean_types(self):
+        self.set("C4", formula='=IF(B4>0,"profit","loss")')
+        self.assertEqual(self.model().sheets["Assumptions"].cells["C4"].value, "profit")
+        self.set("C5", formula="=B4>0")
+        self.assertIs(self.model().sheets["Assumptions"].cells["C5"].value, True)
+
+    def test_set_range_shape_and_merged_cell_rejections(self):
+        self.write(
+            {
+                "op": "set_range",
+                "sheet": "Assumptions",
+                "range": "E4:F5",
+                "values_2d": [[2, 3], ["=SUM(E4:F4)", "=E5*2"]],
+            }
+        )
+        self.assertEqual(self.model().sheets["Assumptions"].cells["F5"].value, 10)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.write(
+                {
+                    "op": "set_range",
+                    "sheet": "Assumptions",
+                    "range": "E4:F5",
+                    "values_2d": [[2]],
+                }
+            )
+        with self.assertRaises(ValueError):
+            self.set("B1", 2)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_number_format_preserves_base_style(self):
+        self.write(
+            {
+                "op": "set_cell",
+                "sheet": "Assumptions",
+                "cell": "B4",
+                "number_format": "0.000%",
+            }
+        )
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["B4"].number_format, "0.000%"
+        )
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["B8"].number_format, "$#,##0.00"
+        )
+
+    def test_add_rename_delete_sheet_and_quoted_references(self):
+        result = self.write(
+            {"op": "add_sheet", "sheet": "Owner's Plan"},
+            {
+                "op": "set_cell",
+                "sheet": "Owner's Plan",
+                "cell": "A1",
+                "formula": "=Assumptions!B4",
+            },
+        )
+        self.assertIsNotNone(result["patch_unit"]["structure_snapshot_b64"])
+        self.write(
+            {"op": "rename_sheet", "sheet": "Assumptions", "new_name": "Driver's case"}
+        )
+        model = self.model()
+        self.assertEqual(
+            model.sheets["Owner's Plan"].cells["A1"].formula, "='Driver''s case'!B4"
+        )
+        self.assertEqual(excel.FormulaGraph(model).value("36-Month P&L", "C8"), 13474)
+        self.write({"op": "delete_sheet", "sheet": "Owner's Plan"})
+        self.assertNotIn("Owner's Plan", self.model().sheets)
+        before = self.path.read_bytes()
+        with self.assertRaises(excel.IntegrityError):
+            self.write({"op": "delete_sheet", "sheet": "Driver's case"})
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_insert_delete_rows_shift_absolute_cross_sheet_ranges(self):
+        self.set("F1", formula="=SUM(B4:B8)")
+        self.set("F2", formula='="B4:B8"')
+        self.write(
+            {"op": "insert_rows", "sheet": "Assumptions", "start": 4, "count": 2}
+        )
+        model = self.model()
+        self.assertEqual(model.sheets["Assumptions"].cells["B6"].value, 100)
+        self.assertEqual(
+            model.sheets["Revenue & Pipeline"].cells["C7"].formula,
+            "='Assumptions'!$B$6*C6",
+        )
+        self.assertEqual(
+            model.sheets["Assumptions"].cells["F1"].formula, "=SUM(B6:B10)"
+        )
+        self.assertEqual(model.sheets["Assumptions"].cells["F2"].formula, '="B4:B8"')
+        self.write(
+            {"op": "delete_rows", "sheet": "Assumptions", "start": 4, "count": 2}
+        )
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["F1"].formula, "=SUM(B4:B8)"
+        )
+        before = self.path.read_bytes()
+        with self.assertRaises(excel.IntegrityError):
+            self.write(
+                {"op": "delete_rows", "sheet": "Assumptions", "start": 4, "count": 1}
+            )
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_range_shrinks_when_rows_deleted(self):
+        self.set("F1", formula="=SUM(E4:E8)")
+        self.write(
+            {"op": "delete_rows", "sheet": "Assumptions", "start": 5, "count": 1}
+        )
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["F1"].formula, "=SUM(E4:E7)"
+        )
+
+    def test_unsupported_structural_features_refuse_without_corruption(self):
+        fixture(self.path, opaque=True)
+        original = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Structural edits"):
+            self.write({"op": "insert_rows", "sheet": "Assumptions", "start": 2})
+        self.assertEqual(original, self.path.read_bytes())
+
+    def test_shared_formula_translation(self):
+        with zipfile.ZipFile(self.path) as z:
+            entries = {n: z.read(n) for n in z.namelist()}
+        root = ET.fromstring(entries["xl/worksheets/sheet2.xml"])
+        first = root.find(f".//{excel.q('c')}[@r='C7']/{excel.q('f')}")
+        second = root.find(f".//{excel.q('c')}[@r='D7']/{excel.q('f')}")
+        first.attrib.update({"t": "shared", "si": "0", "ref": "C7:D7"})
+        second.attrib.update({"t": "shared", "si": "0"})
+        second.text = None
+        entries["xl/worksheets/sheet2.xml"] = ET.tostring(root)
+        with zipfile.ZipFile(self.path, "w") as z:
+            for n, b in entries.items():
+                z.writestr(n, b)
+        self.assertEqual(
+            self.model().sheets["Revenue & Pipeline"].cells["D7"].formula,
+            "='Assumptions'!$B$4*D6",
+        )
+        self.set("B4", 200)
+        self.assertEqual(
+            self.model().sheets["Revenue & Pipeline"].cells["D7"].value, 4800
+        )
+
+    def test_csv_tsv_unicode_quotes_and_formulas(self):
+        for suffix, separator in ((".csv", ","), (".tsv", "\t")):
+            path = Path(self.temp.name) / ("rows" + suffix)
+            import csv
+
+            with path.open("w", newline="") as f:
+                writer = csv.writer(f, delimiter=separator)
+                writer.writerows(
+                    [["Label", "Amount"], ['quoted " value\nα', 3], ["Total", "=B2*2"]]
+                )
+            model = excel.load_workbook_model(path)
+            self.assertEqual(excel.FormulaGraph(model).value("rows", "B3"), 6)
+            excel.write_workbook_mutations(
+                path, [{"op": "set_cell", "sheet": "rows", "cell": "B2", "value": 7}]
+            )
+            model = excel.load_workbook_model(path)
+            self.assertEqual(
+                model.sheets["rows"].cells["A2"].value, 'quoted " value\nα'
+            )
+            self.assertEqual(excel.FormulaGraph(model).value("rows", "B3"), 14)
+
+    def test_stale_write_and_os_replace_failure_preserve_source(self):
+        before = self.model()
+        candidate = copy.deepcopy(before)
+        excel._set_cell(candidate, {"sheet": "Assumptions", "cell": "B4", "value": 150})
+        self.set("B4", 200)
+        current = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "changed on disk"):
+            excel._commit_model(before, candidate)
+        self.assertEqual(self.path.read_bytes(), current)
+        with mock.patch.object(excel.os, "replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.set("B4", 300)
+        self.assertEqual(self.path.read_bytes(), current)
+        self.assertFalse(list(self.path.parent.glob(".glass-*")))
+
+    def test_resource_limits_and_no_code_execution(self):
+        for formula in (
+            "=__import__('os').system('echo nope')",
+            "=A1:XFD1048576",
+            "=A0+1",
+        ):
+            self.assertIn(self.evaluate(formula), ("#NAME?", "#REF!", "#VALUE!"))
+        with self.assertRaises(ValueError):
+            excel.cells_in_range("A1:XFD1048576")
+
+    def test_out_of_order_cell_undo_keeps_independent_edit_and_recalculates(self):
+        studio = excel.ExcelGlassServer(self.path)
+        one = studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "value": 200,
+                    }
+                ]
+            }
+        )
+        studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B8",
+                        "value": 20000,
+                    }
+                ]
+            }
+        )
+        studio.undo(
+            {
+                "transaction_id": one["transaction_id"],
+                "sheet": "Assumptions",
+                "cell": "B4",
+            }
+        )
+        model = self.model()
+        self.assertEqual(model.sheets["Assumptions"].cells["B4"].value, 100)
+        self.assertEqual(model.sheets["Assumptions"].cells["B8"].value, 20000)
+        self.assertEqual(model.sheets["36-Month P&L"].cells["C8"].value, 23474)
+
+    def test_undo_one_cell_from_multi_cell_transaction_and_conflicts(self):
+        studio = excel.ExcelGlassServer(self.path)
+        tx = studio.apply(
+            {
+                "ops": [
+                    {
+                        "op": "set_range",
+                        "sheet": "Assumptions",
+                        "range": "E4:F4",
+                        "values_2d": [[2, 3]],
+                    }
+                ]
+            }
+        )
+        studio.undo(
+            {
+                "transaction_id": tx["transaction_id"],
+                "sheet": "Assumptions",
+                "cell": "E4",
+            }
+        )
+        self.assertNotIn("E4", self.model().sheets["Assumptions"].cells)
+        self.assertEqual(self.model().sheets["Assumptions"].cells["F4"].value, 3)
+        studio.apply(
+            {
+                "ops": [
+                    {"op": "set_cell", "sheet": "Assumptions", "cell": "F4", "value": 5}
+                ]
+            }
+        )
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "later transaction"):
+            studio.undo(
+                {
+                    "transaction_id": tx["transaction_id"],
+                    "sheet": "Assumptions",
+                    "cell": "F4",
+                }
+            )
+        self.assertEqual(before, self.path.read_bytes())
+
+
+class ServerTests(FixtureCase):
+    def request(self, server, route, body=None, headers=None):
+        request = urllib.request.Request(
+            server.url + route,
+            data=json.dumps(body).encode() if body is not None else None,
+            headers={
+                "Content-Type": "application/json",
+                "X-Glass-Token": server.token,
+                **(headers or {}),
+            },
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            payload = response.read()
+            return response.status, json.loads(
+                payload
+            ) if "application/json" in response.headers[
+                "Content-Type"
+            ] else payload.decode()
+
+    def test_http_end_to_end_and_handler_contract(self):
+        observed = []
+
+        def ask(question, context, model_choice="opus"):
+            observed.append((question, context, model_choice))
+            return {
+                "answer": "Price is an input.",
+                "citations": [{"sheet": "Assumptions", "cell": "B4"}],
+                "contradictions": [],
+                "suggested_edit": "Set price to 200",
+            }
+
+        def edit(instruction, context, model_choice="opus"):
+            return {
+                "summary": instruction,
+                "ops": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "value": 200,
+                    }
+                ],
+            }
+
+        with excel.ExcelGlassServer(
+            self.path, ask_handler=ask, nl_apply_handler=edit
+        ) as server:
+            self.assertEqual(server.server.server_address[0], "127.0.0.1")
+            status, html = self.request(server, "/")
+            self.assertEqual(status, 200)
+            self.assertIn(server.token, html)
+            self.assertNotIn("__GLASS_TOKEN__", html)
+            status, workbook = self.request(server, "/api/workbook")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(workbook["sheets"]), 3)
+            status, inspect = self.request(
+                server, "/api/inspect-range", {"sheet": "Assumptions", "range": "B4:B8"}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(inspect["stats"]["count"], 3)
+            status, answer = self.request(
+                server,
+                "/api/ask",
+                {
+                    "sheet": "Assumptions",
+                    "range": "B4",
+                    "question": "Why?",
+                    "model_choice": "neon",
+                },
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(observed[0][2], "neon")
+            self.assertEqual(answer["suggested_edit"], "Set price to 200")
+            status, _ = self.request(
+                server, "/api/ask", {"question": "Compare sheets", "scope": "workbook"}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(len(observed[-1][1]["workbook"]), 3)
+            status, applied = self.request(
+                server, "/api/apply", {"instruction": "Set price to 200"}
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            status, undone = self.request(
+                server, "/api/undo", {"transaction_id": applied["transaction_id"]}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(undone["integrity"]["ok"])
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
+
+    def test_http_refusal_missing_handler_and_invalid_batch(self):
+        with excel.ExcelGlassServer(self.path) as server:
+            self.assertEqual(
+                self.request(server, "/api/ask", {"question": "Why?"})[0], 503
+            )
+            before = self.path.read_bytes()
+            status, result = self.request(
+                server,
+                "/api/apply",
+                {
+                    "ops": [
+                        {
+                            "op": "set_cell",
+                            "sheet": "Assumptions",
+                            "cell": "B4",
+                            "formula": "=1/0",
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(status, 422)
+            self.assertTrue(result["diagnostics"])
+            self.assertEqual(before, self.path.read_bytes())
+            self.assertEqual(
+                self.request(
+                    server, "/api/apply", {"ops": []}, {"X-Glass-Token": "wrong"}
+                )[0],
+                403,
+            )
+            self.assertEqual(
+                self.request(
+                    server,
+                    "/api/apply",
+                    {"ops": []},
+                    {"Origin": "https://attacker.example"},
+                )[0],
+                403,
+            )
+            self.assertEqual(
+                self.request(
+                    server, "/api/workbook", headers={"Host": "attacker.example"}
+                )[0],
+                403,
+            )
+            self.assertEqual(self.request(server, "/unknown")[0], 404)
+            self.assertEqual(self.request(server, "/api/apply", {"ops": "bad"})[0], 400)
+
+
+if __name__ == "__main__":
+    unittest.main()
