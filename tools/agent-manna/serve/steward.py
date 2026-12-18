@@ -114,8 +114,63 @@ BROAD_MACOS_TARGET_RE = re.compile(r"^macos/(?:Sources|Tests)/[^/]+$")
 PATH_SEGMENT = (
     r"(?:[A-Za-z0-9_.+@-]|\([^()/\s]*\)|\[(?:[^\[\]/\s]|\[[^\[\]/\s]*\])*\])+"
 )
+PATH_EXTENSIONS = (
+    "swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md|"
+    "json|mjs|cjs|mts|cts|css|scss|html|prisma|graphql|proto|lock"
+)
+KNOWN_EXTENSIONLESS_FILES = {
+    "Dockerfile",
+    "Makefile",
+    "Justfile",
+    "Procfile",
+    "Gemfile",
+    "Rakefile",
+    "Brewfile",
+    "Caddyfile",
+}
+REPO_LAYOUT_ROOTS = {
+    "apps",
+    "packages",
+    "services",
+    "crates",
+    "libs",
+    "modules",
+    "tools",
+    "cmd",
+    "internal",
+    "pkg",
+    "src",
+    "lib",
+    "app",
+    "web",
+    "server",
+    "client",
+    "api",
+    "db",
+    "supabase",
+    "prisma",
+    "drizzle",
+    "migrations",
+    "data",
+    "config",
+    "configs",
+    "scripts",
+    "tests",
+    "test",
+    "e2e",
+    "bench",
+    "benches",
+    "examples",
+    "docker",
+    "deploy",
+    "infra",
+    ".github",
+}
+SOURCE_FILENAME_RE = re.compile(rf"[A-Za-z0-9_.+-]+\.(?:{PATH_EXTENSIONS})$")
 PATH_TOKEN_RE = re.compile(
-    rf"(?<![A-Za-z0-9_./@-])({PATH_SEGMENT}(?:/{PATH_SEGMENT})+|[A-Za-z0-9_+-]+\.(?:swift|rs|py|ts|tsx|js|jsx|zig|go|sql|sh|zsh|yaml|yml|toml|md))(?![\w/@(\[])"
+    rf"(?<![A-Za-z0-9_./@*?:-])({PATH_SEGMENT}(?:/{PATH_SEGMENT})+|"
+    rf"[A-Za-z0-9_.+-]+\.(?:{PATH_EXTENSIONS})|"
+    rf"{'|'.join(sorted(KNOWN_EXTENSIONLESS_FILES))})(?![\w/@(\[*?]|\.[\w])"
 )
 MULTI_INSTANCE_ENTRYPOINTS = {
     "page.tsx",
@@ -602,7 +657,39 @@ def _clean_path_token(raw: str) -> str:
                     break
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
-    return cleaned.rstrip("/").split(":", 1)[0]
+    return cleaned.rstrip("/").split(":", 1)[0].rstrip(".")
+
+
+def _grounded_create_path(
+    cleaned: str, index: RepoIndex, explicit_text_paths: set[str]
+) -> bool:
+    """Admit a new filesystem target only with textual and structural evidence."""
+    if not any(
+        cleaned == path
+        or path.startswith(cleaned + "/")
+        or ("/" in path and cleaned.startswith(path + "/"))
+        for path in explicit_text_paths
+    ):
+        return False
+    parts = cleaned.split("/")
+    if any(not re.fullmatch(PATH_SEGMENT, part) for part in parts):
+        return False
+    filename = parts[-1]
+    is_file = bool(SOURCE_FILENAME_RE.fullmatch(filename)) or (
+        filename in KNOWN_EXTENSIONLESS_FILES
+    )
+    if len(parts) == 1:
+        return is_file and (
+            filename in KNOWN_EXTENSIONLESS_FILES
+            or filename in {"Cargo.toml", "Cargo.lock", "README.md", "AGENTS.md"}
+            or bool(re.match(r"\.?[a-z]", filename))
+        )
+    root = parts[0]
+    if is_file:
+        return root in index.dirs or bool(re.fullmatch(r"\.?[a-z][a-z0-9_.-]*", root))
+    return (root in index.dirs or root in REPO_LAYOUT_ROOTS) and all(
+        not part.isupper() and not part[0].isdigit() for part in parts
+    )
 
 
 def normalize_path(
@@ -610,6 +697,7 @@ def normalize_path(
     index: RepoIndex,
     *,
     explicit_text_paths: set[str] | None = None,
+    allow_new_untracked: bool = False,
 ) -> str | None:
     """A repo-relative path a builder could touch, or `None`.
 
@@ -618,6 +706,8 @@ def normalize_path(
     unique basename unless the text explicitly names the new path or the name
     is a conventional repeated entrypoint.
     """
+    if "://" in raw or "*" in raw or "?" in raw:
+        return None
     cleaned = _clean_path_token(raw)
     for segment in cleaned.split("/"):
         stack: list[str] = []
@@ -637,6 +727,8 @@ def normalize_path(
         return None
     if cleaned in index.files or cleaned in index.dirs:
         return cleaned
+    if cleaned.startswith("@"):
+        return None
     if "/" in cleaned:
         suffix = "/" + cleaned
         matches = [f for f in index.files if f.endswith(suffix)]
@@ -647,8 +739,12 @@ def normalize_path(
             return dir_matches[0]
         if matches or dir_matches:
             return None  # ambiguous
+        if allow_new_untracked and _grounded_create_path(
+            cleaned, index, explicit_text_paths or set()
+        ):
+            return cleaned
         parent = os.path.dirname(cleaned)
-        if parent in index.dirs or not index.files:
+        if parent in index.dirs or (not index.files and not allow_new_untracked):
             basename = os.path.basename(cleaned)
             if (
                 cleaned not in (explicit_text_paths or set())
@@ -662,6 +758,12 @@ def normalize_path(
     base_hits = index.by_base.get(cleaned) or []
     if len(base_hits) == 1:
         return base_hits[0]
+    if (
+        not base_hits
+        and allow_new_untracked
+        and _grounded_create_path(cleaned, index, explicit_text_paths or set())
+    ):
+        return cleaned
     return None
 
 
@@ -685,6 +787,56 @@ def extract_mentioned_paths(text: str, index: RepoIndex) -> list[str]:
         norm = normalize_path(match.group(1), index, explicit_text_paths=explicit)
         if norm:
             found.append(norm)
+    return _dedupe(found)
+
+
+_PATH_CONTEXT_TAIL = (
+    r"(?:[ \t`'\"*([{]|\b(?:the|sealed|canonical|master|shared|architecture|"
+    r"spec|specification|plan|doc|document|contract|schema|file|script)\b)*$"
+)
+READ_ONLY_PATH_RE = re.compile(
+    r"\b(?:as per|per|see(?: also)?|refer to|referring to|cited in|citing|"
+    r"(?:as )?(?:defined|specified|described|documented|outlined|detailed|mandated|"
+    r"governed|guided|locked|sealed|ratified|recorded|captured|established) (?:in|by)|"
+    r"according to|conforming to|in accordance with|compliant with|based on|"
+    r"(?:verify|verified|validate|validated|check|checked|reconcile|reconciled|"
+    r"test|tested|audit|audited|compare|compared) against|"
+    r"(?:source|spec|specification|reference|ref|input|inputs|context):|"
+    r"read|consult|run|execute)" + _PATH_CONTEXT_TAIL,
+    re.IGNORECASE,
+)
+MUTATION_PATH_RE = re.compile(
+    r"\b(?:edit|edits|update|updates|modify|modifies|rewrite|rewrites|patch|patches|"
+    r"create|creates|delete|deletes|remove|removes)" + _PATH_CONTEXT_TAIL,
+    re.IGNORECASE,
+)
+
+
+def extract_write_paths(
+    text: str,
+    index: RepoIndex,
+    *,
+    explicit_text_paths: set[str],
+    read_only_paths: set[str],
+) -> list[str]:
+    """Keep the ticket's edit floor, without turning cited inputs into writes."""
+    found: list[str] = []
+    for match in PATH_TOKEN_RE.finditer(text):
+        norm = normalize_path(
+            match.group(1),
+            index,
+            explicit_text_paths=explicit_text_paths,
+            allow_new_untracked=True,
+        )
+        if not norm:
+            continue
+        prefix = text[: match.start()]
+        mutation = MUTATION_PATH_RE.search(prefix)
+        if not mutation and (
+            norm in read_only_paths or READ_ONLY_PATH_RE.search(prefix)
+        ):
+            continue
+        found.append(norm)
     return _dedupe(found)
 
 
@@ -949,7 +1101,7 @@ def strip_markers(title: str) -> str:
 
 
 def _clean(text: Any) -> str:
-    return " ".join(str(text or "").replace("—", "; ").split()).strip()
+    return " ".join(str(text or "").replace("\u2014", "; ").split()).strip()
 
 
 def _first_sentence(text: str) -> str:
@@ -1183,10 +1335,10 @@ class ProjectRealityContext:
             "handoff_slot": self.handoff_slots.get(str(row["id"]))
         }
         now = _timestamp(self.header["as_of"])
-        for field in ("created_at", "updated_at"):
-            signals[field] = row.get(field)
-            stamp = _timestamp(row.get(field))
-            signals[field.removesuffix("_at") + "_age_seconds"] = (
+        for timestamp_field in ("created_at", "updated_at"):
+            signals[timestamp_field] = row.get(timestamp_field)
+            stamp = _timestamp(row.get(timestamp_field))
+            signals[timestamp_field.removesuffix("_at") + "_age_seconds"] = (
                 int((now - stamp).total_seconds()) if now and stamp else None
             )
         return signals
@@ -1293,6 +1445,7 @@ def intake_instructions(intents: list[tuple[str, dict[str, Any]]]) -> str:
         "8. `shared_surfaces`: tracked files or directories this ticket changes that many unrelated tickets also change without naming them: a project manifest or project index that lists every source file, a lockfile, a registry or routing table, a schema-migration directory. Leave empty when there are none.\n"
         "9. `circuit`: the `id` of the one existing circuit in `circuits` this ticket belongs to, or an empty string when none fits.\n"
         "10. `live_surfaces`: named non-worktree execution targets, such as staging_db, cloud_storage, paid_llm_batch, or external_api. Use short snake_case tags, not local file paths. Leave empty when there are none.\n"
+        "11. `read_only_paths`: every repo-relative path mentioned in the ticket or work order that is only read, consulted, executed, or cited as an input specification and is not edited or created by this ticket. Examples: per docs/plan.md, see AGENTS.md, matching schemas/api.yaml, run scripts/verify.sh.\n"
         "Plain English throughout, no em-dashes."
     )
 
@@ -1315,6 +1468,7 @@ def intake_schema(valid_intents: list[str]) -> dict[str, Any]:
         "readiness_reason": {"type": "string"},
         "priority": {"type": "string", "enum": list(PRIORITIES)},
         "paths": {"type": "array", "items": {"type": "string"}},
+        "read_only_paths": {"type": "array", "items": {"type": "string"}},
         "shared_surfaces": {"type": "array", "items": {"type": "string"}},
         "live_surfaces": {"type": "array", "items": {"type": "string"}},
         "circuit": {"type": "string"},
@@ -1433,11 +1587,34 @@ def build_entry(
     }
     paths: list[str] = []
     if work_kind != "check":
-        paths.extend(extract_mentioned_paths(f"{title}\n{description}", ctx.index))
+        read_only_paths = {
+            norm
+            for raw in answer.get("read_only_paths") or []
+            if isinstance(raw, str)
+            if (
+                norm := normalize_path(
+                    raw,
+                    ctx.index,
+                    explicit_text_paths=explicit_text_paths,
+                    allow_new_untracked=True,
+                )
+            )
+        }
+        paths.extend(
+            extract_write_paths(
+                f"{title}\n{description}",
+                ctx.index,
+                explicit_text_paths=explicit_text_paths,
+                read_only_paths=read_only_paths,
+            )
+        )
         for raw in answer.get("paths") or []:
             if isinstance(raw, str):
                 norm = normalize_path(
-                    raw, ctx.index, explicit_text_paths=explicit_text_paths
+                    raw,
+                    ctx.index,
+                    explicit_text_paths=explicit_text_paths,
+                    allow_new_untracked=True,
                 )
                 if norm:
                     paths.append(norm)

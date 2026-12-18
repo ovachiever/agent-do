@@ -235,6 +235,318 @@ def test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives(
         )
 
 
+DOCS_FIRST_FILES = {
+    "README.md": "# Project\n",
+    "AGENTS.md": "# Engineering\n",
+    "docs/architecture/program-plan.md": "# Plan\n",
+    "scripts/check.sh": "#!/bin/sh\n",
+}
+
+
+def test_grounded_untracked_paths() -> None:
+    index = steward.RepoIndex.from_files(list(DOCS_FIRST_FILES))
+    targets = [
+        "package.json",
+        "pnpm-workspace.yaml",
+        "turbo.json",
+        "tsconfig.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "render.yaml",
+        "pnpm-lock.yaml",
+        "supabase/migrations/0001_init.sql",
+        "packages/database/src/index.ts",
+        "tools/agent-new/foo.py",
+        "apps/web/app/@modal/(.)peek",
+        "apps/web/app/[[...slug]]",
+        "apps/web/app/orders/[id]",
+        "packages/domain",
+        "services/sync",
+        "crates/core",
+        ".github/workflows",
+        "scripts/new-module",
+        "custom-root/src/main.rs",
+        *sorted(steward.KNOWN_EXTENSIONLESS_FILES),
+        *[
+            f"sample.{ext}"
+            for ext in (
+                "json",
+                "mjs",
+                "cjs",
+                "mts",
+                "cts",
+                "css",
+                "scss",
+                "html",
+                "prisma",
+                "graphql",
+                "proto",
+                "lock",
+            )
+        ],
+    ]
+    tokens = {
+        match.group(1)
+        for match in steward.PATH_TOKEN_RE.finditer(
+            "Create " + ", ".join(f"`{path}`" for path in targets)
+        )
+    }
+    require(tokens == set(targets), f"create target tokenization: {tokens}")
+    for path in targets:
+        require(
+            steward.normalize_path(
+                path,
+                index,
+                explicit_text_paths=tokens,
+                allow_new_untracked=True,
+            )
+            == path,
+            f"grounded create path lost: {path}",
+        )
+    for path, explicit in (
+        ("packages/domain", {"packages/domain/src/index.ts"}),
+        ("packages/domain/src/index.ts", {"packages/domain"}),
+    ):
+        require(
+            steward.normalize_path(
+                path,
+                index,
+                explicit_text_paths=explicit,
+                allow_new_untracked=True,
+            )
+            == path,
+            f"grounded directory relation lost: {path}",
+        )
+    invalid = [
+        "@org/pkg",
+        "@types/node",
+        "EN/ES",
+        "B/R",
+        "PDF/CSV",
+        "14d/28d",
+        "draft/submit/review",
+        "CI/Render/Supabase",
+        "custom-root/no-context",
+        "Next.js",
+        "Node.js",
+        "React.js",
+        "Vue.js",
+        "v1.0.4",
+        "values/122.5",
+        "packages/domain/*",
+        "packages/domain/foo?.ts",
+        "https://host/file.ts",
+        "packages/../private.ts",
+        "packages",
+        "apps",
+        "packages//domain",
+    ]
+    for repo in (index, steward.RepoIndex.from_files([])):
+        for path in invalid:
+            require(
+                steward.normalize_path(
+                    path,
+                    repo,
+                    explicit_text_paths={path},
+                    allow_new_untracked=True,
+                )
+                is None,
+                f"prose or invalid target admitted: {path}",
+            )
+        require(
+            steward.normalize_path(
+                "nowhere/Ghost.swift",
+                repo,
+                explicit_text_paths=tokens,
+                allow_new_untracked=True,
+            )
+            is None,
+            "ungrounded model invention admitted",
+        )
+    require(
+        steward.normalize_path("packages/domain/src/index.ts", index) is None
+        and steward.normalize_path("package.json", index) is None,
+        "default normalization became permissive",
+    )
+    require(
+        steward.extract_mentioned_paths("Create packages/domain/src/index.ts", index)
+        == [],
+        "read-only mentioned-path extraction changed its contract",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        ctx = steward.IntakeContext(root, index, [], {}, [], {}, "")
+        (root / "order.md").write_text("Create packages/domain/src/index.ts")
+        row = {"id": "mn-aaaaaa", "title": "Build domain", "prompt": "order.md"}
+        result = steward.build_entry(
+            row, {"paths": ["packages/domain"]}, ctx, model=None
+        )
+        require(
+            result["footprint"]["paths"] == ["packages/domain"],
+            "handoff grounding lost",
+        )
+
+
+def test_citations_do_not_become_write_paths() -> None:
+    index = steward.RepoIndex.from_files(
+        [
+            "docs/spec.md",
+            "AGENTS.md",
+            "schemas/api.yaml",
+            "scripts/check.sh",
+            "app/RosterView.swift",
+            "db/schema.sql",
+            "src/hostlink/agent.py",
+        ]
+    )
+    ctx = steward.IntakeContext(Path("."), index, [], {}, [], {}, "")
+
+    def footprint(text: str, **answer: object) -> list[str]:
+        row = {"id": "mn-aaaaaa", "title": "Build parser", "description": text}
+        return steward.build_entry(row, answer, ctx, model=None)["footprint"]["paths"]
+
+    introducers = [
+        "per",
+        "as per",
+        "see",
+        "see also",
+        "refer to",
+        "referring to",
+        "cited in",
+        "citing",
+        "according to",
+        "conforming to",
+        "in accordance with",
+        "compliant with",
+        "based on",
+        "source:",
+        "spec:",
+        "specification:",
+        "reference:",
+        "ref:",
+        "input:",
+        "inputs:",
+        "context:",
+        "read",
+        "consult",
+        "run",
+        "execute",
+        *[
+            f"as {verb} {prep}"
+            for verb in (
+                "defined",
+                "specified",
+                "described",
+                "documented",
+                "outlined",
+                "detailed",
+                "mandated",
+                "governed",
+                "guided",
+                "locked",
+                "sealed",
+                "ratified",
+                "recorded",
+                "captured",
+                "established",
+            )
+            for prep in ("in", "by")
+        ],
+        *[
+            f"{verb} against"
+            for verb in (
+                "verify",
+                "verified",
+                "validate",
+                "validated",
+                "check",
+                "checked",
+                "reconcile",
+                "reconciled",
+                "test",
+                "tested",
+                "audit",
+                "audited",
+                "compare",
+                "compared",
+            )
+        ],
+    ]
+    for intro in introducers:
+        for reference in (
+            "docs/spec.md",
+            "the sealed canonical shared spec `docs/spec.md`",
+        ):
+            require(
+                footprint(f"Implement parser {intro} {reference}.") == [],
+                f"citation leaked: {intro}",
+            )
+    require(
+        footprint("see AGENTS.md; according to schemas/api.yaml; run scripts/check.sh")
+        == [],
+        "read-only inputs leaked",
+    )
+    require(
+        footprint("Add Lead view sorting in RosterView.swift")
+        == ["app/RosterView.swift"],
+        "bare in lost edit",
+    )
+    require(
+        footprint("Fix race in src/hostlink/agent.py") == ["src/hostlink/agent.py"],
+        "bare in lost repair",
+    )
+    require(footprint("Edits db/schema.sql") == ["db/schema.sql"], "direct edit lost")
+    require(
+        footprint("Uses docs/spec.md", read_only_paths=["docs/spec.md"]) == [],
+        "model read-only ignored",
+    )
+    require(
+        footprint("Uses spec.md", read_only_paths=["docs/spec.md"]) == [],
+        "read-only alias ignored",
+    )
+    for verb in (
+        "edit",
+        "edits",
+        "update",
+        "updates",
+        "modify",
+        "modifies",
+        "rewrite",
+        "rewrites",
+        "patch",
+        "patches",
+        "create",
+        "creates",
+        "delete",
+        "deletes",
+        "remove",
+        "removes",
+    ):
+        require(
+            footprint(
+                f"Per docs/spec.md. {verb} docs/spec.md.",
+                read_only_paths=["docs/spec.md"],
+            )
+            == ["docs/spec.md"],
+            f"direct mutation lost: {verb}",
+        )
+    require(
+        footprint("Per docs/spec.md. Work in docs/spec.md.") == ["docs/spec.md"],
+        "second non-citation lost",
+    )
+    require(
+        footprint(
+            "Per docs/spec.md", paths=["docs/spec.md"], read_only_paths=["docs/spec.md"]
+        )
+        == ["docs/spec.md"],
+        "explicit model edit lost",
+    )
+    require(
+        steward.extract_mentioned_paths("Per docs/spec.md", index) == ["docs/spec.md"],
+        "intake lost citation context",
+    )
+
+
 def test_schema_work_reserves_generated_database_types() -> None:
     generated = [
         "packages/database/types/database.ts",
@@ -292,34 +604,47 @@ def test_steward_roles_support_configured_effort_and_structured_outputs() -> Non
                 record = entry["capabilities"]
                 is_ga_fallback = entry.get("tier") == "ga"
                 if index == 0:
-                    require(not is_ga_fallback, f"{role} primary {ref} must be frontier")
+                    require(
+                        not is_ga_fallback, f"{role} primary {ref} must be frontier"
+                    )
                 require(
                     record["structured_outputs"]["supported"],
                     f"{ref} lacks structured output",
                 )
                 params = models.generation_params(model, provider, role)
                 if provider == "anthropic":
-                    effort_supported = (record.get("effort") or {}).get("supported") is True
+                    effort_supported = (record.get("effort") or {}).get(
+                        "supported"
+                    ) is True
                     thinking_supported = (
-                        ((record.get("thinking") or {}).get("types") or {})
-                        .get("adaptive", {})
-                        .get("supported")
-                        is True
-                    )
+                        (record.get("thinking") or {}).get("types") or {}
+                    ).get("adaptive", {}).get("supported") is True
                     if not is_ga_fallback:
-                        require(effort_supported and thinking_supported, f"{ref} missing effort/thinking capabilities")
+                        require(
+                            effort_supported and thinking_supported,
+                            f"{ref} missing effort/thinking capabilities",
+                        )
                     if effort_supported:
-                        require(params["output_config"]["effort"] == effort, f"{ref}: {params}")
+                        require(
+                            params["output_config"]["effort"] == effort,
+                            f"{ref}: {params}",
+                        )
                     else:
                         require("output_config" not in params, f"{ref}: {params}")
                     if thinking_supported:
-                        require(params["thinking"]["type"] == "adaptive", f"{ref}: {params}")
+                        require(
+                            params["thinking"]["type"] == "adaptive", f"{ref}: {params}"
+                        )
                     else:
                         require("thinking" not in params, f"{ref}: {params}")
                 elif provider == "google":
-                    level_supported = (record.get("thinking_level") or {}).get("supported") is True
+                    level_supported = (record.get("thinking_level") or {}).get(
+                        "supported"
+                    ) is True
                     if not is_ga_fallback:
-                        require(level_supported, f"{ref} missing thinking_level capability")
+                        require(
+                            level_supported, f"{ref} missing thinking_level capability"
+                        )
                     if level_supported:
                         require(
                             params["thinkingConfig"]["thinkingLevel"] == effort.upper(),
@@ -328,11 +653,18 @@ def test_steward_roles_support_configured_effort_and_structured_outputs() -> Non
                     else:
                         require("thinkingConfig" not in params, f"{ref}: {params}")
                 else:
-                    reasoning_supported = (record.get("reasoning_effort") or {}).get("supported") is True
+                    reasoning_supported = (record.get("reasoning_effort") or {}).get(
+                        "supported"
+                    ) is True
                     if not is_ga_fallback:
-                        require(reasoning_supported, f"{ref} missing reasoning_effort capability")
+                        require(
+                            reasoning_supported,
+                            f"{ref} missing reasoning_effort capability",
+                        )
                     if reasoning_supported:
-                        require(params["reasoning"]["effort"] == effort, f"{ref}: {params}")
+                        require(
+                            params["reasoning"]["effort"] == effort, f"{ref}: {params}"
+                        )
                     else:
                         require("reasoning" not in params, f"{ref}: {params}")
 
@@ -683,6 +1015,12 @@ def test_prompts_are_project_agnostic() -> None:
         for term in BANNED_PROJECT_JARGON:
             require(term not in lower, f"jargon {term!r} leaked into a system prompt")
     schema = steward.intake_schema(steward.intent_names(intents))
+    require(
+        schema["properties"]["read_only_paths"]
+        == {"type": "array", "items": {"type": "string"}}
+        and "`read_only_paths`" in steward.intake_instructions(intents),
+        "intake must request read-only input paths",
+    )
     keys = list(schema["properties"].keys())
     require(
         keys[:2] == ["rationale", "intent"] and schema["required"] == keys,
@@ -701,7 +1039,7 @@ def test_prompts_are_project_agnostic() -> None:
 
 
 class Board:
-    def __init__(self, tmp: Path) -> None:
+    def __init__(self, tmp: Path, *, files: dict[str, str] | None = None) -> None:
         self.manna_bin = ROOT / "tools" / "agent-manna" / "agent-manna"
         self.home = tmp / "agent-do-home"
         (self.home / "manna").mkdir(parents=True)
@@ -710,20 +1048,25 @@ class Board:
             self.home / "manna" / "staffing.yaml",
         )
         self.repo = tmp / "steward-repo"
-        for rel, body in {
-            PBXPROJ: "// project index\n",
-            "app/Sources/Roster/RosterView.swift": "// roster\n",
-            "src/hostlink/agent.py": "# agent\n",
-            "db/migrations/001_init.sql": "-- init\n",
-            "db/schema.sql": "-- schema\n",
-        }.items():
+        files = (
+            files
+            if files is not None
+            else {
+                PBXPROJ: "// project index\n",
+                "app/Sources/Roster/RosterView.swift": "// roster\n",
+                "src/hostlink/agent.py": "# agent\n",
+                "db/migrations/001_init.sql": "-- init\n",
+                "db/schema.sql": "-- schema\n",
+            }
+        )
+        for rel, body in files.items():
             path = self.repo / rel
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(body)
         self.git("init", "-q")
         self.git("config", "user.email", "test@example.com")
         self.git("config", "user.name", "Test")
-        self.git("add", "app", "src", "db")
+        self.git("add", *files)
         self.git("commit", "-q", "-m", "init")
 
         env = os.environ.copy()
@@ -784,6 +1127,81 @@ class Board:
 
     def catalog(self) -> dict:
         return json.loads(self.catalog_text())
+
+
+def test_docs_first_scaffold_and_parallel_packages() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        board = Board(Path(tmp), files=DOCS_FIRST_FILES)
+        targets = [
+            "package.json",
+            "pnpm-workspace.yaml",
+            "turbo.json",
+            "supabase/migrations/0001_init.sql",
+            "packages/database/src/index.ts",
+        ]
+        scaffold = board.create(
+            "Create workspace scaffold",
+            "Create " + ", ".join(targets) + " per docs/architecture/program-plan.md.",
+        )
+        packages = {
+            board.create(
+                f"Create {name} package",
+                f"Create packages/{name}/src/index.ts per docs/architecture/program-plan.md. "
+                f"Package @acme/{name} supports EN/ES, PDF/CSV, 14d/28d, draft/submit/review with Next.js and Node.js.",
+            ): f"packages/{name}/src/index.ts"
+            for name in ("domain", "semantics", "auth", "rag")
+        }
+        for item in packages:
+            board.manna("block", item, scaffold)
+        issues = steward.load_board_issues(board.repo)
+        catalog = steward.empty_catalog()
+        ctx = steward.IntakeContext(
+            board.repo,
+            steward.RepoIndex.load(board.repo),
+            [],
+            {},
+            [],
+            {},
+            "",
+        )
+        require(ctx.index.files == set(DOCS_FIRST_FILES), "fixture is not docs-first")
+        for row in issues:
+            # An empty answer must still retain explicit new targets. The same
+            # catalog must result when the classifier names those targets.
+            expected = targets if row["id"] == scaffold else [packages[row["id"]]]
+            for answer in ({}, {"paths": expected}):
+                entry = steward.build_entry(row, answer, ctx, model=None)
+                require(
+                    entry["footprint"]["paths"] == expected, f"wrong footprint: {entry}"
+                )
+                require(entry["readiness"] == "ready", "scaffold held as a spec")
+            catalog["items"][row["id"]] = entry
+        require(
+            catalog["items"][scaffold]["footprint"]["shared_surfaces"]
+            == ["supabase/migrations"],
+            "untracked migration surface lost",
+        )
+        catalog["board"]["hash"] = steward.board_state_hash(issues)
+        steward.catalog_path(board.repo).write_text(steward.canonical_json(catalog))
+        state = board.state()
+        require(state["steward"]["fresh"], "Rust rejected fresh v3 catalog")
+        launchable = {
+            row["id"]
+            for wave in state["dispatch_plan"]["waves"]
+            for row in wave["launchable_builders"]
+        }
+        require(scaffold in launchable, "scaffold has missing_or_invalid_footprint")
+        require(not set(packages) & launchable, "package dependencies were ignored")
+        board.manna("claim", scaffold)
+        board.manna("done", scaffold)
+        state = board.state()
+        require(
+            any(
+                set(packages) == {row["id"] for row in wave["launchable_builders"]}
+                for wave in state["dispatch_plan"]["waves"]
+            ),
+            f"shared citation serialized four sibling packages: {state['dispatch_plan']}",
+        )
 
 
 def test_v2_and_partial_upgrade_stay_dispatchable_then_force_warms_v3() -> None:
@@ -2241,6 +2659,9 @@ def main() -> None:
     test_shared_surfaces_inference()
     test_route_paths_preserve_balanced_internal_segments()
     test_guessed_folder_resolves_unique_basename_but_explicit_creation_survives()
+    test_grounded_untracked_paths()
+    test_citations_do_not_become_write_paths()
+    test_docs_first_scaffold_and_parallel_packages()
     test_schema_work_reserves_generated_database_types()
     test_steward_roles_support_configured_effort_and_structured_outputs()
     test_design_first_and_driver_signals()
