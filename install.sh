@@ -17,17 +17,17 @@
 #   8. Optional: cargo build for manna
 #   9. Runs agent-do --health
 #  10. Registers the hooks in Claude settings.json (or prints the snippet)
-#  11. Prints Codex hooks.json snippet if Codex install ran
+#  11. Registers Codex and Cursor hooks (or prints their snippets)
 #  11b. Registers the Antigravity hook in ~/.gemini/config/hooks.json (or prints
 #       the entry) if the Antigravity install ran
-#  12. Prints CLAUDE.md snippet for projects
+#  12. Saves reference snippets and configures login/interactive zsh PATH
 #
 # Usage:
 #   ./install.sh                  # Install (asks before touching settings.json)
 #   ./install.sh --yes            # Non-interactive build of Node, Playwright, and Rust toolchains
 #   ./install.sh --python <path>  # Pin an explicit Python 3.10+ interpreter instead of .venv
 #   ./install.sh --register-hooks # Install and register hooks without asking
-#   ./install.sh --print-only     # Never modify settings.json; just print the snippet
+#   ./install.sh --print-only     # Print references without installing configuration
 #   ./install.sh --codex          # Force Codex install even without ~/.codex/
 #   ./install.sh --no-codex       # Skip Codex install even when ~/.codex/ exists
 #   ./install.sh --cursor         # Force Cursor install even without ~/.cursor/
@@ -57,6 +57,9 @@ agent_do_ensure_supported_bash "$REPO_DIR/install.sh" "$@" || exit $?
 SYMLINK_DIR="$HOME/.local/bin"
 SYMLINK_PATH="$SYMLINK_DIR/agent-do"
 AGENT_DO_HOME="${AGENT_DO_HOME:-$HOME/.agent-do}"
+SNIPPETS_DIR="$AGENT_DO_HOME/snippets"
+AGENT_DO_SHELL_RC_DIR="${AGENT_DO_SHELL_RC_DIR:-${ZDOTDIR:-$HOME}}"
+AGENT_DO_NO_SHELL_RC="${AGENT_DO_NO_SHELL_RC:-0}"
 PYTHON_PIN_PATH="$AGENT_DO_HOME/python-path"
 CLAUDE_HOOKS_DIR="$HOME/.claude/hooks"
 CLAUDE_SETTINGS_PATH="${CLAUDE_SETTINGS_PATH:-$HOME/.claude/settings.json}"
@@ -67,6 +70,7 @@ FACTORY_INDEX_PATH="$FACTORY_DIR/agent-do-index.yaml"
 HOOKS_DIR="$REPO_DIR/hooks"
 CODEX_HOOKS_SRC="$HOOKS_DIR/codex"
 CURSOR_HOOKS_DIR="$HOME/.cursor/hooks"
+CURSOR_HOOKS_JSON="${CURSOR_HOOKS_JSON:-$HOME/.cursor/hooks.json}"
 CURSOR_HOOKS_SRC="$HOOKS_DIR/cursor"
 # The Antigravity CLI (agy). Its hook wrapper lives under agent-do's own home;
 # only the one named registration goes into Antigravity's config
@@ -90,6 +94,7 @@ INSTALL_CODEX="auto"
 # Decide whether to register hooks in settings.json. Default: ask (print-only if
 # stdin is not a terminal, so piped installs never modify settings unasked).
 REGISTER_HOOKS="ask"
+PRINT_ONLY="no"
 INSTALL_CURSOR="auto"
 # Default: auto (yes if the Antigravity CLI or its state directory is present).
 INSTALL_ANTIGRAVITY="auto"
@@ -127,7 +132,7 @@ while [[ $# -gt 0 ]]; do
         --no-opencode)    INSTALL_OPENCODE="no"  ;;
         --opencode-only)  OPENCODE_ONLY="yes"; INSTALL_OPENCODE="yes" ;;
         --register-hooks) REGISTER_HOOKS="yes" ;;
-        --print-only)     REGISTER_HOOKS="no"  ;;
+        --print-only)     PRINT_ONLY="yes"; REGISTER_HOOKS="no" ;;
         --yes|-y)         AUTO_BUILD_DEPS="yes" ;;
         --python)
             shift
@@ -272,6 +277,169 @@ codex_hooks_merge() {
     local specs
     specs="$(codex_hooks_stream)" || return $?
     settings_hooks_merge "$1" "$CODEX_HOOKS_JSON" "$specs"
+}
+
+# Cursor has flat event arrays, unlike Claude and Codex's matcher groups.
+# Print, registration, upgrades and removal all use its shipped template.
+cursor_hooks_merge() {
+    python3 - "$1" "$CURSOR_HOOKS_JSON" "$CURSOR_HOOKS_SRC/hooks.json.example" "$CURSOR_HOOKS_DIR" <<'PYCURSOR'
+import copy
+import json
+import os
+import shlex
+import shutil
+import sys
+import time
+from pathlib import Path
+
+mode, filename, source, directory = sys.argv[1:]
+target = Path(filename).expanduser()
+template = json.loads(Path(source).read_text())
+spec = {"version": 1, "hooks": template["hooks"]}
+owned = set()
+for entries in spec["hooks"].values():
+    for entry in entries:
+        argv = shlex.split(entry["command"])
+        name = Path(argv[1]).name
+        owned.add(name)
+        argv[1] = str(Path(directory) / name)
+        entry["command"] = shlex.join(argv)
+
+def fail(message):
+    sys.stderr.write(f"{target}: {message}; refusing to write\n")
+    raise SystemExit(3)
+
+def is_ours(entry):
+    try:
+        argv = shlex.split(entry.get("command", ""))
+    except ValueError:
+        return False
+    if argv and Path(argv[0]).name in ("python", "python3"):
+        argv = argv[1:]
+        while argv and argv[0] in ("-u", "-B"):
+            argv = argv[1:]
+    return bool(argv) and Path(argv[0]).name in owned
+
+if mode == "print":
+    print(json.dumps(spec, indent=2))
+    raise SystemExit(0)
+if mode not in ("apply", "remove"):
+    fail(f"unknown mode {mode}")
+if not target.exists() and mode == "remove":
+    print("NOCHANGE|nothing to remove")
+    raise SystemExit(0)
+raw = target.read_text() if target.exists() else ""
+try:
+    data = json.loads(raw) if raw.strip() else {}
+except ValueError as exc:
+    fail(f"invalid JSON ({exc})")
+if not isinstance(data, dict) or not isinstance(data.get("hooks", {}), dict):
+    fail("expected an object with a hooks object")
+if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
+    fail("unsupported Cursor hooks version")
+before = copy.deepcopy(data)
+hooks = data.get("hooks", {})
+for event, entries in list(hooks.items()):
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("command", ""), str)
+        for entry in entries
+    ):
+        fail(f"hooks.{event} must be an array of hook objects")
+    remaining = [entry for entry in entries if not is_ours(entry)]
+    if remaining != entries:
+        if remaining or (mode == "apply" and event in spec["hooks"]):
+            hooks[event] = remaining
+        else:
+            del hooks[event]
+if mode == "apply":
+    data["version"] = 1
+    data["hooks"] = hooks
+    for event, entries in spec["hooks"].items():
+        hooks.setdefault(event, []).extend(entries)
+if data == before:
+    print("NOCHANGE|already in the desired state")
+    raise SystemExit(0)
+if raw.strip():
+    backup = target.with_name(f"{target.name}.bak.{time.time_ns()}")
+    shutil.copy2(target, backup)
+    print(f"BACKUP|{backup}")
+target.parent.mkdir(parents=True, exist_ok=True)
+pending = target.with_name(f"{target.name}.tmp.{os.getpid()}")
+try:
+    pending.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if target.exists():
+        shutil.copymode(target, pending)
+    os.replace(pending, target)
+finally:
+    if pending.exists():
+        pending.unlink()
+print(f"WROTE|{target}")
+PYCURSOR
+}
+
+# Only fenced installer-owned lines are changed; all other shell setup stays.
+shell_path_configure() {
+    [ "$AGENT_DO_NO_SHELL_RC" != "1" ] || return 0
+    python3 - "$1" "$AGENT_DO_SHELL_RC_DIR" "${SHELL:-}" <<'PYSHELL'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+mode, directory, shell = sys.argv[1:]
+start, end = "# >>> agent-do PATH >>>", "# <<< agent-do PATH <<<"
+block = '''# >>> agent-do PATH >>>
+case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+esac
+# <<< agent-do PATH <<<
+'''
+changes = []
+for name in (".zprofile", ".zshrc"):
+    path = Path(directory) / name
+    if not path.exists() and (mode == "remove" or (name == ".zshrc" and Path(shell).name != "zsh")):
+        continue
+    # Keep a user's symlink and the permissions of its target.
+    path = path.resolve()
+    original = path.read_text() if path.exists() else ""
+    result, inside, inserted = [], False, False
+    for line in original.splitlines(keepends=True):
+        marker = line.rstrip("\r\n")
+        if marker == start:
+            if inside:
+                raise SystemExit(f"{path}: nested agent-do PATH fence; refusing to write")
+            inside = True
+            if mode == "apply" and not inserted:
+                result.append(block)
+                inserted = True
+        elif marker == end:
+            if not inside:
+                raise SystemExit(f"{path}: unmatched agent-do PATH fence; refusing to write")
+            inside = False
+        elif not inside:
+            result.append(line)
+    if inside:
+        raise SystemExit(f"{path}: unterminated agent-do PATH fence; refusing to write")
+    updated = "".join(result)
+    if mode == "apply" and not inserted:
+        updated += ("\n" if updated and not updated.endswith("\n") else "") + block
+    if updated != original:
+        changes.append((path, updated))
+# Validate both files before touching either one.
+for path, updated in changes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_name(f"{path.name}.tmp.{os.getpid()}")
+    try:
+        pending.write_text(updated)
+        if path.exists():
+            shutil.copymode(path, pending)
+        os.replace(pending, path)
+    finally:
+        if pending.exists():
+            pending.unlink()
+    print(f"Updated {path}")
+PYSHELL
 }
 
 # Shared safety rules for Claude settings.json and Codex hooks.json.
@@ -793,6 +961,25 @@ configure_antigravity_hooks() {
     info "agent-do identifies an Antigravity session only when its commands run outside agy's terminal sandbox; see docs/LAUNCH-IDENTITY.md"
 }
 
+project_claude_snippet() {
+cat << 'CLAUDE_SNIPPET'
+## agent-do (Universal Automation CLI)
+
+BEFORE using raw commands (xcrun, adb, osascript, curl for APIs, etc.),
+CHECK if agent-do has a tool:
+
+```bash
+agent-do <tool> <command> [args...]   # Structured API (AI/scripts)
+agent-do -n "what you want"           # Natural language (humans)
+agent-do --list                       # List all registered tools
+agent-do <tool> --help                # Per-tool help
+```
+
+Key tools: vercel, render, supabase, gcp, browse, ios, android, macos, tui, db,
+docker, k8s, cloud, ssh, excel, slack, image, video, audio, zpc
+CLAUDE_SNIPPET
+}
+
 # ─── Uninstall ───────────────────────────────────────────────────────────────
 
 uninstall() {
@@ -879,6 +1066,11 @@ uninstall() {
         fi
     done
 
+    step "Unregistering hooks from Cursor hooks.json"
+    local cursor_output
+    cursor_output=$(cursor_hooks_merge remove) || return $?
+    printf '%s\n' "$cursor_output" | report_settings_merge
+
     # Remove Cursor adapters that agent-do installs (only those, not personal hooks)
     local cursor_hooks=(
         "agent-do-session-start.py"
@@ -949,12 +1141,33 @@ uninstall() {
     fi
 
     echo ""
-    warn "Cursor is not swept automatically: remove the agent-do hooks"
-    warn "from ~/.cursor/hooks.json by hand. Search for 'agent-do'."
+    shell_path_configure remove
     echo ""
     info "Uninstall complete. Repo at $REPO_DIR is untouched."
     exit 0
 }
+
+# A preview never registers hooks or writes shell configuration/snippet files,
+# even when --register-hooks follows --print-only on the command line.
+if [ "$PRINT_ONLY" = "yes" ]; then
+    step "Claude Code settings.json reference"
+    claude_settings_merge print
+    if [ "$INSTALL_CURSOR" = "yes" ] || { [ "$INSTALL_CURSOR" = "auto" ] && [ -d "$HOME/.cursor" ]; }; then
+        step "Cursor hooks.json reference"
+        cursor_hooks_merge print
+    fi
+    if [ "$INSTALL_CODEX" = "yes" ] || { [ "$INSTALL_CODEX" = "auto" ] && [ -d "$HOME/.codex" ]; }; then
+        step "Codex hooks.json reference"
+        codex_hooks_merge print
+    fi
+    if [ "$INSTALL_ANTIGRAVITY" = "yes" ]; then
+        antigravity_hooks_register print
+    fi
+    step "Project CLAUDE.md reference"
+    project_claude_snippet
+    info "Preview only. No hooks, shell configuration or reference snippets were installed."
+    exit 0
+fi
 
 if [ "${DO_UNINSTALL:-no}" = "yes" ]; then
     uninstall
@@ -1023,10 +1236,14 @@ else
     info "Created symlink: $SYMLINK_PATH → $REPO_DIR/agent-do"
 fi
 
-# Check if ~/.local/bin is in PATH
+# Login shells and interactive zsh sessions need the same guarded PATH entry.
+shell_path_configure apply
 if ! echo "$PATH" | tr ':' '\n' | grep -qx "$SYMLINK_DIR"; then
-    warn "$SYMLINK_DIR is not in your PATH"
-    warn "Add to your shell profile: export PATH=\"\$HOME/.local/bin:\$PATH\""
+    if [ "$AGENT_DO_NO_SHELL_RC" = "1" ]; then
+        warn "$SYMLINK_DIR is not in PATH; shell configuration was disabled"
+    else
+        info "Open a new shell to use $SYMLINK_DIR from the updated shell configuration"
+    fi
 fi
 
 # 2. Write breadcrumb
@@ -1260,7 +1477,7 @@ if [ "$should_install_cursor" = "yes" ]; then
         done
 
         info "Cursor registration template: $CURSOR_HOOKS_SRC/hooks.json.example"
-        info "Merge into ~/.cursor/hooks.json (see snippet at the end of this run)"
+        info "Cursor registration is configured in step 9c (--register-hooks applies it)"
     fi
 else
     info "Skipped Cursor install (use --cursor to force, or install ~/.cursor/ first)"
@@ -1508,20 +1725,19 @@ if [ "$should_install_codex" = "yes" ]; then
     fi
 fi
 
-# 9c. Print Cursor hooks.json snippet if Cursor install ran
+# 9c. Register Cursor's flat hook arrays with the same consent as Claude.
+cursor_registered="no"
 if [ "$should_install_cursor" = "yes" ]; then
     step "Cursor hooks.json configuration"
-    echo ""
-    echo "Register the agent-do adapters in ~/.cursor/hooks.json ONLY — do not"
-    echo "also register agent-do hooks for Cursor via ~/.claude/settings.json."
-    echo "Cursor reads ~/.claude/settings.json as Claude user config, so hooks"
-    echo "registered in both places fire twice per event."
-    echo ""
-    echo "Merge the following into ~/.cursor/hooks.json (full template is at"
-    echo "$CURSOR_HOOKS_SRC/hooks.json.example):"
-    echo ""
-    cat "$CURSOR_HOOKS_SRC/hooks.json.example"
-    echo ""
+    if [ "$do_register" = "yes" ] && [ "$PRINT_ONLY" != "yes" ]; then
+        merge_output=$(cursor_hooks_merge apply) || exit $?
+        printf '%s\n' "$merge_output" | report_settings_merge
+        cursor_registered="yes"
+        info "Cursor hooks registered. Restart Cursor to pick them up."
+    else
+        echo "Merge the following into $(display_path "$CURSOR_HOOKS_JSON"):"
+        cursor_hooks_merge print
+    fi
 fi
 
 # 9d. Register the Antigravity hook (or print the entry). Same consent as the
@@ -1533,27 +1749,22 @@ if [ "$should_install_antigravity" = "yes" ]; then
     configure_antigravity_hooks
 fi
 
+# Keep references available after terminal output has scrolled away.
+mkdir -p "$SNIPPETS_DIR"
+claude_settings_merge print > "$SNIPPETS_DIR/claude-settings.json"
+cursor_hooks_merge print > "$SNIPPETS_DIR/cursor-hooks.json"
+codex_hooks_merge print > "$SNIPPETS_DIR/codex-hooks.json"
+project_claude_snippet > "$SNIPPETS_DIR/CLAUDE.md"
+if [ "$should_install_antigravity" = "yes" ]; then
+    antigravity_hooks_register print > "$SNIPPETS_DIR/antigravity-hooks.json"
+fi
+
 # 10. Print CLAUDE.md snippet
 step "Project CLAUDE.md snippet"
 echo ""
 echo "Add the following to your project's CLAUDE.md to teach Claude about agent-do:"
 echo ""
-cat << 'CLAUDE_SNIPPET'
-## agent-do (Universal Automation CLI)
-
-BEFORE using raw commands (xcrun, adb, osascript, curl for APIs, etc.),
-CHECK if agent-do has a tool:
-
-```bash
-agent-do <tool> <command> [args...]   # Structured API (AI/scripts)
-agent-do -n "what you want"           # Natural language (humans)
-agent-do --list                       # List all registered tools
-agent-do <tool> --help                # Per-tool help
-```
-
-Key tools: vercel, render, supabase, gcp, browse, ios, android, macos, tui, db,
-docker, k8s, cloud, ssh, excel, slack, image, video, audio, zpc
-CLAUDE_SNIPPET
+project_claude_snippet
 echo ""
 
 # Done
@@ -1563,21 +1774,24 @@ echo "Next steps:"
 if [ "$do_register" = "yes" ]; then
     echo "  1. Hooks are registered in $SETTINGS_DISPLAY (nothing to merge by hand)"
 else
-    echo "  1. Merge the settings.json snippet above into $SETTINGS_DISPLAY"
+    echo "  1. Merge $(display_path "$SNIPPETS_DIR/claude-settings.json") into $SETTINGS_DISPLAY"
     echo "     (or re-run: ./install.sh --register-hooks)"
 fi
 if [ "$should_install_cursor" = "yes" ]; then
-    echo "  1b. Merge the Cursor hooks.json snippet into ~/.cursor/hooks.json"
-    echo "     (Cursor-only — do not also register agent-do via settings.json)"
+    if [ "$cursor_registered" = "yes" ]; then
+        echo "  1b. Cursor hooks are registered in $(display_path "$CURSOR_HOOKS_JSON") (nothing to merge by hand)"
+    else
+        echo "  1b. Merge $(display_path "$SNIPPETS_DIR/cursor-hooks.json") into $(display_path "$CURSOR_HOOKS_JSON") (or re-run: ./install.sh --register-hooks)"
+    fi
 fi
 if [ "$should_install_codex" = "yes" ] && [ "$codex_registered" != "yes" ]; then
-    echo "  1c. Merge the Codex hooks.json snippet into $(display_path "$CODEX_HOOKS_JSON")"
+    echo "  1c. Merge $(display_path "$SNIPPETS_DIR/codex-hooks.json") into $(display_path "$CODEX_HOOKS_JSON")"
 fi
 if [ "$should_install_antigravity" = "yes" ] && [ "$antigravity_registered" != "yes" ]; then
-    echo "  1d. Add the Antigravity entry above to $(display_path "$ANTIGRAVITY_HOOKS_JSON")"
+    echo "  1d. Add $(display_path "$SNIPPETS_DIR/antigravity-hooks.json") to $(display_path "$ANTIGRAVITY_HOOKS_JSON")"
     echo "     (or re-run: ./install.sh --register-hooks)"
 fi
-echo "  2. Optionally add the CLAUDE.md snippet to your project"
+echo "  2. Optionally add $(display_path "$SNIPPETS_DIR/CLAUDE.md") to your project's CLAUDE.md"
 echo "  3. Restart the harness (Claude Code / Cursor / Codex / agy / OpenCode) to pick up the new hooks"
 echo ""
 echo "Verify: agent-do --list"

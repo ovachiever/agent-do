@@ -211,6 +211,224 @@ class CodexHooksMerge(unittest.TestCase):
         self.assertEqual({line.split("|")[0] for line in array_lines("CODEX_HOOK_SPECS")} - removed, set())
 
 
+class FirstRunParity(unittest.TestCase):
+    """Execute installer-owned configuration steps in a disposable HOME.
+
+    The normal-install harness runs the real setup and registration sections;
+    dependency downloads/builds and the machine-wide health check are outside
+    this suite. Preview and uninstall run the complete entry point unchanged.
+    No hook or desktop application is launched.
+    """
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="agent-do install ")
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name) / "home"
+        self.home.mkdir()
+        self.env = {
+            "HOME": str(self.home), "ZDOTDIR": str(self.home),
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "SHELL": "/bin/zsh", "REPO_DIR": str(ROOT),
+            "PYTHONDONTWRITEBYTECODE": "1", "LANG": "en_US.UTF-8",
+        }
+        self.target = self.home / ".cursor/hooks.json"
+        self.snippets = self.home / ".agent-do/snippets"
+        self.prefix = INSTALL[INSTALL.index('SYMLINK_DIR='):INSTALL.index('# ─── Uninstall')]
+        self.setup = INSTALL[INSTALL.index('# 1. Symlink'):INSTALL.index('# 5. Python dependencies')]
+        self.registration = INSTALL[INSTALL.index('# 9. Register the hooks'):]
+
+    def run_install(self, *flags: str, expected: int = 0) -> str:
+        args = ["--cursor", "--codex", "--no-antigravity", "--no-opencode", *flags]
+        if "--uninstall" in flags or "--print-only" in flags:
+            command = ["bash", str(ROOT / "install.sh"), *args]
+        else:
+            command = ["bash", "-c", "set -euo pipefail\n" + self.prefix + "\n" +
+                       self.setup + "\n" + self.registration, "install-configuration", *args]
+        proc = subprocess.run(command, env=self.env, cwd=ROOT, text=True,
+                              stdin=subprocess.DEVNULL, capture_output=True)
+        self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+        return proc.stdout
+
+    def seed(self, value) -> bytes:
+        self.target.parent.mkdir(parents=True, exist_ok=True)
+        self.target.write_text(json.dumps(value) + "\n")
+        return self.target.read_bytes()
+
+    def load(self):
+        return json.loads(self.target.read_text())
+
+    def test_fresh_registration_snippets_and_wrapper_paths(self) -> None:
+        output = self.run_install("--register-hooks")
+        data = self.load()
+        self.assertEqual(data["version"], 1)
+        template = json.loads((ROOT / "hooks/cursor/hooks.json.example").read_text())
+        self.assertEqual(set(data["hooks"]), set(template["hooks"]))
+        import shlex
+        for event, entries in data["hooks"].items():
+            self.assertEqual(len(entries), len(template["hooks"][event]))
+            for entry, stock in zip(entries, template["hooks"][event]):
+                argv = shlex.split(entry["command"])
+                self.assertEqual(argv[0], "python3")
+                path = Path(argv[1])
+                self.assertEqual(path.parent, self.home / ".cursor/hooks")
+                self.assertTrue(path.is_file() and os.access(path, os.X_OK), path)
+                self.assertEqual(entry["timeout"], stock["timeout"])
+                self.assertEqual(entry.get("matcher"), stock.get("matcher"))
+        self.assertEqual(json.loads((self.snippets / "cursor-hooks.json").read_text()), data)
+        for name in ("claude-settings.json", "codex-hooks.json"):
+            self.assertIn("hooks", json.loads((self.snippets / name).read_text()))
+        self.assertIn("agent-do <tool>", (self.snippets / "CLAUDE.md").read_text())
+        self.assertIn("1b. Cursor hooks are registered in ~/.cursor/hooks.json (nothing to merge by hand)", output)
+        self.assertIn("2. Optionally add ~/.agent-do/snippets/CLAUDE.md to your project's CLAUDE.md", output)
+        self.assertFalse(list(self.target.parent.glob("hooks.json.bak.*")))
+
+    def test_upgrade_deduplication_idempotence_and_uninstall_preserve_users(self) -> None:
+        events = ("sessionStart", "beforeSubmitPrompt", "beforeShellExecution",
+                  "beforeMCPExecution", "afterFileEdit", "stop", "customEvent")
+        personal = {"version": 1, "user-setting": {"keep": True}, "hooks": {
+            event: [{"command": f"/personal/{event}", "timeout": 77, "custom": True}]
+            for event in events}}
+        personal["hooks"]["emptyPersonalEvent"] = []
+        self.seed(personal)
+        dirty = json.loads(json.dumps(personal))
+        # Old relative paths, interpreter paths, relocated absolute paths and
+        # duplicate commands must converge to the canonical current template.
+        dirty["hooks"]["beforeSubmitPrompt"] += [
+            {"command": "python3 ./hooks/agent-do-prompt-router.py", "timeout": 99},
+            {"command": "/usr/bin/python3 -u /old/hooks/agent-do-prompt-router.py"}]
+        dirty["hooks"]["beforeShellExecution"] += [
+            {"command": "/old/hooks/agent-do-pretooluse-check.py"}]
+        original = self.seed(dirty)
+        self.run_install("--register-hooks")
+        backups = list(self.target.parent.glob("hooks.json.bak.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), original)
+        applied = self.target.read_bytes()
+        stamp = self.target.stat().st_mtime_ns
+        self.run_install("--register-hooks")
+        self.assertEqual(self.target.read_bytes(), applied)
+        self.assertEqual(self.target.stat().st_mtime_ns, stamp)
+        self.assertEqual(list(self.target.parent.glob("hooks.json.bak.*")), backups)
+        for event in events:
+            self.assertEqual(self.load()["hooks"][event][0], personal["hooks"][event][0])
+        self.run_install("--uninstall")
+        self.assertEqual(self.load(), personal)
+        self.assertFalse(list((self.home / ".cursor/hooks").glob("agent-do-*.py")))
+        self.run_install("--uninstall")
+        self.assertEqual(self.load(), personal)
+
+    def test_declined_registration_and_custom_destinations_have_exact_references(self) -> None:
+        self.target = self.home / "custom config/hooks.json"
+        self.snippets = self.home / "agent state/snippets"
+        self.env.update(CURSOR_HOOKS_JSON=str(self.target),
+                        AGENT_DO_HOME=str(self.snippets.parent))
+        original = self.seed({"version": 1, "hooks": {"stop": [{"command": "personal"}]}})
+        output = self.run_install()
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertIn("1b. Merge ~/agent state/snippets/cursor-hooks.json into ~/custom config/hooks.json (or re-run: ./install.sh --register-hooks)", output)
+        self.assertIn("1. Merge ~/agent state/snippets/claude-settings.json", output)
+        self.assertIn("1c. Merge ~/agent state/snippets/codex-hooks.json", output)
+        self.assertTrue((self.snippets / "CLAUDE.md").is_file())
+        self.run_install("--register-hooks")
+        self.assertEqual(self.load()["hooks"]["stop"][0]["command"], "personal")
+
+    def test_preview_prints_cursor_without_configuration_writes_in_either_flag_order(self) -> None:
+        for flags in (("--register-hooks", "--print-only"), ("--print-only", "--register-hooks")):
+            with self.subTest(flags=flags):
+                output = self.run_install(*flags)
+                self.assertIn('"version": 1', output)
+                self.assertIn("agent-do-prompt-router.py", output)
+                self.assertIn("Preview only", output)
+                self.assertFalse(self.target.exists())
+                self.assertFalse(self.snippets.exists())
+                self.assertFalse((self.home / ".zprofile").exists())
+                self.assertFalse((self.home / ".zshrc").exists())
+                self.assertFalse((self.home / ".local/bin/agent-do").exists())
+                # The shared Bash bootstrap may maintain its runtime/bin/bash
+                # link, but no installer configuration is written.
+                files = [p for p in self.home.rglob("*") if p.is_file()]
+                self.assertTrue(all(p == self.home / ".agent-do/runtime/bin/bash" for p in files), files)
+
+    def test_shell_login_interactive_idempotence_and_clean_uninstall(self) -> None:
+        original = "# personal shell setup\nexport KEEP_ME=yes\n"
+        for name in (".zprofile", ".zshrc"):
+            (self.home / name).write_text(original)
+        self.run_install()
+        first = {name: (self.home / name).read_bytes() for name in (".zprofile", ".zshrc")}
+        self.run_install()
+        for name, content in first.items():
+            self.assertEqual((self.home / name).read_bytes(), content)
+            self.assertEqual(content.count(b"# >>> agent-do PATH >>>"), 1)
+        self.assertTrue(Path("/bin/zsh").exists(), "login-shell acceptance requires /bin/zsh")
+        for option in ("-lc", "-ic", "-lic"):
+            result = subprocess.run(["/bin/zsh", option,
+                'command -v agent-do; print -r -- "$PATH"; print -r -- "$KEEP_ME"'],
+                env={**self.env, "PATH": "/usr/bin:/bin"}, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = result.stdout.splitlines()
+            self.assertEqual(lines[0], str(self.home / ".local/bin/agent-do"))
+            self.assertEqual(lines[1].split(":").count(str(self.home / ".local/bin")), 1)
+            self.assertEqual(lines[2], "yes")
+        self.run_install("--uninstall")
+        for name in first:
+            self.assertEqual((self.home / name).read_text(), original)
+
+    def test_shell_directory_override_and_opt_out(self) -> None:
+        rc = self.home / "other rc"
+        self.env.update(AGENT_DO_SHELL_RC_DIR=str(rc), SHELL="/bin/bash")
+        self.run_install()
+        self.assertTrue((rc / ".zprofile").is_file())
+        self.assertFalse((rc / ".zshrc").exists())
+        self.assertFalse((self.home / ".zprofile").exists())
+        (rc / ".zshrc").write_text("# keep\n")
+        self.run_install()
+        self.assertIn("# >>> agent-do PATH >>>", (rc / ".zshrc").read_text())
+        self.run_install("--uninstall")
+        self.assertEqual((rc / ".zprofile").read_text(), "")
+        self.assertEqual((rc / ".zshrc").read_text(), "# keep\n")
+        self.env["AGENT_DO_NO_SHELL_RC"] = "1"
+        self.run_install()
+        self.assertEqual((rc / ".zprofile").read_text(), "")
+        self.assertEqual((rc / ".zshrc").read_text(), "# keep\n")
+
+    def test_invalid_cursor_configuration_fails_without_replacement(self) -> None:
+        self.target.parent.mkdir(parents=True)
+        for raw in ("{broken", "[]", '{"version": 2}', '{"hooks": []}',
+                    '{"hooks": {"customEvent": false}}'):
+            with self.subTest(raw=raw):
+                self.target.write_text(raw)
+                output = self.run_install("--register-hooks", expected=3)
+                self.assertEqual(self.target.read_text(), raw)
+                self.assertNotIn("Installation complete!", output)
+                self.assertFalse(list(self.target.parent.glob("hooks.json.bak.*")))
+        wrapper = self.home / ".cursor/hooks/agent-do-session-start.py"
+        self.assertTrue(wrapper.is_file())
+        self.run_install("--uninstall", expected=3)
+        self.assertTrue(wrapper.is_file(), "failed unregistration must retain Cursor adapters")
+
+    def test_empty_cursor_file_and_unrelated_command_arguments(self) -> None:
+        self.target.parent.mkdir(parents=True)
+        self.target.write_text("")
+        self.run_install("--register-hooks")
+        self.assertEqual(self.load()["version"], 1)
+        personal = {"version": 1, "hooks": {"stop": [
+            {"command": "echo /old/agent-do-prose-stop-gate.py"},
+            {"command": "python3 /personal/not-agent-do.py"}]}}
+        self.seed(personal)
+        self.run_install("--register-hooks")
+        self.run_install("--uninstall")
+        self.assertEqual(self.load(), personal)
+
+    def test_malformed_shell_fence_refuses_both_rc_files(self) -> None:
+        profile = self.home / ".zprofile"
+        rc = self.home / ".zshrc"
+        profile.write_text("# keep profile\n")
+        rc.write_text("# >>> agent-do PATH >>>\n# unfinished\n")
+        self.run_install(expected=1)
+        self.assertEqual(profile.read_text(), "# keep profile\n")
+        self.assertEqual(rc.read_text(), "# >>> agent-do PATH >>>\n# unfinished\n")
+
+
 if __name__ == "__main__":
     result = unittest.main(exit=False).result
     sys.exit(0 if result.wasSuccessful() else 1)
