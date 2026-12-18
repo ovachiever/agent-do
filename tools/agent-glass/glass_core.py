@@ -27,8 +27,24 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 from urllib.parse import unquote, urlsplit
+
+from glass_harness import (
+    DEFAULT_MODEL,
+    EFFORT_CHOICES as EFFORT_CHOICES,
+    HARNESS_CHOICES as HARNESS_CHOICES,
+    MODEL_CHOICES,
+    MODELS,
+    HarnessError,
+    HarnessUnauthenticated,
+    normalize_effort,
+    normalize_harness,
+    parse_object,
+    run_harness,
+    select_harness,
+    select_model,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 LIVE_EDIT_CRED_KEYS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY")
@@ -150,9 +166,7 @@ def classify_target(
     if ios and app is not None:
         raise GlassError("Choose either ios or app")
     if ios or app is not None:
-        identity = json.dumps(
-            {"ios": ios, "app": app, "target": raw}, sort_keys=True
-        )
+        identity = json.dumps({"ios": ios, "app": app, "target": raw}, sort_keys=True)
         return GlassTarget("native_app", identity, ios=ios, app=app, metro=metro)
     if not raw:
         raise GlassError("A target, ios, or app is required")
@@ -1029,11 +1043,6 @@ class TransactionJournal(_Sidecar):
             raise
 
 
-MODEL_CHOICES = {
-    "opus": ("anthropic/claude-opus-5-5", "high", 150),
-    "neon": ("google/gemini-4-neon", "high", 150),
-    "sonnet": ("anthropic/claude-sonnet-5-5", "medium", 90),
-}
 SOCRATIC_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -1088,20 +1097,44 @@ class GlassModelRouter:
 
     AGENT_DO_GLASS_TEST_MODEL is a JSON response file (object or finite list).
     This path and callable overrides never hydrate credentials or contact models.
+    An omitted model follows an explicit CLI's flagship; an explicit incompatible
+    model is rejected. last_backend records the most recent transport response,
+    while model retains the short key that domain adapters pass back to Glass.
     """
 
     def __init__(
         self,
-        model: str = "opus",
+        model: str = DEFAULT_MODEL,
         *,
+        harness: str = "auto",
+        effort: str | None = None,
         model_callable: Callable | None = None,
+        harness_runner: Callable | None = None,
         credential_runner: Callable | None = None,
+        context_dirs: Sequence[str | Path] | None = None,
     ):
-        if model not in MODEL_CHOICES:
-            raise GlassError("Choose opus, neon, or sonnet")
-        self.model = model
+        try:
+            harness = normalize_harness(harness)
+            self.model = select_model(
+                model, harness, model_explicit=model is not DEFAULT_MODEL
+            )
+            self._requested_effort = (
+                normalize_effort(effort, "auto") if effort is not None else None
+            )
+        except HarnessError as exc:
+            raise GlassError(str(exc)) from exc
+        self._requested_model = self.model
+        self._requested_harness = harness
+        self.harness = harness
+        self.effort = normalize_effort(
+            self._requested_effort or MODELS[self.model].effort, harness
+        )
+        # Populated only after a successful response; model remains the public short key.
+        self.last_backend: dict[str, str] | None = None
         self.model_callable = model_callable
+        self.harness_runner = harness_runner
         self.credential_runner = credential_runner
+        self.context_dirs = tuple(context_dirs or ())
         self._hydrated = False
         self._fixtures = None
         spec = os.environ.get("AGENT_DO_GLASS_TEST_MODEL")
@@ -1109,47 +1142,103 @@ class GlassModelRouter:
             value = json.loads(Path(spec).expanduser().read_text())
             self._fixtures = value if isinstance(value, list) else [value]
 
+    def _api_call(self, choice, messages, schema, images, *, require_credentials=False):
+        if not self._hydrated:
+            hydrate_credentials(self.credential_runner)
+            self._hydrated = True
+        if require_credentials:
+            key = {
+                "claude": "ANTHROPIC_API_KEY",
+                "agy": "GOOGLE_API_KEY",
+                "codex": "OPENROUTER_API_KEY",
+            }[MODELS[choice].harness]
+            if not os.environ.get(key, "").strip():
+                raise GlassError(
+                    "OAuth is unauthenticated and API credentials for the requested model are unavailable"
+                )
+        if str(ROOT / "lib") not in sys.path:
+            sys.path.insert(0, str(ROOT / "lib"))
+        from ai_router import llm_call
+
+        return self._call_api_signature(llm_call, choice, messages, schema, images)
+
+    def _call_api_signature(self, call, choice, messages, schema, images):
+        name, default_effort, timeout = MODEL_CHOICES[choice]
+        return call(
+            "code",
+            messages,
+            json_schema=schema,
+            images=list(images or []),
+            model_override=name,
+            effort=normalize_effort(self._requested_effort or default_effort, "api"),
+            timeout_seconds=timeout,
+        )
+
     def _call(self, messages, schema, images, model):
-        choice = model or self.model
-        if choice not in MODEL_CHOICES:
-            raise GlassError("Choose opus, neon, or sonnet")
-        name, effort, timeout = MODEL_CHOICES[choice]
+        try:
+            return self._route_call(messages, schema, images, model)
+        except HarnessError as exc:
+            raise GlassError(str(exc)) from exc
+
+    def _route_call(self, messages, schema, images, model):
+        choice = select_model(
+            model if model is not None else self._requested_model,
+            self._requested_harness,
+        )
+        spec = MODELS[choice]
         if self._fixtures is not None:
             if not self._fixtures:
                 raise GlassError("Glass test model responses exhausted")
             result = self._fixtures.pop(0)
-        else:
-            call = self.model_callable
-            if call is None:
-                if not self._hydrated:
-                    hydrate_credentials(self.credential_runner)
-                    self._hydrated = True
-                if str(ROOT / "lib") not in sys.path:
-                    sys.path.insert(0, str(ROOT / "lib"))
-                from ai_router import llm_call
-
-                call = llm_call
-            result = call(
-                "code",
-                messages,
-                json_schema=schema,
-                images=list(images or []),
-                model_override=name,
-                effort=effort,
-                timeout_seconds=timeout,
+            backend = "fixture"
+        elif self.model_callable is not None:
+            result = self._call_api_signature(
+                self.model_callable, choice, messages, schema, images
             )
+            backend = "callable"
+        else:
+            backend = select_harness(self._requested_harness, choice)
+            if backend == "api":
+                result = self._api_call(choice, messages, schema, images)
+            else:
+                try:
+                    result = run_harness(
+                        backend,
+                        choice,
+                        self._requested_effort or spec.effort,
+                        messages,
+                        schema,
+                        images,
+                        context_dirs=self.context_dirs,
+                        runner=self.harness_runner,
+                    )
+                except HarnessUnauthenticated:
+                    if self._requested_harness != "auto":
+                        raise
+                    result = self._api_call(
+                        choice, messages, schema, images, require_credentials=True
+                    )
+                    backend = "api"
+        answered_model = (
+            spec.cli_model if backend in {"claude", "agy", "codex"} else spec.api_model
+        )
+        if isinstance(getattr(result, "provider", None), str) and isinstance(
+            getattr(result, "model", None), str
+        ):
+            answered_model = f"{result.provider}/{result.model}"
         if hasattr(result, "text"):
             result = result.text
-        if isinstance(result, str):
-            text = result.strip()
-            if text.startswith("```"):
-                text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text)
-            try:
-                result = json.loads(text)
-            except ValueError as exc:
-                raise GlassError("Model returned invalid JSON") from exc
-        if not isinstance(result, dict):
-            raise GlassError("Model response must be an object")
+        result = parse_object(result)
+        effort = normalize_effort(
+            self._requested_effort or spec.effort,
+            "api" if backend in {"fixture", "callable"} else backend,
+        )
+        self.harness, self.model, self.effort = backend, choice, effort
+        self.last_backend = {
+            "harness": backend,
+            "model": answered_model,
+            "effort": effort,
+        }
         return copy.deepcopy(result)
 
     def ask_socratic(
@@ -1204,7 +1293,7 @@ class GlassModelRouter:
         context: Any,
         json_schema: dict,
         system_prompt: str,
-        model_choice: str = "opus",
+        model_choice: str | None = None,
         images: list[bytes] | None = None,
     ) -> dict[str, Any]:
         """Request a domain plan; the domain adapter validates its exact edit grammar."""

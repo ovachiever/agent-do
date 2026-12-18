@@ -9,10 +9,11 @@ import tempfile
 import unittest
 from dataclasses import asdict
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import glass_core as core
+import glass_harness as harness
 
 
 class TempCase(unittest.TestCase):
@@ -800,13 +801,265 @@ class RouterTests(TempCase):
             patch.dict(sys.modules, {"ai_router": SimpleNamespace(llm_call=llm)}),
             patch.object(core, "hydrate_credentials", hydrate),
         ):
-            router = core.GlassModelRouter("neon")
+            router = core.GlassModelRouter("neon", harness="api")
             hydrate.assert_not_called()
             router.ask_socratic("one", images=[b"png"])
             router.ask_socratic("two")
         hydrate.assert_called_once()
         self.assertEqual(llm.call_count, 2)
         self.assertEqual(llm.call_args.kwargs["model_override"], "google/gemini-4-neon")
+
+    def test_constructor_distinguishes_omitted_and_explicit_model(self):
+        self.assertEqual(core.GlassModelRouter(harness="Antigravity").model, "neon")
+        self.assertEqual(core.GlassModelRouter(harness="Direct API").harness, "api")
+        self.assertEqual(core.GlassModelRouter(harness="Auto (OAuth)").harness, "auto")
+        for backend, model in (("claude", "opus"), ("agy", "neon"), ("codex", "astra")):
+            self.assertEqual(core.GlassModelRouter(harness=backend).model, model)
+        for backend in ("agy", "codex"):
+            with self.assertRaisesRegex(core.GlassError, "incompatible"):
+                core.GlassModelRouter("opus", harness=backend)
+        for kwargs in ({"model": "nope"}, {"effort": "ultra"}, {"harness": "nope"}):
+            with self.assertRaises(core.GlassError):
+                core.GlassModelRouter(**kwargs)
+        self.assertEqual(
+            core.GlassModelRouter("Opus 5.5", effort="med").effort, "medium"
+        )
+
+    def test_oauth_ask_and_plan_use_real_transport_seam_without_credentials(self):
+        for backend, key in (("claude", "sonnet"), ("agy", "carbon"), ("codex", "sol")):
+            calls = []
+
+            def run(argv, **kwargs):
+                calls.append((argv, kwargs))
+                body = self.response if len(calls) == 1 else {"edits": []}
+                if backend == "codex":
+                    Path(argv[argv.index("-o") + 1]).write_text(json.dumps(body))
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"structured_output": body}), ""
+                )
+
+            with (
+                self.subTest(backend=backend),
+                patch.object(
+                    core,
+                    "hydrate_credentials",
+                    side_effect=AssertionError("Keychain accessed"),
+                ),
+                patch.object(
+                    harness.subprocess,
+                    "run",
+                    side_effect=AssertionError("real subprocess"),
+                ),
+            ):
+                router = core.GlassModelRouter(
+                    key,
+                    harness=backend,
+                    effort="max",
+                    harness_runner=run,
+                    context_dirs=[self.root],
+                )
+                self.assertEqual(
+                    router.ask_socratic("why", images=[b"\x89PNG\r\n\x1a\nfixture"]),
+                    self.response,
+                )
+                self.assertEqual(
+                    router.plan_structured_edit(
+                        "change",
+                        context={},
+                        json_schema={
+                            "type": "object",
+                            "properties": {"edits": {"type": "array"}},
+                        },
+                        system_prompt="Domain rules",
+                    ),
+                    {"edits": []},
+                )
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(router.harness, backend)
+                self.assertEqual(router.model, key)
+                self.assertEqual(
+                    router.effort, "xhigh" if backend == "codex" else "max"
+                )
+                self.assertEqual(
+                    router.last_backend["model"], harness.MODELS[key].cli_model
+                )
+
+    def test_auto_prefers_matching_oauth_and_preserves_requested_model_after_override(
+        self,
+    ):
+        run = Mock(
+            return_value=subprocess.CompletedProcess(
+                [], 0, json.dumps(self.response), ""
+            )
+        )
+        with (
+            patch.object(harness.shutil, "which", return_value="fake-cli") as which,
+            patch.object(
+                core,
+                "hydrate_credentials",
+                side_effect=AssertionError("Keychain accessed"),
+            ),
+        ):
+            router = core.GlassModelRouter(harness_runner=run)
+            router.ask_socratic("why", model="Carbon")
+            self.assertEqual((router.harness, router.model), ("agy", "carbon"))
+            router.ask_socratic("again")
+            self.assertEqual((router.harness, router.model), ("claude", "opus"))
+            self.assertEqual(
+                [call.args[0] for call in which.call_args_list], ["agy", "claude"]
+            )
+
+    def test_auto_missing_cli_uses_api_but_explicit_missing_cli_fails(self):
+        from types import SimpleNamespace
+
+        llm = Mock(return_value=self.response)
+        with (
+            patch.object(harness.shutil, "which", return_value=None),
+            patch.object(core, "hydrate_credentials") as hydrate,
+            patch.dict(sys.modules, {"ai_router": SimpleNamespace(llm_call=llm)}),
+        ):
+            router = core.GlassModelRouter("Astra", effort="xhigh")
+            router.ask_socratic("why")
+            self.assertEqual(router.harness, "api")
+            self.assertEqual(
+                router.last_backend,
+                {
+                    "harness": "api",
+                    "model": "openrouter/openai/gpt-6-astra",
+                    "effort": "max",
+                },
+            )
+            self.assertEqual(llm.call_args.kwargs["effort"], "max")
+            hydrate.assert_called_once()
+        with patch.object(
+            core, "hydrate_credentials", side_effect=AssertionError("Keychain accessed")
+        ):
+            router = core.GlassModelRouter(
+                harness="claude", harness_runner=Mock(side_effect=FileNotFoundError())
+            )
+            with self.assertRaisesRegex(core.GlassError, "Could not execute"):
+                router.ask_socratic("why")
+
+    def test_api_metadata_uses_the_answering_provider_model(self):
+        from types import SimpleNamespace
+
+        response = SimpleNamespace(
+            text=json.dumps(self.response), provider="google", model="gemini-4-neon"
+        )
+        llm = Mock(return_value=response)
+        with (
+            patch.object(core, "hydrate_credentials"),
+            patch.dict(sys.modules, {"ai_router": SimpleNamespace(llm_call=llm)}),
+        ):
+            router = core.GlassModelRouter(harness="api")
+            router.ask_socratic("why")
+            self.assertEqual(router.last_backend["model"], "google/gemini-4-neon")
+            self.assertEqual(router.model, "opus")
+
+    def test_auto_auth_fallback_requires_requested_provider_credentials(self):
+        from types import SimpleNamespace
+
+        for model, required_key in (
+            ("opus", "ANTHROPIC_API_KEY"),
+            ("neon", "GOOGLE_API_KEY"),
+            ("astra", "OPENROUTER_API_KEY"),
+        ):
+            for available in (False, True):
+                seen = []
+
+                def credentials(key):
+                    seen.append(key)
+                    return subprocess.CompletedProcess(
+                        [],
+                        0 if available and key == required_key else 1,
+                        "fixture-only" if available and key == required_key else "",
+                        "",
+                    )
+
+                llm = Mock(return_value=self.response)
+                runner = Mock(
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, '{"error":{"code":"unauthenticated"}}', ""
+                    )
+                )
+                with (
+                    self.subTest(model=model, available=available),
+                    patch.dict(os.environ, {}, clear=True),
+                    patch.object(harness.shutil, "which", return_value="fake-cli"),
+                    patch.dict(
+                        sys.modules, {"ai_router": SimpleNamespace(llm_call=llm)}
+                    ),
+                ):
+                    router = core.GlassModelRouter(
+                        model, harness_runner=runner, credential_runner=credentials
+                    )
+                    if available:
+                        self.assertEqual(router.ask_socratic("why"), self.response)
+                        self.assertEqual(router.harness, "api")
+                        self.assertEqual(
+                            llm.call_args.kwargs["model_override"],
+                            harness.MODELS[model].api_model,
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            core.GlassError, "credentials.*unavailable"
+                        ):
+                            router.ask_socratic("why")
+                        llm.assert_not_called()
+                    self.assertIn(required_key, seen)
+
+    def test_explicit_auth_and_other_auto_failures_never_hydrate_or_fallback(self):
+        for backend, failure in (
+            ("claude", subprocess.CompletedProcess([], 1, "", "Not logged in")),
+            ("auto", subprocess.CompletedProcess([], 1, "", "Rate limit")),
+            ("auto", subprocess.CompletedProcess([], 0, "invalid JSON", "")),
+            ("auto", subprocess.TimeoutExpired("fake", 180)),
+        ):
+            runner = (
+                Mock(side_effect=failure)
+                if isinstance(failure, Exception)
+                else Mock(return_value=failure)
+            )
+            with (
+                patch.object(harness.shutil, "which", return_value="fake-cli"),
+                patch.object(
+                    core,
+                    "hydrate_credentials",
+                    side_effect=AssertionError("Keychain accessed"),
+                ),
+            ):
+                router = core.GlassModelRouter(harness=backend, harness_runner=runner)
+                with self.assertRaises(core.GlassError):
+                    router.ask_socratic("why")
+                self.assertIsNone(router.last_backend)
+
+    def test_test_seams_never_discover_or_spawn_cli_or_hydrate(self):
+        path = self.file("fixture.json", json.dumps(self.response))
+        with (
+            patch.object(
+                harness.shutil, "which", side_effect=AssertionError("CLI discovery")
+            ),
+            patch.object(
+                harness.subprocess, "run", side_effect=AssertionError("subprocess")
+            ),
+            patch.object(
+                core, "hydrate_credentials", side_effect=AssertionError("Keychain")
+            ),
+            patch.dict(os.environ, {"AGENT_DO_GLASS_TEST_MODEL": str(path)}),
+        ):
+            self.assertEqual(
+                core.GlassModelRouter(harness="codex").ask_socratic("why"),
+                self.response,
+            )
+            call = Mock(return_value=self.response)
+            router = core.GlassModelRouter(
+                "Sol", effort="med", harness="codex", model_callable=call
+            )
+            self.assertEqual(router.ask_socratic("why"), self.response)
+            self.assertEqual(
+                call.call_args.kwargs["model_override"], "openrouter/openai/gpt-6.2-sol"
+            )
+            self.assertEqual(call.call_args.kwargs["effort"], "medium")
 
     def test_structured_domain_plan_forwards_schema_and_images(self):
         calls = []
