@@ -416,9 +416,21 @@ def discover_pdf_sources(
                     )
                     files.extend(Path(directory, name) for name in sorted(names))
             binder_range = re.search(r"\((\d{2})[-–](\d{2})\)", path.stem)
-            title_terms = _tokens(path.stem) | _tokens(
-                " ".join(h for page in index.pages for h in page.headings)
-            )
+            raw_stem_terms = {
+                t for t in _tokens(path.stem) if not t.isdigit() and len(t) >= 3
+            }
+            stem_terms = (
+                raw_stem_terms
+                - {
+                    "complete",
+                    "binder",
+                    "final",
+                    "draft",
+                    "document",
+                    "pdf",
+                    "report",
+                }
+            ) or raw_stem_terms
             for p in files:
                 if any(
                     part.startswith(".")
@@ -429,30 +441,48 @@ def discover_pdf_sources(
                     continue
                 if p.suffix.lower() in {".md", ".html", ".htm"} and p.is_file():
                     numbered = re.match(r"(\d{2})[ ._-]", p.stem)
+                    p_terms = _tokens(p.stem)
+                    same_stem = p.stem.casefold() == path.stem.casefold()
                     member = (
                         binder_range
                         and numbered
                         and int(binder_range[1])
                         <= int(numbered[1])
                         <= int(binder_range[2])
+                        and (not stem_terms or bool(p_terms & stem_terms))
                     )
                     local = root == path.parent
                     if (
                         explicit
                         or local
+                        or same_stem
                         or member
-                        or len(_tokens(p.stem) & title_terms) >= 2
+                        or (stem_terms and len(p_terms & stem_terms) >= 2)
                     ):
                         candidates.append(p.resolve())
                 if explicit and p.suffix.lower() == ".css" and p.is_file():
                     styles.append(p.resolve())
     candidates = list(dict.fromkeys(candidates))
     texts = {p: _normal(p.read_text()) for p in candidates}
+    cand_nums = {
+        p: int(m[1]) for p in candidates if (m := re.match(r"(\d{2})[ ._-]", p.stem))
+    }
+    raw_stem_terms = {t for t in _tokens(path.stem) if not t.isdigit() and len(t) >= 3}
     for page in index.pages:
         if page.page in ranges:
             continue
         scored = []
         phrases = [r["text"] for r in page.lines if len(_normal(r["text"])) >= 12]
+        collapsed_page = re.sub(
+            r"(?<=\b[a-z0-9])\s+(?=[a-z0-9]\b)", "", page.text.casefold()
+        )
+        section_nums = {
+            int(m[1])
+            for m in re.finditer(
+                r"\b(?:brief|section|part|chapter|doc|tab|module|appendix)\s+0*(\d{1,2})\b",
+                collapsed_page,
+            )
+        }
         for p, text in texts.items():
             exact = sum(len(_normal(t).split()) for t in phrases if _normal(t) in text)
             heading = sum(
@@ -462,12 +492,26 @@ def discover_pdf_sources(
                 1, len(_tokens(page.text))
             )
             same_name = p.stem.casefold() == path.stem.casefold()
+            sec_bonus = (
+                20
+                if (
+                    p in cand_nums
+                    and cand_nums[p] in section_nums
+                    and (
+                        explicit
+                        or not raw_stem_terms
+                        or bool(_tokens(p.stem) & raw_stem_terms)
+                    )
+                )
+                else 0
+            )
             if (
                 exact >= 3
+                or sec_bonus > 0
                 or (explicit and len(candidates) == 1)
                 or (same_name and lexical > 0.5)
             ):
-                scored.append((exact + heading + lexical, p))
+                scored.append((exact + heading + lexical + sec_bonus, p))
         scored.sort(key=lambda x: (-x[0], str(x[1])))
         if scored and (len(scored) == 1 or scored[0][0] > scored[1][0] + 1):
             ranges[page.page] = scored[0][1]

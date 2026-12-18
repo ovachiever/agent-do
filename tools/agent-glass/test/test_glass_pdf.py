@@ -217,7 +217,7 @@ class PdfIntegration(unittest.TestCase):
         fixture(
             path,
             [
-                [f"Section {n}", f"Project {n} revenue is ${n*100}."]
+                [f"Section {n}", f"Project {n} revenue is ${n * 100}."]
                 for n in range(1, 43)
             ],
         )
@@ -417,7 +417,7 @@ class PdfIntegration(unittest.TestCase):
             self.assertEqual((header, size, depth), (b"P6", b"612 792", b"255"))
             rasters.append(pixels)
         for y in range(792):
-            for start, end in ([(0, 37), (339, 612)] if 59 <= y <= 101 else [(0, 612)]):
+            for start, end in [(0, 37), (339, 612)] if 59 <= y <= 101 else [(0, 612)]:
                 a, b = (y * 612 + start) * 3, (y * 612 + end) * 3
                 self.assertEqual(
                     rasters[0][a:b], rasters[1][a:b], f"Outside selection at row {y}"
@@ -538,6 +538,54 @@ class PdfIntegration(unittest.TestCase):
                 target.write_bytes(Path(unit["before_blob_path"]).read_bytes())
         self.assertEqual(self.orphan.read_bytes(), before)
         self.assertFalse(pdf.discover_pdf_sources(self.orphan).paths)
+
+    def test_rasterized_body_vision_ocr_and_obsidian_binder_mapping(self):
+        # Rasterize the first binder page to PNG, then wrap it in a header-only HTML PDF
+        # (reproducing Chrome-composited / scanned multi-brief binders).
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            page_png = tmp / "raster_body.png"
+            pdf.render_pdf_page(self.binder, 1, page_png)
+            vault = tmp / "vault"
+            inbox = vault / "+"
+            inbox.mkdir(parents=True, exist_ok=True)
+            brief0 = inbox / "00 - Helios - Cash Forecast Brief.md"
+            brief1 = inbox / "01 - Helios - Hiring Plan Brief.md"
+            unrelated = inbox / "00 - Personal Grocery List.md"
+            brief0.write_text(
+                "# Cash forecast\n\nCash runway extends twenty-four months.\n"
+            )
+            brief1.write_text(
+                "# Hiring plan\n\nEngineering adds four builders in Q3.\n"
+            )
+            unrelated.write_text("# Groceries\n\nApples and coffee.\n")
+            out_dir = tmp / "transfer"
+            out_dir.mkdir(exist_ok=True)
+            raster_binder = out_dir / "Helios - Complete Portfolio Binder (00-01).pdf"
+            html_doc = tmp / "raster_binder.html"
+            html_doc.write_text(
+                f"""<!doctype html><html><body style="margin:0;padding:0">
+                <div style="font-size:9px;padding:8px 24px">H E L I O S · BRIEF 00 · CASH FORECAST</div>
+                <img src="file://{page_png}" style="width:540px;display:block;margin:12px auto" />
+                </body></html>"""
+            )
+            pdf._compile_sources(
+                [(html_doc, html_doc.read_text())], "", raster_binder, tmp
+            )
+            idx = pdf.index_pdf_document(raster_binder)
+            self.assertGreaterEqual(idx.pages[0].word_count, 8)
+            self.assertIn("forecast", idx.pages[0].text.casefold())
+            old_vault = os.environ.get("AGENT_OBSIDIAN_VAULT_PATH")
+            os.environ["AGENT_OBSIDIAN_VAULT_PATH"] = str(vault)
+            try:
+                sources = pdf.discover_pdf_sources(raster_binder, index=idx)
+            finally:
+                if old_vault is None:
+                    os.environ.pop("AGENT_OBSIDIAN_VAULT_PATH", None)
+                else:
+                    os.environ["AGENT_OBSIDIAN_VAULT_PATH"] = old_vault
+            self.assertEqual(sources.page_sources.get(1), brief0.resolve())
+            self.assertNotIn(unrelated.resolve(), sources.paths)
 
 
 if __name__ == "__main__":

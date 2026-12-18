@@ -5,6 +5,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 import Quartz
+import Vision
 
 struct Failure: Error, CustomStringConvertible {
   let description: String
@@ -63,6 +64,50 @@ func parsedRect(_ op: [String: Any], page: PDFPage) throws -> CGRect {
       && r.maxX <= b.width && r.maxY <= b.height, "Rectangle outside crop box")
   return r
 }
+func cleanLineText(_ text: String) -> String {
+  text.replacingOccurrences(of: "\u{fffc}", with: "")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+func visionLines(_ page: PDFPage, crop: CGRect?) -> [[String: Any]] {
+  let b = page.bounds(for: .cropBox)
+  let region = crop ?? CGRect(origin: .zero, size: b.size)
+  guard region.width >= 8, region.height >= 8,
+    let bitmap = try? raster(page, scale: 2.0, crop: crop),
+    let cg = bitmap.cgImage
+  else { return [] }
+  let request = VNRecognizeTextRequest()
+  request.recognitionLevel = .fast
+  request.usesLanguageCorrection = true
+  guard (try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])) != nil else {
+    return []
+  }
+  var out = [[String: Any]]()
+  for obs in request.results ?? [] {
+    guard let top = obs.topCandidates(1).first else { continue }
+    let text = cleanLineText(top.string)
+    guard !text.isEmpty else { continue }
+    let box = obs.boundingBox
+    let r = CGRect(
+      x: region.minX + box.minX * region.width,
+      y: region.minY + (1.0 - box.maxY) * region.height,
+      width: box.width * region.width,
+      height: box.height * region.height
+    )
+    var line = rectData(r, page)
+    line["text"] = text
+    line["ocr"] = true
+    out.append(line)
+  }
+  return out
+}
+func selectedQuote(_ page: PDFPage, rect r: CGRect) -> String {
+  let direct = cleanLineText(page.selection(for: pdfRect(r, page))?.string ?? "")
+  if !direct.isEmpty { return direct }
+  let ocr = visionLines(page, crop: r)
+    .sorted { ($0["y"] as? CGFloat ?? 0) < ($1["y"] as? CGFloat ?? 0) }
+    .compactMap { $0["text"] as? String }
+  return ocr.joined(separator: "\n")
+}
 func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
   var rows = [[String: Any]]()
   for number in pages {
@@ -74,14 +119,35 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
       let char = page.characterBounds(at: i)
       guard !char.isEmpty,
         let selection = page.selectionForLine(at: CGPoint(x: char.midX, y: char.midY)),
-        let text = selection.string
+        let rawText = selection.string
       else { continue }
+      let text = cleanLineText(rawText)
+      guard !text.isEmpty else { continue }
       let r = topRect(selection.bounds(for: page), page)
       let key = "\(r.minX),\(r.minY),\(text)"
       if seen.insert(key).inserted {
         var line = rectData(r, page)
         line["text"] = text
         lines.append(line)
+      }
+    }
+    let margin = min(72.0, b.height * 0.1)
+    let bodyWords = lines.reduce(0) { acc, line in
+      let y = (line["y"] as? CGFloat) ?? 0
+      let h = (line["height"] as? CGFloat) ?? 0
+      guard y >= margin && (y + h) <= (b.height - margin) else { return acc }
+      let text = (line["text"] as? String) ?? ""
+      return acc + text.split(whereSeparator: \.isWhitespace).count
+    }
+    var usedOCR = false
+    if bodyWords < 15 {
+      let nativeRects: [CGRect] = lines.compactMap { try? parsedRect($0, page: page).insetBy(dx: -4, dy: -3) }
+      for ocrLine in visionLines(page, crop: nil) {
+        guard let r = try? parsedRect(ocrLine, page: page) else { continue }
+        let mid = CGPoint(x: r.midX, y: r.midY)
+        if nativeRects.contains(where: { $0.contains(mid) }) { continue }
+        lines.append(ocrLine)
+        usedOCR = true
       }
     }
     let replacements = page.annotations.compactMap { annotation -> [String: Any]? in
@@ -101,11 +167,13 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
       lines.append(line)
     }
     lines.sort { ($0["y"] as! CGFloat) < ($1["y"] as! CGFloat) }
+    let nativeText = cleanLineText(page.string ?? "")
+    let mergedText = lines.compactMap { $0["text"] as? String }.joined(separator: "\n")
     rows.append([
       "page": number, "width_pt": b.width, "height_pt": b.height, "rotation": page.rotation,
-      "text": replacements.isEmpty
-        ? (page.string ?? "") : lines.compactMap { $0["text"] as? String }.joined(separator: "\n"),
-      "raw_text": page.string ?? "", "lines": lines, "replacements": replacements,
+      "ocr": usedOCR,
+      "text": (replacements.isEmpty && !usedOCR) ? nativeText : mergedText,
+      "raw_text": nativeText, "lines": lines, "replacements": replacements,
     ])
   }
   let attrs = doc.documentAttributes ?? [:]
@@ -510,7 +578,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
       guard let self, let doc = self.pdf.document else { return }
       self.chosen = [
         "page": doc.index(for: page) + 1, "rect_pt": rectData(r, page),
-        "quote": page.selection(for: pdfRect(r, page))?.string ?? "",
+        "quote": selectedQuote(page, rect: r),
       ]
     }
     split.addArrangedSubview(thumbnail)

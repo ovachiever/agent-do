@@ -17,14 +17,15 @@ import threading
 import unittest
 from unittest.mock import patch
 
-TOOL = Path(__file__).resolve().parents[1]
+TEST_DIR = Path(__file__).resolve().parent
+TOOL = TEST_DIR.parent
 ROOT = TOOL.parents[1]
+sys.path.insert(0, str(TEST_DIR))
 sys.path.insert(0, str(TOOL))
 sys.path.insert(0, str(ROOT / "tools/agent-design"))
 from test_glass_excel import fixture as workbook_fixture
 from test_glass_pdf import fixture as pdf_fixture
 import glass
-import glass_core as core
 import glass_excel as excel
 import glass_pdf as pdf
 from glass_session import GlassSession
