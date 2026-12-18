@@ -187,6 +187,46 @@ class GlassCLI(unittest.TestCase):
         self.assertIn("fourteen analysts", text)
         self.assertNotIn("120 dollars", text)
 
+    def test_orphan_pdf_fit_mode_survives_cli_apply_and_undo(self):
+        path = self.root / "orphan.pdf"
+        pdf_fixture(
+            path, [["A long heading", "Keep this separate body line."]], dark=True
+        )
+        before = path.read_bytes()
+        result = self.cli(
+            "apply",
+            path,
+            "Fit the heading on one line",
+            "--select",
+            "p1:35,50,300,38",
+            "--harness",
+            "codex",
+            "--model",
+            "astra",
+            "--effort",
+            "high",
+            response={
+                "summary": "Fit heading",
+                "edits": [
+                    {
+                        "type": "replace_rect_text",
+                        "page": 1,
+                        "x": 35,
+                        "y": 50,
+                        "width": 300,
+                        "height": 38,
+                        "text": "A longer fitted heading",
+                        "fit_mode": "single_line",
+                    }
+                ],
+            },
+        )
+        index = pdf.index_pdf_document(path)
+        self.assertIn("A longer fitted heading", index.pages[0].text)
+        self.assertIn("Keep this separate body line.", index.pages[0].text)
+        self.cli("undo", path, result["transaction"]["tx_id"])
+        self.assertEqual(path.read_bytes(), before)
+
     def test_web_cli_headless_context_and_source_transactions(self):
         (self.root / "index.html").write_text(
             "<html><body><main><h1>Budget</h1><p>Revenue is 100.</p></main></body></html>"
@@ -269,7 +309,7 @@ class GlassCLI(unittest.TestCase):
         os.chdir(self.root)
         self.addCleanup(os.chdir, original)
 
-        def context(session, anchor, question="", *, images=False):
+        def context(session, anchor, question="", *, images=False, editing=False):
             return {
                 "snapshot": {
                     "elements": [{"role": "heading", "source_file": str(source)}]
@@ -309,6 +349,263 @@ class GlassCLI(unittest.TestCase):
         call(["undo", first["tx_id"], *target])
         self.assertIn("Title", source.read_text())
         self.assertIn("Reserves", source.read_text())
+
+
+class Wave3Integration(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+        from glass_core import classify_target
+        from dataclasses import asdict
+
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.path = self.root / "binder.pdf"
+        self.path.write_bytes(b"PDF fixture boundary")
+        self.sources = []
+        self.pages = []
+        for number in range(1, 42):
+            text = f"Page {number}: revenue and expense assumptions remain available."
+            source = self.root / f"section-{number}.md"
+            source.write_text(text)
+            self.sources.append(source)
+            self.pages.append(
+                pdf.PdfPage(
+                    number,
+                    text,
+                    600,
+                    800,
+                    lines=[
+                        {
+                            "text": char,
+                            "box_2d": [1.23456789, 2.3456789, 3.456789, 4.56789],
+                        }
+                        for char in text
+                    ],
+                    headings=[f"Section {number}"],
+                )
+            )
+        self.css = self.root / "starry-print.css"
+        self.css.write_text("h1 { white-space: nowrap; }")
+        self.index = pdf.PdfIndex(self.path, self.pages, {}, "digest")
+        self.backing = pdf.PdfSources(
+            self.sources, dict(enumerate(self.sources, 1)), [self.css]
+        )
+        self.session = GlassSession(
+            classify_target(str(self.path)),
+            SimpleNamespace(harness="codex", model="astra", effort="max"),
+        )
+        self.old_context = {
+            "toc": self.index.toc,
+            "pages": [asdict(p) for p in self.pages],
+            "artifact_sha256": "digest",
+            "sources": {str(p): p.read_text() for p in self.sources + [self.css]},
+            "orphan_pages": [],
+        }
+
+    def context(self, select="p20", *, editing=True, question="Fit on one line"):
+        anchor = self.session.anchor(select)
+        if select is None:
+            anchor.locator.pop("page", None)
+        with (
+            patch.object(pdf, "index_pdf_document", return_value=self.index),
+            patch.object(pdf, "discover_pdf_sources", return_value=self.backing),
+        ):
+            return self.session.context(anchor, question, editing=editing)[0]
+
+    def test_41_page_context_preserves_text_geometry_and_scopes_sources(self):
+        context = self.context()
+        self.assertEqual(
+            [p["text"] for p in context["pages"]], [p.text for p in self.pages]
+        )
+        self.assertEqual(
+            [p["page"] for p in context["pages"] if "lines" in p], [19, 20, 21]
+        )
+        self.assertEqual(
+            set(context["sources"]), {str(self.sources[19]), str(self.css)}
+        )
+        self.assertEqual(len(context["page_source_map"]), 41)
+        before, after = (
+            len(json.dumps(self.old_context).encode()),
+            len(json.dumps(context).encode()),
+        )
+        self.assertLess(after, before / 5)
+        print(
+            f"\n41-page synthetic context JSON: {before} -> {after} bytes ({before / after:.2f}x); full text retained"
+        )
+
+    def test_whole_document_and_question_sources(self):
+        self.assertEqual(len(self.context(None)["sources"]), 42)
+        self.assertEqual(len(self.context(editing=False)["sources"]), 42)
+        self.assertEqual(
+            [p["page"] for p in self.context("p1")["pages"] if "lines" in p], [1, 2]
+        )
+        self.assertEqual(
+            [p["page"] for p in self.context("p41")["pages"] if "lines" in p], [40, 41]
+        )
+
+    def test_raw_markdown_ocr_fitting_uses_visual_surgery_only_with_explicit_region(
+        self,
+    ):
+        self.backing.stylesheets = []
+        self.pages[19].lines[0]["ocr"] = True
+        region = self.context("p20:10,20,200,40")
+        self.assertEqual(region["sources"], {})
+        self.assertEqual(region["edit_route"], "visual_region_surgery")
+        self.assertTrue(self.context()["sources"])
+        self.assertTrue(
+            self.context("p20:10,20,200,40", question="Change revenue to 100")[
+                "sources"
+            ]
+        )
+        self.backing.stylesheets = [self.css]
+        self.assertTrue(self.context("p20:10,20,200,40")["sources"])
+
+    def test_unmapped_page_cannot_trigger_source_rebuild(self):
+        self.backing.page_sources.pop(20)
+        self.assertEqual(self.context()["sources"], {})
+
+    def test_cli_and_event_choices_share_canonical_router(self):
+        from glass_harness import MODELS
+        from glass_core import GlassError
+
+        for verb in ("open", "ask", "apply"):
+            for model, spec in MODELS.items():
+                args = glass.build_parser().parse_args(
+                    [
+                        verb,
+                        str(self.path),
+                        "--harness",
+                        spec.harness,
+                        "--model",
+                        model,
+                        "--effort",
+                        "max",
+                    ]
+                )
+                self.assertEqual(
+                    (args.model, args.harness, args.effort),
+                    (model, spec.harness, "max"),
+                )
+        args = glass.build_parser().parse_args(
+            ["open", str(self.path), "--harness", "codex"]
+        )
+        from glass_core import classify_target
+
+        self.assertEqual(
+            GlassSession(classify_target(str(self.path)), args).router.model, "astra"
+        )
+        router = self.session.model_router(
+            {"harness": "agy", "model": "Carbon", "effort": "low"}
+        )
+        self.assertEqual(
+            (router.harness, router.model, router.effort), ("agy", "carbon", "low")
+        )
+        self.assertIn(self.root, router.context_dirs)
+        with self.assertRaises(GlassError):
+            self.session.model_router({"harness": "claude", "model": "astra"})
+
+    def test_web_edit_and_ask_use_oauth_router_and_png_bytes(self):
+        import glass_core
+        import glass_web_app as web
+        from glass_core import classify_target
+
+        target = self.root / "App.tsx"
+        target.write_text("export const App = () => <h1>Before</h1>;")
+        live = web.LiveEditSession(
+            project_root=self.root,
+            cwd=self.root,
+            target=classify_target("http://localhost:3000"),
+            harness="codex",
+            model="astra",
+            effort="max",
+            browser_screenshot=lambda: {"base64": "iVBORw0KGgo="},
+        )
+        packet = {
+            "kind": "annotation",
+            "comment": "Change heading",
+            "sourceFile": str(target),
+            "harness": "codex",
+            "model": "sol",
+            "effort": "low",
+        }
+        plan = {
+            "summary": "Changed heading",
+            "edits": [{"search": "Before", "replace": "After"}],
+        }
+        with (
+            patch.object(glass_core, "run_harness", side_effect=[plan, ANSWER]) as run,
+            patch.object(
+                glass_core,
+                "hydrate_credentials",
+                side_effect=AssertionError("OAuth must not hydrate keys"),
+            ),
+        ):
+            result = web.apply_live_canvas_event(packet, live)
+            self.assertTrue(result["ok"], result)
+            self.assertIn("After", target.read_text())
+            result = web.apply_live_canvas_event(
+                {**packet, "kind": "ask", "prompt": "Why?"}, live
+            )
+            self.assertTrue(result["ok"], result)
+        self.assertEqual(run.call_count, 2)
+        for call in run.call_args_list:
+            self.assertEqual(call.args[:3], ("codex", "sol", "low"))
+            self.assertIn(self.root, call.kwargs["context_dirs"])
+        self.assertEqual(run.call_args.args[5], [b"\x89PNG\r\n\x1a\n"])
+
+    def test_pdf_launch_forwards_controls_and_events_without_launching_app(self):
+        from glass_session import open_document
+        from unittest.mock import MagicMock
+
+        args = glass.build_parser().parse_args(
+            [
+                "open",
+                str(self.path),
+                "--harness",
+                "codex",
+                "--model",
+                "astra",
+                "--effort",
+                "max",
+            ]
+        )
+        process = MagicMock()
+        process.stdout = [
+            json.dumps(
+                {
+                    "type": "ask_selection",
+                    "page": 20,
+                    "harness": "agy",
+                    "model": "carbon",
+                    "effort": "low",
+                    "prompt": "Why?",
+                }
+            )
+        ]
+        with (
+            patch.object(
+                pdf, "ensure_pdf_glass_binary", return_value=Path("/fixture/pdf_glass")
+            ),
+            patch("glass_session.subprocess.Popen") as launch,
+            patch.object(self.session, "ask") as ask,
+        ):
+            launch.return_value.__enter__.return_value = process
+            open_document(self.session, args)
+        command = launch.call_args.args[0]
+        self.assertEqual(
+            command[-6:],
+            ["--harness", "codex", "--model", "astra", "--effort", "xhigh"],
+        )
+        self.assertEqual(
+            (
+                self.session.router.harness,
+                self.session.router.model,
+                self.session.router.effort,
+            ),
+            ("agy", "carbon", "low"),
+        )
+        ask.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -420,6 +420,7 @@ run_suite "design readiness and v2 CLI skeleton unit tests (no browser)" "$PYTHO
 run_suite "design v2 init compiler, linter, and 50-archetype dealer tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_init.py"
 run_suite "design v2 asset foundry and PNG/SVG/Wikimedia tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-design/test/test_asset.py"
 run_suite "glass live source editing, undo, and source resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-glass/test/test_canvas_live.py"
+run_suite "glass OAuth harness verification" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-glass/test/test_glass_harness.py"
 run_suite "glass core verification" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-glass/test/test_glass_core.py"
 run_suite "glass pdf verification" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-glass/test/test_glass_pdf.py"
 run_suite "glass excel verification" "$PYTHON_BIN" "$SCRIPT_DIR/tools/agent-glass/test/test_glass_excel.py"

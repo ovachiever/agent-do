@@ -44,7 +44,7 @@ func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
     let type = object["type"] as? String,
-    ["elements", "status", "history", "threads", "quit"].contains(type)
+    ["elements", "status", "history", "threads", "model_controls", "quit"].contains(type)
   else {
     throw NSError(
       domain: "canvas-glass", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HUD command"])
@@ -66,6 +66,14 @@ func decode(_ line: String) throws -> [String: Any] {
   case "status":
     guard let state = object["state"] as? String,
       ["idle", "editing", "saved", "error"].contains(state)
+    else { throw invalid() }
+  case "model_controls":
+    guard let model = object["model"] as? String,
+      ["opus", "sonnet", "neon", "carbon", "astra", "sol"].contains(model),
+      let harness = object["harness"] as? String,
+      ["auto", "claude", "agy", "codex", "api"].contains(harness),
+      let effort = object["effort"] as? String,
+      ["low", "medium", "high", "xhigh", "max"].contains(effort)
     else { throw invalid() }
   case "history":
     guard let entries = object["entries"] as? [[String: Any]],
@@ -304,6 +312,15 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var modeButtons: [NSButton] = []
   var input: NSTextField?
   var model: NSPopUpButton?
+  var harness: NSPopUpButton?
+  var effort: NSPopUpButton?
+  var selectedModel = "opus"
+  var selectedHarness = "auto"
+  var selectedEffort = "high"
+  var effortChosen = false
+  let modelKeys = ["opus", "sonnet", "neon", "carbon", "astra", "sol"]
+  let harnessKeys = ["auto", "claude", "agy", "codex", "api"]
+  let effortKeys = ["low", "medium", "high", "xhigh", "max"]
   var pending: [String: Any]?
   var timer: Timer?
   var monitor: Any?
@@ -440,6 +457,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         threadPanel = nil
         toggleThreads()
       }
+    case "model_controls":
+      selectedModel = command["model"] as? String ?? selectedModel
+      selectedHarness = command["harness"] as? String ?? selectedHarness
+      selectedEffort = command["effort"] as? String ?? selectedEffort
+      effortChosen = command["effort_explicit"] as? Bool ?? false
     case "quit": closeHUD()
     default: break
     }
@@ -479,7 +501,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func positionAuxiliary() {
     let f = dock.frame
-    promptPanel?.setFrameOrigin(CGPoint(x: f.midX - 250, y: f.maxY + 8))
+    if let promptPanel {
+      promptPanel.setFrameOrigin(CGPoint(x: f.midX - promptPanel.frame.width / 2, y: f.maxY + 8))
+    }
     drawer?.setFrameOrigin(CGPoint(x: overlay.frame.maxX + 8, y: max(0, overlay.frame.maxY - 320)))
   }
   @objc func changeMode(_ sender: NSButton) {
@@ -510,11 +534,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func openPrompt(page: Bool) {
     promptPanel?.close()
     let p = CanvasPanel(
-      contentRect: CGRect(x: 0, y: 0, width: 500, height: 100), styleMask: [.borderless],
+      contentRect: CGRect(x: 0, y: 0, width: 620, height: 140), styleMask: [.borderless],
       backing: .buffered, defer: false)
     panel(p, glass: true)
     promptPanel = p
-    let field = NSTextField(frame: CGRect(x: 14, y: 48, width: 472, height: 30))
+    let field = NSTextField(frame: CGRect(x: 14, y: 90, width: 592, height: 30))
     field.placeholderString =
       page ? "What should change on this screen?" : "Describe this precise change…"
     field.delegate = self
@@ -522,43 +546,63 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     field.action = #selector(submitPrompt)
     p.contentView?.addSubview(field)
     input = field
-    let picker = NSPopUpButton(frame: CGRect(x: 14, y: 10, width: 240, height: 26))
-    picker.addItems(withTitles: ["Opus 5.5", "Neon", "Sonnet"])
-    picker.isHidden = !page
-    p.contentView?.addSubview(picker)
-    model = picker
+    func control(_ title: String, _ labels: [String], _ keys: [String], _ value: String, _ x: CGFloat) -> NSPopUpButton {
+      let label = NSTextField(labelWithString: title)
+      label.frame = CGRect(x: x, y: 68, width: 180, height: 16)
+      p.contentView?.addSubview(label)
+      let picker = NSPopUpButton(frame: CGRect(x: x, y: 38, width: 185, height: 26))
+      picker.addItems(withTitles: labels)
+      picker.selectItem(at: keys.firstIndex(of: value) ?? 0)
+      picker.setAccessibilityLabel(title)
+      p.contentView?.addSubview(picker)
+      return picker
+    }
+    harness = control("Harness", ["Auto", "Claude", "Agy", "Codex", "API"], harnessKeys, selectedHarness, 14)
+    model = control("Model", ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"], modelKeys, selectedModel, 214)
+    effort = control("Effort", ["Low", "Med", "High", "XHigh", "Max"], effortKeys, selectedEffort, 414)
+    model?.target = self
+    model?.action = #selector(modelChanged)
+    effort?.target = self
+    effort?.action = #selector(effortChanged)
     let ask = NSButton(checkboxWithTitle: "Challenge / Ask", target: nil, action: nil)
-    ask.frame = CGRect(x: 250, y: 10, width: 135, height: 26)
+    ask.frame = CGRect(x: 14, y: 10, width: 135, height: 26)
     ask.state = replyThread == nil ? .off : .on
     p.contentView?.addSubview(ask)
     challenge = ask
     let submit = button("Send ↵", #selector(submitPrompt))
-    submit.frame = CGRect(x: 390, y: 10, width: 90, height: 26)
+    submit.frame = CGRect(x: 514, y: 10, width: 90, height: 26)
     p.contentView?.addSubview(submit)
     positionAuxiliary()
     p.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
     p.makeFirstResponder(field)
   }
+  @objc func modelChanged() {
+    if !effortChosen {
+      effort?.selectItem(at: model?.indexOfSelectedItem == 1 ? 1 : 2)
+    }
+  }
+  @objc func effortChanged() { effortChosen = true }
   @objc func submitPrompt() {
     let text = input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !text.isEmpty else { return }
+    selectedModel = modelKeys[model?.indexOfSelectedItem ?? 0]
+    selectedHarness = harnessKeys[harness?.indexOfSelectedItem ?? 0]
+    selectedEffort = effortKeys[effort?.indexOfSelectedItem ?? 2]
+    var event = pending ?? ["kind": "page_prompt"]
+    event["model"] = selectedModel
+    event["harness"] = selectedHarness
+    event["effort"] = selectedEffort
     if challenge?.state == .on {
-      var event = pending ?? [:]
       event["kind"] = "ask"
       event["prompt"] = text
       event["threadId"] = replyThread
-      event["model_choice"] = ["opus", "neon", "sonnet"][model?.indexOfSelectedItem ?? 0]
-      emit(event)
-    } else if var event = pending {
+    } else if pending != nil {
       event["note"] = text
-      emit(event)
     } else {
-      emit([
-        "kind": "page_prompt", "prompt": text,
-        "model_choice": ["opus", "neon", "sonnet"][model?.indexOfSelectedItem ?? 0],
-      ])
+      event["prompt"] = text
     }
+    emit(event)
     replyThread = nil
     cancelPrompt()
   }
@@ -568,6 +612,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     promptPanel = nil
     input = nil
     model = nil
+    harness = nil
+    effort = nil
     pending = nil
     if wasOpen && mode == "interact", let pid = target["pid"] as? Int {
       NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [])
@@ -660,7 +706,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     openPrompt(page: true)
   }
   @objc func applyThread(_ sender: NSButton) {
-    emit(["kind": "apply_thread", "threadId": sender.identifier?.rawValue ?? ""])
+    emit(["kind": "apply_thread", "threadId": sender.identifier?.rawValue ?? "",
+      "model": selectedModel, "harness": selectedHarness, "effort": selectedEffort])
   }
   @objc func undoEntry(_ sender: NSButton) {
     guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
@@ -697,6 +744,7 @@ func selfTest() throws {
       CGRect(x: -10, y: -10, width: 200, height: 200), CGRect(x: 0, y: 0, width: 100, height: 100))
       == [0, 0, 1000, 1000], "box clamp")
   let commands: [[String: Any]] = [
+    ["type": "model_controls", "model": "astra", "harness": "codex", "effort": "xhigh"],
     ["type": "elements", "items": [["frame": rectJSON(viewport)]]],
     ["type": "status", "state": "editing"],
     ["type": "history", "entries": [["tx_id": "tx-1", "summary": "Changed spacing"]]],

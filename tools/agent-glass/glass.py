@@ -9,6 +9,7 @@ import sys
 from typing import Sequence
 
 from glass_core import GlassConflictError, GlassError, classify_target
+from glass_harness import DEFAULT_MODEL, MODEL_CHOICES, HARNESS_CHOICES, EFFORT_CHOICES
 
 VERBS = ("open", "inspect", "ask", "apply", "undo")
 
@@ -47,9 +48,12 @@ def build_parser():
                 nargs="?",
                 metavar="QUESTION" if verb == "ask" else "INSTRUCTION",
             )
+        if verb in {"open", "ask", "apply"}:
             command.add_argument(
-                "--model", choices=("opus", "neon", "sonnet"), default="opus"
+                "--model", choices=MODEL_CHOICES, default=DEFAULT_MODEL
             )
+            command.add_argument("--harness", choices=HARNESS_CHOICES, default="auto")
+            command.add_argument("--effort", choices=EFFORT_CHOICES)
         if verb == "ask":
             command.add_argument("--thread")
         if verb == "apply":

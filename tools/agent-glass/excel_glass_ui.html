@@ -104,7 +104,7 @@
   </div>
   <footer class="dock" aria-label="Glass tools">
     <button id="inspectMode" aria-pressed="true">Select / Inspect</button><button id="challengeMode" aria-pressed="false">Challenge</button><button id="editRange">Edit Range</button><button id="askWorkbook">Ask Workbook ⌘K</button>
-    <select id="model" aria-label="Model"><option value="opus">Opus 5.5</option><option value="neon">Neon</option><option value="sonnet">Sonnet</option></select><span id="status" role="status" aria-live="polite">Loading workbook</span>
+    <select id="harness" aria-label="Harness"><option value="auto">Auto</option><option value="claude">Claude</option><option value="agy">Agy</option><option value="codex">Codex</option><option value="api">API</option></select><select id="model" aria-label="Model"><option value="opus">Opus 5.5</option><option value="sonnet">Sonnet 5.5</option><option value="neon">Neon</option><option value="carbon">Carbon</option><option value="astra">Astra</option><option value="sol">Sol</option></select><select id="effort" aria-label="Effort"><option value="low">Low</option><option value="medium">Med</option><option value="high">High</option><option value="xhigh">XHigh</option><option value="max">Max</option></select><span id="status" role="status" aria-live="polite">Loading workbook</span>
   </footer>
   <dialog id="editor"><form id="editForm"><h2>Edit <span id="editLabel"></span></h2><p>Enter values or formulas beginning with =. Separate columns with tabs and rows with new lines. The edit must match the selection.</p><textarea id="editValues" aria-label="Selected cell values"></textarea><p class="subtle">Every formula is checked before the workbook is saved.</p><footer><button type="button" id="cancelEdit">Cancel</button><button type="submit" class="primary">Apply edit</button></footer></form></dialog>
   <script>
@@ -122,7 +122,9 @@
     function coord(r,c) { let col=''; while(c){const rem=(c-1)%26; col=String.fromCharCode(65+rem)+col;c=Math.floor((c-1)/26);} return col+r; }
     function region() { const a=rc(state.start),b=rc(state.end); const start=coord(Math.min(a[0],b[0]),Math.min(a[1],b[1])),end=coord(Math.max(a[0],b[0]),Math.max(a[1],b[1])); return start===end?start:start+':'+end; }
     function selectedSheet() { return state.book.sheets.find(s=>s.name===state.sheet); }
-    function context() { return {sheet:state.sheet,range:region(),scope:state.scope,model_choice:$('model').value}; }
+    $('model').addEventListener('change',()=>{if(!state.effortChosen)$('effort').value=$('model').value==='sonnet'?'medium':'high';});
+    $('effort').addEventListener('change',()=>{state.effortChosen=true;});
+    function context() { return {sheet:state.sheet,range:region(),scope:state.scope,model:$('model').value,harness:$('harness').value,effort:$('effort').value}; }
     function display(value, hint) { if(value===null||value===undefined) return ''; if(typeof value==='boolean') return value?'TRUE':'FALSE'; if(typeof value!=='number') return String(value); if(hint==='percent') return new Intl.NumberFormat(undefined,{style:'percent',maximumFractionDigits:2}).format(value); return new Intl.NumberFormat(undefined,{maximumFractionDigits:6}).format(value); }
     function pill(sheet,cell,label) { const p=text('button',label || sheet+'!'+cell,'pill'); p.type='button'; p.onclick=()=>jump(sheet,cell); return p; }
     function tabs() { $('tabs').replaceChildren(); for(const sheet of state.book.sheets){const b=text('button',sheet.name);b.setAttribute('role','tab');b.setAttribute('aria-selected',String(sheet.name===state.sheet));b.onclick=()=>jump(sheet.name,'A1');$('tabs').append(b);} }
@@ -151,7 +153,7 @@
         article.append(undo); $('changes').append(article);
       }
     }
-    async function refresh() { state.book=await api('/api/workbook');if(!state.book.sheets.some(s=>s.name===state.sheet))state.sheet=state.book.sheets[0].name;$('filename').textContent=state.book.name;$('health').textContent=state.book.integrity.ok?'Formulas checked':state.book.integrity.errors.length+' formula issues';tabs();drawGrid();threads();changes();await inspect(); }
+    async function refresh() { const firstLoad=!state.book;state.book=await api('/api/workbook');if(firstLoad){state.effortChosen=state.book.model_controls.effort_explicit;for(const key of ['harness','model','effort'])$(key).value=state.book.model_controls[key];}if(!state.book.sheets.some(s=>s.name===state.sheet))state.sheet=state.book.sheets[0].name;$('filename').textContent=state.book.name;$('health').textContent=state.book.integrity.ok?'Formulas checked':state.book.integrity.errors.length+' formula issues';tabs();drawGrid();threads();changes();await inspect(); }
     async function mutate(path,body) { if(state.busy)return false;state.busy=true;status('Checking workbook…');try{await api(path,body);await refresh();status('Saved · formulas checked');return true;}catch(error){status(error.message,true);return false;}finally{state.busy=false;} }
     $('grid').addEventListener('pointerdown',event=>{const td=event.target.closest('td');if(!td)return;if(event.button!==0)return;state.dragging=true;state.start=state.end=td.dataset.cell;highlight();event.preventDefault();});
     $('grid').addEventListener('pointerover',event=>{const td=event.target.closest('td');if(state.dragging&&td){state.end=td.dataset.cell;highlight();}});

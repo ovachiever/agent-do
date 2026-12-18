@@ -53,7 +53,9 @@
     pageChatOpen: false,
     pageChatHistory: [],
     pageChatReturnFocus: null,
-    pageModel: "auto",
+    pageModel: incomingConfig.model || "opus",
+    harness: incomingConfig.harness || "auto",
+    effort: incomingConfig.effort || null,
     changeDrawerOpen: false,
     changeHistory: {
       changes: [],
@@ -95,24 +97,12 @@
       ? "\u2318K"
       : "Ctrl K";
   const PAGE_MODELS = [
-    {
-      id: "auto",
-      label: "Opus 5.5",
-      ref: null,
-      hint: "Claude Opus 5.5 (high) with Gemini 4 Neon fallback",
-    },
-    {
-      id: "neon",
-      label: "Neon",
-      ref: "google/gemini-4-neon",
-      hint: "Gemini 4 Neon (high)",
-    },
-    {
-      id: "sonnet",
-      label: "Sonnet",
-      ref: "anthropic/claude-sonnet-5-5",
-      hint: "Claude Sonnet 5.5 (fast)",
-    },
+    {id: "opus", label: "Opus 5.5", ref: "anthropic/claude-opus-5-5"},
+    {id: "sonnet", label: "Sonnet 5.5", ref: "anthropic/claude-sonnet-5-5"},
+    {id: "neon", label: "Neon", ref: "google/gemini-4-neon"},
+    {id: "carbon", label: "Carbon", ref: "google/gemini-4-carbon"},
+    {id: "astra", label: "Astra", ref: "openrouter/openai/gpt-6-astra"},
+    {id: "sol", label: "Sol", ref: "openrouter/openai/gpt-6.2-sol"},
   ];
   const LANDMARK_SELECTOR =
     'header, nav, main, aside, section, form, table, footer, dialog, [role="tablist"], [role="dialog"]';
@@ -2223,6 +2213,9 @@
       animationsFrozen: state.frozen,
       activeProto: state.activeProto,
       ...packet,
+      harness: state.harness,
+      model: state.pageModel,
+      effort: state.effort || (state.pageModel === "sonnet" ? "medium" : "high"),
     };
     state.emittedCount += 1;
     state.lastEvent = enriched;
@@ -3015,9 +3008,6 @@
     ".page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: #94a3b8; }",
     ".page-head-label { font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #67e8f9; }",
     ".page-models { display: inline-flex; align-items: center; gap: 3px; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 6px; padding: 2px; }",
-    "button.model-pill { appearance: none; border: 1px solid transparent; background: transparent; color: #94a3b8; font: inherit; font-size: 10px; line-height: 1.2; padding: 3px 7px; border-radius: 4px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease; }",
-    "button.model-pill:hover { color: #f8fafc; background: rgba(255, 255, 255, 0.06); }",
-    'button.model-pill[data-active="true"] { background: rgba(34, 211, 238, 0.18); color: #67e8f9; border-color: rgba(34, 211, 238, 0.42); font-weight: 600; }',
     ".page-turns { display: flex; flex-direction: column; gap: 8px; max-height: 28vh; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }",
     ".page-turn { flex: none; overflow-wrap: anywhere; }",
     ".page-turn-prompt { color: #f1f5f9; white-space: pre-wrap; }",
@@ -3476,14 +3466,9 @@
     els.pageChip.hidden = !label;
     els.pageChipLabel.textContent = label;
     els.pageSend.disabled = pageSendDisabled();
-    if (els.pageModelBtns) {
-      for (let i = 0; i < els.pageModelBtns.length; i += 1) {
-        const btn = els.pageModelBtns[i];
-        const active = btn.getAttribute("data-model-id") === state.pageModel;
-        btn.setAttribute("data-active", String(active));
-        btn.setAttribute("aria-pressed", String(active));
-      }
-    }
+    if (els.harnessSelect) els.harnessSelect.value = state.harness;
+    if (els.modelSelect) els.modelSelect.value = state.pageModel;
+    if (els.effortSelect) els.effortSelect.value = state.effort || (state.pageModel === "sonnet" ? "medium" : "high");
   }
 
   function openPageChat() {
@@ -3545,6 +3530,8 @@
       draft: els ? els.pageInput.value : "",
       sendDisabled: els ? pageSendDisabled() : true,
       model: activeModel.id,
+      harness: state.harness,
+      effort: state.effort || (state.pageModel === "sonnet" ? "medium" : "high"),
       modelRef: activeModel.ref,
       attached: attachedElements().map(buildElementPath),
       attachedLabel: attachedLabel(),
@@ -4919,24 +4906,22 @@
     pageModels.className = "page-models";
     pageModels.setAttribute("role", "group");
     pageModels.setAttribute("aria-label", "Page editor model");
-    const pageModelBtns = [];
-    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
-      const opt = PAGE_MODELS[i];
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "model-pill";
-      btn.textContent = opt.label;
-      btn.title = opt.hint;
-      btn.setAttribute("data-model-id", opt.id);
-      btn.setAttribute("data-active", String(opt.id === state.pageModel));
-      btn.setAttribute("aria-pressed", String(opt.id === state.pageModel));
-      btn.addEventListener("click", function () {
-        setPageModel(opt.id);
-        els.pageInput.focus({ preventScroll: true });
-      });
-      pageModels.appendChild(btn);
-      pageModelBtns.push(btn);
+    function modelControl(label, options, value, change) {
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", label);
+      select.title = label;
+      for (const [key, title] of options) {
+        const option = document.createElement("option");
+        option.value = key; option.textContent = title; select.appendChild(option);
+      }
+      select.value = value;
+      select.addEventListener("change", () => change(select.value));
+      pageModels.appendChild(select);
+      return select;
     }
+    const harnessSelect = modelControl("Harness", [["auto","Auto"],["claude","Claude"],["agy","Agy"],["codex","Codex"],["api","API"]], state.harness, value => { state.harness = value; });
+    const modelSelect = modelControl("Model", PAGE_MODELS.map(m => [m.id,m.label]), state.pageModel, setPageModel);
+    const effortSelect = modelControl("Effort", [["low","Low"],["medium","Med"],["high","High"],["xhigh","XHigh"],["max","Max"]], state.effort || (state.pageModel === "sonnet" ? "medium" : "high"), value => { state.effort = value; });
     pageHead.appendChild(pageHeadLabel);
     pageHead.appendChild(pageModels);
 
@@ -5001,7 +4986,9 @@
       pageChipRemove,
       pageInput,
       pageSend,
-      pageModelBtns,
+      modelSelect,
+      harnessSelect,
+      effortSelect,
     };
   }
 
@@ -5348,8 +5335,12 @@
       ) {
         state.config.liveEdit = previousLiveEdit;
       }
+      if (nextCfg && nextCfg.model !== undefined) state.pageModel = nextCfg.model;
+      if (nextCfg && nextCfg.harness !== undefined) state.harness = nextCfg.harness;
+      if (nextCfg && nextCfg.effort !== undefined) state.effort = nextCfg.effort;
       state.tokens = null;
       mountHud();
+      renderPageChat();
       renderLiveStatus();
       return controller.getState();
     },

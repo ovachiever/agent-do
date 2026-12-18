@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
+
 import argparse
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -23,6 +25,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent-design"))
 
 from glass_core import GlassAnchor, GlassModelRouter, TextPatchUnit, classify_target
+from glass_harness import DEFAULT_MODEL, normalize_model
 from types import SimpleNamespace
 
 from design_browser import DesignError
@@ -44,9 +47,6 @@ OVERLAY_JS_PATH = TOOL / "inspect-overlay.js"
 BINDING_NAME = "__agentDoCanvasEmit"
 DEFAULT_SESSION = "design-canvas"
 TEST_PATCHER_ENV = "AGENT_DO_CANVAS_TEST_PATCHER"
-# Provider keys hydrated from `agent-do creds` for live edits. OPENAI_API_KEY is
-# deliberately absent: it is never exported implicitly (see tests/test_creds.py).
-LIVE_EDIT_CRED_KEYS = ("ANTHROPIC_API_KEY", "GOOGLE_API_KEY", "OPENROUTER_API_KEY")
 SOURCE_EXTENSIONS = (
     ".tsx",
     ".ts",
@@ -157,14 +157,6 @@ PAGE_EDIT_SCHEMA: dict[str, Any] = {
     "required": ["edits", "create_files", "summary"],
     "additionalProperties": False,
 }
-PAGE_MODEL_OVERRIDES = frozenset(
-    {
-        "anthropic/claude-opus-5-5",
-        "google/gemini-4-neon",
-        "openrouter/openai/gpt-6.2-sol",
-        "anthropic/claude-sonnet-5-5",
-    }
-)
 MAX_PAGE_PLAN_ATTEMPTS = 2
 PAGE_EDIT_SYSTEM_PROMPT = (
     "You are a senior front-end engineer and visual art director wired to a live design "
@@ -683,15 +675,17 @@ class LiveEditSession:
     browser_eval: Callable[[str], Any] | None = None
     browser_screenshot: Callable[[], dict[str, Any] | None] | None = None
     emit: Callable[[str, bool], None] | None = None
-    creds_hydrated: bool = False
     last_model_used: str | None = None
     target: Any = None
+    harness: str = "auto"
+    model: str = DEFAULT_MODEL
+    effort: str | None = None
 
     @cached_property
     def glass(self):
         from glass_session import GlassSession
         target = self.target or classify_target(self.project_root.as_uri())
-        result = GlassSession(target, SimpleNamespace(design=Path(self.design_path) if self.design_path else None, project_root=self.project_root))
+        result = GlassSession(target, SimpleNamespace(design=Path(self.design_path) if self.design_path else None, project_root=self.project_root, harness=self.harness, model=self.model, effort=self.effort))
         if self.history_path is not None:
             from glass_core import MarginaliaStore, TransactionJournal
             result.store = MarginaliaStore(self.history_path)
@@ -1162,58 +1156,13 @@ def resolve_page_source_files(
     return found
 
 
-def hydrate_live_edit_credentials(
-    runner: Callable[[str], subprocess.CompletedProcess[str]] | None = None,
-) -> list[str]:
-    """Fill missing ANTHROPIC/GOOGLE/OPENROUTER keys from `agent-do creds`; never OPENAI."""
-
-    def _default_runner(key: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [str(ROOT / "agent-do"), "creds", "get", key, "--reveal"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-
-    run = runner or _default_runner
-    hydrated: list[str] = []
-    for key in LIVE_EDIT_CRED_KEYS:
-        if (os.environ.get(key) or "").strip():
-            continue
-        try:
-            completed = run(key)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        value = (completed.stdout or "").strip() if completed.returncode == 0 else ""
-        if value and "\n" not in value:
-            os.environ[key] = value
-            hydrated.append(key)
-    return hydrated
-
-
 def _llm_patcher(session: LiveEditSession) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _patch(request: dict[str, Any]) -> dict[str, Any]:
-        if not session.creds_hydrated:
-            hydrate_live_edit_credentials()
-            session.creds_hydrated = True
-        lib_dir = str(ROOT / "lib")
-        if lib_dir not in sys.path:
-            sys.path.insert(0, lib_dir)
-        import ai_router  # noqa: PLC0415 - lazy: only live edits need providers
-
-        role = str(request.get("role") or "code")
-        kwargs: dict[str, Any] = {"json_schema": request["schema"]}
-        if request.get("images"):
-            kwargs["images"] = request["images"]
-        if request.get("model_override"):
-            kwargs["model_override"] = request["model_override"]
-        response = ai_router.llm_call(role, request["messages"], **kwargs)
-        session.last_model_used = f"{response.provider}/{response.model}"
-        parsed = ai_router._extract_json(response.text)
-        if parsed is None:
-            raise LiveEditError(f"{role} model returned no JSON edit plan")
-        return parsed
+        router = session.glass.model_router(request.get("payload"))
+        router.context_dirs = tuple(dict.fromkeys([*router.context_dirs, session.cwd.resolve()]))
+        result = router._call(request["messages"], request["schema"], request.get("images"), None)
+        session.last_model_used = (router.last_backend or {}).get("model", router.model)
+        return result
 
     return _patch
 
@@ -2524,11 +2473,6 @@ def plan_page_writes(
     return [(path, data, 0o644) for path, data in created.items()] + updated
 
 
-def _validated_page_model_override(payload: dict[str, Any]) -> str | None:
-    raw = str(payload.get("model") or "").strip()
-    return raw if raw in PAGE_MODEL_OVERRIDES else None
-
-
 def _is_repairable_page_plan_error(exc: LiveEditError) -> bool:
     if isinstance(exc, UnresolvedCssClassesError):
         return True
@@ -2567,7 +2511,7 @@ def _capture_hud_free_viewport(session: LiveEditSession) -> list[Any]:
     except Exception:  # noqa: BLE001 - screenshot eyes are best effort
         return []
     if isinstance(image, dict) and image.get("base64"):
-        return [image]
+        return [b64decode(image["base64"].split(",")[-1], validate=True)]
     return []
 
 
@@ -2609,7 +2553,6 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
             line_hints.setdefault(located[0], located[1])
 
     images = _capture_hud_free_viewport(session)
-    model_override = _validated_page_model_override(payload)
     messages = build_page_edit_messages(payload, files, session.tokens, session.page_history)
     _append_native_context(messages, session)
     patcher = session.patcher or _llm_patcher(session)
@@ -2632,8 +2575,6 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
         }
         if images:
             req["images"] = images
-        if model_override:
-            req["model_override"] = model_override
         try:
             candidate_plan = patcher(req)
         except AssertionError:
@@ -2749,8 +2690,7 @@ def _ask_glass(payload, session):
         if thread is None:
             raise LiveEditError("Unknown or resolved thread")
         anchor, history = GlassAnchor(**thread["anchor"]), thread["turns"]
-    choice = payload.get("model_choice") or payload.get("pageModel") or "opus"
-    router = GlassModelRouter("opus" if choice == "auto" else choice)
+    router = session.glass.model_router(payload)
     response = router.ask_socratic(question, target=session.glass.target, anchor=anchor,
         context={"selection": payload, "sources": session.glass.source_context(anchor)}, history=history, images=images)
     extra = {"citations": response["citations"], "suggested_edit": response["suggested_edit"], "model": router.model}
@@ -2838,16 +2778,8 @@ def _native_packet(
     packet["captureMode"] = event.get("capture_mode", "click")
     packet["landmarks"] = hierarchy.get("elements", [])
     packet["viewport"] = hierarchy.get("content_bounds", {})
-    choices = {
-        "opus": "anthropic/claude-opus-5-5",
-        "neon": "google/gemini-4-neon",
-        "sonnet": "anthropic/claude-sonnet-5-5",
-    }
-    choice = event.get("model_choice")
-    if choice is not None:
-        if choice not in choices:
-            raise LiveEditError("Unknown native model choice")
-        packet["model"] = choices[choice]
+    if event.get("model_choice") is not None:
+        packet["model"] = normalize_model(event["model_choice"])
     elements = hierarchy.get("elements", [])
     if event.get("kind") == "annotation":
         if event.get("capture_mode") == "marquee":
@@ -2917,6 +2849,8 @@ def _native_packet(
 
 
 def run_native_canvas(args: argparse.Namespace) -> int:
+    # Reject incompatible controls before any native discovery or HUD launch.
+    GlassModelRouter(getattr(args, "model", DEFAULT_MODEL), harness=getattr(args, "harness", "auto"), effort=getattr(args, "effort", None))
     app, ios = getattr(args, "app", None), getattr(args, "ios", False)
     if app and ios:
         raise DesignError("Choose --ios or --app")
@@ -2947,6 +2881,9 @@ def run_native_canvas(args: argparse.Namespace) -> int:
             design_path=ctx["design_path"],
             history_path=history,
             target=glass_target,
+            harness=getattr(args, "harness", "auto"),
+            model=getattr(args, "model", DEFAULT_MODEL),
+            effort=getattr(args, "effort", None),
             native_hud=hud,
             native_target=target,
             native_screenshot_path=sink.parent / "canvas-native.png",
@@ -2959,6 +2896,7 @@ def run_native_canvas(args: argparse.Namespace) -> int:
                 line, file=sys.stderr if as_json or error else sys.stdout, flush=True
             ),
         )
+        hud.send({"type": "model_controls", "harness": session.glass.router.harness, "model": session.glass.router.model, "effort": session.glass.router.effort, "effort_explicit": session.effort is not None})
         load_session_history(session)
         _sync_change_history_hud(session)
         _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
@@ -3063,6 +3001,9 @@ def run_canvas(args: argparse.Namespace) -> int:
         "repoRoot": str(project_root),
         "showProtoBar": bool(design_ctx["proto_routes"]),
         "liveEdit": live_edit,
+        "harness": getattr(args, "harness", "auto"),
+        "model": GlassModelRouter(getattr(args, "model", DEFAULT_MODEL), harness=getattr(args, "harness", "auto"), effort=getattr(args, "effort", None)).model,
+        "effort": getattr(args, "effort", None),
     }
     configured_script = build_configured_overlay_script(overlay_config)
 
@@ -3206,6 +3147,9 @@ def run_canvas(args: argparse.Namespace) -> int:
             design_path=design_ctx["design_path"],
             history_path=history_path,
             target=classify_target(url),
+            harness=getattr(args, "harness", "auto"),
+            model=getattr(args, "model", DEFAULT_MODEL),
+            effort=getattr(args, "effort", None),
             patcher=_env_test_patcher(test_patcher) if test_patcher else None,
             browser_eval=_browser_eval,
             browser_screenshot=_browser_screenshot,

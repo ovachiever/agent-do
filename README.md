@@ -44,7 +44,7 @@ agent-do manna serve --open
 
 # Live-editing frontend design system (Cmd+K Ask Page + element HUD) and 3-viewport UI audit
 agent-do design init --explore 3
-agent-do glass http://localhost:3000 --watch
+agent-do glass http://localhost:3000 --watch --harness auto --model opus --effort high
 agent-do design audit http://localhost:3000 --json
 
 # Offline anti-slop prose linter (PDF/Office/Markdown, whole-manuscript --pool) & repo hygiene
@@ -109,7 +109,7 @@ agent-do design audit http://localhost:3000 --json
 
 - **`design init`:** Compiles and lints CSS Color 4 OKLCH palettes, WCAG contrast ratios, fluid typography, and DTCG `{token.path}` references into `.design/tokens.css` and Tailwind v4 `@theme` blocks. During exploration (`--explore 3`), it inspects monorepo manifests and route topology to deal orthogonal directions from 50 human material archetypes paired with 21 layout macrostructures; `--lock` promotes the winner and prunes unselected prototype routes cleanly.
 - **`design asset`:** Produces editable `<svg>` vector groups bound to `var(--color-*)` and `var(--font-*)` tokens, pixel-registered RGBA foreground/midground/background depth plates (verifying `>= 99.9%` opaque Layer-0 background inpainting for zero-JS CSS scroll/pointer parallax), and `>= 1600px` Wikimedia Commons CC0/CC-BY photography with generated attribution components.
-- **`glass`:** Opens a Shadow-DOM Web HUD, native app overlay, PDFKit binder, or workbook studio. `inspect` shows landmarks and history; `ask` starts a non-mutating Challenge thread; `apply` verifies an explicit edit; `undo` reverts a selected transaction while preserving independent changes. Web source maps and native AX inspection connect selections to source. PDF edits reflow backing Markdown/HTML with a prose gate or use vector operations. Workbook edits recalculate formulas and refuse integrity failures. Threads and changes persist across CLI and HUD sessions. Conflicting undo requests name the later transactions and leave files untouched.
+- **`glass`:** Opens a Shadow-DOM Web HUD, native app overlay, PDFKit binder, or workbook studio. `inspect` shows landmarks and history; `ask` starts a non-mutating Challenge thread; `apply` verifies an explicit edit; `undo` reverts a selected transaction while preserving independent changes. Web source maps and native AX inspection connect selections to source. PDF edits reflow backing Markdown/HTML with a prose gate or use vector operations. Workbook edits recalculate formulas and refuse integrity failures. Threads and changes persist across CLI and HUD sessions. Conflicting undo requests name the later transactions and leave files untouched. Harness, model and effort selectors cover all four surfaces; PDF edits support source-manifest reflow and lossless orphan-region surgery.
 
 ```bash
 agent-do glass --ios --metro

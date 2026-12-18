@@ -22,6 +22,7 @@ sys.path.insert(0, str(TOOL.parents[1] / "lib"))
 import ai_router
 import design
 import glass
+import glass_core
 sys.path.insert(0, str(ROOT / "tools/agent-design/test"))
 import glass_web_app as canvas
 import design_audit as audit
@@ -55,8 +56,9 @@ class NativeIntegrationTests(unittest.TestCase):
         self.output = self.stack.enter_context(redirect_stdout(io.StringIO()))
         self.stack.enter_context(redirect_stderr(io.StringIO()))
         self.stack.enter_context(
-            patch.object(canvas, "hydrate_live_edit_credentials", return_value=[])
+            patch.object(glass_core, "hydrate_credentials", return_value=[])
         )
+        self.stack.enter_context(patch.object(glass_core, "select_harness", return_value="api"))
         self.write(
             "DESIGN.md",
             '---\ncolors:\n  primary: "#223344"\nspacing:\n  sm: 8\n---\n# Native contract\n',
@@ -280,6 +282,9 @@ class NativeIntegrationTests(unittest.TestCase):
             ("opus", "anthropic/claude-opus-5-5"),
             ("neon", "google/gemini-4-neon"),
             ("sonnet", "anthropic/claude-sonnet-5-5"),
+            ("carbon", "google/gemini-4-carbon"),
+            ("astra", "openrouter/openai/gpt-6-astra"),
+            ("sol", "openrouter/openai/gpt-6.2-sol"),
         ):
             self.plans = [
                 {
@@ -307,7 +312,7 @@ class NativeIntegrationTests(unittest.TestCase):
             self.assertEqual(glass.main(["open", "--app", "99", "--json"]), 0)
             self.assertIn("Before", first.read_text())
             self.assertIn("Before", second.read_text())
-            self.assertEqual(self.requests[-1]["role"], "page_edit")
+            self.assertEqual(self.requests[-1]["role"], "code")
             self.assertEqual(self.requests[-1]["model_override"], model)
             self.assertEqual(self.requests[-1]["images"], [self.png])
             self.assertIn('"landmarks"', self.requests[-1]["messages"][-1]["content"])

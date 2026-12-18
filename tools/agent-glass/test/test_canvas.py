@@ -2098,22 +2098,27 @@ primitives:
                 const rscCleaned = api.cleanSourcePath(
                   'about://React/Server/webpack-internal:///(rsc)/./app/login/page.tsx'
                 );
-                return { initial, neonState, pkt, afterReply, autoPkt, rscFrame, rscCleaned };
+                api.updateConfig({harness:'codex', model:'astra', effort:'max'});
+                const configured = await api.submitPagePrompt('verify controls');
+                return { initial, neonState, pkt, afterReply, autoPkt, configured, rscFrame, rscCleaned };
             })()"""
         )
-        self.assertEqual((res["initial"]["model"], res["initial"]["modelRef"]), ("auto", None))
+        self.assertEqual((res["initial"]["model"], res["initial"]["modelRef"]), ("opus", "anthropic/claude-opus-5-5"))
         self.assertEqual(
             (res["neonState"]["model"], res["neonState"]["modelRef"]),
             ("neon", "google/gemini-4-neon"),
         )
-        self.assertEqual(res["pkt"].get("model"), "google/gemini-4-neon")
+        self.assertEqual(res["pkt"].get("model"), "neon")
         self.assertEqual(res["pkt"].get("pageModel"), "neon")
         self.assertEqual(
             res["afterReply"]["history"][-1]["reply"],
             "Updated palette and keyframes (2 files \u00b7 Neon)",
         )
-        self.assertNotIn("model", res["autoPkt"])
-        self.assertEqual(res["autoPkt"].get("pageModel"), "auto")
+        self.assertEqual(res["autoPkt"]["model"], "opus")
+        self.assertEqual(res["autoPkt"]["harness"], "auto")
+        self.assertEqual(res["autoPkt"]["effort"], "high")
+        self.assertEqual(res["autoPkt"].get("pageModel"), "opus")
+        self.assertEqual((res["configured"]["harness"], res["configured"]["model"], res["configured"]["effort"]), ("codex", "astra", "max"))
         self.assertIsNotNone(res["rscFrame"])
         self.assertEqual(res["rscCleaned"], "app/login/page.tsx")
 

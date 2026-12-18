@@ -1687,6 +1687,12 @@ class ExcelGlassServer:
         return {
             "name": self.path.name,
             "date1904": model.date1904,
+            "model_controls": {
+                "harness": self.glass.router._requested_harness,
+                "model": self.glass.router.model,
+                "effort": self.glass.router.effort,
+                "effort_explicit": self.glass.router._requested_effort is not None,
+            },
             "sheets": [
                 {
                     "name": name,
@@ -1760,10 +1766,8 @@ class ExcelGlassServer:
         return context
 
     def ask(self, body):
-        from glass_core import GlassModelRouter
-
         select = excel_select(body, self.path)
-        self.glass.router = GlassModelRouter(body.get("model_choice", "opus"))
+        self.glass.router = self.glass.model_router(body)
         if self.ask_handler is not None:
             context = self._context(body)
             response = self.ask_handler(
@@ -1783,9 +1787,7 @@ class ExcelGlassServer:
         return {"id": result["thread"]["thread_id"], **result}
 
     def apply(self, body):
-        from glass_core import GlassModelRouter
-
-        self.glass.router = GlassModelRouter(body.get("model_choice", "opus"))
+        self.glass.router = self.glass.model_router(body)
         if self.glass.option("passive", False):
             raise ValueError("Passive mode does not permit edits")
         ops, summary = body.get("ops"), body.get("summary", "Edited cells")

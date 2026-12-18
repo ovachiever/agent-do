@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 sys.path.insert(0, str(ROOT / "lib"))
 
 import glass as design  # noqa: E402
+import glass_core
 import glass_web_app as dc  # noqa: E402
 
 HERO_TSX = """import React from "react";
@@ -380,14 +381,17 @@ class LiveEditTests(unittest.TestCase):
         try:
             rec = RecordingSession(self.project)
             rec.session.patcher = None
-            rec.session.creds_hydrated = True
+            rec.session.harness = "api"
+            hydration = patch.object(glass_core, "hydrate_credentials", return_value=[])
+            hydration.start()
+            self.addCleanup(hydration.stop)
             result = dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
         finally:
             ai_router.llm_call = original
         self.assertEqual(result["ok"], True, result)
         self.assertEqual(captured["role"], "code")
         self.assertIs(captured["json_schema"], dc.LIVE_EDIT_SCHEMA)
-        self.assertNotIn("timeout_seconds", captured, "code role timeout must come from models.yaml")
+        self.assertEqual(captured["timeout_seconds"], 180)
         self.assertIn('className="gap-6 flex"', self.project.hero.read_text(encoding="utf-8"))
 
     def test_creds_hydration_skips_present_keys_and_never_openai(self) -> None:
@@ -403,7 +407,7 @@ class LiveEditTests(unittest.TestCase):
             for k in keys:
                 os.environ.pop(k, None)
             os.environ["GOOGLE_API_KEY"] = "already-set"
-            hydrated = dc.hydrate_live_edit_credentials(runner)
+            hydrated = glass_core.hydrate_credentials(runner)
             self.assertEqual(asked, ["ANTHROPIC_API_KEY", "OPENROUTER_API_KEY"])
             self.assertEqual(hydrated, asked)
             self.assertEqual(os.environ["GOOGLE_API_KEY"], "already-set")
@@ -759,14 +763,17 @@ class PageEditTests(unittest.TestCase):
         try:
             rec = RecordingSession(self.project)
             rec.session.patcher = None
-            rec.session.creds_hydrated = True
+            rec.session.harness = "api"
+            hydration = patch.object(glass_core, "hydrate_credentials", return_value=[])
+            hydration.start()
+            self.addCleanup(hydration.stop)
             result = dc.apply_live_canvas_event(page_prompt("go"), rec.session)
         finally:
             ai_router.llm_call = original
         self.assertTrue(result["ok"], result)
-        self.assertEqual(captured["role"], "page_edit")
+        self.assertEqual(captured["role"], "code")
         self.assertIs(captured["json_schema"], dc.PAGE_EDIT_SCHEMA)
-        self.assertNotIn("timeout_seconds", captured, "page_edit role timeout must come from models.yaml")
+        self.assertEqual(captured["timeout_seconds"], 180)
         self.assertEqual(result.get("model"), "anthropic/test")
 
     def test_page_prompt_passes_live_viewport_screenshot_and_hud_model_override(self) -> None:
@@ -788,13 +795,16 @@ class PageEditTests(unittest.TestCase):
         try:
             rec = RecordingSession(self.project)
             rec.session.patcher = None
-            rec.session.creds_hydrated = True
+            rec.session.harness = "api"
+            hydration = patch.object(glass_core, "hydrate_credentials", return_value=[])
+            hydration.start()
+            self.addCleanup(hydration.stop)
             rec.session.browser_screenshot = lambda: {"mime_type": "image/png", "base64": "iVBORw0KGgo="}
             result = dc.apply_live_canvas_event(
                 page_prompt("rebalance columns", model="google/gemini-4-neon"),
                 rec.session,
             )
-            # Untrusted model strings from DOM payloads are ignored rather than forwarded.
+            # Invalid model strings fail before any provider call.
             dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
             dc.apply_live_canvas_event(
                 page_prompt("rebalance columns", model="evil/untrusted-model"),
@@ -804,10 +814,10 @@ class PageEditTests(unittest.TestCase):
             ai_router.llm_call = original
         self.assertTrue(result["ok"], result)
         self.assertEqual(result.get("model"), "google/gemini-4-neon")
-        self.assertEqual(calls[0]["role"], "page_edit")
+        self.assertEqual(calls[0]["role"], "code")
         self.assertEqual(calls[0]["model_override"], "google/gemini-4-neon")
-        self.assertEqual(calls[0]["images"], [{"mime_type": "image/png", "base64": "iVBORw0KGgo="}])
-        self.assertNotIn("model_override", calls[1])
+        self.assertEqual(calls[0]["images"], [b"\x89PNG\r\n\x1a\n"])
+        self.assertEqual(len(calls), 1)
         self.assertEqual(rec.hud_calls("onLiveApplied")[0].get("model"), "google/gemini-4-neon")
 
     def test_react19_flight_rsc_chained_source_locations_resolve_cleanly(self) -> None:

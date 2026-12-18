@@ -20,13 +20,13 @@ agent-do glass undo model.xlsx --list
 agent-do glass undo model.xlsx TRANSACTION_ID
 ```
 
-The five verbs are `open`, `inspect`, `ask`, `apply`, and `undo`. A bare target, `--ios`, or `--app` selects `open`. Ask and Apply accept `--model opus|neon|sonnet`. Native commands accept the question or instruction before `--ios` / `--app`. Select accepts PDF pages and rectangles (`p14:40,80,240,100`), quoted PDF lines (`p14:'Revenue'`), workbook ranges (`'Burn Plan'!B4:F19`), source locations (`src/App.tsx:42`), or DOM/AX selectors.
+The five verbs are `open`, `inspect`, `ask`, `apply`, and `undo`. A bare target, `--ios`, or `--app` selects `open`. Open, Ask and Apply accept `--harness auto|claude|agy|codex|api`, `--model opus|sonnet|neon|carbon|astra|sol`, and `--effort low|medium|high|xhigh|max`. Auto prefers the model’s installed OAuth CLI; API uses protected credentials. An explicit harness rejects incompatible models; omitting the model selects that harness’s flagship. Omitted effort uses the model default (Sonnet medium, otherwise high). All four interactive surfaces expose the same controls. Native commands accept the question or instruction before `--ios` / `--app`. Select accepts PDF pages and rectangles (`p14:40,80,240,100`), quoted PDF lines (`p14:'Revenue'`), workbook ranges (`'Burn Plan'!B4:F19`), source locations (`src/App.tsx:42`), or DOM/AX selectors.
 
 Web `--watch` processes interactive events; `--passive` permits questions while blocking edits. Native and PDF windows run until closed. Workbook open prints a loopback URL and serves until interrupted, without opening Excel or a browser. Local files are required for PDF and workbook operations.
 
 ## Verification and persistence
 
-PDF questions include the selected Retina page/crop and full binder text. Backing-source edits pass the prose gate and rebuild the binder through Print CSS. Orphan PDF operations use PDFKit vector output. Cover-and-redraw text replacement is not security redaction.
+PDF questions include the selected Retina page/crop and full binder text. Only the focused page and its immediate neighbors carry detailed line coordinates. Page edits include mapped source files and active stylesheets; whole-document edits include all sources. Backing-source edits pass the prose gate and reflow `.glass-sources.json` binders through Print CSS. Orphan PDF operations preserve vector content through the lossless PDF writer and support `fit_mode` (`auto`, `single_line`, `wrap`). Explicit region fitting on OCR artwork backed only by raw Markdown notes uses visual region surgery to preserve custom graphics. Cover-and-redraw text replacement is not security redaction.
 
 Workbook questions include a rendered selection and cross-sheet formula context. Cell mutations recalculate and verify the serialized workbook before publishing. Cell-level Undo restores original rich text and formatting. Structural changes use artifact snapshots and refuse conflicting later changes.
 
@@ -38,7 +38,7 @@ Keys are loaded through the protected credential path only when a model call is 
 
 ## Ownership
 
-`glass.py` owns CLI parsing; `glass_session.py` connects domain adapters, threads and transactions. `glass_core.py` owns target/anchor parsing, model routing and the journal. `glass_pdf.py` / `pdf_glass.swift` own PDF operations; `glass_excel.py` / `excel_glass_ui.html` own workbook operations; `glass_web_app.py` / `inspect-overlay.js` own Web and native editing. `app_glass.swift` is the single native AX/window inspector and HUD source, shared with Design audit through `agent-design/design_native_bridge.py`.
+`glass.py` owns CLI parsing; `glass_session.py` connects domain adapters, threads and transactions. `glass_core.py` owns target/anchor parsing, model routing and the journal; `glass_harness.py` owns OAuth transports and their read-only context directories. `glass_pdf.py` / `pdf_glass.swift` own PDF operations; `glass_excel.py` / `excel_glass_ui.html` own workbook operations; `glass_web_app.py` / `inspect-overlay.js` own Web and native editing. `app_glass.swift` is the single native AX/window inspector and HUD source, shared with Design audit through `agent-design/design_native_bridge.py`.
 
 [agent-do design](../agent-design/README.md) owns `init`, `asset`, and `audit`: generate the specification and assets, edit through Glass, then audit the result.
 

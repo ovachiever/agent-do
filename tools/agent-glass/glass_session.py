@@ -7,6 +7,7 @@ from dataclasses import asdict
 import json
 import hashlib
 import copy
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import subprocess
@@ -26,6 +27,7 @@ from glass_core import (
     parse_anchor_spec,
     extract_citations,
 )
+from glass_harness import DEFAULT_MODEL
 import glass_excel as excel
 import glass_pdf as pdf
 
@@ -69,6 +71,10 @@ EDIT_ITEM_SCHEMAS = {
             "page": {"type": ["integer", "null"]},
             "quote": {"type": ["string", "null"]},
             "text": {"type": ["string", "null"]},
+            "fit_mode": {
+                "type": ["string", "null"],
+                "enum": ["auto", "single_line", "wrap", None],
+            },
             "font_size": {"type": ["number", "null"]},
             "font_family": {"type": ["string", "null"]},
             "bold": {"type": ["boolean", "null"]},
@@ -213,10 +219,27 @@ class GlassSession:
             cell_applier=apply_cells,
             rebuild_callback=self._rebuild_pdf if target.kind == "pdf" else None,
         )
-        self.router = router or GlassModelRouter(self.option("model", "opus"))
+        self.router = router or self.model_router()
 
     def option(self, name, default=None):
         return getattr(self.options, name, default)
+
+    def model_router(self, event=None):
+        event = event or {}
+        roots = [self.path.resolve().parent] if self.path else [self.project_root()]
+        source = self.option("source")
+        if source:
+            source = Path(source).resolve()
+            roots.append(source if source.is_dir() else source.parent)
+        return GlassModelRouter(
+            event.get("model")
+            or event.get("model_choice")
+            or event.get("pageModel")
+            or self.option("model", DEFAULT_MODEL),
+            harness=event.get("harness", self.option("harness", "auto")),
+            effort=event.get("effort", self.option("effort")),
+            context_dirs=list(dict.fromkeys(roots)),
+        )
 
     def history(self):
         return {
@@ -255,7 +278,7 @@ class GlassSession:
         client.request({"action": "navigate", "url": self.target.raw_target})
         return client
 
-    def context(self, anchor, question="", *, images=False):
+    def context(self, anchor, question="", *, images=False, editing=False):
         kind, loc = self.target.kind, anchor.locator
         pictures = []
         if kind == "pdf":
@@ -264,15 +287,67 @@ class GlassSession:
             index.page(page)
             context = {
                 "toc": index.toc,
-                "pages": [asdict(p) for p in index.pages],
+                "pages": [],
                 "artifact_sha256": index.sha256,
             }
             sources = pdf.discover_pdf_sources(
                 self.path, self.option("source"), index=index
             )
-            context["sources"] = {
-                str(p): p.read_text() for p in sources.paths + sources.stylesheets
+            context["page_source_map"] = {
+                str(n): str(p) for n, p in sources.page_sources.items()
             }
+            for row in index.pages:
+                entry = {
+                    "page": row.page,
+                    "headings": row.headings,
+                    "word_count": row.word_count,
+                    "stub": row.stub,
+                    "text": row.text,
+                    "source_path": str(sources.page_sources[row.page])
+                    if row.page in sources.page_sources
+                    else None,
+                }
+                if abs(row.page - page) <= 1:
+                    entry.update(asdict(row))
+                context["pages"].append(entry)
+            paths = sources.paths
+            if editing and "page" in loc:
+                mapped = sources.page_sources.get(page)
+                paths = [mapped] if mapped else []
+            visual_surgery = (
+                editing
+                and loc.get("rect_pt")
+                and sources.paths
+                and not sources.stylesheets
+                and all(p.suffix.lower() == ".md" for p in sources.paths)
+                and (
+                    not index.page(page).lines
+                    or any(line.get("ocr") for line in index.page(page).lines)
+                )
+                and re.search(
+                    r"\b(fit|wrap|single[ -]line|one line|font|typography|layout|resize|spacing)\b",
+                    question,
+                    re.I,
+                )
+            )
+            context["sources"] = (
+                {
+                    str(p): p.read_text()
+                    for p in dict.fromkeys(paths + sources.stylesheets)
+                }
+                if not visual_surgery and (paths or not editing)
+                else {}
+            )
+            if visual_surgery:
+                context["edit_route"] = "visual_region_surgery"
+            self.router.context_dirs = tuple(
+                dict.fromkeys(
+                    [
+                        *getattr(self.router, "context_dirs", ()),
+                        *(p.parent for p in sources.paths + sources.stylesheets),
+                    ]
+                )
+            )
             context["orphan_pages"] = sorted(
                 set(range(1, index.page_count + 1)) - set(sources.page_sources)
             )
@@ -484,14 +559,17 @@ class GlassSession:
         return plan
 
     def apply(self, instruction, select=None, *, from_thread=None, anchor=None):
-        anchor = anchor or self.anchor(select)
+        if anchor is None:
+            anchor = self.anchor(select)
+            if self.target.kind == "pdf" and not select:
+                anchor.locator.pop("page", None)
         if from_thread:
             anchor, instruction = self.store.build_edit_instruction_from_thread(
                 from_thread, instruction
             )
         if not instruction.strip():
             raise GlassError("An edit instruction or --from-thread is required")
-        context, pictures = self.context(anchor, instruction, images=True)
+        context, pictures = self.context(anchor, instruction, images=True, editing=True)
         kind = self.target.kind
         schema_key = (
             "excel"
@@ -504,11 +582,12 @@ class GlassSession:
         )
         grammar = {
             "excel": "edits contains workbook operations: {op:'set_cell',sheet,cell,value,formula}, set_range, insert_rows, delete_rows, rename_sheet. Use exact supplied sheet names.",
-            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages use PDFKit operations {type:'replace_rect_text',page,quote,text,font_size:14}, add_highlight, add_callout, delete_pages or reorder_pages. Never mix source and PDFKit operations.",
+            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages use PDFKit operations {type:'replace_rect_text',page,quote,text,font_size:14}, add_highlight, add_callout, delete_pages or reorder_pages. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
         }.get(
             kind,
             "edits contains {file,search,replace} with exact unique source text. Only supplied editable source files may change. Include matching CSS definitions for new custom classes.",
         )
+        context["selection"] = anchor.locator
         plan = self._plan(
             instruction, context, pictures, grammar, schema_key=schema_key
         )
@@ -518,6 +597,12 @@ class GlassSession:
                 != context["artifact_sha256"]
             ):
                 raise GlassConflictError("Target changed while the edit was planned")
+        if schema_key == "pdf_source" and any(
+            str(Path(edit.get("path", "")).resolve()) not in context["sources"]
+            for edit in plan.get("edits", [])
+            if isinstance(edit, dict)
+        ):
+            raise GlassError("PDF edit names a source outside the selected context")
         if any(
             Path(p).read_text() != text
             for p, text in context.get("sources", {}).items()
@@ -728,6 +813,12 @@ def open_document(session, args):
         str(session.path),
         "--page",
         str(args.page),
+        "--harness",
+        session.router.harness,
+        "--model",
+        session.router.model,
+        "--effort",
+        session.router.effort,
     ]
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
@@ -790,11 +881,9 @@ def open_document(session, args):
                     anchor.locator.update(
                         {k: event[k] for k in ("rect_pt", "quote") if k in event}
                     )
-                    session.router = GlassModelRouter(
-                        {"Opus 5.5": "opus", "Neon": "neon", "Sonnet": "sonnet"}.get(
-                            event.get("model"), "opus"
-                        )
-                    )
+                    if kind == "doc_prompt" and "page" not in event:
+                        anchor.locator.pop("page", None)
+                    session.router = session.model_router(event)
                     if kind in {"ask_selection", "doc_prompt"}:
                         session.ask(
                             event.get("prompt", ""),

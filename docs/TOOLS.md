@@ -2175,13 +2175,15 @@ Concurrency: `mixed`
 - inspect DOM/AX landmarks, PDF headings and workbook formula precedents with persistent threads and transaction history
 - ask multimodal questions without mutating the target; promote a discussion into an explicit edit
 - apply verified source edits, PDF vector operations or integrity-gated workbook mutations and selectively undo independent transactions
+- route models through read-only OAuth harnesses or explicit API access with harness/model/effort controls
+- reflow .glass-sources.json binders and perform lossless orphan PDF region surgery
 
 **Commands**
 
-- `open`: open [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]] [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design PATH] [--watch] [--apply|--passive] [--json]
+- `open`: open [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]] [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design PATH] [--watch] [--apply|--passive] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
 - `inspect`: inspect [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--select ANCHOR] [--json]
-- `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--model opus|neon|sonnet] [--json]
-- `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--model opus|neon|sonnet] [--json]
+- `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
+- `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
 - `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>] [--list] [--json]
 
 **Examples**

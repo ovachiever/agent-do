@@ -717,11 +717,14 @@ class ServerTests(FixtureCase):
                     "sheet": "Assumptions",
                     "range": "B4",
                     "question": "Why?",
-                    "model_choice": "neon",
+                    "model": "carbon",
+                    "harness": "agy",
+                    "effort": "low",
                 },
             )
             self.assertEqual(status, 200)
-            self.assertEqual(observed[0][2], "neon")
+            self.assertEqual(observed[0][2], "carbon")
+            self.assertEqual((server.glass.router.harness, server.glass.router.effort), ("agy", "low"))
             self.assertEqual(answer["suggested_edit"], "Set price to 200")
             status, _ = self.request(
                 server, "/api/ask", {"question": "Compare sheets", "scope": "workbook"}
@@ -729,9 +732,10 @@ class ServerTests(FixtureCase):
             self.assertEqual(status, 200)
             self.assertEqual(len(observed[-1][1]["workbook"]), 3)
             status, applied = self.request(
-                server, "/api/apply", {"instruction": "Set price to 200"}
+                server, "/api/apply", {"instruction": "Set price to 200", "harness": "codex", "model": "astra", "effort": "max"}
             )
             self.assertEqual(status, 200)
+            self.assertEqual((server.glass.router.harness, server.glass.router.model, server.glass.router.effort), ("codex", "astra", "xhigh"))
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
             status, undone = self.request(
                 server, "/api/undo", {"transaction_id": applied["transaction_id"]}
