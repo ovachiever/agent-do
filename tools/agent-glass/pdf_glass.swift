@@ -20,10 +20,105 @@ func emit(_ value: [String: Any]) {
 func require(_ condition: Bool, _ message: String) throws {
   if !condition { throw Failure(message) }
 }
+let editorialMarker = "Glass editorial replacement:"
+func editorialRecords(_ page: PDFPage) -> [[String: Any]] {
+  page.annotations.compactMap { annotation in
+    guard annotation.userName == "Glass editorial replacement", let content = annotation.contents,
+      let data = content.data(using: .utf8)
+    else { return nil }
+    return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+  }
+}
+func addEditorialRecord(_ record: [String: Any], to page: PDFPage) throws {
+  let r = try parsedRect(record, page: page)
+  let annotation = PDFAnnotation(bounds: pdfRect(r, page), forType: .text, withProperties: nil)
+  annotation.userName = "Glass editorial replacement"
+  annotation.contents = String(
+    data: try JSONSerialization.data(withJSONObject: record), encoding: .utf8)
+  annotation.shouldDisplay = false
+  annotation.shouldPrint = false
+  page.addAnnotation(annotation)
+}
 func openPDF(_ path: String) throws -> PDFDocument {
   guard let doc = PDFDocument(url: URL(fileURLWithPath: path)), !doc.isLocked, doc.pageCount > 0
   else { throw Failure("Cannot read unlocked PDF: \(path)") }
+  // Embedded metadata travels with the PDF and the Core binary-artifact journal.
+  // Rehydrate only invisible editorial records; never re-draw already baked ink.
+  let keywords = doc.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []
+  for keyword in keywords where keyword.hasPrefix(editorialMarker) {
+    guard let data = Data(base64Encoded: String(keyword.dropFirst(editorialMarker.count))),
+      let rows = try JSONSerialization.jsonObject(with: data) as? [[[String: Any]]],
+      rows.count == doc.pageCount
+    else { throw Failure("Invalid Glass editorial metadata") }
+    for (i, records) in rows.enumerated() {
+      guard let page = doc.page(at: i) else { throw Failure("Missing editorial page") }
+      for record in records { try addEditorialRecord(record, to: page) }
+    }
+  }
   return doc
+}
+func boxData(_ rect: CGRect) -> CFData {
+  var box = rect
+  return withUnsafeBytes(of: &box) { Data($0) as CFData }
+}
+func writePDF(_ pages: [PDFPage], to path: String, attributes: [AnyHashable: Any] = [:]) throws {
+  try require(!pages.isEmpty, "Cannot write an empty PDF")
+  let output = URL(fileURLWithPath: path)
+  let temporary = output.deletingLastPathComponent().appendingPathComponent(
+    ".glass-\(UUID().uuidString).pdf")
+  defer { try? FileManager.default.removeItem(at: temporary) }
+  var info: [CFString: Any] = [:]
+  for (key, native) in [
+    (PDFDocumentAttribute.titleAttribute, kCGPDFContextTitle),
+    (.authorAttribute, kCGPDFContextAuthor), (.subjectAttribute, kCGPDFContextSubject),
+    (.creatorAttribute, kCGPDFContextCreator),
+  ] {
+    if let value = attributes[key] as? String { info[native] = value }
+  }
+  var keywords = (attributes[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []).filter {
+    !$0.hasPrefix(editorialMarker)
+  }
+  let records = pages.map(editorialRecords)
+  if records.contains(where: { !$0.isEmpty }) {
+    keywords.append(
+      editorialMarker + (try JSONSerialization.data(withJSONObject: records)).base64EncodedString())
+  }
+  info[kCGPDFContextKeywords] = keywords
+  guard let cg = CGContext(temporary as CFURL, mediaBox: nil, info as CFDictionary) else {
+    throw Failure("Cannot create vector PDF writer")
+  }
+  for page in pages {
+    guard let ref = page.pageRef else { throw Failure("Missing vector page reference") }
+    let media = ref.getBoxRect(.mediaBox)
+    let rotated = abs(page.rotation % 180) == 90
+    let target = rotated ? CGRect(x: 0, y: 0, width: media.height, height: media.width) : media
+    let transform =
+      page.rotation == 0
+      ? CGAffineTransform.identity
+      : ref.getDrawingTransform(
+        .mediaBox, rect: target, rotate: 0, preserveAspectRatio: true)
+    var boxes: [CFString: Any] = [kCGPDFContextMediaBox: boxData(target)]
+    for (key, box) in [
+      (kCGPDFContextCropBox, CGPDFBox.cropBox), (kCGPDFContextBleedBox, .bleedBox),
+      (kCGPDFContextTrimBox, .trimBox), (kCGPDFContextArtBox, .artBox),
+    ] {
+      boxes[key] = boxData(ref.getBoxRect(box).applying(transform))
+    }
+    cg.beginPDFPage(boxes as CFDictionary)
+    cg.saveGState()
+    cg.concatenate(transform)
+    cg.drawPDFPage(ref)
+    // Draw annotations individually; PDFPage.draw can rasterize the entire page.
+    for annotation in page.annotations where annotation.shouldDisplay {
+      annotation.draw(with: .mediaBox, in: cg)
+    }
+    cg.restoreGState()
+    cg.endPDFPage()
+  }
+  cg.closePDF()
+  try require(
+    try openPDF(temporary.path).pageCount == pages.count, "Vector PDF verification failed")
+  try Data(contentsOf: temporary).write(to: output, options: .atomic)
 }
 func pageAt(_ doc: PDFDocument, _ number: Int) throws -> PDFPage {
   guard number > 0, let page = doc.page(at: number - 1) else {
@@ -141,7 +236,9 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
     }
     var usedOCR = false
     if bodyWords < 15 {
-      let nativeRects: [CGRect] = lines.compactMap { try? parsedRect($0, page: page).insetBy(dx: -4, dy: -3) }
+      let nativeRects: [CGRect] = lines.compactMap {
+        try? parsedRect($0, page: page).insetBy(dx: -4, dy: -3)
+      }
       for ocrLine in visionLines(page, crop: nil) {
         guard let r = try? parsedRect(ocrLine, page: page) else { continue }
         let mid = CGPoint(x: r.midX, y: r.midY)
@@ -150,12 +247,7 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
         usedOCR = true
       }
     }
-    let replacements = page.annotations.compactMap { annotation -> [String: Any]? in
-      guard annotation.userName == "Glass editorial replacement", let content = annotation.contents,
-        let data = content.data(using: .utf8)
-      else { return nil }
-      return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-    }
+    let replacements = editorialRecords(page)
     for replacement in replacements {
       guard let r = try? parsedRect(replacement, page: page) else { continue }
       lines.removeAll { line in
@@ -244,6 +336,50 @@ func background(_ op: [String: Any], page: PDFPage, rect: CGRect) throws -> NSCo
     green: colors.map(\.greenComponent).reduce(0, +) / CGFloat(colors.count),
     blue: colors.map(\.blueComponent).reduce(0, +) / CGFloat(colors.count), alpha: 1)
 }
+func luminance(_ color: NSColor) -> CGFloat {
+  let rgb = color.usingColorSpace(.deviceRGB) ?? color
+  func linear(_ c: CGFloat) -> CGFloat { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+  return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722
+    * linear(rgb.blueComponent)
+}
+func foregroundInk(_ page: PDFPage, rect: CGRect, fill: NSColor) throws -> NSColor {
+  let bitmap = try raster(page, scale: 2, crop: rect)
+  let base = luminance(fill)
+  var samples = [(CGFloat, NSColor)]()
+  // Keep thin glyph strokes at 2x; reject the surrounding fill by luminance.
+  for y in 1..<max(1, bitmap.pixelsHigh - 1) {
+    for x in 1..<max(1, bitmap.pixelsWide - 1) {
+      guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
+      let distance = abs(luminance(pixel) - base)
+      if distance > 0.12 { samples.append((distance, pixel)) }
+    }
+  }
+  guard let furthest = samples.map({ $0.0 }).max(), furthest >= 0.2 else {
+    return base < 0.35 ? .white : try color("#111827")
+  }
+  // Average the foreground end of the two modes, excluding antialiasing blends.
+  let ink = samples.filter { $0.0 >= furthest * 0.85 }.map { $0.1 }
+  let count = CGFloat(ink.count)
+  return NSColor(
+    srgbRed: ink.map(\.redComponent).reduce(0, +) / count,
+    green: ink.map(\.greenComponent).reduce(0, +) / count,
+    blue: ink.map(\.blueComponent).reduce(0, +) / count, alpha: 1)
+}
+func inferredSize(_ page: PDFPage, rect: CGRect, selection: PDFSelection?) -> CGFloat {
+  var heights = (selection?.selectionsByLine() ?? []).map { $0.bounds(for: page).height }
+    .filter { $0.isFinite && $0 > 0 && $0 <= rect.height }
+  if heights.isEmpty {
+    heights = visionLines(page, crop: rect).compactMap {
+      ($0["height"] as? NSNumber).map { CGFloat($0.doubleValue) }
+    }
+  }
+  heights.sort()
+  let mid = heights.count / 2
+  let median =
+    heights.isEmpty
+    ? rect.height : (heights.count % 2 == 0 ? (heights[mid - 1] + heights[mid]) / 2 : heights[mid])
+  return min(72, max(7, median * 0.82))
+}
 func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   try require(page.rotation == 0, "Rotated-page replacement requires source reflow")
   let r = try parsedRect(op, page: page)
@@ -254,15 +390,20 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   let attrs =
     (attributed?.length ?? 0) > 0 ? attributed?.attributes(at: 0, effectiveRange: nil) : nil
   let original = attrs?[.font] as? NSFont
-  let size = op["font_size"] as? Double ?? Double(original?.pointSize ?? 12)
+  let size =
+    op["font_size"] as? Double
+    ?? Double(original?.pointSize ?? inferredSize(page, rect: r, selection: selection))
   try require(size.isFinite && size > 0 && size <= 200, "Invalid font size")
   let fontName = op["font_family"] as? String ?? original?.fontName ?? "Helvetica"
-  guard var font = NSFont(name: fontName, size: size) else {
+  guard let baseFont = NSFont(name: fontName, size: size) else {
     throw Failure("Font unavailable: \(fontName)")
   }
-  if op["bold"] as? Bool == true {
-    font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
-  }
+  let fit =
+    op["single_line"] as? Bool == true ? "single_line" : (op["fit_mode"] as? String ?? "auto")
+  try require(["auto", "single_line", "wrap"].contains(fit), "Invalid fit_mode")
+  try require(
+    fit != "single_line" || text.rangeOfCharacter(from: .newlines) == nil,
+    "Single-line replacement contains a newline")
   let paragraph = NSMutableParagraphStyle()
   switch op["alignment"] as? String ?? "left" {
   case "left": paragraph.alignment = .left
@@ -271,18 +412,52 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   case "justified": paragraph.alignment = .justified
   default: throw Failure("Invalid alignment")
   }
-  paragraph.lineBreakMode = .byWordWrapping
-  let ink =
-    try (op["color"] as? String).map(color) ?? (attrs?[.foregroundColor] as? NSColor ?? .black)
-  let string = NSAttributedString(
-    string: text, attributes: [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph])
-  let measured = string.boundingRect(
-    with: CGSize(width: r.width, height: .greatestFiniteMagnitude),
-    options: [.usesLineFragmentOrigin, .usesFontLeading])
-  try require(
-    measured.height <= r.height + 0.5 && measured.width <= r.width + 0.5,
-    "Replacement overflows rectangle; use source reflow or enlarge selection")
+  paragraph.lineBreakMode = fit == "single_line" ? .byClipping : .byWordWrapping
   let fill = try background(op, page: page, rect: r)
+  let inkValue = op["color"] as? String ?? "auto"
+  let ink =
+    try inkValue == "auto"
+    ? (attrs?[.foregroundColor] as? NSColor ?? foregroundInk(page, rect: r, fill: fill))
+    : color(inkValue)
+  let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+  let floor =
+    fit == "single_line" ? min(size, 5.5) : (fit == "auto" ? min(size, max(6, size * 0.7)) : size)
+  var fitted: NSAttributedString?
+  var fittedSize = size
+  var fittedKern = 0.0
+  while true {
+    var font = NSFontManager.shared.convert(baseFont, toSize: fittedSize)
+    if op["bold"] as? Bool == true {
+      font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+    }
+    for kern in (fit == "single_line" ? [0.0, -0.1, -0.2, -0.3] : [0.0]) {
+      let candidate = NSAttributedString(
+        string: text,
+        attributes: [
+          .font: font, .foregroundColor: ink, .paragraphStyle: paragraph, .kern: kern,
+        ])
+      let measured = candidate.boundingRect(
+        with: CGSize(
+          width: fit == "single_line" ? .greatestFiniteMagnitude : r.width,
+          height: .greatestFiniteMagnitude), options: options)
+      // A long unbreakable token must also fit; boundingRect can report the container width.
+      let widestToken =
+        text.split(whereSeparator: \.isWhitespace).map {
+          NSAttributedString(string: String($0), attributes: [.font: font, .kern: kern]).size()
+            .width
+        }.max() ?? 0
+      if measured.height <= r.height && measured.width <= r.width && widestToken <= r.width {
+        fitted = candidate
+        fittedKern = kern
+        break
+      }
+    }
+    if fitted != nil || fittedSize <= floor { break }
+    fittedSize = max(floor, fittedSize - 0.25)
+  }
+  guard let string = fitted else {
+    throw Failure("Replacement overflows rectangle; use source reflow or enlarge selection")
+  }
   let data = NSMutableData()
   var media = CGRect(origin: .zero, size: b.size)
   guard let consumer = CGDataConsumer(data: data),
@@ -320,19 +495,14 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
       result.addAnnotation(copy)
     }
   }
+  let rgb = ink.usingColorSpace(.deviceRGB) ?? ink
   let metadata: [String: Any] = [
     "text": text, "rect_pt": rectData(r, page), "security_redaction": false,
-    "method": "cover_and_redraw",
+    "method": "cover_and_redraw", "fit_mode": fit, "font_size": fittedSize,
+    "font_family": baseFont.fontName, "kerning": fittedKern,
+    "color_rgb": [rgb.redComponent, rgb.greenComponent, rgb.blueComponent],
   ]
-  let annotation = PDFAnnotation(
-    bounds: CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height),
-    forType: .text, withProperties: nil)
-  annotation.userName = "Glass editorial replacement"
-  annotation.contents = String(
-    data: try JSONSerialization.data(withJSONObject: metadata), encoding: .utf8)
-  annotation.shouldDisplay = false
-  annotation.shouldPrint = false
-  result.addAnnotation(annotation)
+  try addEditorialRecord(metadata, to: result)
   return result
 }
 func mutate(_ doc: PDFDocument, operations: [[String: Any]]) throws -> PDFDocument {
@@ -406,6 +576,7 @@ func selfTest() throws {
       [
         "type": "replace_rect_text", "page": 1, "x": 40.0, "y": 300.0, "width": 300.0,
         "height": 100.0, "text": "Updated $2,400", "background": "#FFFFFF",
+        "font_size": 16.0,
       ]
     ])
   try require(
@@ -441,7 +612,7 @@ class MarqueePDFView: PDFView {
   var selected: ((PDFPage, CGRect) -> Void)?
   var badges: [[String: Any]] = []
   override func mouseDown(with event: NSEvent) {
-    if marquee && event.modifierFlags.contains(.option) {
+    if marquee || event.modifierFlags.contains(.option) {
       clearSelection()
       anchor = convert(event.locationInWindow, from: nil)
       selectionRect = nil
@@ -461,11 +632,12 @@ class MarqueePDFView: PDFView {
     refreshOverlay()
   }
   override func mouseUp(with event: NSEvent) {
-    guard let r = selectionRect, anchor != nil else {
+    guard anchor != nil else {
       super.mouseUp(with: event)
       return
     }
     anchor = nil
+    guard let r = selectionRect else { return }
     if let page = page(for: CGPoint(x: r.midX, y: r.midY), nearest: false) {
       let clipped = convert(r, to: page).intersection(page.bounds(for: .cropBox))
       if !clipped.isEmpty { selected?(page, topRect(clipped, page)) }
@@ -498,15 +670,21 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let startPage: Int
   let pdf = MarqueePDFView(), window = NSWindow(), thumbnail = PDFThumbnailView()
   let prompt = NSTextField(), status = NSTextField(labelWithString: "Idle"), model = NSPopUpButton()
+  let harness = NSPopUpButton(), effort = NSPopUpButton()
+  let selectionLabel = NSTextField(labelWithString: "No selection")
+  let pointer = NSSegmentedControl(
+    labels: ["Text", "Box"], trackingMode: .selectOne, target: nil, action: nil)
+  let defaults: [String: Any]
   let mode = NSSegmentedControl(
     labels: ["Read / Select", "Challenge", "Edit"], trackingMode: .selectOne, target: nil,
     action: nil)
   let tabs = NSTabView(), threadStack = NSStackView(), changeStack = NSStackView()
   var chosen: [String: Any] = [:]
   var actions: [String: () -> Void] = [:]
-  init(path: String, page: Int) {
+  init(path: String, page: Int, defaults: [String: Any] = [:]) {
     self.path = path
     startPage = page
+    self.defaults = defaults
   }
   func button(_ title: String, action: @escaping () -> Void) -> NSButton {
     let b = NSButton(title: title, target: self, action: #selector(clicked(_:)))
@@ -519,8 +697,75 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if let id = sender.identifier?.rawValue { actions[id]?() }
   }
   @objc func changedMode() {
-    pdf.marquee = mode.selectedSegment != 0
-    prompt.placeholderString = "Select text or Option-drag a region, then ask or edit"
+    prompt.placeholderString = "Select text or drag a box, then ask or edit"
+  }
+  @objc func changedPointer() { pdf.marquee = pointer.selectedSegment == 1 }
+  @objc func changedPage() {
+    guard let page = pdf.currentPage else { return }
+    let b = page.bounds(for: .cropBox)
+    let margin = min(72.0, page.bounds(for: .cropBox).height * 0.1)
+    let body = CGRect(x: b.minX, y: b.minY + margin, width: b.width, height: b.height - 2 * margin)
+    let count = cleanLineText(page.selection(for: body)?.string ?? "").split(
+      whereSeparator: \.isWhitespace
+    ).count
+    pointer.selectedSegment = count < 15 ? 1 : 0
+    changedPointer()
+  }
+  func updateSelectionLabel() {
+    guard let page = chosen["page"] as? Int else {
+      selectionLabel.stringValue = "No selection"
+      return
+    }
+    let quote = (chosen["quote"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(
+      separator: " ")
+    selectionLabel.stringValue =
+      "p. \(page) · \(quote.isEmpty ? "Box selection" : String(quote.prefix(90)))"
+    selectionLabel.toolTip = quote
+  }
+  @objc func changedSelection() {
+    guard let selection = pdf.currentSelection, let page = selection.pages.first,
+      let doc = pdf.document, !(selection.string ?? "").isEmpty
+    else {
+      chosen = [:]
+      updateSelectionLabel()
+      return
+    }
+    chosen = [
+      "page": doc.index(for: page) + 1,
+      "rect_pt": rectData(topRect(selection.bounds(for: page), page), page),
+      "quote": selection.string ?? "",
+    ]
+    pdf.selectionRect = nil
+    pdf.refreshOverlay()
+    updateSelectionLabel()
+  }
+  func clearChosen() {
+    pdf.clearSelection()
+    pdf.selectionRect = nil
+    pdf.refreshOverlay()
+    chosen = [:]
+    updateSelectionLabel()
+  }
+  func configuredAction(_ event: [String: Any]) -> [String: Any] {
+    var result = event
+    result["harness"] = harness.selectedItem?.representedObject as? String ?? "auto"
+    result["model"] = model.titleOfSelectedItem ?? "Opus 5.5"
+    result["effort"] = effort.selectedItem?.representedObject as? String ?? "high"
+    return result
+  }
+  func configure(_ message: [String: Any]) throws {
+    var changes = [(NSPopUpButton, NSMenuItem)]()
+    for (key, popup) in [("harness", harness), ("model", model), ("effort", effort)] {
+      guard let value = message[key] as? String else { continue }
+      guard
+        let item = popup.itemArray.first(where: {
+          $0.title.caseInsensitiveCompare(value) == .orderedSame
+            || ($0.representedObject as? String)?.caseInsensitiveCompare(value) == .orderedSame
+        })
+      else { throw Failure("Unsupported \(key): \(value)") }
+      changes.append((popup, item))
+    }
+    for (popup, item) in changes { popup.select(item) }
   }
   @objc func sendPrompt() {
     let text = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -539,8 +784,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
       event["page"] == nil
       ? "doc_prompt" : (mode.selectedSegment == 2 ? "edit_selection" : "ask_selection")
     event["prompt"] = text
-    event["model"] = model.titleOfSelectedItem ?? "Opus 5.5"
-    emit(event)
+    emit(configuredAction(event))
     status.stringValue = "Thinking…"
     prompt.stringValue = ""
   }
@@ -580,7 +824,13 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         "page": doc.index(for: page) + 1, "rect_pt": rectData(r, page),
         "quote": selectedQuote(page, rect: r),
       ]
+      self.updateSelectionLabel()
+      self.window.makeFirstResponder(self.prompt)
     }
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(changedSelection), name: .PDFViewSelectionChanged, object: pdf)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(changedPage), name: .PDFViewPageChanged, object: pdf)
     split.addArrangedSubview(thumbnail)
     split.addArrangedSubview(pdf)
     tabs.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
@@ -606,29 +856,72 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     dock.appearance = NSAppearance(named: .darkAqua)
     dock.blendingMode = .withinWindow
     let controls = NSStackView()
+    controls.orientation = .vertical
+    controls.alignment = .leading
     controls.spacing = 8
     controls.translatesAutoresizingMaskIntoConstraints = false
     mode.selectedSegment = 0
     mode.target = self
     mode.action = #selector(changedMode)
-    model.addItems(withTitles: ["Opus 5.5", "Neon", "Sonnet"])
+    pointer.target = self
+    pointer.action = #selector(changedPointer)
+    for (title, id) in [
+      ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"),
+      ("Codex", "codex"), ("Direct API", "api"),
+    ] {
+      harness.addItem(withTitle: title)
+      harness.lastItem?.representedObject = id
+    }
+    model.addItems(withTitles: ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"])
+    for item in model.itemArray {
+      item.representedObject = item.title.components(separatedBy: " ").first?.lowercased()
+    }
+    for (title, id) in [
+      ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
+    ] {
+      effort.addItem(withTitle: title)
+      effort.lastItem?.representedObject = id
+    }
+    effort.selectItem(withTitle: "High")
+    do { try configure(defaults) } catch {
+      emit(["type": "error", "error": "\(error)"])
+      NSApp.terminate(nil)
+      return
+    }
+    changedPage()
     prompt.target = self
     prompt.action = #selector(sendPrompt)
     prompt.placeholderString = "Ask this document"
     prompt.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
     let ask = button("Ask Doc ⌘K") { [weak self] in
-      self?.chosen = [:]
-      self?.pdf.clearSelection()
+      self?.clearChosen()
       self?.window.makeFirstResponder(self?.prompt)
     }
     ask.keyEquivalent = "k"
     ask.keyEquivalentModifierMask = .command
+    let toolbar = NSStackView()
+    let entry = NSStackView()
+    let selectionRow = NSStackView()
+    for row in [toolbar, entry, selectionRow] {
+      row.spacing = 8
+      controls.addArrangedSubview(row)
+    }
     for view in [
       button("▥") { [weak self] in
         guard let self else { return }
         self.thumbnail.isHidden.toggle()
-      }, mode, ask, prompt, model, button("Send") { [weak self] in self?.sendPrompt() }, status,
-    ] { controls.addArrangedSubview(view) }
+      }, mode, pointer, ask, NSTextField(labelWithString: "Harness"), harness,
+      NSTextField(labelWithString: "Model"), model, NSTextField(labelWithString: "Effort"), effort,
+    ] { toolbar.addArrangedSubview(view) }
+    for view in [prompt, button("Send") { [weak self] in self?.sendPrompt() }, status] {
+      entry.addArrangedSubview(view)
+    }
+    selectionLabel.lineBreakMode = .byTruncatingTail
+    selectionRow.addArrangedSubview(selectionLabel)
+    selectionRow.addArrangedSubview(button("Clear ×") { [weak self] in self?.clearChosen() })
+    entry.widthAnchor.constraint(equalTo: controls.widthAnchor).isActive = true
+    selectionRow.widthAnchor.constraint(equalTo: controls.widthAnchor).isActive = true
+    prompt.setContentHuggingPriority(.defaultLow, for: .horizontal)
     dock.addSubview(controls)
     NSLayoutConstraint.activate([
       controls.leadingAnchor.constraint(equalTo: dock.leadingAnchor, constant: 12),
@@ -669,6 +962,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func receive(_ message: [String: Any]) {
     do {
       switch message["type"] as? String {
+      case "config": try configure(message)
       case "reload_pdf":
         guard let path = message["path"] as? String else { throw Failure("reload path required") }
         let doc = try openPDF(path)
@@ -694,7 +988,8 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pdf.scaleFactor = scale
           }
         }
-        chosen = [:]
+        clearChosen()
+        changedPage()
         status.stringValue = "Saved ✓"
         emit(["type": "reloaded", "path": path])
       case "status": status.stringValue = message["text"] as? String ?? "Idle"
@@ -727,13 +1022,16 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self?.pdf.clearSelection()
                 self?.chosen = row
                 self?.chosen["thread_id"] = row["id"]
+                self?.updateSelectionLabel()
                 self?.mode.selectedSegment = 1
                 self?.changedMode()
                 self?.window.makeFirstResponder(self?.prompt)
               })
             stack.addArrangedSubview(
-              button("Apply as Edit →") {
-                emit(["type": "promote_thread", "thread_id": row["id"] ?? ""])
+              button("Apply as Edit →") { [weak self] in
+                guard let self else { return }
+                emit(
+                  self.configuredAction(["type": "promote_thread", "thread_id": row["id"] ?? ""]))
               })
           } else {
             stack.addArrangedSubview(
@@ -750,6 +1048,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     emit(["type": "closed"])
     NSApp.terminate(nil)
   }
+  deinit { NotificationCenter.default.removeObserver(self) }
 }
 let args = Array(CommandLine.arguments.dropFirst())
 func option(_ name: String) -> String? {
@@ -792,22 +1091,42 @@ do {
       throw Failure("Operations must be an array")
     }
     let result = try mutate(doc, operations: ops)
-    guard let output = result.dataRepresentation() else { throw Failure("Cannot encode result") }
-    try output.write(to: URL(fileURLWithPath: required("--out")), options: .atomic)
+    try writePDF(
+      (0..<result.pageCount).compactMap { result.page(at: $0) },
+      to: required("--out"), attributes: result.documentAttributes ?? [:])
     emit([
       "ok": true, "page_count": result.pageCount, "security_redaction": false,
       "method": "cover_and_redraw",
     ])
+  } else if args.first == "--merge-pdfs" {
+    try require(args.count >= 3, "Expected output PDF and input PDFs")
+    let documents = try args.dropFirst(2).map(openPDF)
+    let pages = documents.flatMap { doc in (0..<doc.pageCount).compactMap { doc.page(at: $0) } }
+    try writePDF(pages, to: args[1], attributes: documents.first?.documentAttributes ?? [:])
+    emit(["ok": true, "page_count": pages.count])
+  } else if args.first == "--slice-pdf" {
+    let doc = try openPDF(required("--slice-pdf"))
+    let numbers = try required("--pages").split(separator: ",").map { value -> Int in
+      guard let n = Int(value) else { throw Failure("Invalid page CSV") }
+      return n
+    }
+    let pages = try numbers.map { try pageAt(doc, $0) }
+    try writePDF(pages, to: required("--out"), attributes: doc.documentAttributes ?? [:])
+    emit(["ok": true, "page_count": pages.count])
   } else if args.first == "--ui" {
     let controller = try GlassController(
-      path: required("--ui"), page: Int(option("--page") ?? "1") ?? 1)
+      path: required("--ui"), page: Int(option("--page") ?? "1") ?? 1,
+      defaults: [
+        "harness": option("--harness") ?? "auto", "model": option("--model") ?? "Opus 5.5",
+        "effort": option("--effort") ?? "high",
+      ])
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
     app.delegate = controller
     app.run()
   } else {
     throw Failure(
-      "Usage: pdf-glass --self-test | --inspect PDF [--pages CSV] | --render PDF --page N --out PNG [--scale 2] [--crop x,y,w,h] | --mutate PDF --ops-json JSON --out PDF | --ui PDF [--page N]"
+      "Usage: pdf-glass --self-test | --inspect PDF [--pages CSV] | --render PDF --page N --out PNG [--scale 2] [--crop x,y,w,h] | --mutate PDF --ops-json JSON --out PDF | --merge-pdfs OUT IN... | --slice-pdf PDF --pages CSV --out PDF | --ui PDF [--page N] [--harness NAME] [--model NAME] [--effort NAME]"
     )
   }
 } catch {

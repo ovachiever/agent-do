@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import tempfile
 from typing import Any, Callable
 import uuid
 import xml.etree.ElementTree as ET
+from urllib.parse import urljoin
 
 TOOL = Path(__file__).resolve().parent
 REPO = TOOL.parents[1]
@@ -599,8 +601,46 @@ def _to_html(path: Path, text: str) -> str:
 
 
 def _compile_sources(
-    sources: list[tuple[Path, str]], css: str, output: Path, workspace: Path
-) -> None:
+    sources: list[tuple[Path, str]],
+    css: str,
+    output: Path,
+    workspace: Path,
+    *,
+    stylesheets: dict[Path, str] | None = None,
+) -> list[int]:
+    if not sources:
+        raise PdfError("No source members to compile")
+    if len(sources) > 1:
+        members = []
+        counts = []
+        for i, member in enumerate(sources):
+            directory = workspace / f"member-{i}"
+            directory.mkdir()
+            target = directory / "member.pdf"
+            counts.extend(
+                _compile_sources(
+                    [member], css, target, directory, stylesheets=stylesheets
+                )
+            )
+            members.append(target)
+        _merge_pdfs(members, output)
+        return counts
+    style_urls = {}
+    for i, (sheet, text) in enumerate((stylesheets or {}).items()):
+        staged = workspace / f"stylesheet-{i}.css"
+        base = sheet.parent.as_uri() + "/"
+        text = re.sub(
+            r"url\(\s*(['\"]?)(.*?)\1\s*\)",
+            lambda m: 'url("' + urljoin(base, m[2]) + '")',
+            text,
+        )
+        text = re.sub(
+            r"(@import\s+)(['\"])(.*?)\2",
+            lambda m: m[1] + m[2] + urljoin(base, m[3]) + m[2],
+            text,
+        )
+        staged.write_text(text)
+        style_urls[sheet.as_uri()] = staged.as_uri()
     bodies = []
     for source, text in sources:
         body = _to_html(source, text)
@@ -608,19 +648,42 @@ def _compile_sources(
         # Each member keeps its own relative asset base when merged into a binder.
         def absolute(match: re.Match) -> str:
             attr, quote, value = match.groups()
-            if re.match(r"[a-zA-Z][\w+.-]*:|//|#|/", value):
+            if value.startswith("#"):
                 return match.group(0)
-            return f"{attr}={quote}{html.escape((source.parent / value).resolve().as_uri(), quote=True)}{quote}"
+            resolved = urljoin(source.parent.as_uri() + "/", html.unescape(value))
+            return f"{attr}={quote}{html.escape(style_urls.get(resolved, resolved), quote=True)}{quote}"
 
         body = re.sub(r"""\b(src|href)=(["'])(.*?)\2""", absolute, body)
-        bodies.append(f'<section class="glass-section">{body}</section>')
-    document = (
-        '<!doctype html><html><head><meta charset="utf-8"><style>'
-        + css
-        + "</style></head><body>"
-        + "\n".join(bodies)
-        + "</body></html>"
-    )
+        bodies.append(body)
+    body = bodies[0]
+    head = '<meta charset="utf-8"><style>' + css + "</style>"
+    if not re.search(r"<base\b", body, re.I):
+        head = (
+            '<base href="'
+            + html.escape(source.parent.as_uri() + "/", quote=True)
+            + '">'
+            + head
+        )
+    if re.search(r"<head\b[^>]*>", body, re.I):
+        document = re.sub(
+            r"(<head\b[^>]*>)", lambda m: m[0] + head, body, count=1, flags=re.I
+        )
+    elif re.search(r"<html\b[^>]*>", body, re.I):
+        document = re.sub(
+            r"(<html\b[^>]*>)",
+            lambda m: m[0] + "<head>" + head + "</head>",
+            body,
+            count=1,
+            flags=re.I,
+        )
+    else:
+        document = (
+            "<!doctype html><html><head>"
+            + head
+            + "</head><body>"
+            + body
+            + "</body></html>"
+        )
     preview = workspace / "print.html"
     preview.write_text(document)
     session = "glass-pdf-" + uuid.uuid4().hex[:12]
@@ -641,7 +704,140 @@ def _compile_sources(
         _run([*command, "close"])
     if not output.is_file() or not output.read_bytes().startswith(b"%PDF-"):
         raise PdfError("Headless print produced no PDF")
-    index_pdf_document(output)
+    return [index_pdf_document(output).page_count]
+
+
+def _merge_pdfs(members: list[Path], output: Path) -> None:
+    # Native writer carries editorial metadata through merges as well as vectors.
+    if shutil.which("xcrun"):
+        _native("--merge-pdfs", str(output), *map(str, members))
+    elif shutil.which("pdfunite"):
+        _run(["pdfunite", *map(str, members), str(output)])
+    else:
+        raise PdfError("Lossless PDF merge requires CoreGraphics or pdfunite")
+
+
+def _slice_pdf(source: Path, pages: list[int], output: Path) -> None:
+    if not pages:
+        raise PdfError("Cannot preserve an empty member page range")
+    if shutil.which("xcrun"):
+        _native(
+            "--slice-pdf",
+            str(source),
+            "--pages",
+            ",".join(map(str, pages)),
+            "--out",
+            str(output),
+        )
+    elif shutil.which("pdfseparate") and shutil.which("pdfunite"):
+        members = []
+        for page in pages:
+            target = output.with_name(f"{output.stem}-{page}.pdf")
+            _run(
+                [
+                    "pdfseparate",
+                    "-f",
+                    str(page),
+                    "-l",
+                    str(page),
+                    str(source),
+                    str(target),
+                ]
+            )
+            members.append(target)
+        _merge_pdfs(members, output)
+    else:
+        raise PdfError("Lossless PDF slicing requires CoreGraphics or Poppler")
+
+
+class _VisibleProse(HTMLParser):
+    """Extract prose blocks without feeding markup, CSS or scripts to deai."""
+
+    blocks = {
+        "p",
+        "li",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "td",
+        "th",
+        "blockquote",
+        "figcaption",
+    }
+    excluded = {"style", "script", "svg", "template", "noscript"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack: list[tuple[str, bool, bool]] = []
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        hidden = (
+            tag in self.excluded
+            or "hidden" in values
+            or values.get("aria-hidden") == "true"
+            or bool(
+                re.search(
+                    r"(?:display\s*:\s*none|visibility\s*:\s*hidden)",
+                    values.get("style", ""),
+                    re.I,
+                )
+            )
+        )
+        hidden = hidden or any(row[1] for row in self.stack)
+        if tag in self.blocks and not hidden:
+            self.parts.append("\n\n")
+        if tag not in {
+            "area",
+            "base",
+            "br",
+            "col",
+            "embed",
+            "hr",
+            "img",
+            "input",
+            "link",
+            "meta",
+            "param",
+            "source",
+            "track",
+            "wbr",
+        }:
+            self.stack.append((tag, hidden, tag in self.blocks))
+        elif tag == "br" and not hidden:
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                if self.stack[i][2] and not self.stack[i][1]:
+                    self.parts.append("\n\n")
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        if any(row[2] for row in self.stack) and not any(row[1] for row in self.stack):
+            self.parts.append(data)
+
+
+def _lint_prose(path: Path, text: str) -> str:
+    if path.suffix.lower() == ".md":
+        return text
+    parser = _VisibleProse()
+    parser.feed(text)
+    parser.close()
+    return (
+        "\n\n".join(
+            " ".join(p.split())
+            for p in "".join(parser.parts).split("\n\n")
+            if p.strip()
+        )
+        + "\n"
+    )
 
 
 def _lint(path: Path) -> dict[str, Any]:
@@ -671,7 +867,7 @@ def apply_source_backed_pdf_edit(
     summary: str = "Reflow backing sources",
     prepare_only: bool = False,
 ) -> dict[str, Any]:
-    """Apply unique search/replace edits after lint and full-binder rebuild.
+    """Prepare or apply edits after lint and independent member compilation.
 
     Each edit has path, search, replacement. A supplied rewrite callback gets one
     whole-document pass on Tier-1 findings; it belongs to the caller's authorized
@@ -688,6 +884,35 @@ def apply_source_backed_pdf_edit(
     allowed = set(sources.paths + sources.stylesheets)
     before = {p: p.read_bytes() for p in allowed}
     candidates = {p: data.decode() for p, data in before.items()}
+    manifest_data = None
+    if sources.manifest:
+        before[sources.manifest] = sources.manifest.read_bytes()
+        manifest_data = json.loads(before[sources.manifest])
+        # Incremental splice requires each member to own one ordered contiguous range.
+        expected_page = 1
+        entries = manifest_data.get("sources", [])
+        if len(entries) != len(sources.paths):
+            raise PdfError("Manifest members changed since discovery")
+        for p, entry in zip(sources.paths, entries):
+            if (
+                not isinstance(entry, dict)
+                or (sources.manifest.parent / entry["path"]).resolve() != p
+            ):
+                raise PdfError(
+                    "Incremental reflow requires explicit manifest member ranges"
+                )
+            pages = entry.get("pages", [])
+            if (
+                not pages
+                or pages != list(range(expected_page, expected_page + len(pages)))
+                or any(sources.page_sources.get(n) != p for n in pages)
+            ):
+                raise PdfError("Manifest members must own dense ordered page ranges")
+            expected_page += len(pages)
+        if expected_page != index.page_count + 1 or len(set(sources.paths)) != len(
+            sources.paths
+        ):
+            raise PdfError("Manifest must map each page and member exactly once")
     if not edits:
         raise PdfError("No source edits supplied")
     for edit in edits:
@@ -708,10 +933,10 @@ def apply_source_backed_pdf_edit(
     with tempfile.TemporaryDirectory(prefix="reflow-", dir=workroot) as name:
         work = Path(name)
         for i, p in enumerate(sources.paths):
-            if candidates[p].encode() == before[p] or p.suffix.lower() != ".md":
+            if candidates[p].encode() == before[p]:
                 continue
             staged = work / f"source-{i}.md"
-            staged.write_text(candidates[p])
+            staged.write_text(_lint_prose(p, candidates[p]))
             lint = _lint(staged)
             if not lint.get("clean"):
                 if rewrite is None:
@@ -719,7 +944,7 @@ def apply_source_backed_pdf_edit(
                         "Edited prose failed deai; supply one whole-sentence rewrite pass"
                     )
                 candidates[p] = rewrite(candidates[p], lint)
-                staged.write_text(candidates[p])
+                staged.write_text(_lint_prose(p, candidates[p]))
                 lint = _lint(staged)
             if not lint.get("clean"):
                 raise PdfError("Edited prose failed deai after the rewrite pass")
@@ -730,9 +955,53 @@ def apply_source_backed_pdf_edit(
             else candidates[css_path]
         )
         rebuilt = work / "rebuilt.pdf"
-        _compile_sources(
-            [(p, candidates[p]) for p in sources.paths], css, rebuilt, work
+        styles_changed = any(
+            candidates[p].encode() != before[p] for p in sources.stylesheets
         )
+        stylesheet_candidates = {p: candidates[p] for p in sources.stylesheets}
+        if manifest_data is None:
+            _compile_sources(
+                [(p, candidates[p]) for p in sources.paths],
+                css,
+                rebuilt,
+                work,
+                stylesheets=stylesheet_candidates,
+            )
+        else:
+            members = []
+            next_page = 1
+            verifications["compiled_members"] = []
+            verifications["preserved_members"] = []
+            for i, (p, entry) in enumerate(
+                zip(sources.paths, manifest_data["sources"])
+            ):
+                directory = work / f"member-{i}"
+                directory.mkdir()
+                target = directory / "member.pdf"
+                if styles_changed or candidates[p].encode() != before[p]:
+                    _compile_sources(
+                        [(p, candidates[p])],
+                        css,
+                        target,
+                        directory,
+                        stylesheets=stylesheet_candidates,
+                    )
+                    count = index_pdf_document(target).page_count
+                    verifications["compiled_members"].append(str(p))
+                else:
+                    _slice_pdf(path, entry["pages"], target)
+                    count = len(entry["pages"])
+                    verifications["preserved_members"].append(str(p))
+                entry["pages"] = list(range(next_page, next_page + count))
+                next_page += count
+                members.append(target)
+            _merge_pdfs(members, rebuilt)
+            if index_pdf_document(rebuilt).page_count != next_page - 1:
+                raise PdfError("Merged page count differs from manifest ranges")
+            if manifest_data != json.loads(before[sources.manifest]):
+                candidates[sources.manifest] = (
+                    json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n"
+                )
         after_pdf = rebuilt.read_bytes()
         units = [
             {
@@ -740,6 +1009,7 @@ def apply_source_backed_pdf_edit(
                 "path": str(p),
                 "before_text": before[p].decode(),
                 "after_text": text,
+                "before_exists": p.exists(),
             }
             for p, text in candidates.items()
             if text.encode() != before[p] and (not prepare_only or p.exists())
@@ -897,15 +1167,22 @@ def lift_orphan_pdf_to_html(
     style = root / "print.css"
     style.write_text(css or _print_css(path.parent))
     rebuilt = root / "lifted.pdf"
-    _compile_sources(
+    counts = _compile_sources(
         [(p, p.read_text()) for p in source_paths], style.read_text(), rebuilt, root
     )
+    members = []
+    next_page = 1
+    for p, count in zip(source_paths, counts):
+        members.append(
+            {"path": str(p), "pages": list(range(next_page, next_page + count))}
+        )
+        next_page += count
     manifest = path.with_suffix(".glass-sources.json")
     before_manifest = manifest.read_text() if manifest.exists() else ""
     after_manifest = (
         json.dumps(
             {
-                "sources": [{"path": str(p)} for p in source_paths],
+                "sources": members,
                 "stylesheets": [str(style)],
                 "method": "semantic_lift",
             },
