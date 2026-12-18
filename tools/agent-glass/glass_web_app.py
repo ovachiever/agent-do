@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from base64 import b64decode, b64encode
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from functools import cached_property
 import json
 import os
@@ -20,6 +19,11 @@ import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
 import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent-design"))
+
+from glass_core import GlassAnchor, GlassModelRouter, TextPatchUnit, classify_target
+from types import SimpleNamespace
 
 from design_browser import DesignError
 from design_spec import parse_design_md
@@ -581,7 +585,7 @@ def format_human_event(event: dict[str, Any]) -> str:
         state_word = "paused" if payload.get("frozen") else "resumed"
         return f"[animation_freeze] {state_word} ({payload.get('pausedCount', 0)} animations)"
 
-    if kind in ("remove_change", "toggle_change", "reset_changes"):
+    if kind in ("remove_change", "reset_changes"):
         target_id = payload.get("changeId") or payload.get("mode") or "all"
         return f"[{kind}] {target_id}"
 
@@ -661,7 +665,7 @@ class ChangeEntry:
 
 @dataclass
 class LiveEditSession:
-    """State for live source edits during `design canvas --watch`."""
+    """State for live source edits during `glass --watch`."""
 
     project_root: Path
     cwd: Path
@@ -669,7 +673,6 @@ class LiveEditSession:
     design_path: str | None = None
     undo_stack: list[UndoFrame] = field(default_factory=list)
     page_history: list[dict[str, Any]] = field(default_factory=list)
-    baseline: dict[Path, tuple[bytes | None, int]] = field(default_factory=dict)
     changes: list[ChangeEntry] = field(default_factory=list)
     next_change_seq: int = 1
     history_path: Path | None = None
@@ -682,6 +685,18 @@ class LiveEditSession:
     emit: Callable[[str, bool], None] | None = None
     creds_hydrated: bool = False
     last_model_used: str | None = None
+    target: Any = None
+
+    @cached_property
+    def glass(self):
+        from glass_session import GlassSession
+        target = self.target or classify_target(self.project_root.as_uri())
+        result = GlassSession(target, SimpleNamespace(design=Path(self.design_path) if self.design_path else None, project_root=self.project_root))
+        if self.history_path is not None:
+            from glass_core import MarginaliaStore, TransactionJournal
+            result.store = MarginaliaStore(self.history_path)
+            result.journal = TransactionJournal(self.history_path)
+        return result
 
 
 _GIT_TOPLEVEL_CACHE: dict[str, Path | None] = {}
@@ -1232,7 +1247,7 @@ def _is_edit_packet(payload: dict[str, Any]) -> bool:
     if kind == "layout_reorder":
         od = payload.get("orderDiff")
         return isinstance(od, dict) and od.get("fromIndex") != od.get("toIndex")
-    if kind in ("remove_change", "toggle_change", "reset_changes"):
+    if kind in ("remove_change", "reset_changes"):
         target_id = payload.get("changeId") or payload.get("mode") or "all"
         return f"[{kind}] {target_id}"
 
@@ -1261,7 +1276,7 @@ def _merge_token_diffs(first: list[Any], later: list[Any]) -> list[dict[str, Any
     return [merged[p] for p in order]
 
 
-CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "toggle_change", "reset_changes"})
+CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "reset_changes"})
 
 
 def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1277,7 +1292,7 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
         if not isinstance(payload, dict):
             continue
         kind = payload.get("kind")
-        if kind in CHANGE_HISTORY_KINDS:
+        if kind in CHANGE_HISTORY_KINDS or kind in {"ask", "apply_thread"}:
             out.append(payload)
             open_tweaks.clear()
             continue
@@ -1502,6 +1517,8 @@ def _push_hud(session: LiveEditSession, method: str, arg: dict[str, Any]) -> Non
                     "entries": [{**row, "tx_id": row["id"]} for row in arg["changes"]],
                 }
             )
+        elif method == "setThreads":
+            session.native_hud.send({"type": "threads", "items": arg["threads"]})
         elif method == "setLiveStatus":
             state = "editing" if arg["state"] == "applying" else arg["state"]
             session.native_hud.send(
@@ -1591,126 +1608,27 @@ def _sync_change_history_hud(session: LiveEditSession) -> None:
     _push_hud(session, "setChangeHistory", session_history_snapshot(session))
 
 
-def _encode_opt_bytes(data: bytes | None) -> str | None:
-    return None if data is None else b64encode(data).decode("ascii")
-
-
-def _decode_opt_bytes(raw: Any) -> bytes | None:
-    if raw is None:
-        return None
-    return b64decode(str(raw).encode("ascii"))
-
-
-def save_session_history(session: LiveEditSession) -> None:
-    """Persist baseline + change stack to `.dev/design/canvas-history.json` when configured."""
-    target = session.history_path
-    if target is None:
-        return
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "schema": "agent-do.design.canvas-history.v1",
-            "next_change_seq": session.next_change_seq,
-            "baseline": [
-                {
-                    "path": str(path),
-                    "bytes": _encode_opt_bytes(data),
-                    "mode": mode,
-                }
-                for path, (data, mode) in session.baseline.items()
-            ],
-            "changes": [
-                {
-                    "id": e.id,
-                    "kind": e.kind,
-                    "intent": e.intent,
-                    "summary": e.summary,
-                    "files": e.files,
-                    "payload": e.payload,
-                    "model": e.model,
-                    "turn_id": e.turn_id,
-                    "enabled": e.enabled,
-                    "rebased": e.rebased,
-                    "snapshots": [
-                        {
-                            "path": str(s.path),
-                            "base": _encode_opt_bytes(s.base_bytes),
-                            "result": _encode_opt_bytes(s.result_bytes),
-                            "mode": s.mode,
-                        }
-                        for s in e.snapshots
-                    ],
-                }
-                for e in session.changes
-            ],
-        }
-        tmp = _stage_bytes(target, json.dumps(payload, separators=(",", ":")).encode("utf-8"), 0o600)
-        os.replace(tmp, target)
-    except Exception:  # noqa: BLE001 - history persistence must never break live edits
-        pass
-
-
 def load_session_history(session: LiveEditSession) -> bool:
-    """Restore persisted change history when every tracked file on disk still matches its head."""
-    target = session.history_path
-    if target is None or not target.is_file():
-        return False
-    try:
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("schema") != "agent-do.design.canvas-history.v1":
-            return False
-        baseline: dict[Path, tuple[bytes | None, int]] = {}
-        for item in raw.get("baseline") or []:
-            p = Path(item["path"]).resolve()
-            baseline[p] = (_decode_opt_bytes(item.get("bytes")), int(item.get("mode") or 0o644))
-        changes: list[ChangeEntry] = []
-        for item in raw.get("changes") or []:
-            snaps = [
-                ChangeFileSnapshot(
-                    path=Path(s["path"]).resolve(),
-                    base_bytes=_decode_opt_bytes(s.get("base")),
-                    result_bytes=_decode_opt_bytes(s.get("result")),
-                    mode=int(s.get("mode") or 0o644),
-                )
-                for s in (item.get("snapshots") or [])
-            ]
-            changes.append(
-                ChangeEntry(
-                    id=str(item["id"]),
-                    kind=str(item["kind"]),
-                    intent=str(item.get("intent") or ""),
-                    summary=str(item.get("summary") or ""),
-                    files=[str(f) for f in (item.get("files") or [])],
-                    payload=dict(item.get("payload") or {}),
-                    snapshots=snaps,
-                    model=item.get("model"),
-                    turn_id=item.get("turn_id"),
-                    enabled=bool(item.get("enabled", True)),
-                    rebased=bool(item.get("rebased", False)),
-                )
-            )
-        # Verify current disk matches the expected head of the active stack; if the user
-        # ran `git checkout` or edited files externally while stopped, start a clean slate.
-        expected_head: dict[Path, bytes | None] = {p: data for p, (data, _m) in baseline.items()}
-        for entry in changes:
-            if entry.enabled:
-                for snap in entry.snapshots:
-                    expected_head[snap.path] = snap.result_bytes
-        for path, expected_bytes in expected_head.items():
-            actual_bytes = path.read_bytes() if path.is_file() else None
-            if actual_bytes != expected_bytes:
-                return False
-        session.baseline = baseline
-        session.changes = changes
-        session.next_change_seq = max(int(raw.get("next_change_seq") or 1), len(changes) + 1)
-        _rebuild_legacy_stacks_from_changes(session)
-        return bool(changes)
-    except Exception:  # noqa: BLE001
-        return False
+    entries = session.glass.journal.list_transactions()
+    session.changes = []
+    for tx in entries:
+        if tx["status"] != "active":
+            continue
+        meta = tx.get("verifications", {}).get("live", {})
+        snapshots = [ChangeFileSnapshot(Path(u["path"]),
+            u["before_text"].encode() if u.get("before_exists", True) else None,
+            u["after_text"].encode() if u.get("after_exists", True) else None, 0o644)
+            for u in tx["units"] if u["kind"] == "text_file"]
+        session.changes.append(ChangeEntry(id=tx["tx_id"], kind=meta.get("kind", "annotation"),
+            intent=meta.get("intent", tx["anchor_label"]), summary=tx["summary"],
+            files=[_rel(s.path, session) for s in snapshots], payload=meta.get("payload", {}),
+            snapshots=snapshots, model=meta.get("model"), turn_id=meta.get("turn_id")))
+    _refresh_editor_history(session)
+    return bool(session.changes)
 
 
-def _rebuild_legacy_stacks_from_changes(session: LiveEditSession) -> None:
-    """Keep `session.undo_stack` and `session.page_history` synchronized with active changes."""
+def _refresh_editor_history(session: LiveEditSession) -> None:
+    """Derive editor turn context and Undo availability from active journal records."""
     frames: list[UndoFrame] = []
     page_hist: list[dict[str, Any]] = []
     for entry in session.changes:
@@ -1739,104 +1657,30 @@ def _record_applied_change(
     model: str | None = None,
     turn_id: str | None = None,
 ) -> UndoFrame:
-    """Capture pre-write baseline/snapshots, write atomically, and append a ChangeEntry."""
-    if not any(c.enabled for c in session.changes) and not session.changes:
-        session.baseline.clear()
-    snapshots: list[ChangeFileSnapshot] = []
-    for path, new_bytes, mode in writes:
-        resolved = path.resolve()
-        existed = resolved.exists()
-        old_bytes = resolved.read_bytes() if existed else None
-        old_mode = stat.S_IMODE(resolved.stat().st_mode) if existed else mode
-        if resolved not in session.baseline:
-            session.baseline[resolved] = (old_bytes, old_mode)
-        snapshots.append(
-            ChangeFileSnapshot(
-                path=resolved,
-                base_bytes=old_bytes,
-                result_bytes=new_bytes,
-                mode=mode,
-            )
-        )
-    frame = write_transaction(writes)
+    """Publish verified source buffers and history in one shared transaction."""
+    units = []
+    frame = UndoFrame()
+    for path, data, mode in writes:
+        before = path.read_bytes() if path.exists() else None
+        units.append(TextPatchUnit(str(path), (before or b"").decode(), (data or b"").decode(),
+                                   before_exists=before is not None, after_exists=data is not None))
+        frame.append((path, before, mode))
+    session.glass.journal.apply(summary, _change_intent_label(payload), units,
+        verifications={"unique_source_matches": True, "live": {"kind": payload.get("kind"),
+            "intent": _change_intent_label(payload), "payload": payload, "model": model, "turn_id": turn_id}})
+    frame.reverse()
     if payload.get("kind") == "page_prompt":
         frame.page_turn = _page_turn_ref(payload)
-    session.undo_stack.append(frame)
-    change_id = f"chg-{session.next_change_seq}"
-    session.next_change_seq += 1
-    session.changes.append(
-        ChangeEntry(
-            id=change_id,
-            kind=str(payload.get("kind") or "annotation"),
-            intent=_change_intent_label(payload),
-            summary=summary,
-            files=list(rels),
-            payload=dict(payload),
-            snapshots=snapshots,
-            model=model,
-            turn_id=turn_id,
-            enabled=True,
-            rebased=False,
-        )
-    )
-    save_session_history(session)
+    load_session_history(session)
     _sync_change_history_hud(session)
     return frame
 
 
 def _undo_last(session: LiveEditSession) -> dict[str, Any]:
-    active_indices = [idx for idx, c in enumerate(session.changes) if c.enabled]
-    if not active_indices and not session.undo_stack:
-        _push_hud(session, "setLiveStatus", {"state": "idle", "message": "Nothing to undo", "canUndo": False})
-        _emit(session, "[live_edit] Nothing to undo")
+    active = [t for t in session.glass.journal.list_transactions() if t["status"] == "active"]
+    if not active:
         return {"action": "undo", "ok": False, "reason": "empty"}
-    if not active_indices:
-        # Fallback if a caller populated `session.undo_stack` manually without `session.changes`.
-        frame = session.undo_stack[-1]
-        write_transaction(frame)
-        session.undo_stack.pop()
-        rels = [_rel(path, session) for path, _, _ in frame]
-        label = _files_label(rels)
-        can_undo = bool(session.undo_stack)
-        status: dict[str, Any] = {"state": "saved", "message": "Reverted " + label, "canUndo": can_undo}
-        if frame.page_turn is not None:
-            if session.page_history:
-                session.page_history.pop()
-            status.update(frame.page_turn, reverted=True)
-        _push_hud(session, "setLiveStatus", status)
-        detail = "" if len(rels) == 1 else ": " + ", ".join(rels)
-        _emit(session, f"[live_edit] Reverted {label}{detail}")
-        return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo}
-
-    last_idx = active_indices[-1]
-    dropped = session.changes[last_idx]
-    if last_idx == len(session.changes) - 1:
-        # Fast top-of-stack LIFO undo (identical file order and messages to classic Undo).
-        frame = session.undo_stack[-1]
-        write_transaction(frame)
-        session.undo_stack.pop()
-        session.changes.pop()
-        if not session.changes:
-            session.baseline.clear()
-        rels = [_rel(path, session) for path, _, _ in frame]
-        if frame.page_turn is not None and session.page_history:
-            session.page_history.pop()
-    else:
-        target = [c for idx, c in enumerate(session.changes) if idx != last_idx]
-        rels = _replay_change_stack(session, target)
-
-    save_session_history(session)
-    _sync_change_history_hud(session)
-    label = _files_label(rels)
-    can_undo = any(c.enabled for c in session.changes)
-    status = {"state": "saved", "message": "Reverted " + label, "canUndo": can_undo}
-    if dropped.kind == "page_prompt":
-        turn_ref = {"turnId": dropped.turn_id} if dropped.turn_id else {}
-        status.update(turn_ref, reverted=True)
-    _push_hud(session, "setLiveStatus", status)
-    detail = "" if len(rels) == 1 else ": " + ", ".join(rels)
-    _emit(session, f"[live_edit] Reverted {label}{detail}")
-    return {"action": "undo", "ok": True, "files": rels, "canUndo": can_undo, "changeId": dropped.id}
+    return _remove_change({"changeId": active[-1]["tx_id"]}, session)
 
 
 def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
@@ -2845,7 +2689,6 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
         model=session.last_model_used,
         turn_id=payload.get("turnId") if isinstance(payload.get("turnId"), str) else None,
     )
-    session.page_history.append({"prompt": prompt, "files": rels, "summary": summary})
 
     label = _files_label(rels)
     applied_payload: dict[str, Any] = {
@@ -2867,379 +2710,55 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     return result
 
 
-class _MergeConflictError(Exception):
-    """Internal signal that 3-way patch merge hit a true hunk or symbol conflict."""
-
-
-def _git_merge_three_way(current_bytes: bytes, base_bytes: bytes, result_bytes: bytes) -> bytes:
-    """Run `git merge-file --quiet -p` across three UTF-8 buffers; raise `_MergeConflictError` on conflict."""
-    if current_bytes == base_bytes or current_bytes == result_bytes:
-        return result_bytes
-    if result_bytes == base_bytes:
-        return current_bytes
-    with tempfile.TemporaryDirectory(prefix="canvas-3way-") as tmp_dir:
-        tmp = Path(tmp_dir)
-        cur_p = tmp / "current"
-        base_p = tmp / "base"
-        res_p = tmp / "result"
-        cur_p.write_bytes(current_bytes)
-        base_p.write_bytes(base_bytes)
-        res_p.write_bytes(result_bytes)
-        try:
-            proc = subprocess.run(
-                ["git", "merge-file", "--quiet", "-p", str(cur_p), str(base_p), str(res_p)],
-                capture_output=True,
-                check=False,
-                timeout=5,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise _MergeConflictError(str(exc)) from exc
-        if proc.returncode != 0:
-            raise _MergeConflictError("overlapping line edits")
-        return proc.stdout
-
-
-def _three_way_merge_entry_on_vfs(
-    entry: ChangeEntry,
-    vfs: dict[Path, tuple[bytes | None, int]],
-    session: LiveEditSession,
-) -> list[ChangeFileSnapshot]:
-    """Attempt fast-path or 3-way merge of `entry` onto `vfs`; raise `_MergeConflictError` if conflicting."""
-    merged_snaps: list[ChangeFileSnapshot] = []
-    before_markup: dict[Path, str] = {}
-    after_markup: dict[Path, str] = {}
-    candidate_css: dict[Path, str] = {}
-    for vpath, (vbytes, _vmode) in vfs.items():
-        if vpath.suffix == ".css" and vbytes is not None:
-            try:
-                candidate_css[vpath] = vbytes.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-
-    for snap in entry.snapshots:
-        path = snap.path.resolve()
-        cur = _vfs_read_bytes(path, vfs)
-        base = snap.base_bytes
-        res = snap.result_bytes
-        mode = _vfs_mode(path, vfs, snap.mode)
-        if cur == base:
-            new_res = res
-        elif base is None:
-            if cur is None:
-                new_res = res
-            elif cur == res:
-                new_res = res
-            else:
-                raise _MergeConflictError(f"{_rel(path, session)} created by multiple changes")
-        elif res is None:
-            if cur is None:
-                new_res = None
-            else:
-                raise _MergeConflictError(f"{_rel(path, session)} modified and deleted")
-        elif cur is None:
-            raise _MergeConflictError(f"{_rel(path, session)} missing in intermediate state")
-        else:
-            new_res = _git_merge_three_way(cur, base, res)
-
-        if path.suffix == ".css" and new_res is not None:
-            try:
-                candidate_css[path] = new_res.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-        elif path.suffix != ".css" and new_res is not None:
-            try:
-                if cur is not None:
-                    before_markup[path] = cur.decode("utf-8")
-                after_markup[path] = new_res.decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-        merged_snaps.append(
-            ChangeFileSnapshot(path=path, base_bytes=cur, result_bytes=new_res, mode=mode)
-        )
-
-    if after_markup:
-        unresolved = find_unresolved_custom_classes(
-            before_markup=before_markup,
-            after_markup=after_markup,
-            candidate_css=candidate_css,
-            project_root=session.project_root.resolve(),
-            tokens=session.tokens,
-        )
-        if unresolved:
-            raise _MergeConflictError(
-                "depends on dropped CSS classes: " + ", ".join("." + c for c in unresolved)
-            )
-    return merged_snaps
-
-
-def _resynthesize_entry_on_vfs(
-    entry: ChangeEntry,
-    vfs: dict[Path, tuple[bytes | None, int]],
-    session: LiveEditSession,
-    prior_page_history: list[dict[str, Any]],
-) -> tuple[list[ChangeFileSnapshot], str, list[str], str | None]:
-    """Tier-2 fallback: re-apply `entry.payload` against `vfs` via the session patcher/LLM."""
-    payload = entry.payload
-    patcher = session.patcher or _llm_patcher(session)
-    session.last_model_used = None
-    _push_hud(
-        session,
-        "setLiveStatus",
-        {
-            "state": "applying",
-            "message": f"Replaying: {entry.summary[:44]}...",
-            "canUndo": bool(session.undo_stack),
-        },
-    )
-
-    if entry.kind != "page_prompt" and not payload.get("nativeMultiFile"):
-        target = resolve_target_source_file(payload, session.project_root, session.cwd)
-        if target is None:
-            raise LiveEditError(f"cannot replay '{entry.intent}': target source file no longer resolves")
-        cur_bytes = _vfs_read_bytes(target.path, vfs)
-        if cur_bytes is None:
-            raise LiveEditError(f"cannot replay '{entry.intent}': {_rel(target.path, session)} was removed")
-        cur_mode = _vfs_mode(target.path, vfs)
-        content = cur_bytes.decode("utf-8")
-        rel = _rel(target.path, session)
-        messages = build_live_edit_messages(payload, rel, content, target.line, session.tokens)
-        _append_native_context(messages, session)
-        plan = patcher(
-            {
-                "payload": payload,
-                "file": rel,
-                "path": str(target.path),
-                "line": target.line,
-                "tier": target.tier,
-                "content": content,
-                "tokens": session.tokens,
-                "messages": messages,
-                "schema": LIVE_EDIT_SCHEMA,
-            }
-        )
-        if not isinstance(plan, dict):
-            raise LiveEditError("rebased edit plan must be a JSON object")
-        updated = apply_search_replace(content, plan.get("edits"), target.line)
-        summary = str(plan.get("summary") or entry.summary).strip()
-        snap = ChangeFileSnapshot(
-            path=target.path.resolve(),
-            base_bytes=cur_bytes,
-            result_bytes=updated.encode("utf-8"),
-            mode=cur_mode,
-        )
-        return [snap], summary, [rel], session.last_model_used or entry.model
-
-    # Whole-page `page_prompt` re-synthesis against virtual_fs:
-    labels: dict[str, Path] = {}
-    files: list[tuple[str, str]] = []
-    candidate_paths = list(resolve_page_source_files(payload, session.project_root, session.cwd))
-    for vpath, (vbytes, _vm) in vfs.items():
-        if vbytes is not None and vpath not in candidate_paths and vpath.suffix in PAGE_EDIT_EXTENSIONS:
-            candidate_paths.append(vpath)
-    for path in candidate_paths:
-        raw_b = _vfs_read_bytes(path, vfs)
-        if raw_b is None:
-            continue
-        try:
-            text = raw_b.decode("utf-8")
-        except UnicodeDecodeError:
-            continue
-        label = _rel(path, session)
-        label = path.as_posix() if label in labels else label
-        labels[label] = path.resolve()
-        files.append((label, text))
-    if not files:
-        raise LiveEditError(f"cannot replay '{entry.intent}': no mounted source files available")
-
-    project_root, cwd = session.project_root.resolve(), session.cwd.resolve()
-    roots = _allowed_roots(project_root, cwd)
-    line_hints: dict[Path, int] = {}
-    for element in payload.get("selectedElements") or []:
-        raw = element.get("sourceFile") if isinstance(element, dict) else None
-        located = _locate_raw_source(raw, project_root, cwd, roots) if isinstance(raw, str) else None
-        if located is not None and located[1] is not None:
-            line_hints.setdefault(located[0], located[1])
-
-    model_override = _validated_page_model_override(payload)
-    messages = build_page_edit_messages(payload, files, session.tokens, prior_page_history)
-    _append_native_context(messages, session)
-    req: dict[str, Any] = {
-        "role": "code" if payload.get("nativeMultiFile") else "page_edit",
-        "payload": payload,
-        "files": files,
-        "tokens": session.tokens,
-        "messages": messages,
-        "schema": PAGE_EDIT_SCHEMA,
-    }
-    if model_override:
-        req["model_override"] = model_override
-    try:
-        plan = patcher(req)
-    except AssertionError as exc:
-        raise LiveEditError(
-            f"Change '{entry.summary}' overlapped directly with the removed change and needs a live model to rebase"
-        ) from exc
-    if not isinstance(plan, dict):
-        raise LiveEditError("rebased page edit plan must be a JSON object")
-    writes = plan_page_writes(plan, labels, session, line_hints, virtual_fs=vfs)
-    snaps = [
-        ChangeFileSnapshot(
-            path=wpath.resolve(),
-            base_bytes=_vfs_read_bytes(wpath, vfs),
-            result_bytes=wbytes,
-            mode=wmode,
-        )
-        for wpath, wbytes, wmode in writes
-    ]
-    rels = [_rel(wpath, session) for wpath, _, _ in writes]
-    summary = str(plan.get("summary") or entry.summary).strip()
-    return snaps, summary, rels, session.last_model_used or entry.model
-
-
-def _replay_change_stack(
-    session: LiveEditSession,
-    candidate_entries: list[ChangeEntry],
-) -> list[str]:
-    """Replay enabled entries in `candidate_entries` atop `session.baseline` and swap disk atomically."""
-    vfs: dict[Path, tuple[bytes | None, int]] = {
-        path.resolve(): (data, mode) for path, (data, mode) in session.baseline.items()
-    }
-    updated_entries: list[ChangeEntry] = []
-    prior_page_hist: list[dict[str, Any]] = []
-
-    for entry in candidate_entries:
-        if not entry.enabled:
-            updated_entries.append(entry)
-            continue
-        rebased_flag = entry.rebased
-        summary = entry.summary
-        rels = list(entry.files)
-        model = entry.model
-        try:
-            merged_snaps = _three_way_merge_entry_on_vfs(entry, vfs, session)
-        except _MergeConflictError:
-            merged_snaps, summary, rels, model = _resynthesize_entry_on_vfs(
-                entry, vfs, session, prior_page_hist
-            )
-            rebased_flag = True
-        for snap in merged_snaps:
-            vfs[snap.path] = (snap.result_bytes, snap.mode)
-        next_entry = replace(
-            entry,
-            snapshots=merged_snaps,
-            summary=summary,
-            files=rels,
-            model=model,
-            rebased=rebased_flag,
-        )
-        updated_entries.append(next_entry)
-        if next_entry.kind == "page_prompt":
-            prior_page_hist.append(
-                {"prompt": next_entry.intent, "files": list(rels), "summary": summary}
-            )
-
-    disk_writes: list[FileState] = []
-    for path, (target_bytes, target_mode) in vfs.items():
-        current_disk = path.read_bytes() if path.is_file() else None
-        if current_disk != target_bytes:
-            disk_writes.append((path, target_bytes, target_mode))
-    # Write CSS before components, and removals after modifications.
-    disk_writes.sort(key=lambda item: (item[1] is None, item[0].suffix != ".css"))
-    if disk_writes:
-        write_transaction(disk_writes)
-
-    session.changes = updated_entries
-    if not session.changes:
-        session.baseline.clear()
-    _rebuild_legacy_stacks_from_changes(session)
-    return [_rel(path, session) for path, _, _ in disk_writes]
-
-
-def _remove_change(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
-    change_id = str(payload.get("changeId") or "").strip()
-    target = next((c for c in session.changes if c.id == change_id), None)
-    if target is None:
-        raise LiveEditError(f"change '{change_id or '(empty)'}' is not in the current session history")
-    remaining = [c for c in session.changes if c.id != change_id]
-    _push_hud(
-        session,
-        "setLiveStatus",
-        {"state": "applying", "message": "Removing change & replaying stack...", "canUndo": bool(session.undo_stack)},
-    )
-    rels = _replay_change_stack(session, remaining)
-    save_session_history(session)
+def _remove_change(payload, session):
+    tx = session.glass.journal.undo(str(payload.get("changeId") or ""))
+    load_session_history(session)
     _sync_change_history_hud(session)
-    can_undo = any(c.enabled for c in session.changes)
-    label = _files_label(rels) if rels else _files_label(target.files)
-    status: dict[str, Any] = {
-        "state": "saved",
-        "message": f"Removed change ({label})",
-        "canUndo": can_undo,
-    }
-    if target.kind == "page_prompt" and target.turn_id:
-        status.update({"turnId": target.turn_id, "reverted": True})
-    _push_hud(session, "setLiveStatus", status)
-    _emit(session, f"[live_edit] Removed {change_id} ({target.summary}); updated {', '.join(rels) or '0 files'}")
-    return {"action": "remove_change", "ok": True, "changeId": change_id, "files": rels, "canUndo": can_undo}
+    rels = [_rel(Path(u["path"]), session) for u in tx["units"]]
+    turn_id = tx.get("verifications", {}).get("live", {}).get("turn_id")
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Reverted " + _files_label(rels), "canUndo": bool(session.changes), **({"turnId": turn_id, "reverted": True} if turn_id else {})})
+    _emit(session, "[live_edit] Reverted " + _files_label(rels) + ": " + ", ".join(rels))
+    return {"action": "undo", "ok": True, "changeId": tx["tx_id"],
+            "files": [_rel(Path(u["path"]), session) for u in tx["units"]], "canUndo": bool(session.changes)}
 
 
-def _toggle_change(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
-    change_id = str(payload.get("changeId") or "").strip()
-    target = next((c for c in session.changes if c.id == change_id), None)
-    if target is None:
-        raise LiveEditError(f"change '{change_id or '(empty)'}' is not in the current session history")
-    desired = payload.get("enabled")
-    next_enabled = (not target.enabled) if not isinstance(desired, bool) else desired
-    candidate = [
-        replace(c, enabled=next_enabled) if c.id == change_id else c
-        for c in session.changes
-    ]
-    verb_ing = "Re-applying" if next_enabled else "Muting"
-    _push_hud(
-        session,
-        "setLiveStatus",
-        {"state": "applying", "message": f"{verb_ing} change...", "canUndo": bool(session.undo_stack)},
-    )
-    rels = _replay_change_stack(session, candidate)
-    save_session_history(session)
-    _sync_change_history_hud(session)
-    can_undo = any(c.enabled for c in session.changes)
-    word = "Re-applied" if next_enabled else "Muted"
-    label = _files_label(rels) if rels else _files_label(target.files)
-    status: dict[str, Any] = {
-        "state": "saved",
-        "message": f"{word} change ({label})",
-        "canUndo": can_undo,
-    }
-    if target.kind == "page_prompt" and target.turn_id:
-        status.update({"turnId": target.turn_id, "reverted": not next_enabled})
-    _push_hud(session, "setLiveStatus", status)
-    _emit(session, f"[live_edit] {word} {change_id} ({target.summary}); updated {', '.join(rels) or '0 files'}")
-    return {
-        "action": "toggle_change",
-        "ok": True,
-        "changeId": change_id,
-        "enabled": next_enabled,
-        "files": rels,
-        "canUndo": can_undo,
-    }
+def _reset_changes(payload, session):
+    active = [t for t in session.glass.journal.list_transactions() if t["status"] == "active"]
+    for tx in reversed(active):
+        _remove_change({"changeId": tx["tx_id"]}, session)
+    return {"action": "reset_changes", "ok": True, "canUndo": False}
 
 
-def _reset_changes(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
-    clear_all = str(payload.get("mode") or "").strip().lower() == "clear"
-    candidate = [] if clear_all else [replace(c, enabled=False) for c in session.changes]
-    _push_hud(
-        session,
-        "setLiveStatus",
-        {"state": "applying", "message": "Resetting to clean baseline...", "canUndo": bool(session.undo_stack)},
-    )
-    rels = _replay_change_stack(session, candidate)
-    save_session_history(session)
-    _sync_change_history_hud(session)
-    msg = "Cleared change history" if clear_all else f"Reset to baseline ({_files_label(rels) if rels else 'clean'})"
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": msg, "canUndo": False})
-    _emit(session, f"[live_edit] {msg}")
-    return {"action": "reset_changes", "ok": True, "mode": "clear" if clear_all else "mute_all", "files": rels, "canUndo": False}
+def _ask_glass(payload, session):
+    question = str(payload.get("prompt") or payload.get("comment") or "")
+    loc = {"selector": payload.get("elementPath", "screen")}
+    if payload.get("sourceFile"):
+        resolved = resolve_target_source_file(payload, session.project_root, session.cwd)
+        if resolved is None:
+            raise LiveEditError("Selected source could not be resolved")
+        loc = {"path": str(resolved.path), "line": resolved.line or 1}
+    anchor = GlassAnchor(uuid.uuid4().hex, "native_ax" if session.native_target else "dom",
+                        loc.get("path") or loc["selector"], loc, {"target": session.glass.target.raw_target})
+    images = _capture_hud_free_viewport(session)
+    if (session.native_target or session.browser_screenshot) and not images:
+        raise LiveEditError("Screenshot unavailable for Challenge / Ask")
+    history = []
+    thread_id = payload.get("threadId")
+    if thread_id:
+        thread = next((t for t in session.glass.store.list_threads(status="open") if t["thread_id"] == thread_id), None)
+        if thread is None:
+            raise LiveEditError("Unknown or resolved thread")
+        anchor, history = GlassAnchor(**thread["anchor"]), thread["turns"]
+    choice = payload.get("model_choice") or payload.get("pageModel") or "opus"
+    router = GlassModelRouter("opus" if choice == "auto" else choice)
+    response = router.ask_socratic(question, target=session.glass.target, anchor=anchor,
+        context={"selection": payload, "sources": session.glass.source_context(anchor)}, history=history, images=images)
+    extra = {"citations": response["citations"], "suggested_edit": response["suggested_edit"], "model": router.model}
+    thread = (session.glass.store.reply_thread(thread_id, question, response["answer"], **extra) if thread_id
+              else session.glass.store.create_thread(anchor, question, response["answer"], **extra))
+    _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": response["answer"], "canUndo": bool(session.changes), **_page_turn_ref(payload)})
+    return {"action": "ask", "ok": True, "thread": thread}
 
 
 def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any] | None:
@@ -3252,12 +2771,16 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
         return None
     try:
         kind = payload.get("kind")
+        if kind == "ask":
+            return _ask_glass(payload, session)
+        if kind == "apply_thread":
+            anchor, instruction = session.glass.store.build_edit_instruction_from_thread(payload.get("threadId", ""))
+            payload = {**payload, "kind": "page_prompt", "prompt": instruction, "sourceFiles": [anchor.locator["path"]] if "path" in anchor.locator else []}
+            kind = "page_prompt"
         if kind == "undo_edit":
             return _undo_last(session)
         if kind == "remove_change":
             return _remove_change(payload, session)
-        if kind == "toggle_change":
-            return _toggle_change(payload, session)
         if kind == "reset_changes":
             return _reset_changes(payload, session)
         if not _is_edit_packet(payload):
@@ -3306,6 +2829,8 @@ def _native_packet(
     event: dict[str, Any], hierarchy: dict[str, Any], root: Path
 ) -> dict[str, Any]:
     """Translate the Glass wire protocol at its owning consumer boundary."""
+    if event.get("kind") in {"ask", "apply_thread"}:
+        return event
     if event.get("kind") == "undo_entry":
         return {"kind": "remove_change", "changeId": event.get("tx_id")}
     packet = dict(event)
@@ -3406,12 +2931,11 @@ def run_native_canvas(args: argparse.Namespace) -> int:
     )
     sink = Path(
         os.environ.get("AGENT_DO_CANVAS_SINK")
-        or root / ".dev/design/canvas-events.jsonl"
+        or root / ".dev/glass/canvas-events.jsonl"
     ).resolve()
     sink.parent.mkdir(parents=True, exist_ok=True)
-    history = Path(
-        os.environ.get("AGENT_DO_CANVAS_HISTORY") or sink.parent / "canvas-history.json"
-    ).resolve()
+    glass_target = classify_target(ios=ios or bool(metro and not app), app=app, metro=metro)
+    history = Path(os.environ.get("AGENT_DO_CANVAS_HISTORY") or glass_target.sidecar_path).resolve()
     passive = bool(getattr(args, "passive", False))
     as_json = bool(getattr(args, "json", False))
     test_patcher = os.environ.get(TEST_PATCHER_ENV)
@@ -3422,6 +2946,7 @@ def run_native_canvas(args: argparse.Namespace) -> int:
             tokens=ctx["tokens"],
             design_path=ctx["design_path"],
             history_path=history,
+            target=glass_target,
             native_hud=hud,
             native_target=target,
             native_screenshot_path=sink.parent / "canvas-native.png",
@@ -3436,6 +2961,7 @@ def run_native_canvas(args: argparse.Namespace) -> int:
         )
         load_session_history(session)
         _sync_change_history_hud(session)
+        _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
 
         def refresh() -> dict[str, Any]:
             current = inspect_native_hierarchy(
@@ -3460,10 +2986,12 @@ def run_native_canvas(args: argparse.Namespace) -> int:
                     return 0
                 if event.get("kind") == "request_elements":
                     refresh()
-                elif not passive and event.get("kind") in {
+                elif (not passive or event.get("kind") == "ask") and event.get("kind") in {
                     "annotation",
                     "page_prompt",
                     "undo_entry",
+                    "ask",
+                    "apply_thread",
                 }:
                     try:
                         hud.send({"type": "status", "state": "editing"})
@@ -3630,7 +3158,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         )
 
     live_session: LiveEditSession | None = None
-    if live_edit:
+    if watch:
         test_patcher = os.environ.get(TEST_PATCHER_ENV)
 
         def _browser_eval(script: str) -> Any:
@@ -3669,7 +3197,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         history_path = (
             Path(history_override).resolve()
             if history_override
-            else (sink_path.parent / "canvas-history.json").resolve()
+            else classify_target(url).sidecar_path
         )
         live_session = LiveEditSession(
             project_root=project_root,
@@ -3677,6 +3205,7 @@ def run_canvas(args: argparse.Namespace) -> int:
             tokens=dict(design_ctx["tokens"]),
             design_path=design_ctx["design_path"],
             history_path=history_path,
+            target=classify_target(url),
             patcher=_env_test_patcher(test_patcher) if test_patcher else None,
             browser_eval=_browser_eval,
             browser_screenshot=_browser_screenshot,
@@ -3691,6 +3220,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         )
         if restored:
             _sync_change_history_hud(live_session)
+        _push_hud(live_session, "setThreads", {"threads": live_session.glass.store.list_threads(status="open")})
 
     stop_requested = False
 
@@ -3732,6 +3262,8 @@ def run_canvas(args: argparse.Namespace) -> int:
                     locked = True
                     break
             if live_session is not None and batch:
+                if passive:
+                    batch = [e for e in batch if (e.get("payload") or e).get("kind") == "ask"]
                 apply_live_canvas_batch(batch, live_session)
             if locked:
                 return 0

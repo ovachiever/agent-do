@@ -6,7 +6,7 @@
     ·
     <a href="#five-core-subsystems">Five Subsystems</a>
     ·
-    <a href="#all-104-bundled-tools-by-domain">104 Tools</a>
+    <a href="#all-105-bundled-tools-by-domain">105 Tools</a>
     ·
     <a href="#native-hooks-across-five-agent-runtimes">5 Runtimes</a>
   </p>
@@ -15,7 +15,7 @@
   </p>
 </div>
 
-`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **104 production tools** (`977` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design, anti-slop prose, and repository hygiene gates.
+`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **105 production tools** (`981` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design, anti-slop prose, and repository hygiene gates.
 
 ---
 
@@ -44,7 +44,7 @@ agent-do manna serve --open
 
 # Live-editing frontend design system (Cmd+K Ask Page + element HUD) and 3-viewport UI audit
 agent-do design init --explore 3
-agent-do design canvas http://localhost:3000 --watch
+agent-do glass http://localhost:3000 --watch
 agent-do design audit http://localhost:3000 --json
 
 # Offline anti-slop prose linter (PDF/Office/Markdown, whole-manuscript --pool) & repo hygiene
@@ -63,7 +63,7 @@ agent-do find playwright
 
 | What breaks with raw coding agents | What `agent-do` replaces it with |
 | :--- | :--- |
-| **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **104 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
+| **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **105 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
 | **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live `Ask Page` (`Cmd+K`) browser chat with viewport screenshot eyes + Opus 5.5 / Gemini 4 Neon hands editing `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
@@ -86,9 +86,9 @@ Running five or ten agents against one repository requires separating *what work
 
 ---
 
-### 2. Live-Editing Frontend Design Engine (`agent-do design`)
+### 2. Design and Interactive Glass (`agent-do design` + `agent-do glass`)
 
-`agent-do design` replaces prompt-to-CSS guesswork with four stateless commands (`init`, `asset`, `canvas`, `audit`) backed by a root `DESIGN.md` specification:
+`agent-do design` provides three commands (`init`, `asset`, `audit`) backed by a root `DESIGN.md` specification. `agent-do glass` opens the interactive workspace for Web, Simulator/macOS apps, PDF binders and Excel models:
 
 ```bash
 # 1. Deal 3 orthogonal material archetypes across /proto-1..3, or compile locked DESIGN.md tokens
@@ -101,7 +101,7 @@ agent-do design asset layers "morning warehouse loading bay" --plates 4
 agent-do design asset photo "industrial steel architecture"
 
 # 3. Open the live browser HUD: talk to the whole page (Cmd+K), click elements, scrub tokens, or reorder siblings
-agent-do design canvas http://localhost:3000 --watch
+agent-do glass http://localhost:3000 --watch
 
 # 4. Run <100ms static checks (--fast) or 375/768/1440 rendered DOM physics + spatial vision audit
 agent-do design audit http://localhost:3000 --json
@@ -109,7 +109,16 @@ agent-do design audit http://localhost:3000 --json
 
 - **`design init`:** Compiles and lints CSS Color 4 OKLCH palettes, WCAG contrast ratios, fluid typography, and DTCG `{token.path}` references into `.design/tokens.css` and Tailwind v4 `@theme` blocks. During exploration (`--explore 3`), it inspects monorepo manifests and route topology to deal orthogonal directions from 50 human material archetypes paired with 21 layout macrostructures; `--lock` promotes the winner and prunes unselected prototype routes cleanly.
 - **`design asset`:** Produces editable `<svg>` vector groups bound to `var(--color-*)` and `var(--font-*)` tokens, pixel-registered RGBA foreground/midground/background depth plates (verifying `>= 99.9%` opaque Layer-0 background inpainting for zero-JS CSS scroll/pointer parallax), and `>= 1600px` Wikimedia Commons CC0/CC-BY photography with generated attribution components.
-- **`design canvas`:** Injects a closed Shadow-DOM HUD (`<agent-do-canvas>`) over Chrome DevTools Protocol with zero npm dependencies and strict-CSP immunity. Starts in `Interact` passthrough mode so text inputs and navigation work natively; resolves clicks to exact `file.tsx:line:col` locations via an in-browser Base64-VLQ V3 SourceMap decoder (including Next.js bundler and React 19 Flight Server Component `about://React/Server/` frame normalization plus `tsconfig.json` `@/*` primitive lookup); includes an **`Ask Page` (`Cmd+K` / `Ctrl+K`)** whole-page chat bar equipped with live HUD-free viewport screenshot eyes, an `[Opus 5.5 | Neon | Sonnet]` model pill (`page_edit` role), and conversational memory; and under `--watch` **live-edits your real source files on disk** (with pre-write CSS/JSX symbol linker verification and bounded self-repair so coupled `.tsx` + `.css` edits never leave dangling classes) so Next.js or Vite Fast Refresh updates the browser in seconds, backed by a right-hand **`Changes` pullout drawer** (`Cmd+Shift+H`) where you can mute (`✓`) or remove (`×`) any individual earlier edit and cleanly 3-way-merge the remaining changes live onto disk.
+- **`glass`:** Opens a Shadow-DOM Web HUD, native app overlay, PDFKit binder, or workbook studio. `inspect` shows landmarks and history; `ask` starts a non-mutating Challenge thread; `apply` verifies an explicit edit; `undo` reverts a selected transaction while preserving independent changes. Web source maps and native AX inspection connect selections to source. PDF edits reflow backing Markdown/HTML with a prose gate or use vector operations. Workbook edits recalculate formulas and refuse integrity failures. Threads and changes persist across CLI and HUD sessions. Conflicting undo requests name the later transactions and leave files untouched.
+
+```bash
+agent-do glass --ios --metro
+agent-do glass ask binder.pdf "Do these figures support the conclusion?" --select p14
+agent-do glass apply binder.pdf --from-thread THREAD_ID --source report.md
+agent-do glass ask model.xlsx "What drives burn?" --select "Burn!F19"
+agent-do glass undo model.xlsx --list
+```
+
 - **`design audit`:** Runs sub-100ms AST token and template-cliche checks (`--fast`) on every file save, then runs a 3-pass headless browser audit across `375x812`, `768x1024`, and `1440x900` (`+ 320px` overflow walk) combining unanchored multimodal spatial vision critique with **63** rendered DOM physics, contrast, orphan-wrap, and template-cliche rules. Runtime `Stop` hooks hold turn completion whenever touched UI files lack a clean audit receipt.
 
 ---
@@ -149,9 +158,9 @@ agent-do hygiene guard install
 
 Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapping each verb to five execution beats (**Connect -> Snapshot -> Interact -> Verify -> Save**) and seven behavioral attributes (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`, `own_state`).
 
-- **Quantified safety surface (`harness contracts surface --json`):** Across `104` tools and `977` declared commands, `554` verbs are read-only (safe for parallel fan-out), `573` perform writes, `63` are marked `destructive` (gated in natural-language mode unless authorized), `32` are `sensitive`, and `11` are `passthrough`.
+- **Quantified safety surface (`harness contracts surface --json`):** Across `105` tools and `981` declared commands, `554` verbs are read-only (safe for parallel fan-out), `577` perform writes, `63` are marked `destructive` (gated in natural-language mode unless authorized), `32` are `sensitive`, and `11` are `passthrough`.
 - **Four continuous CI gates (`./test.sh`):**
-  1. `harness contracts validate --strict`: Enforces 100% contract coverage (`104/104`, zero warnings), concurrency alignment (`16` `read`, `17` `write`, `71` `mixed`), and output-cap provenance (`bounds:`).
+  1. `harness contracts validate --strict`: Enforces 100% contract coverage (`105/105`, zero warnings), concurrency alignment (`16` `read`, `17` `write`, `71` `mixed`), and output-cap provenance (`bounds:`).
   2. `harness contracts drift`: Diffs every tool's declared commands against its live `--help` output so undocumented or unimplemented promises fail CI.
   3. `harness contracts audit`: Probes read-only verbs in an isolated sandbox to verify valid `--json` output and zero stray writes.
   4. `harness bounds drift`: Verifies that declared output and token limits match published model/API ceilings in `models.yaml`.
@@ -189,7 +198,7 @@ Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapp
 
 ---
 
-## All 104 Bundled Tools by Domain
+## All 105 Bundled Tools by Domain
 
 Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.md)**.
 
@@ -197,7 +206,7 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 | :--- | :--- |
 | **Multi-Agent Core & Governance** (`12`) | `manna`, `coord`, `zpc`, `context`, `brief`, `harness`, `models`, `spec`, `swarm`, `agent`, `sessions`, `learn` |
 | **Browser, Web & API Capture** (`4`) | `browse` (headless/headed Playwright + `@ref` snapshots + SSO login), `unbrowse` (traffic-to-skill capture), `api`, `auth` (encrypted SSO/TOTP/passkey/mailbox auth orchestrator) |
-| **Design, Prose & Repository Quality** (`4`) | `design` (`init`, `asset`, `canvas`, `audit`), `deai` (352-rule prose/PDF/Office linter), `hygiene` (source leaks, scratch files, code checks, documentation links, Git guards), `figma` |
+| **Design, Glass, Prose & Repository Quality** (`5`) | `design` (`init`, `asset`, `audit`), `glass` (`open`, `inspect`, `ask`, `apply`, `undo`), `deai` (352-rule prose/PDF/Office linter), `hygiene` (source leaks, scratch files, code checks, documentation links, Git guards), `figma` |
 | **Git, GitHub, Reviews & CI** (`5`) | `git` (secret-scanned commits, worktrees, Managed Integration), `gh` (inbox, PRs, threads, checks, merge), `ci` (failure triage), `coderabbit`, `linear` |
 | **Cloud, Hosting, DNS & Observability** (`12`) | `cloudflare`, `vercel`, `render`, `supabase`, `gcp`, `cloud`, `docker`, `k8s`, `vm`, `namecheap`, `dns`, `ssh` |
 | **Monitoring, Logs & Incident Response** (`5`) | `sentry`, `betterstack`, `cronitor`, `logs`, `metrics` |
@@ -229,7 +238,7 @@ Any shell-capable agent or CI runner can also call `agent-do` directly with zero
 
 ## Internal Model Routing (`models.yaml`)
 
-`agent-do` centralizes its own internal model calls (natural-language intent routing, `suggest` reranking, Manna Steward planning, ZPC offline curation, Nano Banana media generation, spatial vision audits, and live `design canvas` source patching) in [models.yaml](models.yaml):
+`agent-do` centralizes its own internal model calls (natural-language intent routing, `suggest` reranking, Manna Steward planning, ZPC offline curation, Nano Banana media generation, spatial vision audits, and live `glass` source patching) in [models.yaml](models.yaml):
 
 - **9 capability roles across 4 providers** (`anthropic`, `openai`, `openrouter`, `google`): `fast`, `steward_intake`, `steward_board`, `vision` (`150s` timeout), `code` (`90s` timeout), `page_edit` (`150s` timeout), `deep`, `corpus_audit`, and `media` (`300s` timeout).
 - **Out-of-the-box public fallbacks:** Every role chain ends in generally available public models (`claude-opus-4-6`, `claude-haiku-4-5-20251001`, `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.5-flash-image`, `gpt-4.1`), so fresh installations work immediately with any single provider key.
@@ -274,7 +283,7 @@ bash tools/agent-context/test/integration.sh   # Context FTS5 integration tests
 ## Documentation
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)**: Dispatcher routing flow, contract/bounds enforcement math, Manna state machine, and runtime adapters
-- **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 104 tools, command verbs, and safety classifications
+- **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 105 tools, command verbs, and safety classifications
 - **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: Hook wiring, coordination doorbell protocol, and turn-end `Stop` gates across all five runtimes
 - **[docs/LAUNCH-IDENTITY.md](docs/LAUNCH-IDENTITY.md)**: Host-anchored session identity and launcher environment-clearing contract
 - **[docs/ZPC-V2.md](docs/ZPC-V2.md)**: Sensor-tripwire memory design and offline curation workflow

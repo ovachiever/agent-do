@@ -1,4 +1,4 @@
-/* agent-do design canvas — Closed-Shadow-DOM Live HUD, 4-Tier React 18/19 V3 SourceMap VLQ Resolver, & Token-Snapped DOM Scrubber */
+/* agent-do glass — Closed-Shadow-DOM Live HUD, 4-Tier React 18/19 V3 SourceMap VLQ Resolver, & Token-Snapped DOM Scrubber */
 (function () {
   "use strict";
 
@@ -2929,7 +2929,8 @@
       const blueprint = await collectPageBlueprint(attached);
       const activeModel = currentPageModelOption();
       const packetPayload = {
-        kind: "page_prompt",
+        kind: state.glassMode === "ask" ? "ask" : "page_prompt",
+        threadId: state.glassThreadId || null,
         captureMode: "page_prompt",
         turnId: turn.id,
         prompt,
@@ -4116,30 +4117,14 @@
       return Promise.resolve(null);
     }
     state.live.state = "applying";
-    state.live.message = "Removing change & replaying stack\u2026";
+    state.live.message = "Reverting selected change\u2026";
     renderLiveStatus();
     return emitPacket({ kind: "remove_change", changeId: id });
   }
 
-  function requestToggleChange(changeId, enabled) {
-    const id = String(changeId || "").trim();
-    if (!id) {
-      return Promise.resolve(null);
-    }
-    const payload = { kind: "toggle_change", changeId: id };
-    if (typeof enabled === "boolean") {
-      payload.enabled = enabled;
-    }
-    state.live.state = "applying";
-    state.live.message =
-      enabled === false ? "Muting change\u2026" : "Replaying changes\u2026";
-    renderLiveStatus();
-    return emitPacket(payload);
-  }
-
   function requestResetChanges(mode) {
     const cleanMode =
-      String(mode || "").toLowerCase() === "clear" ? "clear" : "mute_all";
+      String(mode || "").toLowerCase() === "clear" ? "clear" : "all";
     state.live.state = "applying";
     state.live.message =
       cleanMode === "clear"
@@ -4191,7 +4176,7 @@
     } else {
       els.historyReset.textContent = "Reset All";
       els.historyReset.disabled = busy || hist.activeCount === 0;
-      els.historyReset.setAttribute("data-reset-mode", "mute_all");
+      els.historyReset.setAttribute("data-reset-mode", "all");
     }
 
     const list = els.historyList;
@@ -4200,7 +4185,7 @@
       const empty = document.createElement("div");
       empty.className = "history-empty";
       empty.textContent =
-        "No live edits yet in this session. Each Ask Page or element edit lands here in plain English so you can mute (\u2713) or remove (\u00d7) any single change while keeping the rest.";
+        "No live edits yet in this session. Each Ask Page or element edit lands here in plain English so you can undo any single change while keeping independent edits.";
       list.appendChild(empty);
       return;
     }
@@ -4211,24 +4196,6 @@
       item.className = "history-item";
       item.setAttribute("data-change-id", entry.id);
       item.setAttribute("data-enabled", String(Boolean(entry.enabled)));
-
-      const toggle = document.createElement("button");
-      toggle.type = "button";
-      toggle.className = "history-toggle";
-      toggle.disabled = busy;
-      toggle.textContent = entry.enabled ? "\u2713" : "";
-      toggle.title = entry.enabled
-        ? "Temporarily mute this change (keep in list)"
-        : "Re-apply this change";
-      toggle.setAttribute(
-        "aria-label",
-        (entry.enabled ? "Mute change #" : "Re-apply change #") + entry.index,
-      );
-      toggle.setAttribute("aria-pressed", String(Boolean(entry.enabled)));
-      toggle.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        requestToggleChange(entry.id, !entry.enabled);
-      });
 
       const body = document.createElement("div");
       body.className = "history-body";
@@ -4285,10 +4252,32 @@
         requestRemoveChange(entry.id);
       });
 
-      item.appendChild(toggle);
       item.appendChild(body);
       item.appendChild(remove);
       list.appendChild(item);
+    }
+  }
+
+  function setThreads(value) {
+    state.glassThreads = Array.isArray(value.threads) ? value.threads : [];
+    const root = state.glassThreadContainer;
+    if (!root) return;
+    root.textContent = "";
+    for (const thread of state.glassThreads) {
+      const row = document.createElement("section");
+      for (const turn of thread.turns) {
+        const question = document.createElement("strong"); question.textContent = turn.question;
+        const answer = document.createElement("p"); answer.textContent = turn.answer;
+        row.append(question, answer);
+        const citations = document.createElement("small");
+        citations.textContent = (turn.citations || []).map(c => typeof c === "string" ? c : c.label).join(" · ");
+        row.appendChild(citations);
+      }
+      const reply = document.createElement("button"); reply.textContent = "Reply";
+      reply.onclick = () => { state.glassMode = "ask"; if(state.glassModeSelect) state.glassModeSelect.value = "ask"; state.glassThreadId = thread.thread_id; els.pageInput.focus(); };
+      const apply = document.createElement("button"); apply.textContent = "Apply as Edit";
+      apply.onclick = () => emitPacket({kind:"apply_thread", threadId:thread.thread_id});
+      row.append(reply, apply); root.appendChild(row);
     }
   }
 
@@ -4323,13 +4312,6 @@
         els.historyList &&
         els.historyList.querySelector(
           '.history-item[data-change-id="' + cid + '"] .history-remove',
-        );
-    } else if (String(name).startsWith("change-toggle:")) {
-      const cid = String(name).slice("change-toggle:".length);
-      btn =
-        els.historyList &&
-        els.historyList.querySelector(
-          '.history-item[data-change-id="' + cid + '"] .history-toggle',
         );
     } else {
       btn = els.modeBar.querySelector(
@@ -4922,7 +4904,17 @@
     pageHead.className = "page-head";
     const pageHeadLabel = document.createElement("span");
     pageHeadLabel.className = "page-head-label";
-    pageHeadLabel.textContent = "Ask Page \u00b7 Live Eyes + Hands";
+    pageHeadLabel.textContent = "Glass";
+    const mode = document.createElement("select");
+    mode.setAttribute("aria-label", "Glass action");
+    for (const [value, label] of [["edit", "Edit"], ["ask", "Challenge / Ask"]]) {
+      const option = document.createElement("option");
+      option.value = value; option.textContent = label; mode.appendChild(option);
+    }
+    mode.value = state.glassMode || "edit";
+    state.glassModeSelect = mode;
+    mode.addEventListener("change", () => { state.glassMode = mode.value; state.glassThreadId = null; });
+    pageHead.appendChild(mode);
     const pageModels = document.createElement("div");
     pageModels.className = "page-models";
     pageModels.setAttribute("role", "group");
@@ -4951,6 +4943,10 @@
     const pageTurns = document.createElement("div");
     pageTurns.className = "page-turns";
     pageTurns.setAttribute("role", "log");
+    const threads = document.createElement("div");
+    threads.className = "glass-threads";
+    pageHead.after(threads);
+    state.glassThreadContainer = threads;
 
     const pageChip = document.createElement("div");
     pageChip.className = "page-chip";
@@ -4993,6 +4989,7 @@
     pageRow.appendChild(pageSend);
 
     pageBar.appendChild(pageHead);
+    pageBar.appendChild(threads);
     pageBar.appendChild(pageTurns);
     pageBar.appendChild(pageChip);
     pageBar.appendChild(pageRow);
@@ -5037,7 +5034,7 @@
     historyReset.disabled = true;
     historyReset.addEventListener("click", function (ev) {
       ev.stopPropagation();
-      const mode = historyReset.getAttribute("data-reset-mode") || "mute_all";
+      const mode = historyReset.getAttribute("data-reset-mode") || "all";
       requestResetChanges(mode);
     });
     const historyClose = document.createElement("button");
@@ -5388,12 +5385,12 @@
     getPageChatState,
     submitPagePrompt,
     setChangeHistory,
+    setThreads,
     getChangeHistoryState,
     openChangeDrawer,
     closeChangeDrawer,
     toggleChangeDrawer,
     requestRemoveChange,
-    requestToggleChange,
     requestResetChanges,
     collectPageBlueprint: function () {
       return collectPageBlueprint();

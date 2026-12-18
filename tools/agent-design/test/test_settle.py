@@ -188,14 +188,14 @@ class SettleTests(unittest.TestCase):
 
 
 class CliSkeletonTests(unittest.TestCase):
-    def test_help_exposes_exact_four_stateless_verbs(self) -> None:
+    def test_help_exposes_exact_three_stateless_verbs(self) -> None:
         help_text = design.build_parser().format_help()
-        for verb in ("init", "asset", "canvas", "audit"):
+        for verb in ("init", "asset", "audit"):
             self.assertIn(verb, help_text)
         for dead in ("imagine", "reproduce", "ballot", "measure", "polish"):
             self.assertNotIn(f"  {dead} ", help_text)
 
-    def test_all_four_verbs_parse_contract_flags_and_dispatch(self) -> None:
+    def test_all_three_verbs_parse_contract_flags_and_dispatch(self) -> None:
         parser = design.build_parser()
         invocations = [
             (
@@ -224,19 +224,6 @@ class CliSkeletonTests(unittest.TestCase):
                     "--json",
                 ],
                 "asset",
-            ),
-            (
-                [
-                    "canvas",
-                    "http://localhost:3000",
-                    "--watch",
-                    "--cdp",
-                    "9222",
-                    "--session",
-                    "dev",
-                    "--json",
-                ],
-                "canvas",
             ),
             (
                 [
@@ -343,22 +330,6 @@ class CliSkeletonTests(unittest.TestCase):
                 asset_payload = json.loads(out.getvalue())
                 self.assertEqual(asset_payload["kind"], "svg-layered")
 
-                # 4. canvas dispatch (fail-closed validation on missing scheme without Stage 2 stub)
-                out, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    code = design.main(
-                        [
-                            "canvas",
-                            "not-a-valid-url",
-                            "--design",
-                            str(project / "DESIGN.md"),
-                            "--json",
-                        ]
-                    )
-                self.assertEqual(code, 2)
-                canvas_err = json.loads(err.getvalue())
-                self.assertEqual(canvas_err["verb"], "canvas")
-                self.assertNotIn("Stage 2", canvas_err["error"])
 
 
 class WaitCommandTests(unittest.TestCase):

@@ -449,7 +449,7 @@ The hooks decide what to inject by looking at the repo, not configuration:
 | `$CWD/.manna/` exists | SessionStart injects the Manna board (`manna context --max-tokens 1500`) and, when `.manna/drift.yaml` contains findings, the drift greeting; SessionEnd runs `manna reconcile --fix --only dead_claim,blocker_desync --write-drift` (the only two repairs `--fix` has: claims coord positively verified dead or stopped abandoned, resolved blockers cleared; `landed_open` is advisory in every path, so a landed row is only ever reported with its next step; mn-880173) |
 | `<git-dir>/agent-do/coord/` exists | SessionEnd runs `coord stop`; SessionStart injects coord interrupts or a focus reminder when active peers exist |
 | `$CWD/.zpc/` exists | SessionStart injects zero bytes of ZPC memory (ZPC v2); mid-session sensor tripwires fire on `UserPromptSubmit` and `PreToolUse` |
-| Frontend markers (`DESIGN.md`, package.json frameworks, `.tsx`/`.vue`/`.svelte` files, Flutter) | SessionStart injects the 4-verb `agent-do design` v2 invariant (`init`, `asset`, `canvas`, `audit`) and root `DESIGN.md` lock state |
+| Frontend markers (`DESIGN.md`, package.json frameworks, `.tsx`/`.vue`/`.svelte` files, Flutter) | SessionStart injects the `agent-do design` invariant (`init`, `asset`, `audit`) and interactive `agent-do glass` surface and root `DESIGN.md` lock state |
 | `bootstrap --recommend` reports pending setup | SessionStart raises the bootstrap prompt (native macOS dialog by default, context ask otherwise; `AGENT_DO_BOOTSTRAP_PROMPT_MODE=native|context|disabled` overrides). A nonempty board without strict identity/config surfaces `legacy board: run agent-do manna migrate` |
 
 A repo with none of these gets the tooling reminder and project-scoped suggestions only.

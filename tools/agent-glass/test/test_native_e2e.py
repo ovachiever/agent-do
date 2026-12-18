@@ -14,11 +14,16 @@ import unittest
 from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1]
+ROOT = TOOL.parents[1]
 sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(ROOT / "tools/agent-design"))
+sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 sys.path.insert(0, str(TOOL.parents[1] / "lib"))
 import ai_router
 import design
-import design_canvas as canvas
+import glass
+sys.path.insert(0, str(ROOT / "tools/agent-design/test"))
+import glass_web_app as canvas
 import design_audit as audit
 from design_native_bridge import NativeTarget, NativeBridgeError
 from test_mobile_audit import png
@@ -162,13 +167,13 @@ class NativeIntegrationTests(unittest.TestCase):
         parser = design.build_parser()
         self.assertEqual(
             set(parser._subparsers._group_actions[0].choices),
-            {"init", "asset", "canvas", "audit"},
+            {"init", "asset", "audit"},
         )
         self.assertEqual(parser.parse_args(["init"]).target, "auto")
-        args = parser.parse_args(["canvas", "--ios", "--metro"])
+        args = glass.build_parser().parse_args(["open", "--ios", "--metro"])
         self.assertIs(args.ios, True)
         self.assertEqual(args.metro, "http://localhost:8081")
-        self.assertIsNone(args.url)
+        self.assertIsNone(args.target)
         self.assertEqual(
             parser.parse_args(["audit", "--app", "Notes"]).appearances, "current"
         )
@@ -196,23 +201,23 @@ class NativeIntegrationTests(unittest.TestCase):
 
     def test_native_cli_routing_and_conflicting_targets(self):
         for argv in (
-            ["canvas", "--ios"],
-            ["canvas", "--metro"],
-            ["canvas", "--app", "Notes"],
+            ["open", "--ios"],
+            ["open", "--metro"],
+            ["open", "--app", "Notes"],
         ):
             with patch.object(canvas, "run_native_canvas", return_value=0) as run:
-                self.assertEqual(design.main(argv), 0)
+                self.assertEqual((glass.main(argv) if argv[0] == "open" else design.main(argv)), 0)
                 run.assert_called_once()
         for argv in (
-            ["canvas"],
-            ["canvas", "http://localhost", "--ios"],
-            ["canvas", "--app", "Notes", "--ios"],
-            ["canvas", "http://localhost", "--metro"],
+            ["open"],
+            ["open", "http://localhost", "--ios"],
+            ["open", "--app", "Notes", "--ios"],
+            ["open", "http://localhost", "--metro"],
             ["audit", "--ios", "--fast", "View.swift"],
             ["audit", "--app", "Notes", "--appearances", "dark"],
         ):
             with self.subTest(argv=argv):
-                self.assertNotEqual(design.main(argv), 0)
+                self.assertNotEqual((glass.main(argv) if argv[0] == "open" else design.main(argv)), 0)
 
     def test_glass_annotations_edit_and_undo_tsx_and_swift(self):
         for ext, content in (
@@ -241,7 +246,7 @@ class NativeIntegrationTests(unittest.TestCase):
                     self.undo(),
                     {"kind": "closed"},
                 ]
-                self.assertEqual(design.main(["canvas", "--ios", "--json"]), 0)
+                self.assertEqual(glass.main(["open", "--ios", "--json"]), 0)
                 self.assertEqual(path.read_text(), content)
                 self.assertIn("After", self.observed[-1][path.name])
                 self.assertEqual(self.requests[-1]["role"], "code")
@@ -299,7 +304,7 @@ class NativeIntegrationTests(unittest.TestCase):
                 self.undo(),
                 {"kind": "closed"},
             ]
-            self.assertEqual(design.main(["canvas", "--app", "99", "--json"]), 0)
+            self.assertEqual(glass.main(["open", "--app", "99", "--json"]), 0)
             self.assertIn("Before", first.read_text())
             self.assertIn("Before", second.read_text())
             self.assertEqual(self.requests[-1]["role"], "page_edit")
@@ -333,7 +338,7 @@ class NativeIntegrationTests(unittest.TestCase):
             {"kind": "annotation", "element": {"id": "screen"}, "note": "Change this"},
             {"kind": "closed"},
         ]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("After", a.read_text())
         self.assertIn("Other", b.read_text())
         self.assertEqual(self.requests[-1]["role"], "code")
@@ -367,7 +372,7 @@ class NativeIntegrationTests(unittest.TestCase):
             self.undo(),
             {"kind": "closed"},
         ]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn(">C<", self.observed[-1]["A.tsx"])
         self.assertIn(">D<", self.observed[-1]["B.tsx"])
         self.assertIn(">A<", a.read_text())
@@ -384,7 +389,7 @@ class NativeIntegrationTests(unittest.TestCase):
         ]
         annotation = {"kind": "annotation", "element": {"id": "screen"}, "note": "Edit"}
         self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("First", path.read_text())
         self.assertIn("Two", path.read_text())
         self.assertEqual(len(self.requests), 2)
@@ -393,7 +398,7 @@ class NativeIntegrationTests(unittest.TestCase):
         )
         self.assertTrue(history)
 
-    def test_native_multifile_annotation_conflict_replays_with_code_role(self):
+    def test_native_multifile_annotation_conflict_refuses_without_model_replay(self):
         path = self.write("Views/Alpha.swift", "import SwiftUI\n// Before\n")
         other = self.write("Views/Beta.swift", "import SwiftUI\n// Other\n")
         self.plans = [
@@ -425,13 +430,21 @@ class NativeIntegrationTests(unittest.TestCase):
             "note": "Change this",
         }
         self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("Two", path.read_text())
         self.assertIn("Other", other.read_text())
-        self.assertEqual(len(self.requests), 3)
-        self.assertEqual(self.requests[-1]["role"], "code")
-        self.assertIn("DesignTokens", self.requests[-1]["messages"][-1]["content"])
-        self.assertFalse(any(c.get("state") == "error" for c in self.commands))
+        self.assertEqual(len(self.requests), 2)
+        self.assertTrue(any(c.get("state") == "error" for c in self.commands))
+
+    def test_native_challenge_is_read_only_and_persistent(self):
+        path = self.write("Views/Alpha.swift", "import SwiftUI\n// Before\n")
+        self.events = [{"kind": "ask", "prompt": "Why this layout?"}, {"kind": "closed"}]
+        answer = {"answer": "Check the spacing.", "citations": ["[Views/Alpha.swift:2]"], "contradictions": [], "suggested_edit": None}
+        with patch.object(canvas.GlassModelRouter, "ask_socratic", return_value=answer):
+            self.assertEqual(glass.main(["open", "--ios", "--passive"]), 0)
+        self.assertEqual(path.read_text(), "import SwiftUI\n// Before\n")
+        self.assertFalse(self.requests)
+        self.assertTrue(any(c.get("type") == "threads" and c.get("items") for c in self.commands))
 
     def test_source_resolution_preserves_lines_and_root_entrypoints(self):
         path = self.write("App.tsx", "export const App = () => <Text>Before</Text>;\n")
@@ -458,17 +471,17 @@ class NativeIntegrationTests(unittest.TestCase):
             {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
             {"kind": "closed"},
         ]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("After", path.read_text())
         self.events = [self.undo(), {"kind": "closed"}]
         self.commands = []
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("Before", path.read_text())
         self.assertEqual(len(self.requests), 1)
 
     def test_token_only_workspace_never_becomes_a_screen_edit(self):
         self.events = [{"kind": "page_prompt", "prompt": "Change"}, {"kind": "closed"}]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertFalse(self.requests)
         self.assertTrue(any(c.get("state") == "error" for c in self.commands))
         self.assertFalse(any(c.get("state") == "saved" for c in self.commands))
@@ -507,7 +520,7 @@ class NativeIntegrationTests(unittest.TestCase):
             }
         ] * 2
         self.events = [{"kind": "page_prompt", "prompt": "Both"}, {"kind": "closed"}]
-        self.assertEqual(design.main(["canvas", "--ios"]), 0)
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("Before", a.read_text())
         self.assertIn("Untouched", b.read_text())
         self.assertTrue(any(c.get("state") == "error" for c in self.commands))
@@ -522,7 +535,7 @@ class NativeIntegrationTests(unittest.TestCase):
             {"kind": "closed"},
         ]
         with patch.object(canvas, "capture_target_screenshot") as capture:
-            self.assertEqual(design.main(["canvas", "--ios", "--passive"]), 0)
+            self.assertEqual(glass.main(["open", "--ios", "--passive"]), 0)
             capture.assert_not_called()
         self.assertFalse(self.requests)
         self.assertIn("Before", path.read_text())
@@ -537,7 +550,7 @@ class NativeIntegrationTests(unittest.TestCase):
         with patch.object(
             canvas, "capture_target_screenshot", side_effect=NativeBridgeError("denied")
         ):
-            self.assertEqual(design.main(["canvas", "--ios"]), 0)
+            self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("Before", path.read_text())
         self.assertFalse(self.requests)
         self.assertTrue(any(c.get("state") == "error" for c in self.commands))

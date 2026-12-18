@@ -98,12 +98,12 @@ class TestCIPlan(unittest.TestCase):
     def test_browser_and_design_tools_enable_playwright(self) -> None:
         design_plan = plan_ci(
             REPO_ROOT,
-            changed_files=["tools/agent-design/design_canvas.py"],
+            changed_files=["tools/agent-glass/glass_web_app.py"],
         )
         self.assertEqual(design_plan.tier, "targeted")
         self.assertTrue(design_plan.needs_browser)
-        self.assertIn("tools/agent-design/test/test_canvas.py", design_plan.suites)
-        self.assertIn("tools/agent-design/test/test_canvas_live.py", design_plan.suites)
+        self.assertIn("tools/agent-glass/test/test_canvas.py", design_plan.suites)
+        self.assertIn("tools/agent-glass/test/test_canvas_live.py", design_plan.suites)
         self.assertIn("tools/agent-design/test/test_e2e_v2.py", design_plan.suites)
 
         browse_plan = plan_ci(

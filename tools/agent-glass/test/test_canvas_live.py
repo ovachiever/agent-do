@@ -1,4 +1,4 @@
-"""Live hot-reload source editing for `design canvas --watch` plus the 150s vision role timeout."""
+"""Live hot-reload source editing for `glass open --watch` plus the 150s vision role timeout."""
 
 from __future__ import annotations
 
@@ -13,14 +13,17 @@ import tempfile
 import threading
 import unittest
 import uuid
+from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1]
 ROOT = TOOL.parents[1]
 sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(ROOT / "tools/agent-design"))
+sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 sys.path.insert(0, str(ROOT / "lib"))
 
-import design  # noqa: E402
-import design_canvas as dc  # noqa: E402
+import glass as design  # noqa: E402
+import glass_web_app as dc  # noqa: E402
 
 HERO_TSX = """import React from "react";
 
@@ -299,10 +302,28 @@ class LiveEditTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.project.hero.stat().st_mode), 0o751)
         last_status = rec.hud_calls("setLiveStatus")[-1]
         self.assertEqual(last_status, {"state": "saved", "message": "Reverted src/components/Hero.tsx", "canUndo": False})
-        self.assertIn(("[live_edit] Reverted src/components/Hero.tsx", False), rec.lines)
+        self.assertTrue(any("Reverted src/components/Hero.tsx" in line for line, _ in rec.lines))
         empty = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
         self.assertEqual(empty["ok"], False)
         self.assertEqual(self.project.hero.read_bytes(), self.original)
+
+    def test_challenge_and_reply_persist_without_source_mutation(self):
+        rec = RecordingSession(self.project, [])
+        before = self.project.hero.read_bytes()
+        answer = {"answer": "Check the heading.", "citations": ["[src/components/Hero.tsx:7]"],
+                  "contradictions": [], "suggested_edit": "Clarify the heading"}
+        with patch.object(dc.GlassModelRouter, "ask_socratic", return_value=answer) as model:
+            result = dc.apply_live_canvas_batch([{"payload": {"kind": "ask", "prompt": "Why?", "sourceFile": "src/components/Hero.tsx:7"}}], rec.session)[0]
+            self.assertTrue(result["ok"], result)
+            thread_id = result["thread"]["thread_id"]
+            reply = dc.apply_live_canvas_event({"kind": "ask", "prompt": "What would disprove it?", "threadId": thread_id}, rec.session)
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(len(model.call_args.kwargs["history"]), 1)
+        self.assertEqual(self.project.hero.read_bytes(), before)
+        self.assertEqual(rec.requests, [])
+        self.assertEqual(rec.session.glass.journal.list_transactions(), [])
+        self.assertEqual(len(rec.session.glass.store.list_threads()[0]["turns"]), 2)
+        self.assertTrue(rec.hud_calls("setThreads"))
 
     def test_non_edit_packets_never_touch_files(self) -> None:
         rec = RecordingSession(self.project, [])
@@ -933,15 +954,16 @@ class PageEditTests(unittest.TestCase):
         dc.apply_live_canvas_event(page_prompt("tighten gap"), rec.session)
         dc.apply_live_canvas_event(page_prompt("psychedelic eggs"), rec.session)
         dc.apply_live_canvas_event(page_prompt("compact footer"), rec.session)
-        self.assertEqual([c.id for c in rec.session.changes], ["chg-1", "chg-2", "chg-3"])
+        ids = [c.id for c in rec.session.changes]
+        self.assertEqual(len(set(ids)), 3)
         self.assertEqual(len(rec.requests), 3)
         self.assertTrue((self.project.root / "components/Eggs.tsx").exists())
 
         # Remove middle change chg-2: pure 3-way merge (zero extra LLM calls!) drops chg-2 while keeping chg-1 and chg-3!
-        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": "chg-2"}, rec.session)
+        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": ids[1]}, rec.session)
         self.assertTrue(removed["ok"], removed)
         self.assertEqual(len(rec.requests), 3, "disjoint hunks in the same file must merge via 3-way git merge-file without calling LLM")
-        self.assertEqual([c.id for c in rec.session.changes], ["chg-1", "chg-3"])
+        self.assertEqual([c.id for c in rec.session.changes], [ids[0], ids[2]])
         self.assertFalse((self.project.root / "components/Eggs.tsx").exists())
         self.assertIn("--space-lg: 24px;", self.css.read_text(encoding="utf-8"))
         after_remove = self.page.read_text(encoding="utf-8")
@@ -949,32 +971,17 @@ class PageEditTests(unittest.TestCase):
         self.assertNotIn("Psychedelic Eggs", after_remove)
         self.assertIn("Compact Footer", after_remove)
 
-        # Mute chg-1 temporarily: chg-3 stays live while chg-1 reverts cleanly.
-        muted = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-1", "enabled": False}, rec.session)
-        self.assertTrue(muted["ok"], muted)
-        after_mute = self.page.read_text(encoding="utf-8")
-        self.assertIn('<main className="grid gap-6">', after_mute)
-        self.assertIn("Compact Footer", after_mute)
-
-        # Re-enable chg-1: both chg-1 and chg-3 are live again.
-        reenabled = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-1", "enabled": True}, rec.session)
-        self.assertTrue(reenabled["ok"], reenabled)
-        self.assertIn('<main className="grid gap-3">', self.page.read_text(encoding="utf-8"))
-        self.assertIn("Compact Footer", self.page.read_text(encoding="utf-8"))
-
-        # Reset All returns disk to 100% clean baseline while preserving rows muted for cherry-picking.
+        # A second out-of-order inverse leaves the independent footer intact.
+        removed_first = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": ids[0]}, rec.session)
+        self.assertTrue(removed_first["ok"], removed_first)
+        self.assertIn('<main className="grid gap-6">', self.page.read_text())
+        self.assertIn("Compact Footer", self.page.read_text())
         reset_res = dc.apply_live_canvas_event({"kind": "reset_changes"}, rec.session)
         self.assertTrue(reset_res["ok"], reset_res)
         self.assertEqual(self.snapshot(), baseline_snap)
-        self.assertEqual([(c.id, c.enabled) for c in rec.session.changes], [("chg-1", False), ("chg-3", False)])
+        self.assertEqual(rec.session.changes, [])
 
-        # Cherry-pick ONLY chg-3 back onto clean baseline!
-        pick3 = dc.apply_live_canvas_event({"kind": "toggle_change", "changeId": "chg-3", "enabled": True}, rec.session)
-        self.assertTrue(pick3["ok"], pick3)
-        self.assertIn('<main className="grid gap-6">', self.page.read_text(encoding="utf-8"))
-        self.assertIn("Compact Footer", self.page.read_text(encoding="utf-8"))
-
-    def test_overlapping_hunk_conflict_triggers_tier2_intent_resynthesis(self) -> None:
+    def test_overlapping_hunk_refuses_without_model_or_disk_mutation(self) -> None:
         # chg-1 and chg-2 edit the exact same line; dropping chg-1 triggers Tier-2 re-synthesis of chg-2 atop clean T0.
         plan1 = {
             "edits": [{"file": "components/Header.tsx", "search": '<header className="flex gap-4">Studio</header>', "replace": '<header className="flex gap-8 bg-pink-200">Studio</header>'}],
@@ -996,14 +1003,13 @@ class PageEditTests(unittest.TestCase):
         dc.apply_live_canvas_event(page_prompt("rename brand to Acoustic Studio"), rec.session)
         self.assertEqual(len(rec.requests), 2)
 
-        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": "chg-1"}, rec.session)
-        self.assertTrue(removed["ok"], removed)
-        self.assertEqual(len(rec.requests), 3, "true overlapping hunk must trigger Tier-2 re-synthesis")
-        self.assertEqual(
-            self.header.read_text(encoding="utf-8"),
-            'export function Header() {\n  return <header className="flex gap-4">Acoustic Studio</header>;\n}\n',
-        )
-        self.assertTrue(rec.session.changes[0].rebased)
+        before = self.snapshot()
+        first, second = [c.id for c in rec.session.changes]
+        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": first}, rec.session)
+        self.assertFalse(removed["ok"], removed)
+        self.assertIn(second, removed["error"])
+        self.assertEqual(len(rec.requests), 2)
+        self.assertEqual(self.snapshot(), before)
 
     def test_persisted_history_restores_across_restart_and_invalidates_on_external_checkout(self) -> None:
         hist_file = self.project.root / ".dev/design/canvas-history.json"
@@ -1016,14 +1022,17 @@ class PageEditTests(unittest.TestCase):
         rec2 = RecordingSession(self.project, [])
         rec2.session.history_path = hist_file
         self.assertTrue(dc.load_session_history(rec2.session))
-        self.assertEqual([c.id for c in rec2.session.changes], ["chg-1"])
+        self.assertEqual([c.id for c in rec2.session.changes], [c.id for c in rec1.session.changes])
 
         # External manual edit (e.g. `git checkout`) invalidates stale persisted history safely.
         self.page.write_text(PAGE_TSX, encoding="utf-8")
         rec3 = RecordingSession(self.project, [])
         rec3.session.history_path = hist_file
-        self.assertFalse(dc.load_session_history(rec3.session))
-        self.assertEqual(rec3.session.changes, [])
+        self.assertTrue(dc.load_session_history(rec3.session))
+        original = self.snapshot()
+        refused = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec3.session)
+        self.assertFalse(refused["ok"])
+        self.assertEqual(self.snapshot(), original)
 
 
 class RoleTimeoutAndCliTests(unittest.TestCase):
@@ -1042,13 +1051,13 @@ class RoleTimeoutAndCliTests(unittest.TestCase):
 
     def test_apply_and_passive_flags(self) -> None:
         parser = design.build_parser()
-        args = parser.parse_args(["canvas", "http://x", "--watch"])
+        args = parser.parse_args(["open", "http://x", "--watch"])
         self.assertEqual((args.watch, args.apply, args.passive), (True, False, False))
-        args = parser.parse_args(["canvas", "http://x", "--watch", "--passive"])
+        args = parser.parse_args(["open", "http://x", "--watch", "--passive"])
         self.assertTrue(args.passive)
         with self.assertRaises(SystemExit):
-            parser.parse_args(["canvas", "http://x", "--watch", "--apply", "--passive"])
-        self.assertEqual(design.main(["canvas", "http://127.0.0.1:9", "--apply"]), 2)
+            parser.parse_args(["open", "http://x", "--watch", "--apply", "--passive"])
+        self.assertEqual(design.main(["open", "http://127.0.0.1:9", "--apply"]), 2)
 
 
 class FakeBrowseDaemon:
@@ -1148,8 +1157,8 @@ class WatchLoopEndToEndTests(unittest.TestCase):
             proc = subprocess.run(
                 [
                     sys.executable,
-                    str(TOOL / "design.py"),
-                    "canvas",
+                    str(TOOL / "glass.py"),
+                    "open",
                     "http://fake.test/",
                     "--session",
                     session,
@@ -1190,7 +1199,8 @@ class WatchLoopEndToEndTests(unittest.TestCase):
         self.assertNotIn("[live_edit]", proc.stderr)
         scripts = daemon.scripts()
         self.assertTrue(any('"liveEdit":false' in s for s in scripts))
-        self.assertEqual(daemon.hud_pushes(), [])
+        self.assertTrue(any("setThreads" in p for p in daemon.hud_pushes()))
+        self.assertFalse(any("onLiveApplied" in p for p in daemon.hud_pushes()))
 
 
 if __name__ == "__main__":

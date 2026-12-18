@@ -16,6 +16,8 @@ TOOL_DIR = Path(__file__).resolve().parents[1]
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
 
+sys.path.insert(0, str(TOOL_DIR.parent / "agent-glass"))
+
 import design
 from design_init import (
     build_design_md_content,
@@ -467,7 +469,7 @@ class DesignSpecAndCraftLinterTests(unittest.TestCase):
         self.assertEqual(unknowns[0].get("suggestion"), "rounded")
         self.assertIn("Did you mean 'rounded'?", unknowns[0]["message"])
 
-        # Top-level primitives key is allowed for design canvas Tier-4 Code-Connect
+        # Top-level primitives key is allowed for Glass Tier-4 Code-Connect
         with_primitives = self.valid_md.replace(
             'status: "locked"\n',
             'status: "locked"\nprimitives:\n  Button: "import { Button } from \'@/components/ui/button\'"\n',
@@ -765,7 +767,7 @@ class DesignInitEvolutionaryAndCliTests(unittest.TestCase):
     ) -> None:
         import design_asset
         import design_audit
-        import design_canvas
+        import glass_web_app
         from design_browser import DesignError
         import design_spec
 
@@ -795,7 +797,7 @@ typography:
             )
 
             with patch.object(design_spec, "yaml", None):
-                canvas_ctx = design_canvas.load_design_context(
+                canvas_ctx = glass_web_app.load_design_context(
                     design_md, "http://127.0.0.1:3000/proto-1", cwd=root
                 )
                 self.assertEqual(canvas_ctx["tokens"]["--color-primary"], "#1a2b3c")
@@ -819,7 +821,7 @@ typography:
             for yaml_override in (design_spec.yaml, None):
                 with patch.object(design_spec, "yaml", yaml_override):
                     with self.assertRaises(DesignError):
-                        design_canvas.load_design_context(
+                        glass_web_app.load_design_context(
                             malformed_md, "http://127.0.0.1:3000", cwd=root
                         )
                     with self.assertRaises(DesignError):

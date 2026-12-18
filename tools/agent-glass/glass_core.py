@@ -151,7 +151,7 @@ def classify_target(
         raise GlassError("Choose either ios or app")
     if ios or app is not None:
         identity = json.dumps(
-            {"ios": ios, "app": app, "target": raw, "metro": metro}, sort_keys=True
+            {"ios": ios, "app": app, "target": raw}, sort_keys=True
         )
         return GlassTarget("native_app", identity, ios=ios, app=app, metro=metro)
     if not raw:
@@ -478,6 +478,8 @@ class TextPatchUnit:
     path: str
     before_text: str
     after_text: str
+    before_exists: bool = True
+    after_exists: bool = True
     kind: str = field(default="text_file", init=False)
 
 
@@ -768,7 +770,7 @@ class TransactionJournal(_Sidecar):
                 self._publish(prepared, data, originals)
         return copy.deepcopy(entry)
 
-    def undo(self, tx_id: str):
+    def undo(self, tx_id: str, *, cells: set[tuple[str, str]] | None = None):
         with self.locked() as data:
             transactions = data.get("transactions", [])
             index = next(
@@ -780,6 +782,23 @@ class TransactionJournal(_Sidecar):
             if entry["status"] != "active":
                 raise GlassError("Transaction already undone")
             units = self._units(entry["units"])
+            remaining = []
+            if cells is not None:
+                if (
+                    len(units) != 1
+                    or units[0]["kind"] != "sheet_cells"
+                    or units[0].get("structure_snapshot_b64")
+                ):
+                    raise GlassError("Cell undo requires a cell-only transaction")
+                available = {(c["sheet"], c["cell"]) for c in units[0]["cells"]}
+                if not cells or not cells <= available:
+                    raise GlassError("Cell does not belong to an active transaction")
+                remaining = [
+                    c for c in units[0]["cells"] if (c["sheet"], c["cell"]) not in cells
+                ]
+                units[0]["cells"] = [
+                    c for c in units[0]["cells"] if (c["sheet"], c["cell"]) in cells
+                ]
             later = [t for t in transactions[index + 1 :] if t["status"] == "active"]
             for unit in units:
                 if unit.get("structure_snapshot_b64"):
@@ -798,8 +817,15 @@ class TransactionJournal(_Sidecar):
                             "Structural workbook changed since recording", ids
                         )
             with self._stage(units, inverse=True, later=later) as (prepared, originals):
-                entry["status"] = "undone"
-                entry["undone_at"] = _now()
+                if remaining:
+                    entry.setdefault("original_units", copy.deepcopy(entry["units"]))
+                    entry["units"][0]["cells"] = remaining
+                    entry.setdefault("undone_cells", []).extend(
+                        {"sheet": s, "cell": c} for s, c in sorted(cells)
+                    )
+                else:
+                    entry["status"] = "undone"
+                    entry["undone_at"] = _now()
                 self._publish(prepared, data, originals)
             return copy.deepcopy(entry)
 
@@ -815,10 +841,10 @@ class TransactionJournal(_Sidecar):
             rebuilds = []
             for i, unit in enumerate(units):
                 path = self._path(unit)
-                current = path.read_bytes()
+                current = path.read_bytes() if path.exists() else None
                 originals[path] = current
                 staged = Path(directory) / f"{i}{path.suffix}"
-                staged.write_bytes(current)
+                staged.write_bytes(current or b"")
                 prepared[str(path)] = staged
                 conflicts = [
                     (t, u) for t in later for u in t["units"] if self._path(u) == path
@@ -826,9 +852,35 @@ class TransactionJournal(_Sidecar):
                 kind = unit["kind"]
                 if kind == "text_file":
                     before, after = unit["before_text"], unit["after_text"]
+                    expected_exists = unit.get(
+                        "after_exists" if inverse else "before_exists", True
+                    )
+                    desired_exists = unit.get(
+                        "before_exists" if inverse else "after_exists", True
+                    )
+                    if (current is not None) != expected_exists:
+                        raise GlassConflictError(
+                            "File existence changed outside the journal"
+                        )
+                    if not desired_exists:
+                        if (
+                            conflicts
+                            or current != (after if inverse else before).encode()
+                        ):
+                            raise GlassConflictError(
+                                "Cannot remove a file with later changes",
+                                [t["tx_id"] for t, _ in conflicts],
+                            )
+                        staged.unlink()
+                        continue
+                    current = current or b""
                     try:
                         text = current.decode("utf-8")
                         if inverse:
+                            if text == before and before != after:
+                                raise GlassConflictError(
+                                    "Text was already reverted outside the journal"
+                                )
                             result = _merge_text(text, after, before)
                         else:
                             if text != before:
@@ -896,7 +948,9 @@ class TransactionJournal(_Sidecar):
                         cells = copy.deepcopy(unit["cells"])
                         if inverse:
                             for cell in cells:
-                                for attr in ("value", "formula"):
+                                for attr in ("value", "formula", "state"):
+                                    if f"before_{attr}" not in cell:
+                                        continue
                                     cell[f"before_{attr}"], cell[f"after_{attr}"] = (
                                         cell[f"after_{attr}"],
                                         cell[f"before_{attr}"],
@@ -949,19 +1003,29 @@ class TransactionJournal(_Sidecar):
     def _publish(self, prepared, data, originals):
         # Read all output before publishing; callback/read failure has no target effects.
         changes = [
-            (Path(path), staged.read_bytes()) for path, staged in prepared.items()
+            (Path(path), staged.read_bytes() if staged.exists() else None)
+            for path, staged in prepared.items()
         ]
-        if any(path.read_bytes() != original for path, original in originals.items()):
+        if any(
+            (path.read_bytes() if path.exists() else None) != original
+            for path, original in originals.items()
+        ):
             raise GlassConflictError("Target changed while preparing the transaction")
         written = []
         try:
             for path, value in changes:
-                _atomic_bytes(path, value)
+                if value is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_bytes(path, value)
                 written.append(path)
             self.save(data)
         except Exception:
             for path in reversed(written):
-                _atomic_bytes(path, originals[path])
+                if originals[path] is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    _atomic_bytes(path, originals[path])
             raise
 
 

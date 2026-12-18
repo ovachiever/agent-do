@@ -207,13 +207,13 @@ intents:
     model: gemini-4-carbon
     level: high
     isolation: worktree
-    description: Visual design specifications, agent-do design init/asset/canvas/audit workflows, layout/typography/color direction, screenshot verification
+    description: Visual design specifications, agent-do design init/asset/audit and glass workflows, layout/typography/color direction, screenshot verification
     match_any:
       - "design:"
       - "[design]"
       - "design init"
       - "design asset"
-      - "design canvas"
+      - "glass"
       - "design audit"
       - typography
       - palette

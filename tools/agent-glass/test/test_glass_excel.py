@@ -18,6 +18,7 @@ from unittest import mock
 from xml.etree import ElementTree as ET
 
 MODULE = Path(__file__).resolve().parents[1] / "glass_excel.py"
+sys.path.insert(0, str(MODULE.parent))
 spec = importlib.util.spec_from_file_location("glass_excel", MODULE)
 excel = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = excel
@@ -634,7 +635,7 @@ class WorkbookTests(FixtureCase):
             }
         )
         before = self.path.read_bytes()
-        with self.assertRaisesRegex(ValueError, "later transaction"):
+        with self.assertRaisesRegex(ValueError, "Later workbook edits"):
             studio.undo(
                 {
                     "transaction_id": tx["transaction_id"],
@@ -740,7 +741,9 @@ class ServerTests(FixtureCase):
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
 
     def test_http_refusal_missing_handler_and_invalid_batch(self):
-        with excel.ExcelGlassServer(self.path) as server:
+        from unittest.mock import patch
+        from glass_core import GlassModelRouter
+        with excel.ExcelGlassServer(self.path) as server, patch.object(GlassModelRouter, "ask_socratic", side_effect=NotImplementedError("provider unavailable")):
             self.assertEqual(
                 self.request(server, "/api/ask", {"question": "Why?"})[0], 503
             )

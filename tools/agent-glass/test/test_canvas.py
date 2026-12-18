@@ -19,8 +19,10 @@ import uuid
 TOOL = Path(__file__).resolve().parents[1]
 ROOT = TOOL.parents[1]
 sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(ROOT / "tools/agent-design"))
+sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 
-from design_canvas import BrowseDaemonClient, load_design_context
+from glass_web_app import BrowseDaemonClient, load_design_context
 
 VLQ_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -431,8 +433,8 @@ primitives:
         proc = subprocess.run(
             [
                 str(ROOT / "agent-do"),
-                "design",
-                "canvas",
+                "glass",
+                "open",
                 f"{self.server.base_url}/proto-1",
                 "--session",
                 self.session,
@@ -485,7 +487,7 @@ primitives:
         )
 
         # Verify dom_line_math.js completely ignores the mounted HUD
-        line_math_source = (TOOL / "dom_line_math.js").read_text(encoding="utf-8")
+        line_math_source = (ROOT / "tools/agent-design/dom_line_math.js").read_text(encoding="utf-8")
         line_math_res = client.request(
             {"action": "evaluate", "script": f"({line_math_source})({{}})"}
         )["result"]
@@ -715,7 +717,7 @@ primitives:
         self.assertTrue(after_reload["shadowClosed"])
         self.assertEqual(after_reload["activeProto"], 2)
 
-        # Spawn `agent-do design canvas --watch --json` and verify live streaming + clean exit 0 on `proto_action == "lock"`
+        # Spawn `agent-do glass --watch --json` and verify live streaming + clean exit 0 on `proto_action == "lock"`
         client.request(
             {
                 "action": "evaluate",
@@ -725,8 +727,8 @@ primitives:
         watch_proc = subprocess.Popen(
             [
                 str(ROOT / "agent-do"),
-                "design",
-                "canvas",
+                "glass",
+                "open",
                 f"{self.server.base_url}/proto-2",
                 "--session",
                 self.session,
@@ -845,12 +847,12 @@ primitives:
             )
             self.assertIn("/proto-3", browse_url_proc.stdout)
 
-            # Attach `design canvas --cdp <port>` onto the live external browser without reloading away state
+            # Attach `glass open --cdp <port>` onto the live external browser without reloading away state
             canvas_cdp = subprocess.run(
                 [
                     str(ROOT / "agent-do"),
-                    "design",
-                    "canvas",
+                    "glass",
+                    "open",
                     f"{self.server.base_url}/proto-3",
                     "--cdp",
                     str(cdp_port),
@@ -1155,8 +1157,8 @@ primitives:
             proc = subprocess.run(
                 [
                     str(ROOT / "agent-do"),
-                    "design",
-                    "canvas",
+                    "glass",
+                    "open",
                     f"{self.server.base_url}{route}",
                     "--session",
                     self.session,
@@ -2014,7 +2016,7 @@ primitives:
         env["AGENT_DO_CANVAS_TEST_PATCHER"] = str(plan)
         watch = subprocess.Popen(
             [
-                str(ROOT / "agent-do"), "design", "canvas",
+                str(ROOT / "agent-do"), "glass", "open",
                 f"{self.server.base_url}/proto-1",
                 "--session", self.session,
                 "--design", str(self.design_md),
@@ -2115,7 +2117,7 @@ primitives:
         self.assertIsNotNone(res["rscFrame"])
         self.assertEqual(res["rscCleaned"], "app/login/page.tsx")
 
-    def test_22_right_hand_changes_drawer_toggles_and_removes_middle_change(self) -> None:
+    def test_22_right_hand_changes_drawer_removes_middle_change(self) -> None:
         self._ensure_page_fixture(live_edit=True)
         res = self._eval(
             """(async () => {
@@ -2134,30 +2136,23 @@ primitives:
                 const opened = api.openChangeDrawer();
                 const btnRect = api.getHudButtonRect('changes');
                 const rmRect = api.getHudButtonRect('change-remove:chg-2');
-                const tgRect = api.getHudButtonRect('change-toggle:chg-1');
-                const togglePkt = await api.requestToggleChange('chg-1', false);
                 const removePkt = await api.requestRemoveChange('chg-2');
                 const resetPkt = await api.requestResetChanges();
                 const closed = api.closeChangeDrawer();
-                return { opened, btnRect, rmRect, tgRect, togglePkt, removePkt, resetPkt, closed };
+                return { opened, btnRect, rmRect, removePkt, resetPkt, closed };
             })()"""
         )
         self.assertTrue(res["opened"]["open"])
         self.assertEqual(res["opened"]["activeCount"], 3)
         self.assertIsNotNone(res["btnRect"])
         self.assertIsNotNone(res["rmRect"])
-        self.assertIsNotNone(res["tgRect"])
-        self.assertEqual(
-            (res["togglePkt"]["kind"], res["togglePkt"]["changeId"], res["togglePkt"]["enabled"]),
-            ("toggle_change", "chg-1", False),
-        )
         self.assertEqual(
             (res["removePkt"]["kind"], res["removePkt"]["changeId"]),
             ("remove_change", "chg-2"),
         )
         self.assertEqual(
             (res["resetPkt"]["kind"], res["resetPkt"]["mode"]),
-            ("reset_changes", "mute_all"),
+            ("reset_changes", "all"),
         )
         self.assertFalse(res["closed"]["open"])
 

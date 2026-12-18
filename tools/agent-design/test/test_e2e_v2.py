@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Permanent end-to-end cross-verb dogfood suite for `agent-do design` v2 (`init`, `asset`, `canvas`, `audit`, and 4-runtime hooks)."""
+"""Permanent end-to-end cross-verb dogfood suite for `agent-do design` v2 (`init`, `asset`, `audit` plus Glass, and 4-runtime hooks)."""
 
 from __future__ import annotations
 
@@ -31,8 +31,10 @@ if str(TOOL_DIR) not in sys.path:
 if str(ROOT_DIR / "lib") not in sys.path:
     sys.path.insert(0, str(ROOT_DIR / "lib"))
 
+sys.path.insert(0, str(ROOT_DIR / "tools/agent-glass"))
+
 import design  # noqa: E402
-from design_canvas import BrowseDaemonClient  # noqa: E402
+from glass_web_app import BrowseDaemonClient  # noqa: E402
 
 TOUCH_LEDGER_HOOK = ROOT_DIR / "hooks" / "claude" / "agent-do-touch-ledger.py"
 DESIGN_CHECK_HOOK = ROOT_DIR / "hooks" / "claude" / "agent-do-design-check.py"
@@ -857,14 +859,14 @@ class DesignV2EndToEndDogfoodTests(unittest.TestCase):
         saved_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         self.assertTrue(saved_receipt["clean"])
 
-        # Phase 4: `design canvas <url>/proto-2` HUD, React 19 VLQ click, token-snapped drag, AFS JSONL
+        # Phase 4: `glass <url>/proto-2` HUD, React 19 VLQ click, token-snapped drag, AFS JSONL
         canvas_env = env.copy()
         canvas_env["AGENT_BROWSER_SESSION"] = self.canvas_session
         canvas_proc = subprocess.run(
             [
                 str(ROOT_DIR / "agent-do"),
-                "design",
-                "canvas",
+                "glass",
+                "open",
                 f"{self.server.base_url}/proto-2",
                 "--session",
                 self.canvas_session,

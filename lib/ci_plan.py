@@ -69,7 +69,9 @@ SCRIPT_REL_RE = re.compile(r'\$SCRIPT_DIR/([^\s"\']+)')
 CROSS_TOOL_COUPLINGS: dict[str, tuple[str, ...]] = {
     "coord": ("manna", "git"),
     "manna": ("coord", "git"),
-    "browse": ("auth", "design", "unbrowse"),
+    "browse": ("auth", "design", "glass", "unbrowse"),
+    "glass": ("design", "browse", "pdf", "excel"),
+    "design": ("glass", "browse"),
     "unbrowse": ("browse",),
     "git": ("manna", "coord"),
     "creds": ("psql", "auth"),

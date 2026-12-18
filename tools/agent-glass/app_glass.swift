@@ -44,7 +44,7 @@ func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
     let type = object["type"] as? String,
-    ["elements", "status", "history", "quit"].contains(type)
+    ["elements", "status", "history", "threads", "quit"].contains(type)
   else {
     throw NSError(
       domain: "canvas-glass", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HUD command"])
@@ -286,6 +286,10 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var target: [String: Any]
   var elements: [[String: Any]] = []
   var history: [[String: Any]] = []
+  var threads: [[String: Any]] = []
+  var threadPanel: CanvasPanel?
+  var challenge: NSButton?
+  var replyThread: String?
   var mode = "interact"
   let overlay = CanvasPanel(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
@@ -357,6 +361,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     stack.addArrangedSubview(button("Ask Screen ⌘K", #selector(askScreen)))
     historyButton = button("Changes (0)", #selector(toggleHistory))
     stack.addArrangedSubview(historyButton)
+    stack.addArrangedSubview(button("Threads", #selector(toggleThreads)))
     status.font = .systemFont(ofSize: 11, weight: .medium)
     stack.addArrangedSubview(status)
     stack.addArrangedSubview(button("×", #selector(closeHUD)))
@@ -427,6 +432,13 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         drawer?.close()
         drawer = nil
         toggleHistory()
+      }
+    case "threads":
+      threads = command["items"] as? [[String: Any]] ?? []
+      if threadPanel != nil {
+        threadPanel?.close()
+        threadPanel = nil
+        toggleThreads()
       }
     case "quit": closeHUD()
     default: break
@@ -515,6 +527,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     picker.isHidden = !page
     p.contentView?.addSubview(picker)
     model = picker
+    let ask = NSButton(checkboxWithTitle: "Challenge / Ask", target: nil, action: nil)
+    ask.frame = CGRect(x: 250, y: 10, width: 135, height: 26)
+    ask.state = replyThread == nil ? .off : .on
+    p.contentView?.addSubview(ask)
+    challenge = ask
     let submit = button("Send ↵", #selector(submitPrompt))
     submit.frame = CGRect(x: 390, y: 10, width: 90, height: 26)
     p.contentView?.addSubview(submit)
@@ -526,7 +543,14 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   @objc func submitPrompt() {
     let text = input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !text.isEmpty else { return }
-    if var event = pending {
+    if challenge?.state == .on {
+      var event = pending ?? [:]
+      event["kind"] = "ask"
+      event["prompt"] = text
+      event["threadId"] = replyThread
+      event["model_choice"] = ["opus", "neon", "sonnet"][model?.indexOfSelectedItem ?? 0]
+      emit(event)
+    } else if var event = pending {
       event["note"] = text
       emit(event)
     } else {
@@ -535,6 +559,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         "model_choice": ["opus", "neon", "sonnet"][model?.indexOfSelectedItem ?? 0],
       ])
     }
+    replyThread = nil
     cancelPrompt()
   }
   func cancelPrompt() {
@@ -588,6 +613,55 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     positionAuxiliary()
     p.orderFrontRegardless()
   }
+  @objc func toggleThreads() {
+    if let threadPanel {
+      threadPanel.close()
+      self.threadPanel = nil
+      return
+    }
+    let p = CanvasPanel(
+      contentRect: CGRect(x: dock.frame.minX, y: dock.frame.maxY + 8, width: 400, height: 440),
+      styleMask: [.borderless], backing: .buffered, defer: false)
+    panel(p, glass: true)
+    threadPanel = p
+    let scroll = NSScrollView(frame: CGRect(x: 8, y: 8, width: 384, height: 424))
+    scroll.hasVerticalScroller = true
+    let stack = NSStackView()
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 12
+    for thread in threads {
+      for turn in thread["turns"] as? [[String: Any]] ?? [] {
+        let text =
+          (turn["question"] as? String ?? "") + "\n" + (turn["answer"] as? String ?? "")
+          + "\n" + ((turn["citations"] as? [String]) ?? []).joined(separator: " · ")
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.widthAnchor.constraint(equalToConstant: 350).isActive = true
+        stack.addArrangedSubview(label)
+      }
+      let reply = button("Reply", #selector(replyToThread(_:)))
+      reply.identifier = NSUserInterfaceItemIdentifier(thread["thread_id"] as? String ?? "")
+      stack.addArrangedSubview(reply)
+      let apply = button("Apply as Edit", #selector(applyThread(_:)))
+      apply.identifier = reply.identifier
+      stack.addArrangedSubview(apply)
+    }
+    if threads.isEmpty {
+      stack.addArrangedSubview(NSTextField(labelWithString: "No discussions yet"))
+    }
+    stack.frame = CGRect(x: 0, y: 0, width: 364, height: max(424, stack.fittingSize.height))
+    scroll.documentView = stack
+    p.contentView?.addSubview(scroll)
+    p.orderFrontRegardless()
+  }
+  @objc func replyToThread(_ sender: NSButton) {
+    replyThread = sender.identifier?.rawValue
+    pending = nil
+    openPrompt(page: true)
+  }
+  @objc func applyThread(_ sender: NSButton) {
+    emit(["kind": "apply_thread", "threadId": sender.identifier?.rawValue ?? ""])
+  }
   @objc func undoEntry(_ sender: NSButton) {
     guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
     emit(["kind": "undo_entry", "tx_id": id])
@@ -595,6 +669,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   @objc func closeHUD() {
     guard !closed else { return }
     closed = true
+    threadPanel?.close()
     timer?.invalidate()
     inputSource?.cancel()
     if let monitor { NSEvent.removeMonitor(monitor) }

@@ -534,7 +534,7 @@ def _print_css(directory: Path) -> str:
             k: v for k, v in tokens.items() if re.fullmatch(r"[\w #.,%()'\"/-]+", v)
         }
     root = ";".join(f"{k}:{v}" for k, v in tokens.items())
-    return f"""/* DESIGN.md tokens: {design.name if design else 'no local token file'} */
+    return f"""/* DESIGN.md tokens: {design.name if design else "no local token file"} */
 :root {{{root}}}
 @page {{ size: letter; margin: 0.7in; }}
 body {{ font-family: var(--font-body, Georgia), serif; color: var(--color-text, #202830); line-height: 1.45; font-size: 11pt; }}
@@ -625,6 +625,7 @@ def apply_source_backed_pdf_edit(
     sources: PdfSources | None = None,
     rewrite: Callable[[str, dict[str, Any]], str] | None = None,
     summary: str = "Reflow backing sources",
+    prepare_only: bool = False,
 ) -> dict[str, Any]:
     """Apply unique search/replace edits after lint and full-binder rebuild.
 
@@ -697,7 +698,7 @@ def apply_source_backed_pdf_edit(
                 "after_text": text,
             }
             for p, text in candidates.items()
-            if text.encode() != before[p]
+            if text.encode() != before[p] and (not prepare_only or p.exists())
         ]
         units.append(
             _artifact_unit(path, path.read_bytes(), after_pdf, workroot / "blobs")
@@ -706,6 +707,9 @@ def apply_source_backed_pdf_edit(
         for p, data in before.items():
             if (p.read_bytes() if p.exists() else b"") != data:
                 raise PdfError(f"Source changed during rebuild: {p}")
+        if prepare_only:
+            verifications["pdf_sha256"] = hashlib.sha256(after_pdf).hexdigest()
+            return {"summary": summary, "verifications": verifications, "units": units}
         applied: list[Path] = []
         try:
             for p, text in candidates.items():
@@ -727,6 +731,7 @@ def apply_orphan_pdf_edit(
     *,
     index: PdfIndex | None = None,
     summary: str = "Edit PDF region",
+    prepare_only: bool = False,
 ) -> dict[str, Any]:
     path = Path(pdf_path).resolve()
     index = index or index_pdf_document(path)
@@ -750,8 +755,9 @@ def apply_orphan_pdf_edit(
                 left, top = rect["x"], rect["y"]
                 right, bottom = left + rect["width"], top + rect["height"]
                 pad = rect["height"] / 4
-                new_top, new_bottom = max(0, top - pad), min(
-                    row.height_pt, bottom + pad
+                new_top, new_bottom = (
+                    max(0, top - pad),
+                    min(row.height_pt, bottom + pad),
                 )
                 new_right = min(row.width_pt, right + 2)
                 for line in row.lines:
@@ -788,7 +794,9 @@ def apply_orphan_pdf_edit(
                 raise PdfError("Replacement text is not extractable from result")
         _assert_unchanged(path, index.sha256)
         unit = _artifact_unit(path, path.read_bytes(), out.read_bytes(), root / "blobs")
-        _atomic(path, out.read_bytes())
+        result_sha = _sha(out)
+        if not prepare_only:
+            _atomic(path, out.read_bytes())
     return {
         "summary": summary,
         "units": [unit],
@@ -797,7 +805,7 @@ def apply_orphan_pdf_edit(
             "security_redaction": False,
             "method": "cover_and_redraw",
             "page_count": inspected.page_count,
-            "pdf_sha256": _sha(path),
+            "pdf_sha256": result_sha,
         },
     }
 
@@ -835,7 +843,7 @@ def lift_orphan_pdf_to_html(
         blocks = []
         for i, line in enumerate(p.lines):
             tag = "h1" if i == 0 else "p"
-            blocks.append(f'<{tag}>{html.escape(line["text"])}</{tag}>')
+            blocks.append(f"<{tag}>{html.escape(line['text'])}</{tag}>")
         for image in images.get(p.page, []):
             blocks.append(
                 f'<figure><img src="{html.escape(image.name)}" alt="Image extracted from page {p.page}"></figure>'

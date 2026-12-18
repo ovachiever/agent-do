@@ -18,7 +18,7 @@ commands. Per-verb truth lives in each tool's safety note, derived
 from its `contracts:` block: verbs touching only the snapshot and
 verify beats are read-only; connect, interact, and save verbs write.
 
-## Summary (104 tools)
+## Summary (105 tools)
 
 | Tool | Description | Concurrency | Commands |
 |------|-------------|-------------|----------|
@@ -50,7 +50,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [db](#db) | Control database clients | mixed | 5 |
 | [deai](#deai) | Offline prose-tell linter with measured ceilings, intent registers, and rich document extraction | mixed | 5 |
 | [debug](#debug) | Control debuggers | read | 5 |
-| [design](#design) | Design invariant engine: DESIGN.md tokens/archetypes, vector/depth/photo assets, live canvas HUD, and DOM + vision audit | mixed | 4 |
+| [design](#design) | Design tokens, assets, and Web/native audits | mixed | 3 |
 | [discord](#discord) | Control Discord | mixed | 2 |
 | [dns](#dns) | DNS lookups and resolution diagnostics (read-only; record writes live in namecheap/cloudflare) | read | 2 |
 | [docker](#docker) | Control Docker containers | write | 7 |
@@ -62,6 +62,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [gh](#gh) | GitHub issues, pull requests, reviews, and merges | mixed | 32 |
 | [ghidra](#ghidra) | Ghidra reverse engineering automation | read | 4 |
 | [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 31 |
+| [glass](#glass) | Question and edit Web, apps, PDFs and workbooks | mixed | 5 |
 | [handbrake](#handbrake) | Transcode production video (MOV/MKV) to MP4 via HandBrakeCLI: probe a file's titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs | mixed | 7 |
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
@@ -1534,39 +1535,32 @@ agent-do debug print x
 
 ### design
 
-Design invariant engine: DESIGN.md tokens/archetypes, vector/depth/photo assets, live canvas HUD, and DOM + vision audit
+Design tokens, assets, and Web/native audits
 
 Concurrency: `mixed`
 
 **Capabilities**
 
 - scaffold and lint DESIGN.md specification contracts, compile CSS variables and Tailwind @theme tokens, and deal mode-aware orthogonal design archetypes across live /proto-1..3 routes (--mode, --brief, monorepo ancestor and route-topology discovery)
-- compile React Native tokens.ts and SwiftUI DesignTokens.swift with --target; attach Glass HUD to Simulator (--ios), Metro/Expo (--metro), or macOS (--app) for screenshot-assisted live edits and shared cherry-pick Undo
+- compile React Native tokens.ts and SwiftUI DesignTokens.swift with --target
 - audit native AX geometry and PNG contrast with spatial vision, Simulator appearance sweeps (--appearances), and offline RN/SwiftUI checks (--fast)
 - generate composable layered SVGs with live CSS-token text, RGBA depth-decomposed parallax plates, and credited CC0/CC-BY Wikimedia photography
-- inject a Shadow-DOM live canvas HUD over agent-browse CDP with React 18/19 V3 SourceMap resolution and token-snapped CSS drags
-- live-edit source files from whole-page Ask Page prompts (Cmd+K multi-file), element notes, token tweaks, and reorders during --watch (atomic writes, non-linear Changes drawer with 3-way cherry-pick merge, --passive to log)
 - run sub-100ms offline AST template-cliche checks (--fast) and 63 rendered DOM physics, quality, and template-cliche rules across 375/768/1440 viewports joined with per-route parallel spatial vision critique
 
 **Commands**
 
 - `init`: init [--target \<auto|web|rn|swiftui|all>] [--explore \<n>] [--branch \<idx>] [--lock \<idx>] [--archetype \<slug>] [--mode \<operate|persuade|read|experience>] [--brief \<text>] [--lint] [--dir \<path>] [--json]
 - `asset`: asset \<svg|layers|photo> \<query> [--out \<dir>] [--design \<path>] [--aspect \<ratio>] [--plates \<n>] [--pure-vector] [--from \<dir>] [--json]
-- `canvas`: canvas [\<url>] [--ios [BUNDLE_ID]] [--metro [URL]] [--app \<NAME_OR_PID>] [--watch] [--apply|--passive] [--cdp \<port>] [--session \<name>] [--design \<path>] [--json]
 - `audit`: audit [\<url>] [--ios [BUNDLE_ID]] [--app \<NAME_OR_PID>] [--appearances \<CSV>] [--fast \<files...>] [--routes \<csv>] [--bolder \<selector>] [--design \<path>] [--viewports \<csv>] [--no-vision] [--json]
 
 **Examples**
 
 ```bash
-# deal 3 orthogonal design archetypes for live prototype routes and scaffold DESIGN.md
+# explore three design directions
 agent-do design init --explore 3 --json
-# generate RGBA depth-decomposed plates for a hero stage
-agent-do design asset layers "architectural travertine studio" --out public/assets/hero --plates 3 --json
-# open the Shadow-DOM live canvas HUD with source-mapped forensic annotations
-agent-do design canvas http://localhost:3000 --watch
-# watch canvas annotations without writing any source files
-agent-do design canvas http://localhost:3000 --watch --passive --json
-# audit a live app across mobile, tablet, and desktop viewports for DOM physics, template cliches, and spatial layout defects
+# generate layered artwork
+agent-do design asset layers "travertine" --out public/art --plates 3 --json
+# audit responsive layouts
 agent-do design audit http://localhost:3000 --json
 ```
 
@@ -1580,11 +1574,11 @@ agent-do design audit http://localhost:3000 --json
 
 **Safety (from contracts)**
 
-- Write (connect/interact/save): `asset`, `audit`, `canvas`, `init`
+- Write (connect/interact/save): `asset`, `audit`, `init`
 - destructive (irreversible data loss; confirm before auto-running): `init`
-- long_running (daemon/stream/session; may never return): `asset`, `canvas`
+- long_running (daemon/stream/session; may never return): `asset`
 - polymorphic (beat decided by payload or flag at call time): `init`
-- composite (one call performs several beats internally): `asset`, `audit`, `canvas`, `init`
+- composite (one call performs several beats internally): `asset`, `audit`, `init`
 - own_state (writes only its own cache/state; parallel-safe): `audit`
 
 ### discord
@@ -2168,6 +2162,56 @@ agent-do git sweep
 - long_running (daemon/stream/session; may never return): `integration run`, `worktree relocate`
 - polymorphic (beat decided by payload or flag at call time): `branch`, `sweep`, `worktree relocate`
 - composite (one call performs several beats internally): `integration recover`, `integration run`, `worktree relocate`
+
+### glass
+
+Question and edit Web, apps, PDFs and workbooks
+
+Concurrency: `mixed`
+
+**Capabilities**
+
+- open Web and native Simulator/macOS overlays, PDFKit binders and a loopback workbook studio
+- inspect DOM/AX landmarks, PDF headings and workbook formula precedents with persistent threads and transaction history
+- ask multimodal questions without mutating the target; promote a discussion into an explicit edit
+- apply verified source edits, PDF vector operations or integrity-gated workbook mutations and selectively undo independent transactions
+
+**Commands**
+
+- `open`: open [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]] [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design PATH] [--watch] [--apply|--passive] [--json]
+- `inspect`: inspect [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--select ANCHOR] [--json]
+- `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--model opus|neon|sonnet] [--json]
+- `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--model opus|neon|sonnet] [--json]
+- `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>] [--list] [--json]
+
+**Examples**
+
+```bash
+# challenge a PDF
+agent-do glass ask binder.pdf "Check totals" --select p14
+# edit PDF source
+agent-do glass apply binder.pdf "Clarify costs" --source report.md
+# trace a workbook
+agent-do glass ask model.xlsx "What drives burn?" --select "Burn!F19"
+# edit a formula
+agent-do glass apply model.xlsx "Set growth to 5 percent" --select "Assumptions!B6"
+# open Web live Glass
+agent-do glass http://localhost:3000 --watch
+# open Simulator Glass
+agent-do glass --ios --metro
+```
+
+**Credentials**
+
+- Optional: `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `OPENROUTER_API_KEY`
+
+**Safety (from contracts)**
+
+- Write (connect/interact/save): `apply`, `ask`, `inspect`, `open`, `undo`
+- long_running (daemon/stream/session; may never return): `open`
+- polymorphic (beat decided by payload or flag at call time): `open`, `undo`
+- composite (one call performs several beats internally): `apply`, `ask`, `inspect`, `open`, `undo`
+- own_state (writes only its own cache/state; parallel-safe): `inspect`
 
 ### handbrake
 

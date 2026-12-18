@@ -1492,6 +1492,23 @@ def _same_cell(a, b):
     )
 
 
+def cell_snapshot(cell):
+    if cell is None:
+        return None
+    return {
+        "value": cell.value,
+        "formula": cell.formula,
+        "style": cell.style,
+        "number_format": cell.number_format,
+        "format_hint": cell.format_hint,
+        "kind": cell.kind,
+        "raw_text": cell.raw_text,
+        "xml": ET.tostring(cell.element, encoding="unicode")
+        if cell.element is not None
+        else None,
+    }
+
+
 def _diff(before, after):
     result = []
     for name in sorted(set(before.sheets) | set(after.sheets)):
@@ -1625,22 +1642,34 @@ def inspect_range(model: WorkbookModel, sheet: str, region: str) -> dict:
     }
 
 
+def excel_select(body, path):
+    model = load_workbook_model(path)
+    return sheet_prefix(body.get("sheet", model.sheet_names[0])) + body.get(
+        "range", "A1"
+    )
+
+
 class ExcelGlassServer:
     """Loopback-only studio. start()/close() never launch a browser or desktop app.
 
     ask_handler(question, context, model_choice='opus') returns
     {answer, citations, contradictions, suggested_edit}. nl_apply_handler with
-    the same signature returns {summary, ops}. No handler means unavailable.
-    The adapter session journal supports cell-wise undo; the shared core owns
-    persistence and structural replay. Conflicting later edits fail closed.
+    the same signature returns {summary, ops}. Without injected handlers, the
+    shared Glass model router handles questions and edit plans. The shared
+    journal owns persistent cell-wise undo. Conflicting later edits fail closed.
     """
 
-    def __init__(self, path: Path, *, ask_handler=None, nl_apply_handler=None):
+    def __init__(
+        self, path: Path, *, ask_handler=None, nl_apply_handler=None, glass_session=None
+    ):
         self.path = Path(path).resolve()
         load_workbook_model(self.path)
         self.ask_handler, self.nl_apply_handler = ask_handler, nl_apply_handler
         self.token = secrets.token_urlsafe(32)
-        self.transactions, self.threads = [], []
+        from glass_core import classify_target
+        from glass_session import GlassSession
+
+        self.glass = glass_session or GlassSession(classify_target(str(self.path)))
         self.lock = threading.RLock()
         self.server = self.worker = None
 
@@ -1651,6 +1680,8 @@ class ExcelGlassServer:
         return f"http://127.0.0.1:{self.server.server_port}"
 
     def workbook(self):
+        from glass_core import extract_citations
+
         model = load_workbook_model(self.path)
         graph = FormulaGraph(model)
         return {
@@ -1676,14 +1707,38 @@ class ExcelGlassServer:
                 for name, sheet in model.sheets.items()
             ],
             "transactions": [
-                {k: v for k, v in tx.items() if not k.startswith("_")}
-                for tx in self.transactions
+                {
+                    **t,
+                    "id": t["tx_id"],
+                    "undone_cells": [],
+                    "diffs": [c for u in t["units"] for c in u.get("cells", [])],
+                }
+                for t in self.glass.journal.list_transactions()
+                if t["status"] == "active"
             ],
-            "threads": self.threads,
-            "capabilities": {
-                "ask": self.ask_handler is not None,
-                "natural_language_edit": self.nl_apply_handler is not None,
-            },
+            "threads": [
+                {
+                    **t,
+                    "id": t["thread_id"],
+                    **t["anchor"]["locator"],
+                    **t["turns"][-1],
+                    "citations": [
+                        {"label": c["label"], **c["locator"]}
+                        for c in extract_citations(
+                            t["turns"][-1]["answer"]
+                            + " "
+                            + " ".join(
+                                x
+                                for x in t["turns"][-1]["citations"]
+                                if isinstance(x, str)
+                            )
+                        )
+                        if c["kind"] == "sheet_range"
+                    ],
+                }
+                for t in self.glass.store.list_threads(status="open")
+            ],
+            "capabilities": {"ask": True, "natural_language_edit": True},
             "integrity": verify_workbook_integrity(model),
         }
 
@@ -1705,144 +1760,66 @@ class ExcelGlassServer:
         return context
 
     def ask(self, body):
-        if self.ask_handler is None:
-            raise NotImplementedError(
-                "Workbook Q&A is unavailable until a Glass model handler is connected"
+        from glass_core import GlassModelRouter
+
+        select = excel_select(body, self.path)
+        self.glass.router = GlassModelRouter(body.get("model_choice", "opus"))
+        if self.ask_handler is not None:
+            context = self._context(body)
+            response = self.ask_handler(
+                body.get("question", ""), context, model_choice=self.glass.router.model
             )
-        question = body.get("question", "").strip()
-        if not question:
-            raise ValueError("Question is required")
-        context = self._context(body)
-        response = self.ask_handler(
-            question, context, model_choice=body.get("model_choice", "opus")
+            thread = self.glass.store.create_thread(
+                self.glass.anchor(select),
+                body.get("question", ""),
+                response["answer"],
+                citations=response["citations"],
+                suggested_edit=response.get("suggested_edit"),
+            )
+            return {"id": thread["thread_id"], **response}
+        result = self.glass.ask(
+            body.get("question", ""), select, thread_id=body.get("thread_id")
         )
-        if (
-            not isinstance(response, dict)
-            or not isinstance(response.get("answer"), str)
-            or not isinstance(response.get("citations"), list)
-            or not isinstance(response.get("contradictions"), list)
-            or not isinstance(response.get("suggested_edit"), (str, type(None)))
-        ):
-            raise ValueError("Invalid Glass ask response")
-        thread = {
-            "id": secrets.token_hex(8),
-            "question": question,
-            "sheet": context["sheet"],
-            "range": context["range"],
-            **response,
-        }
-        self.threads.append(thread)
-        return thread
+        return {"id": result["thread"]["thread_id"], **result}
 
     def apply(self, body):
+        from glass_core import GlassModelRouter
+
+        self.glass.router = GlassModelRouter(body.get("model_choice", "opus"))
+        if self.glass.option("passive", False):
+            raise ValueError("Passive mode does not permit edits")
         ops, summary = body.get("ops"), body.get("summary", "Edited cells")
-        if ops is None:
-            if self.nl_apply_handler is None:
-                raise NotImplementedError(
-                    "Natural-language edits are unavailable until a Glass edit handler is connected"
-                )
-            instruction = body.get("instruction", "").strip()
-            if not instruction:
-                raise ValueError("Edit instruction is required")
+        if ops is None and self.nl_apply_handler is not None:
             proposed = self.nl_apply_handler(
-                instruction,
+                body.get("instruction", ""),
                 self._context(body),
-                model_choice=body.get("model_choice", "opus"),
+                model_choice=self.glass.router.model,
             )
-            if (
-                not isinstance(proposed, dict)
-                or not isinstance(proposed.get("ops"), list)
-                or not isinstance(proposed.get("summary"), str)
-            ):
-                raise ValueError("Invalid Glass edit response")
             ops, summary = proposed["ops"], proposed["summary"]
-        before = load_workbook_model(self.path)
-        result = write_workbook_mutations(self.path, ops)
-        after = load_workbook_model(self.path)
-        structural = any(op["op"] not in ("set_cell", "set_range") for op in ops)
-        targets = set()
-        for op in ops:
-            if op["op"] == "set_cell":
-                targets.add((op["sheet"], op["cell"].replace("$", "").upper()))
-            elif op["op"] == "set_range":
-                targets.update((op["sheet"], c) for c in cells_in_range(op["range"]))
-        tx = {
-            "id": secrets.token_hex(8),
-            "summary": summary,
-            "diffs": result["diffs"],
-            "undone_cells": [],
-            "structural": structural,
-            "cells": [{"sheet": s, "cell": c} for s, c in sorted(targets)],
-            "_before": {
-                (s, c): copy.deepcopy(before.sheets[s].cells.get(c))
-                for s, c in targets
-                if s in before.sheets
-            },
-            "_after": {
-                (s, c): copy.deepcopy(after.sheets[s].cells.get(c))
-                for s, c in targets
-                if s in after.sheets
-            },
+        if ops is not None:
+            tx = self.glass.apply_workbook(ops, summary)
+        else:
+            tx = self.glass.apply(
+                body.get("instruction", ""),
+                excel_select(body, self.path),
+                from_thread=body.get("thread_id"),
+            )["transaction"]
+        return {
+            "ok": True,
+            "transaction_id": tx["tx_id"],
+            "diffs": [c for u in tx["units"] for c in u.get("cells", [])],
         }
-        self.transactions.append(tx)
-        return {**result, "transaction_id": tx["id"]}
 
     def undo(self, body):
-        tx = next(
-            (tx for tx in self.transactions if tx["id"] == body.get("transaction_id")),
-            None,
-        )
-        if tx is None:
-            raise ValueError("Unknown transaction")
-        if tx["structural"]:
-            raise ValueError(
-                "Structural undo requires the shared Glass transaction journal"
-            )
-        index = self.transactions.index(tx)
-        if any(t["structural"] for t in self.transactions[index + 1 :]):
-            raise ValueError("A later structural edit prevents cell-level undo")
-        selected = (
-            {(body["sheet"], body["cell"])} if "cell" in body else set(tx["_after"])
-        )
-        if not selected or not selected <= set(tx["_after"]):
-            raise ValueError("Cell does not belong to this transaction")
-        model = load_workbook_model(self.path)
-        candidate = copy.deepcopy(model)
-        for key in selected:
-            sheet, cell = key
-            if {"sheet": sheet, "cell": cell} in tx["undone_cells"]:
-                raise ValueError("Cell already undone")
-            for later in self.transactions[index + 1 :]:
-                if (
-                    key in later["_after"]
-                    and {"sheet": sheet, "cell": cell} not in later["undone_cells"]
-                ):
-                    raise ValueError(
-                        "A later transaction owns this cell; undo it first"
-                    )
-            current = model.sheets[sheet].cells.get(cell)
-            expected = tx["_after"][key]
-
-            # Formula caches can change because an independent input changed.
-            def source(c):
-                return (
-                    (c.formula, c.value if not c.formula else None, c.number_format)
-                    if c
-                    else (None, None, "General")
-                )
-
-            if source(current) != source(expected):
-                raise ValueError(
-                    "Cell changed outside this transaction; reload before undo"
-                )
-            old = copy.deepcopy(tx["_before"][key])
-            if old is None:
-                candidate.sheets[sheet].cells.pop(cell, None)
-            else:
-                candidate.sheets[sheet].cells[cell] = old
-        result = _commit_model(model, candidate)
-        tx["undone_cells"].extend({"sheet": s, "cell": c} for s, c in sorted(selected))
-        return result
+        if self.glass.option("passive", False):
+            raise ValueError("Passive mode does not permit edits")
+        cells = {(body["sheet"], body["cell"])} if "cell" in body else None
+        tx = self.glass.journal.undo(body.get("transaction_id"), cells=cells)
+        return {
+            "ok": True,
+            "transaction": tx,
+            "integrity": verify_workbook_integrity(self.path),
+        }
 
     def start(self):
         if self.server is not None:

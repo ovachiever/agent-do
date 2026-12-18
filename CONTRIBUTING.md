@@ -36,7 +36,7 @@ or non-interactive run never modifies hook configuration files unless
 agent-do              # Main entry point (bash)
 bin/                  # Core routing, discovery, bootstrap, and doc-gen scripts
 lib/                  # Shared libraries (Python, bash, Node.js)
-tools/agent-*         # 104 tools (standalone scripts or directory-based)
+tools/agent-*         # 105 tools (standalone scripts or directory-based)
 hooks/                # Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x hooks
 models.yaml           # Internal capability-aware model roles and limits
 registry.yaml         # Master tool catalog with contracts and bounds

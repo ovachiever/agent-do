@@ -2381,7 +2381,7 @@ def run_init(args: argparse.Namespace) -> int:
         instructions = [
             f'1. Import `.design/tokens.css` globally and wrap each prototype route root with `data-proto="1..{explore_n}"` importing `.design/protos/proto-<K>.tokens.css`.',
             f"2. Build live routes {', '.join(p['route'] for p in proto_summaries)} in the app router using real domain copy and each brief's `section_sequence` + `grid`.",
-            "3. Inspect side-by-side via `agent-do design canvas <url>`, then narrow with `agent-do design init --branch <IDX>` or lock winner with `agent-do design init --lock <IDX>`.",
+            "3. Inspect side-by-side via `agent-do glass <url>`, then narrow with `agent-do design init --branch <IDX>` or lock winner with `agent-do design init --lock <IDX>`.",
         ]
         if "rn" in targets or "swiftui" in targets:
             imports = []

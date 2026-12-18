@@ -1,4 +1,4 @@
-"""Stateless design invariant engine: DESIGN.md tokens/archetypes, composable assets, live DOM canvas, and 3-pass rendered physics + spatial vision audit."""
+"""Stateless design invariant engine: DESIGN.md tokens/archetypes, composable assets, 3-pass rendered physics + spatial vision audit."""
 
 from __future__ import annotations
 
@@ -12,7 +12,6 @@ from design_asset import run_asset
 from design_audit import run_audit
 from design_browser import DesignError
 from design_native_bridge import NativeBridgeError
-from design_canvas import run_canvas
 from design_init import run_init
 
 
@@ -136,69 +135,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="Emit structured JSON output"
     )
 
-    canvas_cmd = commands.add_parser(
-        "canvas",
-        help="Inject Shadow-DOM live canvas HUD with React 18/19 source mapping and token-snapped CSS drags",
-    )
-    canvas_cmd.add_argument(
-        "url", nargs="?", help="Live application URL to open with the canvas HUD"
-    )
-    canvas_cmd.add_argument(
-        "--ios",
-        nargs="?",
-        const=True,
-        default=False,
-        metavar="BUNDLE_ID",
-        help="Attach transparent macOS Glass HUD to booted iOS Simulator (optionally launching BUNDLE_ID)",
-    )
-    canvas_cmd.add_argument(
-        "--metro",
-        nargs="?",
-        const="http://localhost:8081",
-        default=None,
-        metavar="URL",
-        help="Connect Metro inspector/SourceMap bridge for React Native / Expo live component resolution",
-    )
-    canvas_cmd.add_argument(
-        "--app",
-        metavar="NAME_OR_PID",
-        help="Attach transparent macOS Glass HUD to any macOS desktop app window by name or PID",
-    )
-    canvas_cmd.add_argument(
-        "--watch",
-        action="store_true",
-        help="Stream forensic annotations and tokenDiff JSONL; live-edits source by default",
-    )
-    live_mode = canvas_cmd.add_mutually_exclusive_group()
-    live_mode.add_argument(
-        "--apply",
-        action="store_true",
-        help="Live-edit source files from canvas notes, token tweaks, and reorders (default with --watch)",
-    )
-    live_mode.add_argument(
-        "--passive",
-        action="store_true",
-        help="With --watch, only log canvas events; never write source files",
-    )
-    canvas_cmd.add_argument(
-        "--cdp",
-        type=_positive_int,
-        metavar="PORT",
-        help="Attach to an existing Chrome CDP port",
-    )
-    canvas_cmd.add_argument(
-        "--session", metavar="NAME", help="Named agent-browse session to use"
-    )
-    canvas_cmd.add_argument(
-        "--design",
-        type=Path,
-        metavar="PATH",
-        help="Path to DESIGN.md (default: ./DESIGN.md)",
-    )
-    canvas_cmd.add_argument(
-        "--json", action="store_true", help="Emit structured JSON output"
-    )
-
     audit_cmd = commands.add_parser(
         "audit",
         help="Run <100ms static AST template-cliche checks (--fast) or 375/768/1440 rendered DOM physics + spatial vision audit",
@@ -265,7 +201,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     dispatch = {
         "init": run_init,
         "asset": run_asset,
-        "canvas": run_canvas,
         "audit": run_audit,
     }
     try:

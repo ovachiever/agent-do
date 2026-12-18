@@ -261,6 +261,33 @@ class JournalTests(TempCase):
             "edit", "anchor", [core.TextPatchUnit(str(path), before, after)]
         )
 
+    def test_create_undo_and_failed_multi_file_publish(self):
+        created = self.root / "new.tsx"
+        unit = core.TextPatchUnit(
+            str(created), "", "export const New = 1;\n", before_exists=False
+        )
+        tx = self.journal.apply("create", "new module", [unit])
+        self.assertTrue(created.is_file())
+        self.journal.undo(tx["tx_id"])
+        self.assertFalse(created.exists())
+        old = self.path.read_bytes()
+        with patch.object(self.journal, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.journal.apply(
+                    "batch",
+                    "files",
+                    [unit, core.TextPatchUnit(str(self.path), self.base, "changed")],
+                )
+        self.assertFalse(created.exists())
+        self.assertEqual(self.path.read_bytes(), old)
+
+    def test_external_revert_is_not_reported_as_a_successful_undo(self):
+        tx = self.change(self.base, self.base.replace("line 2", "changed"))
+        self.path.write_text(self.base)
+        with self.assertRaises(core.GlassConflictError):
+            self.journal.undo(tx["tx_id"])
+        self.assertEqual(self.journal.list_transactions()[0]["status"], "active")
+
     def test_out_of_order_same_file_preserves_two_later_edits(self):
         first = self.base.replace("line 2\n", "first\n")
         second = first.replace("line 14\n", "second\n")
