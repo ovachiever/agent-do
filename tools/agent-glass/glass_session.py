@@ -835,6 +835,7 @@ def open_document(session, args):
                     {
                         "id": t["thread_id"],
                         **t["anchor"]["locator"],
+                        "question": t["turns"][-1].get("question", ""),
                         "text": t["turns"][-1]["answer"],
                         "references": [
                             c["locator"]

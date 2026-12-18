@@ -586,6 +586,9 @@ func selfTest() throws {
 
 // UI protocol: stdin accepts reload_pdf, status, threads and changes. Thread rows
 // carry id, page, rect_pt, text, and references [{page, rect_pt}]. All actions echo IDs.
+class FlippedClipView: NSClipView {
+  override var isFlipped: Bool { true }
+}
 class GlassOverlay: NSView {
   weak var owner: MarqueePDFView?
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -700,6 +703,27 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     prompt.placeholderString = "Select text or drag a box, then ask or edit"
   }
   @objc func changedPointer() { pdf.marquee = pointer.selectedSegment == 1 }
+  private func modelFamily(_ key: String) -> String {
+    switch key {
+    case "opus", "sonnet": return "claude"
+    case "neon", "carbon": return "agy"
+    case "astra", "sol": return "codex"
+    default: return ""
+    }
+  }
+  @objc func changedHarness() {
+    let h = harness.selectedItem?.representedObject as? String ?? "auto"
+    let m = model.selectedItem?.representedObject as? String ?? "opus"
+    guard ["claude", "agy", "codex"].contains(h), modelFamily(m) != h else { return }
+    let flagship = ["claude": "Opus 5.5", "agy": "Neon", "codex": "Astra"][h] ?? "Opus 5.5"
+    model.selectItem(withTitle: flagship)
+  }
+  @objc func changedModel() {
+    let h = harness.selectedItem?.representedObject as? String ?? "auto"
+    let m = model.selectedItem?.representedObject as? String ?? "opus"
+    guard ["claude", "agy", "codex"].contains(h), modelFamily(m) != h else { return }
+    harness.selectItem(at: 0)
+  }
   @objc func changedPage() {
     guard let page = pdf.currentPage else { return }
     let b = page.bounds(for: .cropBox)
@@ -840,6 +864,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
       stack.spacing = 12
       stack.edgeInsets = NSEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
       let scroll = NSScrollView()
+      scroll.contentView = FlippedClipView()
       scroll.hasVerticalScroller = true
       scroll.documentView = stack
       stack.translatesAutoresizingMaskIntoConstraints = false
@@ -865,6 +890,10 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     mode.action = #selector(changedMode)
     pointer.target = self
     pointer.action = #selector(changedPointer)
+    harness.target = self
+    harness.action = #selector(changedHarness)
+    model.target = self
+    model.action = #selector(changedModel)
     for (title, id) in [
       ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"),
       ("Codex", "codex"), ("Direct API", "api"),
@@ -876,6 +905,10 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     for item in model.itemArray {
       item.representedObject = item.title.components(separatedBy: " ").first?.lowercased()
     }
+    harness.target = self
+    harness.action = #selector(changedHarness)
+    model.target = self
+    model.action = #selector(changedModel)
     for (title, id) in [
       ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
     ] {
@@ -1005,40 +1038,82 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
           pdf.badges = rows
           pdf.refreshOverlay()
         }
-        for row in rows {
+        for (idx, row) in rows.enumerated() {
+          if isThread {
+            let pageNum = row["page"] as? Int
+            let q = (row["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !q.isEmpty || pageNum != nil {
+              let prefix = pageNum.map { "p. \($0) · " } ?? ""
+              let qLabel = NSTextField(wrappingLabelWithString: "\(prefix)\(q.isEmpty ? "Thread" : q)")
+              qLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+              qLabel.textColor = .secondaryLabelColor
+              qLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
+              stack.addArrangedSubview(qLabel)
+            }
+          }
           let label = NSTextField(
             wrappingLabelWithString: row["text"] as? String ?? row["summary"] as? String ?? "")
-          label.widthAnchor.constraint(lessThanOrEqualToConstant: 290).isActive = true
+          label.font = NSFont.systemFont(ofSize: 12.5)
+          label.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
           stack.addArrangedSubview(label)
           if isThread {
+            var seenPages = Set<Int>()
+            var uniqueRefs = [(Int, [String: Any])]()
             for ref in row["references"] as? [[String: Any]] ?? [row] {
-              if let n = ref["page"] as? Int {
-                stack.addArrangedSubview(
-                  button("Jump to p. \(n)") { [weak self] in self?.jump(ref) })
+              if let n = ref["page"] as? Int, seenPages.insert(n).inserted {
+                uniqueRefs.append((n, ref))
               }
             }
-            stack.addArrangedSubview(
-              button("Reply") { [weak self] in
-                self?.pdf.clearSelection()
-                self?.chosen = row
-                self?.chosen["thread_id"] = row["id"]
-                self?.updateSelectionLabel()
-                self?.mode.selectedSegment = 1
-                self?.changedMode()
-                self?.window.makeFirstResponder(self?.prompt)
-              })
-            stack.addArrangedSubview(
-              button("Apply as Edit →") { [weak self] in
-                guard let self else { return }
-                emit(
-                  self.configuredAction(["type": "promote_thread", "thread_id": row["id"] ?? ""]))
-              })
+            uniqueRefs.sort { $0.0 < $1.0 }
+            var chunk = [NSView]()
+            for (n, ref) in uniqueRefs {
+              let pill = button("p. \(n)") { [weak self] in self?.jump(ref) }
+              pill.controlSize = .small
+              chunk.append(pill)
+              if chunk.count == 4 {
+                let rStack = NSStackView(views: chunk)
+                rStack.spacing = 6
+                stack.addArrangedSubview(rStack)
+                chunk.removeAll()
+              }
+            }
+            if !chunk.isEmpty {
+              let rStack = NSStackView(views: chunk)
+              rStack.spacing = 6
+              stack.addArrangedSubview(rStack)
+            }
+            let replyBtn = button("Reply") { [weak self] in
+              self?.pdf.clearSelection()
+              self?.chosen = row
+              self?.chosen["thread_id"] = row["id"]
+              self?.updateSelectionLabel()
+              self?.mode.selectedSegment = 1
+              self?.changedMode()
+              self?.window.makeFirstResponder(self?.prompt)
+            }
+            let applyBtn = button("Apply as Edit →") { [weak self] in
+              guard let self else { return }
+              emit(
+                self.configuredAction(["type": "promote_thread", "thread_id": row["id"] ?? ""]))
+            }
+            let actionsRow = NSStackView(views: [replyBtn, applyBtn])
+            actionsRow.spacing = 8
+            stack.addArrangedSubview(actionsRow)
           } else {
             stack.addArrangedSubview(
               button("× Undo this change") {
                 emit(["type": "undo_entry", "entry_id": row["id"] ?? ""])
               })
           }
+          if idx + 1 < rows.count {
+            let sep = NSBox()
+            sep.boxType = .separator
+            sep.widthAnchor.constraint(equalToConstant: 276).isActive = true
+            stack.addArrangedSubview(sep)
+          }
+        }
+        if let docView = stack.superview {
+          docView.scroll(NSPoint(x: 0, y: 0))
         }
       default: throw Failure("Unknown stdin message")
       }

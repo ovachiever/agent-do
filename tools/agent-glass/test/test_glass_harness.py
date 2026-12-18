@@ -64,7 +64,7 @@ class SelectionTests(unittest.TestCase):
             ),
             "sol": (
                 "codex",
-                "gpt-6.2-sol",
+                "gpt-6-sol",
                 "openrouter/openai/gpt-6.2-sol",
                 "high",
                 180,
@@ -201,12 +201,19 @@ class TransportTests(unittest.TestCase):
                     staging = captured[-1]
                     self.assertEqual((staging / "frame-1.png").read_bytes(), PNG)
                     self.assertEqual((staging / "frame-2.png").read_bytes(), PNG)
-                    self.assertLess(
-                        kw["input"].index(str(staging / "frame-1.png")),
-                        kw["input"].index("SYSTEM:"),
+                    sent_prompt = (
+                        argv[argv.index("-p") + 1]
+                        if spec.harness == "agy"
+                        else kw["input"]
                     )
-                    self.assertIn(str(Path(context).resolve()), kw["input"])
-                    self.assertIn("USER:\nQuestion", kw["input"])
+                    if spec.harness == "agy":
+                        self.assertIsNone(kw["input"])
+                    self.assertLess(
+                        sent_prompt.index(str(staging / "frame-1.png")),
+                        sent_prompt.index("SYSTEM:"),
+                    )
+                    self.assertIn(str(Path(context).resolve()), sent_prompt)
+                    self.assertIn("USER:\nQuestion", sent_prompt)
                     self.assertEqual(kw["timeout"], spec.timeout)
                     self.assertTrue(kw["text"] and kw["capture_output"])
                     self.assertFalse(kw["check"])
@@ -252,7 +259,8 @@ class TransportTests(unittest.TestCase):
                             schema = json.loads(argv[argv.index("--json-schema") + 1])
                         else:
                             self.assertIn("--disable-slash-commands", argv)
-                            self.assertEqual(argv[argv.index("--mode") + 1], "plan")
+                            self.assertNotIn("--mode", argv)
+                            self.assertEqual(argv[-2], "-p")
                             schema = json.loads(
                                 Path(argv[argv.index("--json-schema") + 1]).read_text()
                             )

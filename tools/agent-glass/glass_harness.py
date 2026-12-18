@@ -82,7 +82,7 @@ MODELS = {
         "Astra", "codex", "gpt-6-astra", "openrouter/openai/gpt-6-astra", "high", 180
     ),
     "sol": ModelSpec(
-        "Sol", "codex", "gpt-6.2-sol", "openrouter/openai/gpt-6.2-sol", "high", 180
+        "Sol", "codex", "gpt-6-sol", "openrouter/openai/gpt-6.2-sol", "high", 180
     ),
 }
 # Preserve the public Glass core mapping's (API model, effort, timeout) shape.
@@ -92,7 +92,13 @@ _ALIASES = {
     for key, spec in MODELS.items()
     for alias in (key, spec.label, spec.cli_model, spec.api_model)
 }
-_ALIASES.update({"openai/" + MODELS[key].cli_model: key for key in ("astra", "sol")})
+_ALIASES.update(
+    {
+        "gpt-6.2-sol": "sol",
+        "openai/gpt-6.2-sol": "sol",
+        **{"openai/" + MODELS[key].cli_model: key for key in ("astra", "sol")},
+    }
+)
 _FLAGSHIPS = {"claude": "opus", "agy": "neon", "codex": "astra"}
 
 
@@ -265,6 +271,7 @@ def run_harness(
         prompt = evidence + "\n\n".join(
             f"{m['role'].upper()}:\n{m['content']}" for m in messages
         )
+        stdin_input: str | None = prompt
         if harness == "claude":
             argv = [
                 "claude",
@@ -290,12 +297,18 @@ def run_harness(
                 schema_text,
             ]
         elif harness == "agy":
+            agy_prompt = prompt
+            if len(prompt.encode("utf-8")) > 180_000:
+                prompt_file = staging / "request.txt"
+                prompt_file.write_text(prompt)
+                agy_prompt = (
+                    f"Read {prompt_file} completely and follow its instructions, "
+                    "returning only the JSON object required by the schema."
+                )
+            stdin_input = None
             argv = [
                 "agy",
-                "-p",
                 "--disable-slash-commands",
-                "--mode",
-                "plan",
                 "--add-dir",
                 str(staging),
             ]
@@ -310,6 +323,8 @@ def run_harness(
                 "json",
                 "--json-schema",
                 str(schema_path),
+                "-p",
+                agy_prompt,
             ]
         else:
             argv = [
@@ -334,7 +349,7 @@ def run_harness(
         try:
             result = (runner or subprocess.run)(
                 argv,
-                input=prompt,
+                input=stdin_input,
                 text=True,
                 capture_output=True,
                 check=False,
