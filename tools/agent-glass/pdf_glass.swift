@@ -1,0 +1,748 @@
+// Native PDF adapter. Point rectangles use top-left crop-box coordinates.
+// replace_rect_text is a visible vector cover, NOT secure content redaction.
+import AppKit
+import CoreGraphics
+import Foundation
+import PDFKit
+import Quartz
+
+struct Failure: Error, CustomStringConvertible {
+  let description: String
+  init(_ s: String) { description = s }
+}
+func emit(_ value: [String: Any]) {
+  if let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]) {
+    FileHandle.standardOutput.write(data)
+    FileHandle.standardOutput.write(Data([10]))
+  }
+}
+func require(_ condition: Bool, _ message: String) throws {
+  if !condition { throw Failure(message) }
+}
+func openPDF(_ path: String) throws -> PDFDocument {
+  guard let doc = PDFDocument(url: URL(fileURLWithPath: path)), !doc.isLocked, doc.pageCount > 0
+  else { throw Failure("Cannot read unlocked PDF: \(path)") }
+  return doc
+}
+func pageAt(_ doc: PDFDocument, _ number: Int) throws -> PDFPage {
+  guard number > 0, let page = doc.page(at: number - 1) else {
+    throw Failure("Page out of range: \(number)")
+  }
+  return page
+}
+func topRect(_ rect: CGRect, _ page: PDFPage) -> CGRect {
+  let b = page.bounds(for: .cropBox)
+  return CGRect(
+    x: rect.minX - b.minX, y: b.maxY - rect.maxY, width: rect.width, height: rect.height)
+}
+func pdfRect(_ rect: CGRect, _ page: PDFPage) -> CGRect {
+  let b = page.bounds(for: .cropBox)
+  return CGRect(
+    x: b.minX + rect.minX, y: b.maxY - rect.maxY, width: rect.width, height: rect.height)
+}
+func rectData(_ r: CGRect, _ page: PDFPage) -> [String: Any] {
+  let b = page.bounds(for: .cropBox)
+  return [
+    "x": r.minX, "y": r.minY, "width": r.width, "height": r.height,
+    "box_2d": [
+      r.minY / b.height * 1000, r.minX / b.width * 1000,
+      r.maxY / b.height * 1000, r.maxX / b.width * 1000,
+    ].map { min(1000, max(0, $0)) },
+  ]
+}
+func parsedRect(_ op: [String: Any], page: PDFPage) throws -> CGRect {
+  let src = op["rect_pt"] as? [String: Any] ?? op
+  guard let x = (src["x"] as? NSNumber)?.doubleValue, let y = (src["y"] as? NSNumber)?.doubleValue,
+    let w = (src["width"] as? NSNumber)?.doubleValue,
+    let h = (src["height"] as? NSNumber)?.doubleValue
+  else { throw Failure("Expected x,y,width,height in points") }
+  let r = CGRect(x: x, y: y, width: w, height: h)
+  let b = page.bounds(for: .cropBox)
+  try require(
+    [x, y, w, h].allSatisfy { $0.isFinite } && w > 0 && h > 0 && x >= 0 && y >= 0
+      && r.maxX <= b.width && r.maxY <= b.height, "Rectangle outside crop box")
+  return r
+}
+func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
+  var rows = [[String: Any]]()
+  for number in pages {
+    let page = try pageAt(doc, number)
+    let b = page.bounds(for: .cropBox)
+    var lines = [[String: Any]]()
+    var seen = Set<String>()
+    for i in 0..<page.numberOfCharacters {
+      let char = page.characterBounds(at: i)
+      guard !char.isEmpty,
+        let selection = page.selectionForLine(at: CGPoint(x: char.midX, y: char.midY)),
+        let text = selection.string
+      else { continue }
+      let r = topRect(selection.bounds(for: page), page)
+      let key = "\(r.minX),\(r.minY),\(text)"
+      if seen.insert(key).inserted {
+        var line = rectData(r, page)
+        line["text"] = text
+        lines.append(line)
+      }
+    }
+    let replacements = page.annotations.compactMap { annotation -> [String: Any]? in
+      guard annotation.userName == "Glass editorial replacement", let content = annotation.contents,
+        let data = content.data(using: .utf8)
+      else { return nil }
+      return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+    for replacement in replacements {
+      guard let r = try? parsedRect(replacement, page: page) else { continue }
+      lines.removeAll { line in
+        guard let rect = try? parsedRect(line, page: page) else { return false }
+        return r.contains(CGPoint(x: rect.midX, y: rect.midY))
+      }
+      var line = rectData(r, page)
+      line["text"] = replacement["text"] ?? ""
+      lines.append(line)
+    }
+    lines.sort { ($0["y"] as! CGFloat) < ($1["y"] as! CGFloat) }
+    rows.append([
+      "page": number, "width_pt": b.width, "height_pt": b.height, "rotation": page.rotation,
+      "text": replacements.isEmpty
+        ? (page.string ?? "") : lines.compactMap { $0["text"] as? String }.joined(separator: "\n"),
+      "raw_text": page.string ?? "", "lines": lines, "replacements": replacements,
+    ])
+  }
+  let attrs = doc.documentAttributes ?? [:]
+  return [
+    "page_count": doc.pageCount, "title": attrs[PDFDocumentAttribute.titleAttribute] ?? "",
+    "creator": attrs[PDFDocumentAttribute.creatorAttribute] ?? "",
+    "producer": attrs[PDFDocumentAttribute.producerAttribute] ?? "", "pages": rows,
+  ]
+}
+func raster(_ page: PDFPage, scale: Double, crop: CGRect?) throws -> NSBitmapImageRep {
+  let b = page.bounds(for: .cropBox)
+  let r = crop ?? CGRect(origin: .zero, size: b.size)
+  try require(
+    scale.isFinite && scale > 0 && scale <= 8 && r.width * scale <= 20000
+      && r.height * scale <= 20000 && r.width * r.height * scale * scale <= 40_000_000,
+    "Unsafe render dimensions")
+  let w = Int(ceil(r.width * scale))
+  let h = Int(ceil(r.height * scale))
+  guard
+    let bitmap = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8, samplesPerPixel: 4,
+      hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+    let context = NSGraphicsContext(bitmapImageRep: bitmap)
+  else { throw Failure("Cannot allocate bitmap") }
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = context
+  let cg = context.cgContext
+  cg.setFillColor(NSColor.white.cgColor)
+  cg.fill(CGRect(x: 0, y: 0, width: w, height: h))
+  cg.scaleBy(x: scale, y: scale)
+  let clip = pdfRect(r, page)
+  cg.translateBy(x: -clip.minX, y: -clip.minY)
+  page.draw(with: .cropBox, to: cg)
+  NSGraphicsContext.restoreGraphicsState()
+  return bitmap
+}
+func render(_ page: PDFPage, out: String, scale: Double, crop: CGRect?) throws {
+  guard
+    let data = try raster(page, scale: scale, crop: crop).representation(
+      using: .png, properties: [:])
+  else { throw Failure("PNG encoding failed") }
+  try data.write(to: URL(fileURLWithPath: out), options: .atomic)
+}
+func color(_ value: String) throws -> NSColor {
+  try require(value.count == 7 && value.hasPrefix("#"), "Expected #RRGGBB color")
+  guard let n = UInt32(value.dropFirst(), radix: 16) else { throw Failure("Invalid color") }
+  return NSColor(
+    srgbRed: CGFloat((n >> 16) & 255) / 255, green: CGFloat((n >> 8) & 255) / 255,
+    blue: CGFloat(n & 255) / 255, alpha: 1)
+}
+func background(_ op: [String: Any], page: PDFPage, rect: CGRect) throws -> NSColor {
+  let value = op["background"] as? String ?? "auto"
+  if value != "auto" { return try color(value) }
+  let bitmap = try raster(page, scale: 1, crop: nil)
+  // Sample just outside the selected region, avoiding its covered text.
+  let points = [
+    (rect.minX - 1, rect.minY - 1), (rect.maxX + 1, rect.minY - 1), (rect.minX - 1, rect.maxY + 1),
+    (rect.maxX + 1, rect.maxY + 1),
+  ]
+  let colors = points.compactMap { x, y in
+    bitmap.colorAt(
+      x: min(bitmap.pixelsWide - 1, max(0, Int(x))), y: min(bitmap.pixelsHigh - 1, max(0, Int(y))))?
+      .usingColorSpace(.deviceRGB)
+  }
+  guard !colors.isEmpty else { throw Failure("Cannot sample background") }
+  return NSColor(
+    srgbRed: colors.map(\.redComponent).reduce(0, +) / CGFloat(colors.count),
+    green: colors.map(\.greenComponent).reduce(0, +) / CGFloat(colors.count),
+    blue: colors.map(\.blueComponent).reduce(0, +) / CGFloat(colors.count), alpha: 1)
+}
+func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
+  try require(page.rotation == 0, "Rotated-page replacement requires source reflow")
+  let r = try parsedRect(op, page: page)
+  let b = page.bounds(for: .cropBox)
+  guard let text = op["text"] as? String else { throw Failure("Replacement text required") }
+  let selection = page.selection(for: pdfRect(r, page))
+  let attributed = selection?.attributedString
+  let attrs =
+    (attributed?.length ?? 0) > 0 ? attributed?.attributes(at: 0, effectiveRange: nil) : nil
+  let original = attrs?[.font] as? NSFont
+  let size = op["font_size"] as? Double ?? Double(original?.pointSize ?? 12)
+  try require(size.isFinite && size > 0 && size <= 200, "Invalid font size")
+  let fontName = op["font_family"] as? String ?? original?.fontName ?? "Helvetica"
+  guard var font = NSFont(name: fontName, size: size) else {
+    throw Failure("Font unavailable: \(fontName)")
+  }
+  if op["bold"] as? Bool == true {
+    font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+  }
+  let paragraph = NSMutableParagraphStyle()
+  switch op["alignment"] as? String ?? "left" {
+  case "left": paragraph.alignment = .left
+  case "right": paragraph.alignment = .right
+  case "center": paragraph.alignment = .center
+  case "justified": paragraph.alignment = .justified
+  default: throw Failure("Invalid alignment")
+  }
+  paragraph.lineBreakMode = .byWordWrapping
+  let ink =
+    try (op["color"] as? String).map(color) ?? (attrs?[.foregroundColor] as? NSColor ?? .black)
+  let string = NSAttributedString(
+    string: text, attributes: [.font: font, .foregroundColor: ink, .paragraphStyle: paragraph])
+  let measured = string.boundingRect(
+    with: CGSize(width: r.width, height: .greatestFiniteMagnitude),
+    options: [.usesLineFragmentOrigin, .usesFontLeading])
+  try require(
+    measured.height <= r.height + 0.5 && measured.width <= r.width + 0.5,
+    "Replacement overflows rectangle; use source reflow or enlarge selection")
+  let fill = try background(op, page: page, rect: r)
+  let data = NSMutableData()
+  var media = CGRect(origin: .zero, size: b.size)
+  guard let consumer = CGDataConsumer(data: data),
+    let cg = CGContext(consumer: consumer, mediaBox: &media, nil)
+  else { throw Failure("Cannot create PDF context") }
+  guard let pageRef = page.pageRef else { throw Failure("Missing vector page reference") }
+  cg.beginPDFPage(nil)
+  cg.saveGState()
+  cg.translateBy(x: -b.minX, y: -b.minY)
+  cg.drawPDFPage(pageRef)
+  cg.restoreGState()
+  cg.setFillColor(fill.cgColor)
+  cg.fill(CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height))
+  NSGraphicsContext.saveGraphicsState()
+  NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+  string.draw(
+    with: CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height),
+    options: [.usesLineFragmentOrigin, .usesFontLeading])
+  NSGraphicsContext.restoreGraphicsState()
+  cg.endPDFPage()
+  cg.closePDF()
+  guard let result = PDFDocument(data: data as Data)?.page(at: 0) else {
+    throw Failure("Cannot reopen vector result")
+  }
+  // Store active editorial copy explicitly: readers must not mistake underlying
+  // covered text for the active replacement. This annotation is not rendered.
+  for annotation in page.annotations {
+    if annotation.userName == "Glass editorial replacement"
+      && annotation.bounds.intersects(pdfRect(r, page))
+    {
+      continue
+    }
+    if let copy = annotation.copy() as? PDFAnnotation {
+      copy.bounds = annotation.bounds.offsetBy(dx: -b.minX, dy: -b.minY)
+      result.addAnnotation(copy)
+    }
+  }
+  let metadata: [String: Any] = [
+    "text": text, "rect_pt": rectData(r, page), "security_redaction": false,
+    "method": "cover_and_redraw",
+  ]
+  let annotation = PDFAnnotation(
+    bounds: CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height),
+    forType: .text, withProperties: nil)
+  annotation.userName = "Glass editorial replacement"
+  annotation.contents = String(
+    data: try JSONSerialization.data(withJSONObject: metadata), encoding: .utf8)
+  annotation.shouldDisplay = false
+  annotation.shouldPrint = false
+  result.addAnnotation(annotation)
+  return result
+}
+func mutate(_ doc: PDFDocument, operations: [[String: Any]]) throws -> PDFDocument {
+  for op in operations {
+    switch op["type"] as? String {
+    case "replace_rect_text":
+      let number = op["page"] as? Int ?? 0
+      let replacement = try replaceText(pageAt(doc, number), op: op)
+      doc.removePage(at: number - 1)
+      doc.insert(replacement, at: number - 1)
+    case "add_highlight", "add_callout":
+      let page = try pageAt(doc, op["page"] as? Int ?? 0)
+      let r = try parsedRect(op, page: page)
+      let highlight = op["type"] as? String == "add_highlight"
+      let note = PDFAnnotation(
+        bounds: pdfRect(r, page), forType: highlight ? .highlight : .text, withProperties: nil)
+      note.color = try color(op["color"] as? String ?? "#FFE080")
+      note.contents = op["text"] as? String ?? ""
+      page.addAnnotation(note)
+    case "delete_pages":
+      guard let pages = op["pages"] as? [Int], !pages.isEmpty else {
+        throw Failure("pages required")
+      }
+      try require(Set(pages).count < doc.pageCount, "Cannot delete every page")
+      for p in pages { _ = try pageAt(doc, p) }
+      for p in Set(pages).sorted(by: >) { doc.removePage(at: p - 1) }
+    case "reorder_pages":
+      guard let order = op["pages"] as? [Int], order.sorted() == Array(1...doc.pageCount) else {
+        throw Failure("Reorder must be a complete page permutation")
+      }
+      let pages = try order.map { try pageAt(doc, $0) }
+      while doc.pageCount > 0 { doc.removePage(at: 0) }
+      for page in pages { doc.insert(page, at: doc.pageCount) }
+    default: throw Failure("Unsupported mutation")
+    }
+  }
+  return doc
+}
+func fixture() throws -> PDFDocument {
+  let data = NSMutableData()
+  var media = CGRect(x: 0, y: 0, width: 612, height: 792)
+  guard let consumer = CGDataConsumer(data: data),
+    let cg = CGContext(consumer: consumer, mediaBox: &media, nil)
+  else { throw Failure("Fixture context") }
+  for i in 1...3 {
+    cg.beginPDFPage(nil)
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+    NSAttributedString(
+      string: "Section \(i)\nRevenue $1,200\nMargin 25 percent",
+      attributes: [.font: NSFont(name: "Helvetica", size: 16)!]
+    ).draw(in: CGRect(x: 40, y: 620, width: 500, height: 120))
+    NSGraphicsContext.restoreGraphicsState()
+    cg.endPDFPage()
+  }
+  cg.closePDF()
+  guard let doc = PDFDocument(data: data as Data) else { throw Failure("Fixture decode") }
+  return doc
+}
+func selfTest() throws {
+  let doc = try fixture()
+  let page = try pageAt(doc, 1)
+  try require(doc.pageCount == 3 && (page.string ?? "").contains("Revenue"), "Extraction failed")
+  let r = CGRect(x: 12, y: 30, width: 200, height: 60)
+  try require(topRect(pdfRect(r, page), page) == r, "Coordinate roundtrip failed")
+  let png = try raster(page, scale: 2, crop: r).representation(using: .png, properties: [:])
+  try require(png?.prefix(8) == Data([137, 80, 78, 71, 13, 10, 26, 10]), "PNG failed")
+  let result = try mutate(
+    doc,
+    operations: [
+      [
+        "type": "replace_rect_text", "page": 1, "x": 40.0, "y": 300.0, "width": 300.0,
+        "height": 100.0, "text": "Updated $2,400", "background": "#FFFFFF",
+      ]
+    ])
+  try require(
+    (result.page(at: 0)?.string ?? "").contains("Updated $2,400"), "Replacement not selectable")
+  emit(["ok": true])
+}
+
+// UI protocol: stdin accepts reload_pdf, status, threads and changes. Thread rows
+// carry id, page, rect_pt, text, and references [{page, rect_pt}]. All actions echo IDs.
+class GlassOverlay: NSView {
+  weak var owner: MarqueePDFView?
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func draw(_ dirtyRect: NSRect) { owner?.drawAnchors() }
+}
+class MarqueePDFView: PDFView {
+  let overlay = GlassOverlay()
+  func installOverlay() {
+    overlay.owner = self
+    overlay.frame = bounds
+    overlay.autoresizingMask = [.width, .height]
+    addSubview(overlay, positioned: .above, relativeTo: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(refreshOverlay), name: NSView.boundsDidChangeNotification,
+      object: nil)
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(refreshOverlay), name: .PDFViewScaleChanged, object: self)
+  }
+  @objc func refreshOverlay() { overlay.needsDisplay = true }
+  deinit { NotificationCenter.default.removeObserver(self) }
+  var marquee = false
+  var anchor: NSPoint?
+  var selectionRect: NSRect?
+  var selected: ((PDFPage, CGRect) -> Void)?
+  var badges: [[String: Any]] = []
+  override func mouseDown(with event: NSEvent) {
+    if marquee && event.modifierFlags.contains(.option) {
+      clearSelection()
+      anchor = convert(event.locationInWindow, from: nil)
+      selectionRect = nil
+    } else {
+      super.mouseDown(with: event)
+    }
+  }
+  override func mouseDragged(with event: NSEvent) {
+    guard let start = anchor else {
+      super.mouseDragged(with: event)
+      return
+    }
+    let end = convert(event.locationInWindow, from: nil)
+    selectionRect = CGRect(
+      x: min(start.x, end.x), y: min(start.y, end.y), width: abs(end.x - start.x),
+      height: abs(end.y - start.y))
+    refreshOverlay()
+  }
+  override func mouseUp(with event: NSEvent) {
+    guard let r = selectionRect, anchor != nil else {
+      super.mouseUp(with: event)
+      return
+    }
+    anchor = nil
+    if let page = page(for: CGPoint(x: r.midX, y: r.midY), nearest: false) {
+      let clipped = convert(r, to: page).intersection(page.bounds(for: .cropBox))
+      if !clipped.isEmpty { selected?(page, topRect(clipped, page)) }
+    }
+  }
+  func drawAnchors() {
+    if let r = selectionRect {
+      NSColor.systemTeal.withAlphaComponent(0.18).setFill()
+      r.fill()
+      NSColor.systemTeal.setStroke()
+      NSBezierPath(rect: r).stroke()
+    }
+    for badge in badges {
+      guard let n = badge["page"] as? Int, let doc = document, let page = try? pageAt(doc, n),
+        let r = try? parsedRect(badge, page: page)
+      else { continue }
+      let box = convert(pdfRect(r, page), from: page)
+      NSAttributedString(
+        string: "💬 #\(badge["id"] ?? "")",
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor,
+          .backgroundColor: NSColor.controlBackgroundColor,
+        ]
+      ).draw(at: NSPoint(x: box.maxX + 4, y: box.maxY - 18))
+    }
+  }
+}
+class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
+  let path: String
+  let startPage: Int
+  let pdf = MarqueePDFView(), window = NSWindow(), thumbnail = PDFThumbnailView()
+  let prompt = NSTextField(), status = NSTextField(labelWithString: "Idle"), model = NSPopUpButton()
+  let mode = NSSegmentedControl(
+    labels: ["Read / Select", "Challenge", "Edit"], trackingMode: .selectOne, target: nil,
+    action: nil)
+  let tabs = NSTabView(), threadStack = NSStackView(), changeStack = NSStackView()
+  var chosen: [String: Any] = [:]
+  var actions: [String: () -> Void] = [:]
+  init(path: String, page: Int) {
+    self.path = path
+    startPage = page
+  }
+  func button(_ title: String, action: @escaping () -> Void) -> NSButton {
+    let b = NSButton(title: title, target: self, action: #selector(clicked(_:)))
+    let id = UUID().uuidString
+    b.identifier = NSUserInterfaceItemIdentifier(id)
+    actions[id] = action
+    return b
+  }
+  @objc func clicked(_ sender: NSButton) {
+    if let id = sender.identifier?.rawValue { actions[id]?() }
+  }
+  @objc func changedMode() {
+    pdf.marquee = mode.selectedSegment != 0
+    prompt.placeholderString = "Select text or Option-drag a region, then ask or edit"
+  }
+  @objc func sendPrompt() {
+    let text = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty else { return }
+    var event = chosen
+    if let selection = pdf.currentSelection, let page = selection.pages.first,
+      let doc = pdf.document
+    {
+      event = [
+        "page": doc.index(for: page) + 1,
+        "rect_pt": rectData(topRect(selection.bounds(for: page), page), page),
+        "quote": selection.string ?? "",
+      ]
+    }
+    event["type"] =
+      event["page"] == nil
+      ? "doc_prompt" : (mode.selectedSegment == 2 ? "edit_selection" : "ask_selection")
+    event["prompt"] = text
+    event["model"] = model.titleOfSelectedItem ?? "Opus 5.5"
+    emit(event)
+    status.stringValue = "Thinking…"
+    prompt.stringValue = ""
+  }
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    do {
+      pdf.document = try openPDF(path)
+      pdf.go(to: try pageAt(pdf.document!, startPage))
+    } catch {
+      emit(["type": "error", "error": "\(error)"])
+      NSApp.terminate(nil)
+      return
+    }
+    window.setContentSize(NSSize(width: 1280, height: 850))
+    window.title = "Glass · \(URL(fileURLWithPath:path).lastPathComponent)"
+    window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
+    window.titlebarAppearsTransparent = true
+    window.delegate = self
+    let root = NSStackView()
+    root.orientation = .vertical
+    root.spacing = 0
+    root.translatesAutoresizingMaskIntoConstraints = false
+    window.contentView = root
+    let split = NSSplitView()
+    split.isVertical = true
+    split.dividerStyle = .thin
+    thumbnail.pdfView = pdf
+    thumbnail.thumbnailSize = NSSize(width: 85, height: 110)
+    thumbnail.widthAnchor.constraint(equalToConstant: 110).isActive = true
+    pdf.autoScales = true
+    pdf.displayMode = .singlePageContinuous
+    pdf.displayDirection = .vertical
+    pdf.wantsLayer = true
+    pdf.installOverlay()
+    pdf.selected = { [weak self] page, r in
+      guard let self, let doc = self.pdf.document else { return }
+      self.chosen = [
+        "page": doc.index(for: page) + 1, "rect_pt": rectData(r, page),
+        "quote": page.selection(for: pdfRect(r, page))?.string ?? "",
+      ]
+    }
+    split.addArrangedSubview(thumbnail)
+    split.addArrangedSubview(pdf)
+    tabs.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
+    for (title, stack) in [("Threads", threadStack), ("Changes", changeStack)] {
+      stack.orientation = .vertical
+      stack.alignment = .leading
+      stack.spacing = 12
+      stack.edgeInsets = NSEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
+      let scroll = NSScrollView()
+      scroll.hasVerticalScroller = true
+      scroll.documentView = stack
+      stack.translatesAutoresizingMaskIntoConstraints = false
+      stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
+      let item = NSTabViewItem(identifier: title)
+      item.label = title
+      item.view = scroll
+      tabs.addTabViewItem(item)
+    }
+    split.addArrangedSubview(tabs)
+    root.addArrangedSubview(split)
+    let dock = NSVisualEffectView()
+    dock.material = .hudWindow
+    dock.appearance = NSAppearance(named: .darkAqua)
+    dock.blendingMode = .withinWindow
+    let controls = NSStackView()
+    controls.spacing = 8
+    controls.translatesAutoresizingMaskIntoConstraints = false
+    mode.selectedSegment = 0
+    mode.target = self
+    mode.action = #selector(changedMode)
+    model.addItems(withTitles: ["Opus 5.5", "Neon", "Sonnet"])
+    prompt.target = self
+    prompt.action = #selector(sendPrompt)
+    prompt.placeholderString = "Ask this document"
+    prompt.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+    let ask = button("Ask Doc ⌘K") { [weak self] in
+      self?.chosen = [:]
+      self?.pdf.clearSelection()
+      self?.window.makeFirstResponder(self?.prompt)
+    }
+    ask.keyEquivalent = "k"
+    ask.keyEquivalentModifierMask = .command
+    for view in [
+      button("▥") { [weak self] in
+        guard let self else { return }
+        self.thumbnail.isHidden.toggle()
+      }, mode, ask, prompt, model, button("Send") { [weak self] in self?.sendPrompt() }, status,
+    ] { controls.addArrangedSubview(view) }
+    dock.addSubview(controls)
+    NSLayoutConstraint.activate([
+      controls.leadingAnchor.constraint(equalTo: dock.leadingAnchor, constant: 12),
+      controls.trailingAnchor.constraint(equalTo: dock.trailingAnchor, constant: -12),
+      controls.topAnchor.constraint(equalTo: dock.topAnchor, constant: 14),
+      controls.bottomAnchor.constraint(equalTo: dock.bottomAnchor, constant: -14),
+    ])
+    root.addArrangedSubview(dock)
+    split.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+    dock.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+    window.center()
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    emit(["type": "ready", "path": path, "page_count": pdf.document!.pageCount])
+    DispatchQueue.global().async { [weak self] in
+      while let line = readLine() {
+        if let data = line.data(using: .utf8),
+          let message = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+          DispatchQueue.main.async { self?.receive(message) }
+        }
+      }
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
+  }
+  func jump(_ row: [String: Any]) {
+    guard let n = row["page"] as? Int, let doc = pdf.document, let page = try? pageAt(doc, n) else {
+      return
+    }
+    if let r = try? parsedRect(row, page: page) {
+      pdf.go(
+        to: PDFDestination(
+          page: page, at: CGPoint(x: pdfRect(r, page).minX, y: pdfRect(r, page).maxY)))
+    } else {
+      pdf.go(to: page)
+    }
+  }
+  func receive(_ message: [String: Any]) {
+    do {
+      switch message["type"] as? String {
+      case "reload_pdf":
+        guard let path = message["path"] as? String else { throw Failure("reload path required") }
+        let doc = try openPDF(path)
+        let old = pdf.document
+        let page = pdf.currentPage
+        let destination = pdf.currentDestination
+        let index = page.flatMap { old?.index(for: $0) } ?? 0
+        let scale = pdf.scaleFactor
+        let auto = pdf.autoScales
+        pdf.document = doc
+        if message["preserve_scroll"] as? Bool ?? true,
+          let target = doc.page(at: min(index, doc.pageCount - 1))
+        {
+          pdf.autoScales = false
+          pdf.scaleFactor = scale
+          pdf.layoutDocumentView()
+          pdf.go(
+            to: PDFDestination(
+              page: target,
+              at: destination?.point ?? CGPoint(x: 0, y: target.bounds(for: .cropBox).maxY)))
+          if auto {
+            pdf.autoScales = true
+            pdf.scaleFactor = scale
+          }
+        }
+        chosen = [:]
+        status.stringValue = "Saved ✓"
+        emit(["type": "reloaded", "path": path])
+      case "status": status.stringValue = message["text"] as? String ?? "Idle"
+      case "threads", "changes":
+        let isThread = message["type"] as? String == "threads"
+        let stack = isThread ? threadStack : changeStack
+        for view in stack.arrangedSubviews {
+          stack.removeArrangedSubview(view)
+          view.removeFromSuperview()
+        }
+        let rows = message["items"] as? [[String: Any]] ?? []
+        if isThread {
+          pdf.badges = rows
+          pdf.refreshOverlay()
+        }
+        for row in rows {
+          let label = NSTextField(
+            wrappingLabelWithString: row["text"] as? String ?? row["summary"] as? String ?? "")
+          label.widthAnchor.constraint(lessThanOrEqualToConstant: 290).isActive = true
+          stack.addArrangedSubview(label)
+          if isThread {
+            for ref in row["references"] as? [[String: Any]] ?? [row] {
+              if let n = ref["page"] as? Int {
+                stack.addArrangedSubview(
+                  button("Jump to p. \(n)") { [weak self] in self?.jump(ref) })
+              }
+            }
+            stack.addArrangedSubview(
+              button("Reply") { [weak self] in
+                self?.pdf.clearSelection()
+                self?.chosen = row
+                self?.chosen["thread_id"] = row["id"]
+                self?.mode.selectedSegment = 1
+                self?.changedMode()
+                self?.window.makeFirstResponder(self?.prompt)
+              })
+            stack.addArrangedSubview(
+              button("Apply as Edit →") {
+                emit(["type": "promote_thread", "thread_id": row["id"] ?? ""])
+              })
+          } else {
+            stack.addArrangedSubview(
+              button("× Undo this change") {
+                emit(["type": "undo_entry", "entry_id": row["id"] ?? ""])
+              })
+          }
+        }
+      default: throw Failure("Unknown stdin message")
+      }
+    } catch { emit(["type": "error", "error": "\(error)"]) }
+  }
+  func windowWillClose(_ notification: Notification) {
+    emit(["type": "closed"])
+    NSApp.terminate(nil)
+  }
+}
+let args = Array(CommandLine.arguments.dropFirst())
+func option(_ name: String) -> String? {
+  guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+  return args[i + 1]
+}
+func required(_ name: String) throws -> String {
+  guard let value = option(name) else { throw Failure("Missing \(name)") }
+  return value
+}
+do {
+  if args.first == "--self-test" {
+    try selfTest()
+  } else if args.first == "--inspect" {
+    let doc = try openPDF(required("--inspect"))
+    let pages =
+      try option("--pages").map { value in
+        try value.split(separator: ",").map { v -> Int in
+          guard let n = Int(v) else { throw Failure("Invalid page CSV") }
+          return n
+        }
+      } ?? Array(1...doc.pageCount)
+    emit(try inspect(doc, pages: pages))
+  } else if args.first == "--render" {
+    let page = try pageAt(openPDF(required("--render")), Int(required("--page")) ?? 0)
+    var crop: CGRect?
+    if let value = option("--crop") {
+      let values = value.split(separator: ",").compactMap { Double($0) }
+      try require(values.count == 4, "Invalid crop")
+      crop = try parsedRect(
+        ["x": values[0], "y": values[1], "width": values[2], "height": values[3]], page: page)
+    }
+    try render(
+      page, out: required("--out"), scale: Double(option("--scale") ?? "2") ?? 0, crop: crop)
+    emit(["ok": true])
+  } else if args.first == "--mutate" {
+    let doc = try openPDF(required("--mutate"))
+    let data = try Data(contentsOf: URL(fileURLWithPath: required("--ops-json")))
+    guard let ops = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+      throw Failure("Operations must be an array")
+    }
+    let result = try mutate(doc, operations: ops)
+    guard let output = result.dataRepresentation() else { throw Failure("Cannot encode result") }
+    try output.write(to: URL(fileURLWithPath: required("--out")), options: .atomic)
+    emit([
+      "ok": true, "page_count": result.pageCount, "security_redaction": false,
+      "method": "cover_and_redraw",
+    ])
+  } else if args.first == "--ui" {
+    let controller = try GlassController(
+      path: required("--ui"), page: Int(option("--page") ?? "1") ?? 1)
+    let app = NSApplication.shared
+    app.setActivationPolicy(.regular)
+    app.delegate = controller
+    app.run()
+  } else {
+    throw Failure(
+      "Usage: pdf-glass --self-test | --inspect PDF [--pages CSV] | --render PDF --page N --out PNG [--scale 2] [--crop x,y,w,h] | --mutate PDF --ops-json JSON --out PDF | --ui PDF [--page N]"
+    )
+  }
+} catch {
+  emit(["ok": false, "error": "\(error)"])
+  exit(1)
+}
