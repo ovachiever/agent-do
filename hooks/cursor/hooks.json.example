@@ -1,5 +1,5 @@
 {
-  "_comment": "Cursor hook registration template for agent-do. Copy to ~/.cursor/hooks.json and merge with existing entries if you already have any. Paths are relative to ~/.cursor/ because Cursor runs user hooks from that directory. Requires \"version\": 1. Restart Cursor (or start a new Agent chat) after changes. See docs/INTEGRATION.md for Composer/Agent setup and troubleshooting.",
+  "_comment": "agent-do Cursor CLI and IDE user hooks. Commands run from ~/.cursor/. Install all six files from hooks/cursor/; merge these event registrations with existing hooks.",
   "version": 1,
   "hooks": {
     "sessionStart": [
@@ -11,64 +11,31 @@
     "beforeSubmitPrompt": [
       {
         "command": "python3 ./hooks/agent-do-prompt-router.py",
-        "timeout": 10
-      },
-      {
-        "command": "python3 ./hooks/agent-do-prose-lint.py",
-        "timeout": 5
-      },
-      {
-        "command": "python3 ./hooks/agent-do-touch-ledger.py",
-        "timeout": 5
+        "timeout": 20
       }
     ],
     "preToolUse": [
       {
-        "matcher": "Shell",
         "command": "python3 ./hooks/agent-do-pretooluse-check.py",
-        "timeout": 10
-      },
-      {
-        "command": "python3 ./hooks/agent-do-touch-ledger.py",
-        "timeout": 5
+        "timeout": 15
       }
     ],
     "afterFileEdit": [
       {
-        "command": "python3 ./hooks/agent-do-touch-ledger.py",
-        "timeout": 5
-      },
-      {
-        "command": "python3 ./hooks/agent-do-design-check.py",
-        "timeout": 5
-      },
-      {
-        "command": "python3 ./hooks/agent-do-prose-lint.py",
-        "timeout": 10
+        "command": "python3 ./hooks/agent-do-posttooluse.py",
+        "timeout": 20
       }
     ],
     "afterShellExecution": [
       {
-        "command": "python3 ./hooks/agent-do-prose-lint.py",
-        "timeout": 10
-      },
-      {
-        "command": "python3 ./hooks/agent-do-touch-ledger.py",
-        "timeout": 5
+        "command": "python3 ./hooks/agent-do-posttooluse.py",
+        "timeout": 15
       }
     ],
     "stop": [
       {
-        "command": "python3 ./hooks/agent-do-design-stop-gate.py",
-        "timeout": 5
-      },
-      {
-        "command": "python3 ./hooks/agent-do-prose-stop-gate.py",
-        "timeout": 30
-      },
-      {
-        "command": "python3 ./hooks/agent-do-hygiene-stop-gate.py",
-        "timeout": 30
+        "command": "python3 ./hooks/agent-do-stop-gate.py",
+        "timeout": 65
       }
     ]
   }
