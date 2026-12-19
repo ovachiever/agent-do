@@ -452,6 +452,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       }
     case "threads":
       threads = command["items"] as? [[String: Any]] ?? []
+      if !threads.contains(where: { $0["thread_id"] as? String == replyThread }) {
+        replyThread = nil
+      }
       if threadPanel != nil {
         threadPanel?.close()
         threadPanel = nil
@@ -626,10 +629,16 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       return
     }
     let p = CanvasPanel(
-      contentRect: CGRect(x: 0, y: 0, width: 300, height: 320), styleMask: [.borderless],
+      contentRect: CGRect(x: 0, y: 0, width: 300, height: 390), styleMask: [.borderless],
       backing: .buffered, defer: false)
     panel(p, glass: true)
     drawer = p
+    for (index, action) in [GlassLifecycle.revertAll, .startOver, .lockBaseline].enumerated() {
+      let control = button(action.title, #selector(sessionAction(_:)))
+      control.identifier = NSUserInterfaceItemIdentifier(action.rawValue)
+      control.frame = CGRect(x: 8, y: 360 - index * 24, width: 284, height: 24)
+      p.contentView?.addSubview(control)
+    }
     let scroll = NSScrollView(frame: CGRect(x: 8, y: 8, width: 284, height: 304))
     scroll.hasVerticalScroller = true
     scroll.drawsBackground = false
@@ -676,6 +685,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     stack.orientation = .vertical
     stack.alignment = .leading
     stack.spacing = 12
+    let clear = button("Clear Threads", #selector(sessionAction(_:)))
+    clear.identifier = NSUserInterfaceItemIdentifier(GlassLifecycle.clearThreads.rawValue)
+    stack.addArrangedSubview(clear)
     for thread in threads {
       for turn in thread["turns"] as? [[String: Any]] ?? [] {
         let text =
@@ -691,6 +703,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       let apply = button("Apply as Edit", #selector(applyThread(_:)))
       apply.identifier = reply.identifier
       stack.addArrangedSubview(apply)
+      let dismiss = button("×", #selector(dismissThread(_:)))
+      dismiss.toolTip = "Dismiss thread"
+      dismiss.setAccessibilityLabel("Dismiss thread")
+      dismiss.identifier = reply.identifier
+      stack.addArrangedSubview(dismiss)
     }
     if threads.isEmpty {
       stack.addArrangedSubview(NSTextField(labelWithString: "No discussions yet"))
@@ -709,6 +726,14 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     emit(["kind": "apply_thread", "threadId": sender.identifier?.rawValue ?? "",
       "model": selectedModel, "harness": selectedHarness, "effort": selectedEffort])
   }
+  @objc func sessionAction(_ sender: NSButton) {
+    guard let action = GlassLifecycle(rawValue: sender.identifier?.rawValue ?? "") else { return }
+    emit(action.event())
+  }
+  @objc func dismissThread(_ sender: NSButton) {
+    guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
+    emit(GlassLifecycle.deleteThread.event(threadID: id))
+  }
   @objc func undoEntry(_ sender: NSButton) {
     guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
     emit(["kind": "undo_entry", "tx_id": id])
@@ -722,6 +747,29 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     if let monitor { NSEvent.removeMonitor(monitor) }
     emit(["kind": "closed"])
     NSApp.terminate(nil)
+  }
+}
+
+enum GlassLifecycle: String, CaseIterable {
+  case deleteThread = "delete_thread"
+  case clearThreads = "clear_threads"
+  case revertAll = "revert_all"
+  case startOver = "start_over"
+  case lockBaseline = "lock_baseline"
+
+  var title: String {
+    switch self {
+    case .deleteThread: return "Dismiss thread"
+    case .clearThreads: return "Clear Threads"
+    case .revertAll: return "Revert All"
+    case .startOver: return "Revert & Start Over"
+    case .lockBaseline: return "Lock Baseline"
+    }
+  }
+  func event(threadID: String? = nil) -> [String: Any] {
+    var result: [String: Any] = ["kind": rawValue]
+    if let threadID { result["threadId"] = threadID }
+    return result
   }
 }
 
@@ -766,6 +814,13 @@ func selfTest() throws {
   var rejected = false
   do { _ = try decode("{\"type\":\"unknown\"}") } catch { rejected = true }
   try check(rejected, "invalid command rejected")
+  for action in GlassLifecycle.allCases {
+    let event = action.event(threadID: action == .deleteThread ? "thread-1" : nil)
+    let encoded = try JSONSerialization.data(withJSONObject: event)
+    let decoded = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
+    try check(decoded["kind"] as? String == action.rawValue, "lifecycle event kind")
+    try check((decoded["threadId"] as? String == "thread-1") == (action == .deleteThread), "thread identity")
+  }
   let event: [String: Any] = [
     "kind": "annotation", "note": "line\nquote\"", "rect": rectJSON(viewport),
   ]

@@ -680,6 +680,7 @@ class LiveEditSession:
     harness: str = "auto"
     model: str = DEFAULT_MODEL
     effort: str | None = None
+    passive: bool = False
 
     @cached_property
     def glass(self):
@@ -1225,7 +1226,9 @@ def _merge_token_diffs(first: list[Any], later: list[Any]) -> list[dict[str, Any
     return [merged[p] for p in order]
 
 
-CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "reset_changes"})
+THREAD_CONTROL_KINDS = frozenset({"delete_thread", "clear_threads"})
+LIFECYCLE_KINDS = THREAD_CONTROL_KINDS | {"revert_all", "start_over", "lock_baseline"}
+CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "reset_changes"}) | LIFECYCLE_KINDS
 
 
 def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2663,11 +2666,51 @@ def _remove_change(payload, session):
             "files": [_rel(Path(u["path"]), session) for u in tx["units"]], "canUndo": bool(session.changes)}
 
 
+def _lifecycle(action, payload, session):
+    if session.passive and action not in THREAD_CONTROL_KINDS:
+        raise LiveEditError("Passive mode does not permit edits or baseline changes")
+    if action == "delete_thread":
+        session.glass.store.delete_thread(payload.get("threadId", ""))
+    elif action == "clear_threads":
+        session.glass.store.clear_threads()
+    elif action == "revert_all":
+        session.glass.journal.revert_all()
+    elif action == "start_over":
+        # A conflict aborts before erasing threads or history.
+        session.glass.journal.revert_all()
+        session.glass.store.clear_threads()
+        session.glass.journal.lock_baseline()
+    elif action == "lock_baseline":
+        session.glass.journal.lock_baseline()
+    else:
+        raise LiveEditError("Unknown lifecycle action")
+    load_session_history(session)
+    _sync_change_history_hud(session)
+    _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
+    if action == "start_over":
+        _push_hud(session, "clearPageHistory", {})
+    messages = {"delete_thread": "Thread dismissed", "clear_threads": "Threads cleared",
+                "revert_all": "All edits reverted", "start_over": "Started over",
+                "lock_baseline": "Baseline locked"}
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": messages[action], "canUndo": bool(session.changes)})
+    return {"action": action, "ok": True, "canUndo": bool(session.changes)}
+
+
 def _reset_changes(payload, session):
-    active = [t for t in session.glass.journal.list_transactions() if t["status"] == "active"]
-    for tx in reversed(active):
-        _remove_change({"changeId": tx["tx_id"]}, session)
-    return {"action": "reset_changes", "ok": True, "canUndo": False}
+    mode = payload.get("mode", "all")
+    if mode not in {"all", "clear"}:
+        raise LiveEditError("Unknown reset mode")
+    result = _lifecycle("lock_baseline" if mode == "clear" else "revert_all", payload, session)
+    return {**result, "action": "reset_changes"}
+
+
+def _prepare_session_lifecycle(session, args):
+    if getattr(args, "reset", False):
+        _lifecycle("start_over", {}, session)
+    elif getattr(args, "fresh", False):
+        _lifecycle("clear_threads", {}, session)
+    else:
+        load_session_history(session)
 
 
 def _ask_glass(payload, session):
@@ -2711,8 +2754,12 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
         return None
     try:
         kind = payload.get("kind")
+        if kind in LIFECYCLE_KINDS:
+            return _lifecycle(kind, payload, session)
         if kind == "ask":
             return _ask_glass(payload, session)
+        if session.passive:
+            raise LiveEditError("Passive mode does not permit edits")
         if kind == "apply_thread":
             anchor, instruction = session.glass.store.build_edit_instruction_from_thread(payload.get("threadId", ""))
             payload = {**payload, "kind": "page_prompt", "prompt": instruction, "sourceFiles": [anchor.locator["path"]] if "path" in anchor.locator else []}
@@ -2769,7 +2816,7 @@ def _native_packet(
     event: dict[str, Any], hierarchy: dict[str, Any], root: Path
 ) -> dict[str, Any]:
     """Translate the Glass wire protocol at its owning consumer boundary."""
-    if event.get("kind") in {"ask", "apply_thread"}:
+    if event.get("kind") in {"ask", "apply_thread"} | LIFECYCLE_KINDS:
         return event
     if event.get("kind") == "undo_entry":
         return {"kind": "remove_change", "changeId": event.get("tx_id")}
@@ -2854,8 +2901,10 @@ def run_native_canvas(args: argparse.Namespace) -> int:
     app, ios = getattr(args, "app", None), getattr(args, "ios", False)
     if app and ios:
         raise DesignError("Choose --ios or --app")
-    if getattr(args, "cdp", None) or getattr(args, "session", None):
-        raise DesignError("--cdp and --session are web canvas options")
+    if getattr(args, "cdp", None):
+        raise DesignError("--cdp is a web canvas option")
+    if getattr(args, "reset", False) and getattr(args, "passive", False):
+        raise DesignError("--reset cannot be used with --passive")
     metro = getattr(args, "metro", None)
     ctx = load_design_context(getattr(args, "design", None), "")
     root = ctx["project_root"]
@@ -2868,36 +2917,37 @@ def run_native_canvas(args: argparse.Namespace) -> int:
         or root / ".dev/glass/canvas-events.jsonl"
     ).resolve()
     sink.parent.mkdir(parents=True, exist_ok=True)
-    glass_target = classify_target(ios=ios or bool(metro and not app), app=app, metro=metro)
+    glass_target = classify_target(ios=ios or bool(metro and not app), app=app, metro=metro, session=getattr(args, "session", None))
     history = Path(os.environ.get("AGENT_DO_CANVAS_HISTORY") or glass_target.sidecar_path).resolve()
     passive = bool(getattr(args, "passive", False))
     as_json = bool(getattr(args, "json", False))
     test_patcher = os.environ.get(TEST_PATCHER_ENV)
+    session = LiveEditSession(
+        project_root=root,
+        cwd=Path.cwd(),
+        tokens=ctx["tokens"],
+        design_path=ctx["design_path"],
+        history_path=history,
+        target=glass_target,
+        harness=getattr(args, "harness", "auto"),
+        model=getattr(args, "model", DEFAULT_MODEL),
+        effort=getattr(args, "effort", None),
+        native_target=target,
+        passive=passive,
+        native_screenshot_path=sink.parent / "canvas-native.png",
+        patcher=(
+            _env_test_patcher(test_patcher)
+            if test_patcher and not passive
+            else None
+        ),
+        emit=lambda line, error: print(
+            line, file=sys.stderr if as_json or error else sys.stdout, flush=True
+        ),
+    )
+    _prepare_session_lifecycle(session, args)
     with GlassHudProcess(target) as hud, sink.open("a", encoding="utf-8") as log:
-        session = LiveEditSession(
-            project_root=root,
-            cwd=Path.cwd(),
-            tokens=ctx["tokens"],
-            design_path=ctx["design_path"],
-            history_path=history,
-            target=glass_target,
-            harness=getattr(args, "harness", "auto"),
-            model=getattr(args, "model", DEFAULT_MODEL),
-            effort=getattr(args, "effort", None),
-            native_hud=hud,
-            native_target=target,
-            native_screenshot_path=sink.parent / "canvas-native.png",
-            patcher=(
-                _env_test_patcher(test_patcher)
-                if test_patcher and not passive
-                else None
-            ),
-            emit=lambda line, error: print(
-                line, file=sys.stderr if as_json or error else sys.stdout, flush=True
-            ),
-        )
+        session.native_hud = hud
         hud.send({"type": "model_controls", "harness": session.glass.router.harness, "model": session.glass.router.model, "effort": session.glass.router.effort, "effort_explicit": session.effort is not None})
-        load_session_history(session)
         _sync_change_history_hud(session)
         _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
 
@@ -2924,16 +2974,16 @@ def run_native_canvas(args: argparse.Namespace) -> int:
                     return 0
                 if event.get("kind") == "request_elements":
                     refresh()
-                elif (not passive or event.get("kind") == "ask") and event.get("kind") in {
+                elif (not passive or event.get("kind") in {"ask"} | THREAD_CONTROL_KINDS) and event.get("kind") in {
                     "annotation",
                     "page_prompt",
                     "undo_entry",
                     "ask",
                     "apply_thread",
-                }:
+                } | LIFECYCLE_KINDS:
                     try:
                         hud.send({"type": "status", "state": "editing"})
-                        hierarchy = refresh()
+                        hierarchy = {} if event.get("kind") in LIFECYCLE_KINDS else refresh()
                         packet = _native_packet(event, hierarchy, root)
                         result = apply_live_canvas_event(packet, session)
                         if result and result["ok"]:
@@ -2972,6 +3022,8 @@ def run_canvas(args: argparse.Namespace) -> int:
     )
     watch = bool(getattr(args, "watch", False))
     passive = bool(getattr(args, "passive", False))
+    if getattr(args, "reset", False) and passive:
+        raise DesignError("--reset cannot be used with --passive")
     if bool(getattr(args, "apply", False)) and not watch:
         raise DesignError("--apply edits source live and requires --watch")
     live_edit = bool(watch and not passive)
@@ -3006,6 +3058,18 @@ def run_canvas(args: argparse.Namespace) -> int:
         "effort": getattr(args, "effort", None),
     }
     configured_script = build_configured_overlay_script(overlay_config)
+
+    glass_target = classify_target(url, session=getattr(args, "session", None))
+    history_override = os.environ.get("AGENT_DO_CANVAS_HISTORY")
+    live_session = LiveEditSession(
+        project_root=project_root, cwd=Path.cwd(), tokens=dict(design_ctx["tokens"]),
+        design_path=design_ctx["design_path"],
+        history_path=Path(history_override).resolve() if history_override else glass_target.sidecar_path,
+        target=glass_target, passive=passive,
+        harness=getattr(args, "harness", "auto"), model=getattr(args, "model", DEFAULT_MODEL),
+        effort=getattr(args, "effort", None),
+    )
+    _prepare_session_lifecycle(live_session, args)
 
     client = BrowseDaemonClient(session)
     client.ensure_started(headed=headed, cdp_port=cdp_port)
@@ -3055,6 +3119,15 @@ def run_canvas(args: argparse.Namespace) -> int:
     if not isinstance(hud_state, dict):
         hud_state = {}
 
+    live_session.browser_eval = lambda script: client.request(
+        {"action": "evaluate", "script": script}, timeout=5.0
+    )
+    # Always replace the HUD snapshot, including an empty reset on an attached page.
+    _sync_change_history_hud(live_session)
+    _push_hud(live_session, "setThreads", {"threads": live_session.glass.store.list_threads(status="open")})
+    if getattr(args, "reset", False):
+        _push_hud(live_session, "clearPageHistory", {})
+
     receipt = {
         "success": True,
         "verb": "canvas",
@@ -3098,12 +3171,8 @@ def run_canvas(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    live_session: LiveEditSession | None = None
     if watch:
         test_patcher = os.environ.get(TEST_PATCHER_ENV)
-
-        def _browser_eval(script: str) -> Any:
-            return client.request({"action": "evaluate", "script": script}, timeout=5.0)
 
         def _browser_screenshot() -> dict[str, Any] | None:
             hide_js = (
@@ -3134,37 +3203,15 @@ def run_canvas(args: argparse.Namespace) -> int:
             stream = sys.stderr if (as_json or is_error) else sys.stdout
             print(line, file=stream, flush=True)
 
-        history_override = os.environ.get("AGENT_DO_CANVAS_HISTORY")
-        history_path = (
-            Path(history_override).resolve()
-            if history_override
-            else classify_target(url).sidecar_path
-        )
-        live_session = LiveEditSession(
-            project_root=project_root,
-            cwd=Path.cwd(),
-            tokens=dict(design_ctx["tokens"]),
-            design_path=design_ctx["design_path"],
-            history_path=history_path,
-            target=classify_target(url),
-            harness=getattr(args, "harness", "auto"),
-            model=getattr(args, "model", DEFAULT_MODEL),
-            effort=getattr(args, "effort", None),
-            patcher=_env_test_patcher(test_patcher) if test_patcher else None,
-            browser_eval=_browser_eval,
-            browser_screenshot=_browser_screenshot,
-            emit=_emit_line,
-        )
-        restored = load_session_history(live_session)
+        live_session.patcher = _env_test_patcher(test_patcher) if test_patcher else None
+        live_session.browser_screenshot = _browser_screenshot
+        live_session.emit = _emit_line
         can_undo_init = any(c.enabled for c in live_session.changes)
         _push_hud(
             live_session,
             "setLiveStatus",
             {"state": "idle", "message": "LIVE", "canUndo": can_undo_init},
         )
-        if restored:
-            _sync_change_history_hud(live_session)
-        _push_hud(live_session, "setThreads", {"threads": live_session.glass.store.list_threads(status="open")})
 
     stop_requested = False
 
@@ -3207,7 +3254,7 @@ def run_canvas(args: argparse.Namespace) -> int:
                     break
             if live_session is not None and batch:
                 if passive:
-                    batch = [e for e in batch if (e.get("payload") or e).get("kind") == "ask"]
+                    batch = [e for e in batch if (e.get("payload") or e).get("kind") in {"ask"} | THREAD_CONTROL_KINDS]
                 apply_live_canvas_batch(batch, live_session)
             if locked:
                 return 0

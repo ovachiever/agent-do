@@ -2161,6 +2161,76 @@ primitives:
         )
         self.assertFalse(res["closed"]["open"])
 
+    def test_23_lifecycle_buttons_emit_actions_and_clear_rendered_history(self):
+        self._ensure_page_fixture(live_edit=True)
+        self._eval("""(() => {
+            const api = window.__AGENT_DO_CANVAS__;
+            api.openPageChat();
+            api.setThreads({threads:[{thread_id:'thread-1',turns:[{question:'Why?',answer:'Because',citations:[]}]}]});
+            api.setChangeHistory({activeCount:1,totalCount:1,changes:[{id:'tx-1',summary:'Changed',files:['a.tsx'],enabled:true}]});
+            api.openChangeDrawer();
+            api.setLiveStatus({state:'idle',message:'Ready'});
+            return true;
+        })()""")
+        for button, kind, extra in (("thread-dismiss:thread-1", "delete_thread", {"threadId": "thread-1"}),
+                                    ("threads-clear", "clear_threads", {}),
+                                    ("changes-lock", "reset_changes", {"mode": "clear"}),
+                                    ("changes-start-over", "start_over", {})):
+            self._eval("window.__AGENT_DO_CANVAS__.setLiveStatus({state:'idle',message:'Ready'}); true")
+            rect = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect(" + json.dumps(button) + ")")
+            self.assertIsNotNone(rect, button)
+            self._real_click(round(rect["x"] + rect["width"] / 2), round(rect["y"] + rect["height"] / 2))
+            event = self._state()["lastEvent"]
+            self.assertEqual(event["kind"], kind, event)
+            for key, value in extra.items():
+                self.assertEqual(event[key], value)
+        result = self._eval("""(() => {
+            const api = window.__AGENT_DO_CANVAS__;
+            api.setThreads({threads:[]});
+            api.clearPageHistory();
+            api.setChangeHistory({activeCount:0,totalCount:0,changes:[]});
+            return {thread:api.getHudButtonRect('thread-dismiss:thread-1'),chat:api.getPageChatState(),changes:api.getChangeHistoryState()};
+        })()""")
+        self.assertIsNone(result["thread"])
+        self.assertEqual(result["chat"]["history"], [])
+        self.assertEqual(result["changes"]["changes"], [])
+
+
+    def test_24_excel_lifecycle_buttons_refresh_grid_threads_and_changes(self):
+        from test_glass_excel import fixture, excel
+        from glass_core import GlassAnchor
+        self._ensure_canvas()
+        path = fixture(self.project_dir / "controls.xlsx")
+        with excel.ExcelGlassServer(path) as server:
+            server.glass.store.create_thread(GlassAnchor("a", "sheet_range", "Price", {"sheet": "Assumptions", "range": "B4"}, {}), "Why?", "Input", citations=[])
+            server.apply({"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}]})
+            self._client().request({"action": "navigate", "url": server.url, "waitUntil": "load"})
+            result = self._eval("""(async () => {
+                await window.__GLASS_READY__;
+                const value = () => document.querySelector('#grid td[data-cell="B4"]').textContent;
+                const threads = () => document.querySelectorAll('#threads article').length;
+                const changes = () => document.querySelectorAll('#changes article').length;
+                const initial = {value:value(), threads:threads(), changes:changes()};
+                await document.getElementById('clearThreads').onclick();
+                const cleared = {value:value(), threads:threads(), changes:changes()};
+                document.getElementById('changesTab').click();
+                await document.getElementById('revertAll').onclick();
+                const reverted = value();
+                await mutate('/api/apply', {ops:[{op:'set_cell',sheet:'Assumptions',cell:'B4',value:300}]});
+                await document.getElementById('lockBaseline').onclick();
+                const locked = {value:value(), changes:changes()};
+                await mutate('/api/apply', {ops:[{op:'set_cell',sheet:'Assumptions',cell:'B4',value:400},{op:'add_sheet',sheet:'Draft'}]});
+                await document.getElementById('startOver').onclick();
+                return {initial,cleared,reverted,locked,started:{value:value(),threads:threads(),changes:changes()},sheets:state.book.sheets.map(s=>s.name)};
+            })()""")
+            self.assertEqual(result["initial"], {"value": "200", "threads": 1, "changes": 1})
+            self.assertEqual(result["cleared"], {"value": "200", "threads": 0, "changes": 1})
+            self.assertEqual(result["reverted"], "100")
+            self.assertEqual(result["locked"], {"value": "300", "changes": 0})
+            self.assertEqual(result["started"], {"value": "300", "threads": 0, "changes": 0})
+            self.assertNotIn("Draft", result["sheets"])
+
+
 
 if __name__ == "__main__":
     unittest.main()

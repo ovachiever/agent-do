@@ -3036,7 +3036,7 @@
     ".history-title-wrap { display: flex; flex-direction: column; gap: 1px; min-width: 0; }",
     ".history-title { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; }",
     ".history-sub { font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
-    ".history-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }",
+    ".history-actions { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; max-width: 250px; }",
     ".history-reset { appearance: none; border: 1px solid rgba(252, 211, 77, 0.35); background: rgba(252, 211, 77, 0.08); color: #fcd34d; border-radius: 5px; padding: 3px 8px; font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; }",
     ".history-reset:hover:not(:disabled) { background: rgba(252, 211, 77, 0.18); }",
     ".history-reset:disabled { opacity: 0.4; cursor: not-allowed; }",
@@ -4156,15 +4156,9 @@
           hist.totalCount +
           " \u00b7 uncommitted on disk";
 
-    if (hist.totalCount > 0 && hist.activeCount === 0) {
-      els.historyReset.textContent = "Clear List";
-      els.historyReset.disabled = busy;
-      els.historyReset.setAttribute("data-reset-mode", "clear");
-    } else {
-      els.historyReset.textContent = "Reset All";
-      els.historyReset.disabled = busy || hist.activeCount === 0;
-      els.historyReset.setAttribute("data-reset-mode", "all");
-    }
+    els.historyReset.disabled = busy || !state.config.liveEdit || hist.activeCount === 0;
+    els.historyLock.disabled = busy || !state.config.liveEdit;
+    els.historyStartOver.disabled = busy || !state.config.liveEdit;
 
     const list = els.historyList;
     list.textContent = "";
@@ -4245,11 +4239,32 @@
     }
   }
 
+  function requestLifecycle(kind, threadId) {
+    state.live.state = "applying";
+    state.live.message = "Updating session…";
+    renderLiveStatus();
+    return emitPacket({kind, ...(threadId ? {threadId} : {})});
+  }
+
+  function clearPageHistory() {
+    state.pageChatHistory = [];
+    renderPageTurns();
+  }
+
   function setThreads(value) {
     state.glassThreads = Array.isArray(value.threads) ? value.threads : [];
+    if (!state.glassThreads.some(t => t.thread_id === state.glassThreadId)) state.glassThreadId = null;
     const root = state.glassThreadContainer;
     if (!root) return;
     root.textContent = "";
+    const clear = document.createElement("button");
+    clear.type = "button";
+    clear.className = "btn";
+    clear.textContent = "Clear Threads";
+    clear.disabled = state.glassThreads.length === 0;
+    clear.onclick = () => requestLifecycle("clear_threads");
+    root.appendChild(clear);
+    state.glassClearThreads = clear;
     for (const thread of state.glassThreads) {
       const row = document.createElement("section");
       for (const turn of thread.turns) {
@@ -4264,7 +4279,14 @@
       reply.onclick = () => { state.glassMode = "ask"; if(state.glassModeSelect) state.glassModeSelect.value = "ask"; state.glassThreadId = thread.thread_id; els.pageInput.focus(); };
       const apply = document.createElement("button"); apply.textContent = "Apply as Edit";
       apply.onclick = () => emitPacket({kind:"apply_thread", threadId:thread.thread_id});
-      row.append(reply, apply); root.appendChild(row);
+      apply.disabled = !state.config.liveEdit;
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.textContent = "×";
+      dismiss.setAttribute("aria-label", "Dismiss thread");
+      dismiss.dataset.threadId = thread.thread_id;
+      dismiss.onclick = () => requestLifecycle("delete_thread", thread.thread_id);
+      row.append(reply, apply, dismiss); root.appendChild(row);
     }
   }
 
@@ -4291,6 +4313,15 @@
       btn = els.changesBtn;
     } else if (name === "changes-reset") {
       btn = els.historyReset;
+    } else if (name === "changes-lock") {
+      btn = els.historyLock;
+    } else if (name === "changes-start-over") {
+      btn = els.historyStartOver;
+    } else if (name === "threads-clear") {
+      btn = state.glassClearThreads;
+    } else if (String(name).startsWith("thread-dismiss:")) {
+      const id = String(name).slice("thread-dismiss:".length);
+      btn = Array.from(state.glassThreadContainer.querySelectorAll("button[data-thread-id]")).find(b => b.dataset.threadId === id);
     } else if (name === "changes-close") {
       btn = els.historyClose;
     } else if (String(name).startsWith("change-remove:")) {
@@ -5021,9 +5052,19 @@
     historyReset.disabled = true;
     historyReset.addEventListener("click", function (ev) {
       ev.stopPropagation();
-      const mode = historyReset.getAttribute("data-reset-mode") || "all";
-      requestResetChanges(mode);
+      requestResetChanges("all");
     });
+    const historyLock = document.createElement("button");
+    historyLock.type = "button";
+    historyLock.className = "history-reset";
+    historyLock.textContent = "Clear List";
+    historyLock.title = "Lock baseline: keep edits and clear undo history";
+    historyLock.addEventListener("click", () => requestResetChanges("clear"));
+    const historyStartOver = document.createElement("button");
+    historyStartOver.type = "button";
+    historyStartOver.className = "history-reset";
+    historyStartOver.textContent = "Revert & Start Over";
+    historyStartOver.addEventListener("click", () => requestLifecycle("start_over"));
     const historyClose = document.createElement("button");
     historyClose.type = "button";
     historyClose.className = "history-close";
@@ -5033,7 +5074,7 @@
       ev.stopPropagation();
       closeChangeDrawer();
     });
-    actions.appendChild(historyReset);
+    actions.append(historyReset, historyLock, historyStartOver);
     actions.appendChild(historyClose);
     historyHead.appendChild(titleWrap);
     historyHead.appendChild(actions);
@@ -5048,6 +5089,8 @@
       historyDrawer,
       historySub,
       historyReset,
+      historyLock,
+      historyStartOver,
       historyClose,
       historyList,
     };
@@ -5377,6 +5420,7 @@
     submitPagePrompt,
     setChangeHistory,
     setThreads,
+    clearPageHistory,
     getChangeHistoryState,
     openChangeDrawer,
     closeChangeDrawer,

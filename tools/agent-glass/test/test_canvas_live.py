@@ -1045,6 +1045,132 @@ class PageEditTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), original)
 
 
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.project = LiveProject()
+        self.addCleanup(self.project.cleanup)
+        self.rec = RecordingSession(self.project)
+        self.session = self.rec.session
+        self.session.history_path = self.project.root / "session.glass.json"
+        self.original = self.project.hero.read_text()
+        self.edited = self.original.replace("Acoustic Studio", "Edited Studio")
+        self.session.glass.journal.apply("Change title", "Hero", [
+            glass_core.TextPatchUnit(str(self.project.hero), self.original, self.edited)
+        ])
+        self.thread = self.session.glass.store.create_thread(
+            glass_core.GlassAnchor("a", "dom", "Hero", {"selector": "h1"}, {}),
+            "Why?", "Title", citations=[],
+        )
+        dc.load_session_history(self.session)
+
+    def event(self, kind, **extra):
+        result = dc.apply_live_canvas_batch([{"payload": {"kind": kind, **extra}}], self.session)
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["ok"], result)
+        return result[0]
+
+    def test_thread_controls_preserve_edits_and_clear_hud(self):
+        self.event("delete_thread", threadId=self.thread["thread_id"])
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(len(self.session.changes), 1)
+        self.assertEqual(self.rec.hud_calls("setThreads")[-1], {"threads": []})
+        self.event("clear_threads")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+
+    def test_revert_all_keeps_threads_and_clear_list_keeps_files(self):
+        self.event("reset_changes", mode="clear")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(self.session.glass.journal.list_transactions(), [])
+        self.assertEqual(len(self.session.glass.store.list_threads()), 1)
+        after = self.edited.replace("Edited Studio", "Another Studio")
+        self.session.glass.journal.apply("Again", "Hero", [glass_core.TextPatchUnit(str(self.project.hero), self.edited, after)])
+        self.event("revert_all")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(len(self.session.glass.store.list_threads()), 1)
+        self.assertEqual(self.session.changes, [])
+        self.assertEqual(self.session.undo_stack, [])
+
+    def test_start_over_restores_files_and_erases_all_history(self):
+        self.event("start_over")
+        self.assertEqual(self.project.hero.read_text(), self.original)
+        self.assertEqual(self.session.glass.store.list_threads(), [])
+        self.assertEqual(self.session.glass.journal.list_transactions(), [])
+        self.assertEqual(self.session.page_history, [])
+        self.assertEqual(self.rec.hud_calls("setChangeHistory")[-1]["changes"], [])
+        self.assertEqual(self.rec.hud_calls("clearPageHistory"), [{}])
+        self.assertEqual(self.rec.hud_calls("setLiveStatus")[-1]["canUndo"], False)
+
+    def test_start_over_conflict_rolls_back_and_retains_threads(self):
+        other = self.project.write("other.tsx", "before")
+        self.session.glass.journal.apply("Other", "Other", [glass_core.TextPatchUnit(str(other), "before", "after")])
+        self.project.hero.write_text("Human replacement")
+        sidecar = self.session.glass.store.path.read_bytes()
+        result = dc.apply_live_canvas_event({"kind": "start_over"}, self.session)
+        self.assertFalse(result["ok"])
+        self.assertEqual(other.read_text(), "after")
+        self.assertEqual(self.project.hero.read_text(), "Human replacement")
+        self.assertEqual(self.session.glass.store.path.read_bytes(), sidecar)
+        self.assertEqual(self.rec.hud_calls("clearPageHistory"), [])
+
+    def test_passive_permits_thread_clearing_only(self):
+        self.session.passive = True
+        for action in ("start_over", "revert_all", "lock_baseline", "reset_changes", "undo_edit"):
+            result = dc.apply_live_canvas_event({"kind": action}, self.session)
+            self.assertFalse(result["ok"], action)
+        self.event("clear_threads")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(len(self.session.glass.journal.list_transactions()), 1)
+
+    def test_lifecycle_events_are_coalescing_barriers(self):
+        for kind in dc.LIFECYCLE_KINDS:
+            result = dc.coalesce_live_events([tweak("gap", "1px", "2px"), {"kind": kind}, tweak("gap", "2px", "3px")])
+            self.assertEqual([p["kind"] for p in result], ["token_tweak", kind, "token_tweak"])
+
+    def test_web_launch_resume_fresh_reset_and_named_sidecar(self):
+        from types import SimpleNamespace
+        with patch.object(Path, "cwd", return_value=self.project.root), patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": "", "AGENT_DO_CANVAS_SINK": str(self.project.root / "events.jsonl")}):
+            args = SimpleNamespace(url="https://lifecycle.test", design=self.project.root / "DESIGN.md", watch=True,
+                                   passive=False, session="alpha", fresh=False, reset=False, json=True)
+            target = glass_core.classify_target(args.url, session="alpha")
+            # Seed both namespaces through the actual persistence owners.
+            for name in ("alpha", "beta"):
+                store = glass_core.MarginaliaStore(glass_core.classify_target(args.url, session=name).sidecar_path)
+                store.create_thread(glass_core.GlassAnchor("a", "dom", "Hero", {"selector": "h1"}, {}), "Why?", name, citations=[])
+            journal = glass_core.TransactionJournal(target.sidecar_path)
+            journal.apply("Second title", "Hero", [glass_core.TextPatchUnit(str(self.project.hero), self.edited, "new content")])
+
+            def launch():
+                with patch.object(dc, "BrowseDaemonClient") as client:
+                    instance = client.return_value
+                    instance.socket_path = self.project.root / "fake.sock"
+                    instance.request.side_effect = lambda command, **kw: {"events": [{"seq": 1, "payload": {"kind": "proto_action", "proto_action": "lock"}}]} if command.get("mode") == "drain" else {"result": {"mounted": True}}
+                    self.assertEqual(dc.run_canvas(args), 0)
+                    scripts = [call.args[0].get("script", "") for call in instance.request.call_args_list]
+                    return scripts
+
+            scripts = launch()
+            self.assertTrue(any("setThreads(" in script and "alpha" in script for script in scripts))
+            self.assertEqual(self.project.hero.read_text(), "new content")
+            args.fresh = True
+            launch()
+            self.assertEqual(glass_core.MarginaliaStore(target.sidecar_path).list_threads(), [])
+            self.assertEqual(self.project.hero.read_text(), "new content")
+            self.assertEqual(len(journal.list_transactions()), 1)
+            args.reset = True
+            scripts = launch()
+            self.assertTrue(any('setChangeHistory({"changes":[]' in script for script in scripts))
+            self.assertTrue(any('clearPageHistory(' in script for script in scripts))
+            self.assertEqual(self.project.hero.read_text(), self.edited)
+            self.assertEqual(journal.list_transactions(), [])
+            beta = glass_core.classify_target(args.url, session="beta").sidecar_path
+            self.assertNotEqual(target.sidecar_path, beta)
+            self.assertEqual(len(glass_core.MarginaliaStore(beta).list_threads()), 1)
+            args.passive = True
+            with patch.object(dc, "BrowseDaemonClient") as client, self.assertRaisesRegex(dc.DesignError, "--reset.*--passive"):
+                dc.run_canvas(args)
+            client.assert_not_called()
+
+
 class RoleTimeoutAndCliTests(unittest.TestCase):
     def test_vision_role_timeout_resolves_to_150s(self) -> None:
         import ai_router

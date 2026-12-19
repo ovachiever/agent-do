@@ -1823,6 +1823,26 @@ class ExcelGlassServer:
             "integrity": verify_workbook_integrity(self.path),
         }
 
+    def lifecycle(self, action, body):
+        if action in {"revert_all", "start_over", "lock_baseline"} and self.glass.option("passive", False):
+            raise ValueError("Passive mode does not permit edits or baseline changes")
+        if action == "delete_thread":
+            self.glass.store.delete_thread(body["thread_id"])
+        elif action == "clear_threads":
+            self.glass.store.clear_threads()
+        elif action == "revert_all":
+            self.glass.journal.revert_all()
+        elif action == "start_over":
+            # A revert conflict must preserve the discussion and undo history.
+            self.glass.journal.revert_all()
+            self.glass.store.clear_threads()
+            self.glass.journal.lock_baseline()
+        elif action == "lock_baseline":
+            self.glass.journal.lock_baseline()
+        else:
+            raise ValueError("Unknown lifecycle action")
+        return {"ok": True, "action": action}
+
     def start(self):
         if self.server is not None:
             return self
@@ -1901,6 +1921,11 @@ class ExcelGlassServer:
                             result = studio.apply(body)
                         elif parsed.path == "/api/undo" and post:
                             result = studio.undo(body)
+                        elif post and parsed.path in {
+                            "/api/delete_thread", "/api/clear_threads", "/api/revert_all",
+                            "/api/start_over", "/api/lock_baseline",
+                        }:
+                            result = studio.lifecycle(parsed.path.rsplit("/", 1)[1], body)
                         else:
                             return self.reply(404, {"error": "Unknown endpoint"})
                         self.reply(200, result)

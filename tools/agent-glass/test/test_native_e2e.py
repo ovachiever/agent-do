@@ -451,6 +451,85 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertFalse(self.requests)
         self.assertTrue(any(c.get("type") == "threads" and c.get("items") for c in self.commands))
 
+    def native_lifecycle_args(self, **overrides):
+        args = glass.build_parser().parse_args(["open", "--ios", "--session", "alpha"])
+        args.fresh, args.reset = False, False
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def seed_native_lifecycle(self, name="alpha", app=None):
+        target = glass_core.classify_target(ios=not app, app=app, session=name)
+        store = glass_core.MarginaliaStore(target.sidecar_path)
+        thread = store.create_thread(glass_core.GlassAnchor("a", "native_ax", "Screen", {"selector": "screen"}, {}), "Why?", "Layout", citations=[])
+        return target, store, glass_core.TransactionJournal(target.sidecar_path), thread
+
+    def test_native_session_resume_fresh_reset_isolate_ios_and_app(self):
+        with patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": ""}):
+            for app in (None, "Notes"):
+                with self.subTest(app=app):
+                    path = self.write("Views/Lifecycle.swift", "Before")
+                    target, store, journal, _ = self.seed_native_lifecycle(app=app)
+                    other, other_store, _, _ = self.seed_native_lifecycle("beta", app=app)
+                    journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
+                    args = self.native_lifecycle_args(ios=not app, app=app)
+                    for fresh, reset in ((False, False), (True, False), (False, True)):
+                        args.fresh, args.reset = fresh, reset
+                        self.events = [{"kind": "closed"}]
+                        self.assertEqual(canvas.run_native_canvas(args), 0)
+                        self.assertEqual(path.read_text(), "Before" if reset else "After")
+                        self.assertEqual(len(store.list_threads()), 1 if not fresh and not reset else 0)
+                        self.assertEqual(len(journal.list_transactions()), 0 if reset else 1)
+                    self.assertNotEqual(target.sidecar_path, other.sidecar_path)
+                    self.assertEqual(len(other_store.list_threads()), 1)
+                    self.assertFalse(self.requests)
+
+    def test_native_lifecycle_wire_controls_work_without_resolvable_sources(self):
+        with patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": ""}):
+            path = self.write("Views/Lifecycle.swift", "Before")
+            _, store, journal, thread = self.seed_native_lifecycle()
+            journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
+            self.hierarchy = {"elements": [], "content_bounds": {}}
+            self.events = [{"kind": "delete_thread", "threadId": thread["thread_id"]}, {"kind": "clear_threads"},
+                           {"kind": "revert_all"}, {"kind": "lock_baseline"}, {"kind": "start_over"}, {"kind": "closed"}]
+            self.assertEqual(canvas.run_native_canvas(self.native_lifecycle_args()), 0)
+            self.assertEqual(path.read_text(), "Before")
+            self.assertEqual(store.list_threads(), [])
+            self.assertEqual(journal.list_transactions(), [])
+            self.assertFalse(any(c.get("state") == "error" for c in self.commands))
+            self.assertFalse(self.requests)
+
+    def test_native_reset_passive_and_cdp_refuse_before_discovery(self):
+        for override, message in (({"reset": True, "passive": True}, "--reset.*--passive"), ({"cdp": 9222}, "--cdp")):
+            with patch.object(canvas, "discover_native_target") as discover, self.assertRaisesRegex(canvas.DesignError, message):
+                canvas.run_native_canvas(self.native_lifecycle_args(**override))
+            discover.assert_not_called()
+
+    def test_native_reset_conflict_stops_before_hud_launch(self):
+        with patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": ""}):
+            path = self.write("Views/Lifecycle.swift", "Before")
+            _, store, journal, _ = self.seed_native_lifecycle()
+            journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
+            path.write_text("Human change")
+            sidecar = store.path.read_bytes()
+            with patch.object(canvas, "GlassHudProcess") as hud, self.assertRaises(glass_core.GlassError):
+                canvas.run_native_canvas(self.native_lifecycle_args(reset=True))
+            hud.assert_not_called()
+            self.assertEqual(path.read_text(), "Human change")
+            self.assertEqual(store.path.read_bytes(), sidecar)
+
+    def test_native_passive_clears_threads_without_reverting(self):
+        with patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": ""}):
+            path = self.write("Views/Lifecycle.swift", "Before")
+            _, store, journal, _ = self.seed_native_lifecycle()
+            journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
+            self.events = [{"kind": "start_over"}, {"kind": "clear_threads"}, {"kind": "closed"}]
+            self.assertEqual(canvas.run_native_canvas(self.native_lifecycle_args(passive=True)), 0)
+            self.assertEqual(path.read_text(), "After")
+            self.assertEqual(len(journal.list_transactions()), 1)
+            self.assertEqual(store.list_threads(), [])
+            self.assertFalse(self.requests)
+
     def test_source_resolution_preserves_lines_and_root_entrypoints(self):
         path = self.write("App.tsx", "export const App = () => <Text>Before</Text>;\n")
         self.write("screens/Unused.tsx", "export const Unused = () => null;\n")

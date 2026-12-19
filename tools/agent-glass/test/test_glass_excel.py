@@ -744,6 +744,86 @@ class ServerTests(FixtureCase):
             self.assertTrue(undone["integrity"]["ok"])
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
 
+    def test_http_lifecycle_preserves_independent_state_and_persists(self):
+        from glass_core import GlassAnchor
+        from glass_session import GlassSession
+        from glass_core import classify_target
+        # Cover both standalone construction and the attached GlassSession path.
+        for attached in (False, True):
+            with self.subTest(attached=attached):
+                glass = GlassSession(classify_target(str(self.path), session="attached")) if attached else None
+                with excel.ExcelGlassServer(self.path, glass_session=glass) as server:
+                    def post(action, body=None):
+                        code, result = self.request(server, "/api/" + action, body or {})
+                        self.assertEqual(code, 200, result)
+                        return result
+
+                    def thread():
+                        return server.glass.store.create_thread(
+                            GlassAnchor("a", "sheet_range", "Price", {"sheet": "Assumptions", "range": "B4"}, {}),
+                            "Why?", "An input.", citations=[],
+                        )["thread_id"]
+
+                    def edit(value):
+                        return post("apply", {"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": value}]})
+
+                    first, second = thread(), thread()
+                    edit(200)
+                    edited = self.path.read_bytes()
+                    post("delete_thread", {"thread_id": first})
+                    self.assertEqual([t["thread_id"] for t in server.glass.store.list_threads()], [second])
+                    post("clear_threads")
+                    self.assertEqual(self.path.read_bytes(), edited)
+                    self.assertEqual(server.glass.store.list_threads(), [])
+                    thread()
+                    edit(300)
+                    post("revert_all")
+                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
+                    self.assertEqual(len(server.glass.store.list_threads()), 1)
+                    edit(400)
+                    post("lock_baseline")
+                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 400)
+                    self.assertEqual(server.glass.journal.list_transactions(), [])
+                    self.assertEqual(len(server.glass.store.list_threads()), 1)
+                    edit(500)
+                    post("start_over")
+                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 400)
+                    self.assertEqual(server.glass.store.list_threads(), [])
+                    self.assertEqual(server.glass.journal.list_transactions(), [])
+                    snapshot = post("clear_threads")
+                    self.assertTrue(snapshot["ok"])
+                    sidecar = server.glass.store.path
+                from glass_core import MarginaliaStore, TransactionJournal
+                self.assertEqual(MarginaliaStore(sidecar).list_threads(), [])
+                self.assertEqual(TransactionJournal(sidecar).list_transactions(), [])
+                self.set("B4", 100)
+
+    def test_http_start_over_conflict_preserves_threads_and_all_edits(self):
+        with excel.ExcelGlassServer(self.path) as server:
+            server.glass.store.create_thread(server.glass.anchor("'Assumptions'!B4"), "Why?", "Input", citations=[])
+            for cell, value in (("B4", 200), ("B5", 30)):
+                code, result = self.request(server, "/api/apply", {"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": cell, "value": value}]})
+                self.assertEqual(code, 200, result)
+            self.set("B4", 999)  # Later human edit conflicts with the earlier transaction.
+            book, sidecar = self.path.read_bytes(), server.glass.store.path.read_bytes()
+            code, result = self.request(server, "/api/start_over", {})
+            self.assertEqual(code, 400, result)
+            self.assertEqual(self.path.read_bytes(), book)
+            self.assertEqual(server.glass.store.path.read_bytes(), sidecar)
+
+    def test_http_lifecycle_requires_token_and_refuses_passive_revert(self):
+        from glass_session import GlassSession
+        from glass_core import classify_target
+        from types import SimpleNamespace
+        glass = GlassSession(classify_target(str(self.path)), SimpleNamespace(passive=True))
+        with excel.ExcelGlassServer(self.path, glass_session=glass) as server:
+            for action in ("delete_thread", "clear_threads", "revert_all", "start_over", "lock_baseline"):
+                self.assertEqual(self.request(server, "/api/" + action, {}, {"X-Glass-Token": "wrong"})[0], 403)
+                self.assertEqual(self.request(server, "/api/" + action)[0], 404)
+            for action in ("revert_all", "start_over", "lock_baseline"):
+                self.assertEqual(self.request(server, "/api/" + action, {})[0], 400)
+            self.assertEqual(self.request(server, "/api/clear_threads", {})[0], 200)
+
     def test_http_refusal_missing_handler_and_invalid_batch(self):
         from unittest.mock import patch
         from glass_core import GlassModelRouter
