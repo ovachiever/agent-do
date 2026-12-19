@@ -247,6 +247,57 @@ class GlassSession:
             "transactions": self.journal.list_transactions(),
         }
 
+    def dismiss_thread(self, thread_id: str) -> dict:
+        self.store.delete_thread(thread_id)
+        return {"dismissed": thread_id, **self.history()}
+
+    def clear_threads(self) -> dict:
+        count = self.store.clear_threads()
+        return {"cleared_threads": count, **self.history()}
+
+    def revert_all(
+        self, *, clear_threads: bool = False, lock_baseline: bool = False
+    ) -> dict:
+        # Reverse-order undo can restore artifact snapshots byte for byte.
+        # Selective PDF undo still uses the source rebuild callback below.
+        rebuild = self.journal.rebuild_callback
+        try:
+            self.journal.rebuild_callback = None
+            reverted = self.journal.revert_all()
+        except GlassConflictError as exc:
+            transactions = self.journal.list_transactions()
+            source_history = any(
+                t["status"] == "undone"
+                and any(u["kind"] == "text_file" for u in t["units"])
+                and any(u["kind"] == "binary_artifact" for u in t["units"])
+                for t in transactions
+            )
+            if (
+                self.target.kind != "pdf"
+                or str(exc) != "Artifact changed outside the journal"
+                or not source_history
+            ):
+                raise
+            # A selective source undo rebuilds the PDF, invalidating the old
+            # artifact snapshot. Its sources remain authoritative for reflow.
+            self.journal.rebuild_callback = rebuild
+            reverted = self.journal.revert_all()
+        finally:
+            self.journal.rebuild_callback = rebuild
+        cleared_threads = self.store.clear_threads() if clear_threads else 0
+        cleared_transactions = self.journal.lock_baseline() if lock_baseline else 0
+        return {
+            "reverted_count": len(reverted),
+            "reverted": reverted,
+            "cleared_threads": cleared_threads,
+            "cleared_transactions": cleared_transactions,
+            **self.history(),
+        }
+
+    def lock_baseline(self) -> dict:
+        count = self.journal.lock_baseline()
+        return {"cleared_transactions": count, **self.history()}
+
     def anchor(self, select=None):
         locator = parse_anchor_spec(self.target.kind, select)
         kind = {
@@ -303,9 +354,11 @@ class GlassSession:
                     "word_count": row.word_count,
                     "stub": row.stub,
                     "text": row.text,
-                    "source_path": str(sources.page_sources[row.page])
-                    if row.page in sources.page_sources
-                    else None,
+                    "source_path": (
+                        str(sources.page_sources[row.page])
+                        if row.page in sources.page_sources
+                        else None
+                    ),
                 }
                 if abs(row.page - page) <= 1:
                     entry.update(asdict(row))
@@ -640,12 +693,19 @@ class GlassSession:
                 result["verifications"]["stylesheets"] = [
                     str(p) for p in self.rebuild_sources.stylesheets
                 ]
-            tx = self.journal.apply(
-                plan["summary"],
-                anchor.label,
-                result["units"],
-                verifications=result["verifications"],
-            )
+            # Publish the verified candidate itself. Rebuilding here would
+            # record one PDF snapshot but publish a different compilation.
+            rebuild = self.journal.rebuild_callback
+            try:
+                self.journal.rebuild_callback = None
+                tx = self.journal.apply(
+                    plan["summary"],
+                    anchor.label,
+                    result["units"],
+                    verifications=result["verifications"],
+                )
+            finally:
+                self.journal.rebuild_callback = rebuild
         else:
             from glass_web_app import (
                 LiveEditSession,
@@ -742,21 +802,29 @@ class GlassSession:
             )
 
     def _rebuild_pdf(self, prepared, output):
+        if getattr(self, "rebuild_sources", None) is None:
+            self.rebuild_sources = pdf.discover_pdf_sources(
+                self.path, self.option("source")
+            )
         sources = self.rebuild_sources
         bodies = [
             (
                 p,
-                Path(prepared[str(p)]).read_text()
-                if str(p) in prepared
-                else p.read_text(),
+                (
+                    Path(prepared[str(p)]).read_text()
+                    if str(p) in prepared
+                    else p.read_text()
+                ),
             )
             for p in sources.paths
         ]
         css_paths = sources.stylesheets or [self.path.with_suffix(".glass-print.css")]
         css = "\n".join(
-            Path(prepared[str(p)]).read_text()
-            if str(p) in prepared
-            else (p.read_text() if p.exists() else pdf._print_css(self.path.parent))
+            (
+                Path(prepared[str(p)]).read_text()
+                if str(p) in prepared
+                else (p.read_text() if p.exists() else pdf._print_css(self.path.parent))
+            )
             for p in css_paths
         )
         pdf._compile_sources(bodies, css, output, output.parent)
@@ -781,6 +849,14 @@ class GlassSession:
 
 
 def open_document(session, args):
+    if session.target.kind not in {"pdf", "excel"}:
+        raise GlassError("Open expects a Web, native, PDF or workbook target")
+    if getattr(args, "reset", False):
+        if args.passive:
+            raise GlassError("--reset cannot be combined with --passive")
+        session.revert_all(clear_threads=True, lock_baseline=True)
+    elif getattr(args, "fresh", False):
+        session.clear_threads()
     if session.target.kind == "excel":
         server = excel.ExcelGlassServer(session.path, glass_session=session).start()
         try:
@@ -805,8 +881,6 @@ def open_document(session, args):
         finally:
             server.close()
         return 0
-    if session.target.kind != "pdf":
-        raise GlassError("Open expects a Web, native, PDF or workbook target")
     command = [
         str(pdf.ensure_pdf_glass_binary()),
         "--ui",
@@ -875,9 +949,48 @@ def open_document(session, args):
                     "edit_selection",
                     "promote_thread",
                     "undo_entry",
+                    "dismiss_thread",
+                    "clear_threads",
+                    "revert_all",
+                    "start_over",
+                    "lock_baseline",
                 }:
                     continue
                 try:
+                    if kind in {
+                        "dismiss_thread",
+                        "clear_threads",
+                        "lock_baseline",
+                        "revert_all",
+                        "start_over",
+                    }:
+                        if args.passive and kind in {
+                            "lock_baseline",
+                            "revert_all",
+                            "start_over",
+                        }:
+                            raise GlassError("Passive mode does not permit edits")
+                        if kind == "dismiss_thread":
+                            session.dismiss_thread(event.get("thread_id", ""))
+                        elif kind == "clear_threads":
+                            session.clear_threads()
+                        elif kind == "lock_baseline":
+                            session.lock_baseline()
+                        else:
+                            session.revert_all(
+                                clear_threads=kind == "start_over",
+                                lock_baseline=kind == "start_over",
+                            )
+                            send(
+                                {
+                                    "type": "reload_pdf",
+                                    "path": str(session.path),
+                                    "preserve_scroll": True,
+                                }
+                            )
+                        refresh()
+                        send({"type": "status", "text": "Ready"})
+                        continue
                     anchor = session.anchor(f"p{event.get('page', args.page)}")
                     anchor.locator.update(
                         {k: event[k] for k in ("rect_pt", "quote") if k in event}

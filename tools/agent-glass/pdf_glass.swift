@@ -1037,19 +1037,50 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if isThread {
           pdf.badges = rows
           pdf.refreshOverlay()
+          if let selectedThread = chosen["thread_id"] as? String,
+            !rows.contains(where: { $0["id"] as? String == selectedThread })
+          {
+            clearChosen()
+          }
+        }
+        if !rows.isEmpty {
+          let actions: [(String, String)] = isThread
+            ? [("Clear Threads", "clear_threads")]
+            : [("Revert All", "revert_all"), ("Revert & Start Over", "start_over"),
+              ("Lock Baseline", "lock_baseline")]
+          let toolbar = NSStackView()
+          toolbar.spacing = 4
+          for (title, kind) in actions {
+            let action = button(title) { emit(["type": kind]) }
+            action.controlSize = .mini
+            action.font = NSFont.systemFont(ofSize: 10)
+            toolbar.addArrangedSubview(action)
+          }
+          stack.addArrangedSubview(toolbar)
+        } else if !isThread {
+          let empty = NSTextField(wrappingLabelWithString: "No active uncommitted changes")
+          empty.font = NSFont.systemFont(ofSize: 12)
+          empty.textColor = .secondaryLabelColor
+          stack.addArrangedSubview(empty)
         }
         for (idx, row) in rows.enumerated() {
           if isThread {
             let pageNum = row["page"] as? Int
             let q = (row["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !q.isEmpty || pageNum != nil {
-              let prefix = pageNum.map { "p. \($0) · " } ?? ""
-              let qLabel = NSTextField(wrappingLabelWithString: "\(prefix)\(q.isEmpty ? "Thread" : q)")
-              qLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-              qLabel.textColor = .secondaryLabelColor
-              qLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
-              stack.addArrangedSubview(qLabel)
+            let prefix = pageNum.map { "p. \($0) · " } ?? ""
+            let qLabel = NSTextField(wrappingLabelWithString: "\(prefix)\(q.isEmpty ? "Thread" : q)")
+            qLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+            qLabel.textColor = .secondaryLabelColor
+            qLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
+            let dismiss = button("×") {
+              emit(["type": "dismiss_thread", "thread_id": row["id"] ?? ""])
             }
+            dismiss.controlSize = .small
+            dismiss.toolTip = "Dismiss thread"
+            let header = NSStackView(views: [qLabel, dismiss])
+            header.alignment = .top
+            header.spacing = 6
+            stack.addArrangedSubview(header)
           }
           let label = NSTextField(
             wrappingLabelWithString: row["text"] as? String ?? row["summary"] as? String ?? "")

@@ -2180,11 +2180,11 @@ Concurrency: `mixed`
 
 **Commands**
 
-- `open`: open [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]] [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design PATH] [--watch] [--apply|--passive] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
-- `inspect`: inspect [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--select ANCHOR] [--json]
-- `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
-- `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
-- `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>] [--list] [--json]
+- `open`: open [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]] [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design PATH] [--watch] [--apply|--passive] [--fresh|--reset] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
+- `inspect`: inspect [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--select ANCHOR] [--session NAME] [--json]
+- `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--session NAME] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
+- `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--session NAME] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
+- `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>|--list|--all|--lock-baseline] [--clear-threads] [--session NAME] [--json]
 
 **Examples**
 

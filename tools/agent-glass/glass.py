@@ -35,10 +35,10 @@ def build_parser():
         )
         native.add_argument("--app", metavar="NAME_OR_PID")
         command.add_argument("--json", action="store_true")
+        command.add_argument("--session", help="Named conversation and undo workspace")
         if verb in {"open", "inspect", "ask", "apply"}:
             command.add_argument("--metro", nargs="?", const="http://localhost:8081")
             command.add_argument("--design", type=Path)
-            command.add_argument("--session")
             command.add_argument("--cdp", type=int)
         if verb in {"inspect", "ask", "apply"}:
             command.add_argument("--select")
@@ -67,9 +67,30 @@ def build_parser():
             mode = command.add_mutually_exclusive_group()
             mode.add_argument("--apply", action="store_true")
             mode.add_argument("--passive", action="store_true")
+            lifecycle = command.add_mutually_exclusive_group()
+            lifecycle.add_argument(
+                "--fresh",
+                action="store_true",
+                help="Clear threads, keeping edits and undo history",
+            )
+            lifecycle.add_argument(
+                "--reset",
+                action="store_true",
+                help="Revert all edits and clear threads and history",
+            )
         if verb == "undo":
             command.add_argument("tx_id", nargs="?")
-            command.add_argument("--list", action="store_true")
+            action = command.add_mutually_exclusive_group()
+            action.add_argument("--list", action="store_true")
+            action.add_argument(
+                "--all", action="store_true", help="Revert all active transactions"
+            )
+            action.add_argument(
+                "--lock-baseline",
+                action="store_true",
+                help="Keep current files and clear undo history",
+            )
+            command.add_argument("--clear-threads", action="store_true")
     return parser
 
 
@@ -92,11 +113,21 @@ def main(argv: Sequence[str] | None = None):
                 args.target = None
         if native and args.target:
             raise GlassError("Choose a native target or a URL/file")
+        if args.verb == "open" and args.reset and args.passive:
+            raise GlassError("--reset cannot be combined with --passive")
+        if args.verb == "undo":
+            if args.tx_id and (args.list or args.all or args.lock_baseline):
+                raise GlassError(
+                    "tx_id cannot be combined with --list, --all or --lock-baseline"
+                )
+            if args.list and args.clear_threads:
+                raise GlassError("--list cannot be combined with --clear-threads")
         target = classify_target(
             args.target,
             ios=args.ios or bool(native and not args.app),
             app=args.app,
             metro=getattr(args, "metro", None),
+            session=getattr(args, "session", None),
         )
         if args.verb == "open":
             if target.kind in {"web", "native_app"}:
@@ -119,7 +150,19 @@ def main(argv: Sequence[str] | None = None):
                 args.text or "", args.select, from_thread=args.from_thread
             )
         else:
-            result = session.history() if args.list else session.undo(args.tx_id)
+            if args.list:
+                result = session.history()
+            elif args.all:
+                result = session.revert_all(clear_threads=args.clear_threads)
+            else:
+                if args.lock_baseline:
+                    result = session.lock_baseline()
+                elif args.tx_id or not args.clear_threads:
+                    result = session.undo(args.tx_id)
+                else:
+                    result = {}
+                if args.clear_threads:
+                    result.update(session.clear_threads())
         print(json.dumps({"success": True, "verb": args.verb, **result}, default=str))
         return 0
     except Exception as exc:
