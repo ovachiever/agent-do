@@ -141,6 +141,21 @@ class _Sidecar:
         )
 
 
+def normalize_session_name(session: str | None) -> str | None:
+    if session is None:
+        return None
+    if not isinstance(session, str):
+        raise GlassError("Session name must be a string")
+    value = session.strip()
+    if not value:
+        return None
+    if ".." in value or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value):
+        raise GlassError(
+            "Invalid session name; use 1-64 alphanumeric, dot, underscore, or hyphen characters"
+        )
+    return value
+
+
 @dataclass(frozen=True)
 class GlassTarget:
     kind: str
@@ -149,6 +164,7 @@ class GlassTarget:
     ios: bool | str = False
     app: str | int | None = None
     metro: str | None = None
+    session: str | None = None
 
     @property
     def sidecar_path(self) -> Path:
@@ -161,13 +177,22 @@ def classify_target(
     ios: bool | str = False,
     app: str | int | None = None,
     metro: str | None = None,
+    session: str | None = None,
 ) -> GlassTarget:
+    normalized_session = normalize_session_name(session)
     raw = (raw_target or "").strip()
     if ios and app is not None:
         raise GlassError("Choose either ios or app")
     if ios or app is not None:
         identity = json.dumps({"ios": ios, "app": app, "target": raw}, sort_keys=True)
-        return GlassTarget("native_app", identity, ios=ios, app=app, metro=metro)
+        return GlassTarget(
+            "native_app",
+            identity,
+            ios=ios,
+            app=app,
+            metro=metro,
+            session=normalized_session,
+        )
     if not raw:
         raise GlassError("A target, ios, or app is required")
     parsed = urlsplit(raw)
@@ -196,7 +221,13 @@ def classify_target(
         if remote
         else str(Path(unquote(parsed.path) if file_url else raw).expanduser().resolve())
     )
-    return GlassTarget(kind, raw if remote else path or raw, path=path, metro=metro)
+    return GlassTarget(
+        kind,
+        raw if remote else path or raw,
+        path=path,
+        metro=metro,
+        session=normalized_session,
+    )
 
 
 def _repo_for(path: Path) -> Path | None:
@@ -209,12 +240,19 @@ def sidecar_path_for(
     *,
     directory: str | Path | None = None,
     repo_root: str | Path | None = None,
+    session: str | None = None,
 ) -> Path:
     """Explicit directory wins; local artifacts outside Git use a hidden sibling."""
+    resolved_session = normalize_session_name(
+        session if session is not None else target.session
+    )
     local = Path(target.path) if target.path else None
     repo = Path(repo_root).resolve() if repo_root else _repo_for(local or Path.cwd())
     if directory is None and repo is None and local is not None:
-        return local.parent / f".{local.name}.glass.json"
+        suffix = (
+            f".{resolved_session}.glass.json" if resolved_session else ".glass.json"
+        )
+        return local.parent / f".{local.name}{suffix}"
     directory = (
         Path(directory)
         if directory is not None
@@ -223,7 +261,8 @@ def sidecar_path_for(
     label = local.name if local else (urlsplit(target.raw_target).netloc or target.kind)
     slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", label).strip(".-")[:64] or target.kind
     digest = hashlib.sha256(target.raw_target.encode()).hexdigest()[:8]
-    return directory.resolve() / f"{slug}-{digest}.glass.json"
+    session_tag = f"--{resolved_session}" if resolved_session else ""
+    return directory.resolve() / f"{slug}-{digest}{session_tag}.glass.json"
 
 
 @dataclass
@@ -447,6 +486,26 @@ class MarginaliaStore(_Sidecar):
         with self.locked() as data:
             data["threads"].remove(self._find(data, thread_id))
             self.save(data)
+
+    def clear_threads(self, *, status: str | None = None) -> int:
+        if status not in {None, "open", "resolved"}:
+            raise GlassError(f"Unknown thread status: {status}")
+        if not self.path.exists():
+            return 0
+        with self.locked() as data:
+            threads = list(data.get("threads", []))
+            if not threads:
+                return 0
+            kept = (
+                []
+                if status is None
+                else [t for t in threads if t.get("status") != status]
+            )
+            removed = len(threads) - len(kept)
+            if removed:
+                data["threads"] = kept
+                self.save(data)
+            return removed
 
     def list_threads(
         self, *, status=None, page=None, sheet=None
@@ -842,6 +901,84 @@ class TransactionJournal(_Sidecar):
                     entry["undone_at"] = _now()
                 self._publish(prepared, data, originals)
             return copy.deepcopy(entry)
+
+    def revert_all(self) -> list[dict[str, Any]]:
+        """Atomically undo all active transactions in reverse chronological order."""
+        if not self.path.exists():
+            return []
+        active = [t for t in self.list_transactions() if t.get("status") == "active"]
+        if not active:
+            return []
+        sidecar_backup = self.path.read_bytes()
+        file_backups: dict[Path, bytes | None] = {}
+        for tx in active:
+            for unit in tx.get("units", []):
+                target = self._path(unit)
+                if target not in file_backups:
+                    file_backups[target] = (
+                        target.read_bytes() if target.exists() else None
+                    )
+        reverted: list[dict[str, Any]] = []
+        try:
+            for tx in reversed(active):
+                reverted.append(self.undo(tx["tx_id"]))
+        except Exception:
+            for target, original in file_backups.items():
+                if original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    _atomic_bytes(target, original)
+            _atomic_bytes(self.path, sidecar_backup)
+            raise
+        return reverted
+
+    def lock_baseline(self) -> int:
+        """Clear transaction history while keeping current files as the new baseline."""
+        if not self.path.exists():
+            return 0
+        with self.locked() as data:
+            transactions = list(data.get("transactions", []))
+            if not transactions:
+                return 0
+            owned_digests = {
+                u.get(k)
+                for tx in transactions
+                for u in tx.get("units", [])
+                if u.get("kind") == "binary_artifact"
+                for k in ("before_sha256", "after_sha256")
+                if isinstance(u.get(k), str)
+            }
+            data["transactions"] = []
+            self.save(data)
+        if owned_digests and self.blob_dir.is_dir():
+            still_referenced: set[str] = set()
+            siblings = {
+                *self.path.parent.glob("*.glass.json"),
+                *self.path.parent.glob(".*.glass.json"),
+            }
+            for sibling in siblings:
+                if sibling.resolve() == self.path.resolve():
+                    continue
+                try:
+                    other = json.loads(sibling.read_text())
+                except (OSError, ValueError):
+                    continue
+                for tx in (
+                    other.get("transactions", []) if isinstance(other, dict) else []
+                ):
+                    for u in tx.get("units", []) if isinstance(tx, dict) else []:
+                        if isinstance(u, dict) and u.get("kind") == "binary_artifact":
+                            for k in ("before_sha256", "after_sha256"):
+                                if isinstance(u.get(k), str):
+                                    still_referenced.add(u[k])
+            for digest in owned_digests - still_referenced:
+                (self.blob_dir / digest).unlink(missing_ok=True)
+            try:
+                if not any(self.blob_dir.iterdir()):
+                    self.blob_dir.rmdir()
+            except OSError:
+                pass
+        return len(transactions)
 
     @contextmanager
     def _stage(self, units, *, inverse, later):

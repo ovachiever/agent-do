@@ -1173,6 +1173,141 @@ class RouterTests(TempCase):
             [{"op": "set_cell", "sheet": "S1", "cell": "A1", "value": None}],
         )
 
+    def test_session_namespaced_sidecar_paths_and_validation(self):
+        outside = self.root / "Deck.pdf"
+        outside.write_bytes(b"%PDF-1.4")
+        t_default = core.classify_target(str(outside))
+        t_named = core.classify_target(str(outside), session="cfo-pass")
+        self.assertEqual(
+            core.sidecar_path_for(t_default, directory=None),
+            outside.parent / ".Deck.pdf.glass.json"
+            if core._repo_for(outside) is None
+            else core.sidecar_path_for(t_default),
+        )
+        repo_dir = self.root / "repo"
+        (repo_dir / ".git").mkdir(parents=True)
+        in_repo = repo_dir / "Model.xlsx"
+        in_repo.write_bytes(b"PK")
+        r_default = core.classify_target(str(in_repo))
+        r_named = core.classify_target(str(in_repo), session="audit_2")
+        self.assertNotEqual(r_default.sidecar_path, r_named.sidecar_path)
+        self.assertTrue(r_named.sidecar_path.name.endswith("--audit_2.glass.json"))
+        with tempfile.TemporaryDirectory() as td:
+            ext = Path(td) / "Binder.pdf"
+            ext.write_bytes(b"%PDF-1.4")
+            e1 = core.classify_target(str(ext))
+            e2 = core.classify_target(str(ext), session="legal.1")
+            self.assertEqual(e1.sidecar_path, ext.parent / ".Binder.pdf.glass.json")
+            self.assertEqual(
+                e2.sidecar_path, ext.parent / ".Binder.pdf.legal.1.glass.json"
+            )
+        for bad in ("../escape", ".hidden", "a/b", "bad space", "x" * 65):
+            with self.assertRaises(core.GlassError):
+                core.classify_target(str(outside), session=bad)
+
+    def test_clear_threads_preserves_transactions(self):
+        sidecar = self.root / "clear.glass.json"
+        store = core.MarginaliaStore(sidecar)
+        journal = core.TransactionJournal(sidecar)
+        self.assertEqual(store.clear_threads(), 0)
+        self.assertFalse(sidecar.exists())
+        doc = self.root / "note.md"
+        doc.write_text("alpha\n")
+        journal.apply(
+            "Edit 1", "p1", [core.TextPatchUnit(str(doc), "alpha\n", "beta\n")]
+        )
+        t1 = store.create_thread(self.anchor(), "Q1?", "A1")
+        t2 = store.create_thread(self.anchor(), "Q2?", "A2")
+        store.resolve_thread(t2["thread_id"], "done")
+        self.assertEqual(store.clear_threads(status="open"), 1)
+        self.assertEqual(
+            [t["thread_id"] for t in store.list_threads()], [t2["thread_id"]]
+        )
+        self.assertEqual(store.clear_threads(), 1)
+        self.assertEqual(store.list_threads(), [])
+        self.assertEqual(len(journal.list_transactions()), 1)
+        self.assertEqual(doc.read_text(), "beta\n")
+
+    def test_revert_all_overlapping_and_all_or_nothing_rollback(self):
+        sidecar = self.root / "revert.glass.json"
+        journal = core.TransactionJournal(sidecar)
+        f1 = self.root / "f1.txt"
+        f2 = self.root / "f2.txt"
+        f1.write_text("line 1\n")
+        f2.write_text("orig 2\n")
+        # Two overlapping edits on the exact same line of f1 + an edit on f2
+        journal.apply(
+            "Step 1", "a", [core.TextPatchUnit(str(f1), "line 1\n", "line 1b\n")]
+        )
+        journal.apply(
+            "Step 2", "a", [core.TextPatchUnit(str(f1), "line 1b\n", "line 1c\n")]
+        )
+        journal.apply(
+            "Step 3", "b", [core.TextPatchUnit(str(f2), "orig 2\n", "next 2\n")]
+        )
+        # External drift on f1 causes step 2/3 rollback to fail -> f2 must NOT stay half-reverted!
+        f1.write_text("external drift\n")
+        with self.assertRaises(core.GlassConflictError):
+            journal.revert_all()
+        self.assertEqual(f2.read_text(), "next 2\n")
+        self.assertEqual(
+            [t["status"] for t in journal.list_transactions()],
+            ["active", "active", "active"],
+        )
+        # Restore f1 to expected state -> revert_all succeeds atomically across overlapping edits
+        f1.write_text("line 1c\n")
+        reverted = journal.revert_all()
+        self.assertEqual(len(reverted), 3)
+        self.assertEqual(f1.read_text(), "line 1\n")
+        self.assertEqual(f2.read_text(), "orig 2\n")
+        self.assertEqual(
+            [t["status"] for t in journal.list_transactions()],
+            ["undone", "undone", "undone"],
+        )
+
+    def test_lock_baseline_clears_history_and_collects_unshared_blobs(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            art = folder / "report.pdf"
+            art.write_bytes(b"v2")
+            j1 = core.TransactionJournal(folder / ".report.pdf.glass.json")
+            j2 = core.TransactionJournal(folder / ".report.pdf.pass2.glass.json")
+            shared_digest = j1.store_blob(b"v1")
+            only_j1_digest = j1.store_blob(b"v2")
+            only_j2_digest = j2.store_blob(b"v3")
+            j1.record(
+                "Edit A",
+                "p1",
+                [
+                    core.ArtifactSnapshotUnit(
+                        str(art),
+                        shared_digest,
+                        only_j1_digest,
+                        str(j1.blob_dir / shared_digest),
+                        str(j1.blob_dir / only_j1_digest),
+                    )
+                ],
+            )
+            j2.record(
+                "Edit B",
+                "p1",
+                [
+                    core.ArtifactSnapshotUnit(
+                        str(art),
+                        shared_digest,
+                        only_j2_digest,
+                        str(j2.blob_dir / shared_digest),
+                        str(j2.blob_dir / only_j2_digest),
+                    )
+                ],
+            )
+            self.assertEqual(j1.lock_baseline(), 1)
+            self.assertEqual(j1.list_transactions(), [])
+            self.assertFalse((j1.blob_dir / only_j1_digest).exists())
+            self.assertTrue((j1.blob_dir / shared_digest).exists())
+            self.assertEqual(j2.lock_baseline(), 1)
+            self.assertFalse(j2.blob_dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
