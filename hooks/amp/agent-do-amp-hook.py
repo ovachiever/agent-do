@@ -26,7 +26,34 @@ import subprocess
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+def resolve_repo() -> Path | None:
+    explicit = os.environ.get("AGENT_DO_REPO", "").strip()
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        # A source checkout owns itself; installed copies use the breadcrumb.
+        candidates = [Path(__file__).resolve().parents[2]]
+        homes = [Path(os.environ.get("AGENT_DO_HOME") or Path.home() / ".agent-do"),
+                 Path.home() / ".agent-do"]
+        for home in dict.fromkeys(homes):
+            try:
+                installed = (home / "install-path").read_text().strip()
+                if installed:
+                    candidates.append(Path(installed).expanduser())
+            except OSError:
+                pass
+    for candidate in candidates:
+        if all((candidate / name).is_file() for name in (
+            "lib/hook_identity.py", "lib/hook_runner.py", "lib/runtimes.json",
+            "lib/launch-identity.json",
+        )):
+            return candidate.resolve()
+    return None
+
+ROOT = resolve_repo()
+if ROOT is None:
+    print("{}")
+    raise SystemExit(0)
 sys.path.insert(0, str(ROOT / "lib"))
 
 import hook_identity  # noqa: E402

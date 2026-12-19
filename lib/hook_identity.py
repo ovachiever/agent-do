@@ -162,10 +162,16 @@ def main() -> None:
         coord = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/agent-coord"))
         _, _, nearest, governed_by = coord["find_runtime_anchor"]()
         runtime = governed_by or nearest or "claude"
-        if session_id(payload["session_id"]) == os.environ.get("OPENCODE_SESSION_ID", "").strip():
-            # The event's own session is the one OpenCode's adapter named here.
-            runtime = "opencode"
+        # Match the event to the session named by a native adapter. A parent's
+        # inherited marker must not relabel an unrelated event.
+        for marker, adapter in IDENTITY_CANDIDATES:
+            if adapter in {"opencode", "amp", "droid", "cursor"} and (
+                session_id(payload["session_id"]) == os.environ.get(marker, "").strip()
+            ):
+                runtime = adapter
+                break
         updates = session_updates(payload["session_id"], os.environ, runtime)
+        updates["AGENT_DO_COORD_RUNTIME"] = runtime
         # A hook event observes the runtime, never a launcher's PID override.
         # If it detaches, Coord keeps an existing verified anchor rather than
         # replacing it with the transient telemetry process.

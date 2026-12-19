@@ -3,7 +3,7 @@
 agent-do works with any coding agent that can execute shell commands. Two integration depths exist:
 
 1. **Instructions only**: document the CLI in the harness's instruction file (CLAUDE.md, .cursorrules, AGENTS.md). No hooks, no state; the agent simply knows the tools exist.
-2. **The ambient loop**: install the shipped Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x hooks. Sessions then start with the project's work board and drift report injected (with zero bulk ZPC memory dumped at startup), prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, mid-session ZPC sensor tripwires fire before matching actions, UI edits and written documents are tracked and verified against `DESIGN.md` and `deai`, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
+2. **The ambient loop**: install the shipped Claude Code, Codex, Cursor, Factory Droid, Amp, Antigravity CLI, and OpenCode 2.x hooks. Sessions then start with the project's work board and drift report injected (with zero bulk ZPC memory dumped at startup), prompts get high-confidence tool routing, raw commands get nudged toward native equivalents, mid-session ZPC sensor tripwires fire before matching actions, UI edits and written documents are tracked and verified against `DESIGN.md` and `deai`, and session teardown retires coordination presence and writes the reconcile report the next session greets with.
 
 Everything below is presence-gated: repos without a `.manna/` board or a coord board see none of the board machinery, and the hooks degrade to the plain tooling reminder.
 
@@ -123,9 +123,12 @@ Installation records it at `~/.agent-do/python-path`; set
 ```bash
 ./install.sh                           # Interactive install; auto-detects Codex, Cursor, Antigravity CLI, and OpenCode 2.x
 ./install.sh --yes --register-hooks    # Non-interactive install: builds runtimes, Playwright Chromium, and merges hooks
-./install.sh --print-only              # Install wrappers/deps; print hook registration snippets without modifying config
+./install.sh --print-only              # Print references without writing configuration or installing dependencies
 ./install.sh --codex / --no-codex      # Force or skip Codex hook installation
-./install.sh --cursor / --no-cursor    # Force or skip Cursor adapter and wrapper installation
+./install.sh --droid-only              # Install and register only Factory Droid hooks
+./install.sh --cursor-only             # Install and register only native Cursor hooks
+./install.sh --amp-only                # Install only the Amp plugin and adapter
+./install.sh --cursor / --no-cursor    # Force or skip native Cursor hook installation
 ./install.sh --antigravity / --no-antigravity  # Force or skip Antigravity CLI hook installation
 ./install.sh --antigravity-only        # Install/register only the Antigravity CLI hook without touching other runtimes
 ./install.sh --antigravity-retire-legacy  # Disable legacy duplicate Antigravity bridge entry during registration
@@ -141,13 +144,14 @@ What the installer actually does, in order:
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
 4. Writes the 17 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
 5. Optionally writes the 12 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
-5b. Optionally installs the Cursor bundle to `~/.cursor/hooks/` (`3` self-contained protocol adapters, `cursor_compat.py`, and `6` wrappers for `agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-design-stop-gate.py`, `agent-do-prose-lint.py`, `agent-do-prose-stop-gate.py`, and `agent-do-hygiene-stop-gate.py`, totaling `14` active hook registrations)
+5b. Installs six native Cursor hook files to `~/.cursor/hooks/` when Cursor is detected. Successful registration retires six old generated Claude passthrough wrappers; foreign files remain untouched.
 5c. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
+5e. Installs and registers Droid hooks when `~/.factory` exists or `droid` is on PATH. Installs the Amp plugin when its config directory exists or `amp` is on PATH. Use `--no-droid` or `--no-amp` to skip either.
 6. Provisions `$REPO_DIR/.venv` (when no explicit `--python` is passed), installs `requirements.txt`, and records the selected Python 3.10+ runtime at `~/.agent-do/python-path`
 7. Builds Node.js packages (`npm ci` for browse/unbrowse + Playwright headless Chromium) and Rust `manna-core` (`cargo build --release`), prompting interactively unless `--yes` or `CI=true` is set
 8. Runs `agent-do --health`
-9. Registers Claude (`~/.claude/settings.json`), installed Codex (`~/.codex/hooks.json`), and installed Antigravity (`~/.gemini/config/hooks.json`) hooks when `--register-hooks` or interactive approval is given; prints the `~/.cursor/hooks.json` and project `CLAUDE.md` snippets.
+9. Registers Claude (`~/.claude/settings.json`), installed Codex (`~/.codex/hooks.json`), Cursor (`~/.cursor/hooks.json`), and installed Antigravity (`~/.gemini/config/hooks.json`) hooks when `--register-hooks` or interactive approval is given; saves reference snippets under `$AGENT_DO_HOME/snippets/`.
 
 Claude registration is required: **Claude Code does not auto-discover hooks**.
 The installer asks before merging `settings.json` in an interactive terminal;
@@ -376,7 +380,7 @@ Existing files are backed up before atomic replacement; invalid JSON is refused.
 settings file and `CODEX_HOOKS_DIR` relocates installed wrappers. Without
 registration approval, the installer prints the corresponding snippet.
 
-Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s; includes `agent-do-prose-lint.py` for the turn watermark), PreToolUse (`matcher: Bash`, 10s), PostToolUse (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-lint.py` at 10s), and Stop (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-stop-gate.py` at 30s). The Codex wrappers under `~/.codex/hooks/` delegate to the canonical repo hooks just like the Claude and Cursor wrappers.
+Codex reads `~/.codex/hooks.json`. The full template lives at `hooks/codex/hooks.json.example` and registers SessionStart (`matcher: "startup|resume"`, 10s), UserPromptSubmit (5s; includes `agent-do-prose-lint.py` for the turn watermark), PreToolUse (`matcher: Bash`, 10s), PostToolUse (`agent-do-touch-ledger.py`, `agent-do-design-check.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-lint.py` at 10s), and Stop (`agent-do-coord-doorbell.py`, `agent-do-design-stop-gate.py`, `agent-do-pulse-record.sh` at 5s, and `agent-do-prose-stop-gate.py` at 30s). The Codex wrappers under `~/.codex/hooks/` delegate to the canonical repo hooks just like the Claude wrappers.
 
 Codex supports `hookSpecificOutput.additionalContext` on PreToolUse and PostToolUse, so the same tool-preference and sub-100ms `design audit --fast` hooks serve all runtimes. Codex parses but does not enforce `permissionDecision: "deny"` on PreToolUse, while `Stop` supports single-bounce `decision: "block"` continuations guarded by `stop_hook_active`.
 
@@ -398,6 +402,44 @@ The nomination is taken only on the kernel's word: the caller runs in the `agy` 
 `agy` can run the agent's commands inside a terminal sandbox, and does so in `auto` mode, the mode a session with no saved mode starts in. There an agent-do under your home directory cannot be executed and the process table cannot be read, so the agent's own `agent-do` commands identify nobody (exit 2 from agent-do where it can run at all; never the launching session). Hooks run outside the sandbox, so binding is unaffected. The sandbox is a setting of the session: an allow rule such as `command(agent-do)` decides whether `agy` asks before running a command, not where it runs. A session whose agent should take part in agent-do is started with the sandbox off; [docs/LAUNCH-IDENTITY.md](LAUNCH-IDENTITY.md) gives the settings that were run and what turning it off means for every other command.
 
 The installer ends by saying what is in place: whether `agy` was found and whether it is the signed code a bind requires (its signature is checked; it is never run), whether the wrapper exists, whether the entry is registered, stale, or switched off, and what the trust record holds. Antigravity has no session-end, prompt-submit or notification event, so there is no `coord stop` on exit (the `agy` process ending retires the session) and no `needs-user` pulse from this hook. Registering it signs nobody in and starts nothing.
+
+## Factory Droid, Cursor CLI, and Amp
+
+```bash
+./install.sh --droid-only
+./install.sh --cursor-only
+./install.sh --amp-only
+```
+
+Each command installs only its runtime integration and the repository breadcrumb,
+without dependency builds or app launches. `AGENT_DO_HOME` selects agent-do's
+state directory (default `~/.agent-do`). An existing breadcrumb must name this
+checkout; a conflicting checkout is refused. Add `--print-only` to preview
+without writing integration configuration. The shared Bash bootstrap can still
+refresh its runtime symlink under `$AGENT_DO_HOME/runtime/bin/`.
+
+Droid copies `hooks/droid/` to `$AGENT_DO_HOME/hooks/droid/` and merges its six
+events into `~/.factory/settings.json`. Existing settings, custom models and
+third-party lifecycle hooks, including Holy's state hook, stay intact. Changed
+settings receive a backup; repeat installs produce no duplicate entries.
+
+Cursor copies six native files to `~/.cursor/hooks/` and merges six event arrays
+into `~/.cursor/hooks.json`. CLI commands `cursor-agent` and `agent`, or an
+existing `~/.cursor` directory, enable detection during a full install. Full
+installs register with `--register-hooks`; `--cursor-only` registers directly.
+Upgrades replace old registrations and retire only generated agent-do wrappers.
+Holy's `--observer` hook and other user hooks remain in place.
+
+Amp copies its Python adapter to `$AGENT_DO_HOME/hooks/amp/` and stamps that
+path into `${XDG_CONFIG_HOME:-$HOME/.config}/amp/plugins/agent-do.ts`. The
+installer refuses an existing plugin without the `// agent-do-amp-plugin `
+header. Restart Amp yourself to load the plugin. Re-running installation leaves
+an unchanged plugin untouched.
+
+Installed adapters resolve the canonical repository through `AGENT_DO_REPO`
+or the installation breadcrumb. The shared runner recognizes executable names
+from `lib/runtimes.json`; pulse events preserve complete Manna pins and attribute
+Droid, Cursor, and Amp activity to the corresponding runtime.
 
 ## OpenCode
 

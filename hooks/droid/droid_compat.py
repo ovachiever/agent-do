@@ -15,16 +15,21 @@ def text(value: object) -> str:
 
 
 def resolve_repo() -> Path | None:
-    explicit = text(os.environ.get("AGENT_DO_REPO"))
-    candidates = [Path(explicit).expanduser()] if explicit else []
-    if not explicit:
-        try:
-            installed = (Path.home() / ".agent-do/install-path").read_text().strip()
-            if installed:
-                candidates.append(Path(installed).expanduser())
-        except OSError:
-            pass
-        candidates.append(Path(__file__).resolve().parents[2])
+    explicit = os.environ.get("AGENT_DO_REPO", "").strip()
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        # A source checkout owns itself; installed copies use the breadcrumb.
+        candidates = [Path(__file__).resolve().parents[2]]
+        homes = [Path(os.environ.get("AGENT_DO_HOME") or Path.home() / ".agent-do"),
+                 Path.home() / ".agent-do"]
+        for home in dict.fromkeys(homes):
+            try:
+                installed = (home / "install-path").read_text().strip()
+                if installed:
+                    candidates.append(Path(installed).expanduser())
+            except OSError:
+                pass
     for candidate in candidates:
         if all((candidate / name).is_file() for name in (
             "lib/hook_identity.py", "lib/hook_runner.py", "lib/runtimes.json",

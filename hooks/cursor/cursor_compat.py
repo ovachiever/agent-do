@@ -25,16 +25,28 @@ class HookError(RuntimeError):
 
 
 def resolve_repo() -> Path | None:
-    env_root = os.environ.get("AGENT_DO_REPO")
-    if env_root:
-        candidate = Path(env_root).expanduser()
-        return candidate if candidate.is_dir() else None
-    breadcrumb = Path.home() / ".agent-do" / "install-path"
-    try:
-        candidate = Path(breadcrumb.read_text().strip()).expanduser()
-        return candidate if candidate.is_dir() else None
-    except OSError:
-        return None
+    explicit = os.environ.get("AGENT_DO_REPO", "").strip()
+    if explicit:
+        candidates = [Path(explicit).expanduser()]
+    else:
+        # A source checkout owns itself; installed copies use the breadcrumb.
+        candidates = [Path(__file__).resolve().parents[2]]
+        homes = [Path(os.environ.get("AGENT_DO_HOME") or Path.home() / ".agent-do"),
+                 Path.home() / ".agent-do"]
+        for home in dict.fromkeys(homes):
+            try:
+                installed = (home / "install-path").read_text().strip()
+                if installed:
+                    candidates.append(Path(installed).expanduser())
+            except OSError:
+                pass
+    for candidate in candidates:
+        if all((candidate / name).is_file() for name in (
+            "lib/hook_identity.py", "lib/hook_runner.py", "lib/runtimes.json",
+            "lib/launch-identity.json",
+        )):
+            return candidate.resolve()
+    return None
 
 
 def normalize_cwd(raw: dict[str, Any]) -> str:

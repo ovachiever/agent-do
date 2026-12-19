@@ -55,7 +55,13 @@ PULSE_HOOK = ("agent-do-pulse-record.sh", 5)
 # One read of the process table or of tmux. Local, and never waited on longer.
 FACT_BUDGET_SECONDS = 2
 
-AGENT_RUNTIMES = {"claude", "codex", "agy", "opencode"}
+_runtime_registry = json.loads((Path(__file__).resolve().parent / "runtimes.json").read_text())
+if _runtime_registry["contract"] != "agent-do-runtimes/1":
+    raise ValueError("Unsupported runtime registry")
+AGENT_RUNTIMES = {
+    executable for runtime in _runtime_registry["runtimes"].values()
+    for executable in runtime["executables"]
+}
 
 # Runtimes that run a session in a child of their own terminal process.
 CHILD_SERVER_RUNTIMES = {"opencode"}

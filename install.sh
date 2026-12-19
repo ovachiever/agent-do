@@ -30,6 +30,11 @@
 #   ./install.sh --print-only     # Print references without installing configuration
 #   ./install.sh --codex          # Force Codex install even without ~/.codex/
 #   ./install.sh --no-codex       # Skip Codex install even when ~/.codex/ exists
+#   ./install.sh --droid-only     # Install and register only Factory Droid hooks
+#   ./install.sh --cursor-only    # Install and register only native Cursor hooks
+#   ./install.sh --amp-only       # Install only the Amp adapter and plugin
+#   ./install.sh --droid / --no-droid # Force or skip Droid hooks
+#   ./install.sh --amp / --no-amp # Force or skip Amp plugin
 #   ./install.sh --cursor         # Force Cursor install even without ~/.cursor/
 #   ./install.sh --no-cursor      # Skip Cursor install even when ~/.cursor/ exists
 #   ./install.sh --antigravity    # Force the Antigravity CLI hook install even without agy
@@ -72,6 +77,32 @@ CODEX_HOOKS_SRC="$HOOKS_DIR/codex"
 CURSOR_HOOKS_DIR="$HOME/.cursor/hooks"
 CURSOR_HOOKS_JSON="${CURSOR_HOOKS_JSON:-$HOME/.cursor/hooks.json}"
 CURSOR_HOOKS_SRC="$HOOKS_DIR/cursor"
+DROID_HOOKS_SRC="$HOOKS_DIR/droid"
+DROID_HOOKS_DIR="$AGENT_DO_HOME/hooks/droid"
+DROID_SETTINGS_PATH="$FACTORY_DIR/settings.json"
+DROID_DETECTED="no"
+if [ -d "$FACTORY_DIR" ] || command -v droid >/dev/null 2>&1; then
+    DROID_DETECTED="yes"
+fi
+AMP_HOOKS_SRC="$HOOKS_DIR/amp"
+AMP_HOOKS_DIR="$AGENT_DO_HOME/hooks/amp"
+AMP_PLUGIN="${XDG_CONFIG_HOME:-$HOME/.config}/amp/plugins/agent-do.ts"
+CURSOR_HOOK_FILES=(
+    "cursor_compat.py"
+    "agent-do-session-start.py"
+    "agent-do-prompt-router.py"
+    "agent-do-pretooluse-check.py"
+    "agent-do-posttooluse.py"
+    "agent-do-stop-gate.py"
+)
+CURSOR_RETIRED_FILES=(
+    "agent-do-touch-ledger.py"
+    "agent-do-design-check.py"
+    "agent-do-design-stop-gate.py"
+    "agent-do-prose-lint.py"
+    "agent-do-prose-stop-gate.py"
+    "agent-do-hygiene-stop-gate.py"
+)
 # The Antigravity CLI (agy). Its hook wrapper lives under agent-do's own home;
 # only the one named registration goes into Antigravity's config
 # (https://antigravity.google/docs/hooks/: the CLI's global hooks file).
@@ -96,6 +127,9 @@ INSTALL_CODEX="auto"
 REGISTER_HOOKS="ask"
 PRINT_ONLY="no"
 INSTALL_CURSOR="auto"
+INSTALL_DROID="auto"
+INSTALL_AMP="auto"
+NATIVE_ONLY=""
 # Default: auto (yes if the Antigravity CLI or its state directory is present).
 INSTALL_ANTIGRAVITY="auto"
 # Switching off another entry in the user's hooks file is never a default: it
@@ -122,6 +156,12 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --codex)          INSTALL_CODEX="yes" ;;
         --no-codex)       INSTALL_CODEX="no"  ;;
+        --droid) INSTALL_DROID="yes" ;;
+        --no-droid) INSTALL_DROID="no" ;;
+        --amp) INSTALL_AMP="yes" ;;
+        --no-amp) INSTALL_AMP="no" ;;
+        --droid-only|--cursor-only|--amp-only)
+            NATIVE_ONLY="${1#--}"; NATIVE_ONLY="${NATIVE_ONLY%-only}" ;;
         --cursor)         INSTALL_CURSOR="yes" ;;
         --no-cursor)      INSTALL_CURSOR="no"  ;;
         --antigravity)    INSTALL_ANTIGRAVITY="yes" ;;
@@ -296,7 +336,11 @@ mode, filename, source, directory = sys.argv[1:]
 target = Path(filename).expanduser()
 template = json.loads(Path(source).read_text())
 spec = {"version": 1, "hooks": template["hooks"]}
-owned = set()
+owned = {
+    "agent-do-touch-ledger.py", "agent-do-design-check.py",
+    "agent-do-design-stop-gate.py", "agent-do-prose-lint.py",
+    "agent-do-prose-stop-gate.py", "agent-do-hygiene-stop-gate.py",
+}
 for entries in spec["hooks"].values():
     for entry in entries:
         argv = shlex.split(entry["command"])
@@ -447,12 +491,15 @@ settings_hooks_merge() {
     local mode="$1"
     # The spec travels by environment, not by pipe: `python3 -` reads its own
     # program from stdin, which would swallow anything piped in.
+    AGENT_DO_REPLACE_OWNED="${4:-}" \
     AGENT_DO_MERGE_MODE="$mode" \
     AGENT_DO_SETTINGS_PATH="$2" \
     AGENT_DO_MERGE_SPECS="$3" \
     python3 - <<'PYMERGE'
+import copy
 import json
 import os
+import shlex
 import shutil
 import sys
 import time
@@ -516,7 +563,39 @@ hooks = data.get("hooks", {})
 if not isinstance(hooks, dict):
     fail(f"{target} has a 'hooks' key that is not an object; refusing to write")
 
+before = copy.deepcopy(data)
 changed = []
+owned = set(os.environ.get("AGENT_DO_REPLACE_OWNED", "").split())
+if owned:
+    for event, groups in list(hooks.items()):
+        if not isinstance(groups, list):
+            fail(f"{target}: hooks.{event} must be a list")
+        surviving = []
+        for group in groups:
+            if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                fail(f"{target}: hooks.{event} must contain hook groups")
+            remaining = []
+            for entry in group["hooks"]:
+                if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+                    fail(f"{target}: hooks.{event} must contain command objects")
+                try:
+                    argv = shlex.split(entry["command"])
+                except ValueError:
+                    argv = []
+                if argv and Path(argv[0]).name in ("python", "python3"):
+                    argv = argv[1:]
+                    while argv and argv[0] in ("-u", "-B"):
+                        argv = argv[1:]
+                if argv and Path(argv[0]).name in owned:
+                    changed.append(entry["command"])
+                else:
+                    remaining.append(entry)
+            if remaining or not group["hooks"]:
+                surviving.append(dict(group, hooks=remaining))
+        if surviving or not groups:
+            hooks[event] = surviving
+        else:
+            del hooks[event]
 
 if mode == "apply":
     for event, matcher, command, timeout in specs:
@@ -581,7 +660,7 @@ elif mode == "remove":
 else:
     fail(f"unknown merge mode: {mode}")
 
-if not changed:
+if data == before:
     print("NOCHANGE|already in the desired state")
     raise SystemExit(0)
 
@@ -598,6 +677,8 @@ if target.is_file():
 target.parent.mkdir(parents=True, exist_ok=True)
 tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}")
 tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+if target.is_file():
+    shutil.copymode(target, tmp)
 os.replace(str(tmp), str(target))
 print(f"WROTE|{target}")
 PYMERGE
@@ -896,6 +977,158 @@ PY
     info "Installed OpenCode plugin: $(display_path "$OPENCODE_PLUGIN")"
 }
 
+# Native adapters read this breadcrumb. Refuse a partial install that would
+# silently retarget hooks already installed from another checkout.
+native_repo_check() {
+    if [ -e "$AGENT_DO_HOME/install-path" ] && [ "$(cat "$AGENT_DO_HOME/install-path")" != "$REPO_DIR" ]; then
+        err "$AGENT_DO_HOME/install-path names another checkout; run its installer or a full install from here"
+        return 1
+    fi
+}
+
+native_repo_write() {
+    mkdir -p "$AGENT_DO_HOME"
+    if [ ! -e "$AGENT_DO_HOME/install-path" ]; then
+        printf '%s\n' "$REPO_DIR" > "$AGENT_DO_HOME/install-path"
+    fi
+}
+
+# Validate every destination before copying. Existing copies must match the
+# source's identifying header or an older installer's generated wrapper stamp.
+install_native_files() {
+    local source="$1" destination="$2"
+    shift 2
+    python3 - "$source" "$destination" "$@" <<'PYNATIVE'
+import os
+import sys
+from pathlib import Path
+
+source, destination = map(Path, sys.argv[1:3])
+files = []
+for name in sys.argv[3:]:
+    src, dst = source / name, destination / name
+    content = src.read_bytes()
+    if dst.is_symlink():
+        sys.exit(f"Refusing to overwrite symlink: {dst}")
+    if dst.exists():
+        old = dst.read_bytes()
+        header = b"\n".join(content.splitlines()[:2])
+        wrapper = b"# agent-do hook wrapper v"
+        legacy_headers = {
+            "agent-do-session-start.py": b'"""Cursor sessionStart hook adapter for agent-do."""',
+            "agent-do-prompt-router.py": b'"""Cursor beforeSubmitPrompt hook adapter for agent-do."""',
+            "agent-do-pretooluse-check.py": b'"""Cursor preToolUse hook adapter for agent-do shell nudges."""',
+            "cursor_compat.py": b"\"\"\"Translate between Cursor hook payloads and agent-do's Claude hook format.\"\"\"",
+        }
+        legacy = source.name == "cursor" and len(old.splitlines()) > 1 and old.splitlines()[1] == legacy_headers.get(name)
+        if not (old.startswith(header) or legacy or wrapper in b"\n".join(old.splitlines()[:2])):
+            sys.exit(f"Refusing to overwrite foreign hook: {dst}")
+    files.append((dst, content, 0o755 if src.suffix in (".py", ".sh") else 0o644))
+for dst, content, mode in files:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not dst.exists() or dst.read_bytes() != content:
+        pending = dst.with_name(dst.name + f".partial.{os.getpid()}")
+        try:
+            pending.write_bytes(content)
+            pending.chmod(mode)
+            os.replace(pending, dst)
+        finally:
+            pending.unlink(missing_ok=True)
+    dst.chmod(mode)
+PYNATIVE
+}
+
+install_cursor_hooks() {
+    native_repo_check || return $?
+    install_native_files "$CURSOR_HOOKS_SRC" "$CURSOR_HOOKS_DIR" "${CURSOR_HOOK_FILES[@]}" || return $?
+    native_repo_write
+    info "Installed six native Cursor hook files"
+}
+
+retire_cursor_wrappers() {
+    local name path
+    for name in "${CURSOR_RETIRED_FILES[@]}"; do
+        path="$CURSOR_HOOKS_DIR/$name"
+        if [ -f "$path" ] && [ ! -L "$path" ] && head -n 2 "$path" | grep -q '^# agent-do hook wrapper v'; then
+            rm "$path"
+        fi
+    done
+}
+
+droid_settings_merge() {
+    local specs
+    specs=$(python3 - "$DROID_HOOKS_SRC/settings.hooks.example.json" "$DROID_HOOKS_DIR" <<'PYDROID'
+import json
+import shlex
+import sys
+from pathlib import Path
+
+template = json.loads(Path(sys.argv[1]).read_text())
+for event, groups in template["hooks"].items():
+    for group in groups:
+        for entry in group["hooks"]:
+            argv = shlex.split(entry["command"])
+            argv[1] = str(Path(sys.argv[2]) / Path(argv[1]).name)
+            print(f'{event}|{group.get("matcher", "")}|{shlex.join(argv)}|{entry["timeout"]}')
+PYDROID
+    ) || return $?
+    settings_hooks_merge "$1" "$DROID_SETTINGS_PATH" "$specs" \
+        'agent-do-session-start.py agent-do-prompt-router.py agent-do-pretooluse-check.py agent-do-posttooluse.py agent-do-stop-gate.py'
+}
+
+install_droid_hooks() {
+    native_repo_check || return $?
+    local files=() source output
+    for source in "$DROID_HOOKS_SRC"/*; do
+        [ -f "$source" ] && files+=("$(basename "$source")")
+    done
+    install_native_files "$DROID_HOOKS_SRC" "$DROID_HOOKS_DIR" "${files[@]}" || return $?
+    native_repo_write
+    output=$(droid_settings_merge apply) || return $?
+    printf '%s\n' "$output" | report_settings_merge
+}
+
+install_amp_plugin() {
+    native_repo_check || return $?
+    python3 - "$AMP_HOOKS_SRC/agent-do.ts" "$AMP_PLUGIN" "$AMP_HOOKS_DIR/agent-do-amp-hook.py" <<'PYAMP'
+import json
+import sys
+from pathlib import Path
+
+source, target, adapter = map(Path, sys.argv[1:])
+text = source.read_text()
+blank = 'const STAMPED_ADAPTER = ""\n'
+if text.count(blank) != 1:
+    sys.exit(f"{source}: no single line to stamp")
+if target.is_symlink() or (target.exists() and not target.read_text().startswith('// agent-do-amp-plugin ')):
+    sys.exit(f"Refusing to overwrite foreign Amp plugin: {target}")
+PYAMP
+    # Check the plugin before copying any adapter or writing a breadcrumb.
+    local result=$?
+    [ "$result" = 0 ] || return "$result"
+    install_native_files "$AMP_HOOKS_SRC" "$AMP_HOOKS_DIR" agent-do-amp-hook.py || return $?
+    native_repo_write
+    python3 - "$AMP_HOOKS_SRC/agent-do.ts" "$AMP_PLUGIN" "$AMP_HOOKS_DIR/agent-do-amp-hook.py" <<'PYAMP'
+import json
+import os
+import sys
+from pathlib import Path
+
+source, target, adapter = map(Path, sys.argv[1:])
+content = source.read_text().replace('const STAMPED_ADAPTER = ""\n', f'const STAMPED_ADAPTER = {json.dumps(str(adapter))}\n')
+if target.exists() and target.read_text() == content:
+    raise SystemExit(0)
+target.parent.mkdir(parents=True, exist_ok=True)
+pending = target.with_name(target.name + f".partial.{os.getpid()}")
+try:
+    pending.write_text(content)
+    os.replace(pending, target)
+finally:
+    pending.unlink(missing_ok=True)
+PYAMP
+    info "Installed Amp plugin: $(display_path "$AMP_PLUGIN")"
+}
+
 # The registration of the Antigravity hook in hooks.json (or the entry,
 # printed), the bridge migration when asked for, and what is in place
 # afterwards. Called by the full install (step 9d) and by --antigravity-only.
@@ -1076,6 +1309,8 @@ uninstall() {
         "agent-do-session-start.py"
         "agent-do-prompt-router.py"
         "agent-do-pretooluse-check.py"
+        "agent-do-posttooluse.py"
+        "agent-do-stop-gate.py"
         "agent-do-touch-ledger.py"
         "agent-do-design-check.py"
         "agent-do-design-stop-gate.py"
@@ -1096,6 +1331,23 @@ uninstall() {
             fi
         fi
     done
+
+    local droid_output source name
+    droid_output=$(droid_settings_merge remove) || return $?
+    printf '%s\n' "$droid_output" | report_settings_merge
+    for source in "$DROID_HOOKS_SRC"/*; do
+        [ -f "$source" ] || continue
+        name="$(basename "$source")"
+        if [ -f "$DROID_HOOKS_DIR/$name" ] && [ ! -L "$DROID_HOOKS_DIR/$name" ] && cmp -s "$source" "$DROID_HOOKS_DIR/$name"; then
+            rm "$DROID_HOOKS_DIR/$name"
+        fi
+    done
+    if [ -f "$AMP_PLUGIN" ] && [ ! -L "$AMP_PLUGIN" ] && head -n 1 "$AMP_PLUGIN" | grep -q '^// agent-do-amp-plugin '; then
+        rm "$AMP_PLUGIN"
+        if cmp -s "$AMP_HOOKS_SRC/agent-do-amp-hook.py" "$AMP_HOOKS_DIR/agent-do-amp-hook.py" && [ ! -L "$AMP_HOOKS_DIR/agent-do-amp-hook.py" ]; then
+            rm "$AMP_HOOKS_DIR/agent-do-amp-hook.py"
+        fi
+    fi
 
     # Remove the Antigravity hook wrapper and its one registration entry. The
     # registration goes first for the same reason as Claude's below: an entry
@@ -1150,6 +1402,11 @@ uninstall() {
 # A preview never registers hooks or writes shell configuration/snippet files,
 # even when --register-hooks follows --print-only on the command line.
 if [ "$PRINT_ONLY" = "yes" ]; then
+    case "$NATIVE_ONLY" in
+        droid) droid_settings_merge print; exit 0 ;;
+        cursor) cursor_hooks_merge print; exit 0 ;;
+        amp) info "Amp plugin: $AMP_PLUGIN; adapter: $AMP_HOOKS_DIR/agent-do-amp-hook.py"; exit 0 ;;
+    esac
     step "Claude Code settings.json reference"
     claude_settings_merge print
     if [ "$INSTALL_CURSOR" = "yes" ] || { [ "$INSTALL_CURSOR" = "auto" ] && [ -d "$HOME/.cursor" ]; }; then
@@ -1209,6 +1466,21 @@ if [ "$OPENCODE_ONLY" = "yes" ]; then
     fi
     install_opencode_plugin || exit 1
     info "Restart OpenCode to load it"
+    exit 0
+fi
+
+# Native-only modes never build dependencies or touch other runtimes.
+if [ -n "$NATIVE_ONLY" ]; then
+    case "$NATIVE_ONLY" in
+        cursor)
+            install_cursor_hooks
+            merge_output=$(cursor_hooks_merge apply)
+            retire_cursor_wrappers
+            printf '%s\n' "$merge_output" | report_settings_merge
+            ;;
+        droid) install_droid_hooks ;;
+        amp) install_amp_plugin ;;
+    esac
     exit 0
 fi
 
@@ -1375,112 +1647,17 @@ else
     info "Skipped Codex install (use --codex to force, or install ~/.codex/ first)"
 fi
 
-# 3c. Optional: Cursor adapters. Unlike the wrapper-generated Claude/Codex
-# hooks, these are self-contained adapter files that resolve the repo via
-# AGENT_DO_REPO or ~/.agent-do/install-path and subprocess the canonical
-# Claude hooks — plain copy, no wrapper generation.
+# 3c. Native Cursor and Droid adapters; Amp's native plugin.
 should_install_cursor="no"
-case "$INSTALL_CURSOR" in
-    yes)  should_install_cursor="yes" ;;
-    auto) [ -d "$HOME/.cursor" ] && should_install_cursor="yes" ;;
-esac
-
-if [ "$should_install_cursor" = "yes" ]; then
-    step "Installing Cursor adapters (delegate to canonical Claude hooks)"
-    mkdir -p "$CURSOR_HOOKS_DIR"
-
-    CURSOR_HOOK_FILES=(
-        "agent-do-session-start.py"
-        "agent-do-prompt-router.py"
-        "agent-do-pretooluse-check.py"
-        "cursor_compat.py"
-    )
-
-    cursor_abort() {
-        # Forced --cursor must not soft-skip; auto-detect may.
-        if [ "$INSTALL_CURSOR" = "yes" ]; then
-            err "$1"
-            exit 1
-        fi
-        err "$1"
-        should_install_cursor="no"
-    }
-
-    # Validate the full source set up front — adapters import cursor_compat.py.
-    for name in "${CURSOR_HOOK_FILES[@]}"; do
-        if [ ! -f "$CURSOR_HOOKS_SRC/$name" ]; then
-            cursor_abort "Cursor adapter source missing: $CURSOR_HOOKS_SRC/$name"
-            break
-        fi
-    done
-
-    # Refuse to clobber a same-named file that is not ours (matches uninstall).
-    if [ "$should_install_cursor" = "yes" ]; then
-        for name in "${CURSOR_HOOK_FILES[@]}"; do
-            dst="$CURSOR_HOOKS_DIR/$name"
-            if [ -f "$dst" ] && ! grep -q 'agent-do' "$dst" 2>/dev/null; then
-                cursor_abort "Refusing to overwrite $dst (no agent-do marker; not ours)"
-                break
-            fi
-        done
-    fi
-
-    if [ "$should_install_cursor" = "yes" ]; then
-        # Stage into a same-filesystem temp dir, then mv into place. On any
-        # failure only the stage is removed — a prior complete install stays
-        # intact (unlike rolling back by deleting destination files mid-upgrade).
-        cursor_stage_dir="$CURSOR_HOOKS_DIR/.agent-do-staging.$$"
-        rm -rf "$cursor_stage_dir"
-        mkdir -p "$cursor_stage_dir"
-        cursor_copy_failed="no"
-        for name in "${CURSOR_HOOK_FILES[@]}"; do
-            if ! cp "$CURSOR_HOOKS_SRC/$name" "$cursor_stage_dir/$name" \
-                || ! chmod +x "$cursor_stage_dir/$name"; then
-                err "Cursor adapter install failed: $name"
-                cursor_copy_failed="yes"
-                break
-            fi
-        done
-        if [ "$cursor_copy_failed" = "yes" ]; then
-            rm -rf "$cursor_stage_dir"
-            err "Cursor adapter install aborted (prior adapters left intact)"
-            exit 1
-        fi
-        for name in "${CURSOR_HOOK_FILES[@]}"; do
-            if ! mv -f "$cursor_stage_dir/$name" "$CURSOR_HOOKS_DIR/$name"; then
-                err "Cursor adapter commit failed: $name"
-                rm -rf "$cursor_stage_dir"
-                err "Cursor adapter install aborted mid-commit; re-run ./install.sh --cursor"
-                exit 1
-            fi
-            info "Installed Cursor adapter: $name"
-        done
-        rm -rf "$cursor_stage_dir"
-
-        CURSOR_WRAPPER_SPECS=(
-            "agent-do-touch-ledger.py|hooks/claude/agent-do-touch-ledger.py"
-            "agent-do-design-check.py|hooks/claude/agent-do-design-check.py"
-            "agent-do-design-stop-gate.py|hooks/claude/agent-do-design-stop-gate.py"
-            "agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py"
-            "agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py"
-            "agent-do-hygiene-stop-gate.py|hooks/claude/agent-do-hygiene-stop-gate.py"
-        )
-        for spec in "${CURSOR_WRAPPER_SPECS[@]}"; do
-            IFS='|' read -r wname wrel <<< "$spec"
-            wdst="$CURSOR_HOOKS_DIR/$wname"
-            if [ -f "$wdst" ] && ! grep -q 'agent-do' "$wdst" 2>/dev/null; then
-                cursor_abort "Refusing to overwrite $wdst (no agent-do marker; not ours)"
-                break
-            fi
-            install_py_wrapper "$wrel" "$wdst"
-            info "Installed Cursor wrapper: $wname → $wrel"
-        done
-
-        info "Cursor registration template: $CURSOR_HOOKS_SRC/hooks.json.example"
-        info "Cursor registration is configured in step 9c (--register-hooks applies it)"
-    fi
-else
-    info "Skipped Cursor install (use --cursor to force, or install ~/.cursor/ first)"
+if [ "$INSTALL_CURSOR" = "yes" ] || { [ "$INSTALL_CURSOR" = "auto" ] && { [ -d "$HOME/.cursor" ] || command -v cursor-agent >/dev/null 2>&1 || command -v agent >/dev/null 2>&1; }; }; then
+    install_cursor_hooks
+    should_install_cursor="yes"
+fi
+if [ "$INSTALL_DROID" = "yes" ] || { [ "$INSTALL_DROID" = "auto" ] && [ "$DROID_DETECTED" = "yes" ]; }; then
+    install_droid_hooks
+fi
+if [ "$INSTALL_AMP" = "yes" ] || { [ "$INSTALL_AMP" = "auto" ] && { [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/amp" ] || command -v amp >/dev/null 2>&1; }; }; then
+    install_amp_plugin
 fi
 
 # 3d. Optional: the Antigravity CLI hook (wrapper-based, same upgrade model).
@@ -1731,6 +1908,7 @@ if [ "$should_install_cursor" = "yes" ]; then
     step "Cursor hooks.json configuration"
     if [ "$do_register" = "yes" ] && [ "$PRINT_ONLY" != "yes" ]; then
         merge_output=$(cursor_hooks_merge apply) || exit $?
+        retire_cursor_wrappers
         printf '%s\n' "$merge_output" | report_settings_merge
         cursor_registered="yes"
         info "Cursor hooks registered. Restart Cursor to pick them up."

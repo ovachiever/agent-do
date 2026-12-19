@@ -66,20 +66,15 @@ class InstallSpecCoherence(unittest.TestCase):
         uninstall = INSTALL[INSTALL.index("uninstall() {"):INSTALL.index("# 1. Symlink")]
         self.assertIn('rm "$PYTHON_PIN_PATH"', uninstall)
 
-    def test_cursor_wrappers_exist_and_are_uninstalled(self) -> None:
-        wrappers = array_lines("CURSOR_WRAPPER_SPECS")
-        self.assertIn("agent-do-prose-lint.py|hooks/claude/agent-do-prose-lint.py", wrappers)
-        self.assertIn("agent-do-prose-stop-gate.py|hooks/claude/agent-do-prose-stop-gate.py", wrappers)
-        for line in wrappers:
-            _, rel = line.split("|", 1)
-            self.assertTrue((ROOT / rel).is_file(), f"Cursor wrapper source missing: {rel}")
-        uninstall_match = re.search(
-            r"# Remove Cursor adapters[^\n]*\n\s*local cursor_hooks=\(\n(.*?)\n\s*\)", INSTALL, re.DOTALL
-        )
-        self.assertIsNotNone(uninstall_match, "Cursor uninstall array not found in install.sh")
-        removed = set(re.findall(r'"([^"]+)"', uninstall_match.group(1)))
-        installed_names = {line.split("|", 1)[0] for line in wrappers}
-        self.assertEqual(sorted(installed_names - removed), [], "Cursor wrapper installed but never uninstalled")
+    def test_native_cursor_sources_and_uninstall_are_complete(self) -> None:
+        installed = set(array_lines("CURSOR_HOOK_FILES"))
+        self.assertEqual(len(installed), 6)
+        self.assertNotIn("CURSOR_WRAPPER_SPECS", INSTALL)
+        for name in installed:
+            self.assertTrue((ROOT / "hooks/cursor" / name).is_file())
+        uninstall = re.search(r"local cursor_hooks=\(\n(.*?)\n\s*\)", INSTALL, re.S).group(1)
+        removed = set(re.findall(r'"([^"]+)"', uninstall))
+        self.assertFalse(installed - removed)
 
 
 class CodexHooksMerge(unittest.TestCase):
@@ -238,7 +233,7 @@ class FirstRunParity(unittest.TestCase):
         self.registration = INSTALL[INSTALL.index('# 9. Register the hooks'):]
 
     def run_install(self, *flags: str, expected: int = 0) -> str:
-        args = ["--cursor", "--codex", "--no-antigravity", "--no-opencode", *flags]
+        args = ["--cursor", "--codex", "--no-antigravity", "--no-opencode", "--no-droid", "--no-amp", *flags]
         if "--uninstall" in flags or "--print-only" in flags:
             command = ["bash", str(ROOT / "install.sh"), *args]
         else:
@@ -256,6 +251,28 @@ class FirstRunParity(unittest.TestCase):
 
     def load(self):
         return json.loads(self.target.read_text())
+
+    def test_full_install_detects_native_config_directories(self) -> None:
+        xdg = self.home / "xdg"
+        self.env["XDG_CONFIG_HOME"] = str(xdg)
+        for directory in (self.home / ".cursor", self.home / ".factory", xdg / "amp"):
+            directory.mkdir(parents=True)
+        program = "set -euo pipefail\n" + self.prefix + "\n" + self.setup + "\n" + self.registration
+        result = subprocess.run(["bash", "-c", program, "install-configuration",
+                                 "--register-hooks", "--no-antigravity", "--no-opencode"],
+                                env=self.env, cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.home / ".factory/settings.json").is_file())
+        self.assertTrue((xdg / "amp/plugins/agent-do.ts").is_file())
+        self.assertTrue(self.target.is_file())
+
+    def test_full_install_routes_to_native_installers(self) -> None:
+        self.env["XDG_CONFIG_HOME"] = str(self.home / "xdg")
+        self.run_install("--register-hooks", "--droid", "--amp")
+        self.assertTrue((self.home / ".factory/settings.json").is_file())
+        self.assertTrue((self.home / "xdg/amp/plugins/agent-do.ts").is_file())
+        self.assertTrue((self.home / ".agent-do/hooks/droid/droid_compat.py").is_file())
+        self.assertTrue((self.home / ".cursor/hooks/agent-do-stop-gate.py").is_file())
 
     def test_fresh_registration_snippets_and_wrapper_paths(self) -> None:
         output = self.run_install("--register-hooks")
@@ -427,6 +444,243 @@ class FirstRunParity(unittest.TestCase):
         self.run_install(expected=1)
         self.assertEqual(profile.read_text(), "# keep profile\n")
         self.assertEqual(rc.read_text(), "# >>> agent-do PATH >>>\n# unfinished\n")
+
+
+class NativeInstall(unittest.TestCase):
+    def setUp(self):
+        (ROOT / ".dev").mkdir(exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(prefix="native install ", dir=ROOT / ".dev")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.state = self.root / "agent state"
+        self.xdg = self.root / "xdg config"
+        self.env = {"HOME": str(self.home), "AGENT_DO_HOME": str(self.state),
+                    "XDG_CONFIG_HOME": str(self.xdg), "PATH": os.environ["PATH"],
+                    "PYTHONDONTWRITEBYTECODE": "1"}
+
+    def install(self, runtime, *flags, expected=0):
+        result = subprocess.run(["bash", str(ROOT / "install.sh"), f"--{runtime}-only", *flags],
+                                env=self.env, capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+        return result
+
+    def test_fresh_only_modes_and_idempotence(self):
+        for runtime in ("droid", "cursor", "amp"):
+            self.install(runtime)
+            before = {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                      for p in self.root.rglob("*") if p.is_file()}
+            self.install(runtime)
+            self.assertEqual(before, {p: (p.read_bytes(), p.stat().st_mtime_ns)
+                                      for p in self.root.rglob("*") if p.is_file()})
+            for name in (".claude", ".codex", ".local", ".zprofile"):
+                self.assertFalse((self.home / name).exists())
+            if runtime == "droid":
+                self.assertFalse((self.home / ".cursor").exists())
+                self.assertFalse(self.xdg.exists())
+            elif runtime == "cursor":
+                self.assertFalse(self.xdg.exists())
+        for p in (self.state / "hooks/droid").glob("*.py"):
+            self.assertEqual(p.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.state / "install-path").read_text().strip(), str(ROOT))
+        plugin = self.xdg / "amp/plugins/agent-do.ts"
+        self.assertIn('const STAMPED_ADAPTER = ' + json.dumps(str(self.state / "hooks/amp/agent-do-amp-hook.py")), plugin.read_text())
+
+    def test_preview_writes_no_integration_configuration(self):
+        for runtime in ("droid", "cursor", "amp"):
+            self.install(runtime, "--print-only", "--register-hooks")
+            self.assertEqual(set(self.root.iterdir()), {self.home, self.state})
+            self.assertEqual(list(self.home.iterdir()), [])
+            # The canonical Bash bootstrap always provisions its runtime link,
+            # even in preview mode. No integration configuration may be written.
+            self.assertEqual(list(self.state.iterdir()), [self.state / "runtime"])
+            self.assertTrue((self.state / "runtime/bin/bash").is_symlink())
+
+    def test_droid_upgrade_preserves_settings_holy_and_backup(self):
+        target = self.home / ".factory/settings.json"
+        target.parent.mkdir()
+        holy = {"command": "~/.holy/agent-state-hook.sh --observer", "timeout": 12}
+        old = {"cloudSessionSync": False, "enableCustomDroids": True,
+               "customModels": [{"name": "mine"}], "hooks": {
+                   "Stop": [{"matcher": "", "hooks": [holy, {
+                       "command": "python3 /old/agent-do-stop-gate.py", "timeout": 99}]}],
+                   "Empty": [{"hooks": []}]}}
+        original = json.dumps(old)
+        target.write_text(original)
+        target.chmod(0o600)
+        self.install("droid")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+        data = json.loads(target.read_text())
+        for key in ("cloudSessionSync", "enableCustomDroids", "customModels"):
+            self.assertEqual(data[key], old[key])
+        self.assertEqual(data["hooks"]["Stop"][0]["hooks"][0], holy)
+        commands = [e["command"] for groups in data["hooks"].values() for g in groups for e in g["hooks"]]
+        self.assertFalse(any("/old/" in cmd for cmd in commands))
+        self.assertEqual(len(commands), 7)
+        backups = list(target.parent.glob("settings.json.bak.*"))
+        self.assertEqual([p.read_text() for p in backups], [original])
+        self.install("droid")
+        self.assertEqual(list(target.parent.glob("settings.json.bak.*")), backups)
+
+    def test_cursor_upgrade_and_foreign_preservation(self):
+        hooks = self.home / ".cursor/hooks"
+        hooks.mkdir(parents=True)
+        target = hooks.parent / "hooks.json"
+        holy = {"command": "~/.holy/agent-state-hook.sh --observer"}
+        target.write_text(json.dumps({"version": 1, "hooks": {"stop": [holy, {
+            "command": "python3 ./hooks/agent-do-prose-stop-gate.py"}]}}))
+        stale = hooks / "agent-do-prose-stop-gate.py"
+        stale.write_text("#!/usr/bin/env python3\n# agent-do hook wrapper v2 (managed by install.sh; do not edit).\n")
+        foreign = hooks / "agent-do-design-check.py"
+        foreign.write_text("# user-owned, mentions agent-do but is not its wrapper\n")
+        prior = hooks / "agent-do-session-start.py"
+        prior.write_text('#!/usr/bin/env python3\n"""Cursor sessionStart hook adapter for agent-do."""\n')
+        self.install("cursor")
+        self.assertFalse(stale.exists())
+        self.assertTrue(foreign.exists())
+        self.assertEqual(json.loads(target.read_text())["hooks"]["stop"][0], holy)
+        self.assertEqual(prior.read_bytes(), (ROOT / "hooks/cursor" / prior.name).read_bytes())
+        self.assertFalse(any("prose-stop-gate" in e["command"] for values in
+                             json.loads(target.read_text())["hooks"].values() for e in values))
+
+    def test_foreign_plugin_and_hook_refused(self):
+        plugin = self.xdg / "amp/plugins/agent-do.ts"
+        plugin.parent.mkdir(parents=True)
+        plugin.write_text("// user plugin\n")
+        self.install("amp", expected=1)
+        self.assertEqual(plugin.read_text(), "// user plugin\n")
+        self.assertFalse((self.state / "hooks").exists())
+        self.assertFalse((self.state / "install-path").exists())
+        hook = self.home / ".cursor/hooks/agent-do-stop-gate.py"
+        hook.parent.mkdir(parents=True)
+        hook.write_text("# user hook mentions agent-do\n")
+        self.install("cursor", expected=1)
+        self.assertEqual(hook.read_text(), "# user hook mentions agent-do\n")
+        self.assertFalse((hook.parent / "cursor_compat.py").exists())
+
+    def test_malformed_droid_config_refused(self):
+        target = self.home / ".factory/settings.json"
+        target.parent.mkdir()
+        for raw in ('{broken', '[]', '{"hooks": []}', '{"hooks":{"Stop":false}}',
+                    '{"hooks":{"Stop":[{"hooks":false}]}}'):
+            target.write_text(raw)
+            self.install("droid", expected=3)
+            self.assertEqual(target.read_text(), raw)
+            self.assertFalse(list(target.parent.glob("*.bak.*")))
+
+    def test_installed_copies_execute_and_resolve(self):
+        for runtime in ("droid", "cursor", "amp"):
+            self.install(runtime)
+        # Contract is a read-only adapter event, with no desktop app launch.
+        adapter = self.state / "hooks/amp/agent-do-amp-hook.py"
+        result = subprocess.run([str(adapter), "Contract"], input="{}", text=True,
+                                capture_output=True, env=self.env, check=True)
+        self.assertEqual(json.loads(result.stdout)["contract"], "agent-do-amp/1")
+        for path in (self.state / "hooks/droid/droid_compat.py",
+                     self.home / ".cursor/hooks/cursor_compat.py"):
+            script = "import runpy; print(runpy.run_path(" + repr(str(path)) + ")[\"resolve_repo\"]())"
+            for default in (False, True):
+                env = dict(self.env)
+                if default:
+                    env.pop("AGENT_DO_HOME")
+                    crumb = self.home / ".agent-do/install-path"
+                    crumb.parent.mkdir(exist_ok=True)
+                    crumb.write_text(str(ROOT))
+                result = subprocess.run([sys.executable, "-c", script], env=env, text=True,
+                                        capture_output=True, check=True)
+                self.assertEqual(result.stdout.strip(), str(ROOT))
+
+    def test_uninstall_preserves_foreign_runtime_content(self):
+        for runtime in ("droid", "cursor", "amp"):
+            self.install(runtime)
+        config = self.home / ".factory/settings.json"
+        data = json.loads(config.read_text())
+        foreign = {"hooks": [{"command": "~/.holy/agent-state-hook.sh"}]}
+        data["hooks"]["Stop"].append(foreign)
+        config.write_text(json.dumps(data))
+        personal = self.state / "hooks/droid/personal.py"
+        personal.write_text("# personal hook\n")
+        result = subprocess.run(["bash", str(ROOT / "install.sh"), "--uninstall"],
+                                env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(config.read_text()), {"hooks": {"Stop": [foreign]}})
+        self.assertTrue(personal.exists())
+        self.assertFalse((self.xdg / "amp/plugins/agent-do.ts").exists())
+        self.assertFalse((self.state / "hooks/amp/agent-do-amp-hook.py").exists())
+        self.assertFalse((self.home / ".cursor/hooks/agent-do-stop-gate.py").exists())
+
+    def test_invalid_cursor_config_retains_legacy_wrappers(self):
+        target = self.home / ".cursor/hooks.json"
+        target.parent.mkdir()
+        target.write_text("{broken")
+        wrapper = target.parent / "hooks/agent-do-prose-stop-gate.py"
+        wrapper.parent.mkdir()
+        wrapper.write_text("#!/usr/bin/env python3\n# agent-do hook wrapper v2\n")
+        self.install("cursor", expected=3)
+        self.assertTrue(wrapper.exists())
+        self.assertEqual(target.read_text(), "{broken")
+
+    def test_conflicting_breadcrumb_refused(self):
+        self.state.mkdir()
+        (self.state / "install-path").write_text("/another/checkout\n")
+        for runtime in ("droid", "cursor", "amp"):
+            self.install(runtime, expected=1)
+        self.assertEqual((self.state / "install-path").read_text(), "/another/checkout\n")
+        self.assertFalse((self.state / "hooks").exists())
+
+
+class RuntimeParity(unittest.TestCase):
+    def test_nested_native_runtime_cannot_claim_parent_pane(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location("install_hook_runner", ROOT / "lib/hook_runner.py")
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        for native in ("amp", "droid", "cursor-agent", "agent"):
+            chain = [{"pid": 100 - i, "ppid": 99 - i, "tty": "ttys001", "lstart": "x", "name": name}
+                     for i, name in enumerate(("python3", "opencode", native, "zsh"))]
+            facts = {"pane_id": "%1", "pane_tty": "/dev/ttys001", "pane_pid": "97", "pid": "7"}
+            with tempfile.NamedTemporaryFile(dir=ROOT / ".dev") as socket, \
+                 patch.object(runner, "ancestry", return_value=chain), \
+                 patch.object(runner, "tmux_facts", return_value=facts):
+                pane, reason = runner.verify_pane({"TMUX": f"{socket.name},7,0", "TMUX_PANE": "%1"}, 100, "opencode")
+            self.assertIsNone(pane)
+            self.assertIn("beneath " + native, reason)
+
+    def test_registry_executables(self):
+        import runpy
+        runner = runpy.run_path(str(ROOT / "lib/hook_runner.py"))
+        registry = json.loads((ROOT / "lib/runtimes.json").read_text())
+        self.assertEqual(runner["AGENT_RUNTIMES"], {name for row in registry["runtimes"].values()
+                                                  for name in row["executables"]})
+
+    def test_pulse_attribution_and_pins(self):
+        import io
+        import runpy
+        from unittest.mock import patch
+        identity = runpy.run_path(str(ROOT / "lib/hook_identity.py"))
+        for runtime, marker in (("amp", "AMP_THREAD_ID"), ("amp", "AMP_CURRENT_THREAD_ID"),
+                                ("droid", "DROID_SESSION_ID"), ("droid", "FACTORY_SESSION_ID"),
+                                ("cursor", "CURSOR_SESSION_ID"), ("opencode", "OPENCODE_SESSION_ID")):
+            for pinned in (False, True):
+                env = {marker: "native-session", "AGENT_DO_COORD_PID": "123",
+                       "AGENT_DO_HOOK_RUNTIME": runtime, "AGENT_DO_COORD_SESSION": "pinned-lane"}
+                if pinned:
+                    env.update(MANNA_SESSION_ID="pinned-lane", MANNA_SESSION_TOKEN="x" * 40)
+                output = io.StringIO()
+                with patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", ["identity", "--pulse"]), \
+                     patch.object(sys, "stdin", io.StringIO('{"session_id":"native-session"}')), \
+                     patch.object(sys, "stdout", output), \
+                     patch("runpy.run_path", return_value={"find_runtime_anchor": lambda: (None, None, "codex", None)}):
+                    identity["main"]()
+                exports = output.getvalue()
+                self.assertIn(f"export AGENT_DO_COORD_RUNTIME={runtime}\n", exports)
+                self.assertIn("export AGENT_DO_COORD_PID=''", exports)
+                self.assertNotIn("MANNA_SESSION_TOKEN", exports)
+                if runtime != "opencode":
+                    expected = "pinned-lane" if pinned else "native-session"
+                    self.assertIn(f"export AGENT_DO_COORD_SESSION={expected}", exports)
 
 
 if __name__ == "__main__":
