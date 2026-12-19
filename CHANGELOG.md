@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Factory Droid (`droid`), Cursor CLI (`cursor-agent`), and Sourcegraph Amp (`amp`) now have first-class runtime, dispatch, and lifecycle hook parity across Manna, Coord, and turn-end quality gates (`mn-ff469d`):
+  - Declarative runtime registry (`lib/runtimes.json`, `agent-do-runtimes/1`) and expanded `lib/launch-identity.json` (`launch-identity/2`) now unify identity resolution, launch environment clearing (`DROID_SESSION_ID`, `FACTORY_SESSION_ID`, `CURSOR_SESSION_ID`, `AMP_THREAD_ID`, and `AMP_CURRENT_THREAD_ID`), and `manna dispatch --runtime droid|cursor|amp` across Rust `manna-core`, `tools/agent-coord`, and Python helpers.
+  - Native lifecycle and quality-gate integrations now ship under `hooks/droid/` (`~/.agent-do/hooks/droid/` + `~/.factory/settings.json`, preserving Factory Droid's Claude-importer metadata), `hooks/cursor/` (`~/.cursor/hooks/` + `~/.cursor/hooks.json`, binding `CURSOR_SESSION_ID` natively on `sessionStart`), and `hooks/amp/` (`~/.config/amp/plugins/agent-do.ts` `@ampcode/plugin` + `agent-do-amp-hook.py`), with `--droid-only`, `--cursor-only`, and `--amp-only` support in `install.sh`.
+
 ## v2 (2026-12-15)
 
 - `deai` now has 352 rules. Findings show 3-sentence context windows and request whole-sentence rewrites. `--pool` measures rates across files within each register. Stop enables pooling for multi-document turns and reports cuts needed across the pool. Re-check commands retain every input file, including clean chapters.

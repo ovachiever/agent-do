@@ -8,14 +8,14 @@
     ·
     <a href="#all-105-bundled-tools-by-domain">105 Tools</a>
     ·
-    <a href="#native-hooks-across-five-agent-runtimes">5 Runtimes</a>
+    <a href="#native-hooks-across-seven-agent-runtimes">7 Runtimes</a>
   </p>
   <p>
     <kbd><strong>Companion App:</strong> <a href="#companion-macos-workspace-holy-ghostty"><strong>Holy Ghostty</strong></a> &nbsp;·&nbsp; Steer 50+ AI coding sessions from one native macOS window</kbd>
   </p>
 </div>
 
-`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Cursor**, **Antigravity CLI**, or **OpenCode 2.x** as usual; native hooks route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **105 production tools** (`981` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design, anti-slop prose, and repository hygiene gates.
+`agent-do` is a standard library built for coding agents, turning individual AI coding sessions into a deterministic engineering system with almost nothing for a human to learn or manage. You keep working inside **Claude Code**, **Codex**, **Antigravity CLI**, **Cursor CLI**, **Factory Droid**, **Sourcegraph Amp**, or **OpenCode 2.x** as usual; native hooks and plugins route your agents to the right tool automatically so every session handles browsers, databases, cloud APIs, and parallel work orders the exact same way every time. One install gives every agent **105 production tools** (`981` commands), OS-keychain secret injection, kernel-verified file coordination, and closed-loop frontend design, anti-slop prose, and repository hygiene gates.
 
 ---
 
@@ -141,7 +141,7 @@ agent-do hygiene guard install
 - **3-sentence rewrite windows & `--pool` manuscript budgets (`deai`):** Every finding includes an exact location anchor plus a 3-sentence context window instructing the agent to rebuild whole sentences cleanly rather than patching single words in place. Passing `--pool` (enabled automatically at `Stop` whenever a turn touches two or more prose documents) pools word denominators and rate counts across all chapters in a register while reporting exact `file:line` locations.
 - **Zero-pip PDF & Office extraction (`deai`):** Reads `.md`, `.txt`, `.rst`, `.html`, `.docx`, `.pptx`, `.odt`, and `.rtf` with the Python standard library and `.pdf` via `pdftotext`, identifying exact pages, slides, or paragraphs. Attributed `deai-quote` blocks are masked, and reasoned `deai-allow` / `deai-allow-doc` waivers remain visible in every output receipt.
 - **Deterministic repository hygiene (`hygiene`):** Zero-dependency checks (`init`, `lint`, `audit`, `guard`) across five objective categories: credential/machine-path/public-identity `leakage` (`private` vs. `public` posture aware), scratch and root-clutter `sprawl` (`.dev/` stays open as the local scratch sandbox), unsafe inline shell-to-code interpolation and stub `code_slop`, broken relative Markdown `doc_rot` (triggered automatically when files are moved or deleted), and unpushed commit `history`.
-- **5-runtime `Stop` gates & enforcing Git guards:** Session-isolated turn ledgers (`lib/prose_turn_ledger.py` and `lib/hygiene_turn_ledger.py`) check only files attributed to the active session so concurrent workers never block each other, while `bootstrap` and `SessionStart` install chain-safe Git `pre-commit` and `pre-push` guards.
+- **7-runtime `Stop` gates & enforcing Git guards:** Session-isolated turn ledgers (`lib/prose_turn_ledger.py` and `lib/hygiene_turn_ledger.py`) check only files attributed to the active session so concurrent workers never block each other, while `bootstrap` and `SessionStart` install chain-safe Git `pre-commit` and `pre-push` guards.
 
 ---
 
@@ -186,10 +186,10 @@ Every tool in `registry.yaml` declares a machine-checked `contracts:` block mapp
     <td valign="top">
       <p>Once you run twenty to sixty AI sessions across repositories and machines, the bottleneck stops being model speed and becomes human attention. <strong><a href="https://github.com/ovachiever/holy-ghostty">Holy Ghostty</a></strong> is a native macOS terminal workspace built on <a href="https://github.com/ghostty-org/ghostty">Ghostty</a> and wired directly into <code>agent-do</code> so you can steer an entire fleet from one window:</p>
       <ol>
-        <li><strong>Zero tab explosion, even with cross-lab worker swarms:</strong> Run Claude Code, Codex, Antigravity, OpenCode, or plain shells across local and SSH hosts in one sidebar. When a Lead dispatches workers (even across other labs and repos), they group automatically inside a collapsible drawer (<code>&gt; 2</code>, <code>&gt; 7</code>) under that Lead.</li>
+        <li><strong>Zero tab explosion, even with cross-lab worker swarms:</strong> Run Claude Code, Codex, Antigravity, Cursor CLI, Factory Droid, Sourcegraph Amp, OpenCode, or plain shells across local and SSH hosts in one sidebar. When a Lead dispatches workers (even across other labs and repos), they group automatically inside a collapsible drawer (<code>&gt; 2</code>, <code>&gt; 7</code>) under that Lead.</li>
         <li><strong>Instant clarity on what needs you next:</strong> Live lifecycle rings separate agents that are mid-turn from sessions with unread completions, sleeping background lanes (<code>z</code>), and threads blocked on your input, paired with a right-hand <code>YOUR MOVE</code> GitHub PR dock (<code>Command-I</code>) so you never hunt across windows for your next action.</li>
         <li><strong>Clickable <code>mn-xxxxxx</code> IDs &amp; one-click <code>Claim &amp; build</code> in the terminal:</strong> <code>Command-click</code> any Manna ticket ID in terminal output to jump straight into its board card (<code>Command-B</code>), view its AI summary and <code>coord</code> activity, and launch a worker pre-wired to its sealed handoff.</li>
-        <li><strong>Multi-Mac conversation memory, Reboot Restore, and live quota bars:</strong> Search thousands of indexed sessions and subagent trees across seven coding tools and every connected Mac (<code>Command-L</code>, press <code>r</code> to resume), recover your entire session roster after a reboot (<code>Restore</code>), and watch live Claude / Codex / Gemini usage headroom plus shared-worktree warnings along the bottom strip.</li>
+        <li><strong>Multi-Mac conversation memory, Reboot Restore, and live quota bars:</strong> Search thousands of indexed sessions and subagent trees across eight coding tools and every connected Mac (<code>Command-L</code>, press <code>r</code> to resume), recover your entire session roster after a reboot (<code>Restore</code>), and watch live Claude / Codex / Gemini usage headroom plus shared-worktree warnings along the bottom strip.</li>
       </ol>
       <p><strong><a href="https://github.com/ovachiever/holy-ghostty">Explore Holy Ghostty on GitHub &rarr;</a></strong></p>
     </td>
@@ -218,16 +218,18 @@ Full auto-generated command and safety reference: **[docs/TOOLS.md](docs/TOOLS.m
 
 ---
 
-## Native Hooks Across Five Agent Runtimes
+## Native Hooks Across Seven Agent Runtimes
 
-`./install.sh --register-hooks` wires `agent-do` into all five supported coding runtimes so board context, tool routing, sensor tripwires, and quality `Stop` gates fire automatically without prompt reminders:
+`./install.sh --register-hooks` wires `agent-do` into all seven supported coding runtimes so board context, tool routing, sensor tripwires, and quality `Stop` gates fire automatically without prompt reminders:
 
 | Runtime | Installed Hook Surface | Lifecycle Coverage |
 | :--- | :--- | :--- |
 | **Claude Code** | `17` hook scripts across `29` registrations in `~/.claude/settings.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Notification`, `Stop`, `StopFailure`, `SessionEnd` |
 | **Codex** | `13` hook wrappers in `~/.codex/hooks/` + `~/.codex/hooks.json` | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse` (quality ledgers), `Stop` (doorbell + quality gates + pulse) |
-| **Cursor** | `14` active hook registrations (`10` files in `~/.cursor/hooks/`) | `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, `stop` (design/prose/hygiene gates) |
 | **Antigravity CLI (`agy`)** | `1` kernel-bound adapter (`~/.gemini/config/hooks.json`) | `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop` (preserves root conversation identity across subagents) |
+| **Cursor CLI (`cursor-agent`)** | `6` native adapters across `7` registrations (`~/.cursor/hooks/` + `~/.cursor/hooks.json`) | `sessionStart`, `beforeSubmitPrompt`, `beforeShellExecution`, `beforeMCPExecution`, `afterFileEdit`, `afterShellExecution`, `stop` |
+| **Factory Droid (`droid`)** | `6` native adapters (`~/.agent-do/hooks/droid/` + `~/.factory/settings.json`) | `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `Stop`, `SessionEnd` |
+| **Sourcegraph Amp (`amp`)** | TypeScript `@ampcode/plugin` (`~/.config/amp/plugins/agent-do.ts`) + `agent-do-amp-hook.py` | `session.start`, `agent.start`, `tool.call`, `tool.result`, `agent.end` (doorbell + design/prose/hygiene `Stop` gates) |
 | **OpenCode 2.x** | TypeScript plugin (`plugins/agent-do.ts`) + `agent-do-opencode-hook.py` | Session/coord binding, shell env sanitization, `chat.message`, `PreToolUse`, quality tool ledgers, `Stop` gates, retirement |
 
 All three turn-end quality gates (`design`, `deai`, and `hygiene`) run against `fcntl.flock`-synchronized, session-attributed turn ledgers (`lib/touch_ledger.py`, `lib/prose_turn_ledger.py`, and `lib/hygiene_turn_ledger.py`): each agent is held responsible only for files it modified during its own turn (automatically re-checking documentation links when canonical docs or referenced files move), and bounded retry caps release cleanly if a count stagnates so parallel workers never deadlock. `bootstrap` and `SessionStart` also install idempotent Git `pre-commit` and `pre-push` guards that chain any existing repository hooks.
@@ -262,10 +264,12 @@ Any shell-capable agent or CI runner can also call `agent-do` directly with zero
 ./install.sh --yes --register-hooks    # Non-interactive full build + hook registration
 ./install.sh --print-only              # Build and install wrappers without editing hook config files
 ./install.sh --codex / --no-codex      # Force or skip Codex hooks
-./install.sh --cursor / --no-cursor    # Force or skip Cursor hooks
+./install.sh --cursor / --no-cursor    # Force or skip Cursor CLI hooks (or --cursor-only)
+./install.sh --droid / --no-droid      # Force or skip Factory Droid hooks (or --droid-only)
+./install.sh --amp / --no-amp          # Force or skip the Sourcegraph Amp plugin (or --amp-only)
 ./install.sh --antigravity-only        # Install/register only the Antigravity CLI hook
 ./install.sh --opencode-only           # Install/register only the OpenCode 2.x plugin and adapter
-./install.sh --uninstall               # Cleanly remove symlink, wrappers, and owned hook entries
+./install.sh --uninstall               # Cleanly remove symlink, wrappers, plugins, and owned hook entries
 ```
 
 ### Running the Test Suite
@@ -284,7 +288,7 @@ bash tools/agent-context/test/integration.sh   # Context FTS5 integration tests
 
 - **[ARCHITECTURE.md](ARCHITECTURE.md)**: Dispatcher routing flow, contract/bounds enforcement math, Manna state machine, and runtime adapters
 - **[docs/TOOLS.md](docs/TOOLS.md)**: Auto-generated catalog of all 105 tools, command verbs, and safety classifications
-- **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: Hook wiring, coordination doorbell protocol, and turn-end `Stop` gates across all five runtimes
+- **[docs/INTEGRATION.md](docs/INTEGRATION.md)**: Hook wiring, coordination doorbell protocol, and turn-end `Stop` gates across all seven runtimes
 - **[docs/LAUNCH-IDENTITY.md](docs/LAUNCH-IDENTITY.md)**: Host-anchored session identity and launcher environment-clearing contract
 - **[docs/ZPC-V2.md](docs/ZPC-V2.md)**: Sensor-tripwire memory design and offline curation workflow
 - **[CONTRIBUTING.md](CONTRIBUTING.md)**: Taxonomy gate, contract/bounds checklist, and parallel lane conventions
