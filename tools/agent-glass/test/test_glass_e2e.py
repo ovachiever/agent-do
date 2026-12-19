@@ -10,12 +10,15 @@ import io
 import json
 import os
 from pathlib import Path
+import select
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+from urllib.request import urlopen
 
 TEST_DIR = Path(__file__).resolve().parent
 TOOL = TEST_DIR.parent
@@ -126,6 +129,358 @@ class GlassCLI(unittest.TestCase):
             self.assertEqual(len(server.workbook()["transactions"]), 1)
         self.cli("undo", path)
 
+    def open_pdf(self, path, *flags, events=(), ok=True):
+        """Exercise CLI + session against real files, with only the window mocked."""
+        process = MagicMock()
+        process.stdout = [json.dumps(event) for event in events]
+        popen = subprocess.Popen
+        binary = str(pdf.ensure_pdf_glass_binary())
+        window = MagicMock()
+        window.__enter__.return_value = process
+
+        def launch_boundary(command, *args, **kwargs):
+            if command[:2] == [binary, "--ui"]:
+                return window
+            return popen(command, *args, **kwargs)
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch(
+                "glass_session.subprocess.Popen", side_effect=launch_boundary
+            ) as launch,
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = glass.main(["open", str(path), *flags])
+        self.assertEqual(code == 0, ok, err.getvalue())
+        if not ok:
+            self.assertFalse(
+                any(c.args[0][:2] == [binary, "--ui"] for c in launch.call_args_list)
+            )
+        return [json.loads(c.args[0]) for c in process.stdin.write.call_args_list]
+
+    def pdf_edit(self, path, page=1, **kwargs):
+        return self.cli(
+            "apply",
+            path,
+            "Highlight the heading",
+            response={
+                "summary": "Highlight heading",
+                "edits": [
+                    {
+                        "type": "add_highlight",
+                        "page": page,
+                        "x": 35,
+                        "y": 35,
+                        "width": 300,
+                        "height": 35,
+                    }
+                ],
+            },
+            **kwargs,
+        )["transaction"]
+
+    def open_workbook(self, path, *flags):
+        """Start the real loopback CLI server, read its state, then interrupt it."""
+        with subprocess.Popen(
+            [sys.executable, str(TOOL / "glass.py"), "open", str(path), *flags],
+            cwd=self.root,
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as process:
+            try:
+                self.assertTrue(
+                    select.select([process.stdout], [], [], 15)[0],
+                    "Server did not start",
+                )
+                line = process.stdout.readline()
+                self.assertTrue(line, "Server exited before reporting its URL")
+                url = json.loads(line)["url"]
+                with urlopen(url + "/api/workbook", timeout=10) as response:
+                    result = json.load(response)
+            finally:
+                process.send_signal(signal.SIGINT)
+                _, err = process.communicate(timeout=15)
+            self.assertEqual(process.returncode, 0, err)
+            return result
+
+    def test_workbook_open_resume_fresh_reset_and_named_session(self):
+        path = workbook_fixture(self.root / "open.xlsx")
+        self.cli("ask", path, "Default?", response=ANSWER)
+        named = ["--session", "forecast"]
+        self.cli("ask", path, "Named?", *named, response=ANSWER)
+        self.cli(
+            "apply",
+            path,
+            "Update price",
+            *named,
+            response={
+                "summary": "Update price",
+                "edits": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "value": 200,
+                    }
+                ],
+            },
+        )
+        edited = path.read_bytes()
+        state = self.open_workbook(path, *named)
+        self.assertEqual(len(state["threads"]), 1)
+        self.assertEqual(len(state["transactions"]), 1)
+        state = self.open_workbook(path, *named, "--fresh")
+        self.assertEqual(state["threads"], [])
+        self.assertEqual(len(state["transactions"]), 1)
+        self.assertEqual(path.read_bytes(), edited)
+        state = self.open_workbook(path, *named, "--reset")
+        self.assertEqual(state["threads"], [])
+        self.assertEqual(state["transactions"], [])
+        self.assertEqual(
+            excel.load_workbook_model(path).sheets["Assumptions"].cells["B4"].value, 100
+        )
+        self.assertEqual(len(self.cli("inspect", path)["threads"]), 1)
+
+    def test_pdf_default_resume_fresh_and_reset(self):
+        path = self.root / "lifecycle.pdf"
+        pdf_fixture(path, [["Baseline"]])
+        baseline = path.read_bytes()
+        self.cli("ask", path, "Why?", response=ANSWER)
+        tx = self.pdf_edit(path)
+        edited = path.read_bytes()
+        self.assertNotEqual(edited, baseline)
+        messages = self.open_pdf(path, events=[{"type": "ready"}])
+        self.assertEqual(len(messages[0]["items"]), 1)
+        self.assertEqual(messages[1]["items"][0]["id"], tx["tx_id"])
+        self.assertEqual(path.read_bytes(), edited)
+        messages = self.open_pdf(path, "--fresh", events=[{"type": "ready"}])
+        self.assertEqual(messages[0]["items"], [])
+        self.assertEqual(len(messages[1]["items"]), 1)
+        self.assertEqual(path.read_bytes(), edited)
+        self.cli("ask", path, "Again?", response=ANSWER)
+        messages = self.open_pdf(path, "--reset", events=[{"type": "ready"}])
+        self.assertEqual([m["items"] for m in messages], [[], []])
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
+
+    def test_cli_bulk_undo_clear_threads_and_lock_baseline(self):
+        path = self.root / "bulk.pdf"
+        pdf_fixture(path, [["First"], ["Second"]])
+        baseline = path.read_bytes()
+        first = self.pdf_edit(path)
+        second = self.pdf_edit(path, 2)
+        self.cli("ask", path, "Why?", response=ANSWER)
+        result = self.cli("undo", path, "--all", "--clear-threads")
+        self.assertEqual(result["reverted_count"], 2)
+        self.assertEqual(
+            [t["tx_id"] for t in result["reverted"]], [second["tx_id"], first["tx_id"]]
+        )
+        self.assertEqual(result["cleared_threads"], 1)
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertTrue(all(t["status"] == "undone" for t in result["transactions"]))
+        self.pdf_edit(path)
+        edited = path.read_bytes()
+        self.cli("ask", path, "Keep?", response=ANSWER)
+        result = self.cli("undo", path, "--lock-baseline")
+        self.assertEqual(result["cleared_transactions"], 3)
+        self.assertEqual(len(result["threads"]), 1)
+        self.assertEqual(result["transactions"], [])
+        result = self.cli("undo", path, "--clear-threads")
+        self.assertEqual(result["cleared_threads"], 1)
+        self.assertEqual(path.read_bytes(), edited)
+        self.cli("undo", path, ok=False)
+        self.assertEqual(self.cli("undo", path, "--all")["reverted_count"], 0)
+
+    def test_named_sessions_isolate_pdf_and_excel_history(self):
+        pdf_path = self.root / "named.pdf"
+        pdf_fixture(pdf_path, [["Named PDF"]])
+        workbook = workbook_fixture(self.root / "named.xlsx")
+        for path in (pdf_path, workbook):
+            with self.subTest(path=path):
+                default = self.cli("ask", path, "Default?", response=ANSWER)["thread"][
+                    "thread_id"
+                ]
+                named = self.cli(
+                    "ask", path, "Named?", "--session", "forecast", response=ANSWER
+                )["thread"]["thread_id"]
+                self.assertEqual(
+                    [t["thread_id"] for t in self.cli("inspect", path)["threads"]],
+                    [default],
+                )
+                self.assertEqual(
+                    [
+                        t["thread_id"]
+                        for t in self.cli("inspect", path, "--session", "forecast")[
+                            "threads"
+                        ]
+                    ],
+                    [named],
+                )
+                plan = (
+                    {
+                        "summary": "Highlight",
+                        "edits": [
+                            {
+                                "type": "add_highlight",
+                                "page": 1,
+                                "x": 35,
+                                "y": 35,
+                                "width": 200,
+                                "height": 30,
+                            }
+                        ],
+                    }
+                    if path == pdf_path
+                    else {
+                        "summary": "Update",
+                        "edits": [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": "B4",
+                                "value": 200,
+                            }
+                        ],
+                    }
+                )
+                self.cli("apply", path, "Edit", "--session", "forecast", response=plan)
+                if path == pdf_path:
+                    messages = self.open_pdf(
+                        path, "--session", "forecast", events=[{"type": "ready"}]
+                    )
+                    self.assertEqual(messages[0]["items"][0]["id"], named)
+                    self.assertEqual(len(messages[1]["items"]), 1)
+                self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
+                result = self.cli(
+                    "undo", path, "--all", "--clear-threads", "--session", "forecast"
+                )
+                self.assertEqual(result["reverted_count"], 1)
+                self.assertEqual(result["threads"], [])
+                self.assertEqual(
+                    self.cli("inspect", path)["threads"][0]["thread_id"], default
+                )
+
+    def test_pdf_sidebar_lifecycle_events(self):
+        path = self.root / "sidebar.pdf"
+        pdf_fixture(path, [["Baseline"]])
+        baseline = path.read_bytes()
+        first = self.cli("ask", path, "First?", response=ANSWER)["thread"]["thread_id"]
+        self.cli("ask", path, "Second?", response=ANSWER)
+        self.pdf_edit(path)
+        messages = self.open_pdf(
+            path,
+            events=[
+                {"type": "dismiss_thread", "thread_id": first},
+                {"type": "clear_threads"},
+            ],
+        )
+        thread_messages = [m for m in messages if m["type"] == "threads"]
+        self.assertEqual([len(m["items"]) for m in thread_messages], [1, 0])
+        self.assertFalse(any(m["type"] == "reload_pdf" for m in messages))
+        messages = self.open_pdf(path, events=[{"type": "revert_all"}])
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertEqual(
+            [m["preserve_scroll"] for m in messages if m["type"] == "reload_pdf"],
+            [True],
+        )
+        self.pdf_edit(path)
+        edited = path.read_bytes()
+        self.open_pdf(path, events=[{"type": "lock_baseline"}])
+        self.assertEqual(path.read_bytes(), edited)
+        self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
+        self.pdf_edit(path)
+        self.cli("ask", path, "Start over?", response=ANSWER)
+        messages = self.open_pdf(path, events=[{"type": "start_over"}])
+        self.assertEqual(path.read_bytes(), edited)
+        self.assertTrue(any(m["type"] == "reload_pdf" for m in messages))
+        self.assertEqual(self.cli("undo", path, "--list")["threads"], [])
+        self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
+
+    def test_passive_and_failed_reset_preserve_files_and_history(self):
+        path = self.root / "refusal.pdf"
+        pdf_fixture(path, [["Baseline"]])
+        self.cli("ask", path, "Why?", response=ANSWER)
+        self.pdf_edit(path)
+        before = path.read_bytes()
+        history = self.cli("undo", path, "--list")
+        messages = self.open_pdf(
+            path,
+            "--passive",
+            events=[{"type": k} for k in ("revert_all", "start_over", "lock_baseline")],
+        )
+        self.assertEqual([m["type"] for m in messages], ["status"] * 3)
+        self.assertTrue(all("Passive" in m["text"] for m in messages))
+        self.open_pdf(path, "--passive", "--reset", ok=False)
+        self.assertEqual(self.cli("undo", path, "--list"), history)
+        self.assertEqual(path.read_bytes(), before)
+        path.write_bytes(before + b"\n% external change\n")
+        changed = path.read_bytes()
+        self.open_pdf(path, "--reset", ok=False)
+        self.assertEqual(self.cli("undo", path, "--list"), history)
+        self.assertEqual(path.read_bytes(), changed)
+        self.open_pdf(path, "--passive", events=[{"type": "clear_threads"}])
+        self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(self.cli("undo", path, "--list")["threads"], [])
+
+    def test_lifecycle_flag_conflicts_and_canvas_forwarding(self):
+        import glass_web_app
+
+        for flags in (
+            ["open", "file.pdf", "--fresh", "--reset"],
+            ["undo", "file.pdf", "--all", "--lock-baseline"],
+            ["undo", "file.pdf", "tx", "--all"],
+            ["undo", "file.pdf", "tx", "--lock-baseline"],
+            ["undo", "file.pdf", "--list", "--clear-threads"],
+            ["undo", "tx", "--app", "FixtureApp", "--lock-baseline"],
+        ):
+            with self.subTest(flags=flags), redirect_stderr(io.StringIO()):
+                self.assertEqual(glass.main(flags), 2)
+        for target in (
+            ["http://localhost:3000"],
+            ["--app", "FixtureApp"],
+            ["--ios", "--metro"],
+        ):
+            for flag in ("--fresh", "--reset"):
+                with patch.object(glass_web_app, "run_canvas", return_value=0) as run:
+                    self.assertEqual(
+                        glass.main(["open", *target, flag, "--session", "named"]), 0
+                    )
+                    args = run.call_args.args[0]
+                    self.assertTrue(getattr(args, flag[2:]))
+                    self.assertEqual(args.session, "named")
+
+    def test_source_backed_pdf_reset_restores_original_bytes(self):
+        path = self.root / "source-reset.pdf"
+        pdf_fixture(path, [["Revenue is 100 dollars."]])
+        source = self.root / "source-reset.md"
+        source.write_text("# Revenue\n\nRevenue is 100 dollars.\n")
+        path.with_suffix(".glass-sources.json").write_text(
+            json.dumps({"sources": [{"path": source.name, "pages": [1]}]})
+        )
+        baseline, source_baseline = path.read_bytes(), source.read_bytes()
+        self.cli(
+            "apply",
+            path,
+            "Update revenue",
+            response={
+                "summary": "Updated revenue",
+                "edits": [
+                    {
+                        "path": str(source),
+                        "search": "100 dollars",
+                        "replacement": "120 dollars",
+                    }
+                ],
+            },
+        )
+        self.cli("ask", path, "Why?", response=ANSWER)
+        self.open_pdf(path, "--reset")
+        self.assertEqual(path.read_bytes(), baseline)
+        self.assertEqual(source.read_bytes(), source_baseline)
+
     def test_pdf_binder_cli_reflow_and_out_of_order_rebuild(self):
         path = self.root / "binder.pdf"
         pages = [
@@ -186,6 +541,20 @@ class GlassCLI(unittest.TestCase):
         self.assertIn("100 dollars", text)
         self.assertIn("fourteen analysts", text)
         self.assertNotIn("120 dollars", text)
+        # A restarted session must rebuild from sources after selective undo.
+        before_history = self.cli("undo", path, "--list")
+        edited_source = sources[1].read_bytes()
+        rebuilt_pdf = path.read_bytes()
+        sources[1].write_text("External conflicting source replacement")
+        self.cli("undo", path, "--all", "--clear-threads", ok=False)
+        self.assertEqual(self.cli("undo", path, "--list"), before_history)
+        self.assertEqual(path.read_bytes(), rebuilt_pdf)
+        sources[1].write_bytes(edited_source)
+        self.open_pdf(path, "--reset")
+        text = "\n".join(p.text for p in pdf.index_pdf_document(path).pages)
+        self.assertIn("100 dollars", text)
+        self.assertIn("twelve analysts", text)
+        self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
 
     def test_orphan_pdf_fit_mode_survives_cli_apply_and_undo(self):
         path = self.root / "orphan.pdf"
@@ -288,7 +657,7 @@ class GlassCLI(unittest.TestCase):
             *common,
             response=edit("Cash", "Reserves"),
         )
-        self.cli("undo", url, first["tx_id"])
+        self.cli("undo", url, first["tx_id"], "--session", name)
         self.assertIn("Budget", source.read_text())
         self.assertIn("Reserves", source.read_text())
         plan = edit("Budget", "Plan")
@@ -297,7 +666,7 @@ class GlassCLI(unittest.TestCase):
             "transaction"
         ]
         self.assertTrue((self.root / "notes.css").is_file())
-        self.cli("undo", url, created["tx_id"])
+        self.cli("undo", url, created["tx_id"], "--session", name)
         self.assertFalse((self.root / "notes.css").exists())
         self.assertIn("Budget", source.read_text())
 

@@ -117,7 +117,12 @@ agent-do glass ask binder.pdf "Do these figures support the conclusion?" --selec
 agent-do glass apply binder.pdf --from-thread THREAD_ID --source report.md
 agent-do glass ask model.xlsx "What drives burn?" --select "Burn!F19"
 agent-do glass undo model.xlsx --list
+agent-do glass open binder.pdf --fresh
+agent-do glass open model.xlsx --session forecast
+agent-do glass undo model.xlsx --all --clear-threads
 ```
+
+Glass resumes saved threads and changes by default. All five verbs accept `--session NAME` for separate history. `open --fresh` clears threads while keeping edits; `open --reset` reverts edits and clears threads and undo history (refused with `--passive`). `undo --lock-baseline` keeps the current files and clears undo history. PDF sidebar controls also dismiss individual threads, clear conversations, revert all edits, start over, or lock the current baseline.
 
 - **`design audit`:** Runs sub-100ms AST token and template-cliche checks (`--fast`) on every file save, then runs a 3-pass headless browser audit across `375x812`, `768x1024`, and `1440x900` (`+ 320px` overflow walk) combining unanchored multimodal spatial vision critique with **63** rendered DOM physics, contrast, orphan-wrap, and template-cliche rules. Runtime `Stop` hooks hold turn completion whenever touched UI files lack a clean audit receipt.
 
