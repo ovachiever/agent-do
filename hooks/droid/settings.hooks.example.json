@@ -1,0 +1,10 @@
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-session-start.py\"", "timeout": 15}]}],
+    "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-prompt-router.py\"", "timeout": 25}]}],
+    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-pretooluse-check.py\"", "timeout": 15}]}],
+    "PostToolUse": [{"matcher": "Execute|Bash|Edit|Create|Write|MultiEdit|ApplyPatch", "hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-posttooluse.py\"", "timeout": 25}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-stop-gate.py\"", "timeout": 70}]}],
+    "SessionEnd": [{"hooks": [{"type": "command", "command": "python3 \"/absolute/path/to/agent-do/hooks/droid/agent-do-session-start.py\"", "timeout": 15}]}]
+  }
+}
