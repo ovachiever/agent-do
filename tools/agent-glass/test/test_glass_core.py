@@ -1193,7 +1193,7 @@ class RouterTests(TempCase):
         self.assertNotEqual(r_default.sidecar_path, r_named.sidecar_path)
         self.assertTrue(r_named.sidecar_path.name.endswith("--audit_2.glass.json"))
         with tempfile.TemporaryDirectory() as td:
-            ext = Path(td) / "Binder.pdf"
+            ext = (Path(td).resolve()) / "Binder.pdf"
             ext.write_bytes(b"%PDF-1.4")
             e1 = core.classify_target(str(ext))
             e2 = core.classify_target(str(ext), session="legal.1")
@@ -1288,6 +1288,7 @@ class RouterTests(TempCase):
                     )
                 ],
             )
+            art.write_bytes(b"v3")
             j2.record(
                 "Edit B",
                 "p1",
