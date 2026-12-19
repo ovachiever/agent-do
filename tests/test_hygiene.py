@@ -729,6 +729,203 @@ class RepositoryTests(unittest.TestCase):
         self.cli("audit", "--history", "--max-commits", "0", code=2)
         self.write(".hygiene.yaml", "visibility: invalid\n")
         self.cli("lint", code=2)
+        self.write(".hygiene.yaml", 'doc_facts:\n  - path: "README.md"\n')
+        self.cli("lint", code=2)
+
+    def test_evergreen_timeless_present_tense_and_historical_exemptions(self):
+        violations = (
+            "Holy Ghostty now supports Factory Droid and Sourcegraph Amp.",
+            "The adapters `coord touch` and `coord interrupts` now accept JSON stdin.",
+            "As of v1.1.0, seven CLI harnesses run in one workspace.",
+            "New in 2.1: transparent Glass HUD.",
+            "It dispatches newly supported CLI workers.",
+            "The Workspace view (formerly Archive mode) indexes transcripts.",
+            "Previously, only four coding harnesses were supported.",
+        )
+        for sentence in violations:
+            with self.subTest(sentence=sentence):
+                hits = rules.scan_docs("README.md", sentence + "\n", lambda *_: True)
+                self.assertEqual(
+                    [h["rule"] for h in hits], ["changelog-voice-in-evergreen-doc"]
+                )
+                self.assertEqual(
+                    rules.scan_docs("CHANGELOG.md", sentence + "\n", lambda *_: True),
+                    [],
+                )
+                self.assertEqual(
+                    rules.scan_docs(
+                        "docs/adr/0001-record.md", sentence + "\n", lambda *_: True
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    rules.scan_docs(
+                        "docs/2026-12-19-notes.md", sentence + "\n", lambda *_: True
+                    ),
+                    [],
+                )
+
+        clean_evergreen = (
+            "Holy Ghostty supports Factory Droid, Cursor CLI, and Sourcegraph Amp.\n"
+            "Now run `./install.sh --yes --register-hooks` to register hooks.\n"
+            "The v1.0 baseline requires Ghostty 1.4.0 and OpenCode 2.0.0 or later.\n"
+            "Explicitly reassessing newly added unfinished items keeps waves coherent.\n"
+            "```markdown\nIt now supports everything inside fenced examples.\n```\n"
+            "> Quoted user feedback: it now supports Droid!\n"
+            "Inline code `now supports` is ignored.\n"
+        )
+        self.assertEqual(
+            rules.scan_docs("README.md", clean_evergreen, lambda *_: True), []
+        )
+
+        waived = (
+            "<!-- hygiene-allow: changelog-voice-in-evergreen-doc -- "
+            "Intentional historical contrast in migration note. -->\n"
+            "The router now uses the unified environment.\n"
+        )
+        remaining, honored = rules.apply_waivers(
+            rules.scan_docs("docs/guide.md", waived, lambda *_: True),
+            waived,
+            fixture_profile(),
+        )
+        self.assertEqual(remaining, [])
+        self.assertEqual(len(honored), 1)
+
+    def test_stale_doc_inventory_auto_triggers_on_registry_and_hook_changes(self):
+        self.write(
+            "lib/runtimes.json",
+            json.dumps(
+                {
+                    "contract": "agent-do-runtimes/1",
+                    "runtimes": {
+                        name: {"executables": [name]}
+                        for name in ("claude", "codex", "cursor", "antigravity")
+                    },
+                }
+            ),
+        )
+        self.write(
+            "registry.yaml",
+            "tools:\n"
+            + "".join(f"  tool{i}:\n    description: x\n" for i in range(12)),
+        )
+        self.write(
+            "models.yaml",
+            "roles:\n" + "".join(f"  role{i}:\n    timeout: 30\n" for i in range(4)),
+        )
+        for rt in ("claude", "codex", "cursor", "antigravity"):
+            self.write(f"hooks/{rt}/hook.py", "value = 1\n")
+        self.write(
+            ".hygiene.yaml",
+            'visibility: public\ndoc_facts:\n  - path: "README.md"\n'
+            '    must_contain: ["Required Fact"]\n    forbid: ["Superseded Fact"]\n',
+        )
+        self.write(
+            "README.md",
+            "# Fixture\n\nRequired Fact across 4 agent runtimes (claude, codex, cursor, antigravity) "
+            "with 12 bundled tools and 4 internal model roles.\n"
+            "Hooks live in hooks/claude/, hooks/codex/, hooks/cursor/, and hooks/antigravity/.\n",
+        )
+        self.commit()
+        self.cli("audit", code=0)
+
+        # Adding a 5th runtime + hook dir + 13th tool WITHOUT updating README.md
+        # must auto-trigger check_docs on --staged, --turn-manifest, and pre-commit!
+        self.write(
+            "lib/runtimes.json",
+            json.dumps(
+                {
+                    "contract": "agent-do-runtimes/1",
+                    "runtimes": {
+                        name: {"executables": [name]}
+                        for name in (
+                            "claude",
+                            "codex",
+                            "cursor",
+                            "antigravity",
+                            "droid",
+                        )
+                    },
+                }
+            ),
+        )
+        self.write("hooks/droid/hook.py", "value = 1\n")
+        self.write(
+            "registry.yaml",
+            "tools:\n"
+            + "".join(f"  tool{i}:\n    description: x\n" for i in range(13)),
+        )
+        self.write(
+            "models.yaml",
+            "roles:\n" + "".join(f"  role{i}:\n    timeout: 30\n" for i in range(5)),
+        )
+        manifest = self.base / "turn.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "touched": ["lib/runtimes.json", "registry.yaml", "models.yaml"],
+                    "created_untracked": ["hooks/droid/hook.py"],
+                    "deleted_or_moved": [],
+                }
+            )
+        )
+        turn_report, _ = self.cli("lint", "--turn-manifest", str(manifest), code=1)
+        turn_messages = "\n".join(f["message"] for f in turn_report["findings"])
+        self.assertIn("contradicting lib/runtimes.json (5)", turn_messages)
+        self.assertIn("omits registered runtime 'droid'", turn_messages)
+        self.assertIn("omits 'hooks/droid/'", turn_messages)
+        self.assertIn("contradicting registry.yaml (13)", turn_messages)
+        self.assertIn("contradicting models.yaml (5)", turn_messages)
+
+        self.git(
+            "add",
+            "lib/runtimes.json",
+            "hooks/droid/hook.py",
+            "registry.yaml",
+            "models.yaml",
+        )
+        self.cli("guard", "install", code=0)
+        blocked = self.git("commit", "-m", "Stale README inventory", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("stale-doc-inventory", blocked.stdout + blocked.stderr)
+
+        # Updating README.md with changelog voice ("now supports") is also caught by pre-commit.
+        self.write(
+            "README.md",
+            "# Fixture\n\nRequired Fact across 5 agent runtimes and now supports droid "
+            "(claude, codex, cursor, antigravity, droid) with 13 bundled tools and 5 internal model roles.\n"
+            "Hooks live in hooks/claude/, hooks/codex/, hooks/cursor/, hooks/antigravity/, and hooks/droid/.\n",
+        )
+        self.git("add", "README.md")
+        voice_blocked = self.git("commit", "-m", "Changelog voice in README", ok=False)
+        self.assertNotEqual(voice_blocked.returncode, 0)
+        self.assertIn(
+            "changelog-voice-in-evergreen-doc",
+            voice_blocked.stdout + voice_blocked.stderr,
+        )
+
+        # Rewriting README.md in timeless present tense passes cleanly; doc_facts also enforce must_contain/forbid.
+        self.write(
+            "README.md",
+            "# Fixture\n\nSuperseded Fact across 5 agent runtimes "
+            "(claude, codex, cursor, antigravity, droid) with 13 bundled tools and 5 internal model roles.\n"
+            "Hooks live in hooks/claude/, hooks/codex/, hooks/cursor/, hooks/antigravity/, and hooks/droid/.\n",
+        )
+        self.git("add", "README.md")
+        fact_report, _ = self.cli("lint", "--staged", code=1)
+        fact_messages = "\n".join(f["message"] for f in fact_report["findings"])
+        self.assertIn("missing required current fact 'Required Fact'", fact_messages)
+        self.assertIn("contains superseded fact 'Superseded Fact'", fact_messages)
+
+        self.write(
+            "README.md",
+            "# Fixture\n\nRequired Fact across 5 agent runtimes "
+            "(claude, codex, cursor, antigravity, droid) with 13 bundled tools and 5 internal model roles.\n"
+            "Hooks live in hooks/claude/, hooks/codex/, hooks/cursor/, hooks/antigravity/, and hooks/droid/.\n",
+        )
+        self.git("add", "README.md")
+        self.git("commit", "-qm", "Clean timeless README")
+        self.cli("audit", code=0)
 
 
 if __name__ == "__main__":

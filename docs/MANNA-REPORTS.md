@@ -19,7 +19,7 @@ Acceptance remains in the existing managed record. There is no new report store.
 | `state [--json]` | Existing canonical board model plus per-item report summaries and the board report overview. |
 | `state --reports-only [--json]` | Constant-size board report overview, without Git history, Coord or drift scans. |
 | `estate [--json]` | Each available board includes that same canonical report overview. Python forwards the Rust projection instead of deriving review decisions. |
-| `managed history <id> [--json]` | Existing raw managed record and lifecycle history remain available, including ordinary report events. Malformed journal lines now refuse the read rather than quietly omitting history. |
+| `managed history <id> [--json]` | Existing raw managed record and lifecycle history remain available, including ordinary report events. Malformed journal lines refuse the read rather than quietly omitting history. |
 
 `done`, `accept`, `assess`, `managed correct` and their authority requirements
 are unchanged. No new top-level verb is introduced.

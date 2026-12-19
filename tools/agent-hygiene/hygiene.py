@@ -195,13 +195,39 @@ def doc_target(root, path, target, tree=None):
 
 def check_docs(root, entries, profile, result, staged=False):
     docs = sorted(path for path in entries if rules.canonical_doc(path))
+    inventory_files = [
+        p
+        for p in ("lib/runtimes.json", "registry.yaml", "models.yaml")
+        if p in entries and entries[p][0] in ("100644", "100755")
+    ]
     data = (
         blobs(
-            root, [entries[p][1] for p in docs if entries[p][0] in ("100644", "100755")]
+            root,
+            [
+                entries[p][1]
+                for p in docs + inventory_files
+                if entries[p][0] in ("100644", "100755")
+            ],
         )
         if staged
         else {}
     )
+
+    def read_inventory_text(rel_path):
+        if staged:
+            oid = entries.get(rel_path, ("", ""))[1]
+            return decode(data.get(oid, b""))
+        target = root / rel_path
+        if not target.exists() or target.is_symlink():
+            return ""
+        return decode(target.read_bytes())
+
+    visible_paths = (
+        set(entries)
+        if staged
+        else {p for p in entries if (root / p).exists() and not (root / p).is_symlink()}
+    )
+    inventory = rules.discover_inventory(visible_paths, read_inventory_text)
     for path in docs:
         if entries[path][0] not in ("100644", "100755"):
             continue
@@ -221,6 +247,8 @@ def check_docs(root, entries, profile, result, staged=False):
                 path,
                 text,
                 lambda p, t: doc_target(root, p, t, entries if staged else None),
+                inventory=inventory,
+                profile=profile,
             ),
             text,
             profile,
@@ -373,7 +401,7 @@ def scan(args, root, ref_lines=None):
         )
         for row in rows:
             path = row["path"]
-            check_docs_flag |= rules.canonical_doc(path)
+            check_docs_flag |= rules.canonical_doc(path) or rules.inventory_source(path)
             if row["status"] == "D":
                 continue
             text = decode(data.get(row["new"], b""))
@@ -455,7 +483,7 @@ def scan(args, root, ref_lines=None):
         )
         for path in sorted(selected):
             file = root / path
-            check_docs_flag |= rules.canonical_doc(path)
+            check_docs_flag |= rules.canonical_doc(path) or rules.inventory_source(path)
             if not file.exists() and not file.is_symlink():
                 oid = entries.get(path, ("", ""))[1]
                 if oid not in missing_data:

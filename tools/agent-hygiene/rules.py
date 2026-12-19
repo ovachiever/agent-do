@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fnmatch
 import ipaddress
+import json
 from pathlib import PurePosixPath
 import re
 from urllib.parse import unquote, urlsplit
@@ -69,10 +70,155 @@ SLOP = {
 }
 INLINE = re.compile(r"\b(?:python3?|node)\s+(?:-c|-e)\s+\"((?:\\.|[^\"\\])*)\"", re.S)
 EXPANSION = re.compile(r"(?<!\\)(?:\\\\)*\$[A-Za-z_{]")
+HISTORICAL_DOC_TOKENS = (
+    "changelog",
+    "release-notes",
+    "releases",
+    "history",
+    "migration",
+    "upgrading",
+)
+HISTORICAL_DOC_DIRS = {
+    "adr",
+    "adrs",
+    "decisions",
+    "migrations",
+    "releases",
+    "changelog",
+    "history",
+}
+INVENTORY_SOURCES = {
+    "lib/runtimes.json",
+    "lib/launch-identity.json",
+    "registry.yaml",
+    "models.yaml",
+    ".hygiene.yaml",
+}
+RUNTIME_OVERVIEW_DOCS = {
+    "README.md",
+    "CLAUDE.md",
+    "ARCHITECTURE.md",
+    "docs/INTEGRATION.md",
+}
+NUMBER_WORDS = {
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+    "eleven": 11,
+    "twelve": 12,
+}
+_CAPABILITY_VERBS = (
+    "accept|add|admit|allow|apply|audit|bind|block|build|cache|call|capture|carry|"
+    "check|classify|clean|clear|close|collect|compile|compute|configure|connect|"
+    "consume|contain|convert|copy|count|create|decode|default|delegate|deliver|"
+    "deny|derive|detect|dispatch|display|drop|emit|enable|encode|enforce|ensure|"
+    "evaluate|execute|expect|expose|export|extract|fail|fall|fetch|filter|find|"
+    "fire|fix|flag|follow|format|forward|gate|generate|group|guard|handle|hold|"
+    "honor|identify|ignore|implement|import|include|index|infer|inject|inspect|"
+    "install|invoke|isolate|issue|keep|launch|limit|link|lint|list|live|load|"
+    "lock|log|lose|maintain|make|manage|map|mark|mask|match|measure|merge|migrate|"
+    "mint|mirror|mount|move|name|normalize|notify|observe|offer|open|operate|own|"
+    "package|parse|pass|patch|perform|persist|pick|pin|place|plan|poll|pool|"
+    "populate|prefer|prepare|present|preserve|prevent|print|probe|process|produce|"
+    "promote|protect|prove|provide|prune|publish|pull|push|query|queue|quote|"
+    "raise|re-check|read|reap|rebuild|receive|recognize|reconcile|record|recover|"
+    "redact|redirect|reduce|reflow|refresh|refuse|register|reject|release|reload|"
+    "rely|remain|remove|rename|render|reopen|repair|repeat|replace|replay|reply|"
+    "report|request|require|rerank|rerun|reset|resolve|respect|respond|restore|"
+    "restrict|resume|retain|retire|retrieve|retry|return|reveal|reverse|revert|"
+    "review|rewrite|route|run|sample|sanitize|save|scan|schedule|scope|score|"
+    "scrub|seal|search|seed|select|send|separate|serialize|serve|set|share|ship|"
+    "show|sign|skip|sort|source|spawn|split|stage|stamp|start|state|stop|store|"
+    "stream|strip|submit|substitute|succeed|summarize|supersede|supply|support|"
+    "suppress|surface|sweep|switch|sync|take|target|terminate|test|throw|touch|"
+    "trace|track|translate|transport|treat|trigger|trim|trust|turn|unblock|undo|"
+    "unify|unlink|unlock|unpack|update|upgrade|upload|use|validate|verify|view|"
+    "wait|wake|walk|warn|watch|win|wire|work|wrap|write"
+).split("|")
+
+
+def _inflect_3sg(verb):
+    if verb.endswith("y") and verb[-2] not in "aeiou":
+        return verb[:-1] + "ies"
+    if verb.endswith(("s", "x", "z", "ch", "sh", "o")):
+        return verb + "es"
+    return verb + "s"
+
+
+CHANGELOG_VOICE_PATTERNS = (
+    re.compile(
+        r"\bnow\s+(?:"
+        + "|".join([_inflect_3sg(v) for v in _CAPABILITY_VERBS] + ["has"])
+        + r")\b",
+        re.I,
+    ),
+    re.compile(
+        r'(?<=[A-Za-z0-9x)\]\'"]\s)now\s+(?:'
+        + "|".join(_CAPABILITY_VERBS + ["have"])
+        + r")\b"
+    ),
+    re.compile(
+        r"\b(?:as of|new in|added in|introduced in|starting in|deprecated in|removed in)\s+(?:version\s+)?v?\d+\.\d+(?:\.\d+)?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(?:newly|recently)\s+(?:supported|introduced|shipped|released|landed|deprecated|updated|migrated|replaced)\b"
+        r"|\b(?:previously|formerly)\s*,?\s+(?:[^.;\n]{0,60}?\s+)?(?:supported|used|named|called|known\s+as|required|accepted)\b"
+        r"|\(\s*formerly\s+[^)\n]+\)",
+        re.I,
+    ),
+)
+RUNTIME_COUNT_RE = re.compile(
+    r"\b(?P<count>\d+|"
+    + "|".join(NUMBER_WORDS)
+    + r")\s+(?:supported\s+|active\s+)?(?:agent\s+|coding\s+|cli\s+)?runtimes\b"
+    r"|\b(?P<hyphen>\d+|" + "|".join(NUMBER_WORDS) + r")-runtime\b"
+    r"|Native Hooks Across\s+(?P<heading>\d+|"
+    + "|".join(NUMBER_WORDS)
+    + r")\s+Agent Runtimes",
+    re.I,
+)
+TOOL_COUNT_RE = re.compile(
+    r"\b(?P<qualified>\d{2,4})\s+(?:bundled\s+|production\s+|registered\s+|verified\s+|machine-contracted\s+)tools\b"
+    r"|#\s*(?P<comment>\d{2,4})\s+tools\b"
+    r"|\b(?P<badge>\d{2,4})\s+Tools\b"
+)
+MODEL_ROLE_COUNT_RE = re.compile(
+    r"\b(?P<roles>\d+)\s+(?:internal\s+|capability\s+)model\s+roles\b"
+    r"|\b(?P<cap_roles>\d+)\s+capability\s+roles\s+across\b",
+    re.I,
+)
 
 
 def canonical_doc(path):
     return path in DOCS or (path.startswith("docs/") and path.endswith(".md"))
+
+
+def evergreen_doc(path):
+    if not canonical_doc(path):
+        return False
+    pure = PurePosixPath(path)
+    name = pure.name.lower()
+    if any(token in name for token in HISTORICAL_DOC_TOKENS):
+        return False
+    if re.match(r"^\d{4}-\d{2}-\d{2}[-_]", name):
+        return False
+    return not any(part.lower() in HISTORICAL_DOC_DIRS for part in pure.parts[:-1])
+
+
+def inventory_source(path):
+    if path in INVENTORY_SOURCES:
+        return True
+    parts = PurePosixPath(path).parts
+    return (
+        len(parts) >= 3 and parts[0] == "hooks" and not parts[1].startswith((".", "_"))
+    )
 
 
 def is_test(path):
@@ -89,7 +235,16 @@ def source_file(path, text):
     return PurePosixPath(path).suffix in SOURCE_SUFFIXES or text.startswith("#!")
 
 
-def finding(category, rule, path, line=1, column=1, message=None, excerpt=""):
+def finding(
+    category,
+    rule,
+    path,
+    line=1,
+    column=1,
+    message=None,
+    excerpt="",
+    remediation=None,
+):
     return {
         "category": category,
         "rule": rule,
@@ -98,7 +253,8 @@ def finding(category, rule, path, line=1, column=1, message=None, excerpt=""):
         "column": column,
         "message": message or rule.replace("-", " "),
         "excerpt": excerpt,
-        "remediation": {
+        "remediation": remediation
+        or {
             "leakage": "Remove the literal or replace it with runtime configuration; rotate exposed credentials.",
             "sprawl": "Keep local artifacts in ignored .dev/; remove inappropriate files from tracking.",
             "code_slop": "Replace the unsafe or unfinished implementation, or document a reasoned waiver.",
@@ -285,7 +441,7 @@ def scan_identity(commit, author, committer, profile):
     return findings
 
 
-def scan_docs(path, text, exists):
+def _mask_markdown(text, mask_inline_code=False, mask_blockquotes=False):
     masked, fence = [], None
     for line in text.splitlines(keepends=True):
         match = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
@@ -296,12 +452,304 @@ def scan_docs(path, text, exists):
             elif token[0] == fence[0] and len(token) >= len(fence):
                 fence = None
             masked.append("\n" if line.endswith("\n") else "")
+        elif fence or (mask_blockquotes and line.lstrip().startswith(">")):
+            masked.append("\n" if line.endswith("\n") else "")
         else:
-            masked.append(("\n" if line.endswith("\n") else "") if fence else line)
+            masked.append(line)
     clean = "".join(masked)
     clean = re.sub(
         r"<!--.*?(?:-->|$)", lambda m: "\n" * m.group().count("\n"), clean, flags=re.S
     )
+    if mask_inline_code:
+        clean = re.sub(r"`[^`\n]+`", lambda m: "x" * len(m.group()), clean)
+    return clean
+
+
+def _count_yaml_section_keys(text, section):
+    in_section = False
+    count = 0
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if not in_section:
+            if re.match(r"^" + re.escape(section) + r":\s*(?:#.*)?$", line):
+                in_section = True
+            continue
+        if not line.startswith(" "):
+            break
+        if re.match(r"^  [A-Za-z0-9][A-Za-z0-9_-]*:\s*(?:#.*)?$", line):
+            count += 1
+    return count
+
+
+def _mentioned_hook_dirs(text):
+    # Match bare `hooks/<dir>/` tokens (excluding `hooks/<dir>/<file>` script citations)
+    # and ASCII directory-tree children under a `├── hooks/` / `└── hooks/` block.
+    mentioned = {
+        match.group(1)
+        for match in re.finditer(
+            r"(?<![/\w.-])hooks/([a-z0-9_-]+)/(?![A-Za-z0-9_-])",
+            text,
+        )
+    }
+    in_hooks_tree = False
+    for line in text.splitlines():
+        if re.search(r"[├└]──\s+hooks/\s*(?:#.*)?$", line):
+            in_hooks_tree = True
+            continue
+        if in_hooks_tree:
+            child = re.match(r"^[│\s]*[├└]──\s+([a-z0-9_-]+)/\s*(?:#.*)?$", line)
+            if child and not line.lstrip().startswith(("├──", "└──")):
+                mentioned.add(child.group(1))
+                continue
+            in_hooks_tree = False
+    return mentioned
+
+
+def discover_inventory(paths, read_text):
+    inventory = {
+        "runtimes": [],
+        "hook_dirs": [],
+        "tool_count": None,
+        "model_role_count": None,
+    }
+    path_set = set(paths)
+    if "lib/runtimes.json" in path_set:
+        try:
+            parsed = json.loads(read_text("lib/runtimes.json"))
+        except (OSError, ValueError, TypeError):
+            parsed = {}
+        runtimes = parsed.get("runtimes") if isinstance(parsed, dict) else None
+        if isinstance(runtimes, dict) and runtimes:
+            inventory["runtimes"] = sorted(
+                key for key in runtimes if isinstance(key, str) and key.strip()
+            )
+    hook_dirs = sorted(
+        {
+            PurePosixPath(p).parts[1]
+            for p in path_set
+            if p.startswith("hooks/")
+            and len(PurePosixPath(p).parts) >= 3
+            and not PurePosixPath(p).parts[1].startswith((".", "_"))
+        }
+    )
+    if len(hook_dirs) >= 2:
+        inventory["hook_dirs"] = hook_dirs
+    if "registry.yaml" in path_set:
+        try:
+            count = _count_yaml_section_keys(read_text("registry.yaml"), "tools")
+        except OSError:
+            count = 0
+        if count > 0:
+            inventory["tool_count"] = count
+    if "models.yaml" in path_set:
+        try:
+            roles = _count_yaml_section_keys(read_text("models.yaml"), "roles")
+        except OSError:
+            roles = 0
+        if roles > 0:
+            inventory["model_role_count"] = roles
+    return inventory
+
+
+def scan_evergreen_voice(path, text):
+    if not evergreen_doc(path):
+        return []
+    clean = _mask_markdown(text, mask_inline_code=True, mask_blockquotes=True)
+    remediation = (
+        "State current behavior in timeless present tense as if it always existed; "
+        "move release-delta phrasing to CHANGELOG.md."
+    )
+    seen = set()
+    hits = []
+    for number, line in enumerate(clean.splitlines(), 1):
+        for pattern in CHANGELOG_VOICE_PATTERNS:
+            for match in pattern.finditer(line):
+                span = (number, match.start() + 1)
+                if span in seen:
+                    continue
+                seen.add(span)
+                hits.append(
+                    finding(
+                        "doc_rot",
+                        "changelog-voice-in-evergreen-doc",
+                        path,
+                        number,
+                        match.start() + 1,
+                        "Evergreen documentation uses temporal changelog phrasing instead of timeless present tense",
+                        match.group(0),
+                        remediation=remediation,
+                    )
+                )
+    hits.sort(key=lambda item: (item["line"], item["column"]))
+    return hits
+
+
+def _parse_number_token(raw):
+    token = raw.lower()
+    return int(token) if token.isdigit() else NUMBER_WORDS[token]
+
+
+def scan_doc_inventory(path, text, inventory=None, profile=None):
+    if not evergreen_doc(path):
+        return []
+    inventory = inventory or {}
+    profile = profile or {}
+    remediation = (
+        "Update evergreen documentation counts and member lists to match the "
+        "repository's live registries, hook directories, and .hygiene.yaml doc_facts."
+    )
+    no_comments = re.sub(
+        r"<!--.*?(?:-->|$)", lambda m: "\n" * m.group().count("\n"), text, flags=re.S
+    )
+    prose = _mask_markdown(text, mask_inline_code=False, mask_blockquotes=True)
+    hits = []
+
+    runtimes = inventory.get("runtimes") or []
+    if runtimes:
+        expected = len(runtimes)
+        for number, line in enumerate(prose.splitlines(), 1):
+            for match in RUNTIME_COUNT_RE.finditer(line):
+                token = (
+                    match.group("count")
+                    or match.group("hyphen")
+                    or match.group("heading")
+                )
+                actual = _parse_number_token(token)
+                if actual != expected:
+                    hits.append(
+                        finding(
+                            "doc_rot",
+                            "stale-doc-inventory",
+                            path,
+                            number,
+                            match.start() + 1,
+                            f"Document states {actual} runtimes, contradicting lib/runtimes.json ({expected})",
+                            match.group(0),
+                            remediation=remediation,
+                        )
+                    )
+        if path in RUNTIME_OVERVIEW_DOCS:
+            for runtime in runtimes:
+                if not re.search(
+                    r"(?<![A-Za-z0-9])" + re.escape(runtime) + r"(?![A-Za-z0-9])",
+                    no_comments,
+                    re.I,
+                ):
+                    hits.append(
+                        finding(
+                            "doc_rot",
+                            "stale-doc-inventory",
+                            path,
+                            1,
+                            1,
+                            f"Document omits registered runtime '{runtime}' from lib/runtimes.json",
+                            runtime,
+                            remediation=remediation,
+                        )
+                    )
+
+    hook_dirs = inventory.get("hook_dirs") or []
+    if hook_dirs:
+        mentioned = _mentioned_hook_dirs(no_comments)
+        if len(mentioned & set(hook_dirs)) >= 4:
+            for missing in sorted(set(hook_dirs) - mentioned):
+                hits.append(
+                    finding(
+                        "doc_rot",
+                        "stale-doc-inventory",
+                        path,
+                        1,
+                        1,
+                        f"Document enumerates hooks/ directories but omits 'hooks/{missing}/'",
+                        "hooks/" + missing + "/",
+                        remediation=remediation,
+                    )
+                )
+
+    tool_count = inventory.get("tool_count")
+    if tool_count:
+        for number, line in enumerate(no_comments.splitlines(), 1):
+            for match in TOOL_COUNT_RE.finditer(line):
+                token = (
+                    match.group("qualified")
+                    or match.group("comment")
+                    or match.group("badge")
+                )
+                actual = int(token)
+                if actual != tool_count:
+                    hits.append(
+                        finding(
+                            "doc_rot",
+                            "stale-doc-inventory",
+                            path,
+                            number,
+                            match.start() + 1,
+                            f"Document states {actual} tools, contradicting registry.yaml ({tool_count})",
+                            match.group(0),
+                            remediation=remediation,
+                        )
+                    )
+
+    role_count = inventory.get("model_role_count")
+    if role_count:
+        for number, line in enumerate(no_comments.splitlines(), 1):
+            for match in MODEL_ROLE_COUNT_RE.finditer(line):
+                actual = int(match.group("roles") or match.group("cap_roles"))
+                if actual != role_count:
+                    hits.append(
+                        finding(
+                            "doc_rot",
+                            "stale-doc-inventory",
+                            path,
+                            number,
+                            match.start() + 1,
+                            f"Document states {actual} model roles, contradicting models.yaml ({role_count})",
+                            match.group(0),
+                            remediation=remediation,
+                        )
+                    )
+
+    for entry in profile.get("doc_facts", []):
+        if not isinstance(entry, dict) or not fnmatch.fnmatchcase(
+            path, entry.get("path", "")
+        ):
+            continue
+        for required in entry.get("must_contain") or []:
+            if required not in no_comments:
+                hits.append(
+                    finding(
+                        "doc_rot",
+                        "stale-doc-inventory",
+                        path,
+                        1,
+                        1,
+                        f"Document is missing required current fact '{required}'",
+                        required,
+                        remediation=remediation,
+                    )
+                )
+        for forbidden in entry.get("forbid") or []:
+            for number, line in enumerate(no_comments.splitlines(), 1):
+                col = line.find(forbidden)
+                if col >= 0:
+                    hits.append(
+                        finding(
+                            "doc_rot",
+                            "stale-doc-inventory",
+                            path,
+                            number,
+                            col + 1,
+                            f"Document contains superseded fact '{forbidden}'",
+                            forbidden,
+                            remediation=remediation,
+                        )
+                    )
+    return hits
+
+
+def scan_docs(path, text, exists, inventory=None, profile=None):
+    clean = _mask_markdown(text)
     findings = []
     for match in re.finditer(r"!?\[[^\]\n]*\]\(([^\n]*?)\)", clean):
         target = match.group(1).strip()
@@ -324,6 +772,8 @@ def scan_docs(path, text, exists):
                 target,
             )
         )
+    findings.extend(scan_evergreen_voice(path, text))
+    findings.extend(scan_doc_inventory(path, text, inventory, profile))
     return findings
 
 

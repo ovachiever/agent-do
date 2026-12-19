@@ -174,6 +174,27 @@ def parse_config(text):
             raise ValueError(key + " must be a list of nonempty strings")
     if "waivers" in result and not isinstance(result["waivers"], list):
         raise ValueError("waivers must be a list")
+    if "doc_facts" in result:
+        if not isinstance(result["doc_facts"], list):
+            raise ValueError("doc_facts must be a list")
+        for item in result["doc_facts"]:
+            if (
+                not isinstance(item, dict)
+                or not isinstance(item.get("path"), str)
+                or not item["path"].strip()
+                or not (item.get("must_contain") or item.get("forbid"))
+            ):
+                raise ValueError(
+                    "doc_facts entries require a path and must_contain or forbid"
+                )
+            for field in ("must_contain", "forbid"):
+                if field in item and (
+                    not isinstance(item[field], list)
+                    or any(not isinstance(x, str) or not x.strip() for x in item[field])
+                ):
+                    raise ValueError(
+                        "doc_facts." + field + " must be a list of nonempty strings"
+                    )
     if "visibility" in result and result["visibility"] not in ("public", "private"):
         raise ValueError("visibility must be public or private")
     return result
@@ -275,6 +296,7 @@ def resolve(root, visibility=None, repo_config=None):
         ),
         "public_emails": user.get("public_emails", []) + repo.get("public_emails", []),
         "waivers": repo.get("waivers", []),
+        "doc_facts": repo.get("doc_facts", []),
         "allow_paths": repo.get("allow_paths", []),
         "discovered": {"username": username, "hostname": hostname, "git_email": email},
     }

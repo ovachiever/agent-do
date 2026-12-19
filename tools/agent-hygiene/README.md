@@ -1,8 +1,10 @@
 # Repository hygiene
 
 `agent-do hygiene` performs deterministic local checks for leaked credentials or
-machine details, repository clutter, unsafe source shortcuts, broken documentation
-links, and unpublished history. It uses Python's standard library, invokes local
+machine details, repository clutter, unsafe source shortcuts, documentation rot
+(broken relative links, temporal changelog phrasing in evergreen docs, and stale
+counts or member inventories against live registries), and unpublished history.
+It uses Python's standard library, invokes local
 Git, and makes no network requests. Python 3.10 or later is the supported runtime;
 the modules also import on Python 3.9. PyYAML is optional.
 
@@ -104,8 +106,11 @@ The manifest is a repository-relative path object:
 
 Manifest paths must stay inside the repository. The manifest identifies the
 calling session's files; it does not provide a per-line baseline for concurrent
-edits to the same file. Deleted/moved paths automatically request a documentation
-check. Staged deletions/renames and changes to canonical docs do the same.
+edits to the same file. Deleted/moved paths, changes to canonical docs, and
+changes to inventory sources (`lib/runtimes.json`, `lib/launch-identity.json`,
+`registry.yaml`, `models.yaml`, `.hygiene.yaml`, and `hooks/<runtime>/*`)
+automatically request a documentation check across staged, working-tree, and
+turn-manifest scans.
 
 Unpushed selection uses `@{u}..HEAD`, or commits not reachable from origin remote
 refs when no upstream exists. `--rev-range A..B` supplies an explicit range.
@@ -126,9 +131,24 @@ Ignored `.dev/` is the local scratch area; tracking clutter there still reports 
 
 Canonical documentation consists of the root README, AGENTS, CLAUDE, ARCHITECTURE,
 CONTRIBUTING, SECURITY and CHANGELOG Markdown files, plus Markdown under `docs/`.
-Checks ignore fenced code, HTML comments, external URLs, same-file anchors and
-template paths. Relative targets must exist inside the repository. Staged scans
-resolve targets against the index tree, including staged deletions.
+Link checks ignore fenced code, HTML comments, external URLs, same-file anchors
+and template paths. Relative targets must exist inside the repository. Staged
+scans resolve targets against the index tree, including staged deletions.
+
+Evergreen canonical documentation (every canonical doc except `CHANGELOG.md`,
+release notes, migration guides, and dated ADR/history paths) also receives two
+freshness checks under `doc_rot`:
+
+- `changelog-voice-in-evergreen-doc`: flags temporal release-delta phrasing
+  (`now supports/uses/...`, `as of vX.Y`, `new in X.Y`, `newly supported`,
+  `previously only`) outside fenced code, inline code, HTML comments, and
+  blockquotes so evergreen docs stay in timeless present tense while release
+  history lives in `CHANGELOG.md`.
+- `stale-doc-inventory`: verifies runtime counts and member coverage against
+  `lib/runtimes.json`, enumerated `hooks/<runtime>/` directories against tracked
+  hook directories, tool counts against `registry.yaml`, model-role counts
+  against `models.yaml`, and optional repository `.hygiene.yaml` `doc_facts`
+  (`path` glob with `must_contain` and/or `forbid` string lists).
 
 Waivers require a rule and a reason containing at least eight non-whitespace
 characters. Inline comments apply to the same or following line. File directives

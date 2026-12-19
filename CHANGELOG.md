@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `agent-do hygiene` now enforces timeless present-tense evergreen documentation and live registry inventory synchronization under `doc_rot` (`mn-113ad9`):
+  - `changelog-voice-in-evergreen-doc` flags temporal release-delta phrasing (`now supports/uses/...`, `as of vX.Y`, `new in X.Y`, `newly supported`, `previously only`, `(formerly ...)`) across evergreen canonical docs while exempting `CHANGELOG.md`, release notes, migration guides, dated ADR/history paths, code blocks, inline code, HTML comments, and blockquotes.
+  - `stale-doc-inventory` checks runtime counts and member coverage against `lib/runtimes.json`, enumerated `hooks/<runtime>/` directories against tracked hook directories, bundled tool counts against `registry.yaml`, model-role counts against `models.yaml`, and optional `.hygiene.yaml` `doc_facts` (`must_contain` / `forbid`), automatically triggering `--check-docs` across `Stop` (`agent-do-hygiene-stop-gate.py`), `--staged` (`pre-commit`), and `--turn-manifest` whenever inventory files change.
+
 - Factory Droid (`droid`), Cursor CLI (`cursor-agent`), and Sourcegraph Amp (`amp`) now have first-class runtime, dispatch, and lifecycle hook parity across Manna, Coord, and turn-end quality gates (`mn-ff469d`):
   - Declarative runtime registry (`lib/runtimes.json`, `agent-do-runtimes/1`) and expanded `lib/launch-identity.json` (`launch-identity/2`) now unify identity resolution, launch environment clearing (`DROID_SESSION_ID`, `FACTORY_SESSION_ID`, `CURSOR_SESSION_ID`, `AMP_THREAD_ID`, and `AMP_CURRENT_THREAD_ID`), and `manna dispatch --runtime droid|cursor|amp` across Rust `manna-core`, `tools/agent-coord`, and Python helpers.
   - Native lifecycle and quality-gate integrations now ship under `hooks/droid/` (`~/.agent-do/hooks/droid/` + `~/.factory/settings.json`, preserving Factory Droid's Claude-importer metadata), `hooks/cursor/` (`~/.cursor/hooks/` + `~/.cursor/hooks.json`, binding `CURSOR_SESSION_ID` natively on `sessionStart`), and `hooks/amp/` (`~/.config/amp/plugins/agent-do.ts` `@ampcode/plugin` + `agent-do-amp-hook.py`), with `--droid-only`, `--cursor-only`, and `--amp-only` support in `install.sh`.

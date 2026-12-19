@@ -143,7 +143,7 @@ What the installer actually does, in order:
 2. Writes the repo path to `~/.agent-do/install-path` (the breadcrumb wrappers and hooks resolve)
 3. Generates the discovery index from `registry.yaml` via `bin/gen-index`
 4. Writes the 17 Claude hook **wrappers** (`CLAUDE_HOOK_SPECS`) to `~/.claude/hooks/`
-5. Optionally writes the 12 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
+5. Optionally writes the 13 Codex hook wrappers (`CODEX_HOOK_SPECS`) to `~/.codex/hooks/`
 5b. Installs six native Cursor hook files to `~/.cursor/hooks/` when Cursor is detected. Successful registration retires six old generated Claude passthrough wrappers; foreign files remain untouched.
 5c. Optionally writes the Antigravity CLI hook wrapper to `~/.agent-do/hooks/antigravity/` (when `agy` or `~/.gemini/antigravity-cli/` is present, or with `--antigravity`)
 5d. Optionally writes the OpenCode adapter to `~/.agent-do/hooks/opencode/` and its plugin to OpenCode's `plugins/agent-do.ts` (when OpenCode 2.x or its config directory is present and registration is consented to, or with `--opencode`)
@@ -645,7 +645,7 @@ To block instead of nudge, edit `hooks/claude/agent-do-pretooluse-check.py` to e
 ./install.sh --uninstall
 ```
 
-Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), the agent-do hook wrappers/adapters from `~/.claude/hooks/`, `~/.codex/hooks/`, `~/.cursor/hooks/`, and `~/.agent-do/hooks/antigravity/` (touching nothing else in those directories), and automatically removes the owned hook entries from `~/.claude/settings.json`, `~/.codex/hooks.json`, and `~/.gemini/config/hooks.json`. Entries in `~/.cursor/hooks.json` must be removed manually.
+Removes the symlink, breadcrumb, generated index (only when it carries the generator marker), the agent-do hook wrappers, native adapters, and stamped plugins from `~/.claude/hooks/`, `~/.codex/hooks/`, `~/.cursor/hooks/`, `~/.agent-do/hooks/droid/`, `~/.agent-do/hooks/amp/`, `~/.agent-do/hooks/antigravity/`, `~/.agent-do/hooks/opencode/`, `~/.config/amp/plugins/agent-do.ts`, and `~/.config/opencode/plugins/agent-do.ts` (touching nothing else in those directories), and automatically removes owned hook entries from `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.cursor/hooks.json`, `~/.factory/settings.json`, and `~/.gemini/config/hooks.json`.
 
 ## Stateless Manna workers
 
