@@ -568,6 +568,12 @@ changed = []
 owned = set(os.environ.get("AGENT_DO_REPLACE_OWNED", "").split())
 if owned:
     for event, groups in list(hooks.items()):
+        if (event == "claudeHooksImported" and type(groups) is bool) or (
+            event == "importedClaudeHooks"
+            and isinstance(groups, list)
+            and all(isinstance(item, str) for item in groups)
+        ):
+            continue
         if not isinstance(groups, list):
             fail(f"{target}: hooks.{event} must be a list")
         surviving = []
@@ -576,10 +582,16 @@ if owned:
                 fail(f"{target}: hooks.{event} must contain hook groups")
             remaining = []
             for entry in group["hooks"]:
-                if not isinstance(entry, dict) or not isinstance(entry.get("command"), str):
+                if not isinstance(entry, dict):
+                    fail(f"{target}: hooks.{event} must contain command objects")
+                cmd = entry.get("command")
+                if not isinstance(cmd, str):
+                    if cmd is None and entry.get("type") == "command":
+                        remaining.append(entry)
+                        continue
                     fail(f"{target}: hooks.{event} must contain command objects")
                 try:
-                    argv = shlex.split(entry["command"])
+                    argv = shlex.split(cmd)
                 except ValueError:
                     argv = []
                 if argv and Path(argv[0]).name in ("python", "python3"):
@@ -587,7 +599,7 @@ if owned:
                     while argv and argv[0] in ("-u", "-B"):
                         argv = argv[1:]
                 if argv and Path(argv[0]).name in owned:
-                    changed.append(entry["command"])
+                    changed.append(cmd)
                 else:
                     remaining.append(entry)
             if remaining or not group["hooks"]:
@@ -1073,7 +1085,7 @@ for event, groups in template["hooks"].items():
 PYDROID
     ) || return $?
     settings_hooks_merge "$1" "$DROID_SETTINGS_PATH" "$specs" \
-        'agent-do-session-start.py agent-do-prompt-router.py agent-do-pretooluse-check.py agent-do-posttooluse.py agent-do-stop-gate.py'
+        'agent-do-session-start.py agent-do-session-start.sh agent-do-prompt-router.py agent-do-pretooluse-check.py agent-do-posttooluse.py agent-do-stop-gate.py agent-do-correction-keys.py agent-do-now-stamp.py agent-do-coord-doorbell.py agent-do-coord-stop.sh agent-do-zpc-write-nudge.sh agent-do-zpc-position-nudge.sh agent-do-quantity-check.py agent-do-prose-lint.py agent-do-prose-stop-gate.py agent-do-hygiene-stop-gate.py agent-do-zpc-trigger.py agent-do-touch-ledger.py agent-do-design-check.py agent-do-design-stop-gate.py agent-do-pulse-record.sh'
 }
 
 install_droid_hooks() {
