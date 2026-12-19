@@ -2899,8 +2899,13 @@ fn cmd_doctor(probe: bool, json: bool) -> ! {
 /// drop lifecycle, and the Claude prompt-router hook for identity. Every step
 /// is recorded with its command and verdict; the first failure stops it.
 
-const PROBE_STRIP: [&str; 12] = [
+const PROBE_STRIP: [&str; 17] = [
     "CODEX_THREAD_ID",
+    "DROID_SESSION_ID",
+    "FACTORY_SESSION_ID",
+    "CURSOR_SESSION_ID",
+    "AMP_THREAD_ID",
+    "AMP_CURRENT_THREAD_ID",
     "CLAUDE_THREAD_ID",
     "CLAUDE_SESSION_ID",
     "CLAUDE_AGENT_ID",

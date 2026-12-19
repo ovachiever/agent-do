@@ -496,8 +496,15 @@ Examples:
 """
 
 
+# Kept standalone for compatibility probes; test_runtimes_registry.py checks
+# these tables against the canonical lib/runtimes.json registry.
 THREAD_CANDIDATES: list[tuple[str, str]] = [
     ("codex", "CODEX_THREAD_ID"),
+    ("droid", "DROID_SESSION_ID"),
+    ("droid", "FACTORY_SESSION_ID"),
+    ("cursor", "CURSOR_SESSION_ID"),
+    ("amp", "AMP_THREAD_ID"),
+    ("amp", "AMP_CURRENT_THREAD_ID"),
     ("claude", "CLAUDE_THREAD_ID"),
     ("claude", "CLAUDE_SESSION_ID"),
     ("claude", "CLAUDE_AGENT_ID"),
@@ -511,11 +518,15 @@ STALE_AFTER_SECONDS = IDLE_WINDOW_SECONDS
 TOMBSTONE_SECONDS = int(os.environ.get("AGENT_DO_COORD_TOMBSTONE_SECONDS", str(24 * 60 * 60)))
 PRUNE_SECONDS = int(os.environ.get("AGENT_DO_COORD_PRUNE_SECONDS", str(7 * 24 * 60 * 60)))
 
-RUNTIMES = ("claude", "codex", "antigravity", "opencode", "human", "other")
+RUNTIMES = ("codex", "claude", "antigravity", "opencode", "droid", "cursor", "amp", "human", "other")
 
 # Executable names the ancestry walk recognizes as agent runtimes, and the
 # runtime each one is. `agy` is the Antigravity CLI.
-RUNTIME_EXECUTABLES = {"claude": "claude", "codex": "codex", "agy": "antigravity", "opencode": "opencode"}
+# The generic alias "agent" is only safe after dispatch verifies its vendor.
+RUNTIME_EXECUTABLES = {
+    "codex": "codex", "claude": "claude", "agy": "antigravity", "opencode": "opencode",
+    "droid": "droid", "cursor-agent": "cursor", "amp": "amp",
+}
 
 # Runtimes whose session is bound to the runtime process by the runtime's own
 # hook instead of riding the environment. The Antigravity CLI names its
@@ -1532,12 +1543,11 @@ def detect_runtime(identity_source: str, host_runtime: str | None = None) -> str
     override = os.environ.get("AGENT_DO_COORD_RUNTIME")
     if override in RUNTIMES:
         return override
-    if identity_source.startswith("CODEX"):
-        return "codex"
+    for runtime, variable in THREAD_CANDIDATES:
+        if identity_source == variable:
+            return runtime
     if identity_source.startswith("CLAUDE") or os.environ.get("CLAUDECODE"):
         return "claude"
-    if identity_source.startswith("OPENCODE"):
-        return "opencode"
     return "other"
 
 
@@ -1678,18 +1688,15 @@ def host_bound_identity(runtime: str, anchor_pid: int | None, *, nested: bool = 
     return refused(message)
 
 
-def opencode_identity(session: str) -> dict[str, Any] | None:
-    """The shell identity of the OpenCode session that `session` names, or None.
-
-    OpenCode names its session in every shell it runs, so the session's own
-    commands register as that thread. Its hooks name the same id in a payload
-    or an override; keyed as `session-<12>` they would be a second peer beside
-    the first. Only the complete id counts as the same one.
-    """
-    value = os.environ.get("OPENCODE_SESSION_ID", "")
-    if not same_runtime_id(session, value):
-        return None
-    return {"agent_id": f"opencode-{compact(value)}", "source": "OPENCODE_SESSION_ID", "raw": value, "session": None}
+def native_session_identity(session: str) -> dict[str, Any] | None:
+    """Keep native shell and hook identities on the same row, using full ids."""
+    for runtime, variable in THREAD_CANDIDATES:
+        if runtime not in {"opencode", "droid", "cursor", "amp"}:
+            continue
+        value = os.environ.get(variable, "")
+        if same_runtime_id(session, value):
+            return {"agent_id": f"{runtime}-{compact(value)}", "source": variable, "raw": value, "session": None}
+    return None
 
 
 def derive_identity(
@@ -1783,7 +1790,7 @@ def derive_identity(
         # A hook payload named the session that generated the event. It
         # outranks an inherited pin: the hook reports for its own session
         # whatever environment it runs in.
-        native_thread = opencode_identity(payload_session)
+        native_thread = native_session_identity(payload_session)
         if native_thread:
             return native_thread
         short = compact(payload_session)[:12]
@@ -1800,7 +1807,7 @@ def derive_identity(
 
     explicit = os.environ.get("AGENT_DO_COORD_SESSION")
     if explicit:
-        native_thread = opencode_identity(explicit)
+        native_thread = native_session_identity(explicit)
         if native_thread:
             return native_thread
         short = compact(explicit)[:12]

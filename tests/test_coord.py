@@ -53,6 +53,8 @@ def main() -> int:
         subprocess.run(["git", "init", "-q"], cwd=project, check=True)
 
         env_base = dict(os.environ)
+        for variable, _ in json.loads((ROOT / "lib/runtimes.json").read_text())["identity_variables"]:
+            env_base.pop(variable, None)
         # A real session's pinned or runtime-inherited identity would override fixture identities.
         for key in (
             "MANNA_SESSION_ID",

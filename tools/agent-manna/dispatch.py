@@ -22,22 +22,28 @@ from contextlib import contextmanager
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
-PREFIXES = ('ANTIGRAVITY_', 'MANNA_', 'CLAUDE', 'CODEX_', 'OPENCODE', 'AGENT_DO_COORD_', 'TMUX', 'DIRENV_')
-RUNTIMES = ('codex', 'claude', 'antigravity', 'opencode')
+REGISTRY = json.loads((ROOT / 'lib/runtimes.json').read_text())
+if REGISTRY['contract'] != 'agent-do-runtimes/1':
+    raise ValueError('Unsupported runtime registry')
+PREFIXES = tuple(REGISTRY['clear_prefixes'])
+RUNTIMES = tuple(REGISTRY['runtimes'])
 # First line of the plugin install.sh writes (OPENCODE_PLUGIN_STAMP there).
 OPENCODE_PLUGIN_STAMP = '// agent-do-opencode-plugin '
 PARENT_LEAD_PATTERN = r'[A-Za-z0-9._:-]{1,128}'
-NATIVE_SESSION_NAMES = ('ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'OPENCODE_SESSION_ID',
-                        'CLAUDE_SESSION_ID', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_THREAD_ID')
+NATIVE_SESSION_NAMES = ('ANTIGRAVITY_CONVERSATION_ID', *(row[0] for row in REGISTRY['identity_variables']))
+
 
 
 class Refused(Exception):
     pass
 
 
-def run(argv, *, cwd=None, env=None, check=True):
-    result = subprocess.run([str(x) for x in argv], cwd=cwd, env=env,
-                            text=True, capture_output=True)
+def run(argv, *, cwd=None, env=None, check=True, timeout=None):
+    try:
+        result = subprocess.run([str(x) for x in argv], cwd=cwd, env=env,
+                                text=True, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise Refused(f"{Path(argv[0]).name} readiness command timed out; check connectivity and authentication") from exc
     if check and result.returncode:
         raise Refused(f"{shlex.join([str(x) for x in argv[:4]])}: {result.stderr.strip() or result.stdout.strip()}")
     return result
@@ -114,7 +120,7 @@ def caller_lead(binary, root, override=None):
 
 
 def locate_runtime(runtime):
-    name = {'codex': 'codex', 'claude': 'claude', 'antigravity': 'agy', 'opencode': 'opencode'}[runtime]
+    names = REGISTRY['runtimes'][runtime]['executables']
     env = clean_environment()
     # Login configuration supplies the normal user PATH, without caller identity.
     shell = env.get('SHELL', '/bin/sh')
@@ -123,13 +129,19 @@ def locate_runtime(runtime):
     home = Path.home()
     versions = sorted((home / '.nvm/versions/node').glob('v*/bin'),
                       key=lambda p: tuple(int(n) for n in re.findall(r'\d+', p.parent.name)), reverse=True)
-    paths += [str(p) for p in versions] + [str(home / '.opencode/bin'), str(home / '.local/bin'), '/opt/homebrew/bin',
-              '/usr/local/bin', str(home / '.npm-global/bin'), str(home / '.npm/bin')]
-    for directory in paths:
-        candidate = Path(directory) / name
-        if directory and candidate.is_file() and os.access(candidate, os.X_OK):
+    paths += [str(p) for p in versions] + [str(Path(p).expanduser()) for p in REGISTRY['extra_search_dirs']]
+    for name in names:
+        for directory in paths:
+            candidate = Path(directory) / name
+            if not directory or not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+            if name == 'agent':
+                # A generic executable name is not sufficient vendor evidence.
+                result = run([candidate, '--help'], env=env, check=False, timeout=20)
+                if result.returncode or not re.search(r'Cursor(?:\s+AI)?\s+Agent', result.stdout + result.stderr, re.I):
+                    continue
             return str(candidate.absolute())
-    raise Refused(f'Runtime executable {name} not found in clean login PATH or supported locations')
+    raise Refused(f"Runtime executable {' or '.join(names)} not found in clean login PATH or supported locations")
 
 
 def verify_handoff(root, issue):
@@ -273,13 +285,16 @@ def launch_plan(root, row, shown, args):
         raise Refused(f'{item_id}: item is not ready')
     verify_handoff(root, issue)
     profile = shown.get('dispatch_resolved') or {}
+    if args.runtime and args.runtime != profile.get('runtime'):
+        profile = {}
     runtime = args.runtime or profile.get('runtime') or 'codex'
     if runtime not in RUNTIMES:
         raise Refused(f'Unsupported runtime: {runtime}')
     model = args.model if args.model is not None else profile.get('model')
     if not model:
-        model = {'codex': 'gpt-6-astra', 'claude': 'fable', 'antigravity': '', 'opencode': 'openai/gpt-6-astra'}[runtime]
-    level = args.level or profile.get('level') or ('high' if runtime in {'antigravity', 'opencode'} else 'max')
+        model = {'codex': 'gpt-6-astra', 'claude': 'fable', 'antigravity': '', 'opencode': 'openai/gpt-6-astra',
+                 'droid': 'claude-opus-5-5', 'cursor': 'gpt-5', 'amp': 'openai/gpt-6-astra'}[runtime]
+    level = args.level or profile.get('level') or ('high' if runtime in {'antigravity', 'opencode', 'droid', 'cursor', 'amp'} else 'max')
     if level not in {'low', 'med', 'high', 'xhigh', 'max'}:
         raise Refused(f'Unsupported level: {level}')
     if runtime == 'antigravity' and level == 'max':
@@ -309,22 +324,109 @@ def launch_plan(root, row, shown, args):
         argv += ['--model', model, '--effort', effort, '--', brief]
     elif runtime == 'opencode':
         argv += ['--standalone', '--auto', '--prompt', brief]
+    elif runtime == 'droid':
+        plan['worker_session'] = '<worker-session-id>'
+        plan['settings_path'] = str(Path(plan['working_directory']) / '.dev/manna-runtime-settings/<worker-session-id>.json')
+        plan['settings'] = {'model': model, 'reasoningEffort': effort}
+        argv += ['--settings', plan['settings_path'], '--auto', 'high', brief]
+    elif runtime == 'cursor':
+        plan['worker_session'] = '<cursor-chat-id>'
+        argv += ['--resume', plan['worker_session'], '--force', '--trust', '--approve-mcps']
+        argv += (['--model', model] if model else []) + [brief]
+    elif runtime == 'amp':
+        argv += ['--no-ide', '--no-remote-control-terminal']
+        argv += (['--model', model] if '/' in model else ['--mode', model]) if model else []
+        argv += ['--effort', effort] if effort in {'low', 'medium', 'high', 'xhigh', 'max'} else []
+        plan['stdin'] = brief
     else:
         argv += (['--model', model] if model else []) + ['--effort', effort, '--prompt-interactive', brief]
-    prefix = shlex.quote(str(Path(executable).parent)) + ':'
+    plan.update(argv=argv, brief=brief)
+    plan['command'] = worker_command(plan)
+    return plan
+
+
+def worker_command(plan):
+    runtime = plan['runtime']
+    prefix = shlex.quote(str(Path(plan['executable']).parent)) + ':'
     if runtime == 'antigravity':
         prefix += shlex.quote(str(Path.home() / '.local/bin')) + ':'
     command = 'export PATH=' + prefix + '"$PATH"; '
     if runtime == 'antigravity':
         command += 'unset SSH_CLIENT SSH_CONNECTION SSH_TTY; '
     elif runtime == 'opencode':
-        # OPENCODE* is cleared for every worker. The config directory is the one
-        # setting among them the preflight relied on, so the worker gets it back.
         if os.environ.get('OPENCODE_CONFIG_DIR'):
             command += 'export OPENCODE_CONFIG_DIR=' + shlex.quote(os.environ['OPENCODE_CONFIG_DIR']) + '; '
-        command += 'export OPENCODE_CONFIG_CONTENT=' + shlex.quote(opencode_config(model, effort)) + '; '
-    command += 'exec ' + shlex.join(argv)
-    plan.update(argv=argv, command=command, brief=brief)
+        command += 'export OPENCODE_CONFIG_CONTENT=' + shlex.quote(opencode_config(plan['model'], plan['effort'])) + '; '
+    elif runtime in {'droid', 'cursor'}:
+        variable = 'DROID_SESSION_ID' if runtime == 'droid' else 'CURSOR_SESSION_ID'
+        command += f"export {variable}=" + shlex.quote(plan['worker_session']) + '; '
+    if runtime == 'amp':
+        if os.environ.get('AMP_SETTINGS_FILE'):
+            command += 'export AMP_SETTINGS_FILE=' + shlex.quote(os.environ['AMP_SETTINGS_FILE']) + '; '
+        # Amp reads a piped initial message in interactive mode when stdout is
+        # still the tmux terminal. Redirecting stdout would enable execute mode.
+        command += "printf '%s\\n' " + shlex.quote(plan['stdin']) + ' | '
+    return command + 'exec ' + shlex.join(plan['argv'])
+
+
+def cursor_preflight(executable):
+    refusal = 'Cursor is offline or unauthenticated; run cursor-agent login before dispatch'
+    try:
+        result = run([executable, 'status', '--format', 'json'], env=clean_environment(), check=False, timeout=20)
+    except Refused as exc:
+        raise Refused(refusal) from exc
+    try:
+        authenticated = json.loads(result.stdout).get('isAuthenticated') is True
+    except (ValueError, AttributeError):
+        authenticated = False
+    if result.returncode or not authenticated:
+        raise Refused(refusal)
+
+
+def amp_preflight(executable):
+    env = clean_environment()
+    version = run([executable, '--version'], env=env, check=False, timeout=20)
+    if version.returncode or not version.stdout.strip():
+        raise Refused('Amp version unavailable; check amp --version before dispatch')
+    result = run([executable, 'account', 'list', '--json'], env=env, check=False, timeout=20)
+    try:
+        accounts = json.loads(result.stdout).get('accounts')
+        saved = isinstance(accounts, list) and any(isinstance(row, dict) and row.get('userID') for row in accounts)
+    except (ValueError, AttributeError):
+        saved = False
+    if not env.get('AMP_API_KEY', '').strip() and (result.returncode or not saved):
+        raise Refused('Amp has no saved account; run amp login before dispatch')
+
+
+def prepare_runtime(plan):
+    """Realize launch-only state once, after the canonical plan has been rechecked."""
+    plan = dict(plan, argv=list(plan['argv']))
+    runtime = plan['runtime']
+    if runtime == 'cursor':
+        cursor_preflight(plan['executable'])
+        result = run([plan['executable'], 'create-chat'], env=clean_environment(), check=False, timeout=20)
+        chat = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{7,127}', chat):
+            raise Refused('Cursor create-chat failed; check connectivity and run cursor-agent login before dispatch')
+        plan['worker_session'] = chat
+        plan['argv'][plan['argv'].index('--resume') + 1] = chat
+    elif runtime == 'droid':
+        session = str(uuid.uuid4())
+        plan['worker_session'] = session
+        settings = Path(plan['settings_path'].replace('<worker-session-id>', session))
+        if not settings.resolve().is_relative_to(Path(plan['working_directory']).resolve()):
+            raise Refused('Droid settings path escapes the worker checkout')
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        # Never overwrite a previous worker's settings or follow a file symlink.
+        fd = os.open(settings, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(plan['settings'], handle)
+            handle.write('\n')
+        plan['settings_path'] = str(settings)
+        plan['argv'][plan['argv'].index('--settings') + 1] = str(settings)
+    elif runtime == 'amp':
+        amp_preflight(plan['executable'])
+    plan['command'] = worker_command(plan)
     return plan
 
 
@@ -450,6 +552,7 @@ def dispatch_one(root, plan, target, *, caller_principal=None):
                 if (root / '.zpc').exists() and not (path / '.zpc').exists() and not (path / '.zpc').is_symlink():
                     (path / '.zpc').symlink_to(root / '.zpc', target_is_directory=True)
                     linked = True
+            plan = prepare_runtime(plan)
             sanitize_server(target, env)
             result = run([*tmux_prefix(target), 'new-session', '-d', '-P', '-F', '#{pane_id}\t#{pane_pid}\t#{session_id}',
                           '-s', session, '-c', path, 'sh -lc ' + shlex.quote(plan['command'])], env=env)

@@ -1,0 +1,113 @@
+{
+  "contract": "agent-do-runtimes/1",
+  "runtimes": {
+    "codex": {
+      "executables": [
+        "codex"
+      ]
+    },
+    "claude": {
+      "executables": [
+        "claude"
+      ]
+    },
+    "antigravity": {
+      "executables": [
+        "agy"
+      ]
+    },
+    "opencode": {
+      "executables": [
+        "opencode"
+      ]
+    },
+    "droid": {
+      "executables": [
+        "droid"
+      ]
+    },
+    "cursor": {
+      "executables": [
+        "cursor-agent",
+        "agent"
+      ]
+    },
+    "amp": {
+      "executables": [
+        "amp"
+      ]
+    }
+  },
+  "extra_search_dirs": [
+    "~/.amp/bin",
+    "~/.local/share/cursor-agent",
+    "~/.factory/bin",
+    "~/.opencode/bin",
+    "~/.local/bin",
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "~/.npm-global/bin",
+    "~/.npm/bin"
+  ],
+  "identity_variables": [
+    [
+      "CODEX_THREAD_ID",
+      "codex"
+    ],
+    [
+      "DROID_SESSION_ID",
+      "droid"
+    ],
+    [
+      "FACTORY_SESSION_ID",
+      "droid"
+    ],
+    [
+      "CURSOR_SESSION_ID",
+      "cursor"
+    ],
+    [
+      "AMP_THREAD_ID",
+      "amp"
+    ],
+    [
+      "AMP_CURRENT_THREAD_ID",
+      "amp"
+    ],
+    [
+      "CLAUDE_THREAD_ID",
+      "claude"
+    ],
+    [
+      "CLAUDE_SESSION_ID",
+      "claude"
+    ],
+    [
+      "CLAUDE_AGENT_ID",
+      "claude"
+    ],
+    [
+      "CLAUDE_CODE_SESSION_ID",
+      "claude"
+    ],
+    [
+      "OPENCODE_SESSION_ID",
+      "opencode"
+    ]
+  ],
+  "clear_prefixes": [
+    "ANTIGRAVITY_",
+    "MANNA_",
+    "CLAUDE",
+    "CODEX_",
+    "OPENCODE",
+    "DROID_SESSION_",
+    "FACTORY_SESSION_",
+    "CURSOR_SESSION_",
+    "AMP_THREAD_",
+    "AMP_CURRENT_THREAD_",
+    "AGENT_DO_COORD_",
+    "TMUX",
+    "DIRENV_"
+  ]
+}

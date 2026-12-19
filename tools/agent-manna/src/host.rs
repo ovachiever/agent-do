@@ -58,17 +58,25 @@ const READABLE_BINDING_VERSIONS: [u32; 2] = [2, BINDING_VERSION];
 /// `claude` and `codex` are listed so the *nearest* runtime decides: an `agy`
 /// started inside a Claude session is Antigravity, and a Claude session
 /// started inside `agy` is Claude.
-const RUNTIME_EXECUTABLES: [(&str, &str); 4] = [
+const RUNTIME_EXECUTABLES: [(&str, &str); 7] = [
     ("claude", "claude"),
     ("codex", "codex"),
     ("agy", ANTIGRAVITY),
     ("opencode", "opencode"),
+    ("droid", "droid"),
+    ("cursor-agent", "cursor"),
+    ("amp", "amp"),
 ];
 
 /// Presence, including an empty value, withholds operator authority. These
 /// are evidence of an agent context, never evidence of a human context.
 pub const OPERATOR_AGENT_MARKERS: &[&str] = &[
     "CODEX_THREAD_ID",
+    "DROID_SESSION_ID",
+    "FACTORY_SESSION_ID",
+    "CURSOR_SESSION_ID",
+    "AMP_THREAD_ID",
+    "AMP_CURRENT_THREAD_ID",
     "CODEX_SESSION_ID",
     "CODEX_SANDBOX",
     "CLAUDE_THREAD_ID",

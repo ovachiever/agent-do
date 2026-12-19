@@ -73,6 +73,9 @@ pub enum DispatchRuntime {
     Claude,
     Antigravity,
     Opencode,
+    Droid,
+    Cursor,
+    Amp,
 }
 
 impl std::fmt::Display for DispatchRuntime {
@@ -82,6 +85,9 @@ impl std::fmt::Display for DispatchRuntime {
             DispatchRuntime::Claude => write!(f, "claude"),
             DispatchRuntime::Antigravity => write!(f, "antigravity"),
             DispatchRuntime::Opencode => write!(f, "opencode"),
+            DispatchRuntime::Droid => write!(f, "droid"),
+            DispatchRuntime::Cursor => write!(f, "cursor"),
+            DispatchRuntime::Amp => write!(f, "amp"),
         }
     }
 }
@@ -95,8 +101,11 @@ impl FromStr for DispatchRuntime {
             "claude" => Ok(DispatchRuntime::Claude),
             "antigravity" | "agy" => Ok(DispatchRuntime::Antigravity),
             "opencode" => Ok(DispatchRuntime::Opencode),
+            "droid" | "factory" => Ok(DispatchRuntime::Droid),
+            "cursor" | "cursor-agent" => Ok(DispatchRuntime::Cursor),
+            "amp" | "ampcode" => Ok(DispatchRuntime::Amp),
             _ => Err(format!(
-                "Invalid dispatch runtime '{}'. Valid options: codex, claude, antigravity, opencode",
+                "Invalid dispatch runtime '{}'. Valid options: codex, claude, antigravity, opencode, droid, cursor, amp",
                 value
             )),
         }
@@ -380,7 +389,7 @@ pub struct CreateDispatchArgs {
     #[arg(long, alias = "dispatch-actor", value_name = "ACTOR")]
     pub actor: Option<String>,
 
-    /// Target worker runtime (codex, claude, antigravity, opencode)
+    /// Target worker runtime (codex, claude, antigravity, opencode, droid, cursor, amp)
     #[arg(long, alias = "dispatch-runtime", value_name = "RUNTIME")]
     pub runtime: Option<String>,
 
@@ -503,7 +512,7 @@ pub struct UpdateDispatchArgs {
     #[arg(long, alias = "dispatch-actor", value_name = "ACTOR")]
     pub actor: Option<String>,
 
-    /// Target worker runtime: codex, claude, antigravity, opencode (empty string clears it)
+    /// Target worker runtime: codex, claude, antigravity, opencode, droid, cursor, amp (empty string clears it)
     #[arg(long, alias = "dispatch-runtime", value_name = "RUNTIME")]
     pub runtime: Option<String>,
 
@@ -813,6 +822,12 @@ pub struct RuntimeStaffingMap {
     pub antigravity: Option<RuntimeStaffingConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode: Option<RuntimeStaffingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub droid: Option<RuntimeStaffingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<RuntimeStaffingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amp: Option<RuntimeStaffingConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -941,6 +956,9 @@ pub struct NormalizedRuntimes {
     pub claude: NormalizedRuntimeStaffing,
     pub antigravity: NormalizedRuntimeStaffing,
     pub opencode: NormalizedRuntimeStaffing,
+    pub droid: NormalizedRuntimeStaffing,
+    pub cursor: NormalizedRuntimeStaffing,
+    pub amp: NormalizedRuntimeStaffing,
 }
 
 impl NormalizedRuntimes {
@@ -950,6 +968,9 @@ impl NormalizedRuntimes {
             DispatchRuntime::Claude => &self.claude,
             DispatchRuntime::Antigravity => &self.antigravity,
             DispatchRuntime::Opencode => &self.opencode,
+            DispatchRuntime::Droid => &self.droid,
+            DispatchRuntime::Cursor => &self.cursor,
+            DispatchRuntime::Amp => &self.amp,
         }
     }
 }
@@ -1010,7 +1031,10 @@ impl StaffingPolicy {
                 codex: empty_runtime.clone(),
                 claude: empty_runtime.clone(),
                 antigravity: empty_runtime.clone(),
-                opencode: empty_runtime,
+                opencode: empty_runtime.clone(),
+                droid: empty_runtime.clone(),
+                cursor: empty_runtime.clone(),
+                amp: empty_runtime,
             },
             intents: StaffingIntents::default(),
         }
@@ -1073,6 +1097,9 @@ impl StaffingPolicy {
             claude: normalize_runtime(config.runtimes.claude.as_ref())?,
             antigravity: normalize_runtime(config.runtimes.antigravity.as_ref())?,
             opencode: normalize_runtime(config.runtimes.opencode.as_ref())?,
+            droid: normalize_runtime(config.runtimes.droid.as_ref())?,
+            cursor: normalize_runtime(config.runtimes.cursor.as_ref())?,
+            amp: normalize_runtime(config.runtimes.amp.as_ref())?,
         };
 
         for (_, intent) in &mut config.intents.0 {
@@ -1383,9 +1410,8 @@ fn builtin_intent_runtime(intent: &str) -> Option<DispatchRuntime> {
         "engineering" | "verification" | "audit" | "spec_audit" | "systems_math" => {
             Some(DispatchRuntime::Codex)
         }
-        "surface_and_sweep" | "corpus_synthesis" | "data_arch" | "design" | "fast_code_ui" | "corpus_audit" => {
-            Some(DispatchRuntime::Antigravity)
-        }
+        "surface_and_sweep" | "corpus_synthesis" | "data_arch" | "design" | "fast_code_ui"
+        | "corpus_audit" => Some(DispatchRuntime::Antigravity),
         "product_ux" | "editorial" | "feature" | "architecture" | "editorial_prose" => {
             Some(DispatchRuntime::Claude)
         }
@@ -1697,7 +1723,7 @@ intents:
             "opencode".parse::<DispatchRuntime>().unwrap(),
             DispatchRuntime::Opencode
         );
-        assert!("cursor".parse::<DispatchRuntime>().is_err());
+        assert!("unknown".parse::<DispatchRuntime>().is_err());
 
         assert_eq!(
             "flagship".parse::<DispatchTier>().unwrap(),

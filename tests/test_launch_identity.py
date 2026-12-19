@@ -471,7 +471,7 @@ else:
             self.assertEqual(env[variable], "")
             manna = self.run_json([MANNA, "identity", "--json"], env, runtime=runtime)
             coord = self.run_json([COORD, "whoami", "--json"], env, runtime=runtime)
-            self.assertEqual(manna["session"], "claude-36cfe86c290c4a17")
+            self.assertEqual(manna["session"], "cursor-36cfe86c290c4a17")
             self.assertEqual(manna["identity_health"]["status"], "consistent")
             self.assertTrue(coord["identity_health"]["ready"])
             self.assertEqual(coord["identity_health"], manna["identity_health"])

@@ -62,6 +62,31 @@
       "why": "Codex's own thread id; first environment candidate for Manna and for coord"
     },
     {
+      "name": "DROID_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "Droid session identity; clear on fresh launch so the worker cannot inherit its parent session"
+    },
+    {
+      "name": "FACTORY_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "Droid session identity; clear on fresh launch so the worker cannot inherit its parent session"
+    },
+    {
+      "name": "CURSOR_SESSION_ID",
+      "read_by": "manna, coord",
+      "why": "Cursor session identity; clear on fresh launch so the worker cannot inherit its parent session"
+    },
+    {
+      "name": "AMP_THREAD_ID",
+      "read_by": "manna, coord",
+      "why": "Amp session identity; clear on fresh launch so the worker cannot inherit its parent session"
+    },
+    {
+      "name": "AMP_CURRENT_THREAD_ID",
+      "read_by": "manna, coord",
+      "why": "Amp session identity; clear on fresh launch so the worker cannot inherit its parent session"
+    },
+    {
       "name": "CLAUDE_THREAD_ID",
       "read_by": "manna, coord",
       "why": "environment candidate for a Claude session"
@@ -69,7 +94,7 @@
     {
       "name": "CLAUDE_SESSION_ID",
       "read_by": "manna, coord",
-      "why": "exported by the Claude and Cursor session-start hooks from their payload, over an inherited value; a session with no hook registered still reads what it inherited"
+      "why": "exported by the Claude session-start hook from its payload, over an inherited value; a session with no hook registered still reads what it inherited"
     },
     {
       "name": "CLAUDE_AGENT_ID",
@@ -285,6 +310,27 @@
         "pinned": "the caller holds a complete MANNA_SESSION_ID and MANNA_SESSION_TOKEN: that lane in Manna, as under every runtime. In coord beneath agy it is named by its proof and by nothing it says: a session it names (AGENT_DO_COORD_SESSION, or a hook payload) is accepted only when that session's record already carries the same proof, and is refused with exit 2 when it is bound to another proof, carries none, has no record, or the store cannot be read; naming none, it is the session coord minted for the proof. Checked when the caller is identified and again under the store lock in every section that writes"
       },
       "unseen_ancestry": "where Manna cannot read the process table, or it does not show the caller's ancestry to the root, and the shell carries no marker, Manna cannot know whether a runtime is above it: a session id in the environment is read as under Claude or Codex, and a terminal on stdin never makes the caller the operator (the refusal is unpinned and says why). Manna asks only the system's ps by path, never one found through PATH. Clearing the variables above at launch is what keeps a command that blinds Manna from reading its launcher's"
+    },
+    "droid": {
+      "executable": "droid",
+      "session": "the runtime session or thread id",
+      "carried_by": "environment: DROID_SESSION_ID (FACTORY_SESSION_ID is also accepted)",
+      "manna_label": "droid-<first 16 alphanumerics of the session id>",
+      "coord_agent": "droid-<first 16 alphanumerics of the session id>"
+    },
+    "cursor": {
+      "executable": "cursor-agent",
+      "session": "the runtime session or thread id",
+      "carried_by": "environment: CURSOR_SESSION_ID",
+      "manna_label": "cursor-<first 16 alphanumerics of the session id>",
+      "coord_agent": "cursor-<first 16 alphanumerics of the session id>"
+    },
+    "amp": {
+      "executable": "amp",
+      "session": "the runtime session or thread id",
+      "carried_by": "environment: AMP_THREAD_ID (AMP_CURRENT_THREAD_ID is also accepted)",
+      "manna_label": "amp-<first 16 alphanumerics of the session id>",
+      "coord_agent": "amp-<first 16 alphanumerics of the session id>"
     }
   }
 }

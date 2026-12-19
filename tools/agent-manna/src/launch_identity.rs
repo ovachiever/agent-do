@@ -86,6 +86,21 @@ pub fn unavailable(reason: &str) -> Value {
            "status": "unavailable", "ready": false, "reason": reason})
 }
 
+/// Ordered environment identity candidates, validated against lib/runtimes.json.
+pub const ENVIRONMENT_IDENTITIES: &[(&str, &str)] = &[
+    ("codex", "CODEX_THREAD_ID"),
+    ("droid", "DROID_SESSION_ID"),
+    ("droid", "FACTORY_SESSION_ID"),
+    ("cursor", "CURSOR_SESSION_ID"),
+    ("amp", "AMP_THREAD_ID"),
+    ("amp", "AMP_CURRENT_THREAD_ID"),
+    ("claude", "CLAUDE_THREAD_ID"),
+    ("claude", "CLAUDE_SESSION_ID"),
+    ("claude", "CLAUDE_AGENT_ID"),
+    ("claude", "CLAUDE_CODE_SESSION_ID"),
+    ("opencode", "OPENCODE_SESSION_ID"),
+];
+
 /// Manna's resolution is authoritative for pins and host bindings. For an
 /// environment-borne identity, compare the full opaque ids, never the compact
 /// public labels: distinct threads can have the same displayed prefix.
@@ -101,14 +116,7 @@ pub fn health(source: IdentitySource) -> Value {
     // A pin selects Manna's proof, not the runtime or Coord's name. Retain
     // that basis but still disclose disagreements in the carried identities.
     if matches!(source, IdentitySource::Explicit) {
-        for (name, key) in [
-            ("codex", "CODEX_THREAD_ID"),
-            ("claude", "CLAUDE_THREAD_ID"),
-            ("claude", "CLAUDE_SESSION_ID"),
-            ("claude", "CLAUDE_AGENT_ID"),
-            ("claude", "CLAUDE_CODE_SESSION_ID"),
-            ("opencode", "OPENCODE_SESSION_ID"),
-        ] {
+        for &(name, key) in ENVIRONMENT_IDENTITIES {
             if nonempty(key).is_some() {
                 runtime = Some(name);
                 variable = Some(key);
@@ -166,4 +174,37 @@ pub fn health(source: IdentitySource) -> Value {
     });
     report["issues"] = json!(issues);
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_registry_matches_identity_and_operator_tables() {
+        let registry: Value =
+            serde_json::from_str(include_str!("../../../lib/runtimes.json")).unwrap();
+        assert_eq!(registry["contract"], "agent-do-runtimes/1");
+        let candidates: Vec<(&str, &str)> = registry["identity_variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row[1].as_str().unwrap(), row[0].as_str().unwrap()))
+            .collect();
+        assert_eq!(candidates, ENVIRONMENT_IDENTITIES);
+        let launch: Value = serde_json::from_str(LAUNCH_CONTRACT).unwrap();
+        for (runtime, variable) in candidates {
+            assert!(crate::host::OPERATOR_AGENT_MARKERS.contains(&variable));
+            assert!(launch["clear"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == variable));
+            assert!(registry["runtimes"].get(runtime).is_some());
+        }
+        for runtime in registry["runtimes"].as_object().unwrap().keys() {
+            let parsed: manna_core::staffing::DispatchRuntime = runtime.parse().unwrap();
+            assert_eq!(parsed.to_string(), *runtime);
+        }
+    }
 }

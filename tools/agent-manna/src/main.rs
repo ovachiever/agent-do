@@ -1046,14 +1046,7 @@ pub(crate) fn resolve_session_identity() -> Result<ResolvedIdentity, IdentityRef
     // a private proof under a machine-local key while exposing only coord's
     // compact public label. The same pattern covers hosts that provide their
     // own opaque Claude identity when the Claude env-file hook is unavailable.
-    for (runtime, variable) in [
-        ("codex", "CODEX_THREAD_ID"),
-        ("claude", "CLAUDE_THREAD_ID"),
-        ("claude", "CLAUDE_SESSION_ID"),
-        ("claude", "CLAUDE_AGENT_ID"),
-        ("claude", "CLAUDE_CODE_SESSION_ID"),
-        ("opencode", "OPENCODE_SESSION_ID"),
-    ] {
+    for &(runtime, variable) in launch_identity::ENVIRONMENT_IDENTITIES {
         if let Ok(opaque_id) = std::env::var(variable) {
             if !opaque_id.trim().is_empty() {
                 return runtime_session_identity(runtime, &opaque_id)
@@ -1164,14 +1157,7 @@ fn current_session_label() -> Option<String> {
         | HostSession::Unverified { .. } => return None,
         HostSession::Unseen { .. } | HostSession::Environment => {}
     }
-    for (runtime, variable) in [
-        ("codex", "CODEX_THREAD_ID"),
-        ("claude", "CLAUDE_THREAD_ID"),
-        ("claude", "CLAUDE_SESSION_ID"),
-        ("claude", "CLAUDE_AGENT_ID"),
-        ("claude", "CLAUDE_CODE_SESSION_ID"),
-        ("opencode", "OPENCODE_SESSION_ID"),
-    ] {
+    for &(runtime, variable) in launch_identity::ENVIRONMENT_IDENTITIES {
         if let Ok(opaque_id) = std::env::var(variable) {
             if let Ok(label) = runtime_session_label(runtime, &opaque_id) {
                 return Some(label);
@@ -4869,6 +4855,11 @@ mod tests {
         let _lock = ENV_MUTEX.lock().unwrap();
         let runtime_variables = [
             "CODEX_THREAD_ID",
+            "DROID_SESSION_ID",
+            "FACTORY_SESSION_ID",
+            "CURSOR_SESSION_ID",
+            "AMP_THREAD_ID",
+            "AMP_CURRENT_THREAD_ID",
             "CLAUDE_THREAD_ID",
             "CLAUDE_SESSION_ID",
             "CLAUDE_AGENT_ID",

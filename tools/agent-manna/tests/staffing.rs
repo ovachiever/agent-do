@@ -132,8 +132,35 @@ fn shipped_policy_staffs_opencode() {
     assert_eq!(resolved["model"], "openai/gpt-6-astra");
     assert_eq!(resolved["level"], "high");
     assert_eq!(resolved["isolation"], "worktree");
-    let refused = fx.run(&["create", "No such runtime", "--runtime", "cursor", "--json"]);
+    let refused = fx.run(&[
+        "create",
+        "No such runtime",
+        "--runtime",
+        "unknown",
+        "--json",
+    ]);
     assert_eq!(refused.status.code(), Some(1));
+}
+
+#[test]
+fn shipped_policy_staffs_new_runtimes_and_aliases() {
+    let fx = StaffingFixture::new();
+    fx.write_staffing_yaml(include_str!("../staffing.yaml"));
+    for (runtime, alias, model) in [
+        ("droid", "factory", "claude-opus-5-5"),
+        ("cursor", "cursor-agent", "gpt-5"),
+        ("amp", "ampcode", "openai/gpt-6-astra"),
+    ] {
+        for input in [runtime, alias] {
+            let created = fx.run_json(&["create", "Runtime fixture", "--runtime", input, "--json"]);
+            assert_eq!(created["issue"]["dispatch"]["runtime"], runtime);
+            let resolved = &created["dispatch_resolved"];
+            assert_eq!(resolved["runtime"], runtime);
+            assert_eq!(resolved["model"], model);
+            assert_eq!(resolved["level"], "high");
+            assert_eq!(resolved["isolation"], "worktree");
+        }
+    }
 }
 
 /// Exercise the exact documented policy, which is also the host deliverable.
@@ -766,7 +793,7 @@ runtimes:
     // Validation errors fail closed with exit 1.
     for invalid in [
         &["create", "Bad actor", "--actor", "lead", "--json"][..],
-        &["create", "Bad runtime", "--runtime", "cursor", "--json"][..],
+        &["create", "Bad runtime", "--runtime", "unknown", "--json"][..],
         &["create", "Bad tier", "--tier", "flaghsip", "--json"][..],
         &["create", "Bad level", "--level", "ultra", "--json"][..],
         &["create", "Bad isolation", "--isolation", "docker", "--json"][..],

@@ -13,7 +13,15 @@ fn candidate() -> std::path::PathBuf {
 fn agent_subshell_cannot_forge_gui_operator_with_all_markers_removed() {
     let temp = tempfile::TempDir::new().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    for runtime in ["claude", "codex", "agy", "opencode"] {
+    for runtime in [
+        "claude",
+        "codex",
+        "agy",
+        "opencode",
+        "droid",
+        "cursor-agent",
+        "amp",
+    ] {
         let executable = home.join(runtime);
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let output = Command::new(executable)
@@ -76,6 +84,8 @@ fn gui_operator_agent_child() {
     let runtime = std::env::var("MANNA_GUI_TEST_RUNTIME").unwrap();
     let runtime = if runtime == "agy" {
         "antigravity"
+    } else if runtime == "cursor-agent" {
+        "cursor"
     } else {
         &runtime
     };

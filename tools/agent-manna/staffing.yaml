@@ -21,6 +21,18 @@ runtimes:
     model: openai/gpt-6-astra
     level: high
     isolation: worktree
+  droid:
+    model: claude-opus-5-5
+    level: high
+    isolation: worktree
+  cursor:
+    model: gpt-5
+    level: high
+    isolation: worktree
+  amp:
+    model: openai/gpt-6-astra
+    level: high
+    isolation: worktree
 
 intents:
   engineering:

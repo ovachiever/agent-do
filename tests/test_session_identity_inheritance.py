@@ -67,7 +67,10 @@ _runtime_spec.loader.exec_module(runtime_fx)
 # Everything that can name a session or a runtime, removed from the suite's own
 # environment before any probe adds back what its case is about. The suite is
 # itself run from inside agent sessions.
-SCRUBBED = [*fx.THREAD_ENV_KEYS, "CLAUDE_ENV_FILE", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENT_DO_HOOK_RUNTIME",
+SCRUBBED = [*fx.THREAD_ENV_KEYS,
+            *(row[0] for row in json.loads((ROOT / "lib/runtimes.json").read_text())["identity_variables"]),
+            "CODEX_SESSION_ID", "CODEX_SANDBOX", "AGY_SESSION_ID",
+            "CLAUDE_ENV_FILE", "CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "AGENT_DO_HOOK_RUNTIME",
             "AGENT_DO_REPO", "ANTIGRAVITY_CONVERSATION_ID", "TMUX", "AGENT_DO_COORD_ANCHOR_NAMES"]
 
 PROMPT = "fix the failing test in src/app.txt"
@@ -435,11 +438,12 @@ def test_cursor_conversation_outranks_inherited_coord_session(root: Path, base: 
             want = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, **extra))
             target = "scripted-lane-coord"
         else:
-            want = itself(base, conversation, estate.primary)
+            want = fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, CURSOR_SESSION_ID=conversation))
             target = conversation
         check(f"Cursor {label}: command with returned env is the correct Manna owner",
               identity.get("proof") == want["proof"], repr(identity))
-        record = records(estate).get(coord_agent(target), {})
+        key = coord_agent(target) if label == "pin" else "cursor-" + conversation.replace("-", "")[:16]
+        record = records(estate).get(key, {})
         check(f"Cursor {label}: shared hook and returned env agree",
               returned.get("AGENT_DO_COORD_SESSION") == target
               and (record.get("manna") or {}).get("proof") == want["proof"], repr(record.get("manna")))
@@ -451,9 +455,9 @@ def test_cursor_conversation_outranks_inherited_coord_session(root: Path, base: 
     proc = child.run([sys.executable, str(CURSOR_PROMPT_ROUTER)], cwd=estate.primary,
                      env=dict(child.launch_env, AGENT_DO_REPO=str(HOOKS_TREE)),
                      stdin=json.dumps({"cwd": str(estate.primary), "conversation_id": child.session_id, "prompt": PROMPT}), hook=True)
-    record = records(estate).get(coord_agent(child.session_id), {})
+    record = records(estate).get("cursor-" + child.session_id.replace("-", "")[:16], {})
     check("Cursor prompt: conversation forwarded with correct proof",
-          proc.returncode == 0 and (record.get("manna") or {}).get("proof") == itself(base, child.session_id, estate.primary)["proof"])
+          proc.returncode == 0 and (record.get("manna") or {}).get("proof") == fx.manna_json(["identity"], cwd=estate.primary, env=dict(base, CURSOR_SESSION_ID=child.session_id))["proof"])
     child.stop()
     launcher.stop()
 
@@ -517,10 +521,15 @@ def test_claim_transition(root: Path, base: dict[str, str]) -> None:
           closed.stderr or closed.stdout)
     check("transition: and says the authority was evidence", "evidence" in closed.stdout, closed.stdout)
 
-    # The operator releases what nobody can present any more.
-    released = fx.operator_manna(["abandon", in_progress], cwd=estate.primary, env=base)
+    # This fixture's human terminal needs genuinely independent ancestry.
+    # A pty below the test runner is still below the real hosting agent.
+    operator_env = {key: value for key, value in base.items() if key != "MANNA_OPERATOR"}
+    code, text = runtime_fx.run_detached(
+        root, [fx.MANNA, "abandon", in_progress], cwd=estate.primary,
+        env=operator_env, label="inheritance-operator-release", terminal=True,
+    )
     row = estate.row(in_progress)
-    check("operator: releases the claim from a terminal", released.returncode == 0, released.stderr or released.stdout)
+    check("operator: releases the claim from a terminal", code == 0, text)
     check("operator: the item is open and unclaimed", row.get("status") == "open" and not row.get("claimed_by"), repr(row))
 
     reclaimed = session.shell([fx.MANNA, "claim", in_progress], estate.primary)

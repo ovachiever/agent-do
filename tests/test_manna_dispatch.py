@@ -466,6 +466,64 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.cli('reap', self.item)['reaped'][0]['id'], self.item)
         self.call(['git', 'show-ref', '--verify', '--quiet', 'refs/heads/manna/' + self.item], code=1)
 
+    def test_new_runtime_workers_through_real_tmux(self):
+        """Real dispatcher and terminal lifecycle, with local non-model executables."""
+        self.call(['tmux', '-L', self.socket, '-f', '/dev/null', 'new-session', '-d', '-s',
+                   'fixture-anchor', '-c', str(self.home), 'sleep 120'], env={**self.env, 'SHELL': '/bin/sh'})
+        for variable in ('DROID_SESSION_ID', 'FACTORY_SESSION_ID', 'CURSOR_SESSION_ID',
+                         'AMP_THREAD_ID', 'AMP_CURRENT_THREAD_ID'):
+            self.call(['tmux', '-L', self.socket, 'set-environment', '-g', variable, 'fixture-parent'])
+        chats = self.base / 'created-chats'
+        for runtime, name in [('droid', 'droid'), ('cursor', 'cursor-agent'), ('amp', 'amp')]:
+            capture = self.base / (runtime + '.json')
+            stub = self.bin / name
+            stub.write_text('#!' + sys.executable + '\n' + '''import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+if args == ['--version']:
+    print('2026-12-19'); sys.exit(0)
+if args == ['status', '--format', 'json']:
+    print(json.dumps({'isAuthenticated': True})); sys.exit(0)
+if args == ['account', 'list', '--json']:
+    print(json.dumps({'accounts': [{'userID': 'fixture'}]})); sys.exit(0)
+if args == ['create-chat']:
+    with open(CHATS, 'a') as handle: handle.write('created\\n')
+    print('12345678-abcd-4abc-8def-123456789abc'); sys.exit(0)
+stdin = sys.stdin.read() if RUNTIME == 'amp' else None
+settings = json.loads(Path(args[args.index('--settings') + 1]).read_text()) if '--settings' in args else None
+env = {key: value for key, value in os.environ.items() if key.startswith(
+    ('MANNA_', 'CODEX_', 'CLAUDE', 'DROID_SESSION_', 'FACTORY_SESSION_', 'CURSOR_SESSION_',
+     'AMP_THREAD_', 'AMP_CURRENT_THREAD_', 'AGENT_DO_COORD_'))}
+Path(CAPTURE).write_text(json.dumps({'argv': args, 'stdin': stdin, 'tty': os.isatty(1),
+                                  'env': env, 'settings': settings}))
+time.sleep(120)
+'''.replace('CHATS', repr(str(chats))).replace('RUNTIME', repr(runtime)).replace('CAPTURE', repr(str(capture))))
+            stub.chmod(0o755)
+            plan = self.cli('dispatch', self.item, '--runtime', runtime, '--isolation', 'checkout', '--plan-only')
+            self.assertFalse(capture.exists())
+            if runtime != 'amp':
+                self.assertFalse(chats.exists())
+            receipt = self.cli('dispatch', self.item, '--runtime', runtime, '--isolation', 'checkout')['launched'][0]
+            deadline = time.monotonic() + 5
+            while not capture.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(capture.exists(), runtime + ' fixture must execute in tmux')
+            captured = json.loads(capture.read_text())
+            self.assertTrue(captured['tty'])
+            if runtime == 'droid':
+                self.assertEqual(set(captured['env']), {'DROID_SESSION_ID'})
+                self.assertEqual(captured['settings'], {'model': 'claude-opus-5-5', 'reasoningEffort': 'high'})
+                self.assertRegex(captured['env']['DROID_SESSION_ID'], r'^[0-9a-f-]{36}$')
+            elif runtime == 'cursor':
+                self.assertEqual(captured['env'], {'CURSOR_SESSION_ID': '12345678-abcd-4abc-8def-123456789abc'})
+                self.assertEqual(captured['argv'][:2], ['--resume', captured['env']['CURSOR_SESSION_ID']])
+                self.assertEqual(chats.read_text(), 'created\n')
+            else:
+                self.assertEqual(captured['env'], {})
+                self.assertEqual(captured['stdin'], plan['items'][0]['brief'] + '\n')
+                self.assertNotIn('--execute', captured['argv'])
+            self.call(['tmux', '-L', self.socket, 'kill-session', '-t', '=' + receipt['session_name']])
+
     def test_session_options_without_parent_and_with_override(self):
         self.call(['tmux', '-L', self.socket, '-f', '/dev/null', 'new-session', '-d', '-s',
                    'fixture-anchor', 'sleep 120'], env={**self.env, 'SHELL': '/bin/sh'})

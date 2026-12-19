@@ -15,18 +15,14 @@ import sys
 from pathlib import Path
 
 
-IDENTITY_CANDIDATES = (
-    ("CODEX_THREAD_ID", "codex"),
-    ("CLAUDE_THREAD_ID", "claude"),
-    ("CLAUDE_SESSION_ID", "claude"),
-    ("CLAUDE_AGENT_ID", "claude"),
-    ("CLAUDE_CODE_SESSION_ID", "claude"),
-    ("OPENCODE_SESSION_ID", "opencode"),
-)
+RUNTIME_REGISTRY = json.loads((Path(__file__).resolve().parent / "runtimes.json").read_text())
+if RUNTIME_REGISTRY["contract"] != "agent-do-runtimes/1":
+    raise ValueError("Unsupported runtime registry")
+IDENTITY_CANDIDATES = tuple(tuple(row) for row in RUNTIME_REGISTRY["identity_variables"])
 # Runtimes whose sessions are named without help from these hooks.
 SELF_NAMED_RUNTIMES = frozenset({"codex", "antigravity", "opencode"})
 # Runtimes whose adapter says so; anything else is Claude.
-ADAPTER_RUNTIMES = frozenset({"cursor", "antigravity", "opencode"})
+ADAPTER_RUNTIMES = frozenset({"cursor", "antigravity", "opencode", "droid", "amp"})
 # SessionIdentity::from_token in tools/agent-manna/src/issue.rs checks bytes.
 MANNA_TOKEN_MIN_BYTES = 32
 
@@ -57,7 +53,7 @@ def session_updates(value: object, env: dict[str, str], runtime: str = "claude")
     own = session_id(value)
     pinned = complete_pin(env)
     coord = own
-    if runtime == "cursor" and pinned:
+    if runtime in {"cursor", "droid", "amp"} and pinned:
         coord = env.get("AGENT_DO_COORD_SESSION", "").strip() or env["MANNA_SESSION_ID"].strip()
     updates = {"AGENT_DO_COORD_SESSION": coord}
     if not pinned:
@@ -65,7 +61,8 @@ def session_updates(value: object, env: dict[str, str], runtime: str = "claude")
                      "AGENT_DO_COORD_PID_START", *(key for key, _ in IDENTITY_CANDIDATES)):
             if name in env:
                 updates[name] = ""
-        updates["CLAUDE_SESSION_ID"] = own
+        updates[{"cursor": "CURSOR_SESSION_ID", "droid": "DROID_SESSION_ID",
+                 "amp": "AMP_THREAD_ID"}.get(runtime, "CLAUDE_SESSION_ID")] = own
     # This is an adapter marker, never a command's inherited runtime override.
     if "AGENT_DO_HOOK_RUNTIME" in env:
         updates["AGENT_DO_HOOK_RUNTIME"] = ""
@@ -87,7 +84,7 @@ def identity_notice(payload: dict, env: dict[str, str], runtime: str) -> str:
         return ""
     inherited = next((f"{prefix}-{compact(env[key])[:16]}" for key, prefix in IDENTITY_CANDIDATES
                       if env.get(key, "").strip() and compact(env[key])), "")
-    own_label = "claude-" + compact(own)[:16]
+    own_label = f"{runtime}-{compact(own)[:16]}"
     if not inherited or inherited == own_label:
         return ""
     cwd = payload.get("cwd")
