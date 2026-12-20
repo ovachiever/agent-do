@@ -20,7 +20,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from lib.ci_plan import FULL_SHARDS, TARGETED_SHARDS, discover_suites, main as ci_plan_main, plan_ci
+from lib.ci_plan import (
+    FULL_SHARDS,
+    TARGETED_SHARDS,
+    discover_suites,
+    main as ci_plan_main,
+    plan_ci,
+)
 
 
 class TestCIPlan(unittest.TestCase):
@@ -242,6 +248,17 @@ class TestCIPlan(unittest.TestCase):
         self.assertIn("preflight", jobs)
         self.assertIn("test-suite", jobs)
         self.assertEqual(jobs["test-suite"]["needs"], "preflight")
+        for job_id, job_spec in jobs.items():
+            job_name = str(job_spec.get("name", ""))
+            self.assertNotIn(
+                "${{",
+                job_name,
+                f"Job {job_id!r} name {job_name!r} must stay static so skipped jobs never display raw GitHub expressions",
+            )
+        self.assertFalse(
+            (REPO_ROOT / ".github/workflows/contracts-gate.yml").exists(),
+            "contracts-gate.yml is consolidated into ci.yml preflight",
+        )
 
 
 if __name__ == "__main__":

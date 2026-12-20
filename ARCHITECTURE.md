@@ -242,7 +242,7 @@ Only `passthrough` and `long_running` may stand alone without beat membership.
 
 **7. Routing consumers.** `build_registry_context` emits a compact per-tool `Safety:` line (write verbs plus destructive/sensitive/passthrough flags) into the LLM router catalog. `bin/intent-router` and `bin/pattern-matcher` annotate resolved routes with the verb's beats and attributes, after cache writes so route memory never persists safety data. Natural-language routes to `destructive` or `sensitive` verbs ask first via exit 2 unless `AGENT_DO_AUTO_DESTRUCTIVE=1`; the structured API is never gated. `bin/suggest`'s AI rerank picks only from registry candidates, and the PreToolUse hook reads the same attributes to emit an advisory safety heads-up when an agent invokes a destructive or sensitive agent-do verb directly.
 
-No tool merges without a contracts declaration: the gate runs in `./test.sh` and in the `contracts-gate` GitHub workflow on every push and pull request.
+No tool merges without a contracts declaration: the gate runs in `./test.sh` and in the `ci.yml` preflight gate on every push and pull request.
 
 ### Bounds: the second property the machine holds (`lib/bounds.py`)
 
@@ -820,8 +820,7 @@ Exit 2 tells the orchestrator to answer the question and retry with `--context "
 
 GitHub workflows:
 
-- **ci.yml** (push to main, PRs): bash/python syntax sweep, then the full `./test.sh` suite on `macos-latest` with GNU Bash 4.4+ shadowed in
-- **contracts-gate.yml** (push to main, PRs): `tests/test_contracts_gate.py` plus the harness inventory test; a tool without contracts cannot merge
+- **ci.yml** (push to main, release tags, PRs, daily schedule, manual dispatch): Linux preflight (`Static Gates & Tier Plan`: bash/python syntax sweep, contracts/bounds/quantities/harness gates, generated docs sync, public hygiene audit, and diff-scoped tier planning), followed by `Test Suite (macOS)` running diff-targeted or 3-shard full `./test.sh` verification with GNU Bash 4.4+ shadowed in
 - **nightly-audit.yml** (daily 08:00 UTC, manual dispatch): `harness contracts audit --schema-check` on macOS, network probing off; any `fail` outcome fails the job, schema drift is surfaced but non-fatal, and the report uploads as an artifact
 
 ## Design Principles

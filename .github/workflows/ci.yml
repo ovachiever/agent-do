@@ -1,4 +1,4 @@
-name: ci
+name: CI
 
 on:
   push:
@@ -27,7 +27,7 @@ env:
 
 jobs:
   preflight:
-    name: Syntax, static gates & tier plan
+    name: Static Gates & Tier Plan
     runs-on: ubuntu-latest
     outputs:
       tier: ${{ steps.plan.outputs.tier }}
@@ -123,9 +123,31 @@ jobs:
             --before "$PLAN_BEFORE" \
             --head "$PLAN_HEAD" \
             --github-output "$GITHUB_OUTPUT"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ] && [ -f "$GITHUB_OUTPUT" ]; then
+            python3 - "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import sys
+          from pathlib import Path
+
+          kv = dict(
+              line.split("=", 1)
+              for line in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+              if "=" in line
+          )
+          summary = (
+              "### CI Execution Plan\n\n"
+              f"- **Tier:** `{kv.get('tier', 'unknown')}`\n"
+              f"- **Reason:** {kv.get('reason', '')}\n"
+              f"- **macOS Shards:** `{kv.get('shards', '[]')}`\n"
+              f"- **Selected Suites:** `{kv.get('suite_count', '0')}`\n"
+              f"- **Browser Required:** `{kv.get('needs_browser', 'false')}`\n"
+          )
+          with Path(sys.argv[2]).open("a", encoding="utf-8") as fh:
+              fh.write(summary)
+          PY
+          fi
 
   test-suite:
-    name: Test suite (${{ needs.preflight.outputs.tier }}, macOS ${{ matrix.shard }})
+    name: Test Suite (macOS)
     needs: preflight
     if: needs.preflight.outputs.tier != 'none'
     runs-on: macos-15-intel
