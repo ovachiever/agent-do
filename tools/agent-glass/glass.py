@@ -82,6 +82,12 @@ def build_parser():
             command.add_argument("tx_id", nargs="?")
             action = command.add_mutually_exclusive_group()
             action.add_argument("--list", action="store_true")
+            action.add_argument("--checkpoint", nargs="?", const="", metavar="LABEL")
+            action.add_argument("--revert", metavar="TARGET")
+            action.add_argument(
+                "--export", dest="export_path", type=Path, metavar="PATH"
+            )
+            command.add_argument("--from", dest="source_id", metavar="TARGET")
             action.add_argument(
                 "--all", action="store_true", help="Revert all active transactions"
             )
@@ -116,12 +122,25 @@ def main(argv: Sequence[str] | None = None):
         if args.verb == "open" and args.reset and args.passive:
             raise GlassError("--reset cannot be combined with --passive")
         if args.verb == "undo":
-            if args.tx_id and (args.list or args.all or args.lock_baseline):
-                raise GlassError(
-                    "tx_id cannot be combined with --list, --all or --lock-baseline"
-                )
+            if args.tx_id and (
+                args.list
+                or args.all
+                or args.lock_baseline
+                or args.checkpoint is not None
+                or args.revert
+                or args.export_path
+            ):
+                raise GlassError("tx_id cannot be combined with another undo action")
+            if args.source_id and not args.export_path:
+                raise GlassError("--from requires --export")
             if args.list and args.clear_threads:
                 raise GlassError("--list cannot be combined with --clear-threads")
+            if args.clear_threads and (
+                args.checkpoint is not None or args.revert or args.export_path
+            ):
+                raise GlassError(
+                    "--clear-threads must be a separate action from checkpoint, restore or export"
+                )
         target = classify_target(
             args.target,
             ios=args.ios or bool(native and not args.app),
@@ -150,7 +169,15 @@ def main(argv: Sequence[str] | None = None):
                 args.text or "", args.select, from_thread=args.from_thread
             )
         else:
-            if args.list:
+            if args.checkpoint is not None:
+                result = session.save_checkpoint(args.checkpoint)
+            elif args.revert:
+                result = session.revert_to(args.revert)
+            elif args.export_path:
+                result = session.export_copy(
+                    args.export_path, source_id=args.source_id or "current"
+                )
+            elif args.list:
                 result = session.history()
             elif args.all:
                 result = session.revert_all(clear_threads=args.clear_threads)

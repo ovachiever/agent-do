@@ -26,12 +26,12 @@ ROOT = TOOL.parents[1]
 sys.path.insert(0, str(TEST_DIR))
 sys.path.insert(0, str(TOOL))
 sys.path.insert(0, str(ROOT / "tools/agent-design"))
-from test_glass_excel import fixture as workbook_fixture
-from test_glass_pdf import fixture as pdf_fixture
-import glass
-import glass_excel as excel
-import glass_pdf as pdf
-from glass_session import GlassSession
+from test_glass_excel import fixture as workbook_fixture  # noqa: E402
+from test_glass_pdf import fixture as pdf_fixture  # noqa: E402
+import glass  # noqa: E402
+import glass_excel as excel  # noqa: E402
+import glass_pdf as pdf  # noqa: E402
+from glass_session import GlassSession  # noqa: E402
 
 ANSWER = {
     "answer": "Check the stated assumption against the inputs.",
@@ -70,6 +70,41 @@ class GlassCLI(unittest.TestCase):
         )
         self.assertEqual(process.returncode == 0, ok, process.stderr or process.stdout)
         return json.loads(process.stdout if ok else process.stderr)
+
+    def test_checkpoint_export_and_restore_cli(self):
+        path = workbook_fixture(self.root / "versions.xlsx")
+        original = path.read_bytes()
+        self.cli(
+            "apply",
+            path,
+            "Set growth",
+            response={
+                "summary": "Changed growth",
+                "edits": [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "value": 250,
+                    }
+                ],
+            },
+        )
+        changed = path.read_bytes()
+        cp = self.cli("undo", path, "--checkpoint", "Forecast")["checkpoint"]
+        self.assertEqual(cp["label"], "Forecast")
+        exported = self.root / "original.xlsx"
+        self.cli("undo", path, "--export", exported, "--from", "original")
+        self.assertEqual(exported.read_bytes(), original)
+        self.cli("undo", path, "--revert", "original")
+        self.assertEqual(path.read_bytes(), original)
+        self.cli("undo", path, "--revert", cp["checkpoint_id"])
+        self.assertEqual(path.read_bytes(), changed)
+        history = self.cli("undo", path, "--list")
+        self.assertEqual(len(history["checkpoints"]), 1)
+        self.assertTrue(history["original"]["available"])
+        self.cli("undo", path, "--from", "original", ok=False)
+        self.cli("undo", path, "--export", path, ok=False)
 
     def test_exact_verbs_and_native_shorthand(self):
         self.assertEqual(
@@ -729,6 +764,11 @@ class Wave3Integration(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        env = patch.dict(
+            os.environ, {"AGENT_DO_GLASS_HOME": str(self.root / "vault-home")}
+        )
+        env.start()
+        self.addCleanup(env.stop)
         self.path = self.root / "binder.pdf"
         self.path.write_bytes(b"PDF fixture boundary")
         self.sources = []
@@ -922,6 +962,141 @@ class Wave3Integration(unittest.TestCase):
             self.assertEqual(call.args[:3], ("codex", "sol", "low"))
             self.assertIn(self.root, call.kwargs["context_dirs"])
         self.assertEqual(run.call_args.args[5], [b"\x89PNG\r\n\x1a\n"])
+
+    def test_relative_pdf_source_plan_from_unrelated_cwd(self):
+        from glass_core import ArtifactSnapshotUnit, TextPatchUnit
+        from glass_session import resolve_pdf_source_edit_paths
+
+        source = self.root / ".glass-sources" / "00-section.html"
+        source.parent.mkdir()
+        source.write_text("Before")
+        context = {"sources": {str(source): "Before"}}
+        before = self.session.journal.store_blob(self.path.read_bytes())
+        after = self.session.journal.store_blob(b"Prepared PDF")
+        units = [
+            TextPatchUnit(str(source), "Before", "After"),
+            ArtifactSnapshotUnit(
+                str(self.path),
+                before,
+                after,
+                str(self.session.journal.blob_dir / before),
+                str(self.session.journal.blob_dir / after),
+            ),
+        ]
+        plan = {
+            "summary": "Changed source",
+            "edits": [
+                {
+                    "path": ".glass-sources/00-section.html",
+                    "search": "Before",
+                    "replacement": "After",
+                }
+            ],
+        }
+        previous = Path.cwd()
+        with tempfile.TemporaryDirectory() as unrelated:
+            try:
+                os.chdir(unrelated)
+                with (
+                    patch.object(self.session, "context", return_value=(context, [])),
+                    patch.object(self.session, "_plan", return_value=plan),
+                    patch.object(
+                        pdf,
+                        "discover_pdf_sources",
+                        return_value=pdf.PdfSources([source], {}, []),
+                    ),
+                    patch.object(
+                        pdf,
+                        "apply_source_backed_pdf_edit",
+                        return_value={"units": units, "verifications": {}},
+                    ) as apply,
+                ):
+                    self.session.apply("Change Before to After")
+                self.assertEqual(apply.call_args.args[1][0]["path"], str(source))
+            finally:
+                os.chdir(previous)
+        self.assertEqual(source.read_text(), "After")
+        self.assertEqual(self.path.read_bytes(), b"Prepared PDF")
+        other = self.root / "another" / source.name
+        contexts = {str(source): "After", str(other): "Other"}
+        for raw in (
+            "../.glass-sources/00-section.html",
+            "00-section.html",
+            "/outside/00-section.html",
+            "missing.html",
+        ):
+            with self.assertRaisesRegex(ValueError, "outside the selected context"):
+                resolve_pdf_source_edit_paths([{"path": raw}], contexts, self.root)
+        for raw in (
+            str(source),
+            ".glass-sources/00-section.html",
+            "00-section.html",
+            "./.glass-sources/00-section.html",
+        ):
+            edits = [{"path": raw}]
+            resolve_pdf_source_edit_paths(edits, {str(source): "After"}, self.root)
+            self.assertEqual(edits[0]["path"], str(source))
+
+    def test_protocol_v2_blade_events_and_v1_compatibility_without_app(self):
+        from glass_core import TextPatchUnit
+        from glass_session import open_document
+
+        self.session.journal.apply(
+            "Edited PDF",
+            "p1",
+            [TextPatchUnit(str(self.path), "PDF fixture boundary", "Changed PDF")],
+        )
+        cp = self.session.save_checkpoint("First")["checkpoint"]
+        for protocol in (1, 2):
+            args = glass.build_parser().parse_args(["open", str(self.path)])
+            process = MagicMock()
+            events = [{"type": "ready", "protocol": protocol}]
+            if protocol == 2:
+                events += [
+                    {"type": "interact", "prompt": "Change title"},
+                    {"type": "save_checkpoint", "label": "Second"},
+                    {"type": "new_chat"},
+                    {"type": "revert_to", "target_id": "original"},
+                    {"type": "revert_to", "target_id": cp["checkpoint_id"]},
+                    {
+                        "type": "export_copy",
+                        "path": str(self.root / "export.pdf"),
+                        "source_id": "original",
+                    },
+                ]
+            process.stdout = [json.dumps(event) for event in events]
+            with (
+                patch.object(
+                    pdf,
+                    "ensure_pdf_glass_binary",
+                    return_value=Path("/fixture/pdf_glass"),
+                ),
+                patch("glass_session.subprocess.Popen") as launch,
+                patch.object(
+                    self.session, "interact", return_value={"intent": "apply"}
+                ),
+            ):
+                launch.return_value.__enter__.return_value = process
+                open_document(self.session, args)
+            messages = [
+                json.loads(c.args[0]) for c in process.stdin.write.call_args_list
+            ]
+            kinds = [m["type"] for m in messages]
+            if protocol == 1:
+                self.assertEqual(kinds, ["threads", "changes"])
+            else:
+                self.assertEqual(kinds.count("reload_pdf"), 3)
+                self.assertNotIn("threads", kinds)
+                self.assertNotIn("changes", kinds)
+                states = [m for m in messages if m["type"] == "blade_state"]
+                self.assertEqual(states[-1]["chat_items"], [])
+                self.assertEqual(len(states[-1]["checkpoints"]), 2)
+                self.assertEqual(
+                    (self.root / "export.pdf").read_bytes(), b"PDF fixture boundary"
+                )
+                self.assertTrue(
+                    all(m.get("text", "Ready") == "Ready" for m in messages)
+                )
 
     def test_pdf_launch_forwards_controls_and_events_without_launching_app(self):
         from glass_session import open_document

@@ -23,6 +23,10 @@ agent-do glass open binder.pdf --reset
 agent-do glass open model.xlsx --session forecast
 agent-do glass undo model.xlsx --all --clear-threads
 agent-do glass undo model.xlsx --lock-baseline
+agent-do glass undo model.xlsx --checkpoint "Forecast approved"
+agent-do glass undo model.xlsx --revert original
+agent-do glass undo model.xlsx --revert cp-12345678
+agent-do glass undo model.xlsx --export shared.xlsx --from original
 ```
 
 The five verbs are `open`, `inspect`, `ask`, `apply`, and `undo`. A bare target, `--ios`, or `--app` selects `open`. Open, Ask and Apply accept `--harness auto|claude|agy|codex|api`, `--model opus|sonnet|neon|carbon|astra|sol`, and `--effort low|medium|high|xhigh|max`. Auto prefers the model’s installed OAuth CLI; API uses protected credentials. An explicit harness rejects incompatible models; omitting the model selects that harness’s flagship. Omitted effort uses the model default (Sonnet medium, otherwise high). All four interactive surfaces expose the same controls. Native commands accept the question or instruction before `--ios` / `--app`. Select accepts PDF pages and rectangles (`p14:40,80,240,100`), quoted PDF lines (`p14:'Revenue'`), workbook ranges (`'Burn Plan'!B4:F19`), source locations (`src/App.tsx:42`), or DOM/AX selectors.
@@ -37,15 +41,34 @@ Workbook questions include a rendered selection and cross-sheet formula context.
 
 Web and native edits use source resolution and exact search/replace matching. Multi-file plans check new CSS classes before publishing. Source changes and journal entries commit together; failed verification leaves targets unchanged. Native live reload requires the application's existing Metro/Fast Refresh or Swift Inject setup.
 
-Marginalia and transaction history share one `.glass.json` sidecar per target under the repository's `.dev/glass/`. Local documents outside a repository use a hidden sibling sidecar. CLI and HUD sessions read the same records. Undo merges independent text edits, recalculates cell inverses, and rebuilds source-backed PDFs. Overlapping changes return conflict transaction IDs. Undo never asks a model to reinterpret a change.
+Marginalia and transaction history share one `.glass.json` sidecar per target under the repository's `.dev/glass/`. Standalone documents use `~/.agent-do/glass/vault/<doc_id>/`, overridden by `AGENT_DO_GLASS_HOME`. A document ID extended attribute preserves history across moves and renames; a locked SHA-256 index recovers identity when a filesystem strips attributes. macOS uses its native extended-attribute API because Python exposes `os.getxattr` only on supported platforms. Atomic edits preserve the ID. Named sessions share the document vault and its `blobs/` directory. Existing hidden sibling sidecars and referenced blobs migrate on the next write; read-only inspection creates no vault or attributes. Repository targets keep `.dev/glass/`, and explicit sidecar directories still take precedence. CLI and HUD sessions read the same records. Undo merges independent text edits, recalculates cell inverses, and rebuilds source-backed PDFs. Overlapping changes return conflict transaction IDs. Undo never asks a model to reinterpret a change.
 
 Reopening without flags resumes the default workspace. All five verbs accept `--session NAME` to isolate threads and undo history for the same target. Named sessions share the actual files: edits in another session can cause undo conflicts.
 
 `open --fresh` clears conversations while keeping file edits and undo history. `open --reset` reverts all active edits, clears conversations, and clears the transaction ledger before opening. Reset is refused with `--passive`. A failed revert leaves conversations and history intact. Linear PDF reset restores saved bytes. After selective source undo, PDF reset rebuilds from the validated backing sources because the prior snapshots no longer describe the document. In that case, reset treats the backing sources as authoritative and does not preserve PDF-only changes made outside Glass.
 
-`undo --all` reverts active transactions in reverse order. Add `--clear-threads` to clear conversations after the revert, or use it alone to clear conversations without undoing an edit. `undo --lock-baseline` keeps current files as the new baseline and clears undo history; it cannot be combined with a transaction ID or `--all`. It can be combined with `--clear-threads`.
+`undo --all` reverts active transactions in reverse order. Add `--clear-threads` to clear conversations after the revert, or use it alone to clear conversations without undoing an edit. `undo --lock-baseline` keeps current files and clears the visible transaction ledger while retaining Original and all checkpoints; it cannot be combined with a transaction ID or `--all`. It can be combined with `--clear-threads`.
 
 The PDF Threads tab has per-thread dismiss buttons and Clear Threads, which also removes page badges. The Changes tab has Revert All, Revert & Start Over, and Lock Baseline. Revert & Start Over restores edits and clears conversations and history. Passive mode refuses these three Changes actions. Reverts preserve the current page and scroll position.
+
+## Versions and the shared blade contract
+
+Before the journal first changes each file, it seals full bytes (or absence) as **Original (Before Glass)**. `undo --checkpoint [LABEL]` saves current bytes of every tracked file. Without a label it uses the latest active edit summary or `Saved state`. `undo --revert original` and `undo --revert cp-ID` restore snapshots without deleting any saved version. New edits can branch from either state. Checkpoints retain transaction state, including partial cell undos, so selective Undo still applies after restoring a version. Restore validates all blobs before publishing and rolls files back on ordinary write failure; publication across several files is not power-loss atomic.
+
+`undo --export PATH [--from current|original|cp-ID]` writes an exact standalone copy for PDF, workbook, or document targets. It refuses the target itself and writes a fresh file without a Glass document-ID attribute. The locked vault index reserves a fresh identity for each export destination, so reopening identical exported bytes starts independent history even if the source is later removed. Files moved across filesystems without attributes still recover their history by hash. Exporting Original from an unedited document copies the current bytes. Web and native-app targets cannot export. Source-backed PDF snapshots include the PDF artifact bytes as well as backing sources, so export does not recompile the PDF.
+
+`GlassSession.interact(prompt, select=None, thread_id=None, anchor=None, passive=False)` classifies intent locally without another model call. Questions, analysis, comparisons, and ambiguous observations ask; clear imperative edits apply. Passive sessions always ask. `new_chat()` clears only conversations and inline edit receipts. It keeps edits, checkpoints, and Original.
+
+`blade_state()` is the shared protocol-v2 payload:
+
+- `chat_items`: chronological thread turns (`kind: thread`, `thread_id`, `turn_index`, one-element `turns`, anchor and status) interleaved with `kind: edit_receipt` records (`tx_id`, `summary`, `anchor_label`, `created_at`, `can_undo`). A thread with several turns appears once per turn to preserve its order around edits.
+- `active_edit_count` and `transactions`: all edits with `tx_id`, `summary`, `anchor_label`, `created_at`, and `status` (`active` or `undone`). The count includes active edits only.
+- `checkpoints`: chronological metadata (`checkpoint_id`, `number`, `label`, `created_at`). `original` contains `available`, `captured_at`, and `is_current`, verified against disk contents.
+- `capabilities`: `can_export` and `passive`. `model_controls`: `model`, `harness`, and `effort`.
+
+`history()` also includes checkpoints and Original. The PDF bridge emits `blade_state` only after a `ready` event declares `protocol: 2` or later. Version 1 still receives only `threads` and `changes`. Version 2 accepts `interact`, `new_chat`, `save_checkpoint`, `revert_to`, and `export_copy` events. File changes send `reload_pdf` with scroll preservation. The individual UI builders own rendering and sending these events.
+
+PDF source edit paths are resolved against the selected source keys and the PDF directory before validation. Unique relative suffixes or basenames are accepted; traversal, ambiguous names, and absolute paths outside the selected context are refused.
 
 Keys are loaded through the protected credential path only when a model call is needed. Help, Inspect and Undo do not hydrate model credentials. `AGENT_DO_GLASS_TEST_MODEL` supplies explicit JSON model fixtures for offline tests.
 

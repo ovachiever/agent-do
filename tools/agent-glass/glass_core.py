@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import ctypes
 import difflib
 import hashlib
 import json
@@ -57,6 +58,117 @@ ANCHOR_KINDS = {
     "whole_target",
 }
 MAX_BLOB_BYTES = 64 * 1024 * 1024
+GLASS_DOC_ID_XATTR = "com.agentdo.glass.id"
+
+
+def glass_home() -> Path:
+    return (
+        Path(os.environ.get("AGENT_DO_GLASS_HOME", "~/.agent-do/glass"))
+        .expanduser()
+        .resolve()
+    )
+
+
+def _doc_id(path: Path) -> str | None:
+    try:
+        if hasattr(os, "getxattr"):
+            raw = os.getxattr(path, GLASS_DOC_ID_XATTR)
+        elif sys.platform == "darwin":
+            # CPython exposes os.getxattr on Linux only; use Darwin's native API.
+            libc = ctypes.CDLL(None, use_errno=True)
+            buf = ctypes.create_string_buffer(32)
+            size = libc.getxattr(
+                os.fsencode(path), GLASS_DOC_ID_XATTR.encode(), buf, 32, 0, 0
+            )
+            if size != 32:
+                return None
+            raw = buf.raw
+        else:
+            return None
+        value = raw.decode("ascii")
+        return value if re.fullmatch(r"[0-9a-f]{32}", value) else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def _stamp_doc_id(path: Path, doc_id: str) -> None:
+    try:
+        if hasattr(os, "setxattr"):
+            os.setxattr(path, GLASS_DOC_ID_XATTR, doc_id.encode("ascii"))
+        elif sys.platform == "darwin":
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.setxattr(
+                os.fsencode(path),
+                GLASS_DOC_ID_XATTR.encode(),
+                doc_id.encode("ascii"),
+                32,
+                0,
+                0,
+            )
+    except OSError:
+        pass  # The hash index also supports filesystems without extended attributes.
+
+
+def _file_digest(path: Path) -> str | None:
+    if path.is_file() and path.stat().st_size <= MAX_BLOB_BYTES:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    return None
+
+
+def _read_index() -> dict:
+    path = glass_home() / "index.json"
+    data = json.loads(path.read_text()) if path.exists() else {"docs": {}, "hashes": {}}
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(k), dict) for k in ("docs", "hashes")
+    ):
+        raise GlassError("Invalid Glass vault index")
+    return data
+
+
+def _index_document(doc_id: str, path: Path, origin_sha256=None) -> None:
+    import fcntl
+
+    home = glass_home()
+    home.mkdir(parents=True, exist_ok=True)
+    with (home / "index.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            index = _read_index()
+            record = index["docs"].setdefault(
+                doc_id, {"known_paths": [], "origin_sha256": origin_sha256}
+            )
+            if str(path) not in record["known_paths"]:
+                record["known_paths"].append(str(path))
+            digest = _file_digest(path)
+            record["latest_sha256"] = digest
+            if not record.get("origin_sha256"):
+                record["origin_sha256"] = origin_sha256 or digest
+            for value in (digest, record["origin_sha256"]):
+                if value:
+                    index["hashes"][value] = doc_id
+            _atomic_bytes(
+                home / "index.json", (json.dumps(index, indent=2) + "\n").encode()
+            )
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _index_export(path: Path) -> None:
+    """Reserve a fresh identity so identical exported bytes never attach to history."""
+    import fcntl
+
+    home = glass_home()
+    home.mkdir(parents=True, exist_ok=True)
+    with (home / "index.lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            index = _read_index()
+            index.setdefault("exports", {})[str(path)] = uuid.uuid4().hex
+            _atomic_bytes(
+                home / "index.json", (json.dumps(index, indent=2) + "\n").encode()
+            )
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 class GlassError(ValueError):
@@ -85,6 +197,7 @@ def _jsonable(value: Any) -> Any:
 
 
 def _atomic_bytes(path: Path, data: bytes) -> None:
+    doc_id = _doc_id(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     tmp = Path(name)
@@ -95,6 +208,8 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
             os.fsync(stream.fileno())
         if path.exists():
             os.chmod(tmp, path.stat().st_mode & 0o777)
+        if doc_id:
+            _stamp_doc_id(tmp, doc_id)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -103,8 +218,58 @@ def _atomic_bytes(path: Path, data: bytes) -> None:
 class _Sidecar:
     """Read-modify-write under a process lock; preserves other sidecar sections."""
 
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, *, target_path: str | Path | None = None):
         self.path = Path(path).expanduser().resolve()
+        self.target_path = (
+            Path(target_path).expanduser().resolve() if target_path else None
+        )
+        self.doc_id = (
+            self.path.parent.name
+            if self.path.parent.parent == glass_home() / "vault"
+            and re.fullmatch(r"[0-9a-f]{32}", self.path.parent.name)
+            else None
+        )
+
+    def _legacy_path(self):
+        if not self.doc_id or not self.target_path:
+            return None
+        tag = self.path.name[len(self.doc_id) : -len(".glass.json")]
+        suffix = f".{tag[2:]}.glass.json" if tag else ".glass.json"
+        return self.target_path.parent / f".{self.target_path.name}{suffix}"
+
+    def read(self):
+        """Atomic JSON reads never create a vault, lock file or document attribute."""
+        source = self.path
+        legacy = self._legacy_path()
+        if not source.exists() and legacy and legacy.exists():
+            source = legacy
+        data = json.loads(source.read_text()) if source.exists() else {"version": 1}
+        if not isinstance(data, dict) or data.get("version") != 1:
+            raise GlassError("Unsupported Glass sidecar format")
+        if self.doc_id and self.target_path:
+            old = data.get("document_path")
+            if old and old != str(self.target_path):
+                self._relocate(data, old, str(self.target_path))
+            data["document_path"] = str(self.target_path)
+        return data
+
+    @staticmethod
+    def _relocate(data, old, new):
+        # Only the selected document moves. Other source files keep their identity.
+        if isinstance(data, dict):
+            for key, value in list(data.items()):
+                if key == old:
+                    data[new] = data.pop(key)
+                elif (
+                    key in {"path", "workbook_path", "document_path", "target"}
+                    and value == old
+                ):
+                    data[key] = new
+                else:
+                    _Sidecar._relocate(value, old, new)
+        elif isinstance(data, list):
+            for item in data:
+                _Sidecar._relocate(item, old, new)
 
     @contextmanager
     def locked(self):
@@ -114,18 +279,51 @@ class _Sidecar:
         with self.path.with_suffix(self.path.suffix + ".lock").open("a+b") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                data = (
-                    json.loads(self.path.read_text())
-                    if self.path.exists()
-                    else {"version": 1}
-                )
-                if not isinstance(data, dict) or data.get("version") != 1:
-                    raise GlassError("Unsupported Glass sidecar format")
+                data = self.read()
                 yield data
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
     def save(self, data: dict[str, Any]) -> None:
+        legacy = self._legacy_path()
+        migrate_legacy = legacy is not None and legacy.exists()
+        if migrate_legacy and self.path.exists():
+            raise GlassError(
+                "Both legacy and vault history exist; refusing to discard either"
+            )
+        if migrate_legacy:
+
+            def import_blobs(value):
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        if (
+                            key in {"before_blob_path", "after_blob_path", "blob_path"}
+                            and child
+                        ):
+                            source = Path(child)
+                            if not source.is_absolute():
+                                source = legacy.parent / source
+                            payload = source.read_bytes()
+                            digest = hashlib.sha256(payload).hexdigest()
+                            if len(payload) > MAX_BLOB_BYTES or digest != source.name:
+                                raise GlassError("Invalid legacy Glass blob")
+                            dest = self.path.parent / "blobs" / digest
+                            _atomic_bytes(dest, payload)
+                            value[key] = str(dest)
+                        else:
+                            import_blobs(child)
+                elif isinstance(value, list):
+                    for child in value:
+                        import_blobs(child)
+
+            import_blobs(data)
+        if self.doc_id and self.target_path:
+            data["document_path"] = str(self.target_path)
+            origin = (
+                data.get("origin", {}).get("files", {}).get(str(self.target_path), {})
+            )
+            _index_document(self.doc_id, self.target_path, origin.get("sha256"))
+            _stamp_doc_id(self.target_path, self.doc_id)
         _atomic_bytes(
             self.path,
             (
@@ -139,6 +337,9 @@ class _Sidecar:
                 + "\n"
             ).encode(),
         )
+        if migrate_legacy:
+            legacy.unlink()
+            legacy.with_suffix(legacy.suffix + ".lock").unlink(missing_ok=True)
 
 
 def normalize_session_name(session: str | None) -> str | None:
@@ -242,7 +443,7 @@ def sidecar_path_for(
     repo_root: str | Path | None = None,
     session: str | None = None,
 ) -> Path:
-    """Explicit directory wins; local artifacts outside Git use a hidden sibling."""
+    """Explicit directory wins; standalone files resolve to the central vault."""
     resolved_session = normalize_session_name(
         session if session is not None else target.session
     )
@@ -252,7 +453,30 @@ def sidecar_path_for(
         suffix = (
             f".{resolved_session}.glass.json" if resolved_session else ".glass.json"
         )
-        return local.parent / f".{local.name}{suffix}"
+        legacy = local.parent / f".{local.name}{suffix}"
+        doc_id = _doc_id(local)
+        if not doc_id:
+            index = _read_index()
+            # Legacy history belongs to this file even if its bytes match another.
+            if str(local) in index.get("exports", {}):
+                doc_id = index["exports"][str(local)]
+            elif not legacy.exists():
+                doc_id = index["hashes"].get(_file_digest(local))
+                if not doc_id:
+                    doc_id = next(
+                        (
+                            key
+                            for key, value in index["docs"].items()
+                            if str(local) in value.get("known_paths", [])
+                        ),
+                        None,
+                    )
+            if not doc_id:
+                doc_id = uuid.uuid5(uuid.NAMESPACE_URL, local.as_uri()).hex
+        if not re.fullmatch(r"[0-9a-f]{32}", doc_id):
+            raise GlassError("Invalid Glass document identity")
+        session_tag = f"--{resolved_session}" if resolved_session else ""
+        return glass_home() / "vault" / doc_id / f"{doc_id}{session_tag}.glass.json"
     directory = (
         Path(directory)
         if directory is not None
@@ -490,38 +714,53 @@ class MarginaliaStore(_Sidecar):
     def clear_threads(self, *, status: str | None = None) -> int:
         if status not in {None, "open", "resolved"}:
             raise GlassError(f"Unknown thread status: {status}")
-        if not self.path.exists():
-            return 0
         with self.locked() as data:
             threads = list(data.get("threads", []))
-            if not threads:
-                return 0
             kept = (
                 []
                 if status is None
                 else [t for t in threads if t.get("status") != status]
             )
             removed = len(threads) - len(kept)
-            if removed:
+            if removed or (status is None and data.get("edit_receipts")):
                 data["threads"] = kept
+                if status is None:
+                    data["edit_receipts"] = []
                 self.save(data)
             return removed
+
+    def record_edit_receipt(self, tx_id, summary, anchor_label):
+        with self.locked() as data:
+            receipt = self._append_edit_receipt(data, tx_id, summary, anchor_label)
+            self.save(data)
+        return copy.deepcopy(receipt)
+
+    @staticmethod
+    def _append_edit_receipt(data, tx_id, summary, anchor_label):
+        receipt = {
+            "tx_id": tx_id,
+            "summary": summary,
+            "anchor_label": anchor_label,
+            "created_at": _now(),
+        }
+        data.setdefault("edit_receipts", []).append(receipt)
+        return receipt
 
     def list_threads(
         self, *, status=None, page=None, sheet=None
     ) -> list[dict[str, Any]]:
         if status not in {None, "open", "resolved"}:
             raise GlassError("Unknown thread status")
-        with self.locked() as data:
-            return copy.deepcopy(
-                [
-                    t
-                    for t in data.get("threads", [])
-                    if (status is None or t["status"] == status)
-                    and (page is None or t["anchor"]["locator"].get("page") == page)
-                    and (sheet is None or t["anchor"]["locator"].get("sheet") == sheet)
-                ]
-            )
+        data = self.read()
+        return copy.deepcopy(
+            [
+                t
+                for t in data.get("threads", [])
+                if (status is None or t["status"] == status)
+                and (page is None or t["anchor"]["locator"].get("page") == page)
+                and (sheet is None or t["anchor"]["locator"].get("sheet") == sheet)
+            ]
+        )
 
     def build_edit_instruction_from_thread(
         self, thread_id: str, extra_instruction: str = ""
@@ -649,8 +888,9 @@ class TransactionJournal(_Sidecar):
         cell_applier: Callable | None = None,
         rebuild_callback: Callable | None = None,
         max_blob_bytes: int = MAX_BLOB_BYTES,
+        target_path: str | Path | None = None,
     ):
-        super().__init__(path)
+        super().__init__(path, target_path=target_path)
         self.cell_applier = cell_applier
         self.rebuild_callback = rebuild_callback
         self.max_blob_bytes = max_blob_bytes
@@ -776,8 +1016,181 @@ class TransactionJournal(_Sidecar):
         return normalized
 
     def list_transactions(self):
+        return self.read().get("transactions", [])
+
+    def _snapshot(self, value):
+        digest = self.store_blob(value) if value is not None else None
+        return {
+            "exists": value is not None,
+            "sha256": digest,
+            "blob_path": str(self.blob_dir / digest) if digest else None,
+        }
+
+    def _capture_origin(self, data, originals):
+        origin = data.setdefault("origin", {"captured_at": _now(), "files": {}})
+        for path, value in originals.items():
+            if str(path) not in origin["files"]:
+                origin["files"][str(path)] = self._snapshot(value)
+
+    def _tracked_paths(self, data, extra=()):
+        return sorted(
+            {
+                *data.get("origin", {}).get("files", {}),
+                *(
+                    str(self._path(u))
+                    for t in data.get("transactions", [])
+                    for u in t["units"]
+                ),
+                *(p for cp in data.get("checkpoints", []) for p in cp["files"]),
+                *(str(Path(p).expanduser().resolve()) for p in extra),
+            }
+        )
+
+    def save_checkpoint(self, label=None, tracked_paths=None):
+        if label is not None and not isinstance(label, str):
+            raise GlassError("Checkpoint label must be text")
         with self.locked() as data:
-            return copy.deepcopy(data.get("transactions", []))
+            paths = self._tracked_paths(data, tracked_paths or ())
+            current = {
+                p: Path(p).read_bytes() if Path(p).exists() else None for p in paths
+            }
+            self._capture_origin(data, current)
+            active = [
+                t for t in data.get("transactions", []) if t["status"] == "active"
+            ]
+            checkpoints = data.setdefault("checkpoints", [])
+            cp = {
+                "checkpoint_id": "cp-" + uuid.uuid4().hex[:8],
+                "number": max((c["number"] for c in checkpoints), default=0) + 1,
+                "label": " ".join((label or "").split())
+                or (active[-1]["summary"] if active else "Saved state"),
+                "created_at": _now(),
+                "active_tx_ids": [t["tx_id"] for t in active],
+                "files": {p: self._snapshot(value) for p, value in current.items()},
+                "transaction_states": copy.deepcopy(data.get("transactions", [])),
+            }
+            if any(
+                (Path(p).read_bytes() if Path(p).exists() else None) != v
+                for p, v in current.items()
+            ):
+                raise GlassConflictError("Target changed while saving checkpoint")
+            checkpoints.append(cp)
+            data["current_baseline"] = cp["checkpoint_id"]
+            self.save(data)
+            return copy.deepcopy(cp)
+
+    def revert_to(self, target_id):
+        with self.locked() as data:
+            origin = data.get("origin")
+            if not origin:
+                raise GlassError("Original (Before Glass) is not available")
+            if target_id == "original":
+                snapshot, active_ids, states = origin["files"], set(), []
+            else:
+                cp = next(
+                    (
+                        c
+                        for c in data.get("checkpoints", [])
+                        if c["checkpoint_id"] == target_id
+                    ),
+                    None,
+                )
+                if cp is None:
+                    raise GlassError(f"Unknown checkpoint: {target_id}")
+                snapshot, active_ids, states = (
+                    cp["files"],
+                    set(cp["active_tx_ids"]),
+                    cp.get("transaction_states", []),
+                )
+            transactions = data.setdefault("transactions", [])
+            saved = {t["tx_id"]: t for t in states}
+            for tx in states:
+                if not any(t["tx_id"] == tx["tx_id"] for t in transactions):
+                    transactions.append(copy.deepcopy(tx))
+            for tx in transactions:
+                if tx["tx_id"] in saved:
+                    state = copy.deepcopy(saved[tx["tx_id"]])
+                    tx.clear()
+                    tx.update(state)
+                tx["status"] = "active" if tx["tx_id"] in active_ids else "undone"
+                if tx["status"] == "active":
+                    tx.pop("undone_at", None)
+            transactions.sort(key=lambda tx: tx["created_at"])
+            data["current_baseline"] = target_id
+            with tempfile.TemporaryDirectory(
+                prefix="glass-restore-", dir=self.path.parent
+            ) as directory:
+                prepared, originals = {}, {}
+                for i, name in enumerate(self._tracked_paths(data)):
+                    state = snapshot.get(name, origin["files"].get(name))
+                    if state is None:
+                        raise GlassError("Snapshot is missing a tracked file")
+                    path = Path(name)
+                    originals[path] = path.read_bytes() if path.exists() else None
+                    staged = Path(directory) / str(i)
+                    if state["exists"]:
+                        staged.write_bytes(
+                            self._blob(state["sha256"], state["blob_path"])
+                        )
+                    prepared[name] = staged
+                self._publish(prepared, data, originals)
+            return {"target_id": target_id, "restored_paths": list(prepared)}
+
+    def export_snapshot(self, source_path, dest_path, *, source_id="current"):
+        source = Path(source_path).expanduser().resolve()
+        dest = Path(dest_path).expanduser().resolve()
+        if source == dest or (dest.exists() and source.samefile(dest)):
+            raise GlassError("Export Copy destination must differ from the target")
+        if (
+            dest == self.path
+            or dest == self.path.with_suffix(self.path.suffix + ".lock")
+            or dest.is_relative_to(glass_home())
+            or self.blob_dir in dest.parents
+        ):
+            raise GlassError("Export Copy destination is reserved for Glass history")
+        with self.locked() as data:
+            if str(dest) in self._tracked_paths(data):
+                raise GlassError("Export Copy cannot overwrite a tracked source")
+            if source_id == "current":
+                value = source.read_bytes()
+            else:
+                snapshot = (
+                    data.get("origin")
+                    if source_id == "original"
+                    else next(
+                        (
+                            c
+                            for c in data.get("checkpoints", [])
+                            if c["checkpoint_id"] == source_id
+                        ),
+                        None,
+                    )
+                )
+                state = (snapshot or {}).get("files", {}).get(str(source))
+                if source_id == "original" and state is None:
+                    value = source.read_bytes()
+                elif not state or not state["exists"]:
+                    raise GlassError("Export snapshot does not contain the target file")
+                else:
+                    value = self._blob(state["sha256"], state["blob_path"])
+            # A fresh temporary inode prevents inheriting an existing destination's ID.
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix=".glass-export-", dir=dest.parent)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(value)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                _index_export(dest)
+                os.replace(name, dest)
+            finally:
+                Path(name).unlink(missing_ok=True)
+        return {
+            "exported_path": str(dest),
+            "source_id": source_id,
+            "sha256": hashlib.sha256(value).hexdigest(),
+            "bytes": len(value),
+        }
 
     @staticmethod
     def _entry(summary, anchor_label, units, verifications):
@@ -800,24 +1213,49 @@ class TransactionJournal(_Sidecar):
             entry["recorded_after_sha256"] = {}
             for unit in units:
                 path = self._path(unit)
-                current = path.read_bytes()
-                if unit["kind"] == "text_file" and current != unit["after_text"].encode(
-                    "utf-8"
+                current = path.read_bytes() if path.exists() else None
+                if unit["kind"] == "text_file" and current != (
+                    unit["after_text"].encode("utf-8")
+                    if unit.get("after_exists", True)
+                    else None
                 ):
                     raise GlassConflictError(
                         "Cannot record a text patch that is not on disk"
                     )
-                if (
-                    unit["kind"] == "binary_artifact"
-                    and hashlib.sha256(current).hexdigest() != unit["after_sha256"]
+                if unit["kind"] == "binary_artifact" and (
+                    current is None
+                    or hashlib.sha256(current).hexdigest() != unit["after_sha256"]
                 ):
                     raise GlassConflictError(
                         "Cannot record an artifact snapshot that is not on disk"
                     )
-                entry["recorded_after_sha256"][str(path)] = hashlib.sha256(
-                    current
-                ).hexdigest()
+                entry["recorded_after_sha256"][str(path)] = (
+                    hashlib.sha256(current).hexdigest() if current is not None else None
+                )
+            originals = {}
+            for unit in units:
+                path = self._path(unit)
+                if str(path) in data.get("origin", {}).get("files", {}):
+                    continue
+                if unit["kind"] == "text_file":
+                    originals[path] = (
+                        unit["before_text"].encode()
+                        if unit.get("before_exists", True)
+                        else None
+                    )
+                elif unit["kind"] == "binary_artifact":
+                    originals[path] = self._blob(
+                        unit["before_sha256"], unit["before_blob_path"]
+                    )
+                else:
+                    with self._stage([unit], inverse=True, later=[]) as (prepared, _):
+                        originals[path] = prepared[str(path)].read_bytes()
+            self._capture_origin(data, originals)
+            data["current_baseline"] = None
             data.setdefault("transactions", []).append(entry)
+            MarginaliaStore._append_edit_receipt(
+                data, entry["tx_id"], summary, anchor_label
+            )
             self.save(data)
         return copy.deepcopy(entry)
 
@@ -839,7 +1277,12 @@ class TransactionJournal(_Sidecar):
                     if not isinstance(evidence, dict) or evidence.get("ok") is not True:
                         raise GlassError("Domain verification failed")
                     entry["verifications"].update(evidence)
+                self._capture_origin(data, originals)
+                data["current_baseline"] = None
                 data.setdefault("transactions", []).append(entry)
+                MarginaliaStore._append_edit_receipt(
+                    data, entry["tx_id"], summary, anchor_label
+                )
                 self._publish(prepared, data, originals)
         return copy.deepcopy(entry)
 
@@ -899,6 +1342,7 @@ class TransactionJournal(_Sidecar):
                 else:
                     entry["status"] = "undone"
                     entry["undone_at"] = _now()
+                data["current_baseline"] = None
                 self._publish(prepared, data, originals)
             return copy.deepcopy(entry)
 
@@ -929,6 +1373,8 @@ class TransactionJournal(_Sidecar):
                 else:
                     _atomic_bytes(target, original)
             _atomic_bytes(self.path, sidecar_backup)
+            if self.doc_id and self.target_path:
+                _index_document(self.doc_id, self.target_path)
             raise
         return reverted
 
@@ -940,44 +1386,10 @@ class TransactionJournal(_Sidecar):
             transactions = list(data.get("transactions", []))
             if not transactions:
                 return 0
-            owned_digests = {
-                u.get(k)
-                for tx in transactions
-                for u in tx.get("units", [])
-                if u.get("kind") == "binary_artifact"
-                for k in ("before_sha256", "after_sha256")
-                if isinstance(u.get(k), str)
-            }
+            # Original and checkpoint blobs remain reachable after legacy baseline reset.
             data["transactions"] = []
+            data["current_baseline"] = None
             self.save(data)
-        if owned_digests and self.blob_dir.is_dir():
-            still_referenced: set[str] = set()
-            siblings = {
-                *self.path.parent.glob("*.glass.json"),
-                *self.path.parent.glob(".*.glass.json"),
-            }
-            for sibling in siblings:
-                if sibling.resolve() == self.path.resolve():
-                    continue
-                try:
-                    other = json.loads(sibling.read_text())
-                except (OSError, ValueError):
-                    continue
-                for tx in (
-                    other.get("transactions", []) if isinstance(other, dict) else []
-                ):
-                    for u in tx.get("units", []) if isinstance(tx, dict) else []:
-                        if isinstance(u, dict) and u.get("kind") == "binary_artifact":
-                            for k in ("before_sha256", "after_sha256"):
-                                if isinstance(u.get(k), str):
-                                    still_referenced.add(u[k])
-            for digest in owned_digests - still_referenced:
-                (self.blob_dir / digest).unlink(missing_ok=True)
-            try:
-                if not any(self.blob_dir.iterdir()):
-                    self.blob_dir.rmdir()
-            except OSError:
-                pass
         return len(transactions)
 
     @contextmanager
@@ -1162,6 +1574,7 @@ class TransactionJournal(_Sidecar):
             for path, original in originals.items()
         ):
             raise GlassConflictError("Target changed while preparing the transaction")
+        sidecar_before = self.path.read_bytes() if self.path.exists() else None
         written = []
         try:
             for path, value in changes:
@@ -1177,6 +1590,19 @@ class TransactionJournal(_Sidecar):
                     path.unlink(missing_ok=True)
                 else:
                     _atomic_bytes(path, originals[path])
+            if (
+                self.path.read_bytes() if self.path.exists() else None
+            ) != sidecar_before:
+                if sidecar_before is None:
+                    self.path.unlink(missing_ok=True)
+                else:
+                    _atomic_bytes(self.path, sidecar_before)
+            if (
+                self.doc_id
+                and self.target_path
+                and (glass_home() / "index.json").exists()
+            ):
+                _index_document(self.doc_id, self.target_path)
             raise
 
 

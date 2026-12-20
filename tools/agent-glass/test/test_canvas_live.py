@@ -656,10 +656,13 @@ class PageEditTests(unittest.TestCase):
         real_replace = os.replace
         calls: list[str] = []
 
+        targets = {p.resolve() for p in (self.page, self.header, self.css, self.created)}
+
         def flaky_replace(src, dst):
-            calls.append(str(dst))
-            if len(calls) == 3:
-                raise OSError("disk full")
+            if Path(dst).resolve() in targets:
+                calls.append(str(dst))
+                if len(calls) == 3:
+                    raise OSError("disk full")
             return real_replace(src, dst)
 
         rec = RecordingSession(self.project, [PAGE_PLAN])
