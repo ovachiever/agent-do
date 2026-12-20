@@ -979,67 +979,218 @@ fn codesign_display(target: &str, arch: Option<&str>) -> Result<CodeDisplay, Str
     Ok(display)
 }
 
+/// Kernel in-memory code-signing attributes read directly via Darwin's `csops`
+/// syscall. When an auto-updater replaces or unlinks an executable on disk
+/// while a process keeps running in RAM, `/usr/bin/codesign -d +<pid>` fails
+/// with ENOENT trying to reopen the deleted path, whereas XNU retains the
+/// amfid-verified `cs_blob` (`CS_VALID`, non-`CS_ADHOC`, signing identifier,
+/// and Apple Developer Team ID) in kernel memory for the lifetime of the PID.
+#[cfg(target_os = "macos")]
+fn verify_kernel_csops(pid: u32, requirement: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    extern "C" {
+        fn csops(pid: i32, ops: u32, useraddr: *mut c_void, usersize: usize) -> i32;
+    }
+    const CS_OPS_STATUS: u32 = 0;
+    const CS_OPS_IDENTITY: u32 = 11;
+    const CS_OPS_TEAMID: u32 = 14;
+    const CS_VALID: u32 = 0x0000_0001;
+    const CS_ADHOC: u32 = 0x0000_0002;
+    const CS_PLATFORM_BINARY: u32 = 0x0400_0000;
+
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return Err(format!("invalid pid {}", pid));
+    };
+    let mut status: u32 = 0;
+    // SAFETY: `status` is a valid aligned `u32` buffer of `size_of::<u32>()` bytes.
+    let rc = unsafe {
+        csops(
+            raw_pid,
+            CS_OPS_STATUS,
+            (&mut status as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>(),
+        )
+    };
+    if rc != 0 || (status & CS_VALID) == 0 {
+        return Err(format!(
+            "kernel csops reports pid {} has no valid live code signature",
+            pid
+        ));
+    }
+
+    let read_blob_string = |op: u32| -> Option<String> {
+        let mut buf = [0u8; 512];
+        // SAFETY: `buf` is a writable 512-byte stack buffer.
+        let r = unsafe { csops(raw_pid, op, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if r != 0 {
+            return None;
+        }
+        let total = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+        if !(8..=buf.len()).contains(&total) {
+            return None;
+        }
+        let slice = &buf[8..total];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        std::str::from_utf8(&slice[..end]).ok().map(str::to_string)
+    };
+
+    let identity = read_blob_string(CS_OPS_IDENTITY)
+        .ok_or_else(|| format!("kernel csops named no signing identifier for pid {}", pid))?;
+    let team_id = read_blob_string(CS_OPS_TEAMID);
+
+    // Parse quoted `identifier "<id>"` clauses and optional Developer ID `subject.OU = "<team>"`.
+    let mut allowed_ids: Vec<&str> = Vec::new();
+    let mut rest = requirement;
+    while let Some(idx) = rest.find("identifier \"") {
+        let after = &rest[idx + "identifier \"".len()..];
+        let Some(end) = after.find('"') else {
+            return Err("malformed identifier clause in code requirement".into());
+        };
+        allowed_ids.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    if allowed_ids.is_empty() || !allowed_ids.contains(&identity.as_str()) {
+        return Err(format!(
+            "pid {} signing identifier {:?} does not match requirement ({})",
+            pid, identity, requirement
+        ));
+    }
+
+    if requirement == ANTIGRAVITY_CODE_REQUIREMENT
+        || (requirement.contains("anchor apple generic")
+            && requirement.contains("1.2.840.113635.100.6.2.6")
+            && requirement.contains("1.2.840.113635.100.6.1.13")
+            && requirement.contains("certificate leaf[subject.OU]"))
+    {
+        let ou_marker = "subject.OU]";
+        let Some(ou_pos) = requirement.find(ou_marker) else {
+            return Err("missing Developer ID TeamIdentifier clause".into());
+        };
+        let after_eq = requirement[ou_pos + ou_marker.len()..]
+            .trim_start()
+            .strip_prefix('=')
+            .ok_or("malformed subject.OU comparison")?
+            .trim_start();
+        let expected_team = if let Some(quoted) = after_eq.strip_prefix('"') {
+            quoted
+                .split('"')
+                .next()
+                .ok_or("unterminated TeamIdentifier quote")?
+        } else {
+            after_eq.split_whitespace().next().unwrap_or("")
+        };
+        if (status & CS_ADHOC) != 0 || (status & CS_PLATFORM_BINARY) != 0 {
+            return Err(format!(
+                "pid {} is not signed with an Apple-anchored Developer ID certificate (flags 0x{:08x})",
+                pid, status
+            ));
+        }
+        if team_id.as_deref() != Some(expected_team) {
+            return Err(format!(
+                "pid {} TeamIdentifier {:?} does not match expected {:?}",
+                pid, team_id, expected_team
+            ));
+        }
+        return Ok(());
+    }
+
+    if requirement.contains("anchor apple") && !requirement.contains("apple generic") {
+        if (status & CS_ADHOC) != 0 || (status & CS_PLATFORM_BINARY) == 0 {
+            return Err(format!(
+                "pid {} is not an Apple platform binary (flags 0x{:08x})",
+                pid, status
+            ));
+        }
+        return Ok(());
+    }
+
+    if !requirement.contains("anchor") && !requirement.contains("certificate") {
+        return Ok(());
+    }
+
+    Err(format!(
+        "requirement cannot be evaluated from kernel cs_blob alone after binary replacement: {}",
+        requirement
+    ))
+}
+
 /// The process `pid` runs code that satisfies `requirement`.
 ///
-/// Three steps, so that neither a name nor a path is taken on trust: the
-/// kernel's record of the running code gives its executable and code
-/// directory hash; the file at that path must satisfy the requirement (a
-/// requirement anchored at Apple's root cannot be met by a signature someone
-/// made up); and that file's hash (or matching universal Mach-O slice hash)
-/// must be the hash the process is running, so a file swapped in after the
-/// process started proves nothing.
+/// Three steps when the on-disk executable matches the running process, plus
+/// direct XNU kernel `cs_blob` (`csops`) verification when a background
+/// auto-updater has unlinked or replaced the executable file on disk while
+/// `pid` stayed alive in RAM.
 #[cfg(target_os = "macos")]
 fn verify_running_code(pid: u32, requirement: &str) -> Result<(), String> {
-    let running = codesign_display(&format!("+{}", pid), None)?;
+    let running = match codesign_display(&format!("+{}", pid), None) {
+        Ok(running) => running,
+        Err(disk_err) => {
+            return verify_kernel_csops(pid, requirement).map_err(|_| disk_err);
+        }
+    };
     let executable = running
         .executable
         .ok_or_else(|| format!("codesign named no executable for pid {}", pid))?;
     let running_hash = running
         .cdhash
         .ok_or_else(|| format!("codesign named no code directory hash for pid {}", pid))?;
-    let verified = Command::new("/usr/bin/codesign")
-        .arg("--verify")
-        .arg(format!("-R={}", requirement))
-        .arg(&executable)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("codesign could not run: {}", error))?;
-    if !verified.status.success() {
-        return Err(format!(
-            "pid {} runs {}, which does not satisfy the code requirement ({})",
-            pid,
-            executable.display(),
-            String::from_utf8_lossy(&verified.stderr).trim()
-        ));
-    }
     let exec_str = executable.to_string_lossy();
-    let on_disk = codesign_display(&exec_str, None)?;
+    let Ok(on_disk) = codesign_display(&exec_str, None) else {
+        return verify_kernel_csops(pid, requirement);
+    };
     let mut hash_matches = on_disk.cdhash.as_deref() == Some(running_hash.as_str());
-    if !hash_matches {
-        for arch in &on_disk.universal_arches {
-            if let Ok(slice) = codesign_display(&exec_str, Some(arch)) {
-                if slice.cdhash.as_deref() == Some(running_hash.as_str()) {
-                    let slice_verified = Command::new("/usr/bin/codesign")
-                        .args(["--verify", "--arch", arch])
-                        .arg(format!("-R={}", requirement))
-                        .arg(&executable)
-                        .stdin(Stdio::null())
-                        .output()
-                        .map_err(|error| format!("codesign could not run: {}", error))?;
-                    if slice_verified.status.success() {
-                        hash_matches = true;
-                        break;
-                    }
+    if hash_matches {
+        let verified = Command::new("/usr/bin/codesign")
+            .arg("--verify")
+            .arg(format!("-R={}", requirement))
+            .arg(&executable)
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|error| format!("codesign could not run: {}", error))?;
+        if !verified.status.success() {
+            return Err(format!(
+                "pid {} runs {}, which does not satisfy the code requirement ({})",
+                pid,
+                executable.display(),
+                String::from_utf8_lossy(&verified.stderr).trim()
+            ));
+        }
+        return Ok(());
+    }
+    for arch in &on_disk.universal_arches {
+        if let Ok(slice) = codesign_display(&exec_str, Some(arch)) {
+            if slice.cdhash.as_deref() == Some(running_hash.as_str()) {
+                let slice_verified = Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--arch", arch])
+                    .arg(format!("-R={}", requirement))
+                    .arg(&executable)
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|error| format!("codesign could not run: {}", error))?;
+                if slice_verified.status.success() {
+                    hash_matches = true;
+                    break;
                 }
+                return Err(format!(
+                    "pid {} runs {}, which does not satisfy the code requirement ({})",
+                    pid,
+                    executable.display(),
+                    String::from_utf8_lossy(&slice_verified.stderr).trim()
+                ));
             }
         }
     }
     if !hash_matches {
-        return Err(format!(
-            "pid {} is not running the code now at {}",
-            pid,
-            executable.display()
-        ));
+        // The file at `executable` was replaced by an updater after `pid`
+        // started. Verify `pid`'s live kernel cs_blob directly instead of
+        // trusting or blaming the newer file on disk.
+        return verify_kernel_csops(pid, requirement).map_err(|_| {
+            format!(
+                "pid {} is not running the code now at {}",
+                pid,
+                executable.display()
+            )
+        });
     }
     Ok(())
 }
@@ -1323,22 +1474,22 @@ Nothing was bound.",
     };
     match refusal {
         Some(refusal) => {
-            // Failed subagent observations cannot rewrite another candidate.
+            // Failed subagent observations cannot rewrite another candidate;
+            // repeated root retries refresh `pending.at` so operators see live hook activity.
             let same = current
                 .as_ref()
                 .is_some_and(|c| same_conversation(&c.conversation, conversation));
-            let already = current
-                .as_ref()
-                .and_then(|c| c.pending.as_ref())
-                .is_some_and(|p| same && p.state == refusal.state);
-            if !already && (current.is_none() || same) {
+            if current.is_none() || (same && current.as_ref().and_then(|c| c.pending.as_ref()).is_some()) {
                 let noted = HostBinding {
                     version: BINDING_VERSION,
                     runtime: host.runtime.to_string(),
                     pid: host.pid,
                     pid_start: host.start.clone(),
                     conversation: conversation.to_string(),
-                    bound_at: now.clone(),
+                    bound_at: current
+                        .as_ref()
+                        .map(|c| c.bound_at.clone())
+                        .unwrap_or_else(|| now.clone()),
                     event: event.map(str::to_string),
                     pending: Some(Pending {
                         state: refusal.state.to_string(),
@@ -1632,12 +1783,21 @@ or export both MANNA_SESSION_ID and a secret MANNA_SESSION_TOKEN",
 
 /// What refusing an unbound host session tells the reader to do.
 pub fn unbound_message(host: &HostRuntime, reason: &str) -> String {
+    let remedy = if reason.contains("does not hold Antigravity's presence lock")
+        || reason.contains("still bound to another running agy process")
+    {
+        "The agent-do Antigravity hook is already installed and firing (re-running `./install.sh --antigravity` is not needed); \
+another open `agy` process on this Mac likely holds this conversation's presence lock — close any duplicate `agy` pane for this conversation, \
+or exit and `agy --resume` this conversation cleanly."
+    } else {
+        "The agent-do Antigravity hook binds it from the conversationId agy passes to its hooks; install it with \
+`./install.sh --antigravity`, register the one entry it names in ~/.gemini/config/hooks.json, then start or resume the conversation."
+    };
     format!(
         "this shell runs under the Antigravity CLI (agy pid {}), and no Antigravity conversation is bound to that process ({}). \
-The agent-do Antigravity hook binds it from the conversationId agy passes to its hooks; install it with \
-`./install.sh --antigravity`, register the one entry it names in ~/.gemini/config/hooks.json, then start or resume the conversation. \
+{} \
 Nothing inherited from a launching Claude or Codex session is used here, and a terminal on stdin does not make this the operator.",
-        host.pid, reason
+        host.pid, reason, remedy
     )
 }
 
@@ -3106,6 +3266,49 @@ mod tests {
         // A process that has ended can be shown to be nothing.
         assert!(witness.genuine(&process).is_err());
         assert!(witness.holds(&process, CONVERSATION).is_err());
+
+        // Simulating an in-place CLI auto-update: compile a signed binary,
+        // start it, and delete its file from disk while the process stays
+        // alive in RAM (`codesign -d +<pid>` fails with ENOENT). Kernel
+        // `csops()` still verifies its own identifier and still refuses
+        // Google's Developer ID requirement.
+        let src = app.join("unlinked_fixture.c");
+        let bin = app.join("unlinked_fixture");
+        fs::write(
+            &src,
+            "#include <unistd.h>\nint main(void) { write(1, \"R\", 1); pause(); return 0; }\n",
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/clang")
+            .args([src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-", "--identifier", "com.agent-do.unlinked-fixture", bin.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        let mut unlinked = Command::new(&bin).stdout(Stdio::piped()).spawn().unwrap();
+        {
+            use std::io::Read;
+            let mut ready = [0u8; 1];
+            unlinked.stdout.as_mut().unwrap().read_exact(&mut ready).unwrap();
+        }
+        let unlinked_pid = unlinked.id();
+        fs::remove_file(&bin).unwrap();
+        assert!(
+            codesign_display(&format!("+{}", unlinked_pid), None).is_err(),
+            "precondition: codesign +pid fails once on-disk binary is unlinked"
+        );
+        let res_own = verify_running_code(unlinked_pid, "identifier \"com.agent-do.unlinked-fixture\"");
+        let res_wrong = verify_running_code(unlinked_pid, "identifier \"com.agent-do.other\"");
+        let res_google = verify_running_code(unlinked_pid, ANTIGRAVITY_CODE_REQUIREMENT);
+        unlinked.kill().unwrap();
+        unlinked.wait().unwrap();
+        assert_eq!(res_own, Ok(()));
+        assert!(res_wrong.is_err());
+        assert!(res_google.is_err());
     }
 
     #[test]
