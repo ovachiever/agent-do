@@ -165,13 +165,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Cache precompiled CLI tools (bash, tmux, psql)
+      - name: Cache precompiled CLI tools (bash, tmux, psql, pandoc, poppler)
         id: ci-tools-cache
         uses: actions/cache@v4
         with:
           path: ~/.ci-tools
-          key: ci-tools-macos-${{ runner.arch }}-v1
-      - name: Install GNU Bash 4.4+, psql, and tmux (precompiled)
+          key: ci-tools-macos-${{ runner.arch }}-v2
+      - name: Install GNU Bash 4.4+, psql, tmux, pandoc, and poppler (precompiled)
         run: |
           if [ "${{ steps.ci-tools-cache.outputs.cache-hit }}" != "true" ]; then
             MM_ARCH="osx-64"
@@ -180,26 +180,26 @@ jobs:
             fi
             MM_TMP="$(mktemp -d)"
             curl -fsSL "https://micro.mamba.pm/api/micromamba/${MM_ARCH}/latest" | tar -xj -C "$MM_TMP" bin/micromamba
-            "$MM_TMP/bin/micromamba" create -y -q -p "$HOME/.ci-tools" -c conda-forge --override-channels bash tmux postgresql
+            "$MM_TMP/bin/micromamba" create -y -q -p "$HOME/.ci-tools" -c conda-forge --override-channels bash tmux postgresql pandoc poppler
             rm -rf "$MM_TMP"
           fi
-          # Shadow ONLY bash, tmux, and PostgreSQL client tools — never python3/node/git.
+          # Shadow ONLY bash, tmux, PostgreSQL client tools, pandoc, and poppler PDF utilities — never python3/node/git.
           # Also link ~/.local/bin/bash and /usr/local/bin/bash so isolated-HOME and SPARSE_PATH tests find GNU Bash 4.4+.
           mkdir -p "$HOME/.cibin" "$HOME/.local/bin"
-          ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.cibin/bash"
           ln -sf "$HOME/.ci-tools/bin/bash" "$HOME/.local/bin/bash"
           sudo mkdir -p /usr/local/bin
           sudo ln -sf "$HOME/.ci-tools/bin/bash" /usr/local/bin/bash
-          ln -sf "$HOME/.ci-tools/bin/tmux" "$HOME/.cibin/tmux"
-          for pg_bin in psql pg_dump pg_dumpall pg_restore pg_isready pg_config; do
-            if [ -x "$HOME/.ci-tools/bin/$pg_bin" ]; then
-              ln -sf "$HOME/.ci-tools/bin/$pg_bin" "$HOME/.cibin/$pg_bin"
+          for cli_bin in bash tmux pandoc pdftoppm pdftohtml pdfunite pdfseparate pdftotext pdfinfo psql pg_dump pg_dumpall pg_restore pg_isready pg_config; do
+            if [ -x "$HOME/.ci-tools/bin/$cli_bin" ]; then
+              ln -sf "$HOME/.ci-tools/bin/$cli_bin" "$HOME/.cibin/$cli_bin"
             fi
           done
           echo "$HOME/.cibin" >> "$GITHUB_PATH"
           "$HOME/.cibin/bash" --version | head -1
           "$HOME/.cibin/tmux" -V
           "$HOME/.cibin/psql" --version
+          "$HOME/.cibin/pandoc" --version | head -1
+          "$HOME/.cibin/pdftoppm" -v 2>&1 | head -1
       - name: Install Python dependencies
         run: python3 -m pip install -r requirements.txt
       - uses: Swatinem/rust-cache@v2
