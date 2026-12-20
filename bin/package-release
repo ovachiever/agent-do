@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Build a self-contained full agent-do release archive with precompiled manna-core.
+#
+# Usage:
+#   ./bin/package-release --version v2.1.0 [--platform macos-universal|linux-x86_64|linux-arm64] [--out-dir dist]
+
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION=""
+PLATFORM=""
+OUT_DIR="$REPO_DIR/.dev/release-dist"
+REF="HEAD"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --version)
+            shift
+            VERSION="${1:-}"
+            ;;
+        --version=*)
+            VERSION="${1#--version=}"
+            ;;
+        --platform)
+            shift
+            PLATFORM="${1:-}"
+            ;;
+        --platform=*)
+            PLATFORM="${1#--platform=}"
+            ;;
+        --out-dir)
+            shift
+            OUT_DIR="${1:-}"
+            ;;
+        --out-dir=*)
+            OUT_DIR="${1#--out-dir=}"
+            ;;
+        --ref)
+            shift
+            REF="${1:-HEAD}"
+            ;;
+        --ref=*)
+            REF="${1#--ref=}"
+            ;;
+        -h|--help)
+            sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            echo "package-release: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+if [[ -z "$VERSION" ]]; then
+    VERSION="$(git -C "$REPO_DIR" describe --tags --always 2>/dev/null || echo "dev")"
+fi
+
+if [[ -z "$PLATFORM" ]]; then
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-*) PLATFORM="macos-universal" ;;
+        Linux-x86_64) PLATFORM="linux-x86_64" ;;
+        Linux-aarch64|Linux-arm64) PLATFORM="linux-arm64" ;;
+        *)
+            echo "package-release: unsupported host $(uname -s)-$(uname -m); pass --platform" >&2
+            exit 2
+            ;;
+    esac
+fi
+
+case "$PLATFORM" in
+    macos-universal|linux-x86_64|linux-arm64) ;;
+    *)
+        echo "package-release: unsupported platform '$PLATFORM'" >&2
+        exit 2
+        ;;
+esac
+
+command -v cargo >/dev/null 2>&1 || {
+    echo "package-release: cargo is required to precompile manna-core for release archives" >&2
+    exit 1
+}
+
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/agent-do-pkg.XXXXXX")"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+STAGE_DIR="$STAGE_ROOT/agent-do"
+mkdir -p "$STAGE_DIR" "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
+
+# 1. Export clean tracked tree at REF (never leaks .dev, .venv, .manna, or untracked files).
+git -C "$REPO_DIR" archive "$REF" | tar -x -C "$STAGE_DIR"
+
+# 2. Pre-generate the tool discovery index inside the staged archive.
+PYTHON_RUNNER="python3"
+if [[ -x "$REPO_DIR/.venv/bin/python3" ]]; then
+    PYTHON_RUNNER="$REPO_DIR/.venv/bin/python3"
+fi
+if "$PYTHON_RUNNER" -c "import yaml" >/dev/null 2>&1; then
+    "$PYTHON_RUNNER" "$STAGE_DIR/bin/gen-index" >/dev/null
+fi
+
+# 3. Compile stripped release manna-core for the target platform.
+MANNA_MANIFEST="$REPO_DIR/tools/agent-manna/Cargo.toml"
+DEST_BIN_DIR="$STAGE_DIR/tools/agent-manna/target/release"
+DEST_BIN="$DEST_BIN_DIR/manna-core"
+mkdir -p "$DEST_BIN_DIR"
+
+if [[ "$PLATFORM" == "macos-universal" ]]; then
+    if [[ "$(uname -s)" != "Darwin" ]]; then
+        echo "package-release: macos-universal must be built on macOS" >&2
+        exit 1
+    fi
+    for rust_target in aarch64-apple-darwin x86_64-apple-darwin; do
+        cargo build --release --manifest-path "$MANNA_MANIFEST" --target "$rust_target"
+    done
+    lipo -create \
+        "$REPO_DIR/tools/agent-manna/target/aarch64-apple-darwin/release/manna-core" \
+        "$REPO_DIR/tools/agent-manna/target/x86_64-apple-darwin/release/manna-core" \
+        -output "$DEST_BIN"
+    strip -x "$DEST_BIN" 2>/dev/null || true
+    codesign --force --sign - "$DEST_BIN"
+    file_info="$(file "$DEST_BIN")"
+    [[ "$file_info" == *"arm64"* && "$file_info" == *"x86_64"* ]] || {
+        echo "package-release: expected universal arm64 + x86_64 binary, got: $file_info" >&2
+        exit 1
+    }
+    "$DEST_BIN" --help >/dev/null
+elif [[ "$PLATFORM" == "linux-x86_64" ]]; then
+    cargo build --release --manifest-path "$MANNA_MANIFEST" --target x86_64-unknown-linux-gnu
+    cp "$REPO_DIR/tools/agent-manna/target/x86_64-unknown-linux-gnu/release/manna-core" "$DEST_BIN"
+    strip "$DEST_BIN" 2>/dev/null || true
+    if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]]; then
+        "$DEST_BIN" --help >/dev/null
+    fi
+elif [[ "$PLATFORM" == "linux-arm64" ]]; then
+    cargo build --release --manifest-path "$MANNA_MANIFEST" --target aarch64-unknown-linux-gnu
+    cp "$REPO_DIR/tools/agent-manna/target/aarch64-unknown-linux-gnu/release/manna-core" "$DEST_BIN"
+    strip "$DEST_BIN" 2>/dev/null || true
+    if [[ "$(uname -s)" == "Linux" && ( "$(uname -m)" == "aarch64" || "$(uname -m)" == "arm64" ) ]]; then
+        "$DEST_BIN" --help >/dev/null
+    fi
+fi
+
+chmod 0755 "$DEST_BIN" "$STAGE_DIR/agent-do" "$STAGE_DIR/install.sh"
+if [[ -f "$STAGE_DIR/bootstrap.sh" ]]; then
+    chmod 0755 "$STAGE_DIR/bootstrap.sh"
+fi
+
+# 4. Write deterministic release marker + tar.gz + sha256 receipt.
+cat > "$STAGE_DIR/.release-manifest.json" <<EOF
+{
+  "contract": "agent-do-release/1",
+  "version": "$VERSION",
+  "platform": "$PLATFORM",
+  "commit": "$(git -C "$REPO_DIR" rev-parse "$REF")"
+}
+EOF
+
+ARCHIVE_NAME="agent-do-${VERSION}-${PLATFORM}.tar.gz"
+ARCHIVE_PATH="$OUT_DIR/$ARCHIVE_NAME"
+COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -czf "$ARCHIVE_PATH" agent-do
+
+if command -v shasum >/dev/null 2>&1; then
+    DIGEST="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print $1}')"
+else
+    DIGEST="$(sha256sum "$ARCHIVE_PATH" | awk '{print $1}')"
+fi
+printf '%s  %s\n' "$DIGEST" "$ARCHIVE_NAME" > "${ARCHIVE_PATH}.sha256"
+
+echo "Built $ARCHIVE_PATH"
+echo "SHA-256: $DIGEST"

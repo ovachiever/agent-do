@@ -1,0 +1,176 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and upload assets for (e.g. v2.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+jobs:
+  build-macos:
+    name: Build Universal macOS Archive
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python3 -m pip install -q pyyaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/agent-manna -> target"
+      - name: Package universal macOS release
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: ./bin/package-release --version "$REL_TAG" --platform macos-universal --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-universal
+          path: dist/*
+
+  build-linux-x64:
+    name: Build Linux x86_64 Archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python3 -m pip install -q pyyaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/agent-manna -> target"
+      - name: Package Linux x86_64 release
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: ./bin/package-release --version "$REL_TAG" --platform linux-x86_64 --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-linux-arm64:
+    name: Build Linux arm64 Archive
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - run: python3 -m pip install -q pyyaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "tools/agent-manna -> target"
+      - name: Package Linux arm64 release
+        env:
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: ./bin/package-release --version "$REL_TAG" --platform linux-arm64 --out-dir dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64
+          path: dist/*
+
+  publish:
+    name: Publish Release Assets & Homebrew Tap
+    needs: [build-macos, build-linux-x64, build-linux-arm64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Assemble unified SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          cd artifacts
+          sha256sum agent-do-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$REL_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" agent-do-*.tar.gz agent-do-*.tar.gz.sha256 SHA256SUMS --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$REL_TAG" agent-do-*.tar.gz agent-do-*.tar.gz.sha256 SHA256SUMS \
+              --title "agent-do $REL_TAG" \
+              --generate-notes \
+              --repo "${{ github.repository }}"
+          fi
+      - name: Update ovachiever/homebrew-tap Formula (when HOMEBREW_TAP_TOKEN is configured)
+        if: env.TAP_TOKEN != ''
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          REL_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          MAC_TAR="agent-do-${REL_TAG}-macos-universal.tar.gz"
+          LINUX_X64_TAR="agent-do-${REL_TAG}-linux-x86_64.tar.gz"
+          LINUX_ARM_TAR="agent-do-${REL_TAG}-linux-arm64.tar.gz"
+          MAC_SHA="$(awk -v n="$MAC_TAR" '$2==n{print $1}' artifacts/SHA256SUMS)"
+          LX64_SHA="$(awk -v n="$LINUX_X64_TAR" '$2==n{print $1}' artifacts/SHA256SUMS)"
+          LARM_SHA="$(awk -v n="$LINUX_ARM_TAR" '$2==n{print $1}' artifacts/SHA256SUMS)"
+          VER_CLEAN="${REL_TAG#v}"
+
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/ovachiever/homebrew-tap.git" tap
+          python3 - tap/Formula/agent-do.rb "$REL_TAG" "$VER_CLEAN" "$MAC_SHA" "$LX64_SHA" "$LARM_SHA" <<'PY'
+          import pathlib, re, sys
+          formula_path = pathlib.Path(sys.argv[1])
+          tag, ver, mac_sha, lx64_sha, larm_sha = sys.argv[2:7]
+          text = formula_path.read_text(encoding="utf-8")
+          text = re.sub(r'version "[^"]+"', f'version "{ver}"', text, count=1)
+          text = re.sub(
+              r'(releases/download/)[^/]+(/agent-do-)[^-]+(-macos-universal\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+              rf'\g<1>{tag}\g<2>{tag}\g<3>{mac_sha}"',
+              text,
+          )
+          text = re.sub(
+              r'(releases/download/)[^/]+(/agent-do-)[^-]+(-linux-arm64\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+              rf'\g<1>{tag}\g<2>{tag}\g<3>{larm_sha}"',
+              text,
+          )
+          text = re.sub(
+              r'(releases/download/)[^/]+(/agent-do-)[^-]+(-linux-x86_64\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+              rf'\g<1>{tag}\g<2>{tag}\g<3>{lx64_sha}"',
+              text,
+          )
+          formula_path.write_text(text, encoding="utf-8")
+          PY
+          cd tap
+          if ! git diff --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add Formula/agent-do.rb
+            git commit -m "agent-do ${VER_CLEAN}"
+            git push origin HEAD:main
+          fi

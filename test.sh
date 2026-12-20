@@ -435,6 +435,7 @@ run_suite "suggest AI routing tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_sugge
 run_suite "model resolution tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_models.py"
 run_suite "manna serve tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_manna_serve.py"
 run_suite "install spec coherence" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_install_specs.py"
+run_suite "release bootstrap and archive verification tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_release_bootstrap.py"
 run_suite "runtimes registry tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_runtimes_registry.py"
 run_suite "antigravity hook install tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_antigravity_hooks_install.py"
 run_suite "droid hook install and runtime tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_droid_hooks.py"

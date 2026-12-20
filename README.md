@@ -22,6 +22,14 @@
 ## Quickstart
 
 ```bash
+# macOS & Linux via Homebrew (installs full agent-do; use --cask holy-ghostty for the macOS app + agent-do together)
+brew install ovachiever/tap/agent-do
+"$(brew --prefix agent-do)/libexec/install.sh" --lazy-browsers --register-hooks
+
+# Or 1-line prebuilt release installer (macOS & Linux, SHA-256 verified, no Rust compiler required)
+curl -fsSL https://raw.githubusercontent.com/ovachiever/agent-do/main/bootstrap.sh | bash
+
+# Or install from a local Git checkout
 git clone https://github.com/ovachiever/agent-do.git
 cd agent-do
 ./install.sh --yes --register-hooks

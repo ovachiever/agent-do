@@ -25,6 +25,7 @@
 # Usage:
 #   ./install.sh                  # Install (asks before touching settings.json)
 #   ./install.sh --yes            # Non-interactive build of Node, Playwright, and Rust toolchains
+#   ./install.sh --lazy-browsers  # Defer Node/Playwright browser download until first browser launch
 #   ./install.sh --python <path>  # Pin an explicit Python 3.10+ interpreter instead of .venv
 #   ./install.sh --register-hooks # Install and register hooks without asking
 #   ./install.sh --print-only     # Print references without installing configuration
@@ -149,6 +150,7 @@ INSTALL_OPENCODE="auto"
 OPENCODE_ONLY="no"
 EXPLICIT_PYTHON_ARG=""
 AUTO_BUILD_DEPS="no"
+LAZY_BROWSERS="no"
 if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
     AUTO_BUILD_DEPS="yes"
 fi
@@ -174,6 +176,7 @@ while [[ $# -gt 0 ]]; do
         --register-hooks) REGISTER_HOOKS="yes" ;;
         --print-only)     PRINT_ONLY="yes"; REGISTER_HOOKS="no" ;;
         --yes|-y)         AUTO_BUILD_DEPS="yes" ;;
+        --lazy-browsers)  LAZY_BROWSERS="yes" ;;
         --python)
             shift
             EXPLICIT_PYTHON_ARG="${1:-}"
@@ -1799,7 +1802,9 @@ fi
 
 # 6. Optional: Node.js tools + Playwright headless Chromium
 step "Browser tools (agent-browse, agent-unbrowse, chromium-headless-shell)"
-if command -v npm &>/dev/null; then
+if [[ "$LAZY_BROWSERS" == "yes" ]]; then
+    info "Deferred to first browser launch (provisions automatically on first agent-do browse/design/glass call)"
+elif command -v npm &>/dev/null; then
     do_node_build="$AUTO_BUILD_DEPS"
     if [[ "$do_node_build" != "yes" ]]; then
         # `|| answer=""` keeps an unattended run (stdin at /dev/null) from
@@ -1836,9 +1841,20 @@ else
     warn "npm not found — browser tools require Node.js 18+"
 fi
 
-# 7. Optional: Rust tool
+# 7. Issue tracker (agent-manna: prebuilt release binary or local Rust build)
 step "Issue tracker (agent-manna)"
-if command -v cargo &>/dev/null; then
+PREBUILT_MANNA="$REPO_DIR/tools/agent-manna/target/release/manna-core"
+manna_prebuilt_fresh="no"
+if [[ -x "$PREBUILT_MANNA" ]] && "$PREBUILT_MANNA" --help >/dev/null 2>&1; then
+    if ! command -v cargo &>/dev/null; then
+        manna_prebuilt_fresh="yes"
+    elif [[ -z "$(find "$REPO_DIR/tools/agent-manna/src" "$REPO_DIR/tools/agent-manna/Cargo.toml" -newer "$PREBUILT_MANNA" -print -quit 2>/dev/null || true)" ]]; then
+        manna_prebuilt_fresh="yes"
+    fi
+fi
+if [[ "$manna_prebuilt_fresh" == "yes" ]]; then
+    info "agent-manna ready (prebuilt)"
+elif command -v cargo &>/dev/null; then
     do_rust_build="$AUTO_BUILD_DEPS"
     if [[ "$do_rust_build" != "yes" && -t 0 ]]; then
         read -rp "Build agent-manna (Rust)? [y/N] " answer || answer=""
@@ -1851,7 +1867,7 @@ if command -v cargo &>/dev/null; then
         info "Skipped (pass --yes or run: cd tools/agent-manna && cargo build --release)"
     fi
 else
-    warn "cargo not found — agent-manna requires Rust"
+    warn "cargo not found and no prebuilt manna-core binary present"
 fi
 
 # 8. Health check

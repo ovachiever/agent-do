@@ -518,6 +518,54 @@ require_responsive_daemon() {
     exit 1
 }
 
+ensure_browser_runtime() {
+    local lock_dir="${TMPDIR_ACTUAL}/agent-browse-provision.lock"
+    local waited=0
+    local need_node="no"
+    local need_browser="no"
+
+    if [[ ! -d "$DAEMON_DIR/node_modules/playwright-core" ]]; then
+        need_node="yes"
+    elif [[ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ]]; then
+        if ! (cd "$DAEMON_DIR" && node -e 'const fs=require("fs"),pw=require("playwright-core");process.exit(fs.existsSync(pw.chromium.executablePath())?0:1)' >/dev/null 2>&1); then
+            need_browser="yes"
+        fi
+    fi
+
+    [[ "$need_node" == "no" && "$need_browser" == "no" ]] && return 0
+
+    if ! command -v npm >/dev/null 2>&1; then
+        echo "Error: agent-browse requires Node.js 18+ and npm to provision Playwright." >&2
+        return 1
+    fi
+
+    while ! mkdir "$lock_dir" 2>/dev/null; do
+        sleep 0.5
+        waited=$((waited + 1))
+        if [[ $waited -ge 240 ]]; then
+            rm -rf "$lock_dir" 2>/dev/null || true
+            break
+        fi
+    done
+    trap 'rm -rf "$lock_dir" 2>/dev/null || true' RETURN
+
+    if [[ ! -d "$DAEMON_DIR/node_modules/playwright-core" ]]; then
+        echo "agent-browse: installing Node dependencies on first launch..." >&2
+        (cd "$DAEMON_DIR" && { [[ -f package-lock.json ]] && npm ci --omit=dev --quiet || npm install --omit=dev --quiet; }) >&2 || return 1
+    fi
+    if [[ -z "${AGENT_BROWSER_EXECUTABLE_PATH:-}" ]]; then
+        if ! (cd "$DAEMON_DIR" && node -e 'const fs=require("fs"),pw=require("playwright-core");process.exit(fs.existsSync(pw.chromium.executablePath())?0:1)' >/dev/null 2>&1); then
+            echo "agent-browse: installing Playwright Chromium runtime on first launch..." >&2
+            (
+                cd "$DAEMON_DIR"
+                local pw_ver=""
+                pw_ver="$(node -p "require('./node_modules/playwright-core/package.json').version" 2>/dev/null || true)"
+                npx -y "playwright@${pw_ver:-latest}" install chromium chromium-headless-shell
+            ) >&2 || return 1
+        fi
+    fi
+}
+
 start_daemon() {
     if is_daemon_running; then
         if [[ -S "$SOCKET_PATH" ]]; then
@@ -526,6 +574,7 @@ start_daemon() {
         stop_daemon
     fi
 
+    ensure_browser_runtime || return 1
     cleanup_session_files
     
     # Start daemon in background (disown so parent bash can exit cleanly)
