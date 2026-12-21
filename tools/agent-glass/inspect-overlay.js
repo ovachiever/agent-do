@@ -7,6 +7,8 @@
   const TWEAK_ATTR = "data-agent-do-tweaks";
   const FREEZE_ATTR = "data-agent-do-freeze";
   const IGNORE_ATTR = "data-agent-do-ignore";
+  const RESERVE_ATTR = "data-agent-do-reserve";
+  const CURSOR_ATTR = "data-agent-do-cursor";
   const VLQ_CHARS =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const VLQ_LOOKUP = Object.create(null);
@@ -36,74 +38,91 @@
     frozen: false,
     pausedAnimations: [],
     hoveredEl: null,
-    selectedEl: null,
-    multiSelected: [],
-    pendingCapture: null,
-    marquee: null,
-    altScrub: null,
-    reorderDrag: null,
+    // The selection is page elements, or a dragged region with the elements inside it.
+    selected: [],
+    region: null,
+    drag: null,
     tokens: null,
     protoRoutes: [],
     activeProto: null,
     emittedCount: 0,
     lastEvent: null,
     suppressClickUntil: 0,
-    lastScrubPill: "",
     live: { state: "idle", message: "", canUndo: false },
-    pageChatOpen: false,
-    pageChatHistory: [],
-    pageChatReturnFocus: null,
-    pageModel: incomingConfig.model || "opus",
-    harness: incomingConfig.harness || "auto",
-    effort: incomingConfig.effort || null,
-    changeDrawerOpen: false,
-    changeHistory: {
-      changes: [],
-      activeCount: 0,
-      totalCount: 0,
-      canReset: false,
+    collapsed: false,
+    tab: "chat",
+    menu: null,
+    tokensOpen: false,
+    replyThread: null,
+    returnFocus: null,
+    pending: null,
+    controls: {
+      model: "opus",
+      harness: "auto",
+      effort: "high",
+      effort_explicit: false,
+    },
+    blade: {
+      chat_items: [],
+      active_edit_count: 0,
+      transactions: [],
+      checkpoints: [],
+      original: { available: false },
+      capabilities: { passive: false },
     },
   };
 
-  const CANVAS_MODES = [
-    "interact",
-    "click",
-    "text",
-    "marquee",
-    "multi",
-    "reorder",
-  ];
+  const BLADE_WIDTH = 320;
+  const HANDLE_WIDTH = 24;
+  const RESCAN_MS = 250;
+  const COLLAPSED_KEY = "agent-do-glass-collapsed";
   const DRAG_DEADZONE_PX = 6;
   const CLICK_SUPPRESS_MS = 280;
   const LIVE_STATUS_LABELS = {
-    idle: "LIVE",
-    applying: "Editing\u2026",
+    idle: "Ready",
+    applying: "Working\u2026",
     saved: "Saved \u2713",
     error: "Error",
   };
-  const PAGE_TURN_LABELS = {
-    reading: "Reading the page\u2026",
-    sent: "Sent",
-    applying: "Editing\u2026",
-    saved: "Saved",
-    error: "Error",
-    reverted: "Reverted",
-  };
-  const PAGE_CHAT_PLACEHOLDER =
-    "Talk to the whole page (restructure layout, tighten density, move sections, or edit across components)... Enter to send, Shift+Enter for newline";
-  const PAGE_CHAT_SHORTCUT =
+  const COMPOSER_PLACEHOLDER = "Ask a question or describe an edit\u2026";
+  const SHORTCUT_PREFIX =
     typeof navigator !== "undefined" &&
     /mac|iphone|ipad/i.test(navigator.platform || "")
-      ? "\u2318K"
-      : "Ctrl K";
-  const PAGE_MODELS = [
-    {id: "opus", label: "Opus 5.5", ref: "anthropic/claude-opus-5-5"},
-    {id: "sonnet", label: "Sonnet 5.5", ref: "anthropic/claude-sonnet-5-5"},
-    {id: "neon", label: "Neon", ref: "google/gemini-4-neon"},
-    {id: "carbon", label: "Carbon", ref: "google/gemini-4-carbon"},
-    {id: "astra", label: "Astra", ref: "openrouter/openai/gpt-6-astra"},
-    {id: "sol", label: "Sol", ref: "openrouter/openai/gpt-6.2-sol"},
-  ];
+      ? "\u2318"
+      : "Ctrl ";
+  const MODELS = {
+    opus: "Opus 5.5",
+    sonnet: "Sonnet 5.5",
+    neon: "Neon",
+    carbon: "Carbon",
+    astra: "Astra",
+    sol: "Sol",
+  };
+  const EFFORTS = {
+    low: "Low",
+    medium: "Medium",
+    high: "High",
+    xhigh: "XHigh",
+    max: "Max",
+  };
+  const ROUTES = {
+    auto: "Auto",
+    claude: "Claude",
+    agy: "Agy",
+    codex: "Codex",
+    api: "API",
+  };
+  adoptControls(controlsFromConfig(incomingConfig));
+
+  /* An effort in the config is one the user asked for on the command line. */
+  function controlsFromConfig(cfg) {
+    return {
+      model: cfg.model,
+      harness: cfg.harness,
+      ...(cfg.effort ? { effort: cfg.effort, effort_explicit: true } : {}),
+    };
+  }
+
   const LANDMARK_SELECTOR =
     'header, nav, main, aside, section, form, table, footer, dialog, [role="tablist"], [role="dialog"]';
   const UNRENDERED_TAGS = /^(?:script|style|noscript|template|link|meta)$/;
@@ -131,6 +150,7 @@
       repoRoot: typeof cfg.repoRoot === "string" ? cfg.repoRoot : "",
       showProtoBar: Boolean(cfg.showProtoBar),
       liveEdit: Boolean(cfg.liveEdit),
+      watch: Boolean(cfg.watch),
     };
   }
 
@@ -2206,16 +2226,14 @@
       url: window.location.href,
       pathname: window.location.pathname,
       viewport: {
-        width: window.innerWidth,
+        width: pageWidth(),
         height: window.innerHeight,
-        display: window.innerWidth + "x" + window.innerHeight,
+        display: pageWidth() + "x" + window.innerHeight,
       },
       animationsFrozen: state.frozen,
       activeProto: state.activeProto,
       ...packet,
-      harness: state.harness,
-      model: state.pageModel,
-      effort: state.effort || (state.pageModel === "sonnet" ? "medium" : "high"),
+      ...modelFields(),
     };
     state.emittedCount += 1;
     state.lastEvent = enriched;
@@ -2236,7 +2254,7 @@
     });
   }
 
-  /* 5. Six-mode forensic capture & evolutionary prototype route switcher */
+  /* 5. Forensic capture & evolutionary prototype route switcher */
 
   function detectProtoRoutes() {
     const routeSet = new Set(state.config.protoRoutes || []);
@@ -2699,7 +2717,7 @@
     });
   }
 
-  /* 6. Whole-page blueprint & Ask Page turns */
+  /* 6. Whole-page blueprint & prompts */
 
   /* `display: none` needs no check of its own: those nodes measure 0x0. */
   function isRendered(el) {
@@ -2782,15 +2800,9 @@
   }
 
   function attachedElements() {
-    const multi = state.multiSelected.filter(function (el) {
-      return el && el.isConnected;
+    return state.selected.filter(function (el) {
+      return el.isConnected;
     });
-    if (multi.length > 0) {
-      return multi;
-    }
-    return state.selectedEl && state.selectedEl.isConnected
-      ? [state.selectedEl]
-      : [];
   }
 
   async function collectPageBlueprint(attached) {
@@ -2872,7 +2884,7 @@
       pathname: window.location.pathname,
       url: window.location.href,
       title: document.title,
-      viewport: { width: window.innerWidth, height: window.innerHeight },
+      viewport: { width: pageWidth(), height: window.innerHeight },
       sourceFiles: Array.from(groups.values())
         .sort(function (a, b) {
           return b.count - a.count || b.area - a.area;
@@ -2891,53 +2903,49 @@
     };
   }
 
-  function findPageTurn(turnId) {
-    return state.pageChatHistory.find(function (turn) {
-      return turn.id === turnId;
-    });
-  }
-
-  async function submitPagePrompt(promptText) {
-    const prompt = String(promptText || "").trim();
-    if (!prompt) {
+  /* A question, an edit or an Apply: one packet with the page, the selection and the words. */
+  async function submitPrompt(text, options) {
+    const opts = options || {};
+    const prompt = String(text || "").trim();
+    if (!prompt || state.live.state === "applying") {
       return null;
     }
     const attached = attachedElements();
+    const label = selectionLabel();
+    const region = state.region;
     const turn = {
       id:
         Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8),
       prompt,
-      attached: attached.length,
       status: "reading",
-      reply: "",
-      files: [],
+      error: "",
     };
-    state.pageChatHistory.push(turn);
-    clearAttachedElements();
-    if (state.config.liveEdit) {
+    state.pending = turn;
+    clearSelection();
+    if (isConnected()) {
       setLiveStatus({ state: "applying", message: "Reading the page" });
     }
-    renderPageTurns();
+    renderBlade();
     try {
       const blueprint = await collectPageBlueprint(attached);
-      const activeModel = currentPageModelOption();
-      const packetPayload = {
-        kind: state.glassMode === "ask" ? "ask" : "page_prompt",
-        threadId: state.glassThreadId || null,
-        captureMode: "page_prompt",
+      const records = blueprint.selectedElements;
+      const packet = await emitPacket({
+        kind: "interact",
+        captureMode: region
+          ? "marquee"
+          : ["page_prompt", "click"][records.length] || "multi_select",
+        ...(records[0] || {}),
+        ...blueprint,
+        ...(label ? { selectionLabel: label } : {}),
+        ...(region ? { region: regionInViewport(region) } : {}),
         turnId: turn.id,
         prompt,
         comment: prompt,
-        pageModel: activeModel.id,
-        ...blueprint,
-      };
-      if (activeModel.ref) {
-        packetPayload.model = activeModel.ref;
-      }
-      const packet = await emitPacket(packetPayload);
+        ...opts,
+      });
       if (turn.status === "reading") {
         turn.status = "sent";
-        renderPageTurns();
+        renderBlade();
       }
       return packet;
     } catch (err) {
@@ -2950,116 +2958,245 @@
     }
   }
 
-  /* 7. Closed Shadow-DOM HUD renderer & interaction loop */
+  /* 7. Closed Shadow-DOM companion blade & pointing loop */
 
   let hostEl = null;
   let shadowRootRef = null;
   let els = null;
 
   const HUD_CSS = [
-    ":host { all: initial; position: fixed !important; inset: 0 !important; pointer-events: none !important; z-index: 2147483646 !important; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace !important; color: #f4f4f6 !important; }",
+    ":host { all: initial; position: fixed !important; inset: 0 !important; pointer-events: none !important; z-index: 2147483646 !important; font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif !important; color: #f1f5f9 !important; color-scheme: dark; }",
     "*, *::before, *::after { box-sizing: border-box; }",
-    ".hud-layer { position: fixed; inset: 0; pointer-events: none; overflow: hidden; }",
-    ".hover-box { position: fixed; border: 1.5px solid #22d3ee; background: rgba(34, 211, 238, 0.07); pointer-events: none; border-radius: 3px; transition: none; display: none; }",
-    ".select-box { position: fixed; border: 2px solid #f59e0b; background: rgba(245, 158, 11, 0.08); pointer-events: none; border-radius: 3px; display: none; }",
-    ".marquee-box { position: fixed; border: 1.5px dashed #38bdf8; background: rgba(56, 189, 248, 0.12); pointer-events: none; display: none; }",
-    ".hover-tag { position: fixed; background: #0d1017; color: #e2e8f0; border: 1px solid rgba(34, 211, 238, 0.45); border-radius: 4px; padding: 3px 7px; font-size: 11px; line-height: 1.35; white-space: nowrap; pointer-events: none; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36); display: none; gap: 6px; align-items: center; }",
+    "[hidden] { display: none !important; }",
+    ".hover-box, .select-box, .marquee-box { position: fixed; pointer-events: none; border-radius: 4px; display: none; }",
+    ".hover-box { border: 2px solid #22d3ee; }",
+    ".select-box { border: 2px solid #22d3ee; background: rgba(34, 211, 238, 0.1); }",
+    ".marquee-box { border: 2px dashed #22d3ee; background: rgba(34, 211, 238, 0.1); }",
+    ".hover-tag { position: fixed; display: none; gap: 6px; align-items: center; max-width: 60vw; overflow: hidden; white-space: nowrap; pointer-events: none; background: #0d1017; border: 1px solid rgba(34, 211, 238, 0.45); border-radius: 4px; padding: 3px 7px; font-size: 11px; line-height: 1.35; }",
     ".hover-tag .comp { color: #67e8f9; font-weight: 600; }",
     ".hover-tag .dims { color: #94a3b8; }",
-    ".hover-tag .tok { color: #fcd34d; background: rgba(251, 191, 36, 0.14); padding: 1px 4px; border-radius: 3px; }",
-    ".multi-badges { position: fixed; inset: 0; pointer-events: none; }",
-    ".multi-badge { position: fixed; border: 1.5px solid #a855f7; background: rgba(168, 85, 247, 0.09); pointer-events: none; border-radius: 3px; }",
-    ".multi-badge span { position: absolute; top: -18px; left: -1px; background: #9333ea; color: #fff; font-size: 10px; font-weight: 700; padding: 1px 5px; border-radius: 3px; }",
-    ".dock { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px; width: max-content; max-width: calc(100vw - 24px); }",
-    ".dock > * { pointer-events: auto; }",
-    ".proto-bar, .mode-bar { display: flex; align-items: center; gap: 4px; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45); backdrop-filter: blur(10px); flex-wrap: wrap; }",
-    ".proto-bar[hidden] { display: none !important; }",
-    ".brand { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; padding: 0 6px; border-right: 1px solid rgba(148, 163, 184, 0.2); }",
-    "button.btn { appearance: none; border: 1px solid transparent; background: transparent; color: #cbd5e1; font: inherit; font-size: 11px; line-height: 1.2; padding: 5px 8px; border-radius: 5px; cursor: pointer; white-space: nowrap; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; }",
-    "button.btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }",
-    'button.btn[data-active="true"] { background: rgba(34, 211, 238, 0.18); color: #67e8f9; border-color: rgba(34, 211, 238, 0.45); font-weight: 600; }',
-    "button.btn.action-branch { color: #fcd34d; border-color: rgba(252, 211, 77, 0.3); }",
-    "button.btn.action-lock { color: #4ade80; border-color: rgba(74, 222, 128, 0.35); font-weight: 600; }",
-    "button.btn.freeze-on { background: rgba(244, 63, 94, 0.22); color: #fda4af; border-color: rgba(244, 63, 94, 0.5); }",
+    ".hover-tag .tok { color: #fcd34d; }",
+    ".proto-bar { position: fixed; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; pointer-events: auto; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; }",
     ".sep { width: 1px; height: 15px; background: rgba(148, 163, 184, 0.22); margin: 0 2px; }",
-    ".popover { position: fixed; width: 320px; max-width: calc(100vw - 20px); background: rgba(13, 16, 23, 0.97); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 8px; padding: 10px; pointer-events: auto; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55); display: none; flex-direction: column; gap: 8px; }",
-    ".pop-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 6px; font-size: 11px; }",
-    ".pop-source { color: #67e8f9; word-break: break-all; font-weight: 600; }",
-    ".pop-comp { color: #94a3b8; font-size: 10px; }",
-    ".pop-close { appearance: none; border: 0; background: transparent; color: #94a3b8; cursor: pointer; font: inherit; font-size: 13px; padding: 0 4px; }",
-    ".note-row { display: flex; gap: 5px; }",
-    ".note-input { flex: 1; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.32); color: #f8fafc; border-radius: 5px; padding: 6px 8px; font: inherit; font-size: 11px; outline: none; }",
-    ".note-input:focus { border-color: #22d3ee; }",
-    ".send-btn { appearance: none; background: #0891b2; color: #fff; border: 0; border-radius: 5px; padding: 6px 10px; font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }",
-    ".send-btn:hover { background: #06b6d4; }",
-    ".scrub-grid { display: grid; grid-template-columns: 76px 1fr; gap: 4px 6px; align-items: center; font-size: 10px; color: #94a3b8; border-top: 1px solid rgba(148, 163, 184, 0.16); padding-top: 7px; }",
-    ".scrub-select { width: 100%; background: #161b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.25); border-radius: 4px; padding: 3px 5px; font: inherit; font-size: 10px; }",
-    ".scrub-pill { position: fixed; background: #0d1017; color: #fcd34d; border: 1px solid rgba(252, 211, 77, 0.55); border-radius: 4px; padding: 3px 7px; font-size: 11px; font-weight: 600; pointer-events: none; display: none; }",
-    ".live-pill { display: inline-flex; align-items: center; font-size: 10px; font-weight: 700; letter-spacing: 0.04em; padding: 3px 8px; margin-right: 2px; border-radius: 999px; white-space: nowrap; color: #4ade80; background: rgba(74, 222, 128, 0.14); border: 1px solid rgba(74, 222, 128, 0.42); }",
-    '.live-pill[data-state="applying"] { color: #fcd34d; background: rgba(252, 211, 77, 0.14); border-color: rgba(252, 211, 77, 0.45); }',
-    '.live-pill[data-state="saved"] { color: #67e8f9; background: rgba(34, 211, 238, 0.14); border-color: rgba(34, 211, 238, 0.45); }',
-    '.live-pill[data-state="error"] { color: #fda4af; background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.5); }',
-    "button.btn.undo-btn { color: #fcd34d; border-color: rgba(252, 211, 77, 0.35); font-weight: 600; }",
-    ".live-pill[hidden], button.btn[hidden] { display: none !important; }",
-    "button.btn.ask-btn { color: #67e8f9; border-color: rgba(34, 211, 238, 0.35); font-weight: 600; }",
-    ".ask-btn kbd { font: inherit; font-weight: 400; color: #94a3b8; margin-left: 6px; }",
-    ".page-bar { display: flex; flex-direction: column; gap: 8px; width: 100vw; max-width: min(640px, calc(100vw - 32px)); background: rgba(12, 15, 22, 0.96); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px; padding: 10px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5); backdrop-filter: blur(10px); font-size: 12px; line-height: 1.5; }",
-    ".page-bar[hidden], .page-turns:empty, .page-chip[hidden] { display: none !important; }",
-    ".page-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 10px; color: #94a3b8; }",
-    ".page-head-label { font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: #67e8f9; }",
-    ".page-models { display: inline-flex; align-items: center; gap: 3px; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.22); border-radius: 6px; padding: 2px; }",
-    ".page-turns { display: flex; flex-direction: column; gap: 8px; max-height: 28vh; overflow-y: auto; overscroll-behavior: contain; padding-bottom: 8px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }",
-    ".page-turn { flex: none; overflow-wrap: anywhere; }",
-    ".page-turn-prompt { color: #f1f5f9; white-space: pre-wrap; }",
-    ".page-turn-reply { color: #94a3b8; font-size: 11px; }",
-    ".page-turn-status { font-weight: 600; margin-right: 6px; color: #fcd34d; }",
-    '.page-turn[data-status="saved"] .page-turn-status { color: #4ade80; }',
-    '.page-turn[data-status="error"] .page-turn-status { color: #fda4af; }',
-    '.page-turn[data-status="reverted"] .page-turn-status, .page-turn[data-status="sent"] .page-turn-status { color: #94a3b8; }',
-    '.page-turn[data-status="reverted"] .page-turn-prompt { color: #94a3b8; }',
-    ".page-chip { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; max-width: 100%; font-size: 11px; color: #d8b4fe; background: rgba(168, 85, 247, 0.16); border: 1px solid rgba(168, 85, 247, 0.45); border-radius: 999px; padding: 2px 4px 2px 10px; }",
-    ".page-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
-    ".page-chip-remove { appearance: none; border: 0; border-radius: 999px; background: transparent; color: inherit; cursor: pointer; font: inherit; font-size: 13px; line-height: 1; padding: 3px 6px; }",
-    ".page-chip-remove:hover { background: rgba(168, 85, 247, 0.3); color: #fff; }",
-    ".page-row { display: flex; align-items: flex-end; gap: 8px; }",
-    ".page-input { flex: 1; min-width: 0; resize: none; max-height: 40vh; background: #161b26; border: 1px solid rgba(148, 163, 184, 0.32); color: #f8fafc; border-radius: 6px; padding: 8px 10px; font: inherit; line-height: 1.5; outline: none; }",
-    ".page-input::placeholder { color: #8391a7; }",
-    ".page-input:focus { border-color: #22d3ee; }",
-    ".page-row .send-btn { padding: 9px 14px; font-size: 12px; transition: background 150ms ease; }",
-    ".send-btn:disabled { background: #1e293b; color: #8391a7; cursor: not-allowed; }",
-    "button.btn.changes-btn { color: #e2e8f0; border-color: rgba(148, 163, 184, 0.28); font-weight: 600; }",
-    'button.btn.changes-btn[data-has-changes="true"] { color: #a5f3fc; border-color: rgba(34, 211, 238, 0.4); }',
-    ".changes-count { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 15px; padding: 0 4px; margin-left: 5px; border-radius: 999px; background: rgba(34, 211, 238, 0.2); color: #67e8f9; font-size: 10px; font-weight: 700; }",
-    ".history-drawer { position: fixed; top: 16px; right: 16px; bottom: 72px; width: min(384px, calc(100vw - 32px)); max-height: calc(100vh - 88px); display: flex; flex-direction: column; background: rgba(12, 15, 22, 0.96); border: 1px solid rgba(148, 163, 184, 0.3); border-radius: 10px; box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55); backdrop-filter: blur(12px); pointer-events: auto; overflow: hidden; font-size: 12px; line-height: 1.45; }",
-    ".history-drawer[hidden], .changes-count[hidden] { display: none !important; }",
-    ".history-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; border-bottom: 1px solid rgba(148, 163, 184, 0.18); background: rgba(15, 20, 30, 0.9); }",
-    ".history-title-wrap { display: flex; flex-direction: column; gap: 1px; min-width: 0; }",
-    ".history-title { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: #67e8f9; }",
-    ".history-sub { font-size: 10px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }",
-    ".history-actions { display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; max-width: 250px; }",
-    ".history-reset { appearance: none; border: 1px solid rgba(252, 211, 77, 0.35); background: rgba(252, 211, 77, 0.08); color: #fcd34d; border-radius: 5px; padding: 3px 8px; font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; }",
-    ".history-reset:hover:not(:disabled) { background: rgba(252, 211, 77, 0.18); }",
-    ".history-reset:disabled { opacity: 0.4; cursor: not-allowed; }",
-    ".history-close { appearance: none; border: 0; background: transparent; color: #94a3b8; cursor: pointer; font: inherit; font-size: 15px; line-height: 1; padding: 2px 6px; border-radius: 4px; }",
-    ".history-close:hover { color: #fff; background: rgba(255, 255, 255, 0.08); }",
-    ".history-list { flex: 1; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; padding: 10px; }",
-    ".history-empty { color: #94a3b8; font-size: 11px; line-height: 1.5; padding: 16px 8px; text-align: center; }",
-    ".history-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 9px; border-radius: 7px; background: rgba(22, 27, 38, 0.88); border: 1px solid rgba(148, 163, 184, 0.2); transition: border-color 120ms ease, opacity 120ms ease; }",
-    '.history-item[data-enabled="false"] { opacity: 0.58; background: rgba(15, 19, 27, 0.7); border-style: dashed; }',
-    ".history-toggle { appearance: none; flex: none; width: 18px; height: 18px; margin-top: 1px; border-radius: 4px; border: 1px solid rgba(148, 163, 184, 0.4); background: #0f141e; color: #4ade80; font: inherit; font-size: 11px; font-weight: 700; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }",
-    '.history-item[data-enabled="true"] .history-toggle { border-color: rgba(74, 222, 128, 0.55); background: rgba(74, 222, 128, 0.14); }',
-    ".history-toggle:disabled, .history-remove:disabled { cursor: not-allowed; opacity: 0.45; }",
-    ".history-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }",
-    ".history-summary { color: #f1f5f9; font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }",
-    '.history-item[data-enabled="false"] .history-summary { text-decoration: line-through; color: #94a3b8; }',
-    ".history-idx { color: #67e8f9; font-weight: 700; margin-right: 5px; }",
-    ".history-meta { color: #94a3b8; font-size: 10px; line-height: 1.35; overflow-wrap: anywhere; }",
-    ".history-tag { display: inline-block; padding: 0 5px; margin-left: 4px; border-radius: 4px; font-size: 9.5px; font-weight: 600; background: rgba(34, 211, 238, 0.14); color: #67e8f9; }",
-    ".history-tag.muted { background: rgba(148, 163, 184, 0.18); color: #cbd5e1; }",
-    ".history-remove { appearance: none; flex: none; border: 0; background: transparent; color: #94a3b8; font: inherit; font-size: 14px; line-height: 1; padding: 2px 5px; border-radius: 4px; cursor: pointer; }",
-    ".history-remove:hover:not(:disabled) { background: rgba(244, 63, 94, 0.22); color: #fda4af; }",
-    "button:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; }",
+    ".blade { position: fixed; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; pointer-events: auto; background: rgba(15, 18, 26, 0.86); -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4); border-left: 1px solid rgba(148, 163, 184, 0.24); font-size: 13px; line-height: 1.45; }",
+    ".handle { position: fixed; top: 50%; right: 0; transform: translateY(-50%); height: 72px; padding: 0; pointer-events: auto; border-radius: 10px 0 0 10px; border-right: 0; background: rgba(15, 18, 26, 0.92); }",
+    ".row { display: flex; align-items: center; gap: 6px; }",
+    ".grow { flex: 1; min-width: 0; }",
+    "button { appearance: none; border: 1px solid rgba(148, 163, 184, 0.28); background: rgba(148, 163, 184, 0.12); color: #e2e8f0; font: inherit; font-size: 12px; font-weight: 500; line-height: 1.3; padding: 4px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap; }",
+    "button:hover:not(:disabled) { background: rgba(148, 163, 184, 0.24); }",
+    "button:disabled { opacity: 0.42; cursor: not-allowed; }",
+    "button:focus-visible, textarea:focus-visible, select:focus-visible { outline: 2px solid #22d3ee; outline-offset: 1px; }",
+    "button.bare { border-color: transparent; background: transparent; padding: 4px 7px; }",
+    'button.cyan, button[aria-pressed="true"], button[data-active="true"] { color: #67e8f9; border-color: rgba(34, 211, 238, 0.5); }',
+    'button[aria-pressed="true"], button[data-active="true"] { background: rgba(34, 211, 238, 0.18); }',
+    ".tabs { display: flex; padding: 2px; gap: 2px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
+    '.tabs button { border-color: transparent; background: transparent; } .tabs button[aria-selected="true"] { background: rgba(148, 163, 184, 0.34); color: #fff; }',
+    ".menu { position: absolute; top: 84px; left: 12px; right: 12px; z-index: 1; max-height: calc(100% - 96px); overflow-y: auto; display: flex; flex-direction: column; padding: 5px; border-radius: 9px; background: #171b26; border: 1px solid rgba(148, 163, 184, 0.3); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5); }",
+    ".menu button { display: flex; justify-content: space-between; text-align: left; border-color: transparent; background: transparent; padding: 6px 8px; }",
+    ".menu .nested { display: flex; flex-direction: column; padding-left: 14px; } .menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid rgba(148, 163, 184, 0.2); }",
+    ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
+    ".stream > * { flex: none; overflow-wrap: anywhere; } .stream p { margin: 0; white-space: pre-wrap; }",
+    ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
+    ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }",
+    ".receipt { background: rgba(74, 222, 128, 0.12); } .receipt .summary { color: #86efac; }",
+    ".checkpoint { background: rgba(250, 204, 92, 0.12); } .checkpoint .summary { color: #fcd34d; }",
+    ".muted { color: #94a3b8; font-size: 11px; } .error { color: #fda4af; }",
+    ".original { padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.24); }",
+    ".chip { color: #67e8f9; font-size: 12px; } .chip .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+    ".tokens { display: grid; grid-template-columns: 96px 1fr; gap: 4px 6px; align-items: center; max-height: 34vh; overflow-y: auto; font-size: 11px; color: #94a3b8; }",
+    ".tokens select { width: 100%; min-width: 0; background: #171b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 4px; padding: 3px 5px; font: inherit; }",
+    ".composer { align-items: flex-end; }",
+    "textarea { flex: 1; min-width: 0; resize: none; max-height: 40vh; background: rgba(8, 10, 16, 0.7); color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.34); border-radius: 8px; padding: 7px 9px; font: inherit; }",
+    "textarea::placeholder { color: #8f9db2; }",
+    ".status { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+    '.status[data-state="error"] { color: #fda4af; }',
   ].join("\n");
+
+  function h(tag, props) {
+    const el = document.createElement(tag);
+    const attrs = props || {};
+    Object.keys(attrs).forEach(function (key) {
+      const value = attrs[key];
+      if (key === "text") {
+        el.textContent = value;
+      } else if (key === "class") {
+        el.className = value;
+      } else if (key === "hidden" || key === "disabled") {
+        el[key] = Boolean(value);
+      } else if (value !== undefined && value !== null) {
+        el.setAttribute(key, String(value));
+      }
+    });
+    for (let i = 2; i < arguments.length; i += 1) {
+      if (arguments[i]) {
+        el.appendChild(arguments[i]);
+      }
+    }
+    return el;
+  }
+
+  /* `name` is how tests and getHudButtonRect find a control inside the closed root. */
+  function button(name, text, onClick, props) {
+    const el = h("button", { type: "button", text, "data-hud": name, ...props });
+    el.addEventListener("click", onClick);
+    return el;
+  }
+
+  /* Reserved space. The page is narrowed, and whatever hangs off the viewport edge is moved. */
+
+  const viewportAnchored = new Map();
+  let reserveObserver = null;
+  let reserveTimer = 0;
+
+  /* Below this the page could not keep a phone's width beside the blade, so the blade floats. */
+  function hasRoomToDock() {
+    return window.innerWidth >= BLADE_WIDTH * 2;
+  }
+
+  function reservedWidth() {
+    return els && !state.collapsed && hasRoomToDock() ? BLADE_WIDTH : 0;
+  }
+
+  function pageWidth() {
+    return window.innerWidth - reservedWidth();
+  }
+
+  function isViewportAnchored(el) {
+    const position = getComputedStyle(el).position;
+    if (position === "fixed") {
+      return true;
+    }
+    const parent = position === "absolute" ? el.offsetParent : null;
+    return (
+      parent !== null &&
+      parent === document.body &&
+      getComputedStyle(document.body).position === "static"
+    );
+  }
+
+  function clearOfBlade(el) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.right <= pageWidth()) {
+      return;
+    }
+    const right = parseFloat(getComputedStyle(el).right) || 0;
+    const wanted = { right: right + BLADE_WIDTH + "px" };
+    if (rect.left - BLADE_WIDTH >= 0) {
+      wanted.left = "auto";
+    } else {
+      wanted.width = Math.max(0, rect.width - BLADE_WIDTH) + "px";
+    }
+    const saved = {};
+    Object.keys(wanted).forEach(function (prop) {
+      saved[prop] = [
+        el.style.getPropertyValue(prop),
+        el.style.getPropertyPriority(prop),
+      ];
+      el.style.setProperty(prop, wanted[prop], "important");
+    });
+    viewportAnchored.set(el, saved);
+  }
+
+  function releaseAnchored() {
+    viewportAnchored.forEach(function (saved, el) {
+      Object.keys(saved).forEach(function (prop) {
+        el.style.setProperty(prop, saved[prop][0], saved[prop][1]);
+      });
+    });
+    viewportAnchored.clear();
+  }
+
+  function scanAnchored() {
+    if (!document.body || !reservedWidth()) {
+      return;
+    }
+    const all = document.body.querySelectorAll("*");
+    for (let i = 0; i < all.length; i += 1) {
+      if (!viewportAnchored.has(all[i]) && isViewportAnchored(all[i])) {
+        clearOfBlade(all[i]);
+      }
+    }
+    // Our own writes are not page changes.
+    reserveObserver.takeRecords();
+  }
+
+  function reserveSpace() {
+    releaseAnchored();
+    const width = reservedWidth();
+    let style = document.querySelector("style[" + RESERVE_ATTR + "]");
+    if (!width) {
+      if (style) {
+        style.remove();
+      }
+      if (reserveObserver) {
+        reserveObserver.disconnect();
+      }
+      return;
+    }
+    if (!style) {
+      style = h("style", { [RESERVE_ATTR]: "true", [IGNORE_ATTR]: "true" });
+      (document.head || document.documentElement).appendChild(style);
+    }
+    style.textContent =
+      "html { width: auto !important; margin-right: " + width + "px !important; }";
+    if (!reserveObserver) {
+      // Menus, dialogs and toasts arrive later. The first change is handled before it paints;
+      // after that, one scan per beat keeps busy pages cheap.
+      let again = false;
+      const rescan = function () {
+        if (reserveTimer) {
+          again = true;
+          return;
+        }
+        scanAnchored();
+        reserveTimer = setTimeout(function () {
+          reserveTimer = 0;
+          if (again) {
+            again = false;
+            rescan();
+          }
+        }, RESCAN_MS);
+      };
+      reserveObserver = new MutationObserver(rescan);
+    }
+    scanAnchored();
+    reserveObserver.observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "hidden", "open"],
+    });
+  }
+
+  function setCollapsed(next) {
+    const collapsed = Boolean(next);
+    if (collapsed && bladeHasFocus()) {
+      returnFocus();
+    }
+    state.collapsed = collapsed;
+    state.menu = null;
+    try {
+      // A saved edit can reload the page; the blade comes back the way it was left.
+      window.sessionStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "");
+    } catch (_err) {
+      /* storage is blocked on this page */
+    }
+    reserveSpace();
+    renderHud();
+    return getBladeState();
+  }
+
+  function initiallyCollapsed() {
+    let saved = null;
+    try {
+      saved = window.sessionStorage.getItem(COLLAPSED_KEY);
+    } catch (_err) {
+      /* storage is blocked on this page */
+    }
+    return saved === null ? !hasRoomToDock() : saved === "1";
+  }
+
+  /* Pointing overlays */
 
   function positionBox(boxEl, rect) {
     if (!rect || rect.width <= 0 || rect.height <= 0) {
@@ -3073,6 +3210,15 @@
     boxEl.style.height = Math.round(rect.height) + "px";
   }
 
+  function componentLabel(el) {
+    const meta = resolveElementSync(el);
+    const component =
+      meta && meta.reactComponents
+        ? meta.reactComponents.trim().split(/\s+/).pop() + " "
+        : "";
+    return component + buildElementLabel(el);
+  }
+
   function updateHoverOverlay(el) {
     if (!els) return;
     if (!el || isHudOrIgnoredElement(el)) {
@@ -3084,57 +3230,125 @@
     positionBox(els.hoverBox, rect);
 
     const meta = resolveElementSync(el);
-    const label = buildElementLabel(el);
-    const comp =
-      meta && meta.reactComponents
-        ? meta.reactComponents.split(" ").slice(-1)[0] + " "
-        : "";
-    const tokenKeys =
-      meta && meta.activeTokens ? Object.keys(meta.activeTokens) : [];
-    const firstTok =
-      tokenKeys.length > 0
-        ? tokenKeys[0] + ": " + meta.activeTokens[tokenKeys[0]]
-        : "";
-
-    els.hoverComp.textContent = comp + label;
+    const tokens = (meta && meta.activeTokens) || {};
+    const firstToken = Object.keys(tokens)[0];
+    els.hoverComp.textContent = componentLabel(el);
     els.hoverDims.textContent =
-      Math.round(rect.width) + "×" + Math.round(rect.height);
-    if (firstTok) {
-      els.hoverTok.textContent = firstTok;
-      els.hoverTok.style.display = "inline-block";
-    } else {
-      els.hoverTok.style.display = "none";
-    }
+      Math.round(rect.width) + "\u00d7" + Math.round(rect.height);
+    els.hoverTok.textContent = firstToken
+      ? firstToken + ": " + tokens[firstToken]
+      : "";
     els.hoverTag.style.display = "flex";
-    const tagTop =
-      rect.top >= 28
-        ? rect.top - 25
-        : Math.min(window.innerHeight - 26, rect.bottom + 4);
-    const tagLeft = Math.max(6, Math.min(window.innerWidth - 260, rect.left));
-    els.hoverTag.style.left = Math.round(tagLeft) + "px";
-    els.hoverTag.style.top = Math.round(tagTop) + "px";
+    const tag = els.hoverTag.getBoundingClientRect();
+    const top =
+      rect.top >= tag.height + 4 ? rect.top - tag.height - 4 : rect.bottom + 4;
+    els.hoverTag.style.left =
+      Math.round(Math.max(6, Math.min(pageWidth() - tag.width - 6, rect.left))) +
+      "px";
+    els.hoverTag.style.top =
+      Math.round(Math.min(window.innerHeight - tag.height, top)) + "px";
   }
 
-  function renderMultiBadges() {
-    if (!els) return;
-    els.multiBadges.textContent = "";
-    for (let i = 0; i < state.multiSelected.length; i += 1) {
-      const target = state.multiSelected[i];
-      if (!target || !target.isConnected) continue;
-      const r = target.getBoundingClientRect();
-      const badge = document.createElement("div");
-      badge.className = "multi-badge";
-      badge.style.left = Math.round(r.left) + "px";
-      badge.style.top = Math.round(r.top) + "px";
-      badge.style.width = Math.round(r.width) + "px";
-      badge.style.height = Math.round(r.height) + "px";
-      const num = document.createElement("span");
-      num.textContent = String(i + 1);
-      badge.appendChild(num);
-      els.multiBadges.appendChild(badge);
-    }
-    renderPageChat();
+  /* Regions are kept in page coordinates so the outline scrolls with what it marks. */
+  function regionInViewport(region) {
+    return {
+      x: region.x - window.scrollX,
+      y: region.y - window.scrollY,
+      width: region.width,
+      height: region.height,
+    };
   }
+
+  function renderSelection() {
+    if (!els) return;
+    els.selection.textContent = "";
+    const rects = state.region
+      ? [regionInViewport(state.region)].map(function (r) {
+          return new DOMRect(r.x, r.y, r.width, r.height);
+        })
+      : attachedElements().map(function (el) {
+          return el.getBoundingClientRect();
+        });
+    rects.forEach(function (rect) {
+      const box = h("div", { class: "select-box" });
+      positionBox(box, rect);
+      els.selection.appendChild(box);
+    });
+  }
+
+  function selectionLabel() {
+    const attached = attachedElements();
+    if (state.region) {
+      return (
+        "Region " +
+        Math.round(state.region.width) +
+        "\u00d7" +
+        Math.round(state.region.height)
+      );
+    }
+    if (attached.length === 0) {
+      return "";
+    }
+    return attached.length === 1
+      ? componentLabel(attached[0])
+      : attached.length + " elements";
+  }
+
+  function clearSelection() {
+    state.selected = [];
+    state.region = null;
+    state.replyThread = null;
+    state.tokensOpen = false;
+    renderSelection();
+  }
+
+  /* A finished selection hands the page back and puts the caret where the words go. */
+  function select(elements, region) {
+    state.selected = elements;
+    state.region = region || null;
+    state.tokensOpen = false;
+    setCanvasMode("interact");
+    focusComposer();
+    renderSelection();
+  }
+
+  function pickElement(target, additive) {
+    if (!additive) {
+      select([target]);
+      return;
+    }
+    const at = state.selected.indexOf(target);
+    const next = state.region ? [] : state.selected.slice();
+    if (at >= 0) {
+      next.splice(at, 1);
+    } else {
+      next.push(target);
+    }
+    // Shift keeps pointing, so the next click can add another element.
+    const mode = state.mode;
+    select(next);
+    setCanvasMode(mode);
+  }
+
+  function setCanvasMode(nextMode) {
+    state.mode = nextMode === "click" ? "click" : "interact";
+    updateHoverOverlay(null);
+    let cursor = document.querySelector("style[" + CURSOR_ATTR + "]");
+    if (state.mode === "click" && !cursor) {
+      cursor = h("style", {
+        [CURSOR_ATTR]: "true",
+        [IGNORE_ATTR]: "true",
+        text: "* { cursor: crosshair !important; }",
+      });
+      (document.head || document.documentElement).appendChild(cursor);
+    } else if (state.mode !== "click" && cursor) {
+      cursor.remove();
+    }
+    renderHud();
+    return state.mode;
+  }
+
+  /* Design-token controls for one selected element */
 
   function spaceTokenOptions(scales) {
     return scales.space.map(function (t) {
@@ -3254,306 +3468,445 @@
     });
   }
 
-  function populateScrubControls(el) {
-    if (!els) return;
-    els.scrubGrid.textContent = "";
-    if (!el || el.nodeType !== 1) {
-      els.scrubGrid.style.display = "none";
-      return;
-    }
-    const rows = buildScrubRows(el);
-
-    let rendered = 0;
-    for (let i = 0; i < rows.length; i += 1) {
-      const row = rows[i];
-      if (!row.options || row.options.length === 0) continue;
-      rendered += 1;
-      const lbl = document.createElement("label");
-      lbl.textContent = row.prop;
-      const sel = document.createElement("select");
-      sel.className = "scrub-select";
-      sel.setAttribute("data-prop", row.prop);
-      const placeholder = document.createElement("option");
-      placeholder.value = "";
-      placeholder.textContent = String(row.current || "current").slice(0, 26);
-      sel.appendChild(placeholder);
-      for (let o = 0; o < row.options.length; o += 1) {
-        const opt = document.createElement("option");
-        opt.value = String(row.options[o].val);
-        opt.textContent = row.options[o].label;
-        sel.appendChild(opt);
-      }
-      sel.addEventListener("change", function () {
-        if (sel.value && state.selectedEl) {
-          applyTokenScrub(state.selectedEl, row.prop, sel.value, {
-            emit: true,
-          });
-        }
-      });
-      els.scrubGrid.appendChild(lbl);
-      els.scrubGrid.appendChild(sel);
-    }
-    els.scrubGrid.style.display = rendered > 0 ? "grid" : "none";
-  }
-
-  async function openNotePopover(anchorRect, captureDescriptor) {
-    if (!els) return;
-    closePageChat();
-    state.pendingCapture = captureDescriptor;
-    els.popSource.textContent = captureDescriptor.title || "Selected target";
-    els.popComp.textContent = captureDescriptor.subtitle || "";
-    if (captureDescriptor.targetEl) {
-      positionBox(
-        els.selectBox,
-        captureDescriptor.targetEl.getBoundingClientRect(),
-      );
-      populateScrubControls(captureDescriptor.targetEl);
-      resolveElement(captureDescriptor.targetEl).then(function (resolved) {
-        if (resolved && state.pendingCapture === captureDescriptor) {
-          els.popSource.textContent =
-            resolved.sourceFile || buildElementPath(captureDescriptor.targetEl);
-          els.popComp.textContent = [
-            resolved.reactComponents,
-            resolved.primitive,
-          ]
-            .filter(Boolean)
-            .join(" · ");
-        }
-      });
-    } else {
-      els.selectBox.style.display = "none";
-      els.scrubGrid.style.display = "none";
-    }
-
-    els.popover.style.display = "flex";
-    const left = Math.max(
-      10,
-      Math.min(window.innerWidth - 332, anchorRect.left),
-    );
-    const top =
-      anchorRect.bottom + 240 < window.innerHeight
-        ? Math.max(10, anchorRect.bottom + 8)
-        : Math.max(10, anchorRect.top - 220);
-    els.popover.style.left = Math.round(left) + "px";
-    els.popover.style.top = Math.round(top) + "px";
-    els.noteInput.value = "";
-    setTimeout(function () {
-      if (els && els.noteInput) {
-        els.noteInput.focus();
-      }
-    }, 0);
-  }
-
-  function closePopover() {
-    state.pendingCapture = null;
-    state.selectedEl = null;
-    if (els) {
-      els.popover.style.display = "none";
-      els.selectBox.style.display = "none";
-      els.marqueeBox.style.display = "none";
-    }
-    renderPageChat();
-  }
-
-  function clearAttachedElements() {
-    state.multiSelected = [];
-    closePopover();
-    renderMultiBadges();
-  }
-
-  /* While the Page Bar is open, a selection gesture attaches to it instead of opening a note. */
-  function attachToPageChat() {
-    if (state.selectedEl && state.multiSelected.length === 0) {
-      positionBox(els.selectBox, state.selectedEl.getBoundingClientRect());
-    } else {
-      els.selectBox.style.display = "none";
-    }
-    renderMultiBadges();
-    els.pageInput.focus({ preventScroll: true });
-  }
-
-  function attachedLabel() {
+  function renderTokens() {
     const attached = attachedElements();
-    if (attached.length === 0) {
-      return "";
-    }
-    if (attached.length > 1 || state.multiSelected.length > 0) {
-      return (
-        attached.length +
-        (attached.length === 1 ? " selected element" : " selected elements") +
-        " attached"
-      );
-    }
-    return describeScrubTarget(attached[0]) + " attached";
-  }
-
-  function pageSendDisabled() {
-    return !els.pageInput.value.trim() || state.live.state === "applying";
-  }
-
-  function sizePageInput() {
-    const input = els.pageInput;
-    input.style.height = "auto";
-    const borders = input.offsetHeight - input.clientHeight;
-    input.style.height = input.scrollHeight + borders + "px";
-    input.style.overflowY =
-      input.scrollHeight > input.clientHeight ? "auto" : "hidden";
-  }
-
-  function renderPageTurns() {
-    if (!els) return;
-    const strip = els.pageTurns;
-    strip.textContent = "";
-    for (let i = 0; i < state.pageChatHistory.length; i += 1) {
-      const turn = state.pageChatHistory[i];
-      const row = document.createElement("div");
-      row.className = "page-turn";
-      row.setAttribute("data-status", turn.status);
-      const promptEl = document.createElement("div");
-      promptEl.className = "page-turn-prompt";
-      promptEl.textContent = turn.prompt;
-      const replyEl = document.createElement("div");
-      replyEl.className = "page-turn-reply";
-      const statusEl = document.createElement("span");
-      statusEl.className = "page-turn-status";
-      statusEl.textContent = PAGE_TURN_LABELS[turn.status];
-      replyEl.appendChild(statusEl);
-      replyEl.appendChild(document.createTextNode(turn.reply));
-      replyEl.title = turn.files.join("\n");
-      row.appendChild(promptEl);
-      row.appendChild(replyEl);
-      strip.appendChild(row);
-    }
-    strip.scrollTop = strip.scrollHeight;
-  }
-
-  function currentPageModelOption() {
-    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
-      if (PAGE_MODELS[i].id === state.pageModel) {
-        return PAGE_MODELS[i];
-      }
-    }
-    return PAGE_MODELS[0];
-  }
-
-  function setPageModel(nextModel) {
-    const raw = String(nextModel || "")
-      .trim()
-      .toLowerCase();
-    let matched = PAGE_MODELS[0];
-    for (let i = 0; i < PAGE_MODELS.length; i += 1) {
-      const opt = PAGE_MODELS[i];
-      if (
-        opt.id === raw ||
-        (opt.ref && opt.ref.toLowerCase() === raw) ||
-        opt.label.toLowerCase() === raw
-      ) {
-        matched = opt;
-        break;
-      }
-    }
-    state.pageModel = matched.id;
-    renderPageChat();
-    return getPageChatState();
-  }
-
-  function renderPageChat() {
-    if (!els) return;
-    els.pageBar.hidden = !state.pageChatOpen;
-    els.askBtn.setAttribute("data-active", String(state.pageChatOpen));
-    els.askBtn.setAttribute("aria-expanded", String(state.pageChatOpen));
-    const label = attachedLabel();
-    els.pageChip.hidden = !label;
-    els.pageChipLabel.textContent = label;
-    els.pageSend.disabled = pageSendDisabled();
-    if (els.harnessSelect) els.harnessSelect.value = state.harness;
-    if (els.modelSelect) els.modelSelect.value = state.pageModel;
-    if (els.effortSelect) els.effortSelect.value = state.effort || (state.pageModel === "sonnet" ? "medium" : "high");
-  }
-
-  function openPageChat() {
-    if (!els) {
-      return getPageChatState();
-    }
-    if (!state.pageChatOpen) {
-      state.pageChatReturnFocus = document.activeElement;
-      state.pageChatOpen = true;
-    }
-    // The note popover yields to the Page Bar, but what it had selected stays attached.
-    state.pendingCapture = null;
-    els.popover.style.display = "none";
-    els.marqueeBox.style.display = "none";
-    if (!state.selectedEl) {
-      els.selectBox.style.display = "none";
-    }
-    renderPageChat();
-    renderPageTurns();
-    sizePageInput();
-    els.pageInput.focus({ preventScroll: true });
-    return getPageChatState();
-  }
-
-  function closePageChat() {
-    if (state.pageChatOpen) {
-      const returnTo = state.pageChatReturnFocus;
-      const hadFocus = document.activeElement === hostEl;
-      state.pageChatOpen = false;
-      state.pageChatReturnFocus = null;
-      els.pageInput.blur();
-      if (!state.pendingCapture) {
-        state.selectedEl = null;
-        els.selectBox.style.display = "none";
-      }
-      renderPageChat();
-      if (
-        hadFocus &&
-        returnTo &&
-        returnTo !== hostEl &&
-        returnTo !== document.body &&
-        returnTo.isConnected
-      ) {
-        returnTo.focus({ preventScroll: true });
-      }
-    }
-    return getPageChatState();
-  }
-
-  function togglePageChat() {
-    return state.pageChatOpen ? closePageChat() : openPageChat();
-  }
-
-  function getPageChatState() {
-    const activeModel = currentPageModelOption();
-    return {
-      open: state.pageChatOpen,
-      focused: Boolean(els && shadowRootRef.activeElement === els.pageInput),
-      draft: els ? els.pageInput.value : "",
-      sendDisabled: els ? pageSendDisabled() : true,
-      model: activeModel.id,
-      harness: state.harness,
-      effort: state.effort || (state.pageModel === "sonnet" ? "medium" : "high"),
-      modelRef: activeModel.ref,
-      attached: attachedElements().map(buildElementPath),
-      attachedLabel: attachedLabel(),
-      history: state.pageChatHistory.map(function (turn) {
-        return { ...turn, files: turn.files.slice() };
-      }),
-    };
-  }
-
-  function sendPageDraft() {
-    if (pageSendDisabled()) {
+    const el =
+      state.tab === "chat" && attached.length === 1 && !state.region
+        ? attached[0]
+        : null;
+    els.tokensBtn.hidden = !el || !editable();
+    els.tokensBtn.setAttribute("aria-expanded", String(state.tokensOpen));
+    els.tokens.hidden = !el || !state.tokensOpen;
+    els.tokens.textContent = "";
+    if (els.tokens.hidden) {
       return;
     }
-    const prompt = els.pageInput.value;
-    els.pageInput.value = "";
-    sizePageInput();
-    submitPagePrompt(prompt).catch(function () {
-      /* the turn and the live pill already show the failure */
+    buildScrubRows(el).forEach(function (row) {
+      const select = h("select", { "aria-label": row.prop });
+      select.appendChild(
+        h("option", { value: "", text: String(row.current || "current") }),
+      );
+      row.options.forEach(function (option) {
+        select.appendChild(h("option", { value: option.val, text: option.label }));
+      });
+      select.addEventListener("change", function () {
+        if (select.value) {
+          applyTokenScrub(el, row.prop, select.value, { emit: true });
+          renderSelection();
+        }
+      });
+      els.tokens.appendChild(h("span", { text: row.prop }));
+      els.tokens.appendChild(select);
     });
   }
 
-  /* Keydowns the Page Bar consumed; their keyup must not reach the page either. */
+  /* Model, effort and route: one pill */
+
+  function modelFields() {
+    const c = state.controls;
+    // An effort nobody chose is null, so each model keeps its own default.
+    return {
+      model: c.model,
+      harness: c.harness,
+      effort: c.effort_explicit ? c.effort : null,
+    };
+  }
+
+  function adoptControls(raw) {
+    const next = raw && typeof raw === "object" ? raw : {};
+    const c = state.controls;
+    if (MODELS[next.model]) c.model = next.model;
+    if (ROUTES[next.harness]) c.harness = next.harness;
+    if (EFFORTS[next.effort]) c.effort = next.effort;
+    if (typeof next.effort_explicit === "boolean") {
+      c.effort_explicit = next.effort_explicit;
+    }
+  }
+
+  function chooseControl(group, key) {
+    adoptControls(
+      group === "effort" ? { effort: key, effort_explicit: true } : { [group]: key },
+    );
+    state.menu = null;
+    renderBlade();
+    // The coordinator validates the pair and answers with the state it accepted.
+    return emitPacket({ kind: "model_controls" });
+  }
+
+  function renderMenu() {
+    els.pill.textContent = MODELS[state.controls.model] + " \u2304";
+    els.pill.setAttribute("aria-expanded", String(Boolean(state.menu)));
+    els.menu.hidden = !state.menu;
+    els.menu.textContent = "";
+    if (!state.menu) {
+      return;
+    }
+    const fill = function (parent, group, rows) {
+      Object.keys(rows).forEach(function (key) {
+        const on = state.controls[group] === key;
+        const name = (group === "harness" ? "route" : group) + ":" + key;
+        const item = button(name, rows[key], function () {
+          chooseControl(group, key);
+        });
+        item.setAttribute("role", "menuitemradio");
+        item.setAttribute("aria-checked", String(on));
+        if (on) item.appendChild(h("span", { text: "\u2713" }));
+        parent.appendChild(item);
+      });
+    };
+    fill(els.menu, "model", MODELS);
+    els.menu.appendChild(h("hr"));
+    [
+      ["effort", "Effort", EFFORTS],
+      ["harness", "Route", ROUTES],
+    ].forEach(function (entry) {
+      const open = state.menu === entry[0];
+      els.menu.appendChild(
+        button(entry[1].toLowerCase(), entry[1], function () {
+          state.menu = open ? "model" : entry[0];
+          renderMenu();
+        }, { "aria-expanded": open, "aria-haspopup": "menu" }),
+      );
+      els.menu.lastChild.appendChild(
+        h("span", {
+          class: "muted",
+          text:
+            entry[2][state.controls[entry[0]]] + (open ? " \u2304" : " \u203a"),
+        }),
+      );
+      if (open) {
+        const nested = h("div", { class: "nested", role: "menu" });
+        fill(nested, entry[0], entry[2]);
+        els.menu.appendChild(nested);
+      }
+    });
+  }
+
+  /* Blade rendering. The coordinator owns history; the blade draws what it is sent. */
+
+  function isConnected() {
+    return state.config.watch || state.config.liveEdit;
+  }
+
+  function editable() {
+    const blade = state.blade;
+    return !(blade.capabilities && blade.capabilities.passive);
+  }
+
+  function busy() {
+    return state.live.state === "applying";
+  }
+
+  function control(kind, fields) {
+    if (isConnected()) {
+      setLiveStatus({ state: "applying", message: "Updating" });
+    }
+    return emitPacket({ kind, ...fields });
+  }
+
+  function setBladeState(next) {
+    if (next && Array.isArray(next.chat_items)) {
+      state.blade = next;
+      adoptControls(next.model_controls);
+      if (
+        !next.chat_items.some(function (item) {
+          return item.thread_id === state.replyThread;
+        })
+      ) {
+        state.replyThread = null;
+      }
+    }
+    renderBlade();
+    return state.blade.chat_items.length;
+  }
+
+  function historyTitle() {
+    const count = state.blade.active_edit_count;
+    return count ? "History (" + count + ")" : "History";
+  }
+
+  function clockTime(iso) {
+    const date = new Date(iso);
+    return isNaN(date)
+      ? ""
+      : date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  }
+
+  function undoButton(txId) {
+    return button("undo:" + txId, "Undo", function () {
+      control("undo_entry", { tx_id: txId });
+    }, { disabled: busy() || !editable() });
+  }
+
+  function revertButton(targetId, available) {
+    return button("revert:" + targetId, "Revert", function () {
+      control("revert_to", { target_id: targetId });
+    }, { disabled: busy() || !editable() || !available });
+  }
+
+  function renderThread(item, last) {
+    const turn = item.turns[0];
+    const id = item.thread_id;
+    const answer = h(
+      "div",
+      { class: "answer" },
+      h("p", { text: turn.answer }),
+      turn.citations && turn.citations.length
+        ? h("p", { class: "muted", text: turn.citations.join(" \u00b7 ") })
+        : null,
+    );
+    if (last) {
+      answer.appendChild(
+        h(
+          "div",
+          { class: "row" },
+          button("reply:" + id, "Reply", function () {
+            clearSelection();
+            state.replyThread = id;
+            focusComposer();
+          }),
+          turn.suggested_edit && editable()
+            ? button("apply:" + id, "Apply Edit \u2192", function () {
+                submitPrompt(turn.suggested_edit, {
+                  kind: "apply_thread",
+                  threadId: id,
+                }).catch(function () {
+                  /* the stream already shows the failure */
+                });
+              }, { class: "cyan", disabled: busy() })
+            : null,
+          button("dismiss:" + id, "\u00d7", function () {
+            control("delete_thread", { threadId: id });
+          }, { class: "bare", "aria-label": "Dismiss thread", disabled: busy() }),
+        ),
+      );
+    }
+    return [h("p", { class: "card", text: turn.question }), answer];
+  }
+
+  function renderReceipt(item) {
+    const asked = item.anchor_label || "";
+    return h(
+      "div",
+      { class: "card receipt" },
+      asked && asked !== item.summary
+        ? h("p", { class: "muted", text: asked })
+        : null,
+      h("p", { class: "summary", text: "\u270e " + item.summary }),
+      item.can_undo
+        ? undoButton(item.tx_id)
+        : h("span", { class: "muted", text: "Undone" }),
+    );
+  }
+
+  function renderChat() {
+    const items = state.blade.chat_items;
+    items.forEach(function (item, index) {
+      if (item.kind === "edit_receipt") {
+        els.stream.appendChild(renderReceipt(item));
+        return;
+      }
+      // Reply, dismiss and Apply act on the whole thread, so only its last turn has them.
+      const last = !items.slice(index + 1).some(function (later) {
+        return later.thread_id === item.thread_id;
+      });
+      renderThread(item, last).forEach(function (el) {
+        els.stream.appendChild(el);
+      });
+    });
+    const pending = state.pending;
+    if (pending) {
+      els.stream.appendChild(h("p", { class: "card", text: pending.prompt }));
+      els.stream.appendChild(
+        h("p", {
+          class: pending.error ? "error" : "muted",
+          text: pending.error || (pending.status === "sent" && !isConnected() ? "Sent" : "Working\u2026"),
+        }),
+      );
+    } else if (items.length === 0) {
+      els.stream.appendChild(
+        h("p", {
+          class: "muted",
+          text: "Ask about this page, or say what to change. Hold Option to point at something.",
+        }),
+      );
+    }
+  }
+
+  function renderHistory() {
+    const blade = state.blade;
+    const rows = blade.transactions
+      .filter(function (tx) {
+        return tx.status === "active";
+      })
+      .concat(blade.checkpoints)
+      .sort(function (a, b) {
+        return a.created_at < b.created_at ? 1 : -1;
+      });
+    rows.forEach(function (row) {
+      const time = clockTime(row.created_at);
+      const checkpoint = row.checkpoint_id;
+      els.stream.appendChild(
+        h(
+          "div",
+          { class: checkpoint ? "card checkpoint" : "card" },
+          h("p", {
+            class: "summary",
+            text: checkpoint
+              ? ["\u2605 Checkpoint " + row.number, row.label, time]
+                  .filter(Boolean)
+                  .join(" \u00b7 ")
+              : row.summary,
+          }),
+          h(
+            "div",
+            { class: "row" },
+            checkpoint ? revertButton(checkpoint, true) : undoButton(row.tx_id),
+            checkpoint ? null : h("span", { class: "muted", text: time }),
+          ),
+        ),
+      );
+    });
+    if (rows.length === 0) {
+      els.stream.appendChild(
+        h("p", { class: "muted", text: "Edits and checkpoints appear here." }),
+      );
+    }
+    const original = blade.original || {};
+    els.original.textContent = "";
+    els.original.appendChild(
+      h("span", { class: "grow", text: "\u25ce Original (Before Glass)" }),
+    );
+    els.original.appendChild(
+      revertButton("original", original.available && !original.is_current),
+    );
+  }
+
+  function sendDisabled() {
+    return !els.composer.value.trim() || busy();
+  }
+
+  function renderComposer() {
+    const label = selectionLabel();
+    els.chip.hidden = state.tab !== "chat" || (!label && !state.replyThread);
+    els.chipLabel.textContent = label
+      ? "Selection: " + label
+      : "Replying to this thread";
+    els.chipLabel.title = els.chipLabel.textContent;
+    els.composerRow.hidden = state.tab !== "chat";
+    els.pointer.setAttribute("aria-pressed", String(state.mode === "click"));
+    els.send.disabled = sendDisabled();
+    renderTokens();
+  }
+
+  function renderBlade() {
+    if (!els) return;
+    const chat = state.tab === "chat";
+    els.blade.hidden = state.collapsed;
+    els.handle.hidden = !state.collapsed;
+    els.chatTab.setAttribute("aria-selected", String(chat));
+    els.historyTab.setAttribute("aria-selected", String(!chat));
+    els.historyTab.textContent = historyTitle();
+    els.newChat.disabled = busy();
+    els.checkpoint.hidden = chat;
+    els.checkpoint.disabled = busy();
+    els.original.hidden = chat;
+    renderMenu();
+    const stream = els.stream;
+    const atEnd =
+      stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 1;
+    const offset = stream.scrollTop;
+    stream.textContent = "";
+    if (chat) {
+      renderChat();
+    } else {
+      renderHistory();
+    }
+    renderComposer();
+    stream.scrollTop = chat && atEnd ? stream.scrollHeight : offset;
+    renderLiveStatus();
+  }
+
+  function setTab(tab) {
+    state.tab = tab;
+    state.menu = null;
+    renderBlade();
+  }
+
+  function sizeComposer() {
+    const input = els.composer;
+    input.style.height = "auto";
+    const borders = input.offsetHeight - input.clientHeight;
+    input.style.height = input.scrollHeight + borders + "px";
+  }
+
+  function sendDraft() {
+    if (sendDisabled()) {
+      return;
+    }
+    const prompt = els.composer.value;
+    const thread = state.replyThread;
+    els.composer.value = "";
+    sizeComposer();
+    submitPrompt(prompt, thread ? { threadId: thread } : {}).catch(function () {
+      /* the stream already shows the failure */
+    });
+  }
+
+  /* Focus and keys */
+
+  function bladeHasFocus() {
+    return Boolean(
+      els && !state.collapsed && els.blade.contains(shadowRootRef.activeElement),
+    );
+  }
+
+  function focusComposer() {
+    if (!els) {
+      return getBladeState();
+    }
+    if (!bladeHasFocus()) {
+      state.returnFocus = document.activeElement;
+    }
+    state.tab = "chat";
+    if (state.collapsed) {
+      setCollapsed(false);
+    } else {
+      renderBlade();
+    }
+    sizeComposer();
+    els.composer.focus({ preventScroll: true });
+    return getBladeState();
+  }
+
+  function returnFocus() {
+    const returnTo = state.returnFocus;
+    state.returnFocus = null;
+    if (shadowRootRef.activeElement) {
+      shadowRootRef.activeElement.blur();
+    }
+    if (
+      returnTo &&
+      returnTo !== hostEl &&
+      returnTo !== document.body &&
+      returnTo.isConnected
+    ) {
+      returnTo.focus({ preventScroll: true });
+    }
+  }
+
+  /* The whole-page prompt: no selection, no thread. Pressed again it hands focus back. */
+  function askWholePage() {
+    const whole = !selectionLabel() && !state.replyThread;
+    if (whole && shadowRootRef.activeElement === els.composer) {
+      returnFocus();
+      return;
+    }
+    clearSelection();
+    focusComposer();
+  }
+
+  /* Keydowns the blade consumed; their keyup must not reach the page either. */
   const swallowedKeys = new Set();
 
   function swallowKey(ev) {
@@ -3561,355 +3914,154 @@
     ev.stopImmediatePropagation();
   }
 
-  function handlePageBarKeydown(ev) {
-    if (ev.key === "Escape") {
+  /* Escape backs out one step at a time. False means there was nothing of ours to close. */
+  function backOut() {
+    if (state.menu) {
+      state.menu = null;
+      renderMenu();
+    } else if (state.drag || state.mode === "click") {
+      cancelDrag();
+      setCanvasMode("interact");
+    } else if (selectionLabel() || state.replyThread) {
+      clearSelection();
+      renderBlade();
+    } else if (bladeHasFocus()) {
+      returnFocus();
+    } else {
+      return false;
+    }
+    return true;
+  }
+
+  function handleKeydown(ev) {
+    swallowedKeys.delete(ev.code);
+    const command = (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey;
+    const key = String(ev.key).toLowerCase();
+    if (els && command && (key === "k" || key === "\\")) {
       ev.preventDefault();
-      closePageChat();
+      swallowKey(ev);
+      if (!ev.repeat) {
+        if (key === "k") {
+          askWholePage();
+        } else {
+          setCollapsed(!state.collapsed);
+        }
+      }
+      return;
+    }
+    if (ev.key === "Escape" && backOut()) {
+      ev.preventDefault();
+      swallowKey(ev);
+      return;
+    }
+    if (bladeHasFocus()) {
+      // Stopped at the window, so no page listener below ever sees the keystroke.
+      swallowKey(ev);
+      if (
+        ev.key === "Enter" &&
+        !ev.shiftKey &&
+        !ev.isComposing &&
+        shadowRootRef.activeElement === els.composer
+      ) {
+        ev.preventDefault();
+        sendDraft();
+      }
       return;
     }
     if (
-      ev.key === "Enter" &&
-      !ev.shiftKey &&
-      !ev.isComposing &&
-      shadowRootRef.activeElement === els.pageInput
+      ev.code === "Space" &&
+      ev.shiftKey &&
+      !eventHitsHud(ev) &&
+      !isTypingContext(document.activeElement)
     ) {
       ev.preventDefault();
-      sendPageDraft();
+      toggleAnimationFreeze();
     }
   }
 
-  function keyTargetsPageBar() {
-    return Boolean(
-      state.pageChatOpen &&
-        shadowRootRef.activeElement &&
-        els.pageBar.contains(shadowRootRef.activeElement),
-    );
-  }
-
-  async function submitPendingCapture() {
-    if (!state.pendingCapture || !els) {
-      return null;
-    }
-    const comment = els.noteInput.value.trim();
-    const pending = state.pendingCapture;
-    closePopover();
-    if (pending.type === "click" && pending.targetEl) {
-      return await annotateElement(pending.targetEl, comment);
-    }
-    if (pending.type === "text_range") {
-      return await selectTextRange(
-        pending.textNode,
-        pending.startOffset,
-        pending.endOffset,
-        comment,
-      );
-    }
-    if (pending.type === "marquee") {
-      return await marqueeSelect(pending.region, comment);
-    }
-    if (pending.type === "multi_select") {
-      const targets = state.multiSelected.slice();
-      state.multiSelected = [];
-      renderMultiBadges();
-      return await multiSelectCapture(targets, comment);
-    }
-    return null;
-  }
+  /* Prototype routes */
 
   function renderHud() {
     if (!els) return;
     const routes = detectProtoRoutes();
-    if (routes.length > 0 || state.config.showProtoBar) {
-      els.protoBar.hidden = false;
-      els.protoBar.textContent = "";
-      const displayRoutes =
+    els.protoBar.hidden = routes.length === 0 && !state.config.showProtoBar;
+    els.protoBar.style.left = pageWidth() / 2 + "px";
+    els.protoBar.textContent = "";
+    if (!els.protoBar.hidden) {
+      const shown =
         routes.length > 0 ? routes : ["/proto-1", "/proto-2", "/proto-3"];
-      for (let i = 0; i < displayRoutes.length; i += 1) {
-        const r = displayRoutes[i];
-        const numMatch = r.match(/\/proto-(\d+)/);
-        const idx = numMatch ? parseInt(numMatch[1], 10) : i + 1;
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "btn";
-        btn.textContent = "Proto " + idx;
-        btn.setAttribute("data-proto-route", r);
-        if (window.location.pathname === r || state.activeProto === idx) {
-          btn.setAttribute("data-active", "true");
-        }
-        btn.addEventListener("click", function (ev) {
-          ev.stopPropagation();
-          navigateWithViewTransition(r);
-        });
-        els.protoBar.appendChild(btn);
-      }
-      const sep = document.createElement("div");
-      sep.className = "sep";
-      els.protoBar.appendChild(sep);
-
-      const branchBtn = document.createElement("button");
-      branchBtn.type = "button";
-      branchBtn.className = "btn action-branch";
-      branchBtn.textContent = "Branch Winner";
-      branchBtn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        triggerProtoAction("branch");
+      shown.forEach(function (route, i) {
+        const match = route.match(/\/proto-(\d+)/);
+        const number = match ? parseInt(match[1], 10) : i + 1;
+        els.protoBar.appendChild(
+          button("proto:" + number, "Proto " + number, function () {
+            navigateWithViewTransition(route);
+          }, {
+            "data-active":
+              window.location.pathname === route || state.activeProto === number,
+          }),
+        );
       });
-      els.protoBar.appendChild(branchBtn);
-
-      const lockBtn = document.createElement("button");
-      lockBtn.type = "button";
-      lockBtn.className = "btn action-lock";
-      lockBtn.textContent = "Lock Winner";
-      lockBtn.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        triggerProtoAction("lock");
-      });
-      els.protoBar.appendChild(lockBtn);
-    } else {
-      els.protoBar.hidden = true;
-    }
-
-    const modeButtons = els.modeBar.querySelectorAll("button[data-mode]");
-    for (let i = 0; i < modeButtons.length; i += 1) {
-      const b = modeButtons[i];
-      b.setAttribute(
-        "data-active",
-        b.getAttribute("data-mode") === state.mode ? "true" : "false",
+      els.protoBar.appendChild(h("div", { class: "sep" }));
+      els.protoBar.appendChild(
+        button("branch", "Branch Winner", function () {
+          triggerProtoAction("branch");
+        }),
+      );
+      els.protoBar.appendChild(
+        button("lock", "Lock Winner", function () {
+          triggerProtoAction("lock");
+        }),
       );
     }
-    if (state.frozen) {
-      els.freezeBtn.classList.add("freeze-on");
-      els.freezeBtn.textContent =
-        "Resume (" + state.pausedAnimations.length + ")";
-    } else {
-      els.freezeBtn.classList.remove("freeze-on");
-      els.freezeBtn.textContent = "Freeze";
-    }
-    renderLiveStatus();
-    renderPageChat();
-    renderChangeDrawer();
+    renderBlade();
   }
 
   function eventHitsHud(ev) {
-    if (!hostEl) return false;
-    if (ev.target === hostEl) return true;
-    if (typeof ev.composedPath === "function") {
-      const path = ev.composedPath();
-      for (let i = 0; i < path.length; i += 1) {
-        if (path[i] === hostEl) return true;
-      }
-    }
-    return false;
+    return Boolean(
+      hostEl && (ev.target === hostEl || ev.composedPath().includes(hostEl)),
+    );
   }
 
   function elementAtPointIgnoringHud(clientX, clientY) {
-    const stack =
-      typeof document.elementsFromPoint === "function"
-        ? document.elementsFromPoint(clientX, clientY)
-        : [document.elementFromPoint(clientX, clientY)];
-    for (let i = 0; i < stack.length; i += 1) {
-      const cand = stack[i];
-      if (cand && !isHudOrIgnoredElement(cand)) {
-        return cand;
-      }
-    }
-    return null;
-  }
-
-  function isEditableFormControl(el) {
-    if (!el || el.nodeType !== 1) {
-      return false;
-    }
-    const tag = el.tagName;
-    if (tag === "TEXTAREA" || tag === "SELECT" || tag === "OPTION") {
-      return true;
-    }
-    if (el.isContentEditable) {
-      return true;
-    }
-    if (tag === "INPUT") {
-      const type = String(el.getAttribute("type") || "text").toLowerCase();
-      return !/^(?:button|submit|reset|image)$/.test(type);
-    }
-    const label =
-      tag === "LABEL" ? el : el.closest ? el.closest("label") : null;
-    if (label) {
-      let control = null;
-      try {
-        control = label.control || null;
-      } catch (_err) {
-        control = null;
-      }
-      if (!control && label.htmlFor) {
-        control = document.getElementById(label.htmlFor);
-      }
-      if (!control) {
-        control = label.querySelector("input, textarea, select");
-      }
-      if (control && control !== label && control.tagName !== "LABEL") {
-        return isEditableFormControl(control);
-      }
-    }
-    return false;
+    return (
+      document.elementsFromPoint(clientX, clientY).find(function (el) {
+        return !isHudOrIgnoredElement(el);
+      }) || null
+    );
   }
 
   function isTypingContext(el) {
-    if (!el || el.nodeType !== 1) {
-      return false;
-    }
-    const tag = el.tagName;
-    return (
-      tag === "INPUT" ||
-      tag === "TEXTAREA" ||
-      tag === "SELECT" ||
-      Boolean(el.isContentEditable)
-    );
-  }
-
-  function isMultiChildFlexGrid(el) {
-    if (!el || el.nodeType !== 1 || isHudOrIgnoredElement(el)) {
-      return false;
-    }
-    if (!el.children || el.children.length < 2) {
-      return false;
-    }
-    return /flex|grid/.test(getComputedStyle(el).display);
-  }
-
-  function pickAltScrubTarget(target) {
-    if (isMultiChildFlexGrid(target)) {
-      return { el: target, property: "gap" };
-    }
-    const childCount = target.children ? target.children.length : 0;
-    if (childCount === 0) {
-      let anc = target.parentElement;
-      for (let hop = 0; hop < 2 && anc; hop += 1) {
-        if (anc === document.documentElement || anc === document.body) {
-          break;
-        }
-        if (isMultiChildFlexGrid(anc)) {
-          return { el: anc, property: "gap" };
-        }
-        anc = anc.parentElement;
-      }
-    }
-    return { el: target, property: "padding" };
-  }
-
-  function describeScrubTarget(el) {
-    if (!el || el.nodeType !== 1) {
-      return "";
-    }
-    const meta = resolveElementSync(el);
-    if (meta && meta.reactComponents) {
-      const parts = String(meta.reactComponents).trim().split(/\s+/);
-      const last = parts[parts.length - 1];
-      if (last) {
-        return last;
-      }
-    }
-    return "<" + el.tagName.toLowerCase() + ">";
-  }
-
-  let dragSelectLock = null;
-
-  function beginDragSelectLock() {
-    if (dragSelectLock || !document.documentElement) {
-      return;
-    }
-    const rootStyle = document.documentElement.style;
-    dragSelectLock = {
-      userSelect: rootStyle.userSelect,
-      webkitUserSelect: rootStyle.webkitUserSelect,
-    };
-    rootStyle.userSelect = "none";
-    rootStyle.webkitUserSelect = "none";
-    try {
-      const sel = window.getSelection ? window.getSelection() : null;
-      if (sel && !sel.isCollapsed) {
-        sel.removeAllRanges();
-      }
-    } catch (_err) {
-      /* ignore selection reset failures */
-    }
-  }
-
-  function endDragSelectLock() {
-    if (!dragSelectLock || !document.documentElement) {
-      dragSelectLock = null;
-      return;
-    }
-    const rootStyle = document.documentElement.style;
-    rootStyle.userSelect = dragSelectLock.userSelect || "";
-    rootStyle.webkitUserSelect = dragSelectLock.webkitUserSelect || "";
-    dragSelectLock = null;
-  }
-
-  function isPopoverOpen() {
     return Boolean(
-      state.pendingCapture ||
-        (els && els.popover && els.popover.style.display === "flex"),
+      el &&
+        el.nodeType === 1 &&
+        (/^(?:INPUT|TEXTAREA|SELECT)$/.test(el.tagName) || el.isContentEditable),
     );
   }
 
-  function openClickAnnotation(target) {
-    if (!target || target.nodeType !== 1 || isHudOrIgnoredElement(target)) {
-      return;
-    }
-    state.selectedEl = target;
-    if (state.pageChatOpen) {
-      state.multiSelected = [];
-      attachToPageChat();
-      return;
-    }
-    const syncMeta = resolveElementSync(target);
-    openNotePopover(target.getBoundingClientRect(), {
-      type: "click",
-      targetEl: target,
-      title: (syncMeta && syncMeta.sourceFile) || buildElementPath(target),
-      subtitle:
-        (syncMeta && syncMeta.reactComponents) || buildElementLabel(target),
-    });
-  }
-
-  function setCanvasMode(nextMode) {
-    const wanted = String(nextMode || "");
-    state.mode = CANVAS_MODES.indexOf(wanted) >= 0 ? wanted : "interact";
-    closePopover();
-    state.hoveredEl = null;
-    updateHoverOverlay(null);
-    renderHud();
-    return state.mode;
-  }
+  /* Live status */
 
   function getLiveSnapshot() {
     return {
       state: state.live.state,
-      label: LIVE_STATUS_LABELS[state.live.state] || LIVE_STATUS_LABELS.idle,
+      label: LIVE_STATUS_LABELS[state.live.state],
       message: state.live.message,
       canUndo: Boolean(state.live.canUndo),
-      pillVisible: Boolean(els && els.livePill && !els.livePill.hidden),
-      undoVisible: Boolean(els && els.undoBtn && !els.undoBtn.hidden),
     };
   }
 
   function renderLiveStatus() {
-    if (!els || !els.livePill || !els.undoBtn) {
-      return;
-    }
-    const liveState = Object.prototype.hasOwnProperty.call(
-      LIVE_STATUS_LABELS,
-      state.live.state,
-    )
-      ? state.live.state
-      : "idle";
-    els.livePill.hidden = !state.config.liveEdit;
-    els.livePill.setAttribute("data-state", liveState);
-    els.livePill.textContent = LIVE_STATUS_LABELS[liveState];
-    els.livePill.title = state.live.message || "";
-    els.undoBtn.hidden = !state.live.canUndo;
-    els.pageSend.disabled = pageSendDisabled();
-    renderChangeDrawer();
+    if (!els) return;
+    const label = LIVE_STATUS_LABELS[state.live.state];
+    const message = state.live.message;
+    els.status.setAttribute("data-state", state.live.state);
+    els.status.textContent =
+      state.live.state === "error"
+        ? label + ": " + message
+        : state.live.state === "saved" && message
+          ? message + " \u2713"
+          : message || label;
+    els.status.title = message;
   }
 
   function setLiveStatus(status) {
@@ -3924,14 +4076,21 @@
     if (typeof opts.canUndo === "boolean") {
       state.live.canUndo = opts.canUndo;
     }
-    const turn = opts.turnId ? findPageTurn(opts.turnId) : null;
-    if (turn) {
-      turn.status = opts.reverted ? "reverted" : state.live.state;
-      turn.reply = state.live.message;
-      renderPageTurns();
-    }
-    renderLiveStatus();
+    settlePending(opts.turnId);
+    renderBlade();
     return getLiveSnapshot();
+  }
+
+  /* The answer or receipt replaces the pending prompt; a failure stays where it was asked. */
+  function settlePending(turnId) {
+    if (!turnId || !state.pending || state.pending.id !== turnId) {
+      return;
+    }
+    if (state.live.state === "error") {
+      state.pending.error = state.live.message;
+    } else if (state.live.state !== "applying") {
+      state.pending = null;
+    }
   }
 
   function clearTweaksForSelector(selectorInput) {
@@ -3965,45 +4124,6 @@
     return removed;
   }
 
-  function shortModelBadge(rawModel) {
-    const text = String(rawModel || "").trim();
-    if (!text) {
-      return "";
-    }
-    const slug = text.split("/").pop() || text;
-    if (/opus-5-5/i.test(slug)) return "Opus 5.5";
-    if (/gemini-4-neon/i.test(slug)) return "Neon";
-    if (/sonnet-5-5/i.test(slug)) return "Sonnet 5.5";
-    if (/gpt-6\.2-sol/i.test(slug)) return "GPT-6.2 Sol";
-    return slug;
-  }
-
-  function recordPageReply(opts, files, summary) {
-    let turn = opts.turnId
-      ? findPageTurn(opts.turnId)
-      : state.pageChatHistory[state.pageChatHistory.length - 1];
-    if (!turn && opts.prompt) {
-      // A full page reload mid-turn empties the strip; the reply restores its own row.
-      turn = { id: opts.turnId, prompt: String(opts.prompt), attached: 0 };
-      state.pageChatHistory.push(turn);
-    }
-    if (turn) {
-      turn.status = "saved";
-      const filePart = files.length === 1 ? files[0] : files.length + " files";
-      const modelPart = shortModelBadge(opts.model);
-      turn.reply =
-        summary +
-        " (" +
-        (modelPart ? filePart + " \u00b7 " + modelPart : filePart) +
-        ")";
-      turn.files = files;
-      if (opts.model) {
-        turn.model = String(opts.model);
-      }
-      renderPageTurns();
-    }
-  }
-
   function onLiveApplied(info) {
     const opts = info && typeof info === "object" ? info : {};
     const cleared = opts.clearSelector
@@ -4011,336 +4131,58 @@
       : 0;
     const files = Array.isArray(opts.files) ? opts.files.map(String) : null;
     const file = files ? files.join(", ") : opts.file ? String(opts.file) : "";
-    const summary = opts.summary ? String(opts.summary) : "";
-    if (files) {
-      recordPageReply(opts, files, summary);
-    }
-    state.live.state = "saved";
-    state.live.message = [file, summary].filter(Boolean).join(": ");
-    state.live.canUndo =
-      typeof opts.canUndo === "boolean" ? opts.canUndo : true;
-    renderLiveStatus();
-    const snapshot = getLiveSnapshot();
+    const snapshot = setLiveStatus({
+      state: "saved",
+      message: [file, opts.summary].filter(Boolean).join(": "),
+      canUndo: typeof opts.canUndo === "boolean" ? opts.canUndo : true,
+      turnId: opts.turnId,
+    });
     snapshot.clearedRules = cleared;
     return snapshot;
   }
 
-  function requestLiveUndo() {
-    state.live.state = "applying";
-    state.live.message = "Reverting last edit";
-    renderLiveStatus();
-    return emitPacket({ kind: "undo_edit" });
-  }
-
-  function setChangeHistory(snapshot) {
-    const raw = snapshot && typeof snapshot === "object" ? snapshot : {};
-    const rows = Array.isArray(raw.changes)
-      ? raw.changes.map(function (item, idx) {
-          const row = item && typeof item === "object" ? item : {};
-          return {
-            id: String(row.id || "chg-" + (idx + 1)),
-            index: Number(row.index || idx + 1),
-            kind: String(row.kind || "annotation"),
-            intent: String(row.intent || ""),
-            summary: String(row.summary || row.intent || "Edit"),
-            files: Array.isArray(row.files) ? row.files.map(String) : [],
-            model: row.model ? String(row.model) : null,
-            turnId: row.turnId ? String(row.turnId) : null,
-            enabled: row.enabled !== false,
-            rebased: Boolean(row.rebased),
-          };
-        })
-      : [];
-    const activeCount = rows.filter(function (r) {
-      return r.enabled;
-    }).length;
-    state.changeHistory = {
-      changes: rows,
-      activeCount,
-      totalCount: rows.length,
-      canReset: activeCount > 0,
-    };
-    if (typeof raw.canUndo === "boolean") {
-      state.live.canUndo = raw.canUndo;
-    }
-    renderChangeDrawer();
-    if (els && els.undoBtn) {
-      els.undoBtn.hidden = !state.live.canUndo;
-    }
-    return getChangeHistoryState();
-  }
-
-  function getChangeHistoryState() {
+  /* What a person looking at the blade would see. */
+  function getBladeState() {
     return {
-      open: Boolean(state.changeDrawerOpen),
-      activeCount: state.changeHistory.activeCount,
-      totalCount: state.changeHistory.totalCount,
-      canReset: Boolean(state.changeHistory.canReset),
-      changes: state.changeHistory.changes.map(function (c) {
-        return { ...c, files: c.files.slice() };
-      }),
+      collapsed: state.collapsed,
+      reserved: reservedWidth(),
+      tab: state.tab,
+      historyTitle: historyTitle(),
+      focused: bladeHasFocus(),
+      draft: els ? els.composer.value : "",
+      sendDisabled: els ? sendDisabled() : true,
+      selection: selectionLabel(),
+      selected: attachedElements().map(buildElementPath),
+      replyThread: state.replyThread,
+      pill: els ? els.pill.textContent : "",
+      controls: { ...state.controls },
+      pending: state.pending ? { ...state.pending } : null,
+      status: els ? els.status.textContent : "",
+      stream: els
+        ? Array.from(els.stream.children).map(function (el) {
+            return el.textContent;
+          })
+        : [],
+      actions: els
+        ? Array.from(els.stream.querySelectorAll("[data-hud]")).map(
+            function (el) {
+              return el.getAttribute("data-hud");
+            },
+          )
+        : [],
     };
-  }
-
-  function openChangeDrawer() {
-    state.changeDrawerOpen = true;
-    renderChangeDrawer();
-    return getChangeHistoryState();
-  }
-
-  function closeChangeDrawer() {
-    state.changeDrawerOpen = false;
-    renderChangeDrawer();
-    return getChangeHistoryState();
-  }
-
-  function toggleChangeDrawer() {
-    return state.changeDrawerOpen ? closeChangeDrawer() : openChangeDrawer();
-  }
-
-  function requestRemoveChange(changeId) {
-    const id = String(changeId || "").trim();
-    if (!id) {
-      return Promise.resolve(null);
-    }
-    state.live.state = "applying";
-    state.live.message = "Reverting selected change\u2026";
-    renderLiveStatus();
-    return emitPacket({ kind: "remove_change", changeId: id });
-  }
-
-  function requestResetChanges(mode) {
-    const cleanMode =
-      String(mode || "").toLowerCase() === "clear" ? "clear" : "all";
-    state.live.state = "applying";
-    state.live.message =
-      cleanMode === "clear"
-        ? "Clearing change history\u2026"
-        : "Resetting to clean baseline\u2026";
-    renderLiveStatus();
-    return emitPacket({ kind: "reset_changes", mode: cleanMode });
-  }
-
-  function renderChangeDrawer() {
-    if (!els || !els.historyDrawer || !els.changesBtn) {
-      return;
-    }
-    const hist = state.changeHistory;
-    const busy = state.live.state === "applying";
-    const showBtn = Boolean(state.config.liveEdit || hist.totalCount > 0);
-    els.changesBtn.hidden = !showBtn;
-    els.changesBtn.setAttribute(
-      "data-active",
-      String(Boolean(state.changeDrawerOpen)),
-    );
-    els.changesBtn.setAttribute(
-      "data-has-changes",
-      String(hist.activeCount > 0),
-    );
-    els.changesBtn.setAttribute(
-      "aria-expanded",
-      String(Boolean(state.changeDrawerOpen)),
-    );
-    els.changesCount.hidden = hist.totalCount === 0;
-    els.changesCount.textContent =
-      hist.activeCount === hist.totalCount
-        ? String(hist.totalCount)
-        : hist.activeCount + "/" + hist.totalCount;
-
-    els.historyDrawer.hidden = !state.changeDrawerOpen;
-    els.historySub.textContent =
-      hist.totalCount === 0
-        ? "Uncommitted working-tree edits"
-        : hist.activeCount +
-          " active of " +
-          hist.totalCount +
-          " \u00b7 uncommitted on disk";
-
-    els.historyReset.disabled = busy || !state.config.liveEdit || hist.activeCount === 0;
-    els.historyLock.disabled = busy || !state.config.liveEdit;
-    els.historyStartOver.disabled = busy || !state.config.liveEdit;
-
-    const list = els.historyList;
-    list.textContent = "";
-    if (hist.changes.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "history-empty";
-      empty.textContent =
-        "No live edits yet in this session. Each Ask Page or element edit lands here in plain English so you can undo any single change while keeping independent edits.";
-      list.appendChild(empty);
-      return;
-    }
-
-    for (let i = 0; i < hist.changes.length; i += 1) {
-      const entry = hist.changes[i];
-      const item = document.createElement("div");
-      item.className = "history-item";
-      item.setAttribute("data-change-id", entry.id);
-      item.setAttribute("data-enabled", String(Boolean(entry.enabled)));
-
-      const body = document.createElement("div");
-      body.className = "history-body";
-      const sum = document.createElement("div");
-      sum.className = "history-summary";
-      const idxSpan = document.createElement("span");
-      idxSpan.className = "history-idx";
-      idxSpan.textContent = "#" + entry.index;
-      sum.appendChild(idxSpan);
-      sum.appendChild(document.createTextNode(entry.summary));
-
-      const meta = document.createElement("div");
-      meta.className = "history-meta";
-      const filePart =
-        entry.files.length <= 2
-          ? entry.files.join(", ")
-          : entry.files.length + " files";
-      const modelBadge = shortModelBadge(entry.model);
-      const intentSnippet =
-        entry.intent && entry.intent !== entry.summary
-          ? '"' +
-            (entry.intent.length > 56
-              ? entry.intent.slice(0, 55) + "\u2026"
-              : entry.intent) +
-            '"'
-          : "";
-      meta.textContent = [intentSnippet, filePart, modelBadge]
-        .filter(Boolean)
-        .join(" \u00b7 ");
-      if (!entry.enabled) {
-        const mutedTag = document.createElement("span");
-        mutedTag.className = "history-tag muted";
-        mutedTag.textContent = "Muted";
-        meta.appendChild(mutedTag);
-      } else if (entry.rebased) {
-        const rebasedTag = document.createElement("span");
-        rebasedTag.className = "history-tag";
-        rebasedTag.textContent = "Rebased";
-        meta.appendChild(rebasedTag);
-      }
-
-      body.appendChild(sum);
-      body.appendChild(meta);
-
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "history-remove";
-      remove.disabled = busy;
-      remove.textContent = "\u00d7";
-      remove.title = "Remove this change and cleanly merge remaining changes";
-      remove.setAttribute("aria-label", "Remove change #" + entry.index);
-      remove.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        requestRemoveChange(entry.id);
-      });
-
-      item.appendChild(body);
-      item.appendChild(remove);
-      list.appendChild(item);
-    }
-  }
-
-  function requestLifecycle(kind, threadId) {
-    state.live.state = "applying";
-    state.live.message = "Updating session…";
-    renderLiveStatus();
-    return emitPacket({kind, ...(threadId ? {threadId} : {})});
-  }
-
-  function clearPageHistory() {
-    state.pageChatHistory = [];
-    renderPageTurns();
-  }
-
-  function setThreads(value) {
-    state.glassThreads = Array.isArray(value.threads) ? value.threads : [];
-    if (!state.glassThreads.some(t => t.thread_id === state.glassThreadId)) state.glassThreadId = null;
-    const root = state.glassThreadContainer;
-    if (!root) return;
-    root.textContent = "";
-    const clear = document.createElement("button");
-    clear.type = "button";
-    clear.className = "btn";
-    clear.textContent = "Clear Threads";
-    clear.disabled = state.glassThreads.length === 0;
-    clear.onclick = () => requestLifecycle("clear_threads");
-    root.appendChild(clear);
-    state.glassClearThreads = clear;
-    for (const thread of state.glassThreads) {
-      const row = document.createElement("section");
-      for (const turn of thread.turns) {
-        const question = document.createElement("strong"); question.textContent = turn.question;
-        const answer = document.createElement("p"); answer.textContent = turn.answer;
-        row.append(question, answer);
-        const citations = document.createElement("small");
-        citations.textContent = (turn.citations || []).map(c => typeof c === "string" ? c : c.label).join(" · ");
-        row.appendChild(citations);
-      }
-      const reply = document.createElement("button"); reply.textContent = "Reply";
-      reply.onclick = () => { state.glassMode = "ask"; if(state.glassModeSelect) state.glassModeSelect.value = "ask"; state.glassThreadId = thread.thread_id; els.pageInput.focus(); };
-      const apply = document.createElement("button"); apply.textContent = "Apply as Edit";
-      apply.onclick = () => emitPacket({kind:"apply_thread", threadId:thread.thread_id});
-      apply.disabled = !state.config.liveEdit;
-      const dismiss = document.createElement("button");
-      dismiss.type = "button";
-      dismiss.textContent = "×";
-      dismiss.setAttribute("aria-label", "Dismiss thread");
-      dismiss.dataset.threadId = thread.thread_id;
-      dismiss.onclick = () => requestLifecycle("delete_thread", thread.thread_id);
-      row.append(reply, apply, dismiss); root.appendChild(row);
-    }
   }
 
   function getHudButtonRect(name) {
-    if (!els) {
-      return null;
-    }
-    let btn = null;
-    if (name === "undo") {
-      btn = els.undoBtn;
-    } else if (name === "freeze") {
-      btn = els.freezeBtn;
-    } else if (name === "live") {
-      btn = els.livePill;
-    } else if (name === "ask") {
-      btn = els.askBtn;
-    } else if (name === "page-send") {
-      btn = els.pageSend;
-    } else if (name === "page-input") {
-      btn = els.pageInput;
-    } else if (name === "page-chip-remove") {
-      btn = els.pageChipRemove;
-    } else if (name === "changes") {
-      btn = els.changesBtn;
-    } else if (name === "changes-reset") {
-      btn = els.historyReset;
-    } else if (name === "changes-lock") {
-      btn = els.historyLock;
-    } else if (name === "changes-start-over") {
-      btn = els.historyStartOver;
-    } else if (name === "threads-clear") {
-      btn = state.glassClearThreads;
-    } else if (String(name).startsWith("thread-dismiss:")) {
-      const id = String(name).slice("thread-dismiss:".length);
-      btn = Array.from(state.glassThreadContainer.querySelectorAll("button[data-thread-id]")).find(b => b.dataset.threadId === id);
-    } else if (name === "changes-close") {
-      btn = els.historyClose;
-    } else if (String(name).startsWith("change-remove:")) {
-      const cid = String(name).slice("change-remove:".length);
-      btn =
-        els.historyList &&
-        els.historyList.querySelector(
-          '.history-item[data-change-id="' + cid + '"] .history-remove',
-        );
-    } else {
-      btn = els.modeBar.querySelector(
-        'button[data-mode="' + String(name).replace(/[^a-z]/gi, "") + '"]',
-      );
-    }
-    if (!btn || btn.hidden) {
-      return null;
-    }
-    const r = btn.getBoundingClientRect();
-    if (r.width === 0) {
+    const target = els
+      ? Array.from(shadowRootRef.querySelectorAll("[data-hud]")).find(
+          function (el) {
+            return el.getAttribute("data-hud") === String(name);
+          },
+        )
+      : null;
+    const r = target ? target.getBoundingClientRect() : null;
+    if (!r || r.width === 0) {
       return null;
     }
     return {
@@ -4350,749 +4192,276 @@
       height: r.height,
       cx: Math.round(r.left + r.width / 2),
       cy: Math.round(r.top + r.height / 2),
+      disabled: Boolean(target.disabled),
     };
   }
 
-  function finishAltScrub(ev, commit) {
-    const scrub = state.altScrub;
-    state.altScrub = null;
+  /* Pointing: hold Option, or press the crosshair, then click an element or drag a region. */
+
+  let dragSelectLock = null;
+
+  function beginDragSelectLock() {
+    const rootStyle = document.documentElement.style;
+    dragSelectLock = [rootStyle.userSelect, rootStyle.webkitUserSelect];
+    rootStyle.userSelect = "none";
+    rootStyle.webkitUserSelect = "none";
+    const selection = window.getSelection();
+    if (selection && !selection.isCollapsed) {
+      selection.removeAllRanges();
+    }
+  }
+
+  function endDragSelectLock() {
+    if (dragSelectLock) {
+      const rootStyle = document.documentElement.style;
+      rootStyle.userSelect = dragSelectLock[0];
+      rootStyle.webkitUserSelect = dragSelectLock[1];
+      dragSelectLock = null;
+    }
+  }
+
+  function dragRect() {
+    const d = state.drag;
+    return new DOMRect(
+      Math.min(d.x1, d.x2),
+      Math.min(d.y1, d.y2),
+      Math.abs(d.x2 - d.x1),
+      Math.abs(d.y2 - d.y1),
+    );
+  }
+
+  function cancelDrag() {
+    state.drag = null;
     endDragSelectLock();
     if (els) {
-      els.scrubPill.style.display = "none";
-      if (scrub && scrub.active) {
-        const pendingTarget =
-          state.pendingCapture && state.pendingCapture.targetEl;
-        if (pendingTarget && pendingTarget.isConnected) {
-          positionBox(els.selectBox, pendingTarget.getBoundingClientRect());
-        } else if (!state.pendingCapture) {
-          els.selectBox.style.display = "none";
-        }
-      }
+      els.marqueeBox.style.display = "none";
     }
-    if (!scrub || !commit) {
+  }
+
+  function isPointing(ev) {
+    return Boolean(els) && (ev.altKey || state.mode === "click");
+  }
+
+  function handlePointerMove(ev) {
+    if (state.drag) {
+      const drag = state.drag;
+      drag.x2 = ev.clientX;
+      drag.y2 = ev.clientY;
+      if (
+        !drag.active &&
+        Math.hypot(drag.x2 - drag.x1, drag.y2 - drag.y1) >= DRAG_DEADZONE_PX
+      ) {
+        drag.active = true;
+        beginDragSelectLock();
+        updateHoverOverlay(null);
+      }
+      if (drag.active) {
+        ev.preventDefault();
+        positionBox(els.marqueeBox, dragRect());
+      }
+      return;
+    }
+    const target =
+      isPointing(ev) && !eventHitsHud(ev)
+        ? elementAtPointIgnoringHud(ev.clientX, ev.clientY)
+        : null;
+    if (target !== state.hoveredEl) {
+      state.hoveredEl = target;
+      updateHoverOverlay(target);
+    }
+  }
+
+  function handlePointerUp(ev) {
+    if (!state.drag) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const active = state.drag.active;
+    const rect = dragRect();
+    cancelDrag();
+    if (!active) {
+      // Not a drag: the click that follows picks the element.
       return;
     }
     state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-    if (scrub.active) {
-      if (scrub.lastDiff) {
-        emitTokenTweakPacket(scrub.el, [scrub.lastDiff]);
-      }
+    const elements = findIntersectingElements({
+      x1: rect.left,
+      y1: rect.top,
+      x2: rect.right,
+      y2: rect.bottom,
+    });
+    select(elements, {
+      x: rect.left + window.scrollX,
+      y: rect.top + window.scrollY,
+      width: rect.width,
+      height: rect.height,
+    });
+  }
+
+  function handleClick(ev) {
+    if (eventHitsHud(ev)) {
       return;
     }
-    openClickAnnotation(scrub.originEl);
+    const suppressed = Date.now() < state.suppressClickUntil;
+    state.suppressClickUntil = 0;
+    if (!suppressed && !isPointing(ev)) {
+      return;
+    }
+    ev.preventDefault();
+    ev.stopPropagation();
+    const target = suppressed
+      ? null
+      : elementAtPointIgnoringHud(ev.clientX, ev.clientY);
+    if (target) {
+      pickElement(target, ev.shiftKey);
+    }
   }
 
   function bindGlobalEvents() {
-    window.addEventListener(
-      "pointermove",
-      function (ev) {
-        if (state.altScrub) {
-          const scrub = state.altScrub;
-          const dx = ev.clientX - scrub.startX;
-          const dy = ev.clientY - scrub.startY;
-          if (!scrub.active) {
-            if (Math.hypot(dx, dy) < DRAG_DEADZONE_PX) {
-              return;
-            }
-            scrub.active = true;
-            scrub.axis = Math.abs(dx) >= Math.abs(dy) ? "x" : "y";
-            scrub.label = describeScrubTarget(scrub.el);
-            beginDragSelectLock();
-            state.hoveredEl = null;
-            updateHoverOverlay(null);
-          }
-          ev.preventDefault();
-          const delta = scrub.axis === "x" ? dx : -dy;
-          const desiredPx = Math.max(0, Math.round(scrub.startPx + delta));
-          const diff = applyTokenScrub(scrub.el, scrub.property, desiredPx, {
-            emit: false,
-          });
-          if (els && scrub.el.isConnected) {
-            positionBox(els.selectBox, scrub.el.getBoundingClientRect());
-          }
-          if (diff) {
-            scrub.lastDiff = diff;
-            state.lastScrubPill =
-              scrub.label +
-              " " +
-              diff.property +
-              ": " +
-              diff.from +
-              " -> " +
-              diff.to;
-          }
-          if (diff && els) {
-            els.scrubPill.textContent = state.lastScrubPill;
-            els.scrubPill.style.display = "block";
-            els.scrubPill.style.left =
-              Math.min(window.innerWidth - 260, ev.clientX + 12) + "px";
-            els.scrubPill.style.top = Math.max(8, ev.clientY - 26) + "px";
-          }
-          return;
-        }
-
-        if (eventHitsHud(ev)) {
-          updateHoverOverlay(null);
-          return;
-        }
-
-        if (state.marquee && els) {
-          state.marquee.x2 = ev.clientX;
-          state.marquee.y2 = ev.clientY;
-          positionBox(els.marqueeBox, {
-            left: Math.min(state.marquee.x1, state.marquee.x2),
-            top: Math.min(state.marquee.y1, state.marquee.y2),
-            width: Math.abs(state.marquee.x2 - state.marquee.x1),
-            height: Math.abs(state.marquee.y2 - state.marquee.y1),
-          });
-          return;
-        }
-
-        if (state.reorderDrag) {
-          const drag = state.reorderDrag;
-          const siblings = Array.from(drag.parent.children);
-          let targetIdx = drag.currentIndex;
-          for (let i = 0; i < siblings.length; i += 1) {
-            const r = siblings[i].getBoundingClientRect();
-            const cx = r.left + r.width / 2;
-            const cy = r.top + r.height / 2;
-            if (drag.isRow ? ev.clientX < cx : ev.clientY < cy) {
-              targetIdx = i;
-              break;
-            }
-            targetIdx = i;
-          }
-          if (targetIdx !== drag.currentIndex) {
-            const remaining = siblings.filter(function (c) {
-              return c !== drag.child;
-            });
-            drag.parent.insertBefore(drag.child, remaining[targetIdx] || null);
-            drag.currentIndex = Array.from(drag.parent.children).indexOf(
-              drag.child,
-            );
-          }
-          if (els) {
-            positionBox(els.selectBox, drag.child.getBoundingClientRect());
-          }
-          return;
-        }
-
-        if (
-          state.mode === "text" ||
-          (state.mode === "interact" && !ev.altKey)
-        ) {
-          state.hoveredEl = null;
-          updateHoverOverlay(null);
-          return;
-        }
-        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
-        state.hoveredEl = target;
-        updateHoverOverlay(target);
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "pointerdown",
-      function (ev) {
-        if (eventHitsHud(ev) || ev.button !== 0) {
-          return;
-        }
-        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
-        if (!target) {
-          return;
-        }
-
-        if (ev.altKey) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          const pick = pickAltScrubTarget(target);
-          const cs = getComputedStyle(pick.el);
-          const startPx =
-            parseFloat(
-              cs.getPropertyValue(
-                pick.property === "gap" ? "column-gap" : "padding-top",
-              ),
-            ) ||
-            parseFloat(
-              cs.getPropertyValue(
-                pick.property === "gap" ? "row-gap" : pick.property,
-              ),
-            ) ||
-            0;
-          state.altScrub = {
-            el: pick.el,
-            originEl: target,
-            property: pick.property,
-            startX: ev.clientX,
-            startY: ev.clientY,
-            startPx,
-            active: false,
-            axis: null,
-            label: "",
-            lastDiff: null,
-          };
-          return;
-        }
-
-        if (state.mode === "interact") {
-          return;
-        }
-        if (isEditableFormControl(target) && !ev.shiftKey) {
-          return;
-        }
-
-        if (state.mode === "marquee") {
-          ev.preventDefault();
-          ev.stopPropagation();
-          beginDragSelectLock();
-          state.marquee = {
-            x1: ev.clientX,
-            y1: ev.clientY,
-            x2: ev.clientX,
-            y2: ev.clientY,
-          };
-          return;
-        }
-
-        if (state.mode === "reorder") {
-          let child = target;
-          while (
-            child &&
-            child.parentElement &&
-            child.parentElement !== document.documentElement
-          ) {
-            const pcs = getComputedStyle(child.parentElement);
-            if (
-              /flex|grid/.test(pcs.display) &&
-              child.parentElement.children.length > 1
-            ) {
-              break;
-            }
-            child = child.parentElement;
-          }
-          if (
-            child &&
-            child.parentElement &&
-            child.parentElement.children.length > 1
-          ) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            beginDragSelectLock();
-            const parent = child.parentElement;
-            if (!originalParentOrder.has(parent)) {
-              originalParentOrder.set(parent, Array.from(parent.children));
-            }
-            const pcs = getComputedStyle(parent);
-            const siblings = Array.from(parent.children);
-            const startIdx = siblings.indexOf(child);
-            state.reorderDrag = {
-              parent,
-              child,
-              fromIndex: startIdx,
-              currentIndex: startIdx,
-              beforeOrder: siblings.map(buildElementLabel),
-              isRow: pcs.flexDirection !== "column",
-            };
-          }
-        }
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "pointerup",
-      function (ev) {
-        if (state.altScrub) {
-          ev.preventDefault();
-          ev.stopPropagation();
-          finishAltScrub(ev, true);
-          return;
-        }
-
-        if (state.marquee) {
-          const region = state.marquee;
-          state.marquee = null;
-          endDragSelectLock();
-          state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-          if (
-            Math.abs(region.x2 - region.x1) >= 6 &&
-            Math.abs(region.y2 - region.y1) >= 6
-          ) {
-            openNotePopover(
-              {
-                left: Math.min(region.x1, region.x2),
-                top: Math.min(region.y1, region.y2),
-                bottom: Math.max(region.y1, region.y2),
-              },
-              {
-                type: "marquee",
-                region,
-                title: "Marquee Region Selection",
-                subtitle:
-                  Math.round(Math.abs(region.x2 - region.x1)) +
-                  "\u00d7" +
-                  Math.round(Math.abs(region.y2 - region.y1)) +
-                  "px",
-              },
-            );
-          } else if (els) {
-            els.marqueeBox.style.display = "none";
-          }
-          return;
-        }
-
-        if (state.reorderDrag) {
-          const drag = state.reorderDrag;
-          state.reorderDrag = null;
-          endDragSelectLock();
-          state.suppressClickUntil = Date.now() + CLICK_SUPPRESS_MS;
-          if (els && !state.pendingCapture) {
-            els.selectBox.style.display = "none";
-          }
-          const afterOrder = Array.from(drag.parent.children).map(
-            buildElementLabel,
-          );
-          buildForensicElementRecord(drag.parent).then(function (parentRecord) {
-            emitPacket({
-              kind: "layout_reorder",
-              captureMode: "layout_reorder",
-              comment: "",
-              ...parentRecord,
-              orderDiff: {
-                containerSelector: parentRecord.elementPath,
-                containerSourceFile: parentRecord.sourceFile,
-                movedElement: buildElementLabel(drag.child),
-                movedSelector: buildElementPath(drag.child),
-                fromIndex: drag.fromIndex,
-                toIndex: drag.currentIndex,
-                beforeOrder: drag.beforeOrder,
-                afterOrder,
-              },
-            });
-          });
-          return;
-        }
-
-        if (state.mode === "text" && !eventHitsHud(ev)) {
-          const sel = window.getSelection ? window.getSelection() : null;
-          if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
-            const range = sel.getRangeAt(0);
-            const quote = sel.toString();
-            if (
-              quote.trim().length > 0 &&
-              range.startContainer &&
-              range.startContainer.nodeType === 3
-            ) {
-              const rect = range.getBoundingClientRect();
-              const host = range.startContainer.parentElement;
-              if (host && !isHudOrIgnoredElement(host)) {
-                openNotePopover(rect, {
-                  type: "text_range",
-                  textNode: range.startContainer,
-                  startOffset: range.startOffset,
-                  endOffset:
-                    range.startContainer === range.endContainer
-                      ? range.endOffset
-                      : (range.startContainer.nodeValue || "").length,
-                  targetEl: host,
-                  title: 'Text Pinpoint: "' + quote.trim().slice(0, 32) + '"',
-                  subtitle: buildElementPath(host),
-                });
-              }
-            }
-          }
-        }
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "pointercancel",
-      function (ev) {
-        if (state.altScrub) {
-          finishAltScrub(ev, false);
-        }
-        if (state.marquee) {
-          state.marquee = null;
-          if (els) {
-            els.marqueeBox.style.display = "none";
-          }
-        }
-        if (state.reorderDrag) {
-          state.reorderDrag = null;
-        }
-        endDragSelectLock();
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "click",
-      function (ev) {
-        if (eventHitsHud(ev)) {
-          return;
-        }
-        if (state.suppressClickUntil && Date.now() < state.suppressClickUntil) {
-          state.suppressClickUntil = 0;
-          ev.preventDefault();
-          ev.stopPropagation();
-          return;
-        }
-        state.suppressClickUntil = 0;
-
-        if (ev.altKey) {
-          const altTarget = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
-          if (altTarget) {
-            ev.preventDefault();
-            ev.stopPropagation();
-            openClickAnnotation(altTarget);
-          }
-          return;
-        }
-
-        if (state.mode === "interact") {
-          return;
-        }
-
-        const target = elementAtPointIgnoringHud(ev.clientX, ev.clientY);
-        if (target && isEditableFormControl(target) && !ev.shiftKey) {
-          if (isPopoverOpen()) {
-            closePopover();
-          }
-          return;
-        }
-
-        if (
-          state.mode === "text" ||
-          state.mode === "marquee" ||
-          state.mode === "reorder"
-        ) {
-          if (state.mode !== "text") {
-            ev.preventDefault();
-            ev.stopPropagation();
-          }
-          return;
-        }
-        if (!target) {
-          return;
-        }
-        ev.preventDefault();
-        ev.stopPropagation();
-
-        if (state.mode === "multi" || ev.shiftKey) {
-          const existingIdx = state.multiSelected.indexOf(target);
-          if (existingIdx >= 0) {
-            state.multiSelected.splice(existingIdx, 1);
-          } else {
-            state.multiSelected.push(target);
-          }
-          if (state.pageChatOpen) {
-            state.selectedEl = null;
-            attachToPageChat();
-            return;
-          }
-          renderMultiBadges();
-          if (state.multiSelected.length > 0) {
-            openNotePopover(target.getBoundingClientRect(), {
-              type: "multi_select",
-              title:
-                "Multi-Select (" + state.multiSelected.length + " elements)",
-              subtitle: state.multiSelected
-                .map(buildElementLabel)
-                .join(", ")
-                .slice(0, 80),
-            });
-          } else {
-            closePopover();
-          }
-          return;
-        }
-
-        openClickAnnotation(target);
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "keydown",
-      function (ev) {
-        swallowedKeys.delete(ev.code);
-        if (
-          (ev.metaKey || ev.ctrlKey) &&
-          !ev.altKey &&
-          !ev.shiftKey &&
-          String(ev.key).toLowerCase() === "k"
-        ) {
-          ev.preventDefault();
-          swallowKey(ev);
-          if (!ev.repeat) {
-            togglePageChat();
-          }
-          return;
-        }
-        if (keyTargetsPageBar()) {
-          // Stopped at the window, so no page listener below ever sees the keystroke.
-          swallowKey(ev);
-          handlePageBarKeydown(ev);
-          return;
-        }
-        if (
-          (ev.metaKey || ev.ctrlKey) &&
-          !ev.altKey &&
-          ev.shiftKey &&
-          String(ev.key).toLowerCase() === "h"
-        ) {
-          ev.preventDefault();
-          swallowKey(ev);
-          if (!ev.repeat) {
-            toggleChangeDrawer();
-          }
-          return;
-        }
-        if (ev.key === "Escape" && state.pageChatOpen) {
-          ev.preventDefault();
-          swallowKey(ev);
-          closePageChat();
-          return;
-        }
-        if (ev.key === "Escape" && state.changeDrawerOpen) {
-          ev.preventDefault();
-          swallowKey(ev);
-          closeChangeDrawer();
-          return;
-        }
-        if (ev.key === "Escape") {
-          if (isPopoverOpen()) {
-            closePopover();
-            return;
-          }
-          if (state.mode !== "interact") {
-            setCanvasMode("interact");
-          }
-          return;
-        }
-        if (eventHitsHud(ev) || isTypingContext(document.activeElement)) {
-          return;
-        }
-        if (ev.code === "Space" && ev.shiftKey) {
-          ev.preventDefault();
-          toggleAnimationFreeze();
-        }
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "keypress",
-      function (ev) {
-        if (keyTargetsPageBar()) {
-          ev.stopImmediatePropagation();
-        }
-      },
-      true,
-    );
-
-    window.addEventListener(
-      "keyup",
-      function (ev) {
-        if (swallowedKeys.delete(ev.code) || keyTargetsPageBar()) {
-          ev.stopImmediatePropagation();
-        }
-        if (ev.key === "Alt" && state.mode === "interact" && !state.altScrub) {
-          state.hoveredEl = null;
-          updateHoverOverlay(null);
-        }
-      },
-      true,
-    );
-
+    const on = function (type, handler) {
+      window.addEventListener(type, handler, true);
+    };
+    on("pointermove", handlePointerMove);
+    on("pointerdown", function (ev) {
+      if (eventHitsHud(ev) || ev.button !== 0 || !isPointing(ev)) {
+        return;
+      }
+      // Also keeps the page from getting the mousedown that would follow.
+      ev.preventDefault();
+      ev.stopPropagation();
+      state.drag = {
+        x1: ev.clientX,
+        y1: ev.clientY,
+        x2: ev.clientX,
+        y2: ev.clientY,
+        active: false,
+      };
+    });
+    on("pointerup", handlePointerUp);
+    on("pointercancel", cancelDrag);
+    on("click", handleClick);
+    on("keydown", handleKeydown);
+    on("keypress", function (ev) {
+      if (bladeHasFocus()) {
+        ev.stopImmediatePropagation();
+      }
+    });
+    on("keyup", function (ev) {
+      if (swallowedKeys.delete(ev.code) || bladeHasFocus()) {
+        ev.stopImmediatePropagation();
+      }
+      if (ev.key === "Alt" && state.mode === "interact") {
+        state.hoveredEl = null;
+        updateHoverOverlay(null);
+      }
+    });
+    on("scroll", function () {
+      updateHoverOverlay(null);
+      renderSelection();
+    });
+    window.addEventListener("resize", function () {
+      if (els) {
+        reserveSpace();
+        renderHud();
+        renderSelection();
+      }
+    });
     window.addEventListener("popstate", renderHud);
     window.addEventListener("hashchange", renderHud);
   }
 
-  function buildPageBar() {
-    const pageBar = document.createElement("div");
-    pageBar.className = "page-bar";
-    pageBar.hidden = true;
-    pageBar.setAttribute("role", "dialog");
-    pageBar.setAttribute("aria-label", "Ask Page");
-
-    const pageHead = document.createElement("div");
-    pageHead.className = "page-head";
-    const pageHeadLabel = document.createElement("span");
-    pageHeadLabel.className = "page-head-label";
-    pageHeadLabel.textContent = "Glass";
-    const mode = document.createElement("select");
-    mode.setAttribute("aria-label", "Glass action");
-    for (const [value, label] of [["edit", "Edit"], ["ask", "Challenge / Ask"]]) {
-      const option = document.createElement("option");
-      option.value = value; option.textContent = label; mode.appendChild(option);
-    }
-    mode.value = state.glassMode || "edit";
-    state.glassModeSelect = mode;
-    mode.addEventListener("change", () => { state.glassMode = mode.value; state.glassThreadId = null; });
-    pageHead.appendChild(mode);
-    const pageModels = document.createElement("div");
-    pageModels.className = "page-models";
-    pageModels.setAttribute("role", "group");
-    pageModels.setAttribute("aria-label", "Page editor model");
-    function modelControl(label, options, value, change) {
-      const select = document.createElement("select");
-      select.setAttribute("aria-label", label);
-      select.title = label;
-      for (const [key, title] of options) {
-        const option = document.createElement("option");
-        option.value = key; option.textContent = title; select.appendChild(option);
-      }
-      select.value = value;
-      select.addEventListener("change", () => change(select.value));
-      pageModels.appendChild(select);
-      return select;
-    }
-    const harnessSelect = modelControl("Harness", [["auto","Auto"],["claude","Claude"],["agy","Agy"],["codex","Codex"],["api","API"]], state.harness, value => { state.harness = value; });
-    const modelSelect = modelControl("Model", PAGE_MODELS.map(m => [m.id,m.label]), state.pageModel, setPageModel);
-    const effortSelect = modelControl("Effort", [["low","Low"],["medium","Med"],["high","High"],["xhigh","XHigh"],["max","Max"]], state.effort || (state.pageModel === "sonnet" ? "medium" : "high"), value => { state.effort = value; });
-    pageHead.appendChild(pageHeadLabel);
-    pageHead.appendChild(pageModels);
-
-    const pageTurns = document.createElement("div");
-    pageTurns.className = "page-turns";
-    pageTurns.setAttribute("role", "log");
-    const threads = document.createElement("div");
-    threads.className = "glass-threads";
-    pageHead.after(threads);
-    state.glassThreadContainer = threads;
-
-    const pageChip = document.createElement("div");
-    pageChip.className = "page-chip";
-    pageChip.hidden = true;
-    const pageChipLabel = document.createElement("span");
-    pageChipLabel.className = "page-chip-label";
-    const pageChipRemove = document.createElement("button");
-    pageChipRemove.type = "button";
-    pageChipRemove.className = "page-chip-remove";
-    pageChipRemove.textContent = "\u00d7";
-    pageChipRemove.setAttribute("aria-label", "Detach selected elements");
-    pageChipRemove.addEventListener("click", function () {
-      clearAttachedElements();
-      els.pageInput.focus({ preventScroll: true });
+  function buildBlade() {
+    const chatTab = button("chat", "Chat", function () {
+      setTab("chat");
+    }, { role: "tab" });
+    const historyTab = button("history", "History", function () {
+      setTab("history");
+    }, { role: "tab" });
+    const pill = button("model", "", function () {
+      state.menu = state.menu ? null : "model";
+      renderMenu();
+    }, { "aria-haspopup": "menu", title: "Model, effort and route" });
+    const newChat = button("new-chat", "+ New Chat", function () {
+      clearSelection();
+      state.pending = null;
+      control("new_chat");
     });
-    pageChip.appendChild(pageChipLabel);
-    pageChip.appendChild(pageChipRemove);
-
-    const pageRow = document.createElement("div");
-    pageRow.className = "page-row";
-    const pageInput = document.createElement("textarea");
-    pageInput.className = "page-input";
-    pageInput.rows = 2;
-    pageInput.placeholder = PAGE_CHAT_PLACEHOLDER;
-    pageInput.setAttribute("aria-label", "Direction for the whole page");
-    pageInput.addEventListener("input", function () {
-      sizePageInput();
-      els.pageSend.disabled = pageSendDisabled();
+    const menu = h("div", { class: "menu", role: "menu", hidden: true });
+    const checkpoint = button("checkpoint", "+ Save Checkpoint", function () {
+      control("save_checkpoint");
     });
-    const pageSend = document.createElement("button");
-    pageSend.type = "button";
-    pageSend.className = "send-btn";
-    pageSend.textContent = "Send";
-    pageSend.disabled = true;
-    pageSend.addEventListener("click", function () {
-      sendPageDraft();
-      els.pageInput.focus({ preventScroll: true });
+    const stream = h("div", { class: "stream" });
+    const original = h("div", { class: "row original" });
+    const chipLabel = h("span", { class: "grow" });
+    const tokensBtn = button("tokens", "Tokens", function () {
+      state.tokensOpen = !state.tokensOpen;
+      renderTokens();
     });
-    pageRow.appendChild(pageInput);
-    pageRow.appendChild(pageSend);
-
-    pageBar.appendChild(pageHead);
-    pageBar.appendChild(threads);
-    pageBar.appendChild(pageTurns);
-    pageBar.appendChild(pageChip);
-    pageBar.appendChild(pageRow);
+    const chip = h(
+      "div",
+      { class: "row chip" },
+      chipLabel,
+      tokensBtn,
+      button("selection-clear", "\u00d7", function () {
+        clearSelection();
+        renderBlade();
+      }, { class: "bare", "aria-label": "Clear selection" }),
+    );
+    const tokens = h("div", { class: "tokens", hidden: true });
+    const pointer = button("pointer", "\u2295", function () {
+      setCanvasMode(state.mode === "click" ? "interact" : "click");
+    }, {
+      "aria-label": "Point at an element or drag a region",
+      title: "Point at an element or drag a region (hold Option)",
+    });
+    const composer = h("textarea", {
+      rows: 1,
+      placeholder: COMPOSER_PLACEHOLDER,
+      "aria-label": "Ask a question or describe an edit",
+      "data-hud": "composer",
+    });
+    composer.addEventListener("input", function () {
+      sizeComposer();
+      els.send.disabled = sendDisabled();
+    });
+    const send = button("send", "\u2191", sendDraft, { "aria-label": "Send" });
+    const composerRow = h("div", { class: "row composer" }, pointer, composer, send);
+    const status = h("div", { class: "muted status", role: "status" });
+    const blade = h(
+      "aside",
+      { class: "blade", "aria-label": "Glass", style: "width: " + BLADE_WIDTH + "px" },
+      h(
+        "div",
+        { class: "row" },
+        h("div", { class: "tabs", role: "tablist" }, chatTab, historyTab),
+        h("span", { class: "grow" }),
+        button("collapse", "\u203a", function () {
+          setCollapsed(true);
+        }, { class: "bare", "aria-label": "Collapse Glass", title: "Collapse (" + SHORTCUT_PREFIX + "\\)" }),
+      ),
+      h("div", { class: "row" }, pill, h("span", { class: "grow" }), newChat),
+      menu,
+      checkpoint,
+      stream,
+      original,
+      chip,
+      tokens,
+      composerRow,
+      status,
+    );
+    const handle = button("expand", "\u2039", function () {
+      setCollapsed(false);
+    }, {
+      class: "handle",
+      style: "width: " + HANDLE_WIDTH + "px",
+      "aria-label": "Expand Glass",
+      title: "Expand (" + SHORTCUT_PREFIX + "\\)",
+    });
     return {
-      pageBar,
-      pageTurns,
-      pageChip,
-      pageChipLabel,
-      pageChipRemove,
-      pageInput,
-      pageSend,
-      modelSelect,
-      harnessSelect,
-      effortSelect,
-    };
-  }
-
-  function buildChangeDrawer() {
-    const historyDrawer = document.createElement("aside");
-    historyDrawer.className = "history-drawer";
-    historyDrawer.hidden = true;
-    historyDrawer.setAttribute("role", "complementary");
-    historyDrawer.setAttribute("aria-label", "Live Changes History");
-
-    const historyHead = document.createElement("div");
-    historyHead.className = "history-head";
-    const titleWrap = document.createElement("div");
-    titleWrap.className = "history-title-wrap";
-    const historyTitle = document.createElement("div");
-    historyTitle.className = "history-title";
-    historyTitle.textContent = "Live Changes";
-    const historySub = document.createElement("div");
-    historySub.className = "history-sub";
-    historySub.textContent = "Uncommitted working-tree edits";
-    titleWrap.appendChild(historyTitle);
-    titleWrap.appendChild(historySub);
-
-    const actions = document.createElement("div");
-    actions.className = "history-actions";
-    const historyReset = document.createElement("button");
-    historyReset.type = "button";
-    historyReset.className = "history-reset";
-    historyReset.textContent = "Reset All";
-    historyReset.disabled = true;
-    historyReset.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      requestResetChanges("all");
-    });
-    const historyLock = document.createElement("button");
-    historyLock.type = "button";
-    historyLock.className = "history-reset";
-    historyLock.textContent = "Clear List";
-    historyLock.title = "Lock baseline: keep edits and clear undo history";
-    historyLock.addEventListener("click", () => requestResetChanges("clear"));
-    const historyStartOver = document.createElement("button");
-    historyStartOver.type = "button";
-    historyStartOver.className = "history-reset";
-    historyStartOver.textContent = "Revert & Start Over";
-    historyStartOver.addEventListener("click", () => requestLifecycle("start_over"));
-    const historyClose = document.createElement("button");
-    historyClose.type = "button";
-    historyClose.className = "history-close";
-    historyClose.textContent = "\u00d7";
-    historyClose.setAttribute("aria-label", "Close Live Changes drawer");
-    historyClose.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      closeChangeDrawer();
-    });
-    actions.append(historyReset, historyLock, historyStartOver);
-    actions.appendChild(historyClose);
-    historyHead.appendChild(titleWrap);
-    historyHead.appendChild(actions);
-
-    const historyList = document.createElement("div");
-    historyList.className = "history-list";
-    historyList.setAttribute("role", "list");
-
-    historyDrawer.appendChild(historyHead);
-    historyDrawer.appendChild(historyList);
-    return {
-      historyDrawer,
-      historySub,
-      historyReset,
-      historyLock,
-      historyStartOver,
-      historyClose,
-      historyList,
+      blade, handle, chatTab, historyTab, pill, newChat, menu, checkpoint, stream,
+      original, chip, chipLabel, tokensBtn, tokens, pointer, composer, composerRow,
+      send, status,
     };
   }
 
@@ -5105,247 +4474,50 @@
       document.addEventListener("DOMContentLoaded", mountHud, { once: true });
       return;
     }
-    const stale = document.querySelectorAll(HOST_TAG);
-    for (let i = 0; i < stale.length; i += 1) {
-      stale[i].remove();
-    }
+    document.querySelectorAll(HOST_TAG).forEach(function (stale) {
+      stale.remove();
+    });
 
-    hostEl = document.createElement(HOST_TAG);
-    hostEl.setAttribute(IGNORE_ATTR, "true");
+    hostEl = h(HOST_TAG, { [IGNORE_ATTR]: "true" });
     shadowRootRef = hostEl.attachShadow({ mode: "closed" });
+    shadowRootRef.appendChild(h("style", { text: HUD_CSS }));
+    // The page's "click outside" and focus-trap handlers must not react to the blade.
+    ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "input", "focusin", "focusout"].forEach(
+      function (type) {
+        shadowRootRef.addEventListener(type, function (ev) {
+          ev.stopPropagation();
+        });
+      },
+    );
 
-    const style = document.createElement("style");
-    style.textContent = HUD_CSS;
-    shadowRootRef.appendChild(style);
-
-    const layer = document.createElement("div");
-    layer.className = "hud-layer";
-
-    const hoverBox = document.createElement("div");
-    hoverBox.className = "hover-box";
-    const selectBox = document.createElement("div");
-    selectBox.className = "select-box";
-    const marqueeBox = document.createElement("div");
-    marqueeBox.className = "marquee-box";
-    const multiBadges = document.createElement("div");
-    multiBadges.className = "multi-badges";
-
-    const hoverTag = document.createElement("div");
-    hoverTag.className = "hover-tag";
-    const hoverComp = document.createElement("span");
-    hoverComp.className = "comp";
-    const hoverDims = document.createElement("span");
-    hoverDims.className = "dims";
-    const hoverTok = document.createElement("span");
-    hoverTok.className = "tok";
-    hoverTag.appendChild(hoverComp);
-    hoverTag.appendChild(hoverDims);
-    hoverTag.appendChild(hoverTok);
-
-    const scrubPill = document.createElement("div");
-    scrubPill.className = "scrub-pill";
-
-    const popover = document.createElement("div");
-    popover.className = "popover";
-    const popHead = document.createElement("div");
-    popHead.className = "pop-head";
-    const popMeta = document.createElement("div");
-    const popSource = document.createElement("div");
-    popSource.className = "pop-source";
-    const popComp = document.createElement("div");
-    popComp.className = "pop-comp";
-    popMeta.appendChild(popSource);
-    popMeta.appendChild(popComp);
-    const popClose = document.createElement("button");
-    popClose.type = "button";
-    popClose.className = "pop-close";
-    popClose.textContent = "×";
-    popClose.addEventListener("click", closePopover);
-    popHead.appendChild(popMeta);
-    popHead.appendChild(popClose);
-
-    const noteRow = document.createElement("div");
-    noteRow.className = "note-row";
-    const noteInput = document.createElement("input");
-    noteInput.type = "text";
-    noteInput.className = "note-input";
-    noteInput.placeholder = "4-word surgical note (Enter)…";
-    noteInput.addEventListener("keydown", function (ev) {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        ev.stopPropagation();
-        submitPendingCapture();
-      } else if (ev.key === "Escape") {
-        ev.preventDefault();
-        closePopover();
-      }
-    });
-    const sendBtn = document.createElement("button");
-    sendBtn.type = "button";
-    sendBtn.className = "send-btn";
-    sendBtn.textContent = "Send";
-    sendBtn.addEventListener("click", function () {
-      submitPendingCapture();
-    });
-    noteRow.appendChild(noteInput);
-    noteRow.appendChild(sendBtn);
-
-    const scrubGrid = document.createElement("div");
-    scrubGrid.className = "scrub-grid";
-
-    popover.appendChild(popHead);
-    popover.appendChild(noteRow);
-    popover.appendChild(scrubGrid);
-
-    const dock = document.createElement("div");
-    dock.className = "dock";
-    const protoBar = document.createElement("div");
-    protoBar.className = "proto-bar";
-    protoBar.hidden = true;
-
-    const modeBar = document.createElement("div");
-    modeBar.className = "mode-bar";
-    const brand = document.createElement("span");
-    brand.className = "brand";
-    brand.textContent = "CANVAS";
-    modeBar.appendChild(brand);
-
-    const livePill = document.createElement("span");
-    livePill.className = "live-pill";
-    livePill.setAttribute("data-state", "idle");
-    livePill.textContent = LIVE_STATUS_LABELS.idle;
-    livePill.hidden = true;
-    modeBar.appendChild(livePill);
-
-    const modes = [
-      { id: "interact", label: "Interact" },
-      { id: "click", label: "Annotate" },
-      { id: "text", label: "Text" },
-      { id: "marquee", label: "Marquee" },
-      { id: "multi", label: "Multi" },
-      { id: "reorder", label: "Reorder" },
-    ];
-    for (let i = 0; i < modes.length; i += 1) {
-      const m = modes[i];
-      const b = document.createElement("button");
-      b.type = "button";
-      b.className = "btn";
-      b.setAttribute("data-mode", m.id);
-      b.textContent = m.label;
-      b.addEventListener("click", function (ev) {
-        ev.stopPropagation();
-        if (m.id !== "interact" && state.mode === m.id) {
-          setCanvasMode("interact");
-        } else {
-          setCanvasMode(m.id);
-        }
-      });
-      modeBar.appendChild(b);
-    }
-
-    const sep = document.createElement("div");
-    sep.className = "sep";
-    modeBar.appendChild(sep);
-
-    const freezeBtn = document.createElement("button");
-    freezeBtn.type = "button";
-    freezeBtn.className = "btn";
-    freezeBtn.textContent = "Freeze";
-    freezeBtn.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      toggleAnimationFreeze();
-    });
-    modeBar.appendChild(freezeBtn);
-
-    const undoBtn = document.createElement("button");
-    undoBtn.type = "button";
-    undoBtn.className = "btn undo-btn";
-    undoBtn.textContent = "Undo";
-    undoBtn.title = "Revert the last live source edit";
-    undoBtn.hidden = true;
-    undoBtn.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      requestLiveUndo();
-    });
-    modeBar.appendChild(undoBtn);
-
-    const askBtn = document.createElement("button");
-    askBtn.type = "button";
-    askBtn.className = "btn ask-btn";
-    askBtn.textContent = "Ask Page";
-    const askKey = document.createElement("kbd");
-    askKey.textContent = PAGE_CHAT_SHORTCUT;
-    askBtn.appendChild(askKey);
-    askBtn.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      togglePageChat();
-    });
-    modeBar.insertBefore(askBtn, sep);
-
-    const changesBtn = document.createElement("button");
-    changesBtn.type = "button";
-    changesBtn.className = "btn changes-btn";
-    changesBtn.title = "Open right-hand Live Changes history drawer";
-    changesBtn.appendChild(document.createTextNode("Changes"));
-    const changesCount = document.createElement("span");
-    changesCount.className = "changes-count";
-    changesCount.hidden = true;
-    changesCount.textContent = "0";
-    changesBtn.appendChild(changesCount);
-    changesBtn.hidden = true;
-    changesBtn.addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      toggleChangeDrawer();
-    });
-    modeBar.appendChild(changesBtn);
-
-    const pageChat = buildPageBar();
-    const changeDrawer = buildChangeDrawer();
-    dock.appendChild(pageChat.pageBar);
-    dock.appendChild(protoBar);
-    dock.appendChild(modeBar);
-
-    layer.appendChild(hoverBox);
-    layer.appendChild(selectBox);
-    layer.appendChild(marqueeBox);
-    layer.appendChild(multiBadges);
-    layer.appendChild(hoverTag);
-    layer.appendChild(scrubPill);
-    layer.appendChild(popover);
-    layer.appendChild(changeDrawer.historyDrawer);
-    layer.appendChild(dock);
-    shadowRootRef.appendChild(layer);
-
-    document.documentElement.appendChild(hostEl);
-
+    const hoverComp = h("span", { class: "comp" });
+    const hoverDims = h("span", { class: "dims" });
+    const hoverTok = h("span", { class: "tok" });
     els = {
-      hoverBox,
-      selectBox,
-      marqueeBox,
-      multiBadges,
-      hoverTag,
       hoverComp,
       hoverDims,
       hoverTok,
-      scrubPill,
-      popover,
-      popSource,
-      popComp,
-      noteInput,
-      scrubGrid,
-      protoBar,
-      modeBar,
-      freezeBtn,
-      livePill,
-      undoBtn,
-      askBtn,
-      changesBtn,
-      changesCount,
-      ...pageChat,
-      ...changeDrawer,
+      hoverBox: h("div", { class: "hover-box" }),
+      selection: h("div"),
+      marqueeBox: h("div", { class: "marquee-box" }),
+      hoverTag: h("div", { class: "hover-tag" }, hoverComp, hoverDims, hoverTok),
+      protoBar: h("div", { class: "proto-bar" }),
+      ...buildBlade(),
     };
-
+    [els.hoverBox, els.selection, els.marqueeBox, els.hoverTag, els.protoBar, els.blade, els.handle].forEach(
+      function (el) {
+        shadowRootRef.appendChild(el);
+      },
+    );
+    document.documentElement.appendChild(hostEl);
+    state.collapsed = initiallyCollapsed();
+    reserveSpace();
     renderHud();
+    sizeComposer();
+    if (state.config.watch) {
+      // A reload empties the blade; the coordinator still has the conversation.
+      emitPacket({ kind: "request_state" });
+    }
   }
 
   bindGlobalEvents();
@@ -5358,8 +4530,13 @@
   const controller = {
     mounted: true,
     updateConfig: function (nextCfg) {
-      const previousLiveEdit = Boolean(state.config.liveEdit);
-      const normalized = normalizeConfig(nextCfg);
+      const cfg = nextCfg && typeof nextCfg === "object" ? nextCfg : {};
+      const normalized = normalizeConfig(cfg);
+      ["liveEdit", "watch"].forEach(function (key) {
+        if (!Object.prototype.hasOwnProperty.call(cfg, key)) {
+          normalized[key] = state.config[key];
+        }
+      });
       state.config = {
         ...state.config,
         ...normalized,
@@ -5371,20 +4548,9 @@
             ? normalized.protoRoutes
             : state.config.protoRoutes,
       };
-      if (
-        !nextCfg ||
-        typeof nextCfg !== "object" ||
-        !Object.prototype.hasOwnProperty.call(nextCfg, "liveEdit")
-      ) {
-        state.config.liveEdit = previousLiveEdit;
-      }
-      if (nextCfg && nextCfg.model !== undefined) state.pageModel = nextCfg.model;
-      if (nextCfg && nextCfg.harness !== undefined) state.harness = nextCfg.harness;
-      if (nextCfg && nextCfg.effort !== undefined) state.effort = nextCfg.effort;
+      adoptControls(controlsFromConfig(cfg));
       state.tokens = null;
       mountHud();
-      renderPageChat();
-      renderLiveStatus();
       return controller.getState();
     },
     getState: function () {
@@ -5400,49 +4566,21 @@
         lastEvent: state.lastEvent,
         liveEdit: Boolean(state.config.liveEdit),
         live: getLiveSnapshot(),
-        popoverOpen: isPopoverOpen(),
         hoverTarget: state.hoveredEl ? buildElementPath(state.hoveredEl) : null,
-        selectedPath: state.selectedEl
-          ? buildElementPath(state.selectedEl)
-          : null,
-        altScrubActive: Boolean(state.altScrub && state.altScrub.active),
-        altScrubPending: Boolean(state.altScrub),
-        lastScrubPill: state.lastScrubPill,
-        pageChatOpen: state.pageChatOpen,
-        changeDrawerOpen: state.changeDrawerOpen,
       };
     },
-    openPageChat,
-    closePageChat,
-    togglePageChat,
-    setPageModel,
-    getPageChatState,
-    submitPagePrompt,
-    setChangeHistory,
-    setThreads,
-    clearPageHistory,
-    getChangeHistoryState,
-    openChangeDrawer,
-    closeChangeDrawer,
-    toggleChangeDrawer,
-    requestRemoveChange,
-    requestResetChanges,
+    getBladeState,
+    setBladeState,
+    setCollapsed,
+    focusComposer,
+    submitPrompt,
     collectPageBlueprint: function () {
       return collectPageBlueprint();
     },
-    setMode: function (mode) {
-      return setCanvasMode(mode);
-    },
-    setLiveStatus: function (status) {
-      return setLiveStatus(status);
-    },
-    onLiveApplied: function (info) {
-      return onLiveApplied(info);
-    },
-    requestUndo: function () {
-      return requestLiveUndo();
-    },
-    getHudButtonRect: getHudButtonRect,
+    setMode: setCanvasMode,
+    setLiveStatus,
+    onLiveApplied,
+    getHudButtonRect,
     scrubRowsFor: function (target) {
       const el =
         typeof target === "string" ? document.querySelector(target) : target;
@@ -5452,11 +4590,6 @@
       return buildScrubRows(el).map(function (row) {
         return row.prop;
       });
-    },
-    isEditableFormControl: function (target) {
-      const el =
-        typeof target === "string" ? document.querySelector(target) : target;
-      return isEditableFormControl(el);
     },
     selectAuthoringReactFrame: function (framesOrStack) {
       const frames = Array.isArray(framesOrStack)

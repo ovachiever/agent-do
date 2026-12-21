@@ -44,7 +44,7 @@ func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
     let type = object["type"] as? String,
-    ["elements", "status", "history", "threads", "model_controls", "quit"].contains(type)
+    ["elements", "status", "blade_state", "quit"].contains(type)
   else {
     throw NSError(
       domain: "canvas-glass", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HUD command"])
@@ -67,18 +67,8 @@ func decode(_ line: String) throws -> [String: Any] {
     guard let state = object["state"] as? String,
       ["idle", "editing", "saved", "error"].contains(state)
     else { throw invalid() }
-  case "model_controls":
-    guard let model = object["model"] as? String,
-      ["opus", "sonnet", "neon", "carbon", "astra", "sol"].contains(model),
-      let harness = object["harness"] as? String,
-      ["auto", "claude", "agy", "codex", "api"].contains(harness),
-      let effort = object["effort"] as? String,
-      ["low", "medium", "high", "xhigh", "max"].contains(effort)
-    else { throw invalid() }
-  case "history":
-    guard let entries = object["entries"] as? [[String: Any]],
-      entries.allSatisfy({ ($0["tx_id"] as? String)?.isEmpty == false && $0["summary"] is String })
-    else { throw invalid() }
+  case "blade_state":
+    guard BladeState(object) != nil else { throw invalid() }
   default: break
   }
   return object
@@ -212,17 +202,245 @@ func hierarchy(_ target: [String: Any]) -> [String: Any] {
   ]
 }
 
+// MARK: - Blade model: pure functions, so --self-test covers them without a window.
+
+enum Blade {
+  static let width: CGFloat = 320
+  static let gap: CGFloat = 8
+  static let minHeight: CGFloat = 460
+  static let handleWidth: CGFloat = 24
+  static let inset: CGFloat = 12
+  static let dragThreshold: CGFloat = 6
+}
+/// The visible display area holding most of the target. All rects are top-left based.
+func hostScreen(_ target: CGRect, _ screens: [CGRect]) -> CGRect {
+  func overlap(_ screen: CGRect) -> CGFloat {
+    let r = screen.intersection(target)
+    return r.isNull ? 0 : r.width * r.height
+  }
+  return screens.max { overlap($0) < overlap($1) } ?? target
+}
+/// Docks outside the right bezel, or outside the left one when the right has no room.
+/// The collapsed handle keeps the side the full blade would take, so it never jumps.
+func bladeFrame(target: CGRect, screen: CGRect, collapsed: Bool) -> CGRect {
+  let reach = Blade.width + Blade.gap
+  let height = min(max(target.height, Blade.minHeight), screen.height)
+  let y = max(screen.minY, min(target.minY, screen.maxY - height))
+  let width = collapsed ? Blade.handleWidth : Blade.width
+  let x =
+    target.maxX + reach > screen.maxX
+    ? max(screen.minX, target.minX - Blade.gap - width) : target.maxX + Blade.gap
+  return CGRect(x: x, y: y, width: width, height: height)
+}
+
+struct ModelControls: Equatable {
+  static let models = [
+    ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("neon", "Neon"),
+    ("carbon", "Carbon"), ("astra", "Astra"), ("sol", "Sol"),
+  ]
+  static let efforts = [
+    ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
+  ]
+  static let routes = [
+    ("auto", "Auto"), ("claude", "Claude"), ("agy", "Agy"), ("codex", "Codex"), ("api", "API"),
+  ]
+  var model = "opus"
+  var harness = "auto"
+  var effort = "high"
+  var effortExplicit = false
+
+  init() {}
+  init?(_ value: Any?) {
+    guard let d = value as? [String: Any],
+      let model = d["model"] as? String, Self.models.contains(where: { $0.0 == model }),
+      let harness = d["harness"] as? String, Self.routes.contains(where: { $0.0 == harness }),
+      let effort = d["effort"] as? String, Self.efforts.contains(where: { $0.0 == effort })
+    else { return nil }
+    self.model = model
+    self.harness = harness
+    self.effort = effort
+    effortExplicit = d["effort_explicit"] as? Bool ?? false
+  }
+  var pillTitle: String {
+    (Self.models.first { $0.0 == model }?.1 ?? model) + " ⌄"
+  }
+  /// An effort the user never chose is null, so each model keeps its own default.
+  var fields: [String: Any] {
+    ["model": model, "harness": harness, "effort": effortExplicit ? effort : NSNull()]
+  }
+  /// `key` is "model:sonnet", "effort:max" or "route:codex".
+  func choosing(_ key: String) -> ModelControls {
+    let parts = key.split(separator: ":").map(String.init)
+    guard parts.count == 2 else { return self }
+    var next = self
+    switch parts[0] {
+    case "model": next.model = parts[1]
+    case "effort":
+      next.effort = parts[1]
+      next.effortExplicit = true
+    case "route": next.harness = parts[1]
+    default: break
+    }
+    return next
+  }
+  func menu(target: AnyObject?, action: Selector?) -> NSMenu {
+    func fill(_ menu: NSMenu, _ group: String, _ rows: [(String, String)], _ current: String) {
+      for (key, title) in rows {
+        let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+        item.target = target
+        item.representedObject = group + ":" + key
+        item.state = key == current ? .on : .off
+        menu.addItem(item)
+      }
+    }
+    let menu = NSMenu()
+    fill(menu, "model", Self.models, model)
+    menu.addItem(.separator())
+    for (title, group, rows, current) in [
+      ("Effort", "effort", Self.efforts, effort), ("Route", "route", Self.routes, harness),
+    ] {
+      let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+      let submenu = NSMenu(title: title)
+      fill(submenu, group, rows, current)
+      parent.submenu = submenu
+      menu.addItem(parent)
+    }
+    return menu
+  }
+}
+
+struct Selection {
+  var element: [String: Any]
+  var rect: CGRect
+  var isRegion: Bool
+  var label: String {
+    if isRegion { return "Region \(Int(rect.width))×\(Int(rect.height))" }
+    for key in ["component_name", "label", "title", "identifier", "role"] {
+      if let text = element[key] as? String, !text.isEmpty { return text }
+    }
+    return "Element"
+  }
+  var fields: [String: Any] {
+    [
+      "capture_mode": isRegion ? "marquee" : "click", "element": element, "rect": rectJSON(rect),
+      "selectionLabel": label,
+    ]
+  }
+}
+
+/// Every event the blade writes to the coordinator.
+enum BladeEvent {
+  static func interact(
+    _ prompt: String, controls: ModelControls, selection: Selection?, thread: String?
+  ) -> [String: Any] {
+    var event = controls.fields
+    event.merge(selection?.fields ?? [:]) { $1 }
+    event["kind"] = "interact"
+    event["prompt"] = prompt
+    if let thread { event["threadId"] = thread }
+    return event
+  }
+  static func applyThread(_ id: String, controls: ModelControls) -> [String: Any] {
+    controls.fields.merging(["kind": "apply_thread", "threadId": id]) { $1 }
+  }
+  static func modelControls(_ controls: ModelControls) -> [String: Any] {
+    controls.fields.merging(["kind": "model_controls"]) { $1 }
+  }
+  static func deleteThread(_ id: String) -> [String: Any] {
+    ["kind": "delete_thread", "threadId": id]
+  }
+  static func undo(_ id: String) -> [String: Any] { ["kind": "undo_entry", "tx_id": id] }
+  static func revert(_ id: String) -> [String: Any] { ["kind": "revert_to", "target_id": id] }
+  static let newChat: [String: Any] = ["kind": "new_chat"]
+  static let saveCheckpoint: [String: Any] = ["kind": "save_checkpoint"]
+}
+
+/// The decoded blade_state payload. The coordinator owns history; the blade renders it.
+struct BladeState {
+  var chat: [[String: Any]] = []
+  var transactions: [[String: Any]] = []
+  var checkpoints: [[String: Any]] = []
+  var original: [String: Any] = [:]
+  var activeEdits = 0
+  var passive = false
+  var controls = ModelControls()
+
+  init() {}
+  init?(_ d: [String: Any]) {
+    func filled(_ row: [String: Any], _ keys: [String]) -> Bool {
+      keys.allSatisfy { (row[$0] as? String)?.isEmpty == false }
+    }
+    guard let chat = d["chat_items"] as? [[String: Any]],
+      chat.allSatisfy({
+        switch $0["kind"] as? String {
+        case "thread": return filled($0, ["thread_id"]) && $0["turns"] is [[String: Any]]
+        case "edit_receipt": return filled($0, ["tx_id"]) && $0["summary"] is String
+        default: return false
+        }
+      }),
+      let transactions = d["transactions"] as? [[String: Any]],
+      transactions.allSatisfy({ filled($0, ["tx_id", "status"]) && $0["summary"] is String }),
+      let checkpoints = d["checkpoints"] as? [[String: Any]],
+      checkpoints.allSatisfy({ filled($0, ["checkpoint_id"]) && $0["number"] is Int }),
+      let original = d["original"] as? [String: Any],
+      let activeEdits = d["active_edit_count"] as? Int,
+      let controls = ModelControls(d["model_controls"])
+    else { return nil }
+    self.chat = chat
+    self.transactions = transactions
+    self.checkpoints = checkpoints
+    self.original = original
+    self.activeEdits = activeEdits
+    self.controls = controls
+    passive = (d["capabilities"] as? [String: Any])?["passive"] as? Bool ?? false
+  }
+  var historyTitle: String { activeEdits == 0 ? "History" : "History (\(activeEdits))" }
+  /// Active edits and checkpoints, newest first. Original is anchored separately.
+  var timeline: [[String: Any]] {
+    (transactions.filter { $0["status"] as? String == "active" } + checkpoints).sorted {
+      ($0["created_at"] as? String ?? "") > ($1["created_at"] as? String ?? "")
+    }
+  }
+  /// Reply, dismiss and Apply act on a whole thread, so only its last turn carries them.
+  func endsThread(_ index: Int) -> Bool {
+    let id = chat[index]["thread_id"] as? String
+    return !chat[(index + 1)...].contains { $0["thread_id"] as? String == id }
+  }
+}
+func clockTime(_ iso: String?, timeZone: TimeZone = .current) -> String {
+  let parser = ISO8601DateFormatter()
+  parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+  let plain = ISO8601DateFormatter()
+  guard let iso, let date = parser.date(from: iso) ?? plain.date(from: iso) else { return "" }
+  let style = DateFormatter()
+  style.locale = Locale(identifier: "en_US_POSIX")
+  style.timeZone = timeZone
+  style.dateFormat = "h:mm a"
+  return style.string(from: date)
+}
+
+// MARK: - Panels and views
+
+let selectionCyan = NSColor(srgbRed: 0.13, green: 0.83, blue: 0.93, alpha: 1)
+let checkpointGold = NSColor(srgbRed: 0.98, green: 0.80, blue: 0.36, alpha: 1)
+/// secondaryLabelColor nearly vanishes on the HUD material.
+let mutedText = NSColor(srgbRed: 0.74, green: 0.78, blue: 0.84, alpha: 1)
+let receiptGreen = NSColor(srgbRed: 0.36, green: 0.84, blue: 0.53, alpha: 1)
+
 class CanvasPanel: NSPanel {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
+}
+/// Keeps short content at the top of a scroll view.
+class FlippedClipView: NSClipView {
+  override var isFlipped: Bool { true }
 }
 class CanvasView: NSView {
   weak var hud: HUD?
   var hover: [String: Any]?
   var start: CGPoint?
-  var selection: CGRect?
+  var drag: CGRect?
   override var isFlipped: Bool { true }
-  override var acceptsFirstResponder: Bool { true }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func updateTrackingAreas() {
     for area in trackingAreas { removeTrackingArea(area) }
@@ -231,6 +449,7 @@ class CanvasView: NSView {
         rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect], owner: self))
     super.updateTrackingAreas()
   }
+  override func resetCursorRects() { addCursorRect(bounds, cursor: .crosshair) }
   func hit(_ point: CGPoint) -> [String: Any]? {
     hud?.elements.filter {
       jsonRect($0["frame"]).contains(point) && jsonRect($0["frame"]).width > 0
@@ -240,7 +459,14 @@ class CanvasView: NSView {
         * jsonRect($1["frame"]).height
     }
   }
+  func clear() {
+    hover = nil
+    start = nil
+    drag = nil
+    needsDisplay = true
+  }
   override func mouseMoved(with event: NSEvent) {
+    guard hud?.pointingActive == true else { return }
     hover = hit(convert(event.locationInWindow, from: nil))
     needsDisplay = true
   }
@@ -248,82 +474,143 @@ class CanvasView: NSView {
     start = convert(event.locationInWindow, from: nil)
   }
   override func mouseDragged(with event: NSEvent) {
-    guard hud?.mode == "marquee", let start else { return }
+    guard let start else { return }
     let p = convert(event.locationInWindow, from: nil)
-    selection = CGRect(
+    let r = CGRect(
       x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x),
       height: abs(p.y - start.y))
+    if drag != nil || max(r.width, r.height) >= Blade.dragThreshold {
+      hover = nil
+      drag = r.intersection(bounds)
+    }
     needsDisplay = true
   }
   override func mouseUp(with event: NSEvent) {
-    let p = convert(event.locationInWindow, from: nil)
-    let element = hit(p) ?? [:]
-    let r = selection ?? jsonRect(element["frame"])
-    hud?.annotation(point: p, selection: r, element: element)
-    start = nil
-    selection = nil
-    needsDisplay = true
+    let point = convert(event.locationInWindow, from: nil)
+    let region = drag
+    clear()
+    if let region, !region.isNull {
+      hud?.select(Selection(element: [:], rect: region, isRegion: true))
+    } else if let element = hit(point) {
+      hud?.select(
+        Selection(element: element, rect: jsonRect(element["frame"]), isRegion: false))
+    }
   }
   override func draw(_ dirtyRect: NSRect) {
-    guard hud?.mode != "interact" else { return }
-    NSColor.systemMint.setStroke()
-    if let selection {
-      let path = NSBezierPath(rect: selection)
+    func outline(_ frame: CGRect, filled: Bool) {
+      let path = NSBezierPath(roundedRect: frame.insetBy(dx: 1, dy: 1), xRadius: 4, yRadius: 4)
       path.lineWidth = 2
+      if filled {
+        selectionCyan.withAlphaComponent(0.10).setFill()
+        path.fill()
+      }
+      selectionCyan.setStroke()
       path.stroke()
     }
+    if let selection = hud?.selection { outline(selection.rect, filled: true) }
+    if let drag { outline(drag, filled: true) }
     if let hover {
       let f = jsonRect(hover["frame"])
-      let path = NSBezierPath(roundedRect: f, xRadius: 4, yRadius: 4)
-      path.lineWidth = 2
-      path.stroke()
-      let label =
-        (hover["component_name"] as? String) ?? (hover["label"] as? String)
-        ?? (hover["role"] as? String) ?? "Element"
-      (label as NSString).draw(
+      outline(f, filled: false)
+      let label = Selection(element: hover, rect: f, isRegion: false).label
+      (" " + label + " " as NSString).draw(
         at: CGPoint(x: max(0, f.minX), y: max(0, f.minY - 20)),
         withAttributes: [
-          .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .medium),
-          .foregroundColor: NSColor.white, .backgroundColor: NSColor.black,
+          .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+          .foregroundColor: NSColor.black, .backgroundColor: selectionCyan,
         ])
     }
+  }
+}
+/// A button that carries what it does, so rows need no tags or lookup tables.
+class ActionButton: NSButton {
+  var perform: (() -> Void)?
+  convenience init(_ title: String, color: NSColor? = nil, _ perform: @escaping () -> Void) {
+    self.init(title: title, target: nil, action: #selector(run))
+    target = self
+    self.perform = perform
+    bezelStyle = .rounded
+    controlSize = .small
+    font = .systemFont(ofSize: 11, weight: .medium)
+    if let color {
+      // A bordered button ignores contentTintColor for its title.
+      attributedTitle = NSAttributedString(
+        string: title, attributes: [.foregroundColor: color, .font: font!])
+    }
+    setContentHuggingPriority(.required, for: .horizontal)
+    setContentCompressionResistancePriority(.required, for: .horizontal)
+  }
+  @objc func run() { perform?() }
+  func labeled(_ text: String) -> ActionButton {
+    toolTip = text
+    setAccessibilityLabel(text)
+    return self
+  }
+  func enabled(_ value: Bool) -> ActionButton {
+    isEnabled = value
+    return self
+  }
+}
+
+/// AppKit reports one line for an editable field; the composer grows with what is typed.
+class ComposerField: NSTextField {
+  static let width = Blade.width - 2 * Blade.inset - 76
+  override var intrinsicContentSize: NSSize {
+    // Reading stringValue moves the field editor's live text into the cell first.
+    _ = stringValue
+    let line = super.intrinsicContentSize
+    let wrapped = cell?.cellSize(
+      forBounds: CGRect(x: 0, y: 0, width: Self.width, height: .greatestFiniteMagnitude))
+    let ceiling = (window?.frame.height ?? Blade.minHeight) * 0.4
+    return NSSize(
+      width: NSView.noIntrinsicMetric, height: min(ceiling, max(line.height, wrapped?.height ?? 0)))
   }
 }
 
 class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var target: [String: Any]
   var elements: [[String: Any]] = []
-  var history: [[String: Any]] = []
-  var threads: [[String: Any]] = []
-  var threadPanel: CanvasPanel?
-  var challenge: NSButton?
+  var state = BladeState()
+  var controls = ModelControls()
+  var selection: Selection?
   var replyThread: String?
-  var mode = "interact"
+  var pendingPrompt: String?
+  var pendingError: String?
+  var working = false
+  var collapsed = false
+  /// The ⊕ toggle; holding Option points for as long as it is down.
+  var pointingLatched = false
+  var pointingActive = false
+
   let overlay = CanvasPanel(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
-  let dock = CanvasPanel(
-    contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
+  // Nonactivating: the target app stays frontmost while the composer takes keystrokes.
+  let blade = CanvasPanel(
+    contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
+    defer: false)
   let viewport = CanvasView()
-  var promptPanel: CanvasPanel?
-  var drawer: CanvasPanel?
-  let status = NSTextField(labelWithString: "Idle")
-  var historyButton: NSButton!
-  var modeButtons: [NSButton] = []
-  var input: NSTextField?
-  var model: NSPopUpButton?
-  var harness: NSPopUpButton?
-  var effort: NSPopUpButton?
-  var selectedModel = "opus"
-  var selectedHarness = "auto"
-  var selectedEffort = "high"
-  var effortChosen = false
-  let modelKeys = ["opus", "sonnet", "neon", "carbon", "astra", "sol"]
-  let harnessKeys = ["auto", "claude", "agy", "codex", "api"]
-  let effortKeys = ["low", "medium", "high", "xhigh", "max"]
-  var pending: [String: Any]?
+  let page = NSView()
+  let tabs = NSSegmentedControl(
+    labels: ["Chat", "History"], trackingMode: .selectOne, target: nil, action: nil)
+  let composer = ComposerField()
+  let status = NSTextField(labelWithString: "Ready")
+  let stream = NSStackView()
+  let scroll = NSScrollView()
+  let footer = NSStackView()
+  let chipRow = NSStackView()
+  let chipLabel = NSTextField(labelWithString: "")
+  var handle: ActionButton!
+  var pill: ActionButton!
+  var pointer: ActionButton!
+  var send: ActionButton!
+  var checkpointButton: ActionButton!
+  var newChat: ActionButton!
+  let originalRow = NSStackView()
+  let composerRow = NSStackView()
+
   var timer: Timer?
-  var monitor: Any?
+  var monitors: [Any] = []
   var closed = false
   var content: CGRect = .zero
   var lastBounds: CGRect = .zero
@@ -333,75 +620,455 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     self.target = target
     super.init()
   }
-  func panel(_ panel: NSPanel, glass: Bool) {
+  var showsHistory: Bool { tabs.selectedSegment == 1 }
+  var editable: Bool { !state.passive && !working }
+
+  // MARK: Layout
+
+  func panel(_ panel: NSPanel) {
     panel.isOpaque = false
     panel.backgroundColor = .clear
-    panel.hasShadow = glass
     panel.level = .floating
     panel.hidesOnDeactivate = false
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
     panel.isReleasedWhenClosed = false
-    if glass {
-      let effect = NSVisualEffectView()
-      effect.material = .hudWindow
-      effect.blendingMode = .behindWindow
-      effect.state = .active
-      effect.wantsLayer = true
-      effect.layer?.cornerRadius = 14
-      effect.layer?.masksToBounds = true
-      panel.contentView = effect
-      panel.appearance = NSAppearance(named: .darkAqua)
+  }
+  func row(_ views: [NSView], spacing: CGFloat = 6) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = .horizontal
+    stack.spacing = spacing
+    return stack
+  }
+  func spacer() -> NSView {
+    let view = NSView()
+    view.setContentHuggingPriority(.init(1), for: .horizontal)
+    return view
+  }
+  func buildBlade() {
+    let glass = NSVisualEffectView()
+    glass.material = .hudWindow
+    glass.blendingMode = .behindWindow
+    glass.state = .active
+    glass.wantsLayer = true
+    glass.layer?.cornerRadius = 14
+    glass.layer?.masksToBounds = true
+    blade.appearance = NSAppearance(named: .darkAqua)
+    blade.hasShadow = true
+    blade.contentView = glass
+
+    handle = ActionButton("‹") { [weak self] in self?.toggleCollapsed() }
+      .labeled("Expand Glass (⌘\\)")
+    handle.isBordered = false
+    tabs.selectedSegment = 0
+    tabs.target = self
+    tabs.action = #selector(render)
+    pill = ActionButton(controls.pillTitle) { [weak self] in self?.openModelMenu() }
+      .labeled("Model, effort and route")
+    newChat = ActionButton("+ New Chat") { [weak self] in
+      self?.replyThread = nil
+      self?.pendingPrompt = nil
+      emit(BladeEvent.newChat)
+    }
+    let collapse = ActionButton("›") { [weak self] in self?.toggleCollapsed() }
+      .labeled("Collapse Glass (⌘\\)")
+    let close = ActionButton("×") { [weak self] in self?.closeHUD() }.labeled("Close Glass")
+
+    checkpointButton = ActionButton("+ Save Checkpoint") { emit(BladeEvent.saveCheckpoint) }
+    stream.orientation = .vertical
+    stream.alignment = .leading
+    stream.spacing = 10
+    stream.translatesAutoresizingMaskIntoConstraints = false
+    scroll.contentView = FlippedClipView()
+    scroll.drawsBackground = false
+    scroll.contentView.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = .overlay
+    scroll.documentView = stream
+    scroll.setContentHuggingPriority(.init(1), for: .vertical)
+
+    chipLabel.font = .systemFont(ofSize: 11, weight: .medium)
+    chipLabel.textColor = selectionCyan
+    chipLabel.lineBreakMode = .byTruncatingTail
+    chipLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    chipRow.orientation = .horizontal
+    chipRow.spacing = 4
+    chipRow.addArrangedSubview(chipLabel)
+    chipRow.addArrangedSubview(
+      ActionButton("×") { [weak self] in
+        self?.replyThread = nil
+        self?.select(nil)
+      }.labeled("Clear selection"))
+
+    composer.placeholderString = "Ask a question or describe an edit…"
+    composer.setAccessibilityLabel("Ask a question or describe an edit")
+    composer.delegate = self
+    composer.font = .systemFont(ofSize: 13)
+    composer.cell?.wraps = true
+    composer.cell?.isScrollable = false
+    composer.bezelStyle = .squareBezel
+    composer.usesSingleLineMode = false
+    composer.lineBreakMode = .byWordWrapping
+    composer.maximumNumberOfLines = 0
+    composer.setContentHuggingPriority(.init(1), for: .horizontal)
+    composer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    pointer = ActionButton("⊕") { [weak self] in
+      guard let self else { return }
+      self.pointingLatched.toggle()
+      self.updatePointing()
+    }.labeled("Point at an element or drag a region (hold Option)")
+    pointer.setButtonType(.pushOnPushOff)
+    send = ActionButton("↑") { [weak self] in self?.submit() }.labeled("Send (Return)")
+    composerRow.orientation = .horizontal
+    composerRow.alignment = .bottom
+    composerRow.spacing = 4
+    for view in [pointer!, composer, send!] as [NSView] { composerRow.addArrangedSubview(view) }
+
+    originalRow.orientation = .horizontal
+    status.font = .systemFont(ofSize: 11)
+    status.textColor = mutedText
+    status.lineBreakMode = .byTruncatingTail
+    status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+    let column = NSStackView(views: [
+      row([tabs, spacer(), collapse, close], spacing: 2), row([pill, spacer(), newChat]),
+      checkpointButton, scroll, originalRow, chipRow, composerRow, status,
+    ])
+    column.orientation = .vertical
+    column.alignment = .leading
+    column.spacing = 8
+    for view in [page, column, handle!] as [NSView] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+    }
+    page.addSubview(column)
+    glass.addSubview(page)
+    glass.addSubview(handle)
+    var rules = [
+      page.topAnchor.constraint(equalTo: glass.topAnchor),
+      page.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+      page.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+      // Fixed width: collapsing clips the page instead of squeezing it.
+      page.widthAnchor.constraint(equalToConstant: Blade.width),
+      column.topAnchor.constraint(equalTo: page.topAnchor, constant: Blade.inset),
+      column.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -Blade.inset),
+      column.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: Blade.inset),
+      column.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -Blade.inset),
+      handle.centerXAnchor.constraint(equalTo: glass.centerXAnchor),
+      handle.centerYAnchor.constraint(equalTo: glass.centerYAnchor),
+      stream.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+      stream.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+      stream.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
+    ]
+    for view in column.arrangedSubviews where view !== checkpointButton {
+      rules.append(view.widthAnchor.constraint(equalTo: column.widthAnchor))
+    }
+    NSLayoutConstraint.activate(rules)
+  }
+
+  // MARK: Rendering
+
+  func text(_ value: String, size: CGFloat = 12, color: NSColor = .labelColor) -> NSTextField {
+    let label = NSTextField(wrappingLabelWithString: value)
+    label.font = .systemFont(ofSize: size)
+    label.textColor = color
+    label.isSelectable = false
+    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    return label
+  }
+  /// A full-width block in the stream; a tint turns it into a card.
+  func add(_ views: [NSView], tint: NSColor? = nil) {
+    let block = NSStackView(views: views)
+    block.orientation = .vertical
+    block.alignment = .leading
+    block.spacing = 4
+    if let tint {
+      block.wantsLayer = true
+      block.layer?.cornerRadius = 8
+      block.layer?.backgroundColor = tint.withAlphaComponent(0.14).cgColor
+      block.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+    }
+    stream.addArrangedSubview(block)
+    block.widthAnchor.constraint(equalTo: stream.widthAnchor).isActive = true
+    for view in views {
+      view.trailingAnchor.constraint(
+        lessThanOrEqualTo: block.trailingAnchor, constant: -block.edgeInsets.right
+      ).isActive = true
     }
   }
-  func button(_ title: String, _ action: Selector) -> NSButton {
-    let b = NSButton(title: title, target: self, action: action)
-    b.bezelStyle = .rounded
-    b.controlSize = .small
-    return b
+  @objc func render() {
+    let clip = scroll.contentView
+    let atEnd = clip.bounds.maxY >= stream.frame.height - 1
+    let offset = clip.bounds.origin
+    for view in stream.arrangedSubviews { view.removeFromSuperview() }
+    for view in originalRow.arrangedSubviews { view.removeFromSuperview() }
+    tabs.setLabel(state.historyTitle, forSegment: 1)
+    pill.title = controls.pillTitle
+    newChat.isEnabled = !working
+    checkpointButton.isHidden = !showsHistory
+    checkpointButton.isEnabled = !working
+    originalRow.isHidden = !showsHistory
+    composerRow.isHidden = showsHistory
+    if showsHistory { renderHistory() } else { renderChat() }
+    renderComposer()
+    stream.layoutSubtreeIfNeeded()
+    let bottom = max(0, stream.fittingSize.height - clip.bounds.height)
+    clip.scroll(to: CGPoint(x: 0, y: !showsHistory && atEnd ? bottom : min(offset.y, bottom)))
+    scroll.reflectScrolledClipView(clip)
   }
+  func renderComposer() {
+    let label =
+      replyThread != nil && selection == nil
+      ? "Replying to this thread" : selection.map { "Selection: " + $0.label }
+    chipRow.isHidden = showsHistory || label == nil
+    chipLabel.stringValue = label ?? ""
+    chipLabel.toolTip = label
+    send.isEnabled =
+      !working && !composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+  func renderChat() {
+    for (index, item) in state.chat.enumerated() {
+      if item["kind"] as? String == "edit_receipt" {
+        renderReceipt(item)
+        continue
+      }
+      let turn = (item["turns"] as? [[String: Any]])?.first ?? [:]
+      let id = item["thread_id"] as? String ?? ""
+      add([text(turn["question"] as? String ?? "")], tint: .white)
+      var answer: [NSView] = [text(turn["answer"] as? String ?? "")]
+      let citations = (turn["citations"] as? [String] ?? []).joined(separator: " · ")
+      if !citations.isEmpty { answer.append(text(citations, size: 10, color: mutedText)) }
+      if state.endsThread(index) {
+        var actions: [NSView] = [
+          ActionButton("Reply") { [weak self] in
+            self?.replyThread = id
+            self?.select(nil)
+            self?.focusComposer()
+          }
+        ]
+        if turn["suggested_edit"] is String, !state.passive {
+          actions.append(
+            ActionButton("Apply Edit →", color: selectionCyan) { [weak self] in
+              guard let self else { return }
+              emit(BladeEvent.applyThread(id, controls: self.controls))
+            }.enabled(editable))
+        }
+        actions.append(
+          ActionButton("×") { emit(BladeEvent.deleteThread(id)) }.labeled("Dismiss thread"))
+        answer.append(row(actions))
+      }
+      add(answer)
+    }
+    if let pendingPrompt {
+      add([text(pendingPrompt)], tint: .white)
+      add([
+        text(
+          pendingError ?? "Working…", size: 11,
+          color: pendingError == nil ? mutedText : .systemRed)
+      ])
+    } else if state.chat.isEmpty {
+      add([
+        text(
+          "Ask about this screen, or say what to change. Hold Option to point at something.",
+          color: mutedText)
+      ])
+    }
+  }
+  func renderReceipt(_ item: [String: Any]) {
+    let id = item["tx_id"] as? String ?? ""
+    let summary = item["summary"] as? String ?? ""
+    let asked = item["anchor_label"] as? String ?? ""
+    var views: [NSView] = [text("✎ " + summary, color: receiptGreen)]
+    if !asked.isEmpty, asked != summary {
+      views.insert(text(asked, size: 11, color: mutedText), at: 0)
+    }
+    views.append(
+      item["can_undo"] as? Bool == true
+        ? ActionButton("Undo") { emit(BladeEvent.undo(id)) }.enabled(editable)
+        : text("Undone", size: 11, color: mutedText))
+    add(views, tint: receiptGreen)
+  }
+  func renderHistory() {
+    for item in state.timeline {
+      let time = clockTime(item["created_at"] as? String)
+      if let id = item["checkpoint_id"] as? String {
+        let title = ["★ Checkpoint \(item["number"] ?? "")", item["label"] as? String ?? "", time]
+          .filter { !$0.isEmpty }.joined(separator: " · ")
+        add(
+          [
+            text(title, color: checkpointGold),
+            ActionButton("Revert") { emit(BladeEvent.revert(id)) }.enabled(editable),
+          ], tint: checkpointGold)
+      } else {
+        let id = item["tx_id"] as? String ?? ""
+        add(
+          [
+            text(item["summary"] as? String ?? ""),
+            row([
+              ActionButton("Undo") { emit(BladeEvent.undo(id)) }.enabled(editable),
+              text(time, size: 10, color: mutedText),
+            ]),
+          ], tint: .white)
+      }
+    }
+    if state.timeline.isEmpty {
+      add([text("Edits and checkpoints appear here.", color: mutedText)])
+    }
+    let available = state.original["available"] as? Bool == true
+    let current = state.original["is_current"] as? Bool == true
+    originalRow.addArrangedSubview(text("◎ Original (Before Glass)"))
+    originalRow.addArrangedSubview(spacer())
+    originalRow.addArrangedSubview(
+      ActionButton("Revert") { emit(BladeEvent.revert("original")) }
+        .enabled(editable && available && !current))
+  }
+
+  // MARK: Pointing, focus and prompts
+
+  func select(_ next: Selection?) {
+    selection = next
+    if next != nil {
+      tabs.selectedSegment = 0
+      if collapsed { toggleCollapsed() }
+      // One selection per ⊕ press, then the app is interactive again.
+      pointingLatched = false
+    }
+    updatePointing()
+    render()
+    viewport.needsDisplay = true
+    returnFocus()
+  }
+  func updatePointing() {
+    let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    let mouse = NSEvent.mouseLocation
+    let optionPoints = flags.subtracting(.capsLock) == .option && overlay.frame.contains(mouse)
+    // Never let go mid-drag: releasing Option early still finishes the region.
+    let active = pointingLatched || optionPoints || viewport.start != nil
+    pointer.state = pointingLatched ? .on : .off
+    guard active != pointingActive else { return }
+    pointingActive = active
+    overlay.ignoresMouseEvents = !active
+    if active {
+      emit(["kind": "request_elements"])
+    } else {
+      viewport.clear()
+    }
+  }
+  var isTyping: Bool { blade.isKeyWindow && composer.currentEditor() != nil }
+  func returnFocus() {
+    guard !isTyping else { return }
+    blade.makeFirstResponder(nil)
+    if let pid = target["pid"] as? Int {
+      NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [])
+    }
+  }
+  func focusComposer() {
+    if collapsed { toggleCollapsed() }
+    tabs.selectedSegment = 0
+    render()
+    blade.makeKeyAndOrderFront(nil)
+    blade.makeFirstResponder(composer)
+  }
+  func askWholeScreen() {
+    replyThread = nil
+    selection = nil
+    viewport.needsDisplay = true
+    focusComposer()
+  }
+  func submit() {
+    let prompt = composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !prompt.isEmpty, !working else { return }
+    emit(
+      BladeEvent.interact(
+        prompt, controls: controls, selection: selection, thread: replyThread))
+    composer.stringValue = ""
+    composer.invalidateIntrinsicContentSize()
+    pendingPrompt = prompt
+    pendingError = nil
+    working = true
+    replyThread = nil
+    selection = nil
+    viewport.needsDisplay = true
+    render()
+  }
+  func controlTextDidChange(_ notification: Notification) {
+    composer.invalidateIntrinsicContentSize()
+    renderComposer()
+  }
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+    if selector == #selector(NSResponder.insertNewline(_:)) {
+      if NSEvent.modifierFlags.contains(.shift) {
+        textView.insertNewlineIgnoringFieldEditor(nil)
+      } else {
+        submit()
+      }
+      return true
+    }
+    if selector == #selector(NSResponder.cancelOperation(_:)) {
+      escape()
+      return true
+    }
+    return false
+  }
+  func escape() {
+    if pointingLatched {
+      pointingLatched = false
+      updatePointing()
+    } else if selection != nil || replyThread != nil {
+      replyThread = nil
+      select(nil)
+    } else {
+      blade.makeFirstResponder(nil)
+      returnFocus()
+    }
+  }
+  func openModelMenu() {
+    controls.menu(target: self, action: #selector(chooseModel(_:))).popUp(
+      positioning: nil, at: CGPoint(x: 0, y: pill.bounds.maxY + 4), in: pill)
+  }
+  @objc func chooseModel(_ sender: NSMenuItem) {
+    guard let key = sender.representedObject as? String else { return }
+    controls = controls.choosing(key)
+    // The coordinator validates the pair and answers with the state it accepted.
+    emit(BladeEvent.modelControls(controls))
+    render()
+  }
+  func toggleCollapsed() {
+    collapsed.toggle()
+    page.isHidden = collapsed
+    handle.isHidden = !collapsed
+    dockBlade()
+    if collapsed {
+      blade.makeFirstResponder(nil)
+      returnFocus()
+    }
+  }
+
+  // MARK: Lifecycle and geometry
+
   func applicationDidFinishLaunching(_ notification: Notification) {
-    panel(overlay, glass: false)
-    panel(dock, glass: true)
+    panel(overlay)
+    panel(blade)
+    overlay.hasShadow = false
     overlay.ignoresMouseEvents = true
     overlay.acceptsMouseMovedEvents = true
     overlay.contentView = viewport
     viewport.hud = self
-    let stack = NSStackView()
-    stack.orientation = .horizontal
-    stack.spacing = 5
-    for title in ["Interact", "Annotate", "Marquee"] {
-      let b = button(title, #selector(changeMode(_:)))
-      modeButtons.append(b)
-      stack.addArrangedSubview(b)
-    }
-    modeButtons[0].state = .on
-    stack.addArrangedSubview(button("Ask Screen ⌘K", #selector(askScreen)))
-    historyButton = button("Changes (0)", #selector(toggleHistory))
-    stack.addArrangedSubview(historyButton)
-    stack.addArrangedSubview(button("Threads", #selector(toggleThreads)))
-    status.font = .systemFont(ofSize: 11, weight: .medium)
-    stack.addArrangedSubview(status)
-    stack.addArrangedSubview(button("×", #selector(closeHUD)))
-    dock.contentView?.addSubview(stack)
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    NSLayoutConstraint.activate([
-      stack.leadingAnchor.constraint(equalTo: dock.contentView!.leadingAnchor, constant: 10),
-      stack.trailingAnchor.constraint(equalTo: dock.contentView!.trailingAnchor, constant: -10),
-      stack.centerYAnchor.constraint(equalTo: dock.contentView!.centerYAnchor),
-    ])
+    // Buttons work without taking the keyboard from the app; only the composer needs it.
+    blade.becomesKeyOnlyIfNeeded = true
+    buildBlade()
+    handle.isHidden = true
+    render()
     refreshGeometry(force: true)
     overlay.orderFrontRegardless()
-    dock.orderFrontRegardless()
-    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      if event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "k" {
-        self?.askScreen()
-        return nil
-      }
-      if event.keyCode == 53 {
-        self?.cancelPrompt()
-        return nil
-      }
-      return event
+    blade.orderFrontRegardless()
+    if let local = NSEvent.addLocalMonitorForEvents(
+      matching: .keyDown, handler: { [weak self] in self?.shortcut($0) == true ? nil : $0 })
+    {
+      monitors.append(local)
+    }
+    if let global = NSEvent.addGlobalMonitorForEvents(
+      matching: .keyDown, handler: { [weak self] in self?.targetShortcut($0) })
+    {
+      monitors.append(global)
     }
     // Main-queue descriptor reads avoid blocking readLine and Swift concurrency captures.
     let source = DispatchSource.makeReadSource(fileDescriptor: STDIN_FILENO, queue: .main)
@@ -410,9 +1077,42 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     inputSource = source
     timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
       self?.refreshGeometry(force: false)
+      self?.updatePointing()
     }
-    emit(["kind": "ready", "target": target])
+    emit(["kind": "ready", "protocol": 2, "target": target])
     emit(["kind": "request_elements"])
+  }
+  func shortcut(_ event: NSEvent) -> Bool {
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    if flags == .command, event.charactersIgnoringModifiers == "k" {
+      askWholeScreen()
+      return true
+    }
+    if flags == .command, event.charactersIgnoringModifiers == "\\" {
+      toggleCollapsed()
+      return true
+    }
+    if event.keyCode == 53, !isTyping {
+      escape()
+      return true
+    }
+    return false
+  }
+  /// Shortcuts typed in the target app. A global monitor cannot consume the key, so ⌘K is left
+  /// to the Simulator, which uses it for its own software keyboard.
+  func targetShortcut(_ event: NSEvent) {
+    let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    guard flags == .command,
+      let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+      Int(front) == target["pid"] as? Int
+    else { return }
+    if event.charactersIgnoringModifiers == "\\" {
+      toggleCollapsed()
+    } else if event.charactersIgnoringModifiers == "k",
+      target["owner_name"] as? String != "Simulator"
+    {
+      askWholeScreen()
+    }
   }
   func readCommands() {
     var bytes = [UInt8](repeating: 0, count: 65536)
@@ -438,40 +1138,47 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     case "elements":
       elements = command["items"] as? [[String: Any]] ?? []
       viewport.needsDisplay = true
-    case "status":
-      let labels = ["idle": "Idle", "editing": "Editing…", "saved": "Saved ✓", "error": "Error"]
-      status.stringValue = labels[command["state"] as? String ?? ""] ?? "Error"
-      status.toolTip = command["message"] as? String
-    case "history":
-      history = command["entries"] as? [[String: Any]] ?? []
-      historyButton.title = "Changes (\(history.count))"
-      if drawer != nil {
-        drawer?.close()
-        drawer = nil
-        toggleHistory()
-      }
-    case "threads":
-      threads = command["items"] as? [[String: Any]] ?? []
-      if !threads.contains(where: { $0["thread_id"] as? String == replyThread }) {
+    case "blade_state":
+      guard let next = BladeState(command) else { return }
+      state = next
+      controls = next.controls
+      if !state.chat.contains(where: { $0["thread_id"] as? String == replyThread }) {
         replyThread = nil
       }
-      if threadPanel != nil {
-        threadPanel?.close()
-        threadPanel = nil
-        toggleThreads()
-      }
-    case "model_controls":
-      selectedModel = command["model"] as? String ?? selectedModel
-      selectedHarness = command["harness"] as? String ?? selectedHarness
-      selectedEffort = command["effort"] as? String ?? selectedEffort
-      effortChosen = command["effort_explicit"] as? Bool ?? false
+      render()
+    case "status": showStatus(command["state"] as? String ?? "", command["message"] as? String)
     case "quit": closeHUD()
     default: break
     }
   }
+  func showStatus(_ kind: String, _ message: String?) {
+    let detail = message ?? ""
+    working = kind == "editing"
+    switch kind {
+    case "editing": status.stringValue = detail.isEmpty ? "Working…" : detail
+    case "saved": status.stringValue = detail.isEmpty ? "Saved ✓" : detail + " ✓"
+    case "error":
+      status.stringValue = "Error: " + detail
+      pendingError = detail
+    default: status.stringValue = detail.isEmpty ? "Ready" : detail
+    }
+    status.textColor = kind == "error" ? .systemRed : mutedText
+    status.toolTip = message
+    if kind == "saved" || kind == "idle" {
+      pendingPrompt = nil
+      pendingError = nil
+    }
+    render()
+  }
   func cocoa(_ r: CGRect) -> CGRect {
     let top = NSScreen.screens.first?.frame.maxY ?? 0
     return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
+  }
+  func dockBlade() {
+    // cocoa() is its own inverse, so it also turns visible frames into top-left rects.
+    let screen = hostScreen(lastBounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
+    blade.setFrame(
+      cocoa(bladeFrame(target: lastBounds, screen: screen, collapsed: collapsed)), display: true)
   }
   func refreshGeometry(force: Bool) {
     guard
@@ -495,281 +1202,18 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       lastBounds = bounds
       overlay.setFrame(cocoa(content), display: true)
       viewport.frame = CGRect(origin: .zero, size: content.size)
-      dock.setFrame(
-        cocoa(CGRect(x: bounds.midX - 310, y: bounds.maxY + 8, width: 620, height: 44)),
-        display: true)
-      positionAuxiliary()
+      dockBlade()
       emit(["kind": "request_elements"])
     }
   }
-  func positionAuxiliary() {
-    let f = dock.frame
-    if let promptPanel {
-      promptPanel.setFrameOrigin(CGPoint(x: f.midX - promptPanel.frame.width / 2, y: f.maxY + 8))
-    }
-    drawer?.setFrameOrigin(CGPoint(x: overlay.frame.maxX + 8, y: max(0, overlay.frame.maxY - 320)))
-  }
-  @objc func changeMode(_ sender: NSButton) {
-    mode = sender.title.lowercased()
-    overlay.ignoresMouseEvents = mode == "interact"
-    for b in modeButtons { b.state = b === sender ? .on : .off }
-    viewport.hover = nil
-    viewport.selection = nil
-    viewport.needsDisplay = true
-    cancelPrompt()
-    // Giving focus back is essential: clicking the dock must not consume typing.
-    if mode == "interact", let pid = target["pid"] as? Int {
-      NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [])
-    }
-    emit(["kind": "request_elements"])
-  }
-  func annotation(point: CGPoint, selection: CGRect, element: [String: Any]) {
-    pending = [
-      "kind": "annotation", "capture_mode": mode == "marquee" ? "marquee" : "click",
-      "point": ["x": point.x, "y": point.y], "rect": rectJSON(selection), "element": element,
-    ]
-    openPrompt(page: false)
-  }
-  @objc func askScreen() {
-    pending = nil
-    openPrompt(page: true)
-  }
-  func openPrompt(page: Bool) {
-    promptPanel?.close()
-    let p = CanvasPanel(
-      contentRect: CGRect(x: 0, y: 0, width: 620, height: 140), styleMask: [.borderless],
-      backing: .buffered, defer: false)
-    panel(p, glass: true)
-    promptPanel = p
-    let field = NSTextField(frame: CGRect(x: 14, y: 90, width: 592, height: 30))
-    field.placeholderString =
-      page ? "What should change on this screen?" : "Describe this precise change…"
-    field.delegate = self
-    field.target = self
-    field.action = #selector(submitPrompt)
-    p.contentView?.addSubview(field)
-    input = field
-    func control(_ title: String, _ labels: [String], _ keys: [String], _ value: String, _ x: CGFloat) -> NSPopUpButton {
-      let label = NSTextField(labelWithString: title)
-      label.frame = CGRect(x: x, y: 68, width: 180, height: 16)
-      p.contentView?.addSubview(label)
-      let picker = NSPopUpButton(frame: CGRect(x: x, y: 38, width: 185, height: 26))
-      picker.addItems(withTitles: labels)
-      picker.selectItem(at: keys.firstIndex(of: value) ?? 0)
-      picker.setAccessibilityLabel(title)
-      p.contentView?.addSubview(picker)
-      return picker
-    }
-    harness = control("Harness", ["Auto", "Claude", "Agy", "Codex", "API"], harnessKeys, selectedHarness, 14)
-    model = control("Model", ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"], modelKeys, selectedModel, 214)
-    effort = control("Effort", ["Low", "Med", "High", "XHigh", "Max"], effortKeys, selectedEffort, 414)
-    model?.target = self
-    model?.action = #selector(modelChanged)
-    effort?.target = self
-    effort?.action = #selector(effortChanged)
-    let ask = NSButton(checkboxWithTitle: "Challenge / Ask", target: nil, action: nil)
-    ask.frame = CGRect(x: 14, y: 10, width: 135, height: 26)
-    ask.state = replyThread == nil ? .off : .on
-    p.contentView?.addSubview(ask)
-    challenge = ask
-    let submit = button("Send ↵", #selector(submitPrompt))
-    submit.frame = CGRect(x: 514, y: 10, width: 90, height: 26)
-    p.contentView?.addSubview(submit)
-    positionAuxiliary()
-    p.makeKeyAndOrderFront(nil)
-    NSApp.activate(ignoringOtherApps: true)
-    p.makeFirstResponder(field)
-  }
-  @objc func modelChanged() {
-    if !effortChosen {
-      effort?.selectItem(at: model?.indexOfSelectedItem == 1 ? 1 : 2)
-    }
-  }
-  @objc func effortChanged() { effortChosen = true }
-  @objc func submitPrompt() {
-    let text = input?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    guard !text.isEmpty else { return }
-    selectedModel = modelKeys[model?.indexOfSelectedItem ?? 0]
-    selectedHarness = harnessKeys[harness?.indexOfSelectedItem ?? 0]
-    selectedEffort = effortKeys[effort?.indexOfSelectedItem ?? 2]
-    var event = pending ?? ["kind": "page_prompt"]
-    event["model"] = selectedModel
-    event["harness"] = selectedHarness
-    event["effort"] = selectedEffort
-    if challenge?.state == .on {
-      event["kind"] = "ask"
-      event["prompt"] = text
-      event["threadId"] = replyThread
-    } else if pending != nil {
-      event["note"] = text
-    } else {
-      event["prompt"] = text
-    }
-    emit(event)
-    replyThread = nil
-    cancelPrompt()
-  }
-  func cancelPrompt() {
-    let wasOpen = promptPanel != nil
-    promptPanel?.close()
-    promptPanel = nil
-    input = nil
-    model = nil
-    harness = nil
-    effort = nil
-    pending = nil
-    if wasOpen && mode == "interact", let pid = target["pid"] as? Int {
-      NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [])
-    }
-  }
-  @objc func toggleHistory() {
-    if let drawer {
-      drawer.close()
-      self.drawer = nil
-      return
-    }
-    let p = CanvasPanel(
-      contentRect: CGRect(x: 0, y: 0, width: 300, height: 390), styleMask: [.borderless],
-      backing: .buffered, defer: false)
-    panel(p, glass: true)
-    drawer = p
-    for (index, action) in [GlassLifecycle.revertAll, .startOver, .lockBaseline].enumerated() {
-      let control = button(action.title, #selector(sessionAction(_:)))
-      control.identifier = NSUserInterfaceItemIdentifier(action.rawValue)
-      control.frame = CGRect(x: 8, y: 360 - index * 24, width: 284, height: 24)
-      p.contentView?.addSubview(control)
-    }
-    let scroll = NSScrollView(frame: CGRect(x: 8, y: 8, width: 284, height: 304))
-    scroll.hasVerticalScroller = true
-    scroll.drawsBackground = false
-    let body = NSView(
-      frame: CGRect(x: 0, y: 0, width: 266, height: max(304, CGFloat(history.count) * 58)))
-    for (index, entry) in history.enumerated() {
-      let y = body.frame.height - CGFloat(index + 1) * 58
-      let title = NSTextField(wrappingLabelWithString: entry["summary"] as? String ?? "Change")
-      title.frame = CGRect(x: 6, y: y + 18, width: 218, height: 38)
-      title.font = .systemFont(ofSize: 12)
-      title.toolTip =
-        ((entry["files"] as? [String]) ?? []).joined(separator: "\n") + "\n"
-        + (entry["timestamp"] as? String ?? "")
-      body.addSubview(title)
-      let undo = button("×", #selector(undoEntry(_:)))
-      undo.identifier = NSUserInterfaceItemIdentifier(entry["tx_id"] as? String ?? "")
-      undo.frame = CGRect(x: 232, y: y + 20, width: 28, height: 28)
-      body.addSubview(undo)
-    }
-    if history.isEmpty {
-      let empty = NSTextField(labelWithString: "No changes yet")
-      empty.frame = CGRect(x: 12, y: 264, width: 220, height: 24)
-      body.addSubview(empty)
-    }
-    scroll.documentView = body
-    p.contentView?.addSubview(scroll)
-    positionAuxiliary()
-    p.orderFrontRegardless()
-  }
-  @objc func toggleThreads() {
-    if let threadPanel {
-      threadPanel.close()
-      self.threadPanel = nil
-      return
-    }
-    let p = CanvasPanel(
-      contentRect: CGRect(x: dock.frame.minX, y: dock.frame.maxY + 8, width: 400, height: 440),
-      styleMask: [.borderless], backing: .buffered, defer: false)
-    panel(p, glass: true)
-    threadPanel = p
-    let scroll = NSScrollView(frame: CGRect(x: 8, y: 8, width: 384, height: 424))
-    scroll.hasVerticalScroller = true
-    let stack = NSStackView()
-    stack.orientation = .vertical
-    stack.alignment = .leading
-    stack.spacing = 12
-    let clear = button("Clear Threads", #selector(sessionAction(_:)))
-    clear.identifier = NSUserInterfaceItemIdentifier(GlassLifecycle.clearThreads.rawValue)
-    stack.addArrangedSubview(clear)
-    for thread in threads {
-      for turn in thread["turns"] as? [[String: Any]] ?? [] {
-        let text =
-          (turn["question"] as? String ?? "") + "\n" + (turn["answer"] as? String ?? "")
-          + "\n" + ((turn["citations"] as? [String]) ?? []).joined(separator: " · ")
-        let label = NSTextField(wrappingLabelWithString: text)
-        label.widthAnchor.constraint(equalToConstant: 350).isActive = true
-        stack.addArrangedSubview(label)
-      }
-      let reply = button("Reply", #selector(replyToThread(_:)))
-      reply.identifier = NSUserInterfaceItemIdentifier(thread["thread_id"] as? String ?? "")
-      stack.addArrangedSubview(reply)
-      let apply = button("Apply as Edit", #selector(applyThread(_:)))
-      apply.identifier = reply.identifier
-      stack.addArrangedSubview(apply)
-      let dismiss = button("×", #selector(dismissThread(_:)))
-      dismiss.toolTip = "Dismiss thread"
-      dismiss.setAccessibilityLabel("Dismiss thread")
-      dismiss.identifier = reply.identifier
-      stack.addArrangedSubview(dismiss)
-    }
-    if threads.isEmpty {
-      stack.addArrangedSubview(NSTextField(labelWithString: "No discussions yet"))
-    }
-    stack.frame = CGRect(x: 0, y: 0, width: 364, height: max(424, stack.fittingSize.height))
-    scroll.documentView = stack
-    p.contentView?.addSubview(scroll)
-    p.orderFrontRegardless()
-  }
-  @objc func replyToThread(_ sender: NSButton) {
-    replyThread = sender.identifier?.rawValue
-    pending = nil
-    openPrompt(page: true)
-  }
-  @objc func applyThread(_ sender: NSButton) {
-    emit(["kind": "apply_thread", "threadId": sender.identifier?.rawValue ?? "",
-      "model": selectedModel, "harness": selectedHarness, "effort": selectedEffort])
-  }
-  @objc func sessionAction(_ sender: NSButton) {
-    guard let action = GlassLifecycle(rawValue: sender.identifier?.rawValue ?? "") else { return }
-    emit(action.event())
-  }
-  @objc func dismissThread(_ sender: NSButton) {
-    guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
-    emit(GlassLifecycle.deleteThread.event(threadID: id))
-  }
-  @objc func undoEntry(_ sender: NSButton) {
-    guard let id = sender.identifier?.rawValue, !id.isEmpty else { return }
-    emit(["kind": "undo_entry", "tx_id": id])
-  }
-  @objc func closeHUD() {
+  func closeHUD() {
     guard !closed else { return }
     closed = true
-    threadPanel?.close()
     timer?.invalidate()
     inputSource?.cancel()
-    if let monitor { NSEvent.removeMonitor(monitor) }
+    for monitor in monitors { NSEvent.removeMonitor(monitor) }
     emit(["kind": "closed"])
     NSApp.terminate(nil)
-  }
-}
-
-enum GlassLifecycle: String, CaseIterable {
-  case deleteThread = "delete_thread"
-  case clearThreads = "clear_threads"
-  case revertAll = "revert_all"
-  case startOver = "start_over"
-  case lockBaseline = "lock_baseline"
-
-  var title: String {
-    switch self {
-    case .deleteThread: return "Dismiss thread"
-    case .clearThreads: return "Clear Threads"
-    case .revertAll: return "Revert All"
-    case .startOver: return "Revert & Start Over"
-    case .lockBaseline: return "Lock Baseline"
-    }
-  }
-  func event(threadID: String? = nil) -> [String: Any] {
-    var result: [String: Any] = ["kind": rawValue]
-    if let threadID { result["threadId"] = threadID }
-    return result
   }
 }
 
@@ -791,42 +1235,159 @@ func selfTest() throws {
     box(
       CGRect(x: -10, y: -10, width: 200, height: 200), CGRect(x: 0, y: 0, width: 100, height: 100))
       == [0, 0, 1000, 1000], "box clamp")
+  let state: [String: Any] = [
+    "type": "blade_state", "active_edit_count": 1,
+    "chat_items": [
+      ["kind": "thread", "thread_id": "t1", "turn_index": 0, "turns": [["question": "Why?", "answer": "A"]]],
+      ["kind": "edit_receipt", "tx_id": "tx-1", "summary": "Tightened gap", "can_undo": true],
+      [
+        "kind": "thread", "thread_id": "t1", "turn_index": 1,
+        "turns": [["question": "And?", "answer": "B", "suggested_edit": "Use 8pt"]],
+      ],
+    ],
+    "transactions": [
+      ["tx_id": "tx-1", "summary": "Tightened gap", "status": "active", "created_at": "2026-12-20T10:00:00+00:00"],
+      ["tx_id": "tx-0", "summary": "Old", "status": "undone", "created_at": "2026-12-20T09:00:00+00:00"],
+    ],
+    "checkpoints": [
+      ["checkpoint_id": "cp-1", "number": 1, "label": "Good", "created_at": "2026-12-20T11:00:00+00:00"]
+    ],
+    "original": ["available": true, "is_current": false],
+    "capabilities": ["passive": false],
+    "model_controls": ["model": "sonnet", "harness": "auto", "effort": "medium", "effort_explicit": false],
+  ]
   let commands: [[String: Any]] = [
-    ["type": "model_controls", "model": "astra", "harness": "codex", "effort": "xhigh"],
     ["type": "elements", "items": [["frame": rectJSON(viewport)]]],
-    ["type": "status", "state": "editing"],
-    ["type": "history", "entries": [["tx_id": "tx-1", "summary": "Changed spacing"]]],
-    ["type": "quit"],
+    ["type": "status", "state": "editing"], state, ["type": "quit"],
   ]
   for command in commands {
     let encoded = try JSONSerialization.data(withJSONObject: command)
     let decoded = try decode(String(data: encoded, encoding: .utf8)!)
     try check(decoded["type"] as? String == command["type"] as? String, "command decoding")
   }
+  let wire = try decode(String(data: try JSONSerialization.data(withJSONObject: state), encoding: .utf8)!)
+  guard let blade = BladeState(wire) else {
+    throw NSError(domain: "self-test", code: 1, userInfo: [NSLocalizedDescriptionKey: "blade state"])
+  }
+  try check(blade.historyTitle == "History (1)", "active edit count")
+  try check(BladeState().historyTitle == "History", "empty history title")
+  try check(
+    blade.timeline.map { ($0["checkpoint_id"] ?? $0["tx_id"]) as? String } == ["cp-1", "tx-1"],
+    "timeline is newest first without undone edits")
+  try check(
+    blade.chat.indices.map { blade.endsThread($0) } == [false, true, true],
+    "thread actions sit on the last turn")
+  try check(!blade.passive && blade.original["available"] as? Bool == true, "blade capabilities")
+  try check(
+    clockTime("2026-12-20T15:42:07.123456+00:00", timeZone: TimeZone(identifier: "UTC")!) == "3:42 PM"
+      && clockTime(nil) == "", "checkpoint time")
+  func without(_ key: String, _ value: Any? = nil) throws -> String {
+    var copy = state
+    copy[key] = value
+    return String(data: try JSONSerialization.data(withJSONObject: copy), encoding: .utf8)!
+  }
   for bad in [
     "{\"type\":\"elements\"}", "{\"type\":\"status\",\"state\":\"unknown\"}",
-    "{\"type\":\"history\",\"entries\":[{}]}",
+    "{\"type\":\"unknown\"}", "{\"type\":\"history\",\"entries\":[]}",
+    "{\"type\":\"threads\",\"items\":[]}", "{\"type\":\"blade_state\"}",
+    try without("model_controls"), try without("original"),
+    try without("model_controls", ["model": "gpt-2", "harness": "auto", "effort": "high"]),
+    try without("chat_items", [["kind": "thread", "turns": [[String: Any]]()]]),
+    try without("checkpoints", [["checkpoint_id": "cp-1"]]),
   ] {
     var rejected = false
     do { _ = try decode(bad) } catch { rejected = true }
-    try check(rejected, "malformed payload rejected")
+    try check(rejected, "malformed payload rejected: " + bad)
   }
-  var rejected = false
-  do { _ = try decode("{\"type\":\"unknown\"}") } catch { rejected = true }
-  try check(rejected, "invalid command rejected")
-  for action in GlassLifecycle.allCases {
-    let event = action.event(threadID: action == .deleteThread ? "thread-1" : nil)
-    let encoded = try JSONSerialization.data(withJSONObject: event)
-    let decoded = try JSONSerialization.jsonObject(with: encoded) as! [String: Any]
-    try check(decoded["kind"] as? String == action.rawValue, "lifecycle event kind")
-    try check((decoded["threadId"] as? String == "thread-1") == (action == .deleteThread), "thread identity")
-  }
-  let event: [String: Any] = [
-    "kind": "annotation", "note": "line\nquote\"", "rect": rectJSON(viewport),
+
+  // Docking: a 393pt iPhone frame on a 1512x944 visible display under a 38pt menu bar.
+  let display = CGRect(x: 0, y: 38, width: 1512, height: 944)
+  let phone = CGRect(x: 500, y: 60, width: 393, height: 852)
+  try check(
+    bladeFrame(target: phone, screen: display, collapsed: false)
+      == CGRect(x: 901, y: 60, width: 320, height: 852), "right dock clears the bezel by 8")
+  let fits = phone.offsetBy(dx: 1512 - 328 - phone.maxX, dy: 0)
+  try check(
+    bladeFrame(target: fits, screen: display, collapsed: false).maxX == display.maxX,
+    "right dock may touch the screen edge")
+  let edge = fits.offsetBy(dx: 1, dy: 0)
+  let flipped = bladeFrame(target: edge, screen: display, collapsed: false)
+  try check(
+    flipped.minX == edge.minX - 328 && flipped.maxX == edge.minX - 8 && !flipped.intersects(edge),
+    "left dock when the right overflows")
+  let wide = CGRect(x: 100, y: 60, width: 1400, height: 900)
+  try check(
+    bladeFrame(target: wide, screen: display, collapsed: false).minX == display.minX,
+    "left dock stays on screen")
+  let short = CGRect(x: 500, y: 700, width: 393, height: 200)
+  let raised = bladeFrame(target: short, screen: display, collapsed: false)
+  try check(raised.height == 460 && raised.maxY == display.maxY, "minimum height stays visible")
+  let tall = CGRect(x: 500, y: 0, width: 393, height: 1400)
+  try check(
+    bladeFrame(target: tall, screen: display, collapsed: false).height == display.height
+      && bladeFrame(target: tall, screen: display, collapsed: false).minY == display.minY,
+    "height clamps to the visible screen")
+  let rightHandle = bladeFrame(target: phone, screen: display, collapsed: true)
+  let leftHandle = bladeFrame(target: edge, screen: display, collapsed: true)
+  try check(
+    rightHandle.minX == phone.maxX + 8 && rightHandle.width == 24
+      && leftHandle.maxX == edge.minX - 8, "collapsed handle keeps its side")
+  let second = CGRect(x: 1512, y: 0, width: 1920, height: 1080)
+  try check(
+    hostScreen(phone.offsetBy(dx: 1100, dy: 0), [display, second]) == second
+      && hostScreen(phone, [display, second]) == display, "target screen")
+
+  // One pill holds all three controls.
+  var controls = blade.controls
+  try check(controls.pillTitle == "Sonnet 5.5 ⌄", "pill names the model")
+  try check(controls.fields["effort"] is NSNull, "default effort stays with the model")
+  controls = controls.choosing("model:opus").choosing("route:claude")
+  try check(controls.fields["effort"] is NSNull && controls.pillTitle == "Opus 5.5 ⌄", "model choice")
+  controls = controls.choosing("effort:max")
+  let menu = controls.menu(target: nil, action: nil)
+  try check(
+    menu.items.prefix(6).map(\.title) == ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"]
+      && menu.items.suffix(2).map(\.title) == ["Effort", "Route"], "pill menu")
+  func ticked(_ menu: NSMenu?) -> [String] { menu?.items.filter { $0.state == .on }.map(\.title) ?? [] }
+  try check(
+    ticked(menu) == ["Opus 5.5"] && ticked(menu.items[7].submenu) == ["Max"]
+      && ticked(menu.items[8].submenu) == ["Claude"], "nested effort and route")
+
+  let element = Selection(
+    element: ["id": "0.1", "role": "AXButton", "label": "Pay \"now\""], rect: viewport, isRegion: false)
+  let region = Selection(
+    element: [:], rect: CGRect(x: 1, y: 2, width: 30, height: 40), isRegion: true)
+  let events: [(String, [String: Any], [String: String])] = [
+    (
+      "interact",
+      BladeEvent.interact("line\nquote\"", controls: controls, selection: element, thread: nil),
+      ["prompt": "line\nquote\"", "capture_mode": "click", "selectionLabel": "Pay \"now\"", "effort": "max"]
+    ),
+    (
+      "interact", BladeEvent.interact("Why?", controls: controls, selection: region, thread: "t1"),
+      ["capture_mode": "marquee", "selectionLabel": "Region 30×40", "threadId": "t1"]
+    ),
+    ("apply_thread", BladeEvent.applyThread("t1", controls: controls), ["threadId": "t1", "model": "opus"]),
+    ("model_controls", BladeEvent.modelControls(controls), ["harness": "claude", "effort": "max"]),
+    ("delete_thread", BladeEvent.deleteThread("t1"), ["threadId": "t1"]),
+    ("undo_entry", BladeEvent.undo("tx-1"), ["tx_id": "tx-1"]),
+    ("revert_to", BladeEvent.revert("original"), ["target_id": "original"]),
+    ("revert_to", BladeEvent.revert("cp-1"), ["target_id": "cp-1"]),
+    ("new_chat", BladeEvent.newChat, [:]),
+    ("save_checkpoint", BladeEvent.saveCheckpoint, [:]),
   ]
-  let data = try JSONSerialization.data(withJSONObject: event)
-  let decoded = try JSONSerialization.jsonObject(with: data) as! [String: Any]
-  try check(decoded["note"] as? String == "line\nquote\"", "event encoding")
+  for (kind, event, expected) in events {
+    let decoded =
+      try JSONSerialization.jsonObject(with: JSONSerialization.data(withJSONObject: event))
+      as! [String: Any]
+    try check(decoded["kind"] as? String == kind, "event kind " + kind)
+    for (key, value) in expected {
+      try check(decoded[key] as? String == value, kind + " carries " + key)
+    }
+  }
+  let screenWide = BladeEvent.interact("Hi", controls: controls, selection: nil, thread: nil)
+  try check(
+    screenWide["capture_mode"] == nil && screenWide["threadId"] == nil, "whole-screen prompt")
   emit(["ok": true])
 }
 do {
