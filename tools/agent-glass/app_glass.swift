@@ -46,7 +46,10 @@ func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
     let type = object["type"] as? String,
-    ["elements", "status", "blade_state", "progress", "quit"].contains(type)
+    [
+      "elements", "status", "blade_state", "progress", "tracking", "retarget", "host_selection",
+      "quit",
+    ].contains(type)
   else {
     throw NSError(
       domain: "canvas-glass", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HUD command"])
@@ -65,6 +68,31 @@ func decode(_ line: String) throws -> [String: Any] {
         frame["width"]!.doubleValue >= 0, frame["height"]!.doubleValue >= 0
       else { throw invalid() }
     }
+  case "tracking":
+    guard let paused = object["paused"] as? NSNumber,
+      CFGetTypeID(paused) == CFBooleanGetTypeID()
+    else { throw invalid() }
+  case "retarget":
+    guard let target = object["target"] as? [String: Any],
+      ["window_id", "pid"].allSatisfy({ key in
+        guard let number = target[key] as? NSNumber else { return false }
+        return CFGetTypeID(number) != CFBooleanGetTypeID() && target[key] is Int
+      }), target["owner_name"] is String, target["title"] is String,
+      let bounds = target["bounds"] as? [String: NSNumber],
+      ["x", "y", "width", "height"].allSatisfy({ key in
+        guard let number = bounds[key] else { return false }
+        return CFGetTypeID(number) != CFBooleanGetTypeID()
+          && number.doubleValue.isFinite && number.doubleValue >= 0
+      })
+    else { throw invalid() }
+  case "host_selection":
+    for (key, valid) in [
+      ("label", object["label"] is String),
+      ("locator", object["locator"] is [String: Any]),
+    ] {
+      guard object[key] == nil || object[key] is NSNull || valid else { throw invalid() }
+    }
+    guard object["target_hint"] == nil || object["target_hint"] is String else { throw invalid() }
   case "status":
     guard let state = object["state"] as? String,
       ["idle", "editing", "saved", "error"].contains(state)
@@ -82,7 +110,7 @@ func argument(_ key: String) -> String? {
   guard let index = arguments.firstIndex(of: key), index + 1 < arguments.count else { return nil }
   return arguments[index + 1]
 }
-func windows() -> [[String: Any]] {
+func windows(matchingArguments: Bool = true) -> [[String: Any]] {
   let rows =
     CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]] ?? []
@@ -96,14 +124,14 @@ func windows() -> [[String: Any]] {
     let title = row[kCGWindowName as String] as? String ?? ""
     let pid = row[kCGWindowOwnerPID as String] as? Int ?? 0
     let id = row[kCGWindowNumber as String] as? Int ?? 0
-    if let filter = argument("--app"),
+    if matchingArguments, let filter = argument("--app"),
       !owner.localizedCaseInsensitiveContains(filter)
         && !title.localizedCaseInsensitiveContains(filter)
     {
       return nil
     }
-    if let filter = argument("--pid"), Int(filter) != pid { return nil }
-    if let filter = argument("--window-id"), Int(filter) != id { return nil }
+    if matchingArguments, let filter = argument("--pid"), Int(filter) != pid { return nil }
+    if matchingArguments, let filter = argument("--window-id"), Int(filter) != id { return nil }
     return [
       "window_id": id, "pid": pid, "owner_name": owner, "title": title, "bounds": rectJSON(bounds),
     ]
@@ -351,10 +379,15 @@ struct Selection {
 /// Every event the blade writes to the coordinator.
 enum BladeEvent {
   static func interact(
-    _ prompt: String, controls: ModelControls, selection: Selection?, thread: String?
+    _ prompt: String, controls: ModelControls, selection: Selection?, thread: String?,
+    hostLocator: [String: Any]? = nil, hostLabel: String? = nil
   ) -> [String: Any] {
     var event = controls.fields
     event.merge(selection?.fields ?? [:]) { $1 }
+    if selection == nil, let hostLocator {
+      event["host_selection"] = hostLocator
+      event["selectionLabel"] = hostLabel ?? ""
+    }
     event["kind"] = "interact"
     event["prompt"] = prompt
     if let thread { event["threadId"] = thread }
@@ -371,6 +404,13 @@ enum BladeEvent {
   }
   static func undo(_ id: String) -> [String: Any] { ["kind": "undo_entry", "tx_id": id] }
   static func revert(_ id: String) -> [String: Any] { ["kind": "revert_to", "target_id": id] }
+  static func navigateCitation(_ citation: String) -> [String: Any] {
+    ["kind": "navigate_citation", "citation": citation]
+  }
+  static func exportCopy(_ path: String, sourceId: String = "current") -> [String: Any] {
+    ["kind": "export_copy", "path": path, "source_id": sourceId]
+  }
+  static let clearHostSelection: [String: Any] = ["kind": "clear_host_selection"]
   static let newChat: [String: Any] = ["kind": "new_chat"]
   static let saveCheckpoint: [String: Any] = ["kind": "save_checkpoint"]
 }
@@ -384,6 +424,8 @@ struct BladeState {
   var activeEdits = 0
   var passive = false
   var controls = ModelControls()
+  var targetHint: String?
+  var quickStart = Blade.quickStart
 
   init() {}
   init?(_ d: [String: Any]) {
@@ -406,6 +448,16 @@ struct BladeState {
       let activeEdits = d["active_edit_count"] as? Int,
       let controls = ModelControls(d["model_controls"])
     else { return nil }
+    if let hint = d["target_hint"] {
+      guard let hint = hint as? String else { return nil }
+      targetHint = hint
+    }
+    if let guide = d["quick_start"] {
+      guard let pairs = guide as? [[String]], pairs.allSatisfy({ $0.count == 2 }) else {
+        return nil
+      }
+      quickStart = pairs.map { ($0[0], $0[1]) }
+    }
     self.chat = chat
     self.transactions = transactions
     self.checkpoints = checkpoints
@@ -834,6 +886,14 @@ final class BossBattleView: NSView {
 
 class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var target: [String: Any]
+  var trackingPaused = false
+  var hostSelectionLabel: String?
+  var hostSelectionLocator: [String: Any]?
+  var customTargetHint: String?
+  var emitEvent: ([String: Any]) -> Void = emit
+  // Initial selectors discover the host; subsequent snapshots track the current target ID.
+  var windowSnapshot: () -> [[String: Any]] = { windows(matchingArguments: false) }
+  var inspectTarget: ([String: Any]) -> [String: Any] = hierarchy
   var elements: [[String: Any]] = []
   var state = BladeState()
   var controls = ModelControls()
@@ -876,6 +936,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var pointer: ActionButton!
   var send: ActionButton!
   var checkpointButton: ActionButton!
+  var exportButton: ActionButton!
   var newChat: ActionButton!
   let originalRow = NSStackView()
   let composerRow = NSStackView()
@@ -981,6 +1042,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
     checkpointButton = ActionButton("+ Save") { emit(BladeEvent.saveCheckpoint) }
       .labeled("Save Checkpoint")
+    exportButton = ActionButton("Export…") { [weak self] in self?.exportCopy() }
+      .labeled("Export Copy…")
     stream.orientation = .vertical
     stream.alignment = .leading
     stream.spacing = 10
@@ -1001,8 +1064,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     chipRow.spacing = 4
     chipRow.addArrangedSubview(chipLabel)
     chipClear = ActionButton("×") { [weak self] in
-      self?.replyThread = nil
-      self?.select(nil)
+      self?.clearTarget()
     }.labeled("Clear selection")
     chipClear.isBordered = false
     chipRow.addArrangedSubview(chipClear)
@@ -1054,7 +1116,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     lockup.setCustomSpacing(10, after: pill)
     lockup.setCustomSpacing(10, after: collapse)
     masthead.addSubview(lockup)
-    let nav = row([tabs, spacer(), pointer, newChat, checkpointButton])
+    let nav = row([tabs, spacer(), pointer, newChat, checkpointButton, exportButton], spacing: 4)
 
     footer.orientation = .vertical
     footer.alignment = .leading
@@ -1170,6 +1232,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     pointer.isHidden = showsHistory
     checkpointButton.isHidden = !showsHistory
     checkpointButton.isEnabled = !working
+    exportButton.isHidden = !showsHistory
+    exportButton.isEnabled = !working
     originalRow.isHidden = !showsHistory
     composerRow.isHidden = showsHistory
     if showsHistory { renderHistory() } else { renderChat() }
@@ -1181,14 +1245,14 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func renderComposer() {
     let label =
-      replyThread != nil && selection == nil
-      ? "Replying to this thread" : selection.map { "Selection: " + $0.label }
+      selection.map { "Selection: " + $0.label }
+      ?? (replyThread != nil ? "Replying to this thread" : hostSelectionLabel)
     chipRow.isHidden = showsHistory
     chipRow.layer?.backgroundColor =
       label == nil ? nil : selectionFill.cgColor
     chipRow.layer?.borderColor = glassBlue.withAlphaComponent(0.48).cgColor
     chipRow.layer?.borderWidth = label == nil ? 0 : 1
-    chipLabel.stringValue = label ?? Blade.targetHint
+    chipLabel.stringValue = label ?? customTargetHint ?? state.targetHint ?? Blade.targetHint
     chipLabel.textColor = label == nil ? mutedText : glassBlue
     chipLabel.toolTip = label
     chipClear.isHidden = label == nil
@@ -1205,8 +1269,27 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       let id = item["thread_id"] as? String ?? ""
       add([text(turn["question"] as? String ?? "")], tint: .white)
       var answer: [NSView] = [text(turn["answer"] as? String ?? "")]
-      let citations = (turn["citations"] as? [String] ?? []).joined(separator: " · ")
-      if !citations.isEmpty { answer.append(text(citations, size: 10, color: mutedText)) }
+      // Wrap pills into rows; long citations truncate visually but retain their exact locator.
+      let available = Blade.width - 2 * Blade.inset - 20
+      var pills: [NSView] = []
+      var used: CGFloat = 0
+      for citation in turn["citations"] as? [String] ?? [] where !citation.isEmpty {
+        let button = ActionButton(citation, color: glassBlue) { [weak self] in
+          self?.emitEvent(BladeEvent.navigateCitation(citation))
+        }.labeled(citation)
+        button.lineBreakMode = .byTruncatingTail
+        let width = min(available, button.fittingSize.width)
+        if !pills.isEmpty && used + 6 + width > available {
+          answer.append(row(pills))
+          pills = []
+          used = 0
+        }
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.widthAnchor.constraint(equalToConstant: width).isActive = true
+        used += (pills.isEmpty ? 0 : 6) + width
+        pills.append(button)
+      }
+      if !pills.isEmpty { answer.append(row(pills)) }
       if state.endsThread(index) {
         var actions: [NSView] = [
           ActionButton("Reply") { [weak self] in
@@ -1304,7 +1387,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func renderQuickStart() {
     let card = add(
-      Blade.quickStart.flatMap { title, detail in
+      state.quickStart.flatMap { title, detail in
         let heading = text(title, color: glassBlue)
         heading.font = .systemFont(ofSize: 12, weight: .semibold)
         return [heading, text(detail, color: mutedText)]
@@ -1416,15 +1499,21 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func askWholeScreen() {
     replyThread = nil
     selection = nil
+    if hostSelectionLabel != nil || hostSelectionLocator != nil {
+      hostSelectionLabel = nil
+      hostSelectionLocator = nil
+      emitEvent(BladeEvent.clearHostSelection)
+    }
     viewport.needsDisplay = true
     focusComposer()
   }
   func submit() {
     let prompt = composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !prompt.isEmpty, !working else { return }
-    emit(
+    emitEvent(
       BladeEvent.interact(
-        prompt, controls: controls, selection: selection, thread: replyThread))
+        prompt, controls: controls, selection: selection, thread: replyThread,
+        hostLocator: hostSelectionLocator, hostLabel: hostSelectionLabel))
     composer.stringValue = ""
     composer.invalidateIntrinsicContentSize()
     pendingPrompt = prompt
@@ -1455,13 +1544,33 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
     return false
   }
+  func clearTarget() {
+    if selection != nil || replyThread != nil {
+      replyThread = nil
+      select(nil)
+    } else if hostSelectionLabel != nil {
+      hostSelectionLabel = nil
+      hostSelectionLocator = nil
+      renderComposer()
+      emitEvent(BladeEvent.clearHostSelection)
+    }
+  }
+  func exportCopy() {
+    guard !working else { return }
+    let panel = NSSavePanel()
+    panel.title = "Export Copy"
+    panel.beginSheetModal(for: blade) { [weak self] response in
+      if response == .OK, let url = panel.url {
+        self?.emitEvent(BladeEvent.exportCopy(url.path))
+      }
+    }
+  }
   func escape() {
     if pointingLatched {
       pointingLatched = false
       updatePointing()
-    } else if selection != nil || replyThread != nil {
-      replyThread = nil
-      select(nil)
+    } else if selection != nil || replyThread != nil || hostSelectionLabel != nil {
+      clearTarget()
     } else {
       blade.makeFirstResponder(nil)
       returnFocus()
@@ -1583,6 +1692,18 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func apply(_ command: [String: Any]) {
     switch command["type"] as? String {
+    case "tracking":
+      trackingPaused = command["paused"] as? Bool ?? false
+    case "retarget":
+      guard let next = command["target"] as? [String: Any] else { return }
+      target = next
+      trackingPaused = false
+      updateGeometry(force: true)
+    case "host_selection":
+      hostSelectionLabel = (command["label"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+      hostSelectionLocator = command["locator"] as? [String: Any]
+      if let hint = command["target_hint"] as? String { customTargetHint = hint }
+      renderComposer()
     case "elements":
       elements = command["items"] as? [[String: Any]] ?? []
       viewport.needsDisplay = true
@@ -1632,8 +1753,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       cocoa(bladeFrame(target: lastBounds, screen: screen, collapsed: collapsed)), display: true)
   }
   func refreshGeometry(force: Bool) {
+    guard !trackingPaused else { return }
     guard
-      let current = windows().first(where: {
+      let current = windowSnapshot().first(where: {
         ($0["window_id"] as? Int) == (target["window_id"] as? Int)
       })
     else {
@@ -1641,21 +1763,27 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       return
     }
     target = current
-    let bounds = jsonRect(current["bounds"])
+    updateGeometry(force: force)
+  }
+  func updateGeometry(force: Bool) {
+    let bounds = jsonRect(target["bounds"])
     if force || bounds != lastBounds {
       if force || bounds.size != lastBounds.size {
-        let tree = hierarchy(current)
+        let tree = inspectTarget(target)
         content = jsonRect(tree["content_bounds"])
       } else {
         content = content.offsetBy(
           dx: bounds.minX - lastBounds.minX, dy: bounds.minY - lastBounds.minY)
       }
       lastBounds = bounds
-      overlay.setFrame(cocoa(content), display: true)
-      viewport.frame = CGRect(origin: .zero, size: content.size)
-      dockBlade()
-      emit(["kind": "request_elements"])
+      positionPanels()
+      emitEvent(["kind": "request_elements"])
     }
+  }
+  func positionPanels() {
+    overlay.setFrame(cocoa(content), display: true)
+    viewport.frame = CGRect(origin: .zero, size: content.size)
+    dockBlade()
   }
   func closeHUD() {
     guard !closed else { return }
@@ -1722,14 +1850,57 @@ func selfTest() throws {
       "model": "sonnet", "harness": "auto", "effort": "medium", "effort_explicit": false,
     ],
   ]
+  let documentTarget: [String: Any] = [
+    "window_id": 42, "pid": 99, "owner_name": "Microsoft Excel", "title": "Budget.xlsx",
+    "bounds": rectJSON(window),
+  ]
+  let hostLocator: [String: Any] = ["sheet": "Change Log", "range": "B4:F18"]
+  let hostCommand: [String: Any] = [
+    "type": "host_selection", "label": "Change Log · B4:F18", "locator": hostLocator,
+    "target_hint": "Whole workbook",
+  ]
+  func commandJSON(_ command: [String: Any]) throws -> String {
+    String(data: try JSONSerialization.data(withJSONObject: command), encoding: .utf8)!
+  }
   let commands: [[String: Any]] = [
     ["type": "elements", "items": [["frame": rectJSON(viewport)]]],
     ["type": "status", "state": "editing"], state, ["type": "quit"],
+    ["type": "tracking", "paused": true], ["type": "tracking", "paused": false],
+    ["type": "retarget", "target": documentTarget], hostCommand,
+    ["type": "host_selection"], ["type": "host_selection", "label": NSNull(), "locator": NSNull()],
   ]
   for command in commands {
     let encoded = try JSONSerialization.data(withJSONObject: command)
     let decoded = try decode(String(data: encoded, encoding: .utf8)!)
     try check(decoded["type"] as? String == command["type"] as? String, "command decoding")
+  }
+  for key in ["window_id", "pid", "owner_name", "title", "bounds"] {
+    var target = documentTarget
+    target.removeValue(forKey: key)
+    try check(
+      (try? decode(commandJSON(["type": "retarget", "target": target]))) == nil,
+      "retarget requires " + key)
+  }
+  for (key, value) in [
+    ("window_id", true as Any), ("pid", 1.5 as Any),
+    ("owner_name", 12 as Any), ("title", NSNull() as Any),
+  ] {
+    var target = documentTarget
+    target[key] = value
+    try check(
+      (try? decode(commandJSON(["type": "retarget", "target": target]))) == nil,
+      "retarget rejects malformed " + key)
+  }
+  for key in ["x", "y", "width", "height"] {
+    for value: Any in [-1, true, "10", NSNull()] {
+      var target = documentTarget
+      var bounds = rectJSON(window).mapValues { $0 as Any }
+      bounds[key] = value
+      target["bounds"] = bounds
+      try check(
+        (try? decode(commandJSON(["type": "retarget", "target": target]))) == nil,
+        "retarget rejects malformed bounds " + key)
+    }
   }
   let wire = try decode(
     String(data: try JSONSerialization.data(withJSONObject: state), encoding: .utf8)!)
@@ -1760,6 +1931,15 @@ func selfTest() throws {
     "{\"type\":\"unknown\"}", "{\"type\":\"history\",\"entries\":[]}",
     "{\"type\":\"threads\",\"items\":[]}", "{\"type\":\"blade_state\"}",
     try without("model_controls"), try without("original"),
+    try without("target_hint", 12), try without("quick_start", [["only title"]]),
+    try without("quick_start", [["title", "detail", "extra"]]),
+    try without("quick_start", [["title", 42]]),
+    "{\"type\":\"tracking\"}", "{\"type\":\"tracking\",\"paused\":1}",
+    "{\"type\":\"tracking\",\"paused\":\"true\"}",
+    "{\"type\":\"retarget\",\"target\":{}}",
+    "{\"type\":\"host_selection\",\"label\":4}",
+    "{\"type\":\"host_selection\",\"locator\":[]}",
+    "{\"type\":\"host_selection\",\"target_hint\":null}",
     try without("model_controls", ["model": "gpt-2", "harness": "auto", "effort": "high"]),
     try without("chat_items", [["kind": "thread", "turns": [[String: Any]]()]]),
     try without("checkpoints", [["checkpoint_id": "cp-1"]]),
@@ -1860,6 +2040,19 @@ func selfTest() throws {
     ("revert_to", BladeEvent.revert("cp-1"), ["target_id": "cp-1"]),
     ("new_chat", BladeEvent.newChat, [:]),
     ("save_checkpoint", BladeEvent.saveCheckpoint, [:]),
+    ("clear_host_selection", BladeEvent.clearHostSelection, [:]),
+    (
+      "navigate_citation", BladeEvent.navigateCitation("[Change Log!B4:F18]"),
+      ["citation": "[Change Log!B4:F18]"]
+    ),
+    (
+      "export_copy", BladeEvent.exportCopy("/a copy.xlsx"),
+      ["path": "/a copy.xlsx", "source_id": "current"]
+    ),
+    (
+      "export_copy", BladeEvent.exportCopy("/checkpoint.xlsx", sourceId: "cp-1"),
+      ["path": "/checkpoint.xlsx", "source_id": "cp-1"]
+    ),
   ]
   for (kind, event, expected) in events {
     let decoded =
@@ -1875,7 +2068,57 @@ func selfTest() throws {
     screenWide["capture_mode"] == nil && screenWide["threadId"] == nil, "whole-screen prompt")
 
   // The real blade, built and laid out without a window.
-  let hud = HUD([:])
+  // Replace only operating-system effects. The command, geometry and UI owners execute unchanged.
+  class WindowlessHUD: HUD {
+    var placements: [CGRect] = []
+    override func positionPanels() { placements.append(content) }
+    override func closeHUD() { closed = true }
+    override func updatePointing() {}
+    override func returnFocus() {}
+  }
+  let hud = WindowlessHUD([
+    "window_id": 7, "pid": 8, "owner_name": "Simulator", "title": "Old window",
+    "bounds": rectJSON(window.offsetBy(dx: 10, dy: 10)),
+  ])
+  hud.composer.stringValue = "Draft survives reload"
+  hud.replyThread = "retained-thread"
+  var hostEvents: [[String: Any]] = []
+  hud.emitEvent = { hostEvents.append($0) }
+  var snapshots = 0
+  hud.windowSnapshot = {
+    snapshots += 1
+    return []
+  }
+  hud.inspectTarget = { ["content_bounds": $0["bounds"]!] }
+  hud.apply(try decode(commandJSON(["type": "tracking", "paused": true])))
+  hud.refreshGeometry(force: false)
+  hud.refreshGeometry(force: true)
+  try check(
+    !hud.closed && snapshots == 0 && hud.placements.isEmpty,
+    "paused tracking does not inspect or close an absent window")
+  hud.apply(try decode(commandJSON(["type": "retarget", "target": documentTarget])))
+  try check(
+    !hud.closed && !hud.trackingPaused && hud.target["window_id"] as? Int == 42
+      && hud.target["pid"] as? Int == 99 && hud.target["owner_name"] as? String == "Microsoft Excel"
+      && hud.target["title"] as? String == "Budget.xlsx"
+      && hud.composer.stringValue == "Draft survives reload" && hud.replyThread == "retained-thread"
+      && hud.lastBounds == window && hud.content == window && hud.placements == [window],
+    "retarget positions the new window without a snapshot or panel recreation")
+  var movedTarget = documentTarget
+  let movedBounds = window.offsetBy(dx: 50, dy: 25)
+  movedTarget["bounds"] = rectJSON(movedBounds)
+  hud.windowSnapshot = { [movedTarget] }
+  hud.refreshGeometry(force: false)
+  try check(
+    hud.lastBounds == movedBounds && hud.content == movedBounds && hud.placements.count == 2,
+    "tracking resumes on the retargeted window")
+  hud.windowSnapshot = { [] }
+  hud.refreshGeometry(force: false)
+  try check(hud.closed, "unpaused missing target still closes")
+  hud.closed = false
+  hud.composer.stringValue = ""
+  hud.replyThread = nil
+  hostEvents.removeAll()
   let surface = hud.buildBlade()
   surface.frame = CGRect(x: 0, y: 0, width: Blade.width, height: Blade.minHeight)
   hud.handle.isHidden = true
@@ -1986,6 +2229,34 @@ func selfTest() throws {
   try check(
     hud.composer.placeholderAttributedString?.string == "Ask a question or describe a live edit…",
     "placeholder")
+  var documentState = state
+  documentState["chat_items"] = [[String: Any]]()
+  documentState["target_hint"] = "Whole document"
+  documentState["quick_start"] = [["Select cells", "Select a range in your workbook."]]
+  hud.apply(try decode(commandJSON(documentState)))
+  draw()
+  try check(
+    visible(["Select cells", "Select a range in your workbook.", "Whole document"])
+      && !visible(["Edit live"]), "document-aware guide and target hint")
+  hud.apply(try decode(commandJSON(hostCommand)))
+  draw()
+  try check(
+    visible(["Change Log · B4:F18"]) && !hud.chipClear.isHidden
+      && hud.chipLabel.textColor == glassBlue
+      && hud.chipRow.layer?.backgroundColor == selectionFill.cgColor
+      && hud.chipRow.layer?.borderWidth == 1, "host target chip is active cyan")
+  for prompt in ["Explain this range", "And the totals?"] {
+    hud.composer.stringValue = prompt
+    hud.submit()
+    let event = hostEvents.last!
+    try check(
+      event["kind"] as? String == "interact"
+        && (event["host_selection"] as? [String: String]) == (hostLocator as? [String: String])
+        && event["selectionLabel"] as? String == "Change Log · B4:F18"
+        && hud.hostSelectionLabel == "Change Log · B4:F18" && hud.hostSelectionLocator != nil,
+      "submit retains and sends the host selection")
+    hud.showStatus("idle", nil)
+  }
   hud.selection = region
   draw()
   try measure("selection", hud.chipLabel, minimum: 4.5)
@@ -1996,13 +2267,72 @@ func selfTest() throws {
   hud.replyThread = "t1"
   draw()
   try check(visible(["Replying to this thread"]) && !hud.chipClear.isHidden, "reply target chip")
+  let manualEvent = BladeEvent.interact(
+    "Manual", controls: controls, selection: region,
+    thread: nil, hostLocator: hostLocator, hostLabel: "Host")
+  try check(
+    manualEvent["host_selection"] == nil && manualEvent["capture_mode"] as? String == "marquee",
+    "manual selection overrides host locator")
+  hud.chipClear.performClick(nil)
+  try check(
+    hud.replyThread == nil && hud.hostSelectionLabel != nil,
+    "clearing reply retains the host selection")
+  hud.chipClear.performClick(nil)
+  try check(
+    hud.hostSelectionLabel == nil && hud.hostSelectionLocator == nil
+      && hud.chipClear.isHidden && hud.chipLabel.stringValue == "Whole workbook"
+      && hostEvents.last?["kind"] as? String == "clear_host_selection", "chip clears host scope")
+  hud.apply(try decode(commandJSON(hostCommand)))
+  hud.escape()
+  try check(
+    hud.hostSelectionLabel == nil && hostEvents.last?["kind"] as? String == "clear_host_selection",
+    "Escape clears host scope")
+  for command: [String: Any] in [
+    ["type": "host_selection", "label": "", "locator": NSNull()],
+    ["type": "host_selection", "label": NSNull()], ["type": "host_selection"],
+  ] {
+    hud.apply(try decode(commandJSON(command)))
+    try check(
+      hud.hostSelectionLabel == nil && hud.hostSelectionLocator == nil && hud.chipClear.isHidden,
+      "empty, null and omitted host selection clear the chip")
+  }
+  let whole = BladeEvent.interact(
+    "Whole", controls: controls, selection: nil, thread: nil,
+    hostLocator: hud.hostSelectionLocator, hostLabel: hud.hostSelectionLabel)
+  try check(
+    whole["host_selection"] == nil && whole["selectionLabel"] == nil,
+    "cleared host selection submits whole-document scope")
+  hud.customTargetHint = nil
+  hud.state = BladeState()
   hud.replyThread = nil
   hud.pendingPrompt = "Why?"
   draw()
   try check(!visible(["Edit live"]), "a pending turn replaces the quick start")
   hud.pendingPrompt = nil
   hud.state = blade
+  var citationItem = hud.state.chat[0]
+  let citations = [
+    "[Change Log!B4:F18]", "", "[Budget!A1]", String(repeating: "Long locator ", count: 12),
+  ]
+  citationItem["turns"] = [["question": "Why?", "answer": "A", "citations": citations]]
+  hud.state.chat[0] = citationItem
   draw()
+  let citationButtons = all(ActionButton.self, in: hud.stream).filter {
+    citations.contains($0.title)
+  }
+  try check(
+    citationButtons.count == 3 && !citationButtons.contains(where: { $0.title.isEmpty }),
+    "non-empty citations render as buttons")
+  for button in citationButtons {
+    button.performClick(nil)
+    try check(
+      hostEvents.last?["kind"] as? String == "navigate_citation"
+        && hostEvents.last?["citation"] as? String == button.title,
+      "citation click sends exact locator")
+    try check(
+      button.frame.width <= Blade.width - 2 * Blade.inset - 20,
+      "citation pills fit the stream")
+  }
   try measure(
     "panel_primary",
     all(NSTextField.self, in: hud.stream).first {
@@ -2184,7 +2514,7 @@ func selfTest() throws {
   hud.tabs.selectedSegment = 1
   draw()
   try check(
-    hud.tabs.label(forSegment: 1) == "History (1)" && visible(["+ Save"])
+    hud.tabs.label(forSegment: 1) == "History (1)" && visible(["+ Save", "Export…"])
       && !visible(["+ New"]) && !visible(["⊕"]) && !visible([Blade.targetHint]),
     "History actions")
   try measure(
@@ -2192,7 +2522,24 @@ func selfTest() throws {
     all(NSTextField.self, in: hud.stream).first {
       $0.textColor == checkpointGold
     }!, minimum: 7)
-  emit(["ok": true, "over_white_contrast": contrast])
+  let bar = hud.tabs.superview!
+  try check(
+    all(NSControl.self, in: bar).filter { !$0.isHiddenOrHasHiddenAncestor }.allSatisfy {
+      bar.bounds.contains($0.convert($0.bounds, to: bar))
+        && $0.frame.width >= $0.fittingSize.width - 1
+    }, "History header including Export fits without clipping")
+  hud.working = true
+  draw()
+  try check(
+    !hud.exportButton.isEnabled && !hud.checkpointButton.isEnabled, "working disables export")
+  hud.working = false
+  draw()
+  try check(hud.exportButton.isEnabled, "idle enables export")
+  hostEvents.append(BladeEvent.exportCopy("/a copy.xlsx"))
+  emit([
+    "ok": true, "over_white_contrast": contrast, "host_protocol_events": hostEvents,
+    "host_protocol": ["tracking", "retarget", "host_selection", "hints", "citations", "export"],
+  ])
 }
 do {
   if arguments.contains("--self-test") {

@@ -737,6 +737,24 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         receipt = json.loads(done.stdout)
         self.assertTrue(receipt["ok"])
+        self.assertEqual(
+            receipt["host_protocol"],
+            ["tracking", "retarget", "host_selection", "hints", "citations", "export"],
+        )
+        events = receipt["host_protocol_events"]
+        interactions = [event for event in events if event["kind"] == "interact"]
+        self.assertEqual(len(interactions), 2)
+        for event in interactions:
+            self.assertEqual(event["host_selection"], {"sheet": "Change Log", "range": "B4:F18"})
+            self.assertEqual(event["selectionLabel"], "Change Log · B4:F18")
+            self.assertNotIn("capture_mode", event)
+        self.assertEqual(events.count({"kind": "clear_host_selection"}), 2)
+        citations = [event["citation"] for event in events if event["kind"] == "navigate_citation"]
+        self.assertEqual(citations[:2], ["[Change Log!B4:F18]", "[Budget!A1]"])
+        self.assertEqual(len(citations), 3)
+        self.assertIn(
+            {"kind": "export_copy", "path": "/a copy.xlsx", "source_id": "current"}, events
+        )
         thresholds = {
             "panel_primary": 7, "panel_muted": 4.5, "guide_muted": 4.5,
             "composer": 7, "placeholder": 4.5, "selection": 4.5,
