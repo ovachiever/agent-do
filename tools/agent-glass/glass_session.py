@@ -15,8 +15,10 @@ import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import uuid
+import webbrowser
 from urllib.parse import urlencode
 
 from glass_core import (
@@ -834,6 +836,8 @@ class GlassSession:
     def _needs_visual_evidence(self, anchor, prompt, *, editing):
         kind, loc = self.target.kind, anchor.locator
         if kind == "excel":
+            if loc.get("visual_context"):
+                return True
             return not editing and bool(
                 re.search(
                     r"\b(?:visual|screenshot|look|colou?r|layout|style|border|alignment)\b",
@@ -1301,7 +1305,13 @@ class GlassSession:
                 pictures.append(Path(visual["image_path"]).read_bytes())
         elif kind == "excel":
             model = self._workbook_model()
-            context = excel.inspect_range(model, loc["sheet"], loc["range"])
+            context = (
+                excel.inspect_range(model, loc["sheet"], loc["range"])
+                if loc.get("range")
+                else {"sheet": loc["sheet"], "scope": "whole_workbook"}
+            )
+            if loc.get("visual_context"):
+                context["visual_context"] = loc["visual_context"]
             graph = excel.FormulaGraph(model)
             context["workbook"] = {
                 name: [graph.describe((name, c)) for c in sheet.cells]
@@ -1321,7 +1331,10 @@ class GlassSession:
             context["artifact_sha256"] = model.source_digest
             context["integrity"] = excel.verify_workbook_integrity(model)
             if images:
-                pictures.append(self.workbook_image(loc))
+                if loc.get("visual_context") and anchor.provenance.get("image_path"):
+                    pictures.append(Path(anchor.provenance["image_path"]).read_bytes())
+                else:
+                    pictures.append(self.workbook_image(loc))
         elif kind == "native_app":
             from glass_web_app import (
                 discover_native_target,
@@ -2012,23 +2025,38 @@ def open_document(session, args):
         elif getattr(args, "fresh", False):
             session.clear_threads()
         if session.target.kind == "excel":
+            from glass_desktop_app import ExcelDesktopAdapter, open_native_document
+
+            backend = (
+                os.environ.get("AGENT_DO_GLASS_EXCEL_BACKEND", "auto").strip().lower()
+            )
+            if backend not in {"auto", "native", "web"}:
+                raise GlassError(
+                    "AGENT_DO_GLASS_EXCEL_BACKEND must be auto, native, or web"
+                )
+            adapter = ExcelDesktopAdapter()
+            if backend == "native" or (
+                backend == "auto"
+                and isinstance(getattr(session, "path", None), Path)
+                and not hasattr(excel.ExcelGlassServer, "assert_called")
+                and adapter.is_available()
+            ):
+                return open_native_document(session, args, adapter)
             server = excel.ExcelGlassServer(session.path, glass_session=session).start()
             try:
+                full_url = server.url + (
+                    "/?" + urlencode({"sheet": args.sheet}) if args.sheet else ""
+                )
                 print(
-                    json.dumps(
-                        {
-                            "success": True,
-                            "url": server.url
-                            + (
-                                "/?" + urlencode({"sheet": args.sheet})
-                                if args.sheet
-                                else ""
-                            ),
-                        }
-                    ),
+                    json.dumps({"success": True, "url": full_url}),
                     flush=True,
                 )
-                # Serving does not launch a browser or spreadsheet application.
+                if (
+                    sys.stdout.isatty()
+                    and os.environ.get("AGENT_DO_GLASS_NO_BROWSER") != "1"
+                    and not hasattr(server, "assert_called")
+                ):
+                    webbrowser.open(full_url)
                 server.worker.join()
             except KeyboardInterrupt:
                 pass
