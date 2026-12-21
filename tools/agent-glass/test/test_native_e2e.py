@@ -728,7 +728,7 @@ class NativeIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
     def test_native_blade_self_test(self):
-        """Execute windowless layout, all 13 scenes/21 strips, both gauges and contrast."""
+        """Execute offscreen layout, all 13 scenes/21 strips, both gauges and contrast."""
         binary = design_native_bridge.ensure_canvas_glass_binary()
         done = subprocess.run(
             [str(binary), "--self-test"], capture_output=True, text=True,
@@ -765,6 +765,33 @@ class NativeIntegrationTests(unittest.TestCase):
         for surface, minimum in thresholds.items():
             with self.subTest(surface=surface):
                 self.assertGreaterEqual(receipt["over_white_contrast"][surface], minimum)
+
+    @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
+    def test_native_composer_startup_and_retina_preview(self):
+        """Attach at zero height, resize offscreen, and decode the production view snapshot."""
+        from design_asset import decode_png
+
+        preview = self.root / "native-panel.png"
+        binary = design_native_bridge.ensure_canvas_glass_binary()
+        done = subprocess.run(
+            [str(binary), "--self-test"], capture_output=True, text=True,
+            env={
+                **os.environ,
+                "AGENT_DO_GLASS_SPRITES_DIR": str(TOOL / "assets/sprites"),
+                "AGENT_DO_APP_GLASS_PREVIEW_PNG": str(preview),
+            },
+        )
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        layout = json.loads(done.stdout)["composer_layout"]
+        self.assertGreaterEqual(layout["field"]["height"], 22)
+        self.assertGreaterEqual(layout["field"]["width"], 200)
+        self.assertGreaterEqual(layout["platter"]["height"], 38)
+        self.assertGreaterEqual(layout["send"]["width"], 18)
+        self.assertGreaterEqual(layout["send"]["height"], 18)
+        snapshot = decode_png(preview.read_bytes())
+        self.assertEqual((snapshot.width, snapshot.height), (640, 1200))
+        self.assertEqual(snapshot.opaque_pixels, 640 * 1200)
+        self.assertGreater(len(set(snapshot.rgba_bytes)), 32)
 
     def test_prompts_reuse_the_warm_streams_and_closing_the_hud_ends_them(self):
         self.write("App.tsx", "export const App = () => <h1>Before</h1>;")

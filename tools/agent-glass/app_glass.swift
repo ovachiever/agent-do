@@ -667,9 +667,10 @@ class ComposerField: NSTextField {
     let line = super.intrinsicContentSize
     let wrapped = cell?.cellSize(
       forBounds: CGRect(x: 0, y: 0, width: Self.width, height: .greatestFiniteMagnitude))
-    let ceiling = (window?.frame.height ?? Blade.minHeight) * 0.4
+    let ceiling = max(Blade.minHeight, window?.frame.height ?? 0) * 0.4
     return NSSize(
-      width: NSView.noIntrinsicMetric, height: min(ceiling, max(line.height, wrapped?.height ?? 0)))
+      width: NSView.noIntrinsicMetric,
+      height: min(ceiling, max(22, line.height, wrapped?.height ?? 0)))
   }
 }
 
@@ -918,7 +919,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var pointingLatched = false
   var pointingActive = false
 
-  // Lazy: the self-test builds and reads the blade without ever creating a window.
+  // Lazy: inspection does not create panels; the self-test never orders them onscreen.
   lazy var overlay = CanvasPanel(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
@@ -1082,19 +1083,20 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     composer.setAccessibilityLabel(Blade.placeholder)
     composer.delegate = self
     composer.font = .systemFont(ofSize: 13)
-    composer.drawsBackground = true
-    composer.backgroundColor = composerFill
+    composer.isBordered = false
+    composer.drawsBackground = false
+    composer.focusRingType = .none
     composer.textColor = .white
     composer.placeholderAttributedString = NSAttributedString(
       string: Blade.placeholder, attributes: [.foregroundColor: mutedText])
     composer.cell?.wraps = true
     composer.cell?.isScrollable = false
-    composer.bezelStyle = .squareBezel
     composer.usesSingleLineMode = false
     composer.lineBreakMode = .byWordWrapping
     composer.maximumNumberOfLines = 0
     composer.setContentHuggingPriority(.init(1), for: .horizontal)
     composer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    composer.setContentCompressionResistancePriority(.required, for: .vertical)
     pointer = ActionButton("⊕") { [weak self] in
       guard let self else { return }
       self.pointingLatched.toggle()
@@ -1102,9 +1104,26 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }.labeled("Point at an element or drag a region (hold Option)")
     pointer.setButtonType(.pushOnPushOff)
     send = ActionButton("↑") { [weak self] in self?.submit() }.labeled("Send (Return)")
+    if let symbol = NSImage(
+      systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "Send")
+    {
+      send.image = symbol
+      send.title = ""
+      send.imagePosition = .imageOnly
+    }
+    send.symbolConfiguration = .init(pointSize: 18, weight: .regular)
+    send.isBordered = false
+    send.contentTintColor = glassBlue
     composerRow.orientation = .horizontal
-    composerRow.alignment = .bottom
+    composerRow.alignment = .centerY
     composerRow.spacing = 4
+    composerRow.wantsLayer = true
+    composerRow.layer?.backgroundColor = composerFill.cgColor
+    composerRow.layer?.cornerRadius = 10
+    composerRow.layer?.borderWidth = 1
+    composerRow.layer?.borderColor = iceHairline.withAlphaComponent(0.32).cgColor
+    composerRow.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 6)
+    composerRow.setContentCompressionResistancePriority(.required, for: .vertical)
     for view in [composer, send!] as [NSView] { composerRow.addArrangedSubview(view) }
 
     originalRow.orientation = .horizontal
@@ -1128,6 +1147,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     footer.orientation = .vertical
     footer.alignment = .leading
     footer.spacing = 8
+    footer.setContentCompressionResistancePriority(.required, for: .vertical)
     footer.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
     footer.wantsLayer = true
     footer.layer?.backgroundColor = footerFill.cgColor
@@ -1754,6 +1774,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let screen = hostScreen(lastBounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
     blade.setFrame(
       cocoa(bladeFrame(target: lastBounds, screen: screen, collapsed: collapsed)), display: true)
+    composer.invalidateIntrinsicContentSize()
   }
   func refreshGeometry(force: Bool) {
     guard !trackingPaused else { return }
@@ -2072,7 +2093,7 @@ func selfTest() throws {
   try check(
     screenWide["capture_mode"] == nil && screenWide["threadId"] == nil, "whole-screen prompt")
 
-  // The real blade, built and laid out without a window.
+  // The real blade, built in a never-shown panel to exercise zero-frame startup.
   // Replace only operating-system effects. The command, geometry and UI owners execute unchanged.
   class WindowlessHUD: HUD {
     var placements: [CGRect] = []
@@ -2125,7 +2146,9 @@ func selfTest() throws {
   hud.replyThread = nil
   hostEvents.removeAll()
   let surface = hud.buildBlade()
-  surface.frame = CGRect(x: 0, y: 0, width: Blade.width, height: Blade.minHeight)
+  let panel = hud.blade
+  try check(panel.frame.height == 0, "startup panel has a zero frame")
+  panel.contentView = surface
   hud.handle.isHidden = true
   func all<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
     ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
@@ -2139,6 +2162,75 @@ func selfTest() throws {
     surface.layoutSubtreeIfNeeded()
   }
   draw()
+  try check(
+    hud.composer.window === panel && hud.composer.intrinsicContentSize.height >= 22,
+    "attached zero-frame composer retains a line of text")
+  panel.setFrame(CGRect(x: 0, y: 0, width: Blade.width, height: 800), display: false)
+  hud.composer.invalidateIntrinsicContentSize()
+  surface.layoutSubtreeIfNeeded()
+  try check(
+    hud.composer.frame.height >= 22 && hud.composer.frame.width >= 200
+      && hud.composerRow.frame.height >= 38
+      && hud.send.frame.width >= 18 && hud.send.frame.height >= 18
+      && !hud.composerRow.isHiddenOrHasHiddenAncestor && !panel.isVisible,
+    "zero-to-800pt startup preserves the visible composer and send button offscreen")
+  let composerLayout = [
+    "field": rectJSON(hud.composer.frame), "platter": rectJSON(hud.composerRow.frame),
+    "send": rectJSON(hud.send.frame),
+  ]
+  hud.composer.stringValue = String(repeating: "A wrapped composer line.\n", count: 100)
+  for height: CGFloat in [120, Blade.minHeight, 800] {
+    panel.setFrame(CGRect(x: 0, y: 0, width: Blade.width, height: height), display: false)
+    hud.composer.invalidateIntrinsicContentSize()
+    try check(
+      hud.composer.intrinsicContentSize.height == max(Blade.minHeight, height) * 0.4,
+      "multiline composer cap follows the panel height with a minimum floor")
+  }
+  surface.layoutSubtreeIfNeeded()
+  try check(hud.composer.frame.height == 320, "long composer fills the 800pt panel cap")
+  let previousBounds = hud.lastBounds
+  hud.lastBounds.size.height = 600
+  hud.dockBlade()
+  surface.layoutSubtreeIfNeeded()
+  try check(
+    hud.composer.frame.height == max(Blade.minHeight, panel.frame.height) * 0.4
+      && hud.composer.frame.height < 320 && !panel.isVisible,
+    "production docking invalidates the cached multiline height without showing the panel")
+  hud.lastBounds = previousBounds
+  hud.composer.stringValue = ""
+  panel.setFrame(CGRect(x: 0, y: 0, width: Blade.width, height: 600), display: false)
+  hud.composer.invalidateIntrinsicContentSize()
+  draw()
+  if let path = ProcessInfo.processInfo.environment["AGENT_DO_APP_GLASS_PREVIEW_PNG"] {
+    guard
+      let context = CGContext(
+        data: nil, width: Int(surface.bounds.width * 2), height: Int(surface.bounds.height * 2),
+        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+    else { throw NSError(domain: "preview-context", code: 1) }
+    context.scaleBy(x: 2, y: 2)
+    context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+    context.fill(surface.bounds)
+    // Composite the real scrim and page over white in place of behind-window material.
+    for view in surface.subviews where !view.isHidden {
+      guard
+        let bitmap = NSBitmapImageRep(
+          bitmapDataPlanes: nil, pixelsWide: Int(view.bounds.width * 2),
+          pixelsHigh: Int(view.bounds.height * 2), bitsPerSample: 8, samplesPerPixel: 4,
+          hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+          bytesPerRow: 0, bitsPerPixel: 0),
+        let srgb = bitmap.retagging(with: .sRGB)
+      else { throw NSError(domain: "preview-bitmap", code: 1) }
+      srgb.size = view.bounds.size
+      view.cacheDisplay(in: view.bounds, to: srgb)
+      guard let image = srgb.cgImage else { throw NSError(domain: "preview-content", code: 1) }
+      context.draw(image, in: view.frame)
+    }
+    guard let image = context.makeImage(),
+      let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    else { throw NSError(domain: "preview-png", code: 1) }
+    try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+  }
   let scrim = surface.subviews.first!
   try check(
     scrim.identifier?.rawValue == "glass-scrim" && scrim.frame == surface.bounds
@@ -2543,6 +2635,7 @@ func selfTest() throws {
   hostEvents.append(BladeEvent.exportCopy("/a copy.xlsx"))
   emit([
     "ok": true, "over_white_contrast": contrast, "host_protocol_events": hostEvents,
+    "composer_layout": composerLayout,
     "host_protocol": ["tracking", "retarget", "host_selection", "hints", "citations", "export"],
   ])
 }
