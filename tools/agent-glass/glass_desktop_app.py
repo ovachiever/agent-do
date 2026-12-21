@@ -46,15 +46,22 @@ class DesktopDocumentAdapter(Protocol):
 # Every user-controlled string travels in argv. Workbook lookup uses the full
 # POSIX/HFS path, never a same-named workbook from another directory.
 _FIND_WORKBOOK = """
-on findWorkbook(filePath)
+on findWorkbookOrMissing(filePath)
     set hfsPath to (POSIX file filePath) as text
     tell application id "com.microsoft.Excel"
-        repeat with candidate in workbooks
+        repeat with idx from 1 to (count of workbooks)
+            set candidate to workbook idx
             set candidatePath to full name of candidate
-            if candidatePath is filePath or candidatePath is hfsPath then return contents of candidate
+            if candidatePath is filePath or candidatePath is hfsPath then return candidate
         end repeat
     end tell
-    error "The target workbook is no longer open"
+    return missing value
+end findWorkbookOrMissing
+
+on findWorkbook(filePath)
+    set wb to my findWorkbookOrMissing(filePath)
+    if wb is missing value then error "The target workbook is no longer open"
+    return wb
 end findWorkbook
 """
 
@@ -71,12 +78,14 @@ on describeWorkbook(wb)
             activate object win
         end try
         set winCaption to caption of win
+        set targetEntry to entry_index of win
         set onscreenRank to 0
         set onscreenCount to 0
-        repeat with candidateWin in windows
+        repeat with idx from 1 to (count of windows)
+            set candidateWin to window idx
             if visible of candidateWin is true and collapsed of candidateWin is false then
                 set onscreenCount to onscreenCount + 1
-                if caption of candidateWin is winCaption and entry_index of candidateWin is entry_index of win then set onscreenRank to onscreenCount
+                if caption of candidateWin is winCaption and entry_index of candidateWin is targetEntry then set onscreenRank to onscreenCount
             end if
         end repeat
         set winLeft to left position of win
@@ -89,14 +98,19 @@ end describeWorkbook
 """
 
 OPEN_SCRIPT = (
-    _DESCRIBE_WINDOW
+    _FIND_WORKBOOK
+    + _DESCRIBE_WINDOW
     + """
 on run argv
     set filePath to item 1 of argv
     set sheetName to item 2 of argv
+    set wb to my findWorkbookOrMissing(filePath)
     tell application id "com.microsoft.Excel"
         activate
-        set wb to open workbook workbook file name filePath
+        if wb is missing value then
+            open workbook workbook file name filePath
+            set wb to my findWorkbook(filePath)
+        end if
         if sheetName is not "" then activate object worksheet sheetName of wb
     end tell
     return my describeWorkbook(wb)
@@ -193,7 +207,8 @@ on run argv
             set savedAddr to get address (range selection of win) without row absolute and column absolute
         end try
         close wb saving no
-        set wb2 to open workbook workbook file name filePath
+        open workbook workbook file name filePath
+        set wb2 to my findWorkbook(filePath)
         set win2 to window 1 of wb2
         set visible of win2 to true
         try

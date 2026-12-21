@@ -213,7 +213,16 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("close wb saving no", script)
         self.assertNotIn("save wb", script)
         self.assertLess(
-            script.index("close wb saving no"), script.index("set wb2 to open workbook")
+            script.index("close wb saving no"),
+            script.index("open workbook workbook file name filePath"),
+        )
+        self.assertLess(
+            script.index("open workbook workbook file name filePath"),
+            script.index("set wb2 to my findWorkbook(filePath)"),
+        )
+        self.assertLess(
+            script.index("set wb2 to my findWorkbook(filePath)"),
+            script.index("set win2 to window 1 of wb2"),
         )
         for state in (
             "savedLeft",
@@ -227,6 +236,71 @@ class AdapterTests(unittest.TestCase):
         ):
             self.assertGreaterEqual(script.count(state), 2)
         self.assertIn("if saved of wb is false then error", script)
+
+    def test_scripts_avoid_excel_rejected_list_and_void_result_specifiers(self):
+        for name in (
+            "_FIND_WORKBOOK",
+            "_DESCRIBE_WINDOW",
+            "OPEN_SCRIPT",
+            "FIT_WINDOW_SCRIPT",
+            "FLUSH_SCRIPT",
+            "SELECTION_SCRIPT",
+            "NAVIGATE_SCRIPT",
+            "RELOAD_SCRIPT",
+        ):
+            with self.subTest(script=name):
+                script = " ".join(getattr(desktop, name).lower().split())
+                for rejected in ("in workbooks", "in windows", "to open workbook"):
+                    self.assertNotIn(rejected, script)
+
+    def test_workbook_lookup_uses_indexed_full_path_and_explicit_missing_result(self):
+        script = desktop._FIND_WORKBOOK
+        self.assertIn("repeat with idx from 1 to (count of workbooks)", script)
+        self.assertIn("set candidate to workbook idx", script)
+        self.assertIn("set candidatePath to full name of candidate", script)
+        self.assertIn(
+            "if candidatePath is filePath or candidatePath is hfsPath then return candidate",
+            script,
+        )
+        self.assertIn("return missing value\nend findWorkbookOrMissing", script)
+        self.assertIn("set wb to my findWorkbookOrMissing(filePath)", script)
+        self.assertIn(
+            'if wb is missing value then error "The target workbook is no longer open"',
+            script,
+        )
+
+    def test_window_rank_uses_indexed_windows_and_target_entry(self):
+        script = desktop._DESCRIBE_WINDOW
+        self.assertLess(
+            script.index("set targetEntry to entry_index of win"),
+            script.index("repeat with idx from 1 to (count of windows)"),
+        )
+        self.assertIn("set candidateWin to window idx", script)
+        self.assertIn("entry_index of candidateWin is targetEntry", script)
+
+    def test_open_reuses_workbook_and_resolves_void_open_before_sheet_activation(self):
+        script = desktop.OPEN_SCRIPT
+        self.assertTrue(script.startswith(desktop._FIND_WORKBOOK))
+        run = script.split("on run argv", 1)[1]
+        self.assertLess(
+            run.index("set wb to my findWorkbookOrMissing(filePath)"),
+            run.index("if wb is missing value then"),
+        )
+        self.assertIn(
+            "if wb is missing value then\n"
+            "            open workbook workbook file name filePath\n"
+            "            set wb to my findWorkbook(filePath)\n"
+            "        end if",
+            run,
+        )
+        self.assertEqual(run.count("open workbook workbook file name filePath"), 1)
+        self.assertLess(
+            run.index("set wb to my findWorkbook(filePath)"),
+            run.index(
+                'if sheetName is not "" then activate object worksheet sheetName of wb'
+            ),
+        )
+        self.assertIn("return my describeWorkbook(wb)", run)
 
     def test_transport_uses_stdin_and_argv_without_shell(self):
         with patch.object(
@@ -242,7 +316,7 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("shell", run.call_args.kwargs)
 
     @unittest.skipUnless(
-        sys.platform == "darwin" and desktop._find_excel(),
+        sys.platform == "darwin" and Path("/Applications/Microsoft Excel.app").is_dir(),
         "Excel scripting dictionary is not installed",
     )
     def test_applescript_compiles_without_executing_excel(self):
