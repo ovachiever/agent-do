@@ -677,6 +677,115 @@ class CLIAndRouterTests(unittest.TestCase):
             session.close.assert_called_once()
 
 
+class DesktopRoutingTests(unittest.TestCase):
+    def test_excel_backend_routing_and_browser_policy(self):
+        import glass_desktop_app as desktop
+
+        class Output(io.StringIO):
+            def isatty(self):
+                return True
+
+        for backend, available, native, browser in (
+            ("auto", True, True, False),
+            ("auto", False, False, True),
+            ("native", False, True, False),
+            ("web", True, False, True),
+        ):
+            with self.subTest(backend=backend, available=available):
+                session = Mock(
+                    target=SimpleNamespace(kind="excel"), path=Path("/fixture.xlsx")
+                )
+                args = SimpleNamespace(reset=False, fresh=False, sheet="36-Month P&L")
+                server = SimpleNamespace(
+                    url="http://127.0.0.1:9999", worker=Mock(), close=Mock()
+                )
+                server.start = lambda: server
+                created = []
+
+                def factory(*args, **kwargs):
+                    created.append(args)
+                    return server
+
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "AGENT_DO_GLASS_EXCEL_BACKEND": backend,
+                            "AGENT_DO_GLASS_NO_BROWSER": "0",
+                        },
+                    ),
+                    patch.object(sessions.excel, "ExcelGlassServer", factory),
+                    patch.object(
+                        desktop.ExcelDesktopAdapter,
+                        "is_available",
+                        return_value=available,
+                    ),
+                    patch.object(
+                        desktop, "open_native_document", return_value=0
+                    ) as open_native,
+                    patch.object(sessions.webbrowser, "open") as open_browser,
+                    redirect_stdout(Output()) as output,
+                ):
+                    self.assertEqual(sessions.open_document(session, args), 0)
+                self.assertEqual(open_native.called, native)
+                self.assertEqual(open_browser.called, browser)
+                self.assertEqual(bool(created), not native)
+                if not native:
+                    expected = "http://127.0.0.1:9999/?sheet=36-Month+P%26L"
+                    self.assertEqual(json.loads(output.getvalue())["url"], expected)
+                    open_browser.assert_called_once_with(expected)
+                    server.worker.join.assert_called_once()
+                    server.close.assert_called_once()
+                session.close.assert_called_once()
+
+    def test_invalid_backend_closes_session_without_launching(self):
+        import glass_desktop_app as desktop
+
+        session = Mock(target=SimpleNamespace(kind="excel"), path=Path("/fixture.xlsx"))
+        args = SimpleNamespace(reset=False, fresh=False, sheet=None)
+        with (
+            patch.dict(os.environ, {"AGENT_DO_GLASS_EXCEL_BACKEND": "bad"}),
+            patch.object(desktop, "open_native_document") as native,
+            patch.object(sessions.excel, "ExcelGlassServer") as server,
+            self.assertRaisesRegex(core.GlassError, "auto, native, or web"),
+        ):
+            sessions.open_document(session, args)
+        native.assert_not_called()
+        server.assert_not_called()
+        session.close.assert_called_once()
+
+    def test_browser_opt_out_and_noninteractive_stdout(self):
+        for tty, opt_out in ((True, "1"), (False, "0")):
+            with self.subTest(tty=tty, opt_out=opt_out):
+                session = Mock(
+                    target=SimpleNamespace(kind="excel"), path=Path("/fixture.xlsx")
+                )
+                args = SimpleNamespace(reset=False, fresh=False, sheet=None)
+                server = SimpleNamespace(
+                    url="http://127.0.0.1:9999", worker=Mock(), close=Mock()
+                )
+                server.start = lambda: server
+                output = io.StringIO()
+                output.isatty = lambda: tty
+                with (
+                    patch.dict(
+                        os.environ,
+                        {
+                            "AGENT_DO_GLASS_EXCEL_BACKEND": "web",
+                            "AGENT_DO_GLASS_NO_BROWSER": opt_out,
+                        },
+                    ),
+                    patch.object(
+                        sessions.excel, "ExcelGlassServer", lambda *a, **kw: server
+                    ),
+                    patch.object(sessions.webbrowser, "open") as browser,
+                    redirect_stdout(output),
+                ):
+                    sessions.open_document(session, args)
+                browser.assert_not_called()
+                server.close.assert_called_once()
+
+
 class OneTurnContracts(unittest.TestCase):
     def test_adaptive_effort_preserves_public_auto_and_explicit_override(self):
         for backend, model, local in (
