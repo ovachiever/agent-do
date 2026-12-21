@@ -12,6 +12,7 @@ from pathlib import Path
 import runpy
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -139,6 +140,36 @@ class Plans(unittest.TestCase):
         for value in ('../../escape', 'mn-ABC123', 'mn-abc123;id'):
             with self.assertRaises(d.Refused):
                 d.validate_id(value)
+
+    def test_caller_socket_selection_for_dispatch_and_reap(self):
+        path = self.root / 'caller.sock'
+        server = socket.socket(socket.AF_UNIX)
+        self.addCleanup(server.close)
+        server.bind(str(path))
+        ordinary = self.root / 'ordinary'
+        ordinary.write_text('not a socket')
+        cases = [({}, [], None),
+                 ({'TMUX': f' {path} ,123,0'}, [], str(path)),
+                 ({'TMUX': f'{path},123,0', 'AGENT_DO_TMUX_SOCKET': 'configured'}, [], 'configured'),
+                 ({'TMUX': f'{path},123,0', 'AGENT_DO_TMUX_SOCKET': 'configured'}, ['--socket', 'explicit'], 'explicit'),
+                 ({'TMUX': f'{self.root / "missing"},123,0'}, [], None),
+                 ({'TMUX': f'{ordinary},123,0'}, [], None),
+                 ({'TMUX': ',123,0'}, [], None)]
+        state = {'root': str(self.root), 'all': [{'id': self.item['id'], **self.row}]}
+        for verb in ('dispatch', 'reap'):
+            for env, extra, expected in cases:
+                with self.subTest(verb=verb, env=env, extra=extra), \
+                     patch.dict(os.environ, env, clear=True), \
+                     patch.object(d, 'checkout_root', return_value=self.root), \
+                     patch.object(d, 'core_binary', return_value='fixture-core'), \
+                     patch.object(d, 'core', side_effect=[state, self.shown, state, self.shown]), \
+                     patch.object(d, 'caller_lead', return_value=(None, None)), \
+                     patch.object(d, 'dispatch_one', return_value={}) as dispatch, \
+                     patch.object(d, 'reap_one', return_value={}) as reap, redirect_stdout(io.StringIO()):
+                    self.assertEqual(d.main([verb, self.item['id'], '--json', *extra]), 0)
+                    self.assertEqual((dispatch if verb == 'dispatch' else reap).call_args.args[-1], expected)
+                    self.assertNotIn('TMUX', d.clean_environment())
+                    self.assertIsNone(d.caller_tmux_socket({}))
 
     def test_caller_identity_before_cleaning_and_across_repos(self):
         principal = {'session': 'codex-authenticated', 'proof': 'sha256:fixture'}
