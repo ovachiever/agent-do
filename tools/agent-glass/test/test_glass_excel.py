@@ -967,6 +967,58 @@ class ServerTests(FixtureCase):
             act("navigate", url=server.url, waitUntil="load")
             self.assertTrue(evaluate("window.__GLASS_READY__"))
             self.assertEqual(
+                evaluate("document.querySelector('.blade-brand').textContent"),
+                "agent-doglass",
+            )
+            self.assertEqual(
+                evaluate("document.getElementById('chatTab').textContent"),
+                "Ask & Edit",
+            )
+            self.assertEqual(
+                evaluate("document.getElementById('modelPill').textContent"), "Neon ⌄"
+            )
+            self.assertEqual(
+                evaluate("[state.model, $('effort').value, $('harness').value]"),
+                ["neon", "high", "auto"],
+            )
+            self.assertEqual(
+                evaluate(
+                    "Array.from(document.querySelectorAll('[data-model]'), b=>b.dataset.model)"
+                ),
+                ["neon", "carbon", "opus", "sonnet", "astra", "sol"],
+            )
+            self.assertEqual(
+                evaluate(
+                    "Array.from(document.querySelectorAll('.quick-start dt'), el=>el.textContent)"
+                ),
+                ["Target", "Ask", "Edit live"],
+            )
+            self.assertIn(
+                "Every formula is checked before saving.",
+                evaluate("document.querySelector('.quick-start').textContent"),
+            )
+            self.assertEqual(evaluate("$('newChat').textContent"), "+ New")
+            self.assertEqual(
+                evaluate(
+                    "[$('question').placeholder, $('question').getAttribute('aria-label')]"
+                ),
+                ["Ask a question or describe a live edit…"] * 2,
+            )
+            self.assertTrue(
+                evaluate(
+                    "document.querySelector('.blade-masthead').getBoundingClientRect().bottom "
+                    "<= document.querySelector('.blade-nav').getBoundingClientRect().top"
+                )
+            )
+            act("click", selector="#modelPill")
+            self.assertTrue(
+                evaluate(
+                    "$('modelMenu').getBoundingClientRect().top "
+                    ">= document.querySelector('.blade-header').getBoundingClientRect().bottom - 1"
+                )
+            )
+            act("press", key="Escape")
+            self.assertEqual(
                 evaluate(
                     "document.querySelector('aside').getBoundingClientRect().width"
                 ),
@@ -978,6 +1030,34 @@ class ServerTests(FixtureCase):
                 ),
                 900,
             )
+            act("click", selector='td[data-cell="B4"]')
+            self.assertEqual(
+                evaluate("$('anchorLabel').textContent"), "Selected: Assumptions!B4"
+            )
+            self.assertTrue(
+                evaluate(
+                    "document.querySelector('.selection-chip').classList.contains('selected') && !$('clearSelection').hidden"
+                )
+            )
+            screenshot_dir = os.environ.get("GLASS_EXCEL_SCREENSHOT_DIR")
+            if screenshot_dir:
+                destination = Path(screenshot_dir).resolve()
+                destination.mkdir(parents=True, exist_ok=True)
+                act("screenshot", path=str(destination / "quick-start.png"))
+            act("click", selector="#clearSelection")
+            self.assertEqual(
+                evaluate("$('anchorLabel').textContent"),
+                "Whole workbook · Click or drag cells to target a range",
+            )
+            self.assertTrue(
+                evaluate(
+                    "!document.querySelector('.selection-chip').classList.contains('selected') && $('clearSelection').hidden"
+                )
+            )
+            act("fill", selector="#location", value="A1:D10")
+            act("press", selector="#location", key="Enter")
+            wait("$('anchorLabel').textContent==='Selected: Assumptions!A1:D10'")
+            self.assertFalse(evaluate("$('clearSelection').hidden"))
             act("click", selector='td[data-cell="B4"]')
             act("press", key="Enter")
             self.assertTrue(evaluate("document.getElementById('editor').open"))
@@ -1000,10 +1080,7 @@ class ServerTests(FixtureCase):
                 ),
                 True,
             )
-            screenshot_dir = os.environ.get("GLASS_EXCEL_SCREENSHOT_DIR")
             if screenshot_dir:
-                destination = Path(screenshot_dir).resolve()
-                destination.mkdir(parents=True, exist_ok=True)
                 act("screenshot", path=str(destination / "history.png"))
             act("click", selector="#chatTab")
             act("fill", selector="#question", value="Why does price change?")
@@ -1015,6 +1092,7 @@ class ServerTests(FixtureCase):
                 "Compare the forecast.",
                 evaluate("document.getElementById('chat').textContent"),
             )
+            self.assertTrue(evaluate("document.querySelector('.quick-start')===null"))
             act("click", selector="#chat .thread button:text-is('Apply Edit →')")
             wait("document.getElementById('historyTab').textContent==='History (2)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 300)
@@ -1026,6 +1104,7 @@ class ServerTests(FixtureCase):
                 "document.querySelector('#chat .receipt')===null && document.querySelector('#chat .thread')===null"
             )
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            self.assertTrue(evaluate("document.querySelector('.quick-start')!==null"))
             act("click", selector="#historyTab")
             act("click", selector=".original button:text-is('Revert')")
             wait("document.getElementById('historyTab').textContent==='History'")
@@ -1045,7 +1124,7 @@ class ServerTests(FixtureCase):
             act("press", key="Meta+k")
             self.assertEqual(
                 evaluate("document.getElementById('anchorLabel').textContent"),
-                "Whole workbook",
+                "Whole workbook · Click or drag cells to target a range",
             )
             act("fill", selector="#question", value="First line")
             act("press", selector="#question", key="Shift+Enter")
@@ -1078,6 +1157,12 @@ class ServerTests(FixtureCase):
                     "document.getElementById('status').getBoundingClientRect().bottom"
                 ),
                 844,
+            )
+            self.assertTrue(
+                evaluate(
+                    "['.blade-masthead','.blade-nav','.selection-chip'].every(selector=>{"
+                    "const el=document.querySelector(selector);return el.scrollWidth<=el.clientWidth;})"
+                )
             )
             if screenshot_dir:
                 act("screenshot", path=str(destination / "mobile.png"))
@@ -1166,7 +1251,7 @@ class ServerTests(FixtureCase):
     def test_http_end_to_end_and_handler_contract(self):
         observed = []
 
-        def ask(question, context, model_choice="opus"):
+        def ask(question, context, model_choice="neon"):
             observed.append((question, context, model_choice))
             return {
                 "answer": "Price is an input.",
@@ -1175,7 +1260,7 @@ class ServerTests(FixtureCase):
                 "suggested_edit": "Set price to 200",
             }
 
-        def edit(instruction, context, model_choice="opus"):
+        def edit(instruction, context, model_choice="neon"):
             return {
                 "summary": instruction,
                 "ops": [
@@ -1199,6 +1284,18 @@ class ServerTests(FixtureCase):
             status, workbook = self.request(server, "/api/workbook")
             self.assertEqual(status, 200)
             self.assertEqual(len(workbook["sheets"]), 3)
+            self.assertEqual(
+                workbook["model_controls"],
+                {
+                    "model": "neon",
+                    "effort": "high",
+                    "harness": "auto",
+                    "effort_explicit": False,
+                },
+            )
+            status, _ = self.request(server, "/api/ask", {"question": "Why?"})
+            self.assertEqual(status, 200)
+            self.assertEqual(observed.pop()[2], "neon")
             status, inspect = self.request(
                 server, "/api/inspect-range", {"sheet": "Assumptions", "range": "B4:B8"}
             )

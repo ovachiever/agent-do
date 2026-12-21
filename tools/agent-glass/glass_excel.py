@@ -1652,7 +1652,7 @@ def excel_select(body, path):
 class ExcelGlassServer:
     """Loopback-only studio. start()/close() never launch a browser or desktop app.
 
-    ask_handler(question, context, model_choice='opus') returns
+    ask_handler(question, context, model_choice='neon') returns
     {answer, citations, contradictions, suggested_edit}. nl_apply_handler with
     the same signature returns {summary, ops}. Without injected handlers, the
     shared Glass model router handles questions and edit plans. The shared
