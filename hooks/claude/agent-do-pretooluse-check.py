@@ -457,11 +457,17 @@ def context_fetch_command_for_raw_docs(command: str) -> str:
     return f"agent-do context fetch {url}"
 
 
-SUBAGENT_TOOLS = frozenset({"invoke_subagent", "Agent", "Task"})
+SUBAGENT_TOOLS = frozenset(
+    {"invoke_subagent", "Agent", "Task", "task", "Subagent", "subagent", "spawn_agent"}
+)
 READ_ONLY_SUBAGENT_TYPES = frozenset({"research", "explore", "plan"})
 NON_WORKER_SUBAGENT_TYPES = frozenset({"image-generator"})
-_MANNA_WORK_ORDER_RE = re.compile(
-    r"\bmn-[0-9a-f]{6}\b|\.handoff/|agent-do\s+manna\s+(?:claim|done|submit)\b",
+_MANNA_LIFECYCLE_CUSTODY_RE = re.compile(
+    r"\b(?:agent-do\s+manna|agent-manna|manna-core)\s+(?:claim|done|submit|abandon)\b",
+    re.IGNORECASE,
+)
+_MANNA_TICKET_REF_RE = re.compile(
+    r"\bmn-[0-9a-f]{6}\b|\.handoff/",
     re.IGNORECASE,
 )
 
@@ -515,33 +521,59 @@ def _find_project_roots(cwd: Path) -> tuple[Path | None, Path | None]:
     return None, None
 
 
-def _session_is_coord_overseer(agents_file: Path | None, session_id: str) -> bool:
+def _resolve_any_runtime_session_id(input_data: dict) -> str:
+    for key in (
+        "session_id",
+        "sessionId",
+        "sessionID",
+        "conversationId",
+        "conversation_id",
+    ):
+        val = input_data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    for env_key in (
+        "AGENT_DO_COORD_SESSION",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "CURSOR_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+        "DROID_SESSION_ID",
+        "AMP_THREAD_ID",
+    ):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _session_coord_role(agents_file: Path | None, session_id: str) -> str | None:
     env_home = os.environ.get("AGENT_DO_COORD_HOME", "").strip()
     if env_home and (Path(env_home) / "agents.json").is_file():
         agents_file = Path(env_home) / "agents.json"
     if agents_file is None or not session_id or session_id == "default":
-        return False
+        return None
     try:
         raw = json.loads(agents_file.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return False
+        return None
     records = (
         raw.get("agents")
         if isinstance(raw, dict) and isinstance(raw.get("agents"), dict)
         else raw
     )
     if not isinstance(records, dict):
-        return False
+        return None
     compact = re.sub(r"[^A-Za-z0-9]", "", session_id).lower()
     agent_key = f"session-{compact[:12]}" if compact else ""
     for key, rec in records.items():
         if not isinstance(rec, dict):
             continue
-        if (
-            rec.get("role") != "overseer"
-            or rec.get("dead") is True
-            or rec.get("stopped") is True
-        ):
+        if rec.get("dead") is True or rec.get("stopped") is True:
+            continue
+        role = rec.get("role")
+        if not isinstance(role, str) or not role.strip():
             continue
         manna_session = (
             (rec.get("manna") or {}).get("session")
@@ -558,8 +590,8 @@ def _session_is_coord_overseer(agents_file: Path | None, session_id: str) -> boo
                 and manna_session.endswith("-" + compact[:16])
             )
         ):
-            return True
-    return False
+            return role.strip().lower()
+    return None
 
 
 def _subagent_denial_reason(input_data: dict) -> str | None:
@@ -570,6 +602,7 @@ def _subagent_denial_reason(input_data: dict) -> str | None:
         str(
             tool_input.get("TypeName")
             or tool_input.get("subagent_type")
+            or tool_input.get("agent")
             or tool_input.get("type")
             or ""
         )
@@ -587,26 +620,43 @@ def _subagent_denial_reason(input_data: dict) -> str | None:
 
     combined_text = " ".join(
         str(tool_input.get(field) or "")
-        for field in ("Prompt", "prompt", "description", "Role", "role")
+        for field in ("Prompt", "prompt", "description", "Role", "role", "instructions")
     )
-    match = _MANNA_WORK_ORDER_RE.search(combined_text)
-    if match:
-        token = match.group(0)
-        item_hint = token if token.lower().startswith("mn-") else "<mn-id>"
+
+    # Law 1: No in-process subagent can hold independent Manna claim/done custody.
+    custody_match = _MANNA_LIFECYCLE_CUSTODY_RE.search(combined_text)
+    if custody_match:
         return (
-            f"Refusing in-process subagent launch for Manna work ({token}): Manna work orders must never run inside same-model subagents. "
-            f"Seal the handoff and dispatch an isolated cross-lab worker via `agent-do manna dispatch {item_hint}`."
+            f"Refusing subagent Manna custody command ({custody_match.group(0)}): "
+            "in-process subagents share the parent process and cannot hold Manna claims. "
+            "Dispatch an isolated cross-lab worker via `agent-do manna dispatch <mn-id>`."
         )
 
-    session_id = _resolve_session_id(input_data)
-    if subagent_type not in READ_ONLY_SUBAGENT_TYPES and _session_is_coord_overseer(
-        agents_file, session_id
-    ):
+    is_read_only_helper = subagent_type in READ_ONLY_SUBAGENT_TYPES
+    session_id = _resolve_any_runtime_session_id(input_data)
+    role = _session_coord_role(agents_file, session_id)
+
+    # Law 2: Coord `overseer` Leads are read-only supervisors; they dispatch cross-lab workers,
+    # never write-capable in-process subagents (read-only research/Explore discovery stays allowed).
+    if role == "overseer" and not is_read_only_helper:
         return (
-            "Refusing builder subagent launch from a Coord `overseer` Lead in a Manna repository: "
-            "overseer Leads orchestrate isolated cross-lab workers via `agent-do manna dispatch <mn-id>` "
-            "(read-only `research` / `Explore` subagents remain permitted for codebase discovery when not executing a Manna ticket)."
+            "Refusing write-capable subagent launch from a Coord `overseer` Lead in a Manna repository: "
+            "overseer Leads dispatch isolated cross-lab workers via `agent-do manna dispatch <mn-id>` "
+            "(read-only `research` / `Explore` subagents remain permitted for codebase discovery)."
         )
+
+    # Law 3: Non-builder sessions (e.g., a fresh Lead that has not yet set a Coord role)
+    # cannot delegate Manna tickets / .handoff/ work orders to write-capable subagents,
+    # while claimed `builder` workers remain free to use read-only or internal helpers in their own lane.
+    if role != "builder" and not is_read_only_helper:
+        ticket_match = _MANNA_TICKET_REF_RE.search(combined_text)
+        if ticket_match:
+            token = ticket_match.group(0)
+            item_hint = token if token.lower().startswith("mn-") else "<mn-id>"
+            return (
+                f"Refusing write-capable subagent launch for Manna work ({token}) from a non-builder session: "
+                f"seal the handoff and dispatch an isolated cross-lab worker via `agent-do manna dispatch {item_hint}`."
+            )
     return None
 
 

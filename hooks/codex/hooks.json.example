@@ -64,7 +64,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Agent|Task|spawn_agent",
         "hooks": [
           {
             "type": "command",

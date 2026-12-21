@@ -26,6 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+
 def resolve_repo() -> Path | None:
     explicit = os.environ.get("AGENT_DO_REPO", "").strip()
     if explicit:
@@ -33,8 +34,10 @@ def resolve_repo() -> Path | None:
     else:
         # A source checkout owns itself; installed copies use the breadcrumb.
         candidates = [Path(__file__).resolve().parents[2]]
-        homes = [Path(os.environ.get("AGENT_DO_HOME") or Path.home() / ".agent-do"),
-                 Path.home() / ".agent-do"]
+        homes = [
+            Path(os.environ.get("AGENT_DO_HOME") or Path.home() / ".agent-do"),
+            Path.home() / ".agent-do",
+        ]
         for home in dict.fromkeys(homes):
             try:
                 installed = (home / "install-path").read_text().strip()
@@ -43,12 +46,18 @@ def resolve_repo() -> Path | None:
             except OSError:
                 pass
     for candidate in candidates:
-        if all((candidate / name).is_file() for name in (
-            "lib/hook_identity.py", "lib/hook_runner.py", "lib/runtimes.json",
-            "lib/launch-identity.json",
-        )):
+        if all(
+            (candidate / name).is_file()
+            for name in (
+                "lib/hook_identity.py",
+                "lib/hook_runner.py",
+                "lib/runtimes.json",
+                "lib/launch-identity.json",
+            )
+        ):
             return candidate.resolve()
     return None
+
 
 ROOT = resolve_repo()
 if ROOT is None:
@@ -69,6 +78,7 @@ COMMAND_TOOLS = {"Bash", "shell_command"}
 PATCH_TOOL = "apply_patch"
 FILE_TOOLS = {"Read": "Read", "edit_file": "Edit", "create_file": "Write"}
 EDIT_TOOLS = {"edit_file", "create_file", PATCH_TOOL}
+SUBAGENT_TOOLS = {"Task", "task", "Agent", "subagent"}
 
 # The scripts each event runs, in order. What one may take is its registered
 # timeout; `budgets()` adds them up for the plugin's own bound.
@@ -103,12 +113,18 @@ def budgets() -> dict[str, int]:
 def event_budget_hooks(event: str, hooks: tuple) -> tuple:
     """The scripts one event may wait on: an edit and a command run different PostToolUse scripts."""
     if event == "PostToolUse":
-        return max(hooks, hook_runner.SHELL_POST_HOOKS, key=lambda rows: sum(s for _n, s in rows))
+        return max(
+            hooks,
+            hook_runner.SHELL_POST_HOOKS,
+            key=lambda rows: sum(s for _n, s in rows),
+        )
     return hooks
 
 
 def clear_list() -> list[str]:
-    contract = json.loads((ROOT / "lib/launch-identity.json").read_text(encoding="utf-8"))
+    contract = json.loads(
+        (ROOT / "lib/launch-identity.json").read_text(encoding="utf-8")
+    )
     return [row["name"] for row in contract["clear"]]
 
 
@@ -122,8 +138,13 @@ def describe() -> dict:
     return {
         "contract": CONTRACT,
         "clear": clear_list(),
-        "pin": {"names": list(PIN_NAMES), "token_min_bytes": hook_identity.MANNA_TOKEN_MIN_BYTES},
-        "pane": {"TMUX": pane.tmux, "TMUX_PANE": pane.pane_id} if pane is not None else None,
+        "pin": {
+            "names": list(PIN_NAMES),
+            "token_min_bytes": hook_identity.MANNA_TOKEN_MIN_BYTES,
+        },
+        "pane": {"TMUX": pane.tmux, "TMUX_PANE": pane.pane_id}
+        if pane is not None
+        else None,
         "budgets_ms": budgets(),
     }
 
@@ -139,7 +160,9 @@ def child_env(session: str) -> dict[str, str]:
         cleared -= set(PIN_NAMES)
     env = {name: value for name, value in os.environ.items() if name not in cleared}
     env["AMP_THREAD_ID"] = session
-    env["AGENT_DO_COORD_SESSION"] = env["MANNA_SESSION_ID"].strip() if hook_identity.complete_pin(env) else session
+    env["AGENT_DO_COORD_SESSION"] = (
+        env["MANNA_SESSION_ID"].strip() if hook_identity.complete_pin(env) else session
+    )
     env["AGENT_DO_COORD_RUNTIME"] = RUNTIME
     env["MANNA_OPERATOR"] = "0"
     return hook_runner.session_env(ROOT, env, own_pane(), RUNTIME)
@@ -169,9 +192,15 @@ def tool_call(tool: str, arguments: dict, cwd: Path) -> tuple[str, dict]:
     if tool in COMMAND_TOOLS:
         return "Bash", {"command": text(arguments.get("command", arguments.get("cmd")))}
     if tool in FILE_TOOLS and text(arguments.get("path")):
-        return FILE_TOOLS[tool], {"file_path": str(cwd / os.path.expanduser(text(arguments["path"])))}
+        return FILE_TOOLS[tool], {
+            "file_path": str(cwd / os.path.expanduser(text(arguments["path"])))
+        }
     if tool == PATCH_TOOL:
-        return "apply_patch", {"patch": text(arguments.get("patch", arguments.get("input")))}
+        return "apply_patch", {
+            "patch": text(arguments.get("patch", arguments.get("input")))
+        }
+    if tool in SUBAGENT_TOOLS:
+        return tool, dict(arguments)
     return tool, {}
 
 
@@ -185,25 +214,50 @@ def handle(event: str, payload: dict) -> dict:
         directory = text(arguments.get("workdir", arguments.get("cwd")))
         if directory:
             cwd = cwd / os.path.expanduser(directory)
-    if event not in EVENT_HOOKS or not session.startswith("T-") or not cwd.is_absolute() or not cwd.is_dir():
+    if (
+        event not in EVENT_HOOKS
+        or not session.startswith("T-")
+        or not cwd.is_absolute()
+        or not cwd.is_dir()
+    ):
         return {}
 
     env = child_env(session)
-    base: dict[str, object] = {"session_id": session, "cwd": str(cwd), "hook_event_name": event}
+    base: dict[str, object] = {
+        "session_id": session,
+        "cwd": str(cwd),
+        "hook_event_name": event,
+    }
     if text(payload.get("model")):
         base["model"] = text(payload["model"])
     hooks = EVENT_HOOKS[event]
 
     if event == "UserPromptSubmit":
-        base["prompt"] = payload["prompt"] if isinstance(payload.get("prompt"), str) else ""
+        base["prompt"] = (
+            payload["prompt"] if isinstance(payload.get("prompt"), str) else ""
+        )
     elif event in ("PreToolUse", "PostToolUse"):
         tool = text(payload.get("tool"))
         base["tool_name"], base["tool_input"] = tool_call(tool, arguments, cwd)
         if event == "PreToolUse":
-            hooks = hooks if tool in COMMAND_TOOLS else hook_runner.FILE_HOOKS if tool in FILE_TOOLS else (("agent-do-touch-ledger.py", 5),) if tool == PATCH_TOOL else ()
+            hooks = (
+                hooks
+                if tool in COMMAND_TOOLS
+                else (("agent-do-pretooluse-check.py", 5),)
+                if tool in SUBAGENT_TOOLS
+                else hook_runner.FILE_HOOKS
+                if tool in FILE_TOOLS
+                else (("agent-do-touch-ledger.py", 5),)
+                if tool == PATCH_TOOL
+                else ()
+            )
         elif tool in COMMAND_TOOLS:
             # The prose ledger records documents a finished command wrote.
-            hooks = hook_runner.SHELL_POST_HOOKS if text(arguments.get("command", arguments.get("cmd"))) else ()
+            hooks = (
+                hook_runner.SHELL_POST_HOOKS
+                if text(arguments.get("command", arguments.get("cmd")))
+                else ()
+            )
         elif tool not in EDIT_TOOLS:
             hooks = ()
     elif event == "Stop":
@@ -221,17 +275,31 @@ def handle(event: str, payload: dict) -> dict:
 
     contexts: list[str] = []
     for name, seconds in hooks:
-        if event == "Stop" and base.get("stop_hook_active") and name != "agent-do-hygiene-stop-gate.py":
+        if (
+            event == "Stop"
+            and base.get("stop_hook_active")
+            and name != "agent-do-hygiene-stop-gate.py"
+        ):
             continue
         answer = hook_runner.run_script(ROOT, name, seconds, base, cwd, env)
         message = hook_runner.context_of(answer)
         if event == "PreToolUse":
             specific = answer.get("hookSpecificOutput")
-            if isinstance(specific, dict) and specific.get("permissionDecision") == "deny":
-                return {"deny": text(specific.get("permissionDecisionReason")) or message or "Blocked by an agent-do hook"}
+            if (
+                isinstance(specific, dict)
+                and specific.get("permissionDecision") == "deny"
+            ):
+                return {
+                    "deny": text(specific.get("permissionDecisionReason"))
+                    or message
+                    or "Blocked by an agent-do hook"
+                }
         # Only an explicit block continues a turn; a receipt alone never loops it.
         if event == "Stop" and answer.get("decision") == "block":
-            reply = {"continue": message or "agent-do has something for this session before it stops"}
+            reply = {
+                "continue": message
+                or "agent-do has something for this session before it stops"
+            }
             if name == "agent-do-hygiene-stop-gate.py":
                 reply["hygieneContinuation"] = True
             return reply

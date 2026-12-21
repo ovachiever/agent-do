@@ -267,7 +267,14 @@ def run_event(raw: dict[str, Any], event: str, repo: Path) -> dict[str, Any]:
         hooks = [("touch-ledger.py", 4), ("prose-lint.py", 4), ("prompt-router.py", 8)]
     elif event == "preToolUse":
         hooks = [("touch-ledger.py", 4)]
-        if payload.get("tool_name") in {"Bash", "Agent", "Task"}:
+        if payload.get("tool_name") in {
+            "Bash",
+            "Agent",
+            "Task",
+            "task",
+            "subagent",
+            "Subagent",
+        }:
             hooks.append(("pretooluse-check.py", 8))
     elif event in {"afterFileEdit", "afterShellExecution"}:
         hooks = [("touch-ledger.py", 4)]
