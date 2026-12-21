@@ -31,7 +31,8 @@ from test_glass_pdf import fixture as pdf_fixture  # noqa: E402
 import glass  # noqa: E402
 import glass_excel as excel  # noqa: E402
 import glass_pdf as pdf  # noqa: E402
-from glass_session import GlassSession  # noqa: E402
+from glass_core import GlassModelRouter, classify_target  # noqa: E402
+from glass_session import GlassSession, PROCESS_CATALOG, _TurnProgress  # noqa: E402
 
 ANSWER = {
     "answer": "Check the stated assumption against the inputs.",
@@ -70,6 +71,130 @@ class GlassCLI(unittest.TestCase):
         )
         self.assertEqual(process.returncode == 0, ok, process.stderr or process.stdout)
         return json.loads(process.stdout if ok else process.stderr)
+
+    def test_all_thirteen_processes_through_real_workbook_session(self):
+        path = workbook_fixture(self.root / "processes.xlsx")
+        with patch.dict(os.environ, {"AGENT_DO_GLASS_HOME": str(self.root / "vault")}):
+            session = GlassSession(classify_target(str(path)))
+            self.addCleanup(session.close)
+            for number, (process, scene) in enumerate(PROCESS_CATALOG.items()):
+                with self.subTest(process=process):
+                    inquiry = scene["action"] == "answer"
+                    response = {
+                        "action": scene["action"],
+                        "process": process,
+                        "thought": "Checking the selected cells.",
+                        "summary": "Updated growth." if not inquiry else "",
+                        "edits": []
+                        if inquiry
+                        else [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": "B4",
+                                "value": 200 + number,
+                            }
+                        ],
+                        "answer": "The growth assumption drives the forecast [Assumptions!B4]."
+                        if inquiry
+                        else "",
+                        "citations": ["[Assumptions!B4]"] if inquiry else [],
+                    }
+                    session.router = GlassModelRouter(
+                        model_callable=lambda *args, **kwargs: response
+                    )
+                    before = path.read_bytes()
+                    anchor = session.anchor("Assumptions!B4")
+                    events = []
+                    with _TurnProgress(
+                        events.append, session, "Inspect growth", anchor
+                    ) as update:
+                        result = session.interact(
+                            "Inspect growth", anchor=anchor, on_progress=update
+                        )
+                    self.assertEqual(result["intent"], "ask" if inquiry else "apply")
+                    routed = [event for event in events if event["process"] == process]
+                    self.assertTrue(routed)
+                    self.assertEqual(routed[0]["steps"][1]["state"], "active")
+                    self.assertEqual(events[-1]["process"], process)
+                    self.assertFalse(events[-1]["active"])
+                    self.assertEqual(len(events[-1]["steps"]), 3 if inquiry else 4)
+                    self.assertEqual(
+                        events[-1]["boss_hp"],
+                        0.0 if scene["family"] == "battle" else 1.0,
+                    )
+                    if inquiry:
+                        self.assertEqual(path.read_bytes(), before)
+                        self.assertNotIn("checkpoint", json.dumps(routed).lower())
+                        self.assertIsNone(
+                            result["thread"]["turns"][-1]["suggested_edit"]
+                        )
+                    else:
+                        self.assertNotEqual(path.read_bytes(), before)
+                        self.assertEqual(
+                            excel.load_workbook_model(path)
+                            .sheets["Assumptions"]
+                            .cells["B4"]
+                            .value,
+                            200 + number,
+                        )
+                        self.assertEqual(
+                            events[-1]["steps"][2]["label"],
+                            "Recalculating dependent formulas",
+                        )
+            self.assertEqual(len(session.journal.list_transactions()), 9)
+
+    def test_passive_discovery_routes_and_legacy_thread_apply(self):
+        path = workbook_fixture(self.root / "passive-processes.xlsx")
+        with patch.dict(os.environ, {"AGENT_DO_GLASS_HOME": str(self.root / "vault")}):
+            session = GlassSession(classify_target(str(path)))
+            self.addCleanup(session.close)
+            before = path.read_bytes()
+            for process in ("explain", "synthesize", "audit", "lineage"):
+                response = {**ANSWER, "process": process}
+                session.router = GlassModelRouter(
+                    model_callable=lambda *args, **kwargs: response
+                )
+                events = []
+                anchor = session.anchor("Assumptions!B4")
+                with _TurnProgress(
+                    events.append, session, "Explain growth", anchor, passive=True
+                ) as update:
+                    result = session.interact(
+                        "Explain growth",
+                        anchor=anchor,
+                        passive=True,
+                        on_progress=update,
+                    )
+                self.assertEqual(events[0]["process"], "explain")
+                self.assertEqual(events[-1]["process"], process)
+                self.assertTrue(all(len(event["steps"]) == 3 for event in events))
+                self.assertNotIn("checkpoint", json.dumps(events).lower())
+                self.assertEqual(path.read_bytes(), before)
+            # Saved historical suggestions still drive explicit --from-thread edits.
+            received = []
+
+            def edit(*args, **kwargs):
+                received.append(args)
+                return {
+                    "summary": "Updated assumption.",
+                    "edits": [
+                        {
+                            "op": "set_cell",
+                            "sheet": "Assumptions",
+                            "cell": "B4",
+                            "value": 300,
+                        }
+                    ],
+                }
+
+            session.router = GlassModelRouter(model_callable=edit)
+            session.apply("", from_thread=result["thread"]["thread_id"])
+            self.assertIn(ANSWER["suggested_edit"], json.dumps(received))
+            self.assertEqual(
+                excel.load_workbook_model(path).sheets["Assumptions"].cells["B4"].value,
+                300,
+            )
 
     def test_checkpoint_export_and_restore_cli(self):
         path = workbook_fixture(self.root / "versions.xlsx")

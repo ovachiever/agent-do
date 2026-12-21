@@ -94,11 +94,11 @@ class SessionTests(unittest.TestCase):
         answer = {
             "thought": "Checking the selected sentence.",
             "action": "answer",
+            "process": "explain",
             "summary": "",
             "edits": [],
             "answer": "The text is selectable [p. 20].",
             "citations": ["[p. 20]"],
-            "suggested_edit": None,
         }
         model = Mock(return_value=answer)
         self.session.router = core.GlassModelRouter(model_callable=model)
@@ -111,7 +111,10 @@ class SessionTests(unittest.TestCase):
             apply.assert_not_called()
         self.assertEqual(model.call_count, 1)
         schema = model.call_args.kwargs["json_schema"]
-        self.assertEqual(next(iter(schema["properties"])), "thought")
+        self.assertEqual(
+            list(schema["properties"]),
+            ["action", "process", "thought", "summary", "edits", "answer", "citations"],
+        )
         model.return_value = {
             "answer": "An explanation.",
             "citations": [],
@@ -132,11 +135,11 @@ class SessionTests(unittest.TestCase):
         answer = {
             "thought": real_thought,
             "action": "answer",
+            "process": "explain",
             "summary": "",
             "edits": [],
             "answer": "The text is selectable.",
             "citations": [],
-            "suggested_edit": None,
         }
 
         def streamed(*args, **kwargs):
@@ -160,7 +163,7 @@ class SessionTests(unittest.TestCase):
 
         events = []
         ticker = sessions._TurnProgress(
-            events.append, self.session, "fit", {"quote": "x"}
+            events.append, self.session, "fit", {"quote": "x"}, mode="apply"
         )
         with ticker as update:
             update({"phase": "thinking", "thought": real_thought})
@@ -736,7 +739,7 @@ class OneTurnContracts(unittest.TestCase):
                 '{"thought":"Checking ',
                 "the ",
                 '\\"heading\\"',
-                ' now","action":"answer"}',
+                ' now"}',
             ):
                 stream.feed({"event": "step_update", "step": {"text_delta": chunk}})
         self.assertEqual(len(events), 2)
@@ -756,7 +759,7 @@ class OneTurnContracts(unittest.TestCase):
         steps = [
             {"id": i, "label": i} for i in ("locate", "think", "verify", "publish")
         ]
-        for elapsed, expected in ((6, False), (10.999, False), (11, True)):
+        for elapsed, expected in ((6, False), (9.499, False), (9.5, True)):
             with patch.object(sessions.time, "monotonic", return_value=100 + elapsed):
                 state = sessions.compute_progress_state(
                     steps=steps,
@@ -766,6 +769,7 @@ class OneTurnContracts(unittest.TestCase):
                     effort="low",
                     localized=True,
                     seed="fit text",
+                    process="fit_line",
                 )
             self.assertEqual(state["boss_mode"], expected)
             self.assertEqual(state["boss_name"], "Line-Wrap Hydra")
@@ -773,7 +777,7 @@ class OneTurnContracts(unittest.TestCase):
         seed = next(
             str(n) for n in range(100) if sessions.zlib.crc32(str(n).encode()) % 4 == 0
         )
-        with patch.object(sessions.time, "monotonic", return_value=106.5):
+        with patch.object(sessions.time, "monotonic", return_value=106):
             state = sessions.compute_progress_state(
                 steps=steps,
                 active_step_id="think",
@@ -788,7 +792,9 @@ class OneTurnContracts(unittest.TestCase):
         session = SimpleNamespace(
             router=core.GlassModelRouter(), target=SimpleNamespace(kind="pdf")
         )
-        ticker = sessions._TurnProgress(events.append, session, "fit", {"quote": "x"})
+        ticker = sessions._TurnProgress(
+            events.append, session, "fit", {"quote": "x"}, mode="apply"
+        )
         with self.assertRaises(ValueError):
             with ticker as update:
                 update({"phase": "verify", "thought": "Verifying"})
@@ -799,6 +805,316 @@ class OneTurnContracts(unittest.TestCase):
         self.assertIn("Stopped", events[-1]["thought"])
         self.assertEqual(events[-1]["steps"][2]["state"], "failed")
         self.assertEqual(events[-1]["steps"][3]["state"], "pending")
+
+
+class ProcessStateMachineTests(unittest.TestCase):
+    discovery = {"explain", "synthesize", "audit", "lineage"}
+    craft = {"restyle", "structure", "model_data", "draft"}
+    battle = {"fit_line", "cut_slop", "fix_layout", "fix_formula", "reconcile_drift"}
+
+    def response(self, process):
+        action = "answer" if process in self.discovery else "edit"
+        return {
+            "action": action,
+            "process": process,
+            "thought": "Checking the target.",
+            "summary": "Updated target." if action == "edit" else "",
+            "edits": [{"file": "x", "search": "a", "replace": "b"}]
+            if action == "edit"
+            else [],
+            "answer": "This follows from the supplied evidence."
+            if action == "answer"
+            else "",
+            "citations": [],
+        }
+
+    def test_all_processes_domain_steps_and_scene_gauges(self):
+        self.assertEqual(
+            set(sessions.PROCESS_CATALOG), self.discovery | self.craft | self.battle
+        )
+        for process in sessions.PROCESS_CATALOG:
+            for target in ("pdf", "excel", "web", "native_app"):
+                for localized in (True, False):
+                    with self.subTest(
+                        process=process, target=target, localized=localized
+                    ):
+                        inquiry = process in self.discovery
+                        steps = sessions.steps_for_process(
+                            process,
+                            target_kind=target,
+                            model_title="Astra",
+                            localized=localized,
+                        )
+                        ids = [step["id"] for step in steps]
+                        self.assertEqual(
+                            ids,
+                            ["locate", "think", "publish"]
+                            if inquiry
+                            else ["locate", "think", "verify", "publish"],
+                        )
+                        labels = " ".join(row["label"] for row in steps)
+                        self.assertIn("Astra", labels)
+                        if inquiry:
+                            self.assertNotIn("typesetting", labels.lower())
+                            self.assertNotIn("checkpoint", labels.lower())
+                        else:
+                            expected = {
+                                "pdf": "Verifying and typesetting",
+                                "excel": "Recalculating dependent formulas",
+                            }.get(target, "Applying live source patch")
+                            self.assertEqual(steps[2]["label"], expected)
+                        states = []
+                        for index, phase in enumerate(ids + [None]):
+                            with patch.object(
+                                sessions.time, "monotonic", return_value=100 + index
+                            ):
+                                states.append(
+                                    sessions.compute_progress_state(
+                                        steps=steps,
+                                        active_step_id=phase,
+                                        thought="",
+                                        started_monotonic=100,
+                                        effort="low",
+                                        localized=localized,
+                                        seed="test",
+                                        process=process,
+                                    )
+                                )
+                        fill = process not in self.battle
+                        gauges = [state["boss_hp"] for state in states]
+                        self.assertEqual(gauges, sorted(gauges, reverse=not fill))
+                        self.assertEqual(gauges[-1], 1.0 if fill else 0.0)
+                        for state in states:
+                            self.assertEqual(
+                                state["gauge_mode"], "fill" if fill else "drain"
+                            )
+                            self.assertEqual(
+                                state["scene_family"],
+                                "discovery"
+                                if inquiry
+                                else "craft"
+                                if fill
+                                else "battle",
+                            )
+                            scene = sessions.PROCESS_CATALOG[process]
+                            for field, key in (
+                                ("boss_name", "title"),
+                                ("scene_completion", "completion"),
+                                ("backdrop_asset", "backdrop"),
+                                ("actor_asset", "actor"),
+                                ("mote_asset", "mote"),
+                                ("prop_asset", "prop"),
+                            ):
+                                self.assertEqual(state[field], scene[key])
+                            self.assertGreaterEqual(state["boss_hp"], 0)
+                            self.assertLessEqual(state["boss_hp"], 1)
+
+    def test_schema_order_validation_and_subtraction(self):
+        for schema in sessions.INTERACT_SCHEMA.values():
+            self.assertEqual(
+                list(schema["properties"]),
+                [
+                    "action",
+                    "process",
+                    "thought",
+                    "summary",
+                    "edits",
+                    "answer",
+                    "citations",
+                ],
+            )
+            self.assertNotIn("suggested_edit", json.dumps(schema))
+        self.assertNotIn("suggested_edit", sessions.INTERACT_PROMPT)
+        schema = sessions.INTERACT_SCHEMA["code"]
+        for process in sessions.PROCESS_CATALOG:
+            answer = self.response(process)
+            events = []
+            model = Mock(return_value=answer)
+            router = core.GlassModelRouter(model_callable=model)
+            kwargs = dict(
+                context={},
+                json_schema=schema,
+                system_prompt=sessions.INTERACT_PROMPT,
+                on_progress=events.append,
+            )
+            self.assertEqual(router.plan_or_answer("Inspect target", **kwargs), answer)
+            self.assertEqual(events[-1]["process"], process)
+            self.assertEqual(events[-1]["action"], answer["action"])
+            for invalid in (
+                "unknown",
+                [],
+                None,
+                "draft" if process in self.discovery else "explain",
+            ):
+                model.return_value = {**answer, "process": invalid}
+                with (
+                    self.subTest(process=process, invalid=invalid),
+                    self.assertRaises(core.GlassError),
+                ):
+                    router.plan_or_answer("Inspect target", **kwargs)
+            model.return_value = {**answer, "suggested_edit": "Unrequested change"}
+            with self.assertRaises(core.GlassError):
+                router.plan_or_answer("Inspect target", **kwargs)
+
+    def test_nonstreaming_backends_emit_final_route(self):
+        response = self.response("synthesize")
+        for backend in ("fixture", "callable", "api"):
+            with self.subTest(backend=backend):
+                events = []
+                router = core.GlassModelRouter(
+                    harness="api", model_callable=Mock(return_value=response)
+                )
+                router._fixtures = [response] if backend == "fixture" else None
+                if backend == "api":
+                    router.model_callable = None
+                with patch.object(router, "_api_call", return_value=response) as api:
+                    router.plan_or_answer(
+                        "Summarize",
+                        context={},
+                        json_schema=sessions.INTERACT_SCHEMA["code"],
+                        system_prompt=sessions.INTERACT_PROMPT,
+                        on_progress=events.append,
+                    )
+                self.assertEqual(
+                    events[-1],
+                    {
+                        "phase": "thinking",
+                        "action": "answer",
+                        "process": "synthesize",
+                        "thought": response["thought"],
+                    },
+                )
+                self.assertEqual(api.call_count, int(backend == "api"))
+
+    def test_route_tokens_arrive_before_status_with_every_chunk_boundary(self):
+        for process in sessions.PROCESS_CATALOG:
+            response = self.response(process)
+            prefix = json.dumps({k: response[k] for k in ("action", "process")})[:-1]
+            events = []
+            stream = harness._PublicStatusStream(events.append)
+            with patch.object(harness.time, "monotonic", return_value=1):
+                for character in prefix:
+                    stream.feed(
+                        {"event": "step_update", "step": {"text_delta": character}}
+                    )
+            self.assertEqual(
+                events[0],
+                {"phase": "thinking", "action": response["action"], "thought": ""},
+            )
+            self.assertEqual(events[-1]["process"], process)
+            self.assertEqual(events[-1]["thought"], "")
+            stream.feed(
+                {
+                    "event": "step_update",
+                    "step": {"text_delta": ', "thought":"Checking'},
+                }
+            )
+            stream.finish(response)
+            self.assertEqual(events[-1]["thought"], response["thought"])
+
+    def test_stream_ignores_nested_fields_and_private_events(self):
+        events = []
+        stream = harness._PublicStatusStream(events.append)
+        for kind in ("thinking", "reasoning", "thinking_delta", "reasoning_delta"):
+            stream.feed(
+                {
+                    "event": "step_update",
+                    "step": {
+                        "type": kind,
+                        "text_delta": json.dumps(self.response("audit")),
+                    },
+                }
+            )
+        stream.feed(
+            {
+                "event": "step_update",
+                "step": {
+                    "text_delta": json.dumps(
+                        {
+                            "edits": [
+                                {
+                                    "action": "edit",
+                                    "process": "draft",
+                                    "thought": "private nested",
+                                }
+                            ],
+                            "answer": '"process":"audit"',
+                            "action": "answer",
+                            "process": "explain",
+                        }
+                    )
+                },
+            }
+        )
+        self.assertEqual(
+            events,
+            [
+                {
+                    "phase": "thinking",
+                    "action": "answer",
+                    "process": "explain",
+                    "thought": "",
+                }
+            ],
+        )
+
+    def test_t0_modes_and_live_checklist_swap(self):
+        session = SimpleNamespace(
+            router=core.GlassModelRouter(), target=SimpleNamespace(kind="pdf")
+        )
+        for mode, passive, expected in (
+            ("ask", False, "explain"),
+            (None, True, "explain"),
+            ("apply", False, "fix_layout"),
+            (None, False, None),
+        ):
+            events = []
+            ticker = sessions._TurnProgress(
+                events.append,
+                session,
+                "Inspect",
+                {"quote": "x"},
+                mode=mode,
+                passive=passive,
+            )
+            ticker._emit()
+            self.assertEqual(events[0]["process"], expected)
+            self.assertEqual(
+                len(events[0]["steps"]),
+                2 if expected is None else 3 if expected == "explain" else 4,
+            )
+        ticker = sessions._TurnProgress(
+            events.append, session, "Inspect", {}, mode="apply"
+        )
+        self.assertEqual(ticker.process, "draft")
+        for process in sessions.PROCESS_CATALOG:
+            ticker = sessions._TurnProgress(events.append, session, "Inspect", {})
+            ticker.update({"action": sessions.PROCESS_CATALOG[process]["action"]})
+            ticker.update({"process": process})
+            self.assertEqual(events[-1]["process"], process)
+            self.assertEqual(events[-1]["steps"][1]["state"], "active")
+            self.assertEqual(
+                len(events[-1]["steps"]), 3 if process in self.discovery else 4
+            )
+
+    def test_socratic_schema_and_legacy_default(self):
+        self.assertEqual(next(iter(core.SOCRATIC_SCHEMA["properties"])), "process")
+        model = Mock(
+            return_value={
+                "answer": "OK",
+                "citations": [],
+                "contradictions": [],
+                "suggested_edit": None,
+            }
+        )
+        router = core.GlassModelRouter(model_callable=model)
+        self.assertEqual(router.ask_socratic("Why?")["process"], "explain")
+        for process in self.discovery:
+            model.return_value["process"] = process
+            self.assertEqual(router.ask_socratic("Why?")["process"], process)
+        model.return_value["process"] = "draft"
+        with self.assertRaises(core.GlassError):
+            router.ask_socratic("Why?")
 
 
 class BrowserProvisioningTests(unittest.TestCase):
@@ -981,7 +1297,11 @@ class SpriteAssetTests(unittest.TestCase):
                 (sprites.SPRITES_DIR / f"{key}.png").read_bytes(),
             )
         urls.clear()
-        self.assertEqual(len(sprites.sprite_data_urls()), 8)
+        self.assertGreaterEqual(len(sprites.sprite_data_urls()), 8)
+        self.assertEqual(
+            len(sprites.sprite_data_urls()),
+            len(sprites.load_sprite_manifest()["assets"]),
+        )
         for name, key in sprite_build.BOSSES.items():
             self.assertEqual(sprites.boss_key_for_name(name), key)
         self.assertEqual(sprites.boss_key_for_name("UNKNOWN"), "boss-golem")
@@ -1191,11 +1511,14 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 evidence = sprite_build.build(media_call=media, run=run)
-            self.assertEqual(len(calls), 9)
+            self.assertEqual(len(calls), len(sprite_build.SUBJECTS) + 2)
             self.assertTrue(all(call["model"] == sprite_build.MODEL for call in calls))
-            self.assertEqual(len(list(output.glob("*.png"))), 8)
             self.assertEqual(
-                len(json.loads((output / "sprites.json").read_text())["assets"]), 8
+                len(list(output.glob("*.png"))), len(sprite_build.SUBJECTS) + 1
+            )
+            self.assertEqual(
+                len(json.loads((output / "sprites.json").read_text())["assets"]),
+                len(sprite_build.SUBJECTS) + 1,
             )
 
             # Repacking all saved images never spends another model request.
@@ -1268,7 +1591,7 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 evidence = sprite_build.build(media_call=media, run=run)
-                self.assertEqual(media.call_count, 8)
+                self.assertEqual(media.call_count, len(sprite_build.SUBJECTS) + 1)
                 for attempt in (2, 3):
                     sprite_build.build(
                         resume=evidence,
@@ -1277,7 +1600,9 @@ class SpritePackerTests(unittest.TestCase):
                         media_call=media,
                         run=run,
                     )
-                    self.assertEqual(media.call_count, 7 + attempt)
+                    self.assertEqual(
+                        media.call_count, len(sprite_build.SUBJECTS) + attempt
+                    )
                     manifest = json.loads((output / "sprites.json").read_text())
                     self.assertEqual(
                         manifest["assets"]["prism-slash"]["generation_attempt"], attempt
@@ -1290,7 +1615,7 @@ class SpritePackerTests(unittest.TestCase):
                         media_call=media,
                         run=run,
                     )
-                self.assertEqual(media.call_count, 10)
+                self.assertEqual(media.call_count, len(sprite_build.SUBJECTS) + 3)
                 self.assertFalse(output.exists())
                 self.assertEqual(
                     len(list(evidence.glob("rejected-assets-*/sprites.json"))), 3

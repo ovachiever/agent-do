@@ -413,24 +413,74 @@ def run_harness(
 
 
 class _PublicStatusStream:
-    """Only stream the response's public status field, never reasoning events."""
+    """Stream only top-level public routing/status fields, never reasoning events."""
 
     def __init__(self, callback):
         self.callback = callback
         self.text = ""
         self.last_at = float("-inf")
-        self.last = ""
+        self.last = None
+        self.routing = {}
 
-    def emit(self, snippet, phase="thinking", *, final=False):
+    def emit(self, snippet="", phase="thinking", *, final=False, routing=None):
+        routing_changed = any(
+            self.routing.get(k) != v for k, v in (routing or {}).items()
+        )
+        self.routing.update(routing or {})
+        event = {"phase": phase, **self.routing, "thought": snippet}
         now = time.monotonic()
         if (
             self.callback
-            and snippet
-            and snippet != self.last
-            and (final or now - self.last_at >= 0.12)
+            and (snippet or self.routing)
+            and event != self.last
+            and (final or routing_changed or now - self.last_at >= 0.12)
         ):
-            self.callback({"phase": phase, "thought": snippet})
-            self.last, self.last_at = snippet, now
+            self.callback(event)
+            self.last, self.last_at = event, now
+
+    def _fields(self):
+        # Decode top-level members in order. Nested edits and quoted artifact
+        # text must never masquerade as routing or a public status sentence.
+        decoder = json.JSONDecoder()
+        text = self.text.lstrip()
+        if not text.startswith("{"):
+            return {}
+        offset, fields = 1, {}
+        while offset < len(text):
+            while offset < len(text) and text[offset].isspace():
+                offset += 1
+            try:
+                key, offset = decoder.raw_decode(text, offset)
+            except json.JSONDecodeError:
+                break
+            if not isinstance(key, str):
+                break
+            while offset < len(text) and text[offset].isspace():
+                offset += 1
+            if offset == len(text) or text[offset] != ":":
+                break
+            offset += 1
+            while offset < len(text) and text[offset].isspace():
+                offset += 1
+            try:
+                value, offset = decoder.raw_decode(text, offset)
+            except json.JSONDecodeError:
+                if key == "thought":
+                    match = re.match(r'"((?:[^"\\]|\\.)*)', text[offset:])
+                    if match:
+                        try:
+                            fields[key] = json.loads('"' + match[1] + '"')
+                        except json.JSONDecodeError:
+                            pass
+                break
+            if key in {"action", "process", "thought"} and isinstance(value, str):
+                fields[key] = value
+            while offset < len(text) and text[offset].isspace():
+                offset += 1
+            if offset == len(text) or text[offset] != ",":
+                break
+            offset += 1
+        return fields
 
     def feed(self, event):
         if event.get("event") != "step_update":
@@ -441,7 +491,6 @@ class _PublicStatusStream:
         if step.get("type") in {"tool", "tool_use", "tool_call"}:
             self.emit("Inspecting selected visual region…", "tool")
             return
-        # Do not consume thinking/reasoning deltas, even if they contain JSON.
         if step.get("type") in {
             "thinking",
             "reasoning",
@@ -453,18 +502,20 @@ class _PublicStatusStream:
         if not isinstance(delta, str):
             return
         self.text += delta
-        match = re.search(r'"thought"\s*:\s*"((?:[^"\\]|\\.)*)', self.text)
-        if match:
-            raw = match[1]
-            try:
-                snippet = json.loads('"' + raw + '"')
-            except json.JSONDecodeError:
-                return
-            self.emit(snippet)
+        fields = self._fields()
+        routing = {k: fields[k] for k in ("action", "process") if k in fields}
+        self.emit(fields.get("thought", ""), routing=routing)
 
     def finish(self, result):
-        if isinstance(result.get("thought"), str):
-            self.emit(result["thought"], final=True)
+        routing = {
+            k: result[k]
+            for k in ("action", "process")
+            if isinstance(result.get(k), str)
+        }
+        thought = result.get("thought", "")
+        self.emit(
+            thought if isinstance(thought, str) else "", final=True, routing=routing
+        )
 
 
 class _WarmWorker:
