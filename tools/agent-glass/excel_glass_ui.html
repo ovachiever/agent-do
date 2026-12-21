@@ -84,35 +84,37 @@
     .receipt button { float:right; font-size:12px; padding:2px 7px; }
     .receipt p { margin:0; }
     .progress-card { margin-top:12px; padding:12px; border:1px solid #38bdf84d; border-radius:8px; background:linear-gradient(145deg,#102a4cdd,#09172aeb); backdrop-filter:blur(16px); }
-    .progress-heading { display:flex; align-items:baseline; justify-content:space-between; gap:8px; color:#bae6fd; font-size:12px; }
-    #progressElapsed { flex-shrink:0; color:#7dd3fc; font-variant-numeric:tabular-nums; }
-    #progressSteps { list-style:none; margin:12px 0; padding:0; display:grid; gap:7px; font-size:12px; }
+    .step-elapsed { margin-left:auto; flex-shrink:0; color:#7dd3fc; font-variant-numeric:tabular-nums; }
+    #progressSteps { list-style:none; margin:0; padding:0; display:grid; gap:7px; font-size:12px; }
     #progressSteps li { display:flex; align-items:center; gap:8px; color:#94a3b8; }
     #progressSteps li[data-state=active] { color:#eef4f8; }
     #progressSteps li[data-state=done] { color:#7dd3fc; }
     #progressSteps li[data-state=failed] { color:#ffc2bb; }
     .step-mark { display:inline-block; width:12px; height:12px; line-height:12px; flex-shrink:0; text-align:center; }
     [data-state=active] .step-mark { border:1.5px solid #38bdf84d; border-top-color:#7dd3fc; border-radius:50%; animation:progress-spin .9s linear infinite; }
-    #progressThought { margin:0; color:#b1c2ce; font-size:12px; line-height:1.5; min-height:18px; }
+    #progressThought { margin:8px 0 0; color:#b1c2ce; font-size:12px; line-height:1.5; min-height:0; }
     #progressConnection { margin:6px 0 0; color:#ffc2bb; font-size:11px; }
-    .boss-encounter { height:56px; margin-top:12px; display:flex; align-items:center; gap:8px; border-top:1px solid #38bdf833; overflow:hidden; }
-    .boss-arena { width:92px; height:48px; flex-shrink:0; color:#7dd3fc; }
-    .prism-hero { animation:prism-advance 1.6s ease-in-out infinite alternate; }
-    .boss-monster { animation:monster-hover 1.6s ease-in-out infinite alternate; transform-origin:73px 24px; }
-    .prism-strike { opacity:0; }
-    .boss-caption { flex:1; min-width:0; }
-    #bossName { display:block; color:#bae6fd; font-size:11px; margin-bottom:5px; }
-    .boss-health { height:4px; background:#09172a; overflow:hidden; border-radius:2px; }
-    #bossHp { height:100%; width:100%; background:#38bdf8; transform-origin:left; transition:transform .35s linear; }
-    .boss-encounter.victory .prism-strike { animation:prism-strike .65s ease-out both; }
-    .boss-encounter.victory .boss-monster { animation:monster-defeat .65s ease-out both; }
-    .progress-card.finished .prism-hero,.progress-card.failed .boss-monster { animation:none; }
+    .boss-arena { width:100%; height:68px; margin-bottom:12px; border-radius:7px; border:1px solid rgba(56,189,248,.35); image-rendering:pixelated; position:relative; overflow:hidden; background:url('/assets/sprites/arena-bg.png') center bottom / cover; }
+    .prism-hero-sprite,.prism-slash-sprite,.boss-foe-sprite { position:absolute; bottom:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated; }
+    .prism-hero-sprite { left:8px; width:48px; height:48px; background-image:url('/assets/sprites/prism-hero.png'); animation:battle-frames .9s steps(1) infinite; }
+    .prism-slash-sprite { left:42px; width:34px; height:34px; bottom:6px; background-image:url('/assets/sprites/prism-slash.png'); animation:slash-flight 1.2s linear infinite,slash-frames .4s steps(1) infinite; }
+    .boss-foe-sprite { right:8px; width:50px; height:50px; background-image:url('/assets/sprites/boss-golem.png'); animation:battle-frames 1.2s steps(1) infinite; }
+    .boss-hud { position:absolute; z-index:1; top:4px; left:7px; right:7px; display:flex; align-items:center; gap:8px; }
+    #bossName { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e0f2fe; font:700 10px ui-monospace,monospace; text-transform:uppercase; text-shadow:0 1px 2px #09172a; }
+    .boss-health { margin-left:auto; width:38%; flex-shrink:0; height:5px; background:#09172acc; overflow:hidden; border-radius:2px; box-shadow:0 0 5px #38bdf866; }
+    #bossHp { height:100%; width:100%; background:repeating-linear-gradient(to right,#38bdf8 0 6px,transparent 6px 8px); transition:width .35s linear; }
+    .boss-arena.hit .boss-foe-sprite { background-position:100% 0; animation:boss-recoil .24s steps(1) both; }
+    .boss-arena.victory .prism-hero-sprite { animation:none; background-position:100% 0; }
+    .boss-arena.victory .prism-slash-sprite,.progress-card.failed .prism-slash-sprite { display:none; }
+    .boss-arena.victory .boss-foe-sprite { background-position:100% 0; animation:boss-defeat .65s ease-out both; }
+    .progress-card.failed .boss-arena * { animation:none; }
     @keyframes progress-spin { to { transform:rotate(360deg); } }
-    @keyframes prism-advance { to { transform:translateX(4px); } }
-    @keyframes monster-hover { to { transform:translateY(-3px); } }
-    @keyframes prism-strike { 15%,55% { opacity:1; } 100% { opacity:0; } }
-    @keyframes monster-defeat { to { transform:translateX(12px) scale(.6); opacity:0; } }
-    @media(prefers-reduced-motion:reduce) { .progress-card * { animation:none !important; transition:none !important; } .boss-encounter.victory .boss-monster { opacity:.3; } }
+    @keyframes battle-frames { 0%,100% { background-position:0 0; } 33.333% { background-position:33.333333% 0; } 66.667% { background-position:66.666667% 0; } }
+    @keyframes slash-frames { 0% { background-position:0 0; } 25% { background-position:33.333333% 0; } 50% { background-position:66.666667% 0; } 75%,100% { background-position:100% 0; } }
+    @keyframes slash-flight { 0% { left:42px; opacity:0; } 15%,75% { opacity:1; } 100% { left:calc(100% - 64px); opacity:0; } }
+    @keyframes boss-recoil { 0% { filter:brightness(1.8); } 50%,100% { filter:brightness(1); } }
+    @keyframes boss-defeat { to { opacity:0; } }
+    @media(prefers-reduced-motion:reduce) { .progress-card * { animation:none !important; transition:none !important; } .prism-slash-sprite { display:none; } .boss-arena.victory .boss-foe-sprite { opacity:.3; } }
     .history-actions { display:flex; align-items:center; gap:8px; padding:12px; flex-wrap:wrap; border-bottom:1px solid var(--rule); }
     .history-actions button { font-size:12px; padding:6px 8px; }
     .version-node { position:relative; border-left:1px solid #69818d; margin-left:5px; padding:0 0 22px 17px; }
@@ -192,19 +194,15 @@
   <dialog id="editor"><form id="editForm"><h2>Edit <span id="editLabel"></span></h2><p>Enter values or formulas beginning with =. Separate columns with tabs and rows with new lines. The edit must match the selection.</p><textarea id="editValues" aria-label="Selected cell values"></textarea><p class="subtle">Every formula is checked before the workbook is saved.</p><footer><button type="button" id="cancelEdit">Cancel</button><button type="submit" class="primary">Apply edit</button></footer></form></dialog>
   <template id="progressTemplate">
     <article class="progress-card" aria-label="Workbook progress" hidden>
-      <div class="progress-heading"><strong id="progressTitle"></strong><span id="progressElapsed"></span></div>
-      <ul id="progressSteps" aria-label="Turn stages"></ul>
-      <p id="progressThought" role="status" aria-live="polite"></p>
-      <p id="progressConnection" role="status" hidden></p>
-      <div id="bossEncounter" class="boss-encounter" aria-label="Prism Hero encounter" hidden>
-        <svg class="boss-arena" viewBox="0 0 96 48" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true">
-          <path d="M3 43h90" stroke-opacity=".2"/>
-          <g class="prism-hero"><path d="m18 8 12 7-12 7-12-7Z" fill="#38bdf8" fill-opacity=".3"/><path d="m6 21 12 7 12-7M6 27l12 7 12-7M18 34v7m-5 0h10M30 21l9-5m-3-3 6 6"/></g>
-          <path class="prism-strike" d="m37 22 44-7-28 13 30 2" stroke="#e0f2fe" stroke-width="3"/>
-          <g class="boss-monster"><path d="m62 14-5-8 12 5 9-2 10-5-3 12 5 9-6 14-10-4-10 4-8-13Z" fill="#195fb5" fill-opacity=".4"/><path d="m64 20 6 2m8 0 6-3m-16 11 5-3 6 3" stroke="#bae6fd"/></g>
-        </svg>
-        <div class="boss-caption"><strong id="bossName"></strong><div class="boss-health" role="progressbar" aria-label="Encounter health" aria-valuemin="0" aria-valuemax="100"><div id="bossHp"></div></div></div>
+      <div id="bossEncounter" class="boss-arena" aria-label="Prism Hero encounter" hidden>
+        <div class="prism-hero-sprite" aria-hidden="true"></div>
+        <div class="prism-slash-sprite" aria-hidden="true"></div>
+        <div id="bossFoe" class="boss-foe-sprite" aria-hidden="true"></div>
+        <div class="boss-hud"><strong id="bossName"></strong><div class="boss-health" role="progressbar" aria-label="Encounter health" aria-valuemin="0" aria-valuemax="100"><div id="bossHp"></div></div></div>
       </div>
+      <ul id="progressSteps" aria-label="Turn stages"></ul>
+      <p id="progressThought" role="status" aria-live="polite" hidden></p>
+      <p id="progressConnection" role="status" hidden></p>
     </article>
   </template>
   <script>
@@ -213,7 +211,7 @@
     const state = { book:null, sheet:null, start:'A1', end:'A1', row:1, col:1, dragging:false, model:'neon', scope:'selection', inspectSerial:0, busy:false };
     const token = document.querySelector('meta[name="glass-token"]').content;
     const progressCard = $('progressTemplate').content.firstElementChild.cloneNode(true);
-    let progressTurn=null, progressHideTimer=null;
+    let progressTurn=null, progressHideTimer=null, bossHitTimer=null;
     const text = (tag, value, cls) => { const el=document.createElement(tag); el.textContent=value ?? ''; if(cls) el.className=cls; return el; };
     const status = (message, bad=false) => { $('status').textContent=message; $('status').classList.toggle('bad',bad); };
     async function api(path, body, options={}) {
@@ -231,24 +229,41 @@
       progressCard.hidden=false;
       progressCard.classList.toggle('finished',!snapshot.active);
       progressCard.classList.toggle('failed',!!snapshot.failed);
-      const active=snapshot.steps.find(step=>step.state==='active');
-      $('progressTitle').textContent=active?.label || (snapshot.failed?'Stopped before completion':'Ready');
-      $('progressElapsed').textContent=(Math.max(0,snapshot.elapsed_ms)/1000).toFixed(1)+'s';
       const list=$('progressSteps');
-      if(list.children.length!==snapshot.steps.length){list.replaceChildren();for(const step of snapshot.steps){const row=text('li','');row.append(text('span','','step-mark'),text('span',''));row.firstChild.setAttribute('aria-hidden','true');list.append(row);}}
-      snapshot.steps.forEach((step,i)=>{const row=list.children[i];row.dataset.state=step.state;row.setAttribute('aria-label',step.label+': '+step.state);row.firstChild.textContent=({done:'✓',pending:'○',failed:'!'})[step.state]||'';row.lastChild.textContent=step.label;});
-      $('progressThought').textContent=snapshot.thought;
-      $('bossEncounter').hidden=snapshot.boss_mode!==true;
-      $('bossEncounter').classList.toggle('victory',snapshot.boss_mode===true&&!snapshot.active&&!snapshot.failed);
-      $('bossName').textContent=snapshot.boss_name+(snapshot.active?'':snapshot.failed?' · Stopped':' · Cleared');
+      if(list.children.length!==snapshot.steps.length){list.replaceChildren();for(const step of snapshot.steps){const row=text('li','');row.append(text('span','','step-mark'),text('span','','step-label'));row.firstChild.setAttribute('aria-hidden','true');list.append(row);}}
+      snapshot.steps.forEach((step,i)=>{const row=list.children[i];row.dataset.state=step.state;row.setAttribute('aria-label',step.label+': '+step.state);row.firstChild.textContent=({done:'✓',pending:'○',failed:'!'})[step.state]||'';row.querySelector('.step-label').textContent=step.label;});
+      const elapsed=list.querySelector('.step-elapsed') || text('span','','step-elapsed');
+      const activeIndex=snapshot.steps.findIndex(step=>step.state==='active');
+      const elapsedRow=list.children[activeIndex<0?list.children.length-1:activeIndex];
+      if(elapsedRow)elapsedRow.append(elapsed);
+      updateProgressElapsed(snapshot.elapsed_ms);
+      const thought=(snapshot.thought || '').trim();
+      $('progressThought').hidden=!thought || snapshot.steps.some(step=>step.label.trim()===thought);
+      $('progressThought').textContent=$('progressThought').hidden?'':thought;
+      const arena=$('bossEncounter'), victory=snapshot.boss_mode===true&&!snapshot.active&&!snapshot.failed;
       const hp=Math.max(0,Math.min(1,snapshot.boss_hp));
-      $('bossHp').style.transform='scaleX('+hp+')';
+      const bossName=snapshot.boss_name || '';
+      const bossKey=['hydra','wyrm','lich','specter'].find(name=>bossName.toLowerCase().includes(name)) || 'golem';
+      const hit=snapshot.boss_mode===true&&snapshot.active&&arena.dataset.boss===bossKey&&hp<Number(arena.dataset.hp);
+      arena.hidden=snapshot.boss_mode!==true;
+      arena.classList.toggle('victory',victory);
+      if(hit){clearTimeout(bossHitTimer);arena.classList.remove('hit');void arena.offsetWidth;arena.classList.add('hit');bossHitTimer=setTimeout(()=>arena.classList.remove('hit'),240);}
+      else if(!snapshot.active || arena.dataset.boss!==bossKey){clearTimeout(bossHitTimer);arena.classList.remove('hit');}
+      arena.dataset.boss=bossKey;arena.dataset.hp=String(hp);
+      $('bossFoe').style.backgroundImage='url("/assets/sprites/boss-'+bossKey+'.png")';
+      $('bossName').textContent=victory?'VICTORY!':bossName+(snapshot.failed?' · Stopped':'');
+      $('bossHp').style.width=(hp*100)+'%';
       $('bossHp').parentElement.setAttribute('aria-valuenow',String(Math.round(hp*100)));
       if(atBottom)feed.scrollTop=feed.scrollHeight;
     }
+    function updateProgressElapsed(milliseconds) {
+      const elapsed=progressCard.querySelector('.step-elapsed');
+      const value=(Math.max(0,milliseconds)/1000).toFixed(1)+'s';
+      if(elapsed && elapsed.textContent!==value)elapsed.textContent=value;
+    }
     function beginProgress() {
       clearTimeout(progressHideTimer);
-      const turn={id:crypto.randomUUID(),controller:new AbortController(),polling:false,timer:null,snapshot:{active:true,elapsed_ms:0,boss_mode:false,boss_name:'',boss_hp:1,thought:'Locating the selected target',steps:[
+      const turn={id:crypto.randomUUID(),controller:new AbortController(),polling:false,timer:null,frame:null,observedAt:performance.now(),snapshot:{active:true,elapsed_ms:0,boss_mode:false,boss_name:'',boss_hp:1,thought:'',steps:[
         {id:'locate',label:'Locating workbook target',state:'active'},
         {id:'think',label:modelNames[state.model]+' preparing response',state:'pending'},
         {id:'verify',label:'Checking formulas and changes',state:'pending'},
@@ -259,15 +274,17 @@
       const poll=async()=>{
         if(turn.polling||progressTurn!==turn)return;
         turn.polling=true;
-        try{const snapshot=await api('/api/progress',undefined,{signal:turn.controller.signal});if(progressTurn!==turn)return;if(snapshot.request_id===turn.id&&snapshot.active){turn.snapshot=snapshot;renderProgress(snapshot);}$('progressConnection').hidden=true;}
+        try{const snapshot=await api('/api/progress',undefined,{signal:turn.controller.signal});if(progressTurn!==turn)return;if(snapshot.request_id===turn.id&&snapshot.active){turn.snapshot=snapshot;turn.observedAt=performance.now();renderProgress(snapshot);}$('progressConnection').hidden=true;}
         catch(error){if(progressTurn===turn&&error.name!=='AbortError'){$('progressConnection').textContent='Progress unavailable. Waiting for the workbook response.';$('progressConnection').hidden=false;}}
         finally{turn.polling=false;}
       };
+      const tick=()=>{if(progressTurn!==turn)return;updateProgressElapsed(turn.snapshot.elapsed_ms+performance.now()-turn.observedAt);turn.frame=requestAnimationFrame(tick);};
+      turn.frame=requestAnimationFrame(tick);
       turn.timer=setInterval(poll,350);poll();return turn;
     }
     function endProgress(turn,completed) {
       if(progressTurn!==turn)return;
-      clearInterval(turn.timer);turn.controller.abort();progressTurn=null;
+      clearInterval(turn.timer);cancelAnimationFrame(turn.frame);turn.controller.abort();progressTurn=null;
       const snapshot=completed || {...turn.snapshot,active:false,failed:true,thought:'Stopped before completion',steps:turn.snapshot.steps.map(step=>({...step,state:step.state==='active'?'failed':step.state}))};
       renderProgress(snapshot);$('progressConnection').hidden=true;
       progressHideTimer=setTimeout(()=>{if(!progressTurn)progressCard.hidden=true;},snapshot.failed?2400:800);

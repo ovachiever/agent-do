@@ -32,8 +32,10 @@ from decimal import Decimal, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from xml.etree import ElementTree as ET
+
+from glass_sprites import resolve_sprite_file
 
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -2040,10 +2042,12 @@ class ExcelGlassServer:
                 )
                 self.send_response(code)
                 self.send_header("Content-Type", content_type)
-                for name, value in (headers or {}).items():
+                for name, value in {
+                    "Cache-Control": "no-store",
+                    **(headers or {}),
+                }.items():
                     self.send_header(name, value)
                 self.send_header("Content-Length", str(len(content)))
-                self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header(
@@ -2083,6 +2087,18 @@ class ExcelGlassServer:
                         body = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
                     if parsed.path == "/api/progress" and not post:
                         return self.reply(200, studio.progress())
+                    if parsed.path.startswith("/assets/sprites/") and not post:
+                        sprite = resolve_sprite_file(
+                            unquote(parsed.path.removeprefix("/assets/sprites/"))
+                        )
+                        if sprite is None:
+                            return self.reply(404, {"error": "Unknown sprite"})
+                        return self.reply(
+                            200,
+                            sprite.read_bytes(),
+                            "image/png",
+                            {"Cache-Control": "public, max-age=3600"},
+                        )
                     with studio.lock:
                         if parsed.path == "/" and not post:
                             html = (

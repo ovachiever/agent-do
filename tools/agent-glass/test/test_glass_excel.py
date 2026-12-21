@@ -683,6 +683,62 @@ class ServerTests(FixtureCase):
         self.assertEqual(code, 200, result)
         return result
 
+    def test_sprite_assets_load_during_work_and_refuse_unknown_or_unsafe_paths(self):
+        with excel.ExcelGlassServer(self.path) as server, server.lock:
+            for name in ("prism-hero.png", "boss-lich.png"):
+                with (
+                    self.subTest(name=name),
+                    urllib.request.urlopen(
+                        server.url + "/assets/sprites/" + name, timeout=2
+                    ) as response,
+                ):
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers["Content-Type"], "image/png")
+                    self.assertEqual(
+                        response.headers.get_all("Cache-Control"),
+                        ["public, max-age=3600"],
+                    )
+                    self.assertTrue(response.read().startswith(b"\x89PNG\r\n\x1a\n"))
+            for name in (
+                "../glass.py",
+                "%2e%2e%2fglass.py",
+                "..%5cglass.py",
+                "%00.png",
+                "unknown.png",
+                "sprites.json",
+            ):
+                with (
+                    self.subTest(name=name),
+                    self.assertRaises(urllib.error.HTTPError) as caught,
+                ):
+                    urllib.request.urlopen(
+                        server.url + "/assets/sprites/" + name, timeout=2
+                    )
+                self.assertEqual(caught.exception.code, 404)
+                caught.exception.close()
+
+    def test_progress_template_uses_single_checklist_and_pixel_arena(self):
+        html = MODULE.with_name("excel_glass_ui.html").read_text()
+        self.assertNotIn("progressTitle", html)
+        self.assertNotIn("progress-heading", html)
+        self.assertNotIn("progressElapsed", html)
+        self.assertIn(".step-elapsed", html)
+        self.assertIn("font-variant-numeric:tabular-nums", html)
+        self.assertIn("thought:''", html)
+        self.assertIn("min-height:0", html)
+        self.assertIn('aria-live="polite" hidden', html)
+        self.assertIn("prefers-reduced-motion:reduce", html)
+        self.assertIn("image-rendering:pixelated", html)
+        for name in ("arena-bg", "prism-hero", "prism-slash", "boss-golem"):
+            self.assertIn(f"/assets/sprites/{name}.png", html)
+        template = html.split('<template id="progressTemplate">')[1].split(
+            "</template>"
+        )[0]
+        self.assertNotIn("<svg", template)
+        self.assertLess(
+            template.index('id="bossEncounter"'), template.index('id="progressSteps"')
+        )
+
     def test_progress_is_live_during_each_model_route_and_clears_on_failure(self):
         from glass_core import GlassModelRouter
 
@@ -909,6 +965,57 @@ class ServerTests(FixtureCase):
                 evaluate("Array.from($('effort').options,o=>o.text)"),
                 ["Auto", "Low", "Med", "High", "XHigh", "Max"],
             )
+            # Exercise renderer states directly, then run real turn/poll lifecycles below.
+            for boss, key in (
+                ("Line-Wrap Hydra", "hydra"),
+                ("Slop Wyrm", "wyrm"),
+                ("Formula Lich", "lich"),
+                ("Drift Specter", "specter"),
+                ("Layout Golem", "golem"),
+                ("Unknown foe", "golem"),
+            ):
+                snapshot = {
+                    "active": True,
+                    "elapsed_ms": 12300,
+                    "boss_mode": True,
+                    "boss_name": boss,
+                    "boss_hp": 1,
+                    "thought": "Preparing response",
+                    "steps": [{"label": "Preparing response", "state": "active"}],
+                }
+                evaluate("renderProgress(" + json.dumps(snapshot) + ");true")
+                self.assertTrue(evaluate("$('progressThought').hidden"))
+                self.assertIn(
+                    f"/assets/sprites/boss-{key}.png",
+                    evaluate("getComputedStyle($('bossFoe')).backgroundImage"),
+                )
+                snapshot["boss_hp"] = 0.5
+                self.assertEqual(
+                    evaluate(
+                        "renderProgress(" + json.dumps(snapshot) + ");"
+                        "[$('bossEncounter').classList.contains('hit'),"
+                        "getComputedStyle($('bossFoe')).backgroundPosition]"
+                    ),
+                    [True, "100% 0px"],
+                )
+            self.assertTrue(
+                evaluate(
+                    "Promise.all(Array.from(progressCard.querySelectorAll('.boss-arena,.prism-hero-sprite,.prism-slash-sprite,.boss-foe-sprite'),el=>new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image.naturalWidth>0);image.onerror=()=>reject(new Error('Sprite failed to load'));image.src=getComputedStyle(el).backgroundImage.slice(5,-2);}))).then(loaded=>loaded.every(Boolean))"
+                )
+            )
+            client.request({"action": "emulatemedia", "reducedMotion": "reduce"})
+            self.assertTrue(
+                evaluate(
+                    "Array.from(progressCard.querySelectorAll('*'),el=>getComputedStyle(el).animationName).every(name=>name==='none')"
+                )
+            )
+            self.assertEqual(
+                evaluate(
+                    "getComputedStyle(document.querySelector('.prism-slash-sprite')).display"
+                ),
+                "none",
+            )
+            client.request({"action": "emulatemedia", "reducedMotion": "no-preference"})
             for long_wait, fail in [(False, False), (True, False), (True, True)]:
                 with self.subTest(long_wait=long_wait, failed=fail):
                     entered.clear()
@@ -916,9 +1023,9 @@ class ServerTests(FixtureCase):
                     try:
                         self.assertEqual(
                             evaluate(
-                                "$('question').value='Explain the price';$('askForm').requestSubmit();[progressCard.hidden,$('progressSteps').children.length,$('bossEncounter').hidden]"
+                                "$('question').value='Explain the price';$('askForm').requestSubmit();[progressCard.hidden,$('progressSteps').children.length,$('bossEncounter').hidden,$('progressThought').hidden]"
                             ),
-                            [False, 4, True],
+                            [False, 4, True, True],
                         )
                         self.assertTrue(entered.wait(5))
                         wait("$('progressThought').textContent.includes('<img src=x>')")
@@ -934,6 +1041,12 @@ class ServerTests(FixtureCase):
                             ),
                             ["done", "active", "pending", "pending"],
                         )
+                        self.assertTrue(
+                            evaluate(
+                                "document.querySelectorAll('.step-elapsed').length===1 && !!document.querySelector('#progressSteps li[data-state=active] > .step-elapsed')"
+                            )
+                        )
+                        self.assertTrue(evaluate("!$('progressThought').hidden"))
                         self.assertEqual(
                             evaluate(
                                 "getComputedStyle(document.querySelector('[data-state=active] .step-mark')).animationName"
@@ -952,12 +1065,12 @@ class ServerTests(FixtureCase):
                                 evaluate(
                                     "$('bossEncounter').getBoundingClientRect().height"
                                 ),
-                                56,
+                                68,
                             )
                             self.assertGreaterEqual(
                                 float(
                                     evaluate(
-                                        "$('progressElapsed').textContent.slice(0,-1)"
+                                        "document.querySelector('.step-elapsed').textContent.slice(0,-1)"
                                     )
                                 ),
                                 12,
@@ -967,6 +1080,18 @@ class ServerTests(FixtureCase):
                                     "Number($('bossHp').parentElement.getAttribute('aria-valuenow'))"
                                 ),
                                 100,
+                            )
+                            self.assertIn(
+                                "/assets/sprites/boss-lich.png",
+                                evaluate(
+                                    "getComputedStyle($('bossFoe')).backgroundImage"
+                                ),
+                            )
+                            self.assertEqual(
+                                evaluate(
+                                    "getComputedStyle($('bossEncounter')).imageRendering"
+                                ),
+                                "pixelated",
                             )
                         self.assertFalse(
                             evaluate("$('bossEncounter').classList.contains('victory')")
@@ -1025,6 +1150,27 @@ class ServerTests(FixtureCase):
                     self.assertEqual(
                         evaluate("progressCard.classList.contains('failed')"), fail
                     )
+                    self.assertTrue(
+                        evaluate(
+                            "document.querySelectorAll('.step-elapsed').length===1 && !!$('progressSteps').lastElementChild.querySelector('.step-elapsed')"
+                        )
+                    )
+                    if long_wait and not fail:
+                        self.assertEqual(
+                            evaluate("$('bossName').textContent"), "VICTORY!"
+                        )
+                        self.assertEqual(
+                            evaluate(
+                                "getComputedStyle(document.querySelector('.prism-hero-sprite')).backgroundPosition"
+                            ),
+                            "100% 0px",
+                        )
+                        self.assertEqual(
+                            evaluate(
+                                "getComputedStyle(document.querySelector('.prism-slash-sprite')).display"
+                            ),
+                            "none",
+                        )
                     if fail:
                         self.assertEqual(
                             evaluate("$('status').textContent"), "Model fixture refused"
