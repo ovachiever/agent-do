@@ -694,6 +694,10 @@ func fixture(
     let blade = CompanionBlade()
     try blade.update(BladeState(message))
     report["model"] = blade.modelPill.title
+    report["brand"] = blade.masthead.brand.stringValue
+    report["chat_title"] = blade.tabs.label(forSegment: 0)
+    report["new_thread"] = blade.newChat.title
+    report["target"] = blade.selectionLabel.stringValue
     for (tab, stack) in [("chat", blade.chatStack), ("history", blade.historyStack)] {
       report[tab] = descendants(stack, NSTextField.self).map(\.stringValue)
       report[tab + "_actions"] = descendants(stack, ActionButton.self).map(\.title)
@@ -710,8 +714,8 @@ func fixture(
 struct ModelControls {
   typealias Choice = (title: String, id: String)
   static let models: [(title: String, id: String, route: String)] = [
-    ("Opus 5.5", "opus", "claude"), ("Sonnet 5.5", "sonnet", "claude"),
     ("Neon", "neon", "agy"), ("Carbon", "carbon", "agy"),
+    ("Opus 5.5", "opus", "claude"), ("Sonnet 5.5", "sonnet", "claude"),
     ("Astra", "astra", "codex"), ("Sol", "sol", "codex"),
   ]
   static let efforts: [Choice] = [
@@ -721,7 +725,7 @@ struct ModelControls {
     ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"), ("Codex", "codex"),
     ("Direct API", "api"),
   ]
-  private(set) var model = "opus"
+  private(set) var model = "neon"
   private(set) var effort = "high"
   private(set) var route = "auto"
   private var home: String { Self.models.first { $0.id == model }?.route ?? "" }
@@ -808,11 +812,15 @@ struct Selection {
     event["thread_id"] = threadID
     return event
   }
+  private var area: String? {
+    guard let width = rect?["width"] as? NSNumber, let height = rect?["height"] as? NSNumber
+    else { return nil }
+    return String(format: "Area (%.0f×%.0f pt)", width.doubleValue, height.doubleValue)
+  }
   var label: String {
     let words = quote.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-    let detail =
-      words.isEmpty ? (rect == nil ? nil : "Selected area") : "“\(words.prefix(90))”"
-    let place = [page.map { "p. \($0)" } ?? "Whole document", detail].compactMap { $0 }
+    let detail = words.isEmpty ? area : "“\(words.prefix(90))”"
+    let place = [page.map { "Page \($0)" } ?? "Whole PDF", detail].compactMap { $0 }
       .joined(separator: " · ")
     return source == .reply ? "Reply · \(place)" : place
   }
@@ -988,6 +996,12 @@ enum Ink {
   static let green = NSColor(srgbRed: 0.45, green: 0.86, blue: 0.58, alpha: 1)
   static let gold = NSColor(srgbRed: 0.96, green: 0.78, blue: 0.36, alpha: 1)
   static let red = NSColor(srgbRed: 1, green: 0.62, blue: 0.58, alpha: 1)
+  static let sky = hex("#38BDF8")
+  static let skyLine = hex("#7DD3FC")
+  static let slate = hex("#94A3B8")
+  static let sapphire = hex("#09172A")
+  static let sapphireLight = hex("#102A4C")
+  private static func hex(_ value: String) -> NSColor { try! color(value) }
 }
 final class ActionButton: NSButton {
   private var handler: () -> Void = {}
@@ -1027,6 +1041,56 @@ final class ComposerField: NSTextField {
     return NSSize(width: NSView.noIntrinsicMetric, height: min(100, max(17, height)))
   }
 }
+/// The brand bar: sapphire glass, lit along its top edge. It is slightly translucent, so the
+/// blade's material still shows through.
+final class Masthead: NSView {
+  static let height: CGFloat = 46
+  let brand = NSTextField(labelWithString: "")
+  init(trailing: NSView) {
+    super.init(frame: .zero)
+    let name = NSMutableAttributedString(
+      string: "agent-do ",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: Ink.slate,
+      ])
+    name.append(
+      NSAttributedString(
+        string: "glass",
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 13, weight: .bold), .foregroundColor: Ink.sky,
+        ]))
+    brand.attributedStringValue = name
+    let mark = NSImageView()
+    mark.image = NSImage(
+      systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: nil)
+    mark.symbolConfiguration = .init(pointSize: 15, weight: .medium)
+    mark.contentTintColor = Ink.sky
+    mark.setAccessibilityElement(false)
+    for view in [mark, brand, trailing] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+      addSubview(view)
+      view.centerYAnchor.constraint(equalTo: centerYAnchor).isActive = true
+    }
+    NSLayoutConstraint.activate([
+      heightAnchor.constraint(equalToConstant: Self.height),
+      mark.leadingAnchor.constraint(equalTo: leadingAnchor, constant: CompanionBlade.inset),
+      brand.leadingAnchor.constraint(equalTo: mark.trailingAnchor, constant: 7),
+      trailing.leadingAnchor.constraint(greaterThanOrEqualTo: brand.trailingAnchor, constant: 8),
+      trailing.trailingAnchor.constraint(
+        equalTo: trailingAnchor, constant: -CompanionBlade.inset),
+    ])
+  }
+  required init?(coder: NSCoder) { nil }
+  override func draw(_ dirtyRect: NSRect) {
+    NSGradient(
+      starting: Ink.sapphire.withAlphaComponent(0.92),
+      ending: Ink.sapphireLight.withAlphaComponent(0.92))?.draw(in: bounds, angle: -90)
+    Ink.sky.withAlphaComponent(0.45).setFill()
+    NSRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).fill(using: .sourceOver)
+    Ink.skyLine.withAlphaComponent(0.18).setFill()
+    NSRect(x: 0, y: 0, width: bounds.width, height: 1).fill(using: .sourceOver)
+  }
+}
 /// One node of the version tree. Rows touch, so their lines join into a single rail.
 final class RailNode: NSView {
   let symbol: String
@@ -1055,7 +1119,7 @@ final class RailNode: NSView {
   }
 }
 
-/// Option 2B: Chat and History beside the page. It renders blade_state and sends events, and
+/// Ask & Edit and History beside the page. It renders blade_state and sends events, and
 /// reaches the PDF only through the closures its controller supplies.
 final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   static let width: CGFloat = 320
@@ -1077,7 +1141,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   var selection: Selection? { didSet { showSelection() } }
 
   let tabs = NSSegmentedControl(
-    labels: ["Chat", "History"], trackingMode: .selectOne, target: nil, action: nil)
+    labels: ["Ask & Edit", "History"], trackingMode: .selectOne, target: nil, action: nil)
   let modelPill = NSButton(title: "", target: nil, action: nil)
   let composer = ComposerField()
   let status = NSTextField(wrappingLabelWithString: "")
@@ -1085,7 +1149,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   let chatStack = NSStackView()
   let historyStack = NSStackView()
   private(set) lazy var newChat = ActionButton(
-    "+ New Chat", tip: "Clear this conversation. Edits and checkpoints stay."
+    "+ New", tip: "Start a fresh thread. Edits and checkpoints stay in History."
   ) { [weak self] in self?.startNewChat() }
   private(set) lazy var sendButton = ActionButton(
     symbol: "arrow.up.circle.fill", label: "Send", tip: "Send (Return)"
@@ -1096,6 +1160,11 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   private(set) lazy var exportCopy = ActionButton(
     "Export Copy…", tip: "Save a separate PDF of the current version (⌘⇧S)"
   ) { [weak self] in self?.export("current", "Copy") }
+  private(set) lazy var masthead = Masthead(trailing: modelPill)
+  private(set) lazy var strip = spread([tabs], [newChat])
+  private(set) lazy var clearTarget = ActionButton(
+    symbol: "xmark", label: "Clear selection", tip: "Return to the whole PDF"
+  ) { [weak self] in self?.clearSelection() }
   private let selectionPill = NSStackView()
   private let chatView = NSStackView()
   private let historyView = NSStackView()
@@ -1294,10 +1363,10 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   private func build() {
     tabs.selectedSegment = 0
-    tabs.segmentDistribution = .fillEqually
+    tabs.controlSize = .small
+    tabs.font = .systemFont(ofSize: 11, weight: .medium)
     tabs.target = self
     tabs.action = #selector(showTab)
-    tabs.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
     modelPill.bezelStyle = .rounded
     modelPill.controlSize = .small
     modelPill.font = .systemFont(ofSize: 11, weight: .medium)
@@ -1305,21 +1374,18 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     modelPill.action = #selector(openModelMenu)
     modelPill.toolTip = "Model, effort and route"
 
-    selectionLabel.font = .systemFont(ofSize: 11)
-    selectionLabel.textColor = Ink.text
+    // The largest size at which the whole-PDF hint stays on one line.
+    selectionLabel.font = .systemFont(ofSize: 10.5)
     selectionLabel.lineBreakMode = .byTruncatingTail
     selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     selectionPill.setViews([selectionLabel], in: .leading)
-    selectionPill.setViews(
-      [
-        ActionButton(symbol: "xmark", label: "Clear selection", tip: "Clear selection") {
-          [weak self] in self?.clearSelection()
-        }
-      ], in: .trailing)
-    selectionPill.edgeInsets = NSEdgeInsets(top: 1, left: 10, bottom: 1, right: 4)
+    selectionPill.setViews([clearTarget], in: .trailing)
+    selectionPill.edgeInsets = NSEdgeInsets(top: 1, left: 8, bottom: 1, right: 4)
     selectionPill.wantsLayer = true
-    selectionPill.layer?.backgroundColor = Ink.bubble.cgColor
     selectionPill.layer?.cornerRadius = 8
+    selectionPill.layer?.borderWidth = 1
+    // Fixed, so the composer stays put when the clear button comes and goes.
+    selectionPill.heightAnchor.constraint(equalToConstant: 26).isActive = true
     selectionPill.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
 
     composer.isBordered = false
@@ -1332,7 +1398,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     composer.cell?.isScrollable = false
     composer.preferredMaxLayoutWidth = Self.content - 46
     composer.delegate = self
-    composer.setAccessibilityLabel("Ask a question or describe an edit")
+    composer.setAccessibilityLabel("Ask a question or describe a live edit")
     sendButton.contentTintColor = .controlAccentColor
     sendButton.symbolConfiguration = .init(pointSize: 18, weight: .regular)
     let entry = NSView()
@@ -1374,16 +1440,18 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       status.widthAnchor.constraint(equalToConstant: Self.content),
       status.heightAnchor.constraint(greaterThanOrEqualToConstant: 15),
     ])
-    let root = NSStackView(views: [
-      tabs, spread([modelPill], [newChat]), chatView, historyView, status,
-    ])
+    strip.heightAnchor.constraint(equalToConstant: 36).isActive = true
+    let root = NSStackView(views: [masthead, strip, chatView, historyView, status])
     root.orientation = .vertical
     root.spacing = 10
-    root.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 10, right: 0)
+    root.setCustomSpacing(4, after: masthead)
+    root.setCustomSpacing(4, after: strip)
+    root.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 10, right: 0)
     root.translatesAutoresizingMaskIntoConstraints = false
     addSubview(root)
     NSLayoutConstraint.activate([
       widthAnchor.constraint(equalToConstant: Self.width),
+      masthead.widthAnchor.constraint(equalToConstant: Self.width),
       root.leadingAnchor.constraint(equalTo: leadingAnchor),
       root.trailingAnchor.constraint(equalTo: trailingAnchor),
       root.topAnchor.constraint(equalTo: topAnchor),
@@ -1392,6 +1460,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   @objc func showTab() {
     chatView.isHidden = tabs.selectedSegment != 0
+    newChat.isHidden = tabs.selectedSegment != 0
     historyView.isHidden = tabs.selectedSegment == 0
   }
   private func showControls() {
@@ -1399,9 +1468,16 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     modelPill.setAccessibilityLabel("Model: \(controls.title)")
   }
   private func showSelection() {
-    selectionPill.isHidden = selection == nil
-    selectionLabel.stringValue = selection?.label ?? ""
+    let targeted = selection != nil
+    clearTarget.isHidden = !targeted
+    selectionLabel.stringValue =
+      selection?.label ?? "Whole PDF · Highlight text or ⌥-drag an area to target"
     selectionLabel.toolTip = selection?.quote
+    selectionLabel.textColor = targeted ? Ink.sky : Ink.quiet
+    selectionPill.layer?.backgroundColor =
+      targeted ? Ink.sky.withAlphaComponent(0.14).cgColor : nil
+    selectionPill.layer?.borderColor =
+      Ink.sky.withAlphaComponent(targeted ? 0.45 : 0).cgColor
   }
 
   // MARK: Rendering
@@ -1409,7 +1485,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   private func render(scrollToLatest: Bool = false) {
     tabs.setLabel(shown.historyTitle, forSegment: 1)
     composer.placeholderString =
-      shown.passive ? "Ask a question…" : "Ask a question or describe an edit…"
+      shown.passive ? "Ask a question…" : "Ask a question or describe a live edit…"
     exportCopy.isHidden = !shown.canExport
     renderChat(scrollToLatest: scrollToLatest)
     renderHistory()
@@ -1502,6 +1578,44 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     verb(
       "Undo", ["type": "undo_entry", "entry_id": edit.id], tip: "Undo only this edit")
   }
+  private func quickStart() -> NSView {
+    var steps = [
+      (
+        "Target",
+        "Highlight text or ⌥-drag any area on the page (leave unselected for the whole PDF)."
+      ),
+      (
+        "Ask",
+        "Question claims, check numbers, or explain any section with clickable page citations."
+      ),
+    ]
+    if !shown.passive {
+      steps.append(
+        (
+          "Edit live",
+          "Rewrite wording, fit text to one line, or restyle in place. Undo any edit in History."
+        ))
+    }
+    let guide = card(
+      steps.map { title, detail in
+        let line = label("", color: Ink.text, width: Self.content - 20)
+        let text = NSMutableAttributedString(
+          string: "\(title): ",
+          attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Ink.sky,
+          ])
+        text.append(
+          NSAttributedString(
+            string: detail,
+            attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: Ink.text]))
+        line.attributedStringValue = text
+        return line
+      }, width: Self.content, fill: Ink.sapphire.withAlphaComponent(0.72))
+    guide.spacing = 10
+    guide.layer?.borderWidth = 1
+    guide.layer?.borderColor = Ink.skyLine.withAlphaComponent(0.18).cgColor
+    return guide
+  }
   private func renderChat(scrollToLatest: Bool) {
     var views = [NSView]()
     var latest: NSView?
@@ -1529,15 +1643,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       latest = waiting
       views.append(waiting)
     }
-    if views.isEmpty {
-      views = [
-        label(
-          "Select text, or hold ⌥ and drag a box, then ask about it"
-            + (shown.passive ? "." : " or describe an edit.")
-            + "\n\n⌘K asks about the whole document.",
-          size: 12, color: Ink.quiet, width: Self.content)
-      ]
-    }
+    if views.isEmpty { views = [quickStart()] }
     replace(chatStack, with: views)
     if scrollToLatest, let latest { reveal(latest) }
   }
@@ -2117,7 +2223,7 @@ func fixtureState() -> [String: Any] {
   let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
   try require(glassID(path) == id && mode == 0o640, "PDF identity lost on replacement")
 
-  let controller = GlassController(path: path, page: 1, defaults: ["model": "opus"])
+  let controller = GlassController(path: path, page: 1)
   let blade = controller.blade
   var events = [[String: Any]]()
   controller.send = { events.append($0) }
@@ -2152,8 +2258,39 @@ func fixtureState() -> [String: Any] {
       }, "Missing shortcut \(key)")
   }
 
+  // Before the first question: brand, default model, quick-start card and whole-PDF target.
+  func guided() -> Bool {
+    let shown = text(blade.chatStack)
+    return shown.contains { $0.contains("⌥-drag any area") }
+      && shown.contains { $0.hasPrefix("Edit live: ") }
+  }
+  let hint = "Whole PDF · Highlight text or ⌥-drag an area to target"
+  func untargeted() -> Bool {
+    blade.selectionLabel.stringValue == hint && blade.clearTarget.isHidden
+      && !blade.selectionLabel.isHiddenOrHasHiddenAncestor
+  }
+  try require(
+    blade.modelPill.title == "Neon ⌄"
+      && NSDictionary(dictionary: blade.controls.payload).isEqual(to: [
+        "model": "neon", "effort": "high", "harness": "auto",
+      ]), "Default model must be Neon, High, Auto")
+  try require(
+    blade.masthead.brand.stringValue == "agent-do glass"
+      && blade.masthead.frame.width == CompanionBlade.width
+      && blade.masthead.frame.maxY == blade.bounds.maxY
+      && blade.modelPill.isDescendant(of: blade.masthead), "Brand masthead failed")
+  try require(
+    blade.tabs.label(forSegment: 0) == "Ask & Edit" && blade.newChat.title == "+ New"
+      && blade.composer.placeholderString == "Ask a question or describe a live edit…",
+    "Navigation labels failed")
+  try require(guided() && untargeted(), "An empty thread must show the guide and the target hint")
+  try require(
+    blade.selectionLabel.frame.width >= blade.selectionLabel.intrinsicContentSize.width,
+    "The target hint must fit on one line")
+
   // blade_state
   controller.receive(fixtureState())
+  try require(!guided(), "The guide must leave once a conversation exists")
   let state = blade.shown
   guard state.chat.count == 4, case .turn(let first) = state.chat[0],
     case .receipt(let receipt) = state.chat[1], case .turn(let second) = state.chat[3]
@@ -2175,6 +2312,14 @@ func fixtureState() -> [String: Any] {
     blade.tabs.selectedSegment = tab
     blade.showTab()
     root.layoutSubtreeIfNeeded()
+    let bar = blade.strip.arrangedSubviews.filter { !$0.isHidden }
+    try require(
+      bar == (tab == 0 ? [blade.tabs, blade.newChat] : [blade.tabs])
+        && bar.allSatisfy {
+          blade.strip.bounds.contains($0.frame)
+            // AppKit rounds the fitting width up to a whole point.
+            && $0.frame.width > $0.fittingSize.width - 1
+        }, "Navigation strip must show its actions unclipped")
     let frames = stack.arrangedSubviews.map { $0.alignmentRect(forFrame: $0.frame) }
     try require(
       frames.allSatisfy {
@@ -2201,7 +2346,7 @@ func fixtureState() -> [String: Any] {
   let menu = pill.menu(target: blade, action: #selector(CompanionBlade.pickControl(_:)))
   try require(
     menu.items.map(\.title) == [
-      "Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol", "", "Effort", "Route",
+      "Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol", "", "Effort", "Route",
     ] && menu.items.filter { $0.state == .on }.map(\.title) == ["Sonnet 5.5"]
       && menu.items[7].submenu?.items.map(\.title) == ["Low", "Med", "High", "XHigh", "Max"]
       && menu.items[8].submenu?.items.map(\.title) == [
@@ -2210,7 +2355,7 @@ func fixtureState() -> [String: Any] {
   blade.pickControl(menu.items[8].submenu!.items[3])
   try require(
     blade.controls.payload["model"] as? String == "astra", "Route must select its flagship")
-  blade.pickControl(menu.items[2])
+  blade.pickControl(menu.items[0])
   try require(
     blade.controls.payload["harness"] as? String == "auto"
       && blade.modelPill.title == "Neon ⌄", "Model must release an incompatible route")
@@ -2259,12 +2404,23 @@ func fixtureState() -> [String: Any] {
   try require(
     blade.selection?.source == .box && blade.selection?.page == 2
       && blade.selection?.quote.contains("Revenue") == true && pdf.region != nil, "Box failed")
+  try require(
+    !blade.clearTarget.isHidden && blade.selectionLabel.stringValue.hasPrefix("Page 2 · “"),
+    "Target chip failed")
+  blade.clearTarget.performClick(nil)
+  try require(
+    blade.selection == nil && pdf.region == nil && untargeted(),
+    "Clearing the target must return to the whole PDF")
+  try drag(try spot(2, 100, 100), try spot(2, 412, 144))
+  try require(
+    blade.selectionLabel.stringValue.hasPrefix("Page 2 · Area (")
+      && blade.selection?.quote.isEmpty == true, "Area chip failed: \(blade.selectionLabel)")
   try drag(try spot(2, 30, 620), try spot(2, 31, 621))
   try require(blade.selection == nil && pdf.region == nil, "A click must clear the box")
   let page1 = try pageAt(pdf.document!, 1)
   pdf.setCurrentSelection(page1.selection(for: NSRange(location: 0, length: 7)), animate: false)
   try require(
-    blade.selection?.label == "p. 1 · “Revenue”" && blade.selection?.source == .text,
+    blade.selection?.label == "Page 1 · “Revenue”" && blade.selection?.source == .text,
     "Text selection failed")
   let picked = blade.selection!.payload
 
@@ -2295,12 +2451,13 @@ func fixtureState() -> [String: Any] {
     blade.status.stringValue == "Saved ✓" && !text(blade.chatStack).contains("What drives this?"),
     "Completed edit status failed")
   try click("Reply", in: blade.chatStack)
-  try require(blade.selection?.label.hasPrefix("Reply · p. 2 · “Revenue") == true, "Reply label")
+  try require(blade.selection?.label.hasPrefix("Reply · Page 2 · “Revenue") == true, "Reply label")
   blade.composer.stringValue = "Go on"
   blade.sendPrompt()
   try require(
     last()["thread_id"] as? String == "t1" && last()["page"] as? Int == 2
       && last()["type"] as? String == "interact", "Reply lost its conversation")
+  controller.receive(fixtureState())
   finish()
   try require(
     descendants(blade.chatStack, ActionButton.self).filter { $0.title == "Reply" }.count == 1,
@@ -2319,7 +2476,16 @@ func fixtureState() -> [String: Any] {
   finish("Overlapping changes")
   blade.newChat.performClick(nil)
   try expect(["type": "new_chat"], "new_chat")
-  try require(blade.selection == nil && !blade.newChat.isEnabled, "New chat kept its selection")
+  try require(blade.selection == nil && !blade.newChat.isEnabled, "New thread kept its selection")
+  var cleared = fixtureState()
+  cleared["chat_items"] = [[String: Any]]()
+  controller.receive(cleared)
+  finish()
+  try require(guided() && untargeted(), "A new thread must bring back the guide")
+  blade.composer.stringValue = "Why?"
+  blade.sendPrompt()
+  try require(!guided(), "The guide must leave when a question is asked")
+  controller.receive(fixtureState())
   finish()
 
   // History events
@@ -2442,7 +2608,7 @@ do {
     let controller = try GlassController(
       path: required("--ui"), page: Int(option("--page") ?? "1") ?? 1,
       defaults: [
-        "harness": option("--harness") ?? "auto", "model": option("--model") ?? "Opus 5.5",
+        "harness": option("--harness") ?? "auto", "model": option("--model") ?? "Neon",
         "effort": option("--effort") ?? "high",
       ])
     let app = NSApplication.shared
