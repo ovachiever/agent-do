@@ -1983,13 +1983,53 @@ primitives:
         self.assertEqual(watch.returncode, 0, stderr)
         self.assertIn("[live_edit] Reverted 4 files", stderr)
 
+    def test_progress_checklist_boss_and_completion(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        result = self._eval("""(async () => {
+          const api = window.__AGENT_DO_CANVAS__;
+          const p = { active: true, elapsed_ms: 3800, boss_mode: false,
+            boss_name: 'Line-Wrap Hydra', boss_hp: 0.7,
+            thought: '<b>Checking line wrapping</b>', steps: [
+              {id:'locate',label:'Locked target',state:'done'},
+              {id:'think',label:'Preparing response',state:'active'},
+              {id:'verify',label:'Verifying changes',state:'pending'}] };
+          api.setProgress(p);
+          const normal = api.getBladeState();
+          api.setProgress({...p, elapsed_ms: 12000, boss_mode: true, boss_hp: 0.4});
+          const boss = api.getBladeState();
+          api.setProgress({...p, elapsed_ms: 12000, boss_mode: false});
+          const transportWait = api.getBladeState();
+          api.setProgress({...p, active: false});
+          const completed = api.getBladeState();
+          api.setProgress(p);
+          api.setLiveStatus({state:'error',message:'Stopped'});
+          const failed = api.getBladeState();
+          api.setLiveStatus({state:'idle'});
+          return {normal,boss,transportWait,completed,failed};
+        })()""")
+        normal = result["normal"]
+        self.assertFalse(normal["bossVisible"])
+        text = " ".join(normal["stream"])
+        self.assertNotIn("Edit liveRewrite", text)
+        for part in ("3.8s", "✓Locked target", "Preparing response", "○Verifying changes", "<b>Checking line wrapping</b>"):
+            self.assertIn(part, text)
+        for key in ("boss", "transportWait"):
+            self.assertTrue(result[key]["bossVisible"])
+            self.assertIn("Line-Wrap Hydra", " ".join(result[key]["stream"]))
+        for key in ("completed", "failed"):
+            self.assertIsNone(result[key]["progress"])
+            self.assertFalse(result[key]["bossVisible"])
+        self._click_hud("model")
+        self._click_hud("effort")
+        self.assertEqual(self._press_and_read("effort:auto")["effort"], "auto")
+
     def test_21_model_pill_and_react19_rsc_stack_paths(self) -> None:
         self._ensure_page_fixture()
         blade = self._blade()
         self.assertEqual(blade["pill"], "Neon \u2304")
         self.assertEqual(
             blade["controls"],
-            {"model": "neon", "harness": "auto", "effort": "high", "effort_explicit": False},
+            {"model": "neon", "harness": "auto", "effort": "auto", "effort_explicit": False},
         )
         self._click_hud("model")
         rows = [
@@ -2080,7 +2120,9 @@ primitives:
                 return { waiting, blocked, unrelated, failed, done: api.getBladeState(), blank: await api.submitPrompt('   ') };
             })()"""
         )
-        self.assertEqual(res["waiting"]["stream"], ["first", "Working\u2026"])
+        self.assertEqual(res["waiting"]["stream"][0], "first")
+        self.assertIn("Locking target and layout", res["waiting"]["stream"][1])
+        self.assertTrue(res["waiting"]["progress"]["active"])
         self.assertTrue(res["waiting"]["sendDisabled"])
         self.assertIsNone(res["blocked"])
         self.assertEqual(res["unrelated"]["prompt"], "first")
@@ -2176,7 +2218,7 @@ class WarmCanvasTests(unittest.TestCase):
         log, closed = self.log, self.closed
         real_close = glass_harness.WarmHarnessPool.close
 
-        def warm(pool, model, effort, context_dirs=()):
+        def warm(pool, model, effort, context_dirs=(), *, briefing=None):
             log.append((model, effort, tuple(context_dirs)))
 
         def close(pool):
@@ -2210,7 +2252,7 @@ class WarmCanvasTests(unittest.TestCase):
     def test_warms_both_scopes_before_the_browser_and_closes_on_exit(self) -> None:
         self.assertEqual(self._open(), 0)
         self.assertEqual(
-            self.log, [("neon", "high", ()), ("neon", "high", (self.root,)), "browser"]
+            self.log, [("neon", "low", ()), ("neon", "low", (self.root,)), "browser"]
         )
         self.assertTrue(self.closed)
 
@@ -2218,12 +2260,12 @@ class WarmCanvasTests(unittest.TestCase):
         choose = lambda model: {"kind": "model_controls", "model": model, "harness": "auto", "effort": None}
         self._open(choose("sonnet"), choose("carbon"))
         self.assertEqual(
-            self.log[3:], [("carbon", "high", ()), ("carbon", "high", (self.root,))]
+            self.log[3:], [("carbon", "low", ()), ("carbon", "low", (self.root,))]
         )
 
     def test_passive_warms_only_the_question_scope(self) -> None:
         self._open(passive=True)
-        self.assertEqual(self.log, [("neon", "high", ()), "browser"])
+        self.assertEqual(self.log, [("neon", "low", ()), "browser"])
 
     def test_failed_browser_start_still_closes_the_pool(self) -> None:
         with self.assertRaises(DesignError):

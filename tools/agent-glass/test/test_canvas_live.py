@@ -141,6 +141,78 @@ def tweak(prop: str, frm: str, to: str, *, element: str = "section.hero > div", 
     }
 
 
+class ProgressTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.project = LiveProject()
+        self.addCleanup(self.project.cleanup)
+
+    def test_elapsed_ticker_streaming_and_clear(self):
+        rec = RecordingSession(self.project)
+        ticked = threading.Event()
+        snapshots = []
+        def send(snapshot):
+            snapshots.append(snapshot)
+            if snapshot["elapsed_ms"] >= 700:
+                ticked.set()
+            dc.LiveEditSession.send_progress(rec.session, snapshot)
+        rec.session.send_progress = send
+        def answer(*args, on_progress, **kwargs):
+            on_progress({"phase": "think", "thought": "Reading the selected component"})
+            self.assertTrue(ticked.wait(2), "ticker must run while the model is blocked")
+            return {"answer": "A component", "citations": [], "suggested_edit": None}
+        with patch.object(dc.GlassModelRouter, "ask_socratic", side_effect=answer):
+            result = dc.apply_live_canvas_event({"kind": "ask", "prompt": "What is this?"}, rec.session)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(any(p["thought"] == "Reading the selected component" for p in snapshots))
+        self.assertFalse(snapshots[-1]["active"])
+        self.assertIsNone(rec.session.progress)
+        self.assertIsNone(rec.session.on_progress)
+        dc._push_blade(rec.session)
+        self.assertIsNone(rec.hud_calls("setBladeState")[-1]["progress"])
+        self.assertFalse(rec.hud_calls("setProgress")[-1]["active"])
+
+    def test_failure_clears_ticker_and_does_not_run_model(self):
+        rec = RecordingSession(self.project)
+        result = dc.apply_live_canvas_event({"kind": "page_prompt", "prompt": "Change it", "url": "http://test/missing"}, rec.session)
+        self.assertFalse(result["ok"])
+        states = rec.hud_calls("setProgress")
+        self.assertTrue(states[0]["active"])
+        self.assertFalse(states[-1]["active"])
+        self.assertEqual(states[-1]["thought"], "Stopped before completion")
+        self.assertIsNone(rec.session.progress)
+        self.assertEqual(rec.requests, [])
+
+    def test_native_writes_are_serialized(self):
+        from types import SimpleNamespace
+        rec = RecordingSession(self.project)
+        sending = threading.Lock()
+        commands, collisions = [], []
+        def send(command):
+            if not sending.acquire(blocking=False):
+                collisions.append(command)
+                return
+            try:
+                threading.Event().wait(0.002)
+                commands.append(command)
+            finally:
+                sending.release()
+        rec.session.native_hud = SimpleNamespace(send=send)
+        def publish(method, packet):
+            for _ in range(10):
+                dc._push_hud(rec.session, method, packet)
+        workers = [threading.Thread(target=publish, args=args) for args in (
+            ("setProgress", {"active": True}),
+            ("setBladeState", {"chat_items": []}),
+            ("setLiveStatus", {"state": "applying"}))]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        self.assertEqual(collisions, [])
+        self.assertEqual(len(commands), 30)
+        self.assertEqual({c["type"] for c in commands}, {"progress", "blade_state", "status"})
+
+
 class SourceResolutionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.project = LiveProject()
