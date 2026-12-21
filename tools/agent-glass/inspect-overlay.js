@@ -3016,9 +3016,8 @@
     ".progress-steps { list-style: none; margin: 8px 0; padding: 0; } .progress-steps li { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: #a9c3de; } .progress-steps li[data-state=active] { color: #e3f6ff; }",
     ".progress-dot { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; line-height: 10px; } .progress-dot.spinning { border: 1px solid #70dfff55; border-top-color: #70dfff; border-radius: 50%; animation: glass-spin 0.9s linear infinite; }",
     ".progress-thought { color: #b3d4f2; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }",
-    ".boss-battle { position: relative; height: 68px; overflow: hidden; border-radius: 6px; background: #091c36 center / cover; } .boss-battle, .boss-battle span { image-rendering: crisp-edges; image-rendering: pixelated; }",
+    ".boss-battle { position: relative; height: 68px; overflow: hidden; border-radius: 6px; background: #091c36 center / cover; } .boss-battle canvas { width: 100%; height: 68px; image-rendering: crisp-edges; image-rendering: pixelated; }",
     ".boss-name { position: absolute; left: 8px; top: 3px; font: bold 9px ui-monospace, monospace; color: #b9ddff; text-shadow: 0 1px 2px #091c36; }",
-    ".boss-sprite-hero, .boss-sprite-slash, .boss-sprite-foe { position: absolute; background-size: 400% 100%; background-repeat: no-repeat; } .boss-sprite-hero { width: 48px; height: 48px; left: 8px; bottom: 4px; } .boss-sprite-slash { width: 34px; height: 34px; bottom: 10px; } .boss-sprite-foe { width: 50px; height: 50px; right: 8px; bottom: 3px; }",
     ".boss-hp { position: absolute; left: 8px; right: 8px; bottom: 3px; height: 3px; background: #38bdf82e; } .boss-hp-fill { height: 100%; background: #38bdf8; box-shadow: 0 0 4px #38bdf8; } .boss-hp::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(to right, transparent 0, transparent calc(5% - 2px), #091c36 calc(5% - 2px), #091c36 5%); }",
     "@keyframes glass-spin { to { transform: rotate(360deg); } }",
     "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning { animation: none; } }",
@@ -3770,14 +3769,123 @@
     return state.progress;
   }
 
+  // The shared packer emits non-interlaced 8-bit RGBA PNG strips. Decode their
+  // bytes without image URLs so the host's img-src policy stays fully enforced.
+  async function spriteCanvas(dataURL, key) {
+    if (typeof dataURL !== "string" || !dataURL.startsWith("data:image/png;base64,")) {
+      throw new Error("Invalid sprite: " + key);
+    }
+    const bytes = Uint8Array.from(atob(dataURL.slice(22)), function (c) { return c.charCodeAt(0); });
+    const data = new DataView(bytes.buffer);
+    if (bytes.length < 33 || data.getUint32(0) !== 0x89504e47 || data.getUint32(4) !== 0x0d0a1a0a) {
+      throw new Error("Invalid PNG: " + key);
+    }
+    const width = data.getUint32(16), height = data.getUint32(20);
+    if (data.getUint32(8) !== 13 || data.getUint32(12) !== 0x49484452 ||
+        width !== (key === "arena-bg" ? 560 : 256) || height !== (key === "arena-bg" ? 112 : 64) ||
+        bytes[24] !== 8 || bytes[25] !== 6 || bytes[26] || bytes[27] || bytes[28]) {
+      throw new Error("Unsupported sprite PNG layout: " + key);
+    }
+    const chunks = [];
+    let ended = false;
+    for (let offset = 8; offset + 12 <= bytes.length;) {
+      const length = data.getUint32(offset), type = data.getUint32(offset + 4);
+      if (length > bytes.length - offset - 12) throw new Error("Truncated PNG: " + key);
+      if (type === 0x49444154) chunks.push(bytes.slice(offset + 8, offset + 8 + length));
+      offset += length + 12;
+      if (type === 0x49454e44) { ended = true; break; }
+    }
+    if (!ended || !chunks.length) throw new Error("Incomplete PNG: " + key);
+    const stream = new Blob(chunks).stream().pipeThrough(new DecompressionStream("deflate"));
+    const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+    const stride = width * 4;
+    if (raw.length !== (stride + 1) * height) throw new Error("Invalid sprite pixels: " + key);
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y += 1) {
+      const filter = raw[y * (stride + 1)];
+      if (filter > 4) throw new Error("Invalid PNG filter: " + key);
+      for (let x = 0; x < stride; x += 1) {
+        const index = y * stride + x;
+        const left = x >= 4 ? pixels[index - 4] : 0;
+        const up = y > 0 ? pixels[index - stride] : 0;
+        const corner = x >= 4 && y > 0 ? pixels[index - stride - 4] : 0;
+        let predictor = 0;
+        if (filter === 1) predictor = left;
+        if (filter === 2) predictor = up;
+        if (filter === 3) predictor = Math.floor((left + up) / 2);
+        if (filter === 4) {
+          const p = left + up - corner;
+          const a = Math.abs(p - left), b = Math.abs(p - up), c = Math.abs(p - corner);
+          predictor = a <= b && a <= c ? left : b <= c ? up : corner;
+        }
+        pixels[index] = (raw[y * (stride + 1) + x + 1] + predictor) & 255;
+      }
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width; canvas.height = height;
+    canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    return canvas;
+  }
+
+  const spriteAtlases = new WeakMap();
   function bossBanner() {
     const banner = h("div", { class: "boss-battle", role: "img" });
-    banner.append(h("span", { class: "boss-sprite-hero", "aria-hidden": "true" }),
-      h("span", { class: "boss-sprite-slash", "aria-hidden": "true" }),
-      h("span", { class: "boss-sprite-foe", "aria-hidden": "true" }),
+    banner.append(h("canvas", { class: "boss-arena", "aria-hidden": "true" }),
       h("span", { class: "boss-name" }),
       h("div", { class: "boss-hp" }, h("div", { class: "boss-hp-fill" })));
     return banner;
+  }
+
+  function drawBoss(boss, key, phase, travel, victory, recoil) {
+    const sources = state.config.sprites;
+    if (boss.spriteSources !== sources) {
+      boss.spriteSources = sources;
+      boss.spriteAtlas = null;
+      boss.dataset.loaded = "false";
+      if (!spriteAtlases.has(sources)) {
+        spriteAtlases.set(sources, Promise.all(Object.entries(sources).map(async function ([name, url]) {
+          return [name, await spriteCanvas(url, name)];
+        })).then(function (entries) { return Object.fromEntries(entries); }));
+      }
+      spriteAtlases.get(sources).then(function (atlas) {
+        if (boss.spriteSources !== sources) return;
+        boss.spriteAtlas = atlas;
+        boss.dataset.loaded = String(Object.keys(atlas).length);
+        if (boss.isConnected) renderProgress();
+      }).catch(function () {
+        if (boss.spriteSources !== sources) return;
+        boss.dataset.loaded = "error";
+        boss.setAttribute("aria-label", "Arena unavailable");
+        boss.querySelector(".boss-name").textContent = "ARENA UNAVAILABLE";
+      });
+    }
+    const canvas = boss.querySelector("canvas");
+    const width = Math.max(1, Math.round(boss.clientWidth));
+    if (canvas.width !== width || canvas.height !== 68) { canvas.width = width; canvas.height = 68; }
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, width, 68);
+    const atlas = boss.spriteAtlas;
+    const heroFrame = victory ? 3 : [0, 0, 1, 2][phase];
+    const foeFrame = victory || recoil ? 3 : [0, 1, 0, 2][phase];
+    boss.dataset.heroFrame = String(heroFrame);
+    boss.dataset.foeFrame = String(foeFrame);
+    boss.dataset.travel = String(travel);
+    if (!atlas) return;
+    const background = atlas["arena-bg"];
+    if (background) {
+      const scale = Math.max(width / 560, 68 / 112);
+      ctx.drawImage(background, (width - 560 * scale) / 2, (68 - 112 * scale) / 2, 560 * scale, 112 * scale);
+    }
+    function sprite(name, frame, x, y, size, alpha) {
+      if (!atlas[name]) return;
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(atlas[name], frame * 64, 0, 64, 64, x, y, size, size);
+      ctx.globalAlpha = 1;
+    }
+    sprite("prism-hero", heroFrame, 8, 16, 48, 1);
+    if (!victory) sprite("prism-slash", phase, 48 + Math.max(0, width - 138) * travel, 24, 34, 1);
+    sprite(key, foeFrame, width - 58, 15, 50, victory ? 0.28 : 1);
   }
 
   function renderProgress() {
@@ -3834,26 +3942,9 @@
       boss.querySelector(".boss-hp-fill").style.width = (hp * 100) + "%";
       const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const phase = reduced ? 0 : Math.floor(now / 120) % 4;
-      function sprite(element, asset, frame) {
-        const url = state.config.sprites[asset];
-        if (element.spriteURL !== url || !element.style.backgroundImage) {
-          element.style.backgroundImage = typeof url === "string" && url.startsWith("data:image/png;base64,")
-            ? 'url("' + url + '")' : "none";
-          element.spriteURL = url;
-        }
-        element.style.backgroundPositionX = (frame * 100 / 3) + "%";
-        element.dataset.frame = String(frame);
-      }
-      sprite(boss, "arena-bg", 0);
-      boss.style.backgroundPositionX = "center";
-      sprite(boss.querySelector(".boss-sprite-hero"), "prism-hero", victory ? 3 : [0, 0, 1, 2][phase]);
-      const foe = boss.querySelector(".boss-sprite-foe");
-      sprite(foe, key, victory || (!reduced && now < boss.recoilUntil) ? 3 : [0, 1, 0, 2][phase]);
-      foe.style.opacity = victory ? "0.28" : "1";
-      const slash = boss.querySelector(".boss-sprite-slash");
-      sprite(slash, "prism-slash", phase);
-      slash.hidden = victory;
-      slash.style.left = (48 + Math.max(0, boss.clientWidth - 138) * (reduced ? 0.5 : (now % 1200) / 1200)) + "px";
+      drawBoss(boss, key, phase, reduced ? 0.5 : (now % 1200) / 1200,
+        victory, !reduced && now < boss.recoilUntil);
+      if (boss.dataset.loaded === "error") boss.querySelector(".boss-name").textContent = "ARENA UNAVAILABLE";
     } else if (boss) { boss.remove(); }
   }
 
