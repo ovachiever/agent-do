@@ -684,7 +684,8 @@ agent-do --how \"...\"     # Explain without executing
 Discovery: agent-do suggest \"<task>\" | agent-do suggest --project | agent-do find <keyword> | agent-do --list | agent-do <tool> --help
 
 Prefer agent-do over raw CLI commands when a tool exists.
-Use agent-do <tool> --help to see available commands."
+Use agent-do <tool> --help to see available commands.
+Engineering standard: \"no duct tape, I don't seek to be pleased by next turn, I am only pleased by first principles, long horizon engineering.\""
 
 # --- Load always-active skill: artful-claude ---
 SKILL_FILE="$HOME/.claude/skills/artful-claude/SKILL.md"

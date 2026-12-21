@@ -614,13 +614,18 @@ def main() -> None:
     toplevel = git_toplevel(cwd)
     zpc_autoinit(agent_do, cwd, toplevel)
     if agent_do and toplevel is not None and os.environ.get("AGENT_DO_HYGIENE") != "0":
-        run_capture([agent_do, "hygiene", "guard", "install"], cwd=cwd, timeout=JSON_READ_TIMEOUT)
+        run_capture(
+            [agent_do, "hygiene", "guard", "install"],
+            cwd=cwd,
+            timeout=JSON_READ_TIMEOUT,
+        )
 
     sections = [
         "## TOOLING REMINDER - agent-do\n\n"
         "Before writing raw automation or vendor API glue, check whether `agent-do` already has the path:\n"
         '`agent-do suggest "task"`, `agent-do suggest --project`, `agent-do find <keyword>`, '
         "`agent-do --list`, `agent-do <tool> --help`.\n"
+        'Engineering standard: "no duct tape, I don\'t seek to be pleased by next turn, I am only pleased by first principles, long horizon engineering."\n'
     ]
 
     if agent_do:

@@ -446,6 +446,101 @@ class OverseerBoundaryTests(unittest.TestCase):
                 anchor.terminate()
                 anchor.wait()
 
+    def test_high_signal_first_principles_tripwire_and_first_edit_audit(self) -> None:
+        quote = (
+            "no duct tape, I don't seek to be pleased by next turn, "
+            "I am only pleased by first principles, long horizon engineering"
+        )
+        touch_hook = ROOT / "hooks" / "claude" / "agent-do-touch-ledger.py"
+        env = dict(self.base, CLAUDE_SESSION_ID="fp-tripwire-sess")
+
+        # 1. Routine prompts stay silent while arming the turn stamp.
+        for routine in (
+            "yes",
+            "go",
+            "how's it going",
+            "1. yes 2. option 1",
+            "The ledger has entries concerning you; run `agent-do coord interrupts`.",
+        ):
+            out = self._run_hook(
+                touch_hook,
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "cwd": str(self.estate.primary),
+                    "session_id": "fp-tripwire-sess",
+                    "prompt": routine,
+                },
+                env,
+            )
+            self.assertEqual(out, {}, routine)
+
+        # 2. Docs/HTML edits do not fire or consume the code-edit audit.
+        doc_out = self._run_hook(
+            touch_hook,
+            {
+                "hook_event_name": "PostToolUse",
+                "cwd": str(self.estate.primary),
+                "session_id": "fp-tripwire-sess",
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(self.estate.primary / "docs/notes.md")},
+            },
+            env,
+        )
+        self.assertEqual(doc_out, {})
+
+        # 3. First source-code edit of the armed turn fires once with the exact verbatim quote.
+        first_edit = self._run_hook(
+            touch_hook,
+            {
+                "hook_event_name": "PostToolUse",
+                "cwd": str(self.estate.primary),
+                "session_id": "fp-tripwire-sess",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(self.estate.primary / "src/engine.py")},
+            },
+            env,
+        )
+        self.assertIn(
+            quote,
+            first_edit.get("hookSpecificOutput", {}).get("additionalContext", ""),
+            first_edit,
+        )
+
+        # 4. Subsequent code edits in the same turn stay silent.
+        second_edit = self._run_hook(
+            touch_hook,
+            {
+                "hook_event_name": "PostToolUse",
+                "cwd": str(self.estate.primary),
+                "session_id": "fp-tripwire-sess",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(self.estate.primary / "src/worker.rs")},
+            },
+            env,
+        )
+        self.assertEqual(second_edit, {})
+
+        # 5. High-signal bug / screenshot / diagnosis prompts emit the exact verbatim quote at turn start.
+        for high_signal in (
+            "why is this agent-do lead/worker seemingly not communicating /tmp/CleanShot.png",
+            "fix the race condition in notify_verify",
+        ):
+            fired = self._run_hook(
+                touch_hook,
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "cwd": str(self.estate.primary),
+                    "session_id": "fp-tripwire-sess",
+                    "prompt": high_signal,
+                },
+                env,
+            )
+            self.assertIn(
+                quote,
+                fired.get("hookSpecificOutput", {}).get("additionalContext", ""),
+                high_signal,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
