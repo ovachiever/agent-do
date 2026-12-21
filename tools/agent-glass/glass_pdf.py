@@ -409,8 +409,11 @@ def _run(args: list[str], *, timeout: float = 120, input: str | None = None) -> 
 
 
 def ensure_pdf_glass_binary() -> Path:
-    source = TOOL / "pdf_glass.swift"
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    source = (TOOL / "pdf_glass.swift").resolve()
+    # Swift #filePath anchors sibling assets to this exact checkout.
+    digest = hashlib.sha256(
+        str(source).encode("utf-8") + b"\0" + source.read_bytes()
+    ).hexdigest()[:12]
     cache = Path.home() / ".agent-do/cache/glass"
     cache.mkdir(parents=True, exist_ok=True)
     binary = cache / f"pdf-glass-{digest}"

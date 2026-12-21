@@ -34,6 +34,57 @@ from design_native_bridge import NativeTarget, NativeBridgeError
 from test_mobile_audit import png
 
 
+class CanvasBinaryCacheTests(unittest.TestCase):
+    def test_cache_separates_checkouts_and_invalidates_changed_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binaries = []
+            with patch.object(Path, "home", return_value=root / "home"), patch.object(
+                design_native_bridge, "_run", return_value=""
+            ) as compile_swift:
+                for checkout in ("primary", "worktree"):
+                    tools = root / checkout / "tools"
+                    tool = tools / "agent-design"
+                    tool.mkdir(parents=True)
+                    source = tools / "agent-glass" / "app_glass.swift"
+                    source.parent.mkdir()
+                    source.write_text("print(#filePath)\n")
+                    with patch.object(design_native_bridge, "TOOL", tool):
+                        binary = design_native_bridge.ensure_canvas_glass_binary()
+                        self.assertEqual(compile_swift.call_args.args[0][3], str(source))
+                        self.assertTrue(os.access(binary, os.X_OK))
+                        calls = compile_swift.call_count
+                        self.assertEqual(design_native_bridge.ensure_canvas_glass_binary(), binary)
+                        self.assertEqual(compile_swift.call_count, calls)
+                        binaries.append(binary)
+                self.assertNotEqual(*binaries)
+                self.assertEqual(compile_swift.call_count, 2)
+                source.write_text("print(#filePath, 2)\n")
+                with patch.object(design_native_bridge, "TOOL", tool):
+                    self.assertNotEqual(design_native_bridge.ensure_canvas_glass_binary(), binaries[-1])
+                self.assertEqual(compile_swift.call_count, 3)
+
+    def test_symlink_alias_reuses_resolved_source_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            tool = root / "tools" / "agent-design"
+            tool.mkdir(parents=True)
+            source = tool.parent / "agent-glass" / "app_glass.swift"
+            source.parent.mkdir()
+            source.write_text("print(#filePath)\n")
+            alias = root / "alias"
+            alias.symlink_to(tool.parent, target_is_directory=True)
+            with patch.object(Path, "home", return_value=root / "home"), patch.object(
+                design_native_bridge, "_run", return_value=""
+            ) as compile_swift:
+                with patch.object(design_native_bridge, "TOOL", alias / "agent-design"):
+                    binary = design_native_bridge.ensure_canvas_glass_binary()
+                self.assertEqual(compile_swift.call_args.args[0][3], str(source))
+                with patch.object(design_native_bridge, "TOOL", tool):
+                    self.assertEqual(design_native_bridge.ensure_canvas_glass_binary(), binary)
+                self.assertEqual(compile_swift.call_count, 1)
+
+
 class NativeIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.stack = ExitStack()

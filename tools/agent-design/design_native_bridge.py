@@ -41,8 +41,11 @@ def _run(args: list[str], *, timeout: float = 30) -> str:
 
 
 def ensure_canvas_glass_binary() -> Path:
-    source = TOOL.parent / "agent-glass" / "app_glass.swift"
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()[:12]
+    source = (TOOL.parent / "agent-glass" / "app_glass.swift").resolve()
+    # Swift #filePath anchors sibling assets to this exact checkout.
+    digest = hashlib.sha256(
+        str(source).encode("utf-8") + b"\0" + source.read_bytes()
+    ).hexdigest()[:12]
     cache = Path.home() / ".agent-do/cache/design"
     cache.mkdir(parents=True, exist_ok=True)
     binary = cache / f"canvas-glass-{digest}"

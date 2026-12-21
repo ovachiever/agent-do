@@ -312,6 +312,54 @@ class PdfCompaction(unittest.TestCase):
                 pdf.compact_pdfunite_output(data)
 
 
+class PdfBinaryCacheTests(unittest.TestCase):
+    def test_cache_separates_checkouts_and_invalidates_changed_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            binaries = []
+            with patch.object(Path, "home", return_value=root / "home"), patch.object(
+                pdf, "_run", return_value=""
+            ) as compile_swift:
+                for checkout in ("primary", "worktree"):
+                    tool = root / checkout / "agent-glass"
+                    tool.mkdir(parents=True)
+                    source = tool / "pdf_glass.swift"
+                    source.write_text("print(#filePath)\n")
+                    with patch.object(pdf, "TOOL", tool):
+                        binary = pdf.ensure_pdf_glass_binary()
+                        self.assertEqual(compile_swift.call_args.args[0][3], str(source))
+                        self.assertTrue(os.access(binary, os.X_OK))
+                        calls = compile_swift.call_count
+                        self.assertEqual(pdf.ensure_pdf_glass_binary(), binary)
+                        self.assertEqual(compile_swift.call_count, calls)
+                        binaries.append(binary)
+                self.assertNotEqual(*binaries)
+                self.assertEqual(compile_swift.call_count, 2)
+                source.write_text("print(#filePath, 2)\n")
+                with patch.object(pdf, "TOOL", tool):
+                    self.assertNotEqual(pdf.ensure_pdf_glass_binary(), binaries[-1])
+                self.assertEqual(compile_swift.call_count, 3)
+
+    def test_symlink_alias_reuses_resolved_source_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            tool = root / "agent-glass"
+            tool.mkdir()
+            source = tool / "pdf_glass.swift"
+            source.write_text("print(#filePath)\n")
+            alias = root / "alias"
+            alias.symlink_to(tool, target_is_directory=True)
+            with patch.object(Path, "home", return_value=root / "home"), patch.object(
+                pdf, "_run", return_value=""
+            ) as compile_swift:
+                with patch.object(pdf, "TOOL", alias):
+                    binary = pdf.ensure_pdf_glass_binary()
+                self.assertEqual(compile_swift.call_args.args[0][3], str(source))
+                with patch.object(pdf, "TOOL", tool):
+                    self.assertEqual(pdf.ensure_pdf_glass_binary(), binary)
+                self.assertEqual(compile_swift.call_count, 1)
+
+
 class PdfIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
