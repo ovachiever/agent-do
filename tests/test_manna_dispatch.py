@@ -72,7 +72,20 @@ class Plans(unittest.TestCase):
             self.assertIn('MANNA_SESSION_TOKEN', plan['clear_env'])
             self.assertIn('CODEX_THREAD_ID', plan['clear_env'])
             self.assertIn('ANTIGRAVITY_CONVERSATION_ID', plan['clear_env'])
-            self.assertEqual(shlex.split(plan['command'].split('; exec ')[-1]), plan['argv'])
+            exec_argv = shlex.split(plan['command'].split('; exec ')[-1])
+            if runtime == 'antigravity':
+                self.assertEqual(exec_argv[1], '--settings')
+                self.assertEqual(json.loads(exec_argv[2]), {
+                    'agentMode': '', 'enableTerminalSandbox': False,
+                    'altScreenMode': 'always', 'copyOnSelect': True,
+                })
+                self.assertEqual([exec_argv[0], *exec_argv[3:]], plan['argv'])
+                self.assertNotIn('--settings', plan['argv'])
+                self.assertEqual(Path(plan['argv'][0]).name, 'agy')
+                self.assertEqual(plan['argv'][-2:], ['--prompt-interactive', plan['brief']])
+                self.assertEqual(d.worker_command(plan), plan['command'])
+            else:
+                self.assertEqual(exec_argv, plan['argv'])
             self.assertIn('Never steal a claim', plan['brief'])
             self.assertIn(str(self.root), plan['brief'])
             self.assertFalse((self.root / '.dev').exists())
@@ -588,6 +601,34 @@ time.sleep(120)
         self.assertFalse(Path(plan['working_directory']).exists())
         sessions = self.call(['tmux', '-L', self.socket, 'list-sessions', '-F', '#{session_name}'])
         self.assertEqual(sessions.strip(), 'fixture-anchor')
+
+    def test_copy_options_only_on_holy_socket(self):
+        # Isolate named holy/default sockets from the user's running servers.
+        self.env.update(TMUX_TMPDIR=str(self.base), SHELL='/bin/sh')
+        row = next(row for row in self.core('state')['all'] if row['id'] == self.item)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(d, 'locate_runtime', return_value=str(self.bin / 'codex')):
+            # Production clears TMUX* identity; retain only this fixture's socket directory.
+            worker_env = {**d.clean_environment(), 'TMUX_TMPDIR': str(self.base)}
+            clean_env = patch.object(d, 'clean_environment', return_value=worker_env)
+            clean_env.start()
+            self.addCleanup(clean_env.stop)
+            plan = d.launch_plan(self.root, row, self.core('show', self.item), options())
+            for target in ('holy', str(self.base / 'holy'), None, self.socket):
+                with self.subTest(target=target):
+                    prefix = d.tmux_prefix(target)
+                    self.call([*prefix, '-f', '/dev/null', 'new-session', '-d', '-s',
+                               'fixture-anchor', '-c', self.home, 'sleep 120'])
+                    try:
+                        options_to_check = ('mouse', 'allow-passthrough', 'set-clipboard')
+                        for option in options_to_check:
+                            self.call([*prefix, 'set-option', '-g', option, 'off'])
+                        receipt = d.dispatch_one(self.root, plan, target)
+                        expected = 'on' if target in ('holy', str(self.base / 'holy')) else 'off'
+                        for option in options_to_check:
+                            self.assertEqual(self.call([*prefix, 'show-options', '-gv', option]).strip(), expected)
+                        self.call([*prefix, 'kill-session', '-t', '=' + receipt['session_name']])
+                    finally:
+                        self.call([*prefix, 'kill-server'])
 
     def test_failed_spawn_rollback_and_leftover_guards(self):
         state = self.core('state')

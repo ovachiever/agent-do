@@ -31,6 +31,7 @@ RUNTIMES = tuple(REGISTRY['runtimes'])
 OPENCODE_PLUGIN_STAMP = '// agent-do-opencode-plugin '
 PARENT_LEAD_PATTERN = r'[A-Za-z0-9._:-]{1,128}'
 NATIVE_SESSION_NAMES = ('ANTIGRAVITY_CONVERSATION_ID', *(row[0] for row in REGISTRY['identity_variables']))
+ANTIGRAVITY_SESSION_SETTINGS = '{"agentMode":"","enableTerminalSandbox":false,"altScreenMode":"always","copyOnSelect":true}'
 
 
 
@@ -379,7 +380,10 @@ def worker_command(plan):
         # Amp reads a piped initial message in interactive mode when stdout is
         # still the tmux terminal. Redirecting stdout would enable execute mode.
         command += "printf '%s\\n' " + shlex.quote(plan['stdin']) + ' | '
-    return command + 'exec ' + shlex.join(plan['argv'])
+    exec_argv = plan['argv']
+    if runtime == 'antigravity':
+        exec_argv = [exec_argv[0], '--settings', ANTIGRAVITY_SESSION_SETTINGS, *exec_argv[1:]]
+    return command + 'exec ' + shlex.join(exec_argv)
 
 
 def cursor_preflight(executable):
@@ -570,6 +574,9 @@ def dispatch_one(root, plan, target, *, caller_principal=None):
             result = run([*tmux_prefix(target), 'new-session', '-d', '-P', '-F', '#{pane_id}\t#{pane_pid}\t#{session_id}',
                           '-s', session, '-c', path, 'sh -lc ' + shlex.quote(plan['command'])], env=env)
             pane_id, pid, session_id = result.stdout.strip().split('\t')
+            if isinstance(target, str) and Path(target).name == 'holy':
+                for option in ('mouse', 'allow-passthrough', 'set-clipboard'):
+                    run([*tmux_prefix(target), 'set-option', '-gq', option, 'on'], env=env)
             if plan.get('parent_lead'):
                 for option, value in (('@holy_parent_lead_v1', plan['parent_lead']),
                                       ('@holy_parent_lead_updated_at_v1', str(int(time.time() * 1000)))):
