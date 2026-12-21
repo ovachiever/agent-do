@@ -707,7 +707,7 @@ func fixture(
   try require(
     (result.page(at: 0)?.string ?? "").contains("Updated $2,400"), "Replacement not selectable")
   try surfaceSelfTest()
-  var report: [String: Any] = ["ok": true]
+  var report: [String: Any] = ["ok": true, "progress_visual": try progressVisualSelfTest()]
   if let path = option("--blade-state") {
     // Lets the engine's own tests prove that its live state still decodes and renders here.
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -1150,13 +1150,13 @@ struct TurnProgress {
     let label: String
     let state: String
   }
-  let active: Bool
+  var active: Bool
   let elapsed: TimeInterval
   let bossMode: Bool
   let bossName: String
   let bossHP: Double
   let thought: String
-  let steps: [Step]
+  var steps: [Step]
   var failed: Bool { steps.contains { $0.state == "failed" } }
 
   init(_ message: [String: Any]) throws {
@@ -1199,14 +1199,47 @@ struct TurnProgress {
   }
 }
 
-/// One compact arena, drawn as vectors so it stays crisp at either backing scale.
+/// The bundled sprite strips are decoded once, then cropped and drawn without interpolation.
 final class BossBattleView: NSView {
+  static let assetNames = [
+    "arena-bg", "prism-hero", "prism-slash", "boss-hydra", "boss-wyrm",
+    "boss-golem", "boss-lich", "boss-specter",
+  ]
+  static let spriteDirectory: URL = {
+    if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"] {
+      return URL(fileURLWithPath: path)
+    }
+    return URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appendingPathComponent("assets/sprites")
+  }()
+  static let sprites: [String: CGImage] = {
+    var images = [String: CGImage]()
+    for name in assetNames {
+      let url = spriteDirectory.appendingPathComponent(name + ".png")
+      if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        let image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+      {
+        images[name] = image
+      }
+    }
+    return images
+  }()
   private(set) var bossName = ""
   private(set) var hp = 1.0
   private(set) var victory = false
+  private var recoilUntil = -Double.infinity
   var phase = 0.0 { didSet { needsDisplay = true } }
+  var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   override var isFlipped: Bool { true }
+  var bossAsset: String {
+    for kind in ["Hydra", "Wyrm", "Lich", "Specter"] where bossName.contains(kind) {
+      return "boss-" + kind.lowercased()
+    }
+    return "boss-golem"
+  }
   func update(name: String, hp: Double, victory: Bool = false) {
+    if name == bossName && hp < self.hp { recoilUntil = phase + 2 }
+    if name != bossName { recoilUntil = -Double.infinity }
     bossName = name
     self.hp = hp
     self.victory = victory
@@ -1215,128 +1248,115 @@ final class BossBattleView: NSView {
     setAccessibilityValue("\(Int(hp * 100)) percent remaining")
     needsDisplay = true
   }
+  // phase advances at eight ticks per second; each attack occupies four frames.
+  func animation(reduced: Bool) -> (hero: Int, boss: Int, travel: Double?, hit: Bool) {
+    if victory { return (3, 3, nil, false) }
+    if reduced { return (0, 0, nil, false) }
+    let beat = max(0, phase).truncatingRemainder(dividingBy: 4)
+    let travel: Double? = beat >= 2 ? (beat - 2) / 2 : nil
+    let hit = phase < recoilUntil || (travel ?? 0) > 0.78
+    return ([0, 0, 1, 2][Int(beat)], hit ? 3 : [0, 1, 0, 2][Int(beat)], travel, hit)
+  }
   override func draw(_ dirtyRect: NSRect) {
-    NSGradient(starting: try! color("#071120"), ending: try! color("#0F2744"))?
-      .draw(in: bounds, angle: 0)
-    func polygon(_ points: [NSPoint], _ fill: NSColor) {
-      let path = NSBezierPath()
-      path.move(to: points[0])
-      for point in points.dropFirst() { path.line(to: point) }
-      path.close()
-      fill.setFill()
-      path.fill()
-    }
-    func line(_ a: NSPoint, _ b: NSPoint, _ ink: NSColor, _ width: CGFloat = 1) {
-      let path = NSBezierPath()
-      path.move(to: a)
-      path.line(to: b)
-      path.lineWidth = width
-      ink.setStroke()
-      path.stroke()
-    }
-    for x in stride(from: CGFloat(8), to: bounds.width, by: 18) {
-      line(NSPoint(x: x, y: 0), NSPoint(x: x, y: 56), Ink.sky.withAlphaComponent(0.05))
-    }
-    for i in 0..<9 {
-      Ink.skyLine.withAlphaComponent(0.25).setFill()
-      NSRect(x: CGFloat(i * 31 + 7), y: CGFloat((i * 13) % 39 + 4), width: 1, height: 1).fill()
-    }
-    let bob = CGFloat(sin(phase)) * 1.5
-    let hero = NSPoint(x: 28, y: 29 + bob)
-    polygon(
-      [
-        NSPoint(x: hero.x, y: hero.y - 17), NSPoint(x: hero.x + 14, y: hero.y),
-        NSPoint(x: hero.x, y: hero.y + 19), NSPoint(x: hero.x - 12, y: hero.y),
-      ], Ink.sky)
-    polygon(
-      [
-        NSPoint(x: hero.x, y: hero.y - 13), NSPoint(x: hero.x, y: hero.y + 15),
-        NSPoint(x: hero.x - 9, y: hero.y),
-      ], Ink.sapphireLight)
-    polygon(
-      [
-        NSPoint(x: hero.x + 1, y: hero.y - 10), NSPoint(x: hero.x + 9, y: hero.y),
-        NSPoint(x: hero.x + 1, y: hero.y + 5),
-      ], Ink.skyLine)
-    // Prism blade and travelling combo slashes.
-    let bladeEnd = NSPoint(x: 62, y: 13 + bob)
-    line(NSPoint(x: 38, y: 35 + bob), bladeEnd, Ink.sky.withAlphaComponent(0.2), 7)
-    line(NSPoint(x: 38, y: 35 + bob), bladeEnd, Ink.skyLine, 2)
-    if !victory {
-      for i in 0..<3 {
-        let travel = (phase / 6 + Double(i) / 3).truncatingRemainder(dividingBy: 1)
-        let x = 62 + CGFloat(travel) * max(0, bounds.width - 113)
-        line(
-          NSPoint(x: x, y: 30), NSPoint(x: x + 8, y: 20),
-          Ink.sky.withAlphaComponent(0.7 * (1 - travel)), 2)
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    context.saveGState()
+    defer { context.restoreGState() }
+    context.interpolationQuality = .none
+    context.setShouldAntialias(false)
+    NSGraphicsContext.current?.imageInterpolation = .none
+    NSBezierPath(roundedRect: bounds, xRadius: 7, yRadius: 7).addClip()
+    (try! color("#060E1C")).setFill()
+    bounds.fill()
+    // CoreGraphics images need a local vertical flip inside this flipped AppKit view.
+    func image(_ image: CGImage, in rect: CGRect, alpha: CGFloat = 1, flash: Bool = false) {
+      context.saveGState()
+      context.setAlpha(alpha)
+      context.translateBy(x: rect.minX, y: rect.maxY)
+      context.scaleBy(x: 1, y: -1)
+      let target = CGRect(origin: .zero, size: rect.size)
+      context.draw(image, in: target)
+      if flash {
+        context.clip(to: target, mask: image)
+        context.setBlendMode(.plusLighter)
+        context.setFillColor(Ink.skyLine.withAlphaComponent(0.65).cgColor)
+        context.fill(target)
       }
+      context.restoreGState()
     }
-    // Distinct silhouettes share the same small stage and HP rail.
-    let x = bounds.width - 26
-    let y: CGFloat = 25 + (victory ? 3 : -bob)
-    let monster = Ink.skyLine.withAlphaComponent(victory ? 0.22 : 0.65)
-    if bossName.contains("Hydra") {
-      for offset: CGFloat in [-9, 0, 9] {
-        line(NSPoint(x: x, y: y + 13), NSPoint(x: x + offset, y: y - 4), monster, 4)
-        polygon(
-          [
-            NSPoint(x: x + offset - 5, y: y - 4), NSPoint(x: x + offset, y: y - 12),
-            NSPoint(x: x + offset + 5, y: y - 4),
-          ], monster)
+    func sprite(
+      _ name: String, frame: Int, in rect: CGRect, alpha: CGFloat = 1,
+      flash: Bool = false, glow: Bool = false
+    ) {
+      guard let strip = Self.sprites[name],
+        let tile = strip.cropping(to: CGRect(x: frame * 64, y: 0, width: 64, height: 64))
+      else { return }
+      context.saveGState()
+      if glow {
+        context.setBlendMode(.plusLighter)
+        context.setShadow(offset: .zero, blur: 3, color: Ink.sky.withAlphaComponent(0.5).cgColor)
       }
-    } else if bossName.contains("Wyrm") {
-      let curve = NSBezierPath()
-      curve.move(to: NSPoint(x: x - 14, y: y + 12))
-      curve.curve(
-        to: NSPoint(x: x + 10, y: y - 8),
-        controlPoint1: NSPoint(x: x + 22, y: y + 15),
-        controlPoint2: NSPoint(x: x - 20, y: y - 14))
-      curve.lineWidth = 6
-      monster.setStroke()
-      curve.stroke()
-    } else if bossName.contains("Golem") {
-      monster.setFill()
-      NSRect(x: x - 10, y: y - 12, width: 20, height: 23).fill()
-      NSRect(x: x - 16, y: y - 3, width: 32, height: 10).fill()
-    } else {
-      polygon(
-        [
-          NSPoint(x: x, y: y - 16), NSPoint(x: x + 13, y: y + 13),
-          NSPoint(x: x + 5, y: y + 8), NSPoint(x: x, y: y + 15),
-          NSPoint(x: x - 6, y: y + 8), NSPoint(x: x - 13, y: y + 13),
-        ], monster)
-      if bossName.contains("Lich") {
-        line(NSPoint(x: x + 17, y: y - 14), NSPoint(x: x + 17, y: y + 15), Ink.sky, 2)
-      }
+      image(tile, in: rect, alpha: alpha, flash: flash)
+      context.restoreGState()
     }
-    Ink.sky.setFill()
-    NSRect(x: x - 5, y: y - 3, width: 3, height: 2).fill()
-    NSRect(x: x + 3, y: y - 3, width: 3, height: 2).fill()
-    let caption = victory ? "VICTORY!" : bossName
-    (caption as NSString).draw(
-      in: NSRect(x: 72, y: 5, width: bounds.width - 119, height: 15),
+    if let background = Self.sprites["arena-bg"] {
+      let scale = max(
+        bounds.width / CGFloat(background.width), bounds.height / CGFloat(background.height))
+      let size = CGSize(
+        width: CGFloat(background.width) * scale, height: CGFloat(background.height) * scale)
+      image(
+        background,
+        in: CGRect(
+          x: (bounds.width - size.width) / 2,
+          y: (bounds.height - size.height) / 2, width: size.width, height: size.height))
+    }
+    let pose = animation(reduced: reduceMotion)
+    sprite(
+      "prism-hero", frame: pose.hero,
+      in: CGRect(x: 12, y: bounds.height - 50, width: 48, height: 48))
+    if let travel = pose.travel {
+      sprite(
+        "prism-slash", frame: min(3, Int(travel * 4)),
+        in: CGRect(
+          x: 52 + CGFloat(travel) * max(0, bounds.width - 126),
+          y: bounds.height - 40, width: 34, height: 34), glow: true)
+    }
+    sprite(
+      bossAsset, frame: pose.boss,
+      in: CGRect(
+        x: bounds.width - 62 + (pose.hit ? 2 : 0),
+        y: bounds.height - 52 + (victory ? 4 : 0), width: 50, height: 50),
+      alpha: victory ? 0.28 : 1, flash: pose.hit)
+    let hud = CGRect(x: 64, y: 4, width: max(0, bounds.width - 128), height: 25)
+    (try! color("#060E1C")).withAlphaComponent(0.85).setFill()
+    NSBezierPath(roundedRect: hud, xRadius: 3, yRadius: 3).fill()
+    ((victory ? "VICTORY!" : bossName.uppercased()) as NSString).draw(
+      in: hud.insetBy(dx: 4, dy: 1),
       withAttributes: [
-        .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
-        .foregroundColor: victory ? Ink.skyLine : Ink.slate,
+        .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
+        .foregroundColor: victory ? Ink.skyLine : Ink.text,
       ])
-    let rail = NSRect(x: 72, y: 43, width: bounds.width - 84, height: 3)
-    Ink.sky.withAlphaComponent(0.15).setFill()
-    NSBezierPath(roundedRect: rail, xRadius: 1.5, yRadius: 1.5).fill()
+    let rail = CGRect(x: hud.minX + 4, y: 20, width: hud.width - 8, height: 5)
+    (try! color("#060E1C")).setFill()
+    rail.fill()
     Ink.sky.setFill()
-    NSBezierPath(
-      roundedRect: NSRect(
-        x: rail.minX, y: rail.minY, width: rail.width * hp,
-        height: rail.height), xRadius: 1.5, yRadius: 1.5
-    ).fill()
+    CGRect(x: rail.minX, y: rail.minY, width: rail.width * hp, height: 5).fill()
+    Ink.skyLine.setFill()
+    CGRect(x: rail.minX, y: rail.minY, width: rail.width * hp, height: 1).fill()
+    (try! color("#060E1C")).setFill()
+    for x in stride(from: rail.minX, to: rail.maxX, by: 8) {
+      CGRect(x: x, y: rail.minY, width: 1, height: rail.height).fill()
+    }
+    context.setShouldAntialias(true)
+    context.setShadow(offset: .zero, blur: 2, color: Ink.sky.withAlphaComponent(0.25).cgColor)
+    Ink.sky.withAlphaComponent(0.35).setStroke()
+    NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 7, yRadius: 7).stroke()
   }
 }
 
 /// A stable card updated in place, with one window-scoped clock for spinner, time and arena.
 final class ProgressCard: NSStackView {
   let boss = BossBattleView()
-  let title = NSTextField(labelWithString: "")
   let elapsed = NSTextField(labelWithString: "0.0s")
-  let indicator = NSTextField(labelWithString: "⠋")
   let checklist = NSStackView()
   let thought = NSTextField(wrappingLabelWithString: "")
   private(set) var progress: TurnProgress
@@ -1364,23 +1384,13 @@ final class ProgressCard: NSStackView {
     let width = CompanionBlade.content - 20
     widthAnchor.constraint(equalToConstant: CompanionBlade.content).isActive = true
     boss.widthAnchor.constraint(equalToConstant: width).isActive = true
-    boss.heightAnchor.constraint(equalToConstant: 56).isActive = true
+    boss.heightAnchor.constraint(equalToConstant: 68).isActive = true
     addArrangedSubview(boss)
-    indicator.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
-    indicator.textColor = Ink.sky
-    indicator.widthAnchor.constraint(equalToConstant: 15).isActive = true
-    indicator.setAccessibilityLabel("Working")
-    title.font = .systemFont(ofSize: 11, weight: .semibold)
-    title.textColor = Ink.text
-    title.lineBreakMode = .byTruncatingTail
-    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     elapsed.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-    elapsed.textColor = Ink.slate
+    elapsed.textColor = Ink.skyLine
     elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
-    let header = NSStackView(views: [indicator, title, elapsed])
-    header.spacing = 5
-    header.widthAnchor.constraint(equalToConstant: width).isActive = true
-    addArrangedSubview(header)
+    elapsed.setContentHuggingPriority(.required, for: .horizontal)
+    checklist.widthAnchor.constraint(equalToConstant: width).isActive = true
     checklist.orientation = .vertical
     checklist.alignment = .leading
     checklist.spacing = 4
@@ -1413,17 +1423,26 @@ final class ProgressCard: NSStackView {
     victoryUntil = nil
     boss.isHidden = !next.bossMode
     boss.update(name: next.bossName, hp: next.bossHP)
-    title.stringValue = next.steps.first { $0.state == "active" }?.label ?? "Finishing…"
-    title.toolTip = title.stringValue
-    thought.stringValue = next.thought
-    thought.toolTip = next.thought
-    thought.isHidden = next.thought.isEmpty
+    let detail = next.thought.trimmingCharacters(in: .whitespacesAndNewlines)
+    thought.stringValue = detail
+    thought.toolTip = detail
+    thought.isHidden = detail.isEmpty || next.steps.contains { $0.label == detail }
+    elapsed.removeFromSuperview()
     for view in checklist.arrangedSubviews { view.removeFromSuperview() }
     stepIndicators = []
-    for step in next.steps {
+    let timedStep =
+      next.steps.firstIndex { $0.state == "active" }
+      ?? next.steps.lastIndex { $0.state == "done" }
+    elapsed.textColor = next.active ? Ink.skyLine : Ink.slate
+    for (index, step) in next.steps.enumerated() {
       let mark = NSTextField(
-        labelWithString: step.state == "done" ? "✓" : step.state == "active" ? "⠋" : "○")
-      mark.textColor = step.state == "pending" ? Ink.slate.withAlphaComponent(0.6) : Ink.sky
+        labelWithString:
+          step.state == "done"
+          ? "✓" : step.state == "active" ? "⠋" : step.state == "failed" ? "✕" : "○")
+      mark.textColor =
+        step.state == "failed"
+        ? .systemRed
+        : step.state == "pending" ? Ink.slate.withAlphaComponent(0.6) : Ink.sky
       mark.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
       mark.widthAnchor.constraint(equalToConstant: 15).isActive = true
       mark.setAccessibilityLabel(step.state)
@@ -1432,11 +1451,15 @@ final class ProgressCard: NSStackView {
       label.textColor =
         step.state == "active"
         ? Ink.text : Ink.slate.withAlphaComponent(step.state == "pending" ? 0.65 : 1)
-      label.preferredMaxLayoutWidth = CompanionBlade.content - 40
-      label.widthAnchor.constraint(equalToConstant: CompanionBlade.content - 40).isActive = true
-      let row = NSStackView(views: [mark, label])
+      label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      let spacer = NSView()
+      spacer.widthAnchor.constraint(equalToConstant: 0).isActive = true
+      let row = NSStackView(views: [mark, label, spacer])
       row.spacing = 5
+      row.distribution = .fill
       row.alignment = .top
+      row.widthAnchor.constraint(equalToConstant: CompanionBlade.content - 20).isActive = true
+      if index == timedStep { row.addArrangedSubview(elapsed) }
       checklist.addArrangedSubview(row)
       if step.state == "active" { stepIndicators.append(mark) }
     }
@@ -1452,14 +1475,12 @@ final class ProgressCard: NSStackView {
       onFinish()
       return
     }
+    var completed = progress
+    completed.active = false
+    completed.steps = completed.steps.map { .init(id: $0.id, label: $0.label, state: "done") }
+    update(completed)
     boss.isHidden = false
     boss.update(name: name, hp: 0, victory: true)
-    title.stringValue = "Complete"
-    indicator.stringValue = "✓"
-    for case let row as NSStackView in checklist.arrangedSubviews {
-      (row.arrangedSubviews.first as? NSTextField)?.stringValue = "✓"
-      (row.arrangedSubviews.last as? NSTextField)?.textColor = Ink.slate
-    }
     victoryUntil = Self.now + 0.36
     needsDisplay = true
   }
@@ -1475,14 +1496,175 @@ final class ProgressCard: NSStackView {
       }
       return
     }
-    let seconds = progress.elapsed + max(0, now - observedAt)
+    let seconds = progress.elapsed + (progress.active ? max(0, now - observedAt) : 0)
     elapsed.stringValue = String(format: "%.1fs", seconds)
     let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     let frame = reduced ? "•" : String(frames[Int(seconds / 0.12) % frames.count])
-    indicator.stringValue = frame
     for mark in stepIndicators { mark.stringValue = frame }
     boss.phase = reduced ? 0 : seconds * 8
   }
+}
+
+/// Render the actual view tree offscreen at Retina scale, without creating an application or window.
+@MainActor func progressVisualSelfTest() throws -> [String: Any] {
+  func fields(_ view: NSView) -> [NSTextField] { descendants(view, NSTextField.self) }
+  func bitmap(_ view: NSView) throws -> NSBitmapImageRep {
+    view.layoutSubtreeIfNeeded()
+    let size = view.fittingSize
+    view.frame = CGRect(origin: .zero, size: size)
+    view.layoutSubtreeIfNeeded()
+    guard
+      let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { throw Failure("Cannot allocate progress preview") }
+    rep.size = size
+    view.cacheDisplay(in: view.bounds, to: rep)
+    return rep
+  }
+  var payload: [String: Any] = [
+    "active": true, "elapsed_ms": 14200, "boss_mode": true,
+    "boss_name": "Line-Wrap Hydra", "boss_hp": 0.55,
+    "thought": "Tightening the Brief 00 hero heading to fit cleanly on one line.",
+    "steps": [
+      ["id": "locate", "label": "Locking target and layout", "state": "done"],
+      ["id": "think", "label": "Neon drafting response", "state": "active"],
+      ["id": "verify", "label": "Verifying and typesetting", "state": "pending"],
+      ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+    ],
+  ]
+  let card = ProgressCard(try TurnProgress(payload))
+  let rep = try bitmap(card)
+  for stepRow in card.checklist.arrangedSubviews {
+    let label = fields(stepRow)[1]
+    try require(
+      label.frame.width > 100 && label.frame.height > 0,
+      "Every checklist label must remain visible: \(label.stringValue), \(label.frame)")
+  }
+  let row = card.checklist.arrangedSubviews[1]
+  try require(
+    fields(card).filter { $0.stringValue == "Neon drafting response" }.count == 1
+      && card.elapsed.superview === row && card.arrangedSubviews.count == 3,
+    "The active label must appear only once, with its timer inside the checklist row")
+  try require(
+    card.elapsed.stringValue == "14.2s" && card.boss.frame.height == 68,
+    "Preview time or arena height changed")
+  try require(
+    abs(card.elapsed.alignmentRect(forFrame: card.elapsed.frame).maxX - row.bounds.width) < 1,
+    "Elapsed time must align with the row trailing edge: \(card.elapsed.frame) in \(row.bounds)")
+  var assetSizes = [String: [Int]]()
+  for name in BossBattleView.assetNames {
+    guard let image = BossBattleView.sprites[name], image.width > 0, image.height > 0 else {
+      throw Failure("Missing or invalid sprite asset: \(name)")
+    }
+    assetSizes[name] = [image.width, image.height]
+  }
+  // Check pixels in the arena itself, not just checklist text or the surrounding card.
+  let arenaRep = NSBitmapImageRep(
+    bitmapDataPlanes: nil, pixelsWide: 544, pixelsHigh: 136,
+    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+  arenaRep.size = card.boss.bounds.size
+  card.boss.cacheDisplay(in: card.boss.bounds, to: arenaRep)
+  var colors = Set<UInt32>()
+  if let bytes = arenaRep.bitmapData {
+    for y in 0..<arenaRep.pixelsHigh {
+      for x in 0..<arenaRep.pixelsWide {
+        let p = bytes + y * arenaRep.bytesPerRow + x * 4
+        colors.insert(UInt32(p[0]) << 16 | UInt32(p[1]) << 8 | UInt32(p[2]))
+      }
+    }
+  }
+  try require(colors.count > 100, "Arena pixels are uniform or sprites were not rendered")
+  if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_BOSS_PREVIEW_PNG"] {
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+      throw Failure("Cannot encode progress preview")
+    }
+    try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+  }
+  for detail in ["", "   \n  ", "Neon drafting response", "Saving checkpoint"] {
+    payload["thought"] = detail
+    card.update(try TurnProgress(payload))
+    try require(card.thought.isHidden, "Empty or repeated stage caption must collapse")
+  }
+  payload["steps"] = [
+    [
+      "id": "long",
+      "label": String(repeating: "A longer stage label that wraps cleanly. ", count: 3),
+      "state": "active",
+    ]
+  ]
+  card.update(try TurnProgress(payload))
+  _ = try bitmap(card)
+  let longRow = card.checklist.arrangedSubviews[0]
+  let label = fields(longRow)[1]
+  try require(
+    label.frame.height > 20 && label.frame.maxX < card.elapsed.frame.minX
+      && longRow.frame.width == CompanionBlade.content - 20,
+    "Long stage labels must wrap before the trailing timer")
+  payload["active"] = false
+  payload["steps"] = [
+    ["id": "done", "label": "Completed stage", "state": "done"],
+    ["id": "failed", "label": "Failed stage", "state": "failed"],
+  ]
+  card.update(try TurnProgress(payload))
+  try require(
+    card.elapsed.superview === card.checklist.arrangedSubviews[0]
+      && fields(card.checklist.arrangedSubviews[1])[0].stringValue == "✕"
+      && fields(card.checklist.arrangedSubviews[1])[0].textColor == .systemRed,
+    "Terminal time must live on the last completed row and failures must show a red cross")
+  card.advance(at: ProcessInfo.processInfo.systemUptime + 100)
+  try require(card.elapsed.stringValue == "14.2s", "Terminal elapsed time must stop")
+  let arena = card.boss
+  for (name, asset) in [
+    ("Hydra", "hydra"), ("Wyrm", "wyrm"), ("Lich", "lich"),
+    ("Specter", "specter"), ("Unknown", "golem"),
+  ] {
+    arena.update(name: name, hp: 1)
+    try require(arena.bossAsset == "boss-" + asset, "Wrong monster strip")
+  }
+  for (phase, frame) in [(0.0, 0), (1.0, 0), (2.0, 1), (3.0, 2)] {
+    arena.phase = phase
+    try require(arena.animation(reduced: false).hero == frame, "Wrong hero choreography")
+  }
+  var combatRenders = Set<Data>()
+  for phase in [0.0, 2.5, 3.8] {
+    arena.phase = phase
+    arena.cacheDisplay(in: arena.bounds, to: arenaRep)
+    combatRenders.insert(arenaRep.representation(using: .png, properties: [:])!)
+  }
+  try require(
+    combatRenders.count == (arena.reduceMotion ? 1 : 3),
+    "Combat pixels must animate unless Reduce Motion freezes them")
+  arena.phase = 3.8
+  try require(arena.animation(reduced: false).hit, "Slash impact must trigger recoil")
+  arena.phase = 4
+  arena.update(name: "Unknown", hp: 0.5)
+  try require(arena.animation(reduced: false).boss == 3, "HP damage must trigger recoil")
+  arena.phase = 7
+  try require(!arena.animation(reduced: false).hit, "Damage recoil must expire")
+  let still = arena.animation(reduced: true)
+  try require(
+    still.hero == 0 && still.boss == 0 && still.travel == nil && !still.hit,
+    "Reduce Motion must hold idle frames with no moving projectile or flash")
+  card.finish(success: true)
+  try require(
+    card.elapsed.superview === card.checklist.arrangedSubviews.last,
+    "Victory timer must move to the last completed row")
+  arena.cacheDisplay(in: arena.bounds, to: arenaRep)
+  try require(
+    !combatRenders.contains(arenaRep.representation(using: .png, properties: [:])!),
+    "Victory must render distinct pixels")
+  let victory = arena.animation(reduced: true)
+  try require(
+    victory.hero == 3 && victory.boss == 3 && victory.travel == nil,
+    "Victory must hold the final frames even with Reduce Motion")
+  return [
+    "assets": assetSizes, "arena_colors": colors.count,
+    "preview_pixels": [rep.pixelsWide, rep.pixelsHigh], "active_label_count": 1,
+    "timer_in_active_row": true, "timer_in_terminal_row": true,
+  ]
 }
 
 /// Ask & Edit and History beside the page. It renders blade_state and sends events, and
@@ -2991,7 +3173,7 @@ func fixtureState() -> [String: Any] {
     throw Failure("Missing optimistic progress")
   }
   try require(
-    optimistic.title.stringValue == "Locking target..."
+    text(optimistic.checklist).contains("Locking target...")
       && optimistic.checklist.arrangedSubviews.count == 4 && optimistic.boss.isHidden
       && optimistic.thought.isHidden
       && progressBlade.chatStack.arrangedSubviews.last === optimistic,
@@ -3000,7 +3182,7 @@ func fixtureState() -> [String: Any] {
   guard let normal = progressBlade.progressCard else { throw Failure("Missing normal progress") }
   try require(
     normal === optimistic && normal.boss.isHidden
-      && normal.title.stringValue == "Neon drafting response"
+      && text(normal.checklist).contains("Neon drafting response")
       && normal.elapsed.stringValue == "4.2s" && normal.checklist.arrangedSubviews.count == 4
       && text(normal.checklist).contains("✓") && text(normal.checklist).contains("○")
       && !normal.thought.isHidden && normal.thought.stringValue.contains("457pt"),
@@ -3034,13 +3216,13 @@ func fixtureState() -> [String: Any] {
     "Boss encounter did not expose the contextual monster and HP")
   progressRoot.layoutSubtreeIfNeeded()
   try require(
-    encounter.boss.frame.height == 56 && encounter.frame.height >= compactHeight + 56,
-    "The boss arena must add 56pt only during an encounter")
+    encounter.boss.frame.height == 68 && encounter.frame.height >= compactHeight + 68,
+    "The boss arena must add 68pt only during an encounter")
   // Exercise drawing of each contextual silhouette without opening a desktop surface.
   for name in ["Line-Wrap Hydra", "Slop Wyrm", "Formula Lich", "Drift Specter", "Layout Golem"] {
-    encounter.boss.frame = NSRect(x: 0, y: 0, width: CompanionBlade.content - 20, height: 56)
+    encounter.boss.frame = NSRect(x: 0, y: 0, width: CompanionBlade.content - 20, height: 68)
     let bitmap = NSBitmapImageRep(
-      bitmapDataPlanes: nil, pixelsWide: 272, pixelsHigh: 56,
+      bitmapDataPlanes: nil, pixelsWide: 272, pixelsHigh: 68,
       bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
