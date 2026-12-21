@@ -415,24 +415,67 @@ func inferredSize(_ page: PDFPage, rect: CGRect, selection: PDFSelection?) -> CG
     ? rect.height : (heights.count % 2 == 0 ? (heights[mid - 1] + heights[mid]) / 2 : heights[mid])
   return min(72, max(7, median * 0.82))
 }
+func resolveFont(_ requested: String?, original: NSFont?, size: CGFloat) throws -> NSFont {
+  if let explicit = requested {
+    let clean = explicit.replacingOccurrences(
+      of: "^[A-Z]{6}\\+", with: "", options: .regularExpression)
+    if let font = NSFont(name: explicit, size: size) ?? NSFont(name: clean, size: size) {
+      return font
+    }
+    throw Failure("Font unavailable: \(explicit)")
+  }
+  if let orig = original {
+    let clean = orig.fontName.replacingOccurrences(
+      of: "^[A-Z]{6}\\+", with: "", options: .regularExpression)
+    if let font = NSFont(name: orig.fontName, size: size) ?? NSFont(name: clean, size: size) {
+      return font
+    }
+    return NSFontManager.shared.convert(orig, toSize: size)
+  }
+  return NSFont(name: "Helvetica", size: size) ?? NSFont.systemFont(ofSize: size)
+}
+func clampedHorizontalSpan(_ page: PDFPage, erase: CGRect, target: CGRect, fill: NSColor) -> CGFloat
+{
+  guard target.maxX > erase.maxX + 1, let bitmap = try? raster(page, scale: 1, crop: nil) else {
+    return target.width
+  }
+  let base = luminance(fill)
+  let midY = min(bitmap.pixelsHigh - 1, max(0, Int(erase.midY.rounded())))
+  let topY = min(bitmap.pixelsHigh - 1, max(0, Int((erase.minY + 1).rounded())))
+  let botY = min(bitmap.pixelsHigh - 1, max(0, Int((erase.maxY - 1).rounded())))
+  var limitMaxX = target.maxX
+  let startX = max(0, Int(ceil(erase.maxX)) + 2)
+  let endX = min(bitmap.pixelsWide - 1, Int(floor(target.maxX)))
+  if startX <= endX {
+    for x in stride(from: startX, through: endX, by: 2) {
+      let samples = [topY, midY, botY].compactMap {
+        bitmap.colorAt(x: x, y: $0)?.usingColorSpace(.deviceRGB)
+      }
+      if samples.contains(where: { abs(luminance($0) - base) > 0.14 }) {
+        limitMaxX = max(erase.maxX, CGFloat(x - 3))
+        break
+      }
+    }
+  }
+  return max(erase.width, limitMaxX - target.minX)
+}
 func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   try require(page.rotation == 0, "Rotated-page replacement requires source reflow")
-  let r = try parsedRect(op, page: page)
+  let rawRect = try parsedRect(op, page: page)
+  let erase =
+    (op["erase_rect_pt"] as? [String: Any]).flatMap { try? parsedRect($0, page: page) } ?? rawRect
   let b = page.bounds(for: .cropBox)
   guard let text = op["text"] as? String else { throw Failure("Replacement text required") }
-  let selection = page.selection(for: pdfRect(r, page))
+  let selection = page.selection(for: pdfRect(erase, page))
   let attributed = selection?.attributedString
   let attrs =
     (attributed?.length ?? 0) > 0 ? attributed?.attributes(at: 0, effectiveRange: nil) : nil
   let original = attrs?[.font] as? NSFont
   let size =
     op["font_size"] as? Double
-    ?? Double(original?.pointSize ?? inferredSize(page, rect: r, selection: selection))
+    ?? Double(original?.pointSize ?? inferredSize(page, rect: erase, selection: selection))
   try require(size.isFinite && size > 0 && size <= 200, "Invalid font size")
-  let fontName = op["font_family"] as? String ?? original?.fontName ?? "Helvetica"
-  guard let baseFont = NSFont(name: fontName, size: size) else {
-    throw Failure("Font unavailable: \(fontName)")
-  }
+  let baseFont = try resolveFont(op["font_family"] as? String, original: original, size: size)
   let fit =
     op["single_line"] as? Bool == true ? "single_line" : (op["fit_mode"] as? String ?? "auto")
   try require(["auto", "single_line", "wrap"].contains(fit), "Invalid fit_mode")
@@ -448,11 +491,21 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   default: throw Failure("Invalid alignment")
   }
   paragraph.lineBreakMode = fit == "single_line" ? .byClipping : .byWordWrapping
-  let fill = try background(op, page: page, rect: r)
+  let fill = try background(op, page: page, rect: erase)
+  let hasQuoteErase = op["erase_rect_pt"] != nil
+  let spanWidth =
+    hasQuoteErase
+    ? clampedHorizontalSpan(page, erase: erase, target: rawRect, fill: fill)
+    : rawRect.width
+  let singleLineOrigin =
+    hasQuoteErase && (selection?.selectionsByLine().count ?? 0) <= 1 && erase.height <= size * 1.4
+  let minLineHeight = ceil(baseFont.ascender - baseFont.descender + max(0, baseFont.leading)) + 1.0
+  let fitHeight = singleLineOrigin ? max(rawRect.height, minLineHeight) : rawRect.height
+  let r = CGRect(x: rawRect.minX, y: rawRect.minY, width: spanWidth, height: fitHeight)
   let inkValue = op["color"] as? String ?? "auto"
   let ink =
     try inkValue == "auto"
-    ? (attrs?[.foregroundColor] as? NSColor ?? foregroundInk(page, rect: r, fill: fill))
+    ? (attrs?[.foregroundColor] as? NSColor ?? foregroundInk(page, rect: erase, fill: fill))
     : color(inkValue)
   let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
   let floor =
@@ -505,12 +558,24 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
   cg.drawPDFPage(pageRef)
   cg.restoreGState()
   cg.setFillColor(fill.cgColor)
-  cg.fill(CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height))
+  let cover = hasQuoteErase ? erase.insetBy(dx: -0.5, dy: -0.75) : rawRect
+  cg.fill(CGRect(x: cover.minX, y: b.height - cover.maxY, width: cover.width, height: cover.height))
+  let drawRect: CGRect
+  if singleLineOrigin {
+    let measuredDraw = string.boundingRect(
+      with: CGSize(
+        width: fit == "single_line" ? .greatestFiniteMagnitude : r.width,
+        height: .greatestFiniteMagnitude),
+      options: options)
+    let boxH = ceil(measuredDraw.height) + 1.0
+    let topY = max(0, erase.midY - boxH / 2.0)
+    drawRect = CGRect(x: r.minX, y: b.height - topY - boxH, width: r.width, height: boxH)
+  } else {
+    drawRect = CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height)
+  }
   NSGraphicsContext.saveGraphicsState()
   NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
-  string.draw(
-    with: CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height),
-    options: [.usesLineFragmentOrigin, .usesFontLeading])
+  string.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
   NSGraphicsContext.restoreGraphicsState()
   cg.endPDFPage()
   cg.closePDF()

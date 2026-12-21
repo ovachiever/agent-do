@@ -812,6 +812,139 @@ class PdfIntegration(unittest.TestCase):
             "fourteen analysts", pdf.index_pdf_document(self.binder).pages[1].text
         )
 
+    def test_preexisting_deai_terms_elsewhere_do_not_block_clean_edit_and_session_rewrites_new_slop(
+        self,
+    ):
+        target, manifest, first, second, css = self.manifest_fixture()
+        # Seed pre-existing domain words ("architecture", "engines") in an untouched paragraph.
+        seeded = first.read_text().replace(
+            "</body>",
+            "<p>The five-service architecture runs four deterministic calculation engines.</p></body>",
+        )
+        first.write_text(seeded)
+        reseed = self.work / "reseed"
+        reseed.mkdir()
+        pdf._compile_sources(
+            [(first, first.read_text()), (second, second.read_text())],
+            css.read_text(),
+            target,
+            reseed,
+            stylesheets={css: css.read_text()},
+        )
+        # 1. A clean edit on another sentence succeeds despite pre-existing words elsewhere.
+        result = pdf.apply_source_backed_pdf_edit(
+            target,
+            [
+                {
+                    "path": str(first),
+                    "search": "The team has twelve analysts.",
+                    "replacement": "The group employs fourteen analysts.",
+                }
+            ],
+        )
+        self.assertTrue(result["verifications"]["deai"][str(first)]["clean"])
+        self.assertIn("fourteen analysts", pdf.index_pdf_document(target).pages[0].text)
+
+        # 2. GlassSession.apply automatically runs its 1-pass whole-sentence rewrite when
+        # the planner's first replacement introduces a new deai prose tell.
+        class StubRouter:
+            model = "opus"
+            harness = "auto"
+            effort = "high"
+            context_dirs = ()
+
+            def __init__(self):
+                self.calls = 0
+
+            def plan_structured_edit(self, instruction, **kwargs):
+                self.calls += 1
+                if self.calls == 1:
+                    return {
+                        "summary": "Update analyst headcount",
+                        "edits": [
+                            {
+                                "path": first.name,
+                                "search": "The group employs fourteen analysts.",
+                                "replacement": "It is important to note that we delve into sixteen analysts.",
+                            }
+                        ],
+                    }
+                return {
+                    "summary": "Clean rewrite",
+                    "edits": [
+                        {
+                            "path": str(first),
+                            "search": "It is important to note that we delve into sixteen analysts.",
+                            "replacement": "The division employs sixteen analysts.",
+                        }
+                    ],
+                }
+
+        with patch.dict(
+            os.environ, {"AGENT_DO_GLASS_HOME": str(self.work / "glass-home-rewrite")}
+        ):
+            router = StubRouter()
+            session = GlassSession(
+                core.GlassTarget("pdf", str(target), str(target)), router=router
+            )
+            applied = session.apply("Raise analyst count to sixteen", select="p1")
+            self.assertEqual(router.calls, 2)
+            self.assertEqual(applied["transaction"]["status"], "active")
+            self.assertIn(
+                "sixteen analysts", pdf.index_pdf_document(target).pages[0].text
+            )
+
+    def test_standalone_pdf_keeps_implicit_vault_markdown_readonly_and_preserves_single_line_font_size(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as external_dir:
+            ext = Path(external_dir)
+            vault = ext / "vault"
+            vault.mkdir()
+            (vault / "Standalone Deck.md").write_text(
+                "# Standalone Deck\n\nAccount statement\n\nBalance $4,200\n\nPayment due in July.\n"
+            )
+            transfer = ext / "transfer"
+            transfer.mkdir()
+            standalone = transfer / "Standalone Deck.pdf"
+            standalone.write_bytes(self.orphan.read_bytes())
+            with patch.dict(
+                os.environ,
+                {
+                    "AGENT_DO_GLASS_HOME": str(ext / "glass-home"),
+                    "AGENT_OBSIDIAN_VAULT_PATH": str(vault),
+                },
+            ):
+                session = GlassSession(
+                    core.GlassTarget("pdf", str(standalone), str(standalone))
+                )
+                anchor = session.anchor("p1")
+                read_ctx, _ = session.context(anchor, "summarize", editing=False)
+                edit_ctx, _ = session.context(anchor, "change wording", editing=True)
+                self.assertEqual(len(read_ctx["sources"]), 1)
+                self.assertEqual(edit_ctx["sources"], {})
+                idx = pdf.index_pdf_document(standalone)
+                rect = idx.selection_rect(1, "Balance $4,200")
+                pdf.apply_orphan_pdf_edit(
+                    standalone,
+                    [
+                        {
+                            "type": "replace_rect_text",
+                            "page": 1,
+                            "quote": "Balance $4,200",
+                            **rect,
+                            "text": "Updated institutional balance $4,200 confirmed",
+                            "fit_mode": "auto",
+                        }
+                    ],
+                )
+                self.assertFalse((transfer / ".dev").exists())
+                inspected = self.native("--inspect", standalone, "--pages", "1")
+                self.assertGreaterEqual(
+                    inspected["pages"][0]["replacements"][0]["font_size"],
+                    rect["height"] * 0.9,
+                )
+
     def test_stale_index_blocks_mutation(self):
         index = pdf.index_pdf_document(self.orphan)
         fixture(self.orphan, [["Other document"]])

@@ -24,7 +24,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin
 
-from glass_core import _atomic_bytes
+from glass_core import _atomic_bytes, _repo_for, glass_home
 
 TOOL = Path(__file__).resolve().parent
 REPO = TOOL.parents[1]
@@ -827,10 +827,18 @@ def _lint_prose(path: Path, text: str) -> str:
     )
 
 
+def _staging_root(path: Path) -> Path:
+    repo = _repo_for(path)
+    root = repo / ".dev/glass" if repo is not None else glass_home() / "staging"
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
 def _lint(path: Path) -> dict[str, Any]:
+    cli = str(REPO / "agent-do") if (REPO / "agent-do").is_file() else "agent-do"
     try:
         result = subprocess.run(
-            ["agent-do", "deai", "lint", str(path), "--json"],
+            [cli, "deai", "lint", str(path), "--register", "auto", "--json"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -841,6 +849,40 @@ def _lint(path: Path) -> dict[str, Any]:
     if result.returncode not in (0, 1) or not data.get("success"):
         raise PdfError("deai verification failed")
     return data
+
+
+def _deai_regressions(
+    before_lint: dict[str, Any], after_lint: dict[str, Any]
+) -> list[dict[str, Any]]:
+    before_findings = (before_lint.get("files") or [{}])[0].get("findings") or []
+    after_findings = (after_lint.get("files") or [{}])[0].get("findings") or []
+    before_counts = {
+        str(item.get("rule")): int(item.get("count", 0)) for item in before_findings
+    }
+    before_cuts = {
+        str(item.get("rule")): int(item.get("cuts_needed", 0))
+        for item in before_findings
+    }
+    regressions: list[dict[str, Any]] = []
+    for item in after_findings:
+        rule = str(item.get("rule"))
+        if item.get("tier") == 3 and "cuts_needed" in item:
+            if int(item.get("cuts_needed", 0)) > before_cuts.get(rule, 0):
+                regressions.append(item)
+        elif int(item.get("count", 0)) > before_counts.get(rule, 0):
+            regressions.append(item)
+    return regressions
+
+
+def _delta_lint_report(
+    before_lint: dict[str, Any], after_lint: dict[str, Any]
+) -> dict[str, Any]:
+    regressions = _deai_regressions(before_lint, after_lint)
+    return {
+        **after_lint,
+        "clean": not regressions,
+        "regressions": regressions,
+    }
 
 
 def apply_source_backed_pdf_edit(
@@ -914,17 +956,19 @@ def apply_source_backed_pdf_edit(
     if not sources.stylesheets:
         before[css_path] = css_path.read_bytes() if css_path.exists() else b""
         candidates[css_path] = before[css_path].decode() or _print_css(path.parent)
-    workroot = path.parent / ".dev/glass"
-    workroot.mkdir(parents=True, exist_ok=True)
+    workroot = _staging_root(path)
     verifications: dict[str, Any] = {"deai": {}, "complete_binder": True}
     with tempfile.TemporaryDirectory(prefix="reflow-", dir=workroot) as name:
         work = Path(name)
         for i, p in enumerate(sources.paths):
             if candidates[p].encode() == before[p]:
                 continue
+            before_staged = work / f"before-{i}.md"
+            before_staged.write_text(_lint_prose(p, before[p].decode()))
+            before_lint = _lint(before_staged)
             staged = work / f"source-{i}.md"
             staged.write_text(_lint_prose(p, candidates[p]))
-            lint = _lint(staged)
+            lint = _delta_lint_report(before_lint, _lint(staged))
             if not lint.get("clean"):
                 if rewrite is None:
                     raise PdfError(
@@ -932,7 +976,7 @@ def apply_source_backed_pdf_edit(
                     )
                 candidates[p] = rewrite(candidates[p], lint)
                 staged.write_text(_lint_prose(p, candidates[p]))
-                lint = _lint(staged)
+                lint = _delta_lint_report(before_lint, _lint(staged))
             if not lint.get("clean"):
                 raise PdfError("Edited prose failed deai after the rewrite pass")
             verifications["deai"][str(p)] = lint
@@ -1042,43 +1086,75 @@ def apply_orphan_pdf_edit(
     ops = []
     for operation in operations:
         op = dict(operation)
+        has_explicit_rect = "rect_pt" in op or "x" in op
         if (
             op.get("type") in {"replace_rect_text", "add_highlight", "add_callout"}
-            and "rect_pt" not in op
-            and "x" not in op
+            and not has_explicit_rect
         ):
             op["rect_pt"] = index.selection_rect(int(op["page"]), op.get("quote", ""))
-            if op["type"] == "replace_rect_text":
-                # PDF glyph boxes omit line leading. Allocate that leading only
-                # within verified whitespace, never across a neighboring line.
-                row = index.page(int(op["page"]))
-                rect = op["rect_pt"]
-                left, top = rect["x"], rect["y"]
-                right, bottom = left + rect["width"], top + rect["height"]
-                pad = rect["height"] / 4
-                new_top, new_bottom = (
-                    max(0, top - pad),
-                    min(row.height_pt, bottom + pad),
+        if op.get("type") == "replace_rect_text" and (
+            not has_explicit_rect or bool(op.get("quote"))
+        ):
+            # PDF glyph boxes omit line leading and trailing same-line room.
+            # Keep erase_rect_pt tight on the old glyphs while allocating layout
+            # leading and same-line horizontal whitespace up to neighboring ink.
+            row = index.page(int(op["page"]))
+            base_rect = (
+                dict(op["rect_pt"])
+                if isinstance(op.get("rect_pt"), dict)
+                else {k: float(op[k]) for k in ("x", "y", "width", "height")}
+            )
+            left, top = float(base_rect["x"]), float(base_rect["y"])
+            width, height = float(base_rect["width"]), float(base_rect["height"])
+            right, bottom = left + width, top + height
+            op["erase_rect_pt"] = {
+                "x": left,
+                "y": top,
+                "width": width,
+                "height": height,
+            }
+            pad = max(2.0, height * 0.28)
+            new_top, new_bottom = (
+                max(0.0, top - pad),
+                min(row.height_pt, bottom + pad),
+            )
+            overlapping_lines = [
+                line
+                for line in row.lines
+                if float(line["y"]) < bottom
+                and float(line["y"]) + float(line["height"]) > top
+                and float(line["x"]) < right
+                and float(line["x"]) + float(line["width"]) > left
+            ]
+            single_line_selection = len(overlapping_lines) <= 1 and height <= 32.0
+            new_right = (
+                min(
+                    row.width_pt - min(36.0, left),
+                    max(right + 2.0, row.width_pt - max(36.0, left)),
                 )
-                new_right = min(row.width_pt, right + 2)
-                for line in row.lines:
-                    x, y, w, h = (float(line[k]) for k in ("x", "y", "width", "height"))
-                    if x < right and x + w > left:
-                        if y + h <= top:
-                            new_top = max(new_top, y + h)
-                        elif y >= bottom:
-                            new_bottom = min(new_bottom, y)
-                    if y < bottom and y + h > top and x >= right:
-                        new_right = min(new_right, x)
-                op["rect_pt"] = {
-                    "x": left,
-                    "y": new_top,
-                    "width": new_right - left,
-                    "height": new_bottom - new_top,
-                }
+                if single_line_selection
+                else min(row.width_pt, right + 2.0)
+            )
+            for line in row.lines:
+                x, y, w, h = (float(line[k]) for k in ("x", "y", "width", "height"))
+                if x < new_right and x + w > left:
+                    if y + h <= top + 0.5:
+                        new_top = max(new_top, y + h)
+                    elif y >= bottom - 0.5:
+                        new_bottom = min(new_bottom, y)
+                if y < bottom and y + h > top and x >= right - 1.0:
+                    new_right = min(new_right, max(right, x - 4.0))
+            expanded = {
+                "x": left,
+                "y": new_top,
+                "width": max(width, new_right - left),
+                "height": max(height, new_bottom - new_top),
+            }
+            op["rect_pt"] = expanded
+            for k, v in expanded.items():
+                op[k] = v
         ops.append(op)
-    root = path.parent / ".dev/glass"
-    root.mkdir(parents=True, exist_ok=True)
+    root = _staging_root(path)
     with tempfile.TemporaryDirectory(prefix="surgery-", dir=root) as name:
         work = Path(name)
         spec = work / "ops.json"

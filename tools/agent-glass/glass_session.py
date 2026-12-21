@@ -557,6 +557,20 @@ class GlassSession:
             if editing and "page" in loc:
                 mapped = sources.page_sources.get(page)
                 paths = [mapped] if mapped else []
+            # Implicit unstyled vault Markdown mirrors remain read-only reference
+            # context during Q&A/inspect; never recompile a styled standalone PDF
+            # through generic Pandoc Markdown unless --source or a manifest binds it.
+            implicit_unstyled_vault_md = (
+                editing
+                and sources.manifest is None
+                and self.option("source") is None
+                and not sources.stylesheets
+                and bool(sources.paths)
+                and all(
+                    p.suffix.lower() == ".md" and p.parent != self.path.parent
+                    for p in sources.paths
+                )
+            )
             visual_surgery = (
                 editing
                 and loc.get("rect_pt")
@@ -578,7 +592,9 @@ class GlassSession:
                     str(p): p.read_text()
                     for p in dict.fromkeys(paths + sources.stylesheets)
                 }
-                if not visual_surgery and (paths or not editing)
+                if not visual_surgery
+                and not implicit_unstyled_vault_md
+                and (paths or not editing)
                 else {}
             )
             if visual_surgery:
@@ -825,7 +841,7 @@ class GlassSession:
         )
         grammar = {
             "excel": "edits contains workbook operations: {op:'set_cell',sheet,cell,value,formula}, set_range, insert_rows, delete_rows, rename_sheet. Use exact supplied sheet names.",
-            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages use PDFKit operations {type:'replace_rect_text',page,quote,text,font_size:14}, add_highlight, add_callout, delete_pages or reorder_pages. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
+            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages use PDFKit operations {type:'replace_rect_text',page,quote,text}, add_highlight, add_callout, delete_pages or reorder_pages; omit font_size unless the user explicitly requested a point size so original typography is preserved. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. Write plain, natural human prose and never introduce em-dashes or AI-slop filler words. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
         }.get(
             kind,
             "edits contains {file,search,replace} with exact unique source text. Only supplied editable source files may change. Include matching CSS definitions for new custom classes.",
@@ -863,11 +879,38 @@ class GlassSession:
                 self.rebuild_sources = pdf.discover_pdf_sources(
                     self.path, self.option("source")
                 )
+
+                def _rewrite_source_prose(
+                    candidate_text: str, lint_report: dict
+                ) -> str:
+                    regressions = lint_report.get("regressions") or (
+                        (lint_report.get("files") or [{}])[0].get("findings") or []
+                    )
+                    rewrite_plan = self._plan(
+                        "Rewrite the newly edited sentence(s) cleanly in full-sentence context to eliminate every flagged deai prose tell while preserving the user's requested meaning: "
+                        + instruction,
+                        {
+                            "regressions": regressions,
+                            "candidate_source": candidate_text,
+                        },
+                        [],
+                        "Return {path,search,replacement} edits against candidate_source. Rewrite whole sentences naturally in plain English instead of swapping isolated tokens or inserting filler glue.",
+                        schema_key="pdf_source",
+                    )
+                    updated = candidate_text
+                    for item in rewrite_plan.get("edits", []):
+                        s = item.get("search", "")
+                        r = item.get("replacement", "")
+                        if s and updated.count(s) == 1:
+                            updated = updated.replace(s, r, 1)
+                    return updated
+
                 result = pdf.apply_source_backed_pdf_edit(
                     self.path,
                     plan["edits"],
                     source=self.option("source"),
                     summary=plan["summary"],
+                    rewrite=_rewrite_source_prose,
                     prepare_only=True,
                 )
             else:
