@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Executed stdlib fixtures and localhost API checks; no Excel or browser launch.
+"""Executed workbook, localhost API and headless browser checks; no desktop launch.
 
 Run: python3 -S -m unittest discover -s tools/agent-glass/test -p test_glass_excel.py -v
 """
@@ -67,7 +67,10 @@ class FixtureCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        vault = mock.patch.dict(os.environ, {"AGENT_DO_GLASS_HOME": str(Path(self.temp.name) / "vault-home")})
+        vault = mock.patch.dict(
+            os.environ,
+            {"AGENT_DO_GLASS_HOME": str(Path(self.temp.name) / "vault-home")},
+        )
         vault.start()
         self.addCleanup(vault.stop)
         self.path = fixture(Path(self.temp.name) / "financial.xlsx")
@@ -662,7 +665,7 @@ class ServerTests(FixtureCase):
             },
         )
         try:
-            response = urllib.request.urlopen(request, timeout=5)
+            response = urllib.request.urlopen(request, timeout=30)
         except urllib.error.HTTPError as error:
             response = error
         with response:
@@ -672,6 +675,493 @@ class ServerTests(FixtureCase):
             ) if "application/json" in response.headers[
                 "Content-Type"
             ] else payload.decode()
+
+    def post(self, server, action, body=None):
+        code, result = self.request(server, "/api/" + action, body or {})
+        self.assertEqual(code, 200, result)
+        return result
+
+    def test_interact_routes_through_session_and_retains_turns_and_receipts(self):
+        from glass_core import GlassModelRouter
+
+        answer = {
+            "answer": "Price comes from Assumptions!B4.",
+            "citations": ["Assumptions!B4"],
+            "contradictions": ["The estimate differs from the current price."],
+            "suggested_edit": "Set price to 200",
+        }
+        plan = {
+            "summary": "Raised price",
+            "edits": [
+                {"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}
+            ],
+        }
+        with (
+            excel.ExcelGlassServer(self.path) as server,
+            mock.patch.object(
+                GlassModelRouter, "ask_socratic", return_value=answer
+            ) as asked,
+            mock.patch.object(
+                GlassModelRouter, "plan_structured_edit", return_value=plan
+            ) as planned,
+        ):
+            before = self.path.read_bytes()
+            result = self.post(
+                server,
+                "interact",
+                {
+                    "prompt": "Why does price change?",
+                    "sheet": "Assumptions",
+                    "range": "B4",
+                    "harness": "agy",
+                    "model": "carbon",
+                    "effort": "low",
+                },
+            )
+            self.assertEqual(result["intent"], "ask")
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(asked.call_args.kwargs["anchor"].locator["range"], "B4")
+            self.assertEqual(server.glass.router.model, "carbon")
+            thread_id = result["thread"]["thread_id"]
+            self.assertEqual(
+                result["blade_state"]["chat_items"][0]["turns"][0]["contradictions"],
+                answer["contradictions"],
+            )
+            reply = self.post(
+                server,
+                "interact",
+                {"prompt": "What supports it?", "thread_id": thread_id},
+            )
+            self.assertEqual(len(reply["blade_state"]["chat_items"]), 2)
+            self.assertEqual(len(asked.call_args.kwargs["history"]), 1)
+            whole = self.post(
+                server,
+                "interact",
+                {"prompt": "Compare the sheets", "scope": "workbook"},
+            )
+            self.assertEqual(asked.call_args.kwargs["anchor"].label, "Whole workbook")
+            self.assertEqual(
+                asked.call_args.kwargs["anchor"].locator["scope"], "workbook"
+            )
+            self.assertEqual(len(asked.call_args.kwargs["context"]["workbook"]), 3)
+            self.assertEqual(whole["intent"], "ask")
+            changed = self.post(
+                server,
+                "interact",
+                {"prompt": "Set price to 200", "sheet": "Assumptions", "range": "B4"},
+            )
+            self.assertEqual(changed["intent"], "apply")
+            self.assertEqual(
+                planned.call_args.kwargs["context"]["selection"]["range"], "B4"
+            )
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            blade = changed["blade_state"]
+            self.assertEqual(blade["active_edit_count"], 1)
+            self.assertEqual(blade["chat_items"][-1]["kind"], "edit_receipt")
+            self.assertTrue(blade["chat_items"][-1]["can_undo"])
+            self.assertEqual(blade["transactions"][0]["diffs"][0]["cell"], "B4")
+            self.assertTrue(blade["integrity"]["ok"])
+            self.post(
+                server, "undo", {"transaction_id": changed["transaction"]["tx_id"]}
+            )
+            self.assertFalse(server.workbook()["chat_items"][-1]["can_undo"])
+            self.assertEqual(server.workbook()["active_edit_count"], 0)
+
+    def test_versions_new_chat_and_non_destructive_restore(self):
+        original = self.path.read_bytes()
+        with excel.ExcelGlassServer(self.path) as server:
+
+            def edit(value):
+                return self.post(
+                    server,
+                    "apply",
+                    {
+                        "ops": [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": "B4",
+                                "value": value,
+                            }
+                        ]
+                    },
+                )
+
+            server.glass.store.create_thread(
+                server.glass.anchor("Assumptions!B4"), "Why?", "Input"
+            )
+            edit(200)
+            first_bytes = self.path.read_bytes()
+            first = self.post(server, "save_checkpoint", {"label": "Budget"})[
+                "checkpoint"
+            ]
+            edit(300)
+            second_bytes = self.path.read_bytes()
+            second = self.post(server, "save_checkpoint", {"label": "Forecast"})[
+                "checkpoint"
+            ]
+            cleared = self.post(server, "new_chat")["blade_state"]
+            self.assertEqual(cleared["threads"], [])
+            self.assertEqual(cleared["chat_items"], [])
+            self.assertEqual(cleared["active_edit_count"], 2)
+            self.assertEqual(len(cleared["checkpoints"]), 2)
+            self.assertTrue(cleared["original"]["available"])
+            self.assertEqual(self.path.read_bytes(), second_bytes)
+            for target, expected, count in [
+                (first["checkpoint_id"], first_bytes, 1),
+                ("original", original, 0),
+                (second["checkpoint_id"], second_bytes, 2),
+            ]:
+                restored = self.post(server, "revert_to", {"target_id": target})[
+                    "blade_state"
+                ]
+                self.assertEqual(self.path.read_bytes(), expected)
+                self.assertEqual(restored["active_edit_count"], count)
+                self.assertEqual(len(restored["checkpoints"]), 2)
+                self.assertTrue(restored["integrity"]["ok"])
+                self.assertEqual(restored["chat_items"], [])
+            code, result = self.request(
+                server, "/api/revert_to", {"target_id": "missing"}
+            )
+            self.assertEqual(code, 400, result)
+            self.assertEqual(self.path.read_bytes(), second_bytes)
+
+    def test_export_download_and_explicit_copy_preserve_all_snapshots(self):
+        from glass_core import _doc_id
+
+        original = self.path.read_bytes()
+        with excel.ExcelGlassServer(self.path) as server:
+            self.post(
+                server,
+                "apply",
+                {
+                    "ops": [
+                        {
+                            "op": "set_cell",
+                            "sheet": "Assumptions",
+                            "cell": "B4",
+                            "value": 200,
+                        }
+                    ]
+                },
+            )
+            changed = self.path.read_bytes()
+            checkpoint = self.post(server, "save_checkpoint", {"label": "Saved"})[
+                "checkpoint"
+            ]
+            journal = server.glass.store.path.read_bytes()
+            for source, expected in [
+                ("current", changed),
+                ("original", original),
+                (checkpoint["checkpoint_id"], changed),
+            ]:
+                for post in (False, True):
+                    route = "/api/export_download" + (
+                        "" if post else "?source_id=" + source
+                    )
+                    request = urllib.request.Request(
+                        server.url + route,
+                        data=json.dumps({"source_id": source}).encode()
+                        if post
+                        else None,
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Glass-Token": server.token,
+                        },
+                    )
+                    with urllib.request.urlopen(request, timeout=30) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertIn(
+                            'attachment; filename="financial-copy.xlsx"',
+                            response.headers["Content-Disposition"],
+                        )
+                        self.assertEqual(
+                            response.headers["Content-Type"],
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        )
+                        payload = response.read()
+                    self.assertEqual(payload, expected)
+                    downloaded = Path(self.temp.name) / "download.xlsx"
+                    downloaded.write_bytes(payload)
+                    self.assertTrue(excel.verify_workbook_integrity(downloaded)["ok"])
+                    self.assertIsNone(_doc_id(downloaded))
+                exported = Path(self.temp.name) / (source + ".xlsx")
+                self.post(
+                    server, "export", {"source_id": source, "path": str(exported)}
+                )
+                self.assertEqual(exported.read_bytes(), expected)
+                self.assertIsNone(_doc_id(exported))
+            self.assertEqual(self.path.read_bytes(), changed)
+            self.assertEqual(server.glass.store.path.read_bytes(), journal)
+            self.assertFalse(list(self.path.parent.glob(".glass-download-*")))
+            self.assertEqual(
+                self.request(server, "/api/export", {"path": str(self.path)})[0], 400
+            )
+            self.assertEqual(
+                self.request(server, "/api/export_download?source_id=missing")[0], 400
+            )
+
+    def test_csv_export_is_a_clean_standalone_download(self):
+        path = Path(self.temp.name) / "forecast.csv"
+        path.write_text("Item,Value\nCost,10\nTotal,=B2*2\n")
+        with excel.ExcelGlassServer(path) as server:
+            with urllib.request.urlopen(
+                server.url + "/api/export_download"
+            ) as response:
+                self.assertIn(
+                    'filename="forecast-copy.csv"',
+                    response.headers["Content-Disposition"],
+                )
+                self.assertEqual(response.read(), path.read_bytes())
+                self.assertEqual(response.headers.get_content_type(), "text/csv")
+
+    def test_headless_companion_controls_and_keyboard_workflow(self):
+        from glass_core import GlassModelRouter
+        from glass_web_app import BrowseDaemonClient
+        import uuid
+
+        client = BrowseDaemonClient("glass-excel-test-" + uuid.uuid4().hex[:12])
+        self.addCleanup(
+            lambda: client.request({"action": "close"}) if client.ping() else None
+        )
+        answer = {
+            "answer": "Price is an input.",
+            "citations": ["Assumptions!B4"],
+            "contradictions": ["Compare the forecast."],
+            "suggested_edit": "Set price to 300",
+        }
+        plan = {
+            "summary": "Raised price",
+            "edits": [
+                {"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 300}
+            ],
+        }
+        with (
+            excel.ExcelGlassServer(self.path) as server,
+            mock.patch.object(GlassModelRouter, "ask_socratic", return_value=answer),
+            mock.patch.object(
+                GlassModelRouter, "plan_structured_edit", return_value=plan
+            ),
+        ):
+            client.ensure_started(headed=False, cdp_port=None)
+
+            def act(action, **args):
+                return client.request({"action": action, **args})
+
+            def evaluate(script):
+                return act("evaluate", script=script)["result"]
+
+            def wait(expression):
+                # Observe real DOM changes without eval, which the UI CSP rejects.
+                evaluate(
+                    "new Promise((resolve,reject)=>{"
+                    "const observer=new MutationObserver(check);"
+                    "const timer=setTimeout(()=>{observer.disconnect();reject(new Error(document.getElementById('status').textContent));},15000);"
+                    "function check(){if(("
+                    + expression
+                    + ")&&!state.busy){observer.disconnect();clearTimeout(timer);resolve(true);}}"
+                    "observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});check();})"
+                )
+
+            act("viewport", width=1280, height=900)
+            act("navigate", url=server.url, waitUntil="load")
+            self.assertTrue(evaluate("window.__GLASS_READY__"))
+            self.assertEqual(
+                evaluate(
+                    "document.querySelector('aside').getBoundingClientRect().width"
+                ),
+                320,
+            )
+            self.assertEqual(
+                evaluate(
+                    "document.querySelector('.layout').getBoundingClientRect().bottom"
+                ),
+                900,
+            )
+            act("click", selector='td[data-cell="B4"]')
+            act("press", key="Enter")
+            self.assertTrue(evaluate("document.getElementById('editor').open"))
+            act("fill", selector="#editValues", value="200")
+            act("click", selector="#editForm button[type=submit]")
+            wait(
+                "!document.getElementById('editor').open && document.getElementById('historyTab').textContent==='History (1)'"
+            )
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            act("click", selector="#historyTab")
+            act("click", selector="#saveCheckpoint")
+            act("fill", selector="#checkpointLabel", value="Budget")
+            act("click", selector="#checkpointForm button[type=submit]")
+            wait(
+                "!document.getElementById('checkpointDialog').open && document.querySelector('.checkpoint')!==null"
+            )
+            self.assertEqual(
+                evaluate(
+                    "document.querySelector('#history').lastElementChild.classList.contains('original')"
+                ),
+                True,
+            )
+            screenshot_dir = os.environ.get("GLASS_EXCEL_SCREENSHOT_DIR")
+            if screenshot_dir:
+                destination = Path(screenshot_dir).resolve()
+                destination.mkdir(parents=True, exist_ok=True)
+                act("screenshot", path=str(destination / "history.png"))
+            act("click", selector="#chatTab")
+            act("fill", selector="#question", value="Why does price change?")
+            act("press", selector="#question", key="Enter")
+            wait(
+                "document.querySelector('#chat .thread')!==null && !document.getElementById('send').disabled"
+            )
+            self.assertIn(
+                "Compare the forecast.",
+                evaluate("document.getElementById('chat').textContent"),
+            )
+            act("click", selector="#chat .thread button:text-is('Apply Edit →')")
+            wait("document.getElementById('historyTab').textContent==='History (2)'")
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 300)
+            act("click", selector="#chat .receipt:last-child button")
+            wait("document.getElementById('historyTab').textContent==='History (1)'")
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            act("click", selector="#newChat")
+            wait(
+                "document.querySelector('#chat .receipt')===null && document.querySelector('#chat .thread')===null"
+            )
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            act("click", selector="#historyTab")
+            act("click", selector=".original button:text-is('Revert')")
+            wait("document.getElementById('historyTab').textContent==='History'")
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
+            act("click", selector=".checkpoint button:text-is('Revert')")
+            wait("document.getElementById('historyTab').textContent==='History (1)'")
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
+            act("click", selector=".edit details summary")
+            act(
+                "click",
+                selector='.cell-change button[aria-label="Undo Assumptions!B4"]',
+            )
+            wait("document.getElementById('historyTab').textContent==='History'")
+            self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
+            act("press", key="Meta+Shift+s")
+            wait("document.getElementById('status').textContent==='Copy downloaded'")
+            act("press", key="Meta+k")
+            self.assertEqual(
+                evaluate("document.getElementById('anchorLabel').textContent"),
+                "Whole workbook",
+            )
+            act("fill", selector="#question", value="First line")
+            act("press", selector="#question", key="Shift+Enter")
+            self.assertEqual(
+                evaluate("document.getElementById('question').value"), "First line\n"
+            )
+            act("click", selector="#modelPill")
+            act("click", selector='button[data-model="sonnet"]')
+            self.assertIn(
+                "Sonnet 5.5",
+                evaluate("document.getElementById('modelPill').textContent"),
+            )
+            act("press", key="Meta+Backslash")
+            self.assertEqual(
+                evaluate(
+                    "document.querySelector('main').getBoundingClientRect().width"
+                ),
+                1280,
+            )
+            act("press", key="Meta+Backslash")
+            act("viewport", width=390, height=844)
+            self.assertLessEqual(
+                evaluate(
+                    "document.querySelector('aside').getBoundingClientRect().right"
+                ),
+                390,
+            )
+            self.assertLessEqual(
+                evaluate(
+                    "document.getElementById('status').getBoundingClientRect().bottom"
+                ),
+                844,
+            )
+            if screenshot_dir:
+                act("screenshot", path=str(destination / "mobile.png"))
+
+    def test_companion_contract_and_new_actions_fail_closed(self):
+        from glass_core import classify_target
+        from glass_session import GlassSession
+        from types import SimpleNamespace
+
+        glass = GlassSession(
+            classify_target(str(self.path)), SimpleNamespace(passive=True)
+        )
+        with excel.ExcelGlassServer(self.path, glass_session=glass) as server:
+            code, html = self.request(server, "/")
+            self.assertEqual(code, 200)
+            for selector in (
+                'id="chatTab"',
+                'id="historyTab"',
+                'id="modelPill"',
+                'id="newChat"',
+                'id="saveCheckpoint"',
+                'id="exportCopy"',
+                'id="editCells"',
+                'id="editor"',
+                'id="toggleBlade"',
+            ):
+                self.assertIn(selector, html)
+            for obsolete in (
+                'class="dock"',
+                'id="model"',
+                "Clear Threads",
+                "Revert All",
+                "Revert &amp; Start Over",
+                "Lock Baseline",
+                "state.mode=",
+            ):
+                self.assertNotIn(obsolete, html)
+            for action in (
+                "interact",
+                "new_chat",
+                "save_checkpoint",
+                "revert_to",
+                "export",
+                "export_download",
+            ):
+                self.assertEqual(
+                    self.request(
+                        server, "/api/" + action, {}, {"X-Glass-Token": "bad"}
+                    )[0],
+                    403,
+                )
+                self.assertEqual(
+                    self.request(
+                        server,
+                        "/api/" + action,
+                        {},
+                        {"Origin": "https://elsewhere.example"},
+                    )[0],
+                    403,
+                )
+            self.assertEqual(
+                self.request(server, "/api/revert_to", {"target_id": "original"})[0],
+                400,
+            )
+            self.assertEqual(
+                self.request(server, "/api/interact", {"prompt": " "})[0], 400
+            )
+            self.assertEqual(
+                self.request(
+                    server, "/api/interact", {"prompt": "Why?", "scope": "other"}
+                )[0],
+                400,
+            )
+            self.assertFalse(server.workbook()["capabilities"]["natural_language_edit"])
+            with (
+                mock.patch.object(
+                    glass, "ask", return_value={"answer": "Read only"}
+                ) as asked,
+                mock.patch.object(glass, "apply") as apply,
+            ):
+                result = self.post(server, "interact", {"prompt": "Set price to 200"})
+                self.assertEqual(result["intent"], "ask")
+                asked.assert_called_once()
+                apply.assert_not_called()
 
     def test_http_end_to_end_and_handler_contract(self):
         observed = []
@@ -728,7 +1218,10 @@ class ServerTests(FixtureCase):
             )
             self.assertEqual(status, 200)
             self.assertEqual(observed[0][2], "carbon")
-            self.assertEqual((server.glass.router.harness, server.glass.router.effort), ("agy", "low"))
+            self.assertEqual(
+                (server.glass.router.harness, server.glass.router.effort),
+                ("agy", "low"),
+            )
             self.assertEqual(answer["suggested_edit"], "Set price to 200")
             status, _ = self.request(
                 server, "/api/ask", {"question": "Compare sheets", "scope": "workbook"}
@@ -736,10 +1229,24 @@ class ServerTests(FixtureCase):
             self.assertEqual(status, 200)
             self.assertEqual(len(observed[-1][1]["workbook"]), 3)
             status, applied = self.request(
-                server, "/api/apply", {"instruction": "Set price to 200", "harness": "codex", "model": "astra", "effort": "max"}
+                server,
+                "/api/apply",
+                {
+                    "instruction": "Set price to 200",
+                    "harness": "codex",
+                    "model": "astra",
+                    "effort": "max",
+                },
             )
             self.assertEqual(status, 200)
-            self.assertEqual((server.glass.router.harness, server.glass.router.model, server.glass.router.effort), ("codex", "astra", "xhigh"))
+            self.assertEqual(
+                (
+                    server.glass.router.harness,
+                    server.glass.router.model,
+                    server.glass.router.effort,
+                ),
+                ("codex", "astra", "xhigh"),
+            )
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
             status, undone = self.request(
                 server, "/api/undo", {"transaction_id": applied["transaction_id"]}
@@ -752,63 +1259,118 @@ class ServerTests(FixtureCase):
         from glass_core import GlassAnchor
         from glass_session import GlassSession
         from glass_core import classify_target
+
         # Cover both standalone construction and the attached GlassSession path.
         for attached in (False, True):
             with self.subTest(attached=attached):
-                glass = GlassSession(classify_target(str(self.path), session="attached")) if attached else None
+                glass = (
+                    GlassSession(classify_target(str(self.path), session="attached"))
+                    if attached
+                    else None
+                )
                 with excel.ExcelGlassServer(self.path, glass_session=glass) as server:
+
                     def post(action, body=None):
-                        code, result = self.request(server, "/api/" + action, body or {})
+                        code, result = self.request(
+                            server, "/api/" + action, body or {}
+                        )
                         self.assertEqual(code, 200, result)
                         return result
 
                     def thread():
                         return server.glass.store.create_thread(
-                            GlassAnchor("a", "sheet_range", "Price", {"sheet": "Assumptions", "range": "B4"}, {}),
-                            "Why?", "An input.", citations=[],
+                            GlassAnchor(
+                                "a",
+                                "sheet_range",
+                                "Price",
+                                {"sheet": "Assumptions", "range": "B4"},
+                                {},
+                            ),
+                            "Why?",
+                            "An input.",
+                            citations=[],
                         )["thread_id"]
 
                     def edit(value):
-                        return post("apply", {"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": value}]})
+                        return post(
+                            "apply",
+                            {
+                                "ops": [
+                                    {
+                                        "op": "set_cell",
+                                        "sheet": "Assumptions",
+                                        "cell": "B4",
+                                        "value": value,
+                                    }
+                                ]
+                            },
+                        )
 
                     first, second = thread(), thread()
                     edit(200)
                     edited = self.path.read_bytes()
                     post("delete_thread", {"thread_id": first})
-                    self.assertEqual([t["thread_id"] for t in server.glass.store.list_threads()], [second])
+                    self.assertEqual(
+                        [t["thread_id"] for t in server.glass.store.list_threads()],
+                        [second],
+                    )
                     post("clear_threads")
                     self.assertEqual(self.path.read_bytes(), edited)
                     self.assertEqual(server.glass.store.list_threads(), [])
                     thread()
                     edit(300)
                     post("revert_all")
-                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 100)
+                    self.assertEqual(
+                        self.model().sheets["Assumptions"].cells["B4"].value, 100
+                    )
                     self.assertEqual(len(server.glass.store.list_threads()), 1)
                     edit(400)
                     post("lock_baseline")
-                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 400)
+                    self.assertEqual(
+                        self.model().sheets["Assumptions"].cells["B4"].value, 400
+                    )
                     self.assertEqual(server.glass.journal.list_transactions(), [])
                     self.assertEqual(len(server.glass.store.list_threads()), 1)
                     edit(500)
                     post("start_over")
-                    self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 400)
+                    self.assertEqual(
+                        self.model().sheets["Assumptions"].cells["B4"].value, 400
+                    )
                     self.assertEqual(server.glass.store.list_threads(), [])
                     self.assertEqual(server.glass.journal.list_transactions(), [])
                     snapshot = post("clear_threads")
                     self.assertTrue(snapshot["ok"])
                     sidecar = server.glass.store.path
                 from glass_core import MarginaliaStore, TransactionJournal
+
                 self.assertEqual(MarginaliaStore(sidecar).list_threads(), [])
                 self.assertEqual(TransactionJournal(sidecar).list_transactions(), [])
                 self.set("B4", 100)
 
     def test_http_start_over_conflict_preserves_threads_and_all_edits(self):
         with excel.ExcelGlassServer(self.path) as server:
-            server.glass.store.create_thread(server.glass.anchor("'Assumptions'!B4"), "Why?", "Input", citations=[])
+            server.glass.store.create_thread(
+                server.glass.anchor("'Assumptions'!B4"), "Why?", "Input", citations=[]
+            )
             for cell, value in (("B4", 200), ("B5", 30)):
-                code, result = self.request(server, "/api/apply", {"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": cell, "value": value}]})
+                code, result = self.request(
+                    server,
+                    "/api/apply",
+                    {
+                        "ops": [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": cell,
+                                "value": value,
+                            }
+                        ]
+                    },
+                )
                 self.assertEqual(code, 200, result)
-            self.set("B4", 999)  # Later human edit conflicts with the earlier transaction.
+            self.set(
+                "B4", 999
+            )  # Later human edit conflicts with the earlier transaction.
             book, sidecar = self.path.read_bytes(), server.glass.store.path.read_bytes()
             code, result = self.request(server, "/api/start_over", {})
             self.assertEqual(code, 400, result)
@@ -819,10 +1381,24 @@ class ServerTests(FixtureCase):
         from glass_session import GlassSession
         from glass_core import classify_target
         from types import SimpleNamespace
-        glass = GlassSession(classify_target(str(self.path)), SimpleNamespace(passive=True))
+
+        glass = GlassSession(
+            classify_target(str(self.path)), SimpleNamespace(passive=True)
+        )
         with excel.ExcelGlassServer(self.path, glass_session=glass) as server:
-            for action in ("delete_thread", "clear_threads", "revert_all", "start_over", "lock_baseline"):
-                self.assertEqual(self.request(server, "/api/" + action, {}, {"X-Glass-Token": "wrong"})[0], 403)
+            for action in (
+                "delete_thread",
+                "clear_threads",
+                "revert_all",
+                "start_over",
+                "lock_baseline",
+            ):
+                self.assertEqual(
+                    self.request(
+                        server, "/api/" + action, {}, {"X-Glass-Token": "wrong"}
+                    )[0],
+                    403,
+                )
                 self.assertEqual(self.request(server, "/api/" + action)[0], 404)
             for action in ("revert_all", "start_over", "lock_baseline"):
                 self.assertEqual(self.request(server, "/api/" + action, {})[0], 400)
@@ -831,7 +1407,15 @@ class ServerTests(FixtureCase):
     def test_http_refusal_missing_handler_and_invalid_batch(self):
         from unittest.mock import patch
         from glass_core import GlassModelRouter
-        with excel.ExcelGlassServer(self.path) as server, patch.object(GlassModelRouter, "ask_socratic", side_effect=NotImplementedError("provider unavailable")):
+
+        with (
+            excel.ExcelGlassServer(self.path) as server,
+            patch.object(
+                GlassModelRouter,
+                "ask_socratic",
+                side_effect=NotImplementedError("provider unavailable"),
+            ),
+        ):
             self.assertEqual(
                 self.request(server, "/api/ask", {"question": "Why?"})[0], 503
             )
