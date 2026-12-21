@@ -882,6 +882,78 @@ class PdfIntegration(unittest.TestCase):
         self.assertEqual(width, 584)
         self.assertGreater(height, 136)
 
+    def test_dark_glass_contrast_and_retina_preview_over_white(self):
+        preview = self.work / "light-background.png"
+        with patch.dict(
+            os.environ, {"AGENT_DO_GLASS_LIGHT_BG_PREVIEW_PNG": str(preview)}
+        ):
+            report = self.native("--self-test")["light_background"]
+
+        def luminance(rgb):
+            linear = [
+                c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                for c in rgb[:3]
+            ]
+            return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
+
+        self.assertEqual(report["backing"], [255, 255, 255])
+        panel = [0.89 * c / 255 + 0.11 for c in (8, 17, 31)]
+        for actual, expected, pixel in zip(
+            report["panel"], panel, report["panel_pixel"]
+        ):
+            self.assertAlmostEqual(actual, expected, places=6)
+            self.assertAlmostEqual(pixel, expected, delta=0.015)
+        self.assertLess(report["panel_luminance"], 0.025)
+        self.assertAlmostEqual(report["panel_luminance"], luminance(panel))
+        minimums = {
+            "quick_start": 7,
+            "prompt": 7,
+            "answer": 7,
+            "receipt": 9,
+            "undone": 5.5,
+            "whole_pdf_hint": 5.5,
+            "saved": 5.5,
+            "composer": 7,
+            "placeholder": 4.5,
+            "target": 7,
+        }
+        self.assertTrue(minimums.keys() <= report["samples"].keys())
+        self.assertTrue(any(k.startswith("history_") for k in report["samples"]))
+        # The dark cores are part of the optical contract even where the scrim alone
+        # would pass contrast. Removing a card/composer fill must fail this regression.
+        surfaces = {
+            "quick_start": ((9, 23, 42), 0.90),
+            "prompt": ((15, 34, 61), 0.90),
+            "receipt": ((10, 41, 34), 0.90),
+            "undone": ((12, 26, 43), 0.82),
+            "composer": ((6, 13, 24), 0.88),
+            "placeholder": ((6, 13, 24), 0.88),
+            "target": ((12, 37, 66), 0.90),
+        }
+        for name, sample in report["samples"].items():
+            with self.subTest(surface=name):
+                fg, bg = sample["foreground"], sample["background"]
+                surface = surfaces.get(name)
+                if name.startswith("history_"):
+                    surface = ((12, 26, 43), 0.82)
+                expected = panel
+                if surface:
+                    rgb, alpha = surface
+                    expected = [
+                        c / 255 * alpha + p * (1 - alpha) for c, p in zip(rgb, panel)
+                    ]
+                for actual, wanted in zip(bg, expected):
+                    self.assertAlmostEqual(actual, wanted)
+                rendered = [fg[i] * fg[3] + bg[i] * (1 - fg[3]) for i in range(3)]
+                a, b = luminance(rendered), luminance(bg)
+                ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+                self.assertAlmostEqual(ratio, sample["contrast"])
+                self.assertGreaterEqual(ratio, minimums.get(name, 5.5))
+        png = preview.read_bytes()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(list(struct.unpack(">II", png[16:24])), [640, 1700])
+        self.assertEqual(report["preview_pixels"], [640, 1700])
+
     def test_sprite_directory_override_is_authoritative(self):
         sprites = self.work / "sprites"
         sprites.mkdir()

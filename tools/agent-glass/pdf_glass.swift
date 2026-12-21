@@ -707,7 +707,10 @@ func fixture(
   try require(
     (result.page(at: 0)?.string ?? "").contains("Updated $2,400"), "Replacement not selectable")
   try surfaceSelfTest()
-  var report: [String: Any] = ["ok": true, "progress_visual": try progressVisualSelfTest()]
+  var report: [String: Any] = [
+    "ok": true, "progress_visual": try progressVisualSelfTest(),
+    "light_background": try lightBackgroundSelfTest(),
+  ]
   if let path = option("--blade-state") {
     // Lets the engine's own tests prove that its live state still decodes and renders here.
     let data = try Data(contentsOf: URL(fileURLWithPath: path))
@@ -1014,10 +1017,17 @@ class FlippedClipView: NSClipView {
 /// Blade colors are fixed because the blade is always dark, whatever the system appearance.
 enum Ink {
   static let text = NSColor(white: 1, alpha: 0.92)
-  static let quiet = NSColor(white: 1, alpha: 0.62)
+  static let quiet = NSColor(white: 1, alpha: 0.68)
   static let line = NSColor(white: 1, alpha: 0.16)
-  static let bubble = NSColor(white: 1, alpha: 0.10)
-  static let green = NSColor(srgbRed: 0.45, green: 0.86, blue: 0.58, alpha: 1)
+  static let scrim = hex("#08111F").withAlphaComponent(0.89)
+  static let bubble = hex("#0F223D").withAlphaComponent(0.90)
+  static let receipt = hex("#0A2922").withAlphaComponent(0.90)
+  static let receiptLine = hex("#34D399").withAlphaComponent(0.36)
+  static let history = hex("#0C1A2B").withAlphaComponent(0.82)
+  static let target = hex("#0C2542").withAlphaComponent(0.90)
+  static let entry = hex("#060D18").withAlphaComponent(0.88)
+  static let placeholder = NSColor(white: 1, alpha: 0.56)
+  static let green = hex("#86EFAC")
   static let gold = NSColor(srgbRed: 0.96, green: 0.78, blue: 0.36, alpha: 1)
   static let red = NSColor(srgbRed: 1, green: 0.62, blue: 0.58, alpha: 1)
   static let sky = hex("#38BDF8")
@@ -1667,6 +1677,157 @@ final class ProgressCard: NSStackView {
   ]
 }
 
+/// Test the actual content layers against white, the brightest possible glass backdrop.
+/// AppKit's window-server blur is deliberately absent: the white plate reaches the scrim unattenuated.
+@MainActor func lightBackgroundSelfTest() throws -> [String: Any] {
+  func rgba(_ color: NSColor) throws -> [Double] {
+    guard let rgb = color.usingColorSpace(.sRGB) else { throw Failure("Non-RGB blade color") }
+    return [rgb.redComponent, rgb.greenComponent, rgb.blueComponent, rgb.alphaComponent]
+      .map(Double.init)
+  }
+  func over(_ foreground: [Double], _ background: [Double]) -> [Double] {
+    (0..<3).map { foreground[$0] * foreground[3] + background[$0] * (1 - foreground[3]) }
+      + [1]
+  }
+  func luminance(_ rgb: [Double]) -> Double {
+    let linear = rgb.prefix(3).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+    return zip(linear, [0.2126, 0.7152, 0.0722]).map(*).reduce(0, +)
+  }
+  func fill(_ view: NSView) throws -> [Double] {
+    guard let color = view.layer?.backgroundColor else { throw Failure("Missing dark-core fill") }
+    return try rgba(NSColor(cgColor: color)!)
+  }
+  let blade = CompanionBlade()
+  blade.pageCount = 3
+  blade.frame = NSRect(x: 0, y: 0, width: CompanionBlade.width, height: 850)
+  blade.layoutSubtreeIfNeeded()
+  try require(
+    blade.material == .hudWindow && blade.blendingMode == .behindWindow
+      && blade.state == .active && blade.appearance?.name == .darkAqua
+      && blade.subviews.first === blade.scrim && blade.scrim.frame == blade.bounds,
+    "Dark scrim must cover the live glass beneath its content")
+  let panel = over(try fill(blade.scrim), [1, 1, 1, 1])
+  try require(luminance(panel) < 0.025, "White backing washed out the blade scrim")
+  var samples = [String: [String: Any]]()
+  func check(_ name: String, _ field: NSTextField, minimum: Double, ink: NSColor? = nil) throws {
+    var ancestors = [NSView]()
+    var next = field.superview
+    while let view = next, view !== blade {
+      ancestors.append(view)
+      next = view.superview
+    }
+    try require(next === blade, "Contrast sample is outside the blade: \(name)")
+    var background = panel
+    for view in ancestors.reversed() where view.layer?.backgroundColor != nil {
+      background = over(try fill(view), background)
+    }
+    let foreground = try rgba(ink ?? field.textColor!)
+    let text = over(foreground, background)
+    let ratio =
+      (max(luminance(text), luminance(background)) + 0.05)
+      / (min(luminance(text), luminance(background)) + 0.05)
+    try require(ratio >= minimum, "White-backdrop contrast \(name): \(ratio) < \(minimum)")
+    samples[name] = [
+      "foreground": foreground, "background": background, "contrast": ratio, "minimum": minimum,
+    ]
+  }
+  func field(_ text: String, in view: NSView) throws -> NSTextField {
+    guard let found = descendants(view, NSTextField.self).first(where: { $0.stringValue == text })
+    else { throw Failure("Missing contrast fixture label: \(text)") }
+    return found
+  }
+  let guide = blade.chatStack.arrangedSubviews[0]
+  try check("quick_start", descendants(guide, NSTextField.self)[0], minimum: 7)
+  var state = fixtureState()
+  // Keep the complete fixture visible in one offscreen viewport, including both receipt states.
+  state["chat_items"] = Array((state["chat_items"] as! [[String: Any]]).prefix(3))
+  try blade.update(BladeState(state))
+  blade.documentReloaded()
+  blade.settle("Ready")
+  blade.layoutSubtreeIfNeeded()
+  try check("prompt", field("Why?", in: blade.chatStack), minimum: 7)
+  try check(
+    "answer", field("Growth [p. 3], [pp. 1-2] and [p. 9].", in: blade.chatStack), minimum: 7)
+  for item in blade.shown.chat {
+    if case .receipt(let edit) = item {
+      let label = try field(
+        "✎ \(edit.title)" + (edit.canUndo ? "" : " · Undone"), in: blade.chatStack)
+      try check(edit.canUndo ? "receipt" : "undone", label, minimum: edit.canUndo ? 9 : 5.5)
+    }
+  }
+  try check("whole_pdf_hint", blade.selectionLabel, minimum: 5.5)
+  try check("saved", field("Saved ✓", in: blade), minimum: 5.5)
+  try check("composer", blade.composer, minimum: 7)
+  guard
+    let placeholder = blade.composer.placeholderAttributedString?.attribute(
+      .foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+  else { throw Failure("Composer placeholder must have an explicit color") }
+  try check("placeholder", blade.composer, minimum: 4.5, ink: placeholder)
+  for (index, label) in descendants(blade.historyStack, NSTextField.self).enumerated() {
+    try check("history_\(index)", label, minimum: 5.5)
+  }
+  blade.selection = Selection(.text, page: 1, rect: nil, quote: "Revenue")
+  try check("target", blade.selectionLabel, minimum: 7)
+  blade.clearSelection()
+  blade.layoutSubtreeIfNeeded()
+
+  func bitmap(_ size: NSSize) throws -> NSBitmapImageRep {
+    guard
+      let rep = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+    else { throw Failure("Cannot allocate white-backdrop preview") }
+    // Assign the working color space before AppKit draws into this buffer.
+    guard let srgb = rep.retagging(with: .sRGB) else {
+      throw Failure("Cannot create sRGB blade snapshot")
+    }
+    srgb.size = size
+    return srgb
+  }
+  guard
+    let context = CGContext(
+      data: nil, width: Int(blade.bounds.width * 2), height: Int(blade.bounds.height * 2),
+      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+  else {
+    throw Failure("Cannot draw white-backdrop preview")
+  }
+  context.scaleBy(x: 2, y: 2)
+  context.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+  context.fill(blade.bounds)
+  // Render the production scrim and root in order, replacing only the unavailable behind-window
+  // material with pure white. No application, window, or alternate UI implementation is created.
+  for view in blade.subviews where !view.isHidden {
+    let content = try bitmap(view.bounds.size)
+    view.cacheDisplay(in: view.bounds, to: content)
+    guard let image = content.cgImage else { throw Failure("Cannot snapshot blade content") }
+    context.draw(image, in: view.frame)
+  }
+  guard let image = context.makeImage() else { throw Failure("Cannot composite blade preview") }
+  let rep = NSBitmapImageRep(cgImage: image)
+  rep.size = blade.bounds.size
+  // Read the sRGB bytes directly. colorAt returns a calibrated NSColor even for a tagged
+  // sRGB bitmap, and converting that color again would apply an incorrect second transform.
+  var pixel = [UInt](repeating: 0, count: 4)
+  rep.getPixel(&pixel, atX: 10, y: rep.pixelsHigh / 2)
+  let panelPixel = pixel.map { Double($0) / 255 }
+  try require(
+    zip(panelPixel, panel).allSatisfy { abs($0 - $1) < 0.015 },
+    "Rendered scrim did not composite over white: \(panelPixel), expected \(panel)")
+  if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_LIGHT_BG_PREVIEW_PNG"] {
+    guard let png = rep.representation(using: .png, properties: [:]) else {
+      throw Failure("Cannot encode white-backdrop preview")
+    }
+    try png.write(to: URL(fileURLWithPath: path), options: .atomic)
+  }
+  return [
+    "backing": [255, 255, 255], "panel": panel, "panel_pixel": panelPixel,
+    "panel_luminance": luminance(panel), "samples": samples,
+    "preview_pixels": [rep.pixelsWide, rep.pixelsHigh],
+  ]
+}
+
 /// Ask & Edit and History beside the page. It renders blade_state and sends events, and
 /// reaches the PDF only through the closures its controller supplies.
 final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
@@ -1697,6 +1858,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   let selectionLabel = NSTextField(labelWithString: "")
   let chatStack = NSStackView()
   let historyStack = NSStackView()
+  let scrim = NSView()
   private(set) lazy var newChat = ActionButton(
     "+ New", tip: "Start a fresh thread. Edits and checkpoints stay in History."
   ) { [weak self] in self?.startNewChat() }
@@ -1911,7 +2073,10 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     row.spacing = spacing
     return row
   }
-  private func card(_ views: [NSView], width: CGFloat, fill: NSColor) -> NSStackView {
+  private func card(
+    _ views: [NSView], width: CGFloat, fill: NSColor,
+    border: NSColor = Ink.skyLine.withAlphaComponent(0.22)
+  ) -> NSStackView {
     let card = NSStackView(views: views)
     card.orientation = .vertical
     card.alignment = .leading
@@ -1919,6 +2084,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     card.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
     card.wantsLayer = true
     card.layer?.backgroundColor = fill.cgColor
+    card.layer?.borderWidth = 1
+    card.layer?.borderColor = border.cgColor
     card.layer?.cornerRadius = 8
     card.widthAnchor.constraint(equalToConstant: width).isActive = true
     return card
@@ -2008,7 +2175,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     entry.wantsLayer = true
     entry.layer?.cornerRadius = 10
     entry.layer?.borderWidth = 1
-    entry.layer?.borderColor = Ink.line.cgColor
+    entry.layer?.backgroundColor = Ink.entry.cgColor
+    entry.layer?.borderColor = NSColor(white: 1, alpha: 0.22).cgColor
     entry.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
 
     for (view, parts) in [
@@ -2039,8 +2207,25 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     root.setCustomSpacing(4, after: strip)
     root.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 10, right: 0)
     root.translatesAutoresizingMaskIntoConstraints = false
+    scrim.wantsLayer = true
+    scrim.layer?.backgroundColor = Ink.scrim.cgColor
+    scrim.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(scrim)
+    let hairline = NSView()
+    hairline.wantsLayer = true
+    hairline.layer?.backgroundColor = Ink.skyLine.withAlphaComponent(0.20).cgColor
+    hairline.translatesAutoresizingMaskIntoConstraints = false
+    scrim.addSubview(hairline)
     addSubview(root)
     NSLayoutConstraint.activate([
+      scrim.leadingAnchor.constraint(equalTo: leadingAnchor),
+      scrim.trailingAnchor.constraint(equalTo: trailingAnchor),
+      scrim.topAnchor.constraint(equalTo: topAnchor),
+      scrim.bottomAnchor.constraint(equalTo: bottomAnchor),
+      hairline.leadingAnchor.constraint(equalTo: scrim.leadingAnchor),
+      hairline.topAnchor.constraint(equalTo: scrim.topAnchor),
+      hairline.bottomAnchor.constraint(equalTo: scrim.bottomAnchor),
+      hairline.widthAnchor.constraint(equalToConstant: 1),
       widthAnchor.constraint(equalToConstant: Self.width),
       masthead.widthAnchor.constraint(equalToConstant: Self.width),
       root.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -2066,17 +2251,18 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     selectionLabel.toolTip = selection?.quote
     selectionLabel.textColor = targeted ? Ink.sky : Ink.quiet
     selectionPill.layer?.backgroundColor =
-      targeted ? Ink.sky.withAlphaComponent(0.14).cgColor : nil
+      targeted ? Ink.target.cgColor : nil
     selectionPill.layer?.borderColor =
-      Ink.sky.withAlphaComponent(targeted ? 0.45 : 0).cgColor
+      Ink.sky.withAlphaComponent(targeted ? 0.48 : 0).cgColor
   }
 
   // MARK: Rendering
 
   private func render(scrollToLatest: Bool = false) {
     tabs.setLabel(shown.historyTitle, forSegment: 1)
-    composer.placeholderString =
-      shown.passive ? "Ask a question…" : "Ask a question or describe a live edit…"
+    composer.placeholderAttributedString = NSAttributedString(
+      string: shown.passive ? "Ask a question…" : "Ask a question or describe a live edit…",
+      attributes: [.foregroundColor: Ink.placeholder, .font: composer.font!])
     exportCopy.isHidden = !shown.canExport
     renderChat(scrollToLatest: scrollToLatest)
     renderHistory()
@@ -2201,10 +2387,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
             attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: Ink.text]))
         line.attributedStringValue = text
         return line
-      }, width: Self.content, fill: Ink.sapphire.withAlphaComponent(0.72))
+      }, width: Self.content, fill: Ink.sapphire.withAlphaComponent(0.90))
     guide.spacing = 10
-    guide.layer?.borderWidth = 1
-    guide.layer?.borderColor = Ink.skyLine.withAlphaComponent(0.18).cgColor
     return guide
   }
   private func renderChat(scrollToLatest: Bool) {
@@ -2224,7 +2408,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
         let line = row(undoable ? [text, undo(edit)] : [text])
         let receipt = card(
           [line], width: Self.content,
-          fill: Ink.green.withAlphaComponent(edit.canUndo ? 0.14 : 0.05))
+          fill: edit.canUndo ? Ink.receipt : Ink.history,
+          border: edit.canUndo ? Ink.receiptLine : Ink.line)
         latest = receipt
         views.append(receipt)
       }
@@ -2256,7 +2441,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   ) -> NSView {
     let column = card(
       views, width: Self.content - 26,
-      fill: highlighted ? Ink.gold.withAlphaComponent(0.12) : .clear)
+      fill: Ink.history, border: highlighted ? Ink.gold.withAlphaComponent(0.36) : Ink.line)
     let rail = RailNode(symbol, color, first: first, last: last)
     rail.widthAnchor.constraint(equalToConstant: 20).isActive = true
     let line = NSView()
@@ -2877,7 +3062,8 @@ func fixtureState() -> [String: Any] {
       && blade.modelPill.isDescendant(of: blade.masthead), "Brand masthead failed")
   try require(
     blade.tabs.label(forSegment: 0) == "Ask & Edit" && blade.newChat.title == "+ New"
-      && blade.composer.placeholderString == "Ask a question or describe a live edit…",
+      && blade.composer.placeholderAttributedString?.string
+        == "Ask a question or describe a live edit…",
     "Navigation labels failed")
   try require(guided() && untargeted(), "An empty thread must show the guide and the target hint")
   try require(
