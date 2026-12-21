@@ -8,8 +8,10 @@ project outside all live Git ancestors. All tested transitions use real CLIs.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import runpy
 import subprocess
@@ -1239,6 +1241,241 @@ class TeamsTests(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
             child.wait()
+
+
+class CapacityRecoveryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.coord = runpy.run_path(str(COORD))
+
+    def setUp(self):
+        self.f = f = Fixture(self.addCleanup)
+        f.coord("lead", ["work", "dispatch-bind", f.item, "--parent-lead", "fixture-lead"])
+        f.manna("worker", ["claim", f.item])
+        self.worker = f.coord("worker", ["whoami"])["agent_id"]
+        self.coord_root = Path(f.coord("lead", ["whoami"])["coord_root"])
+        self.thread = "12345678-1234-1234-1234-123456789abc"
+        self.clock = datetime.now(timezone.utc).replace(microsecond=0)
+        self.codex_home = f.base / "isolated-codex"
+        self.rollout = self.codex_home / "sessions/2026/12/21" / ("rollout-fixture-" + self.thread + ".jsonl")
+        self.rollout.parent.mkdir(parents=True)
+        self.codex_worker()
+        self.rows = []
+
+    def codex_worker(self):
+        # Recorded native host metadata; fixture CLI processes authenticate with
+        # explicit test pins, so their own touches replace this host observation.
+        agents = json.loads((self.coord_root / "agents.json").read_text())
+        agents["agents"][self.worker].update(runtime="codex", identity_raw=self.thread)
+        (self.coord_root / "agents.json").write_text(json.dumps(agents))
+
+    def write_failure(self, turn, age, tool=None, error=None):
+        self.rows.append({"type": "event_msg", "payload": {"type": "turn_started", "turn_id": turn}})
+        if tool:
+            self.rows.append({"type": "response_item", "payload": {"type": tool}})
+            self.rows.append({"type": "response_item", "payload": {"type": "function_call_output", "output": "x" * 200000}})
+        self.rows.append({"timestamp": (self.clock - timedelta(seconds=age)).isoformat(), "type": "event_msg",
+                          "payload": {"type": "task_complete", "turn_id": turn, "error": error or {
+                              "message": "Selected model is at capacity", "codex_error_info": "server_overloaded"}}})
+        self.rollout.write_text("".join(json.dumps(row) + "\n" for row in self.rows))
+
+    def poll(self):
+        with patch.dict(os.environ, self.f.env("fixture-consumer", {"CODEX_HOME": str(self.codex_home)}), clear=True), \
+                patch.object(Path, "cwd", return_value=self.f.root), \
+                patch.dict(self.coord["now"].__globals__, now=lambda: self.clock):
+            store = self.coord["CoordStore"](self.f.root)
+            return store.wake_list()
+
+    def recovery(self):
+        return [d for d in json.loads((self.coord_root / "drops.json").read_text())["drops"]
+                if (d.get("for_work") or {}).get("action") in {"continue", "stalled"}]
+
+    def test_two_cooldowns_escalation_and_lead_continue_transport(self):
+        f = self.f
+        self.write_failure("turn-1", 14)
+        self.assertEqual(self.poll()["demands"], [])
+        self.clock += timedelta(seconds=1)
+        first = self.poll()["demands"][0]
+        self.assertEqual(first["work"]["auto_attempts"], 1)
+        self.assertEqual(first["drop"]["for_work_action"], "continue")
+        self.assertEqual(first["recipient"]["agent_id"], self.worker)
+        self.assertEqual(self.poll()["demands"][0]["drop"]["revision"], 1)
+        f.coord("worker", ["drop", "ack", first["drop"]["id"]])
+        self.codex_worker()
+        self.write_failure("turn-2", 44)
+        self.assertFalse(self.poll()["demands"])
+        self.clock += timedelta(seconds=1)
+        second = self.poll()["demands"][0]
+        self.assertEqual((second["work"]["auto_attempts"], second["drop"]["revision"]), (2, 2))
+        self.assertEqual(second["drop"]["id"], first["drop"]["id"])
+        self.write_failure("turn-3", 0)
+        stalled = self.poll()["demands"]
+        self.assertEqual(len(stalled), 1)
+        self.assertEqual(stalled[0]["work"]["event_id"], "stalled:" + f.item)
+        self.assertEqual(stalled[0]["work"]["principal"], f.principal("lead"))
+        self.assertEqual(self.poll()["demands"][0]["drop"]["revision"], 1)
+        resumed = f.coord("lead", ["work", "continue", f.item, "--note", "  Finish the verified checks.  "])["drop"]
+        self.assertEqual(resumed["for"], "worker:" + f.item)
+        self.assertEqual(resumed["for_work"]["auto_attempts"], 0)
+        self.assertIsNone(resumed["for_work"]["last_turn_id"])
+        self.assertEqual(resumed["revision"], 3)
+        # Manual reset retains the handled-turn history; the same abort cannot
+        # replace the Lead's instruction with another automatic continuation.
+        self.assertEqual(self.poll()["demands"][0]["work"]["auto_attempts"], 0)
+        instruction = resumed["for_work"]["wake_instruction"]
+        self.assertTrue(instruction.endswith(" Lead note: Finish the verified checks."))
+        self.assertEqual(next(d for d in self.recovery() if d["for_work"]["action"] == "stalled")["status"], "resolved")
+        request = f.coord("fixture-consumer", ["drop", "wake", resumed["id"]])
+        self.assertEqual(request["instruction"], instruction)
+        replay = f.coord("fixture-consumer", ["drop", "wake", resumed["id"]])
+        self.assertEqual(replay["instruction"], instruction)
+        receipt = f.coord("fixture-consumer", ["drop", "wake", resumed["id"], "--request", request["request"]["id"],
+                                                  "--dispatching", "isolated fixture transport ready"])
+        self.assertEqual(receipt["instruction"], instruction)
+        self.assertEqual(receipt["request"]["dispatch"]["instruction"], instruction)
+
+    def test_authority_status_and_instruction_validation(self):
+        f = self.f
+        refused = f.coord("other-worker", ["work", "continue", f.item], ok=False)
+        self.assertEqual(refused["reason"], "missing_authority")
+        for item in (f.other, "mn-ffffff"):
+            refused = f.coord("lead", ["work", "continue", item], ok=False)
+            self.assertEqual(refused["reason"], "invalid_work")
+        f.manna("lead", ["block", f.other, f.item])
+        self.assertEqual(f.coord("lead", ["work", "continue", f.other], ok=False)["reason"], "invalid_work")
+        for note in ("bad\x01", "bad\x7f", "bad\x85", "é" * 1000, " "):
+            self.assertFalse(f.coord("lead", ["work", "continue", f.item, "--note", note], ok=False)["success"])
+        f.lead("successor")
+        f.coord("successor", ["work", "continue", f.item])
+        f.coord("other-worker", ["role", "set", "overseer", "--territory", "."])
+        f.coord("other-worker", ["work", "continue", f.item])
+        # An environment flag cannot elevate an explicit builder identity.
+        self.assertEqual(f.coord("operator", ["work", "continue", f.item], extra={"MANNA_OPERATOR": "1"},
+                                 ok=False)["reason"], "missing_authority")
+        # Unit boundary: Manna's authenticated operator verdict, not a raw flag.
+        with patch.dict(os.environ, f.env("operator"), clear=True), patch.object(Path, "cwd", return_value=f.root):
+            store = self.coord["CoordStore"](f.root)
+            store._manna_identity = {**store._manna_identity, "operator": True}
+            self.assertTrue(store.work_continue(f.item)["success"])
+        f.manna("worker", ["done", f.item])
+        self.assertEqual(f.coord("lead", ["work", "continue", f.item], ok=False)["reason"], "invalid_work")
+        f.coord("lead", ["work", "sync"])
+        self.assertTrue(all(d["status"] == "resolved" for d in self.recovery()))
+
+    def test_tool_progress_resets_budget_and_settles_both_recovery_drops(self):
+        self.write_failure("turn-1", 15)
+        self.poll()
+        self.write_failure("turn-2", 45)
+        self.poll()
+        self.write_failure("turn-with-tools", 15, tool="function_call")
+        reset = self.poll()["demands"][0]
+        self.assertEqual(reset["work"]["auto_attempts"], 1)
+        self.write_failure("turn-4", 45)
+        self.poll()
+        self.write_failure("turn-5", 0)
+        self.poll()
+        f = self.f
+        # Hook progress is the claimant's real Coord path, without a model/app.
+        f.command("worker", [COORD, "pulse", "record", "--from-hook"], body={"hook_event_name": "PostToolUse", "tool_name": "exec"})
+        self.assertTrue(all(d["status"] == "resolved" for d in self.recovery()))
+        self.codex_worker()
+        self.write_failure("turn-6", 15)
+        self.assertEqual(self.poll()["demands"][0]["work"]["auto_attempts"], 1)
+
+    def test_old_pulse_cannot_settle_new_revision_or_foreign_claim(self):
+        f = self.f
+        self.write_failure("turn-1", 15)
+        self.poll()
+        self.write_failure("turn-2", 45)
+        self.poll()
+        self.write_failure("turn-3", 0)
+        self.poll()
+        resumed = f.coord("lead", ["work", "continue", f.item])["drop"]
+        with patch.dict(os.environ, f.env("worker"), clear=True), patch.object(Path, "cwd", return_value=f.root):
+            store = self.coord["CoordStore"](f.root)
+            with store.locked():
+                store._settle_recovery_progress(self.worker, self.clock.isoformat())
+        self.assertEqual(next(d for d in self.recovery() if d["id"] == resumed["id"])["status"], "open")
+        f.command("other-worker", [COORD, "pulse", "record", "--from-hook"],
+                  body={"hook_event_name": "PreToolUse", "tool_name": "exec"})
+        self.assertEqual(next(d for d in self.recovery() if d["id"] == resumed["id"])["status"], "open")
+        f.manna("worker", ["abandon", f.item])
+        wake = f.coord("fixture-consumer", ["drops", "--wake"])
+        self.assertFalse([d for d in wake["demands"] if d["drop"]["id"] == resumed["id"]])
+        self.assertTrue(next(d for d in wake["held"] if d["drop"]["id"] == resumed["id"])["stale"])
+
+    def test_explicit_continue_covers_existing_abort(self):
+        self.write_failure("already-interrupted", 15)
+        resumed = self.f.coord("lead", ["work", "continue", self.f.item, "--note", "Keep the Lead instruction"])["drop"]
+        demand = self.poll()["demands"][0]
+        self.assertEqual(demand["drop"]["revision"], resumed["revision"])
+        self.assertEqual(demand["work"]["auto_attempts"], 0)
+        self.assertEqual(demand["work"]["wake_instruction"], resumed["for_work"]["wake_instruction"])
+
+    def test_question_and_new_turn_boundaries_suppress_recovery(self):
+        f = self.f
+        question = f.coord("worker", ["work", "ask", f.item, "--operation", "pending", "--note", "Scope ruling?"])["drop"]
+        self.write_failure("turn-1", 60)
+        self.assertFalse([d for d in self.poll()["demands"] if d["drop"].get("for_work_action") == "continue"])
+        f.coord("lead", ["drop", "resolve", question["id"], "--reason", "Scope confirmed"])
+        for payload in ({"type": "turn_started"}, {"type": "message", "role": "user"}, {"type": "UserMessage"},
+                        {"type": "task_complete", "error": None}, {"type": "task_complete", "error": {"message": "other failure"}}):
+            self.rollout.write_text("".join(json.dumps(r) + "\n" for r in self.rows + [{"type": "event_msg", "payload": payload}]))
+            self.assertFalse(self.poll()["demands"], payload)
+        self.rollout.write_text("".join(json.dumps(r) + "\n" for r in self.rows) + '{"type":')
+        self.assertFalse(self.poll()["demands"])
+
+    def test_report_and_reap_settle_recovery(self):
+        f = self.f
+        self.write_failure("turn-1", 15)
+        self.poll()
+        report = f.base / "verified.md"
+        report.write_text("Verified isolated fixture.\n")
+        f.manna("worker", ["submit", f.item, "--report", str(report)])
+        f.coord("lead", ["work", "sync"])
+        self.assertTrue(all(d["status"] == "resolved" for d in self.recovery()))
+        f.manna("worker", ["done", f.item])
+        # Simulate a historical recovery ledger still open when reap runs.
+        path = self.coord_root / "drops.json"
+        ledger = json.loads(path.read_text())
+        for drop in ledger["drops"]:
+            if (drop.get("for_work") or {}).get("action") == "continue":
+                drop["status"] = "open"
+                stalled = {**drop, "id": "drp-fixture-stalled", "for_work": {
+                    **drop["for_work"], "action": "stalled", "event_id": "stalled:" + f.item}}
+        ledger["drops"].append(stalled)
+        path.write_text(json.dumps(ledger))
+        result = f.command("lead", [ROOT / "tools/agent-manna/agent-manna", "reap", f.item, "--json"])
+        self.assertGreaterEqual(len(json.loads(result.stdout)["reaped"][0]["settled"]), 2)
+        self.assertTrue(all(d["status"] == "resolved" for d in self.recovery()))
+
+
+class CapacityTailTests(unittest.TestCase):
+    def test_home_fallback_completed_at_and_tool_event_shapes(self):
+        coord = runpy.run_path(str(COORD))
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home, "CODEX_HOME": ""}):
+            path = Path(home) / ".codex/sessions/2026/12/21/rollout-fixture-thread.jsonl"
+            path.parent.mkdir(parents=True)
+            for tool in ("CommandExecution", "custom_tool_call", "function_call"):
+                rows = [{"payload": {"type": "turn_started"}}, {"payload": {"type": tool}},
+                        {"payload": {"type": "task_complete", "turn_id": "turn", "completed_at": 1800000000,
+                                     "error": {"message": "AT CAPACITY"}}}]
+                path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+                failure = coord["codex_capacity_failure"]("thread")
+                self.assertTrue(failure["tool_progress"])
+                self.assertEqual(failure["failed_at"], 1800000000)
+            self.assertIsNone(coord["codex_capacity_failure"]("other-thread"))
+            self.assertIsNone(coord["codex_capacity_failure"]("../thread"))
+
+    def test_complete_reverse_lines_and_instruction_fallback(self):
+        coord = runpy.run_path(str(COORD))
+        lines = [b"a" * 150000, b"b", b"c" * 200000, b"last"]
+        for suffix in (b"", b"\n"):
+            actual = [r for r in coord["reverse_jsonl"](io.BytesIO(b"\n".join(lines) + suffix)) if r]
+            self.assertEqual(actual, list(reversed(lines)))
+        for value in (None, "", " ", "x\x00", "x\r", "é" * 1025, 5):
+            self.assertEqual(coord["wake_instruction"]({"for_work": {"wake_instruction": value}}), coord["WAKE_INSTRUCTION"])
+        self.assertEqual(coord["wake_instruction"]({"for_work": {"wake_instruction": "valid\ttext\n"}}), "valid\ttext\n")
 
 
 if __name__ == "__main__":
