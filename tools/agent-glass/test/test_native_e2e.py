@@ -7,8 +7,10 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -23,9 +25,11 @@ import ai_router
 import design
 import glass
 import glass_core
+import glass_harness
 sys.path.insert(0, str(ROOT / "tools/agent-design/test"))
 import glass_web_app as canvas
 import design_audit as audit
+import design_native_bridge
 from design_native_bridge import NativeTarget, NativeBridgeError
 from test_mobile_audit import png
 
@@ -637,6 +641,66 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertEqual(seen[2], ("sol", "codex", "xhigh", True))
         self.assertEqual(seen[3], seen[2])
         self.assertEqual(self.statuses().count("error"), 1)
+
+    def test_blade_defaults_to_neon_high_auto(self):
+        self.events = [{"kind": "closed"}]
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
+        self.assertEqual(
+            self.blade()["model_controls"],
+            {"model": "neon", "harness": "auto", "effort": "high", "effort_explicit": False},
+        )
+
+    @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
+    def test_native_blade_self_test(self):
+        """The binary checks its own masthead, tabs, quick start and target line, windowless."""
+        binary = design_native_bridge.ensure_canvas_glass_binary()
+        done = subprocess.run([str(binary), "--self-test"], capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+        self.assertEqual(json.loads(done.stdout), {"ok": True})
+
+    def test_prompts_reuse_the_warm_streams_and_closing_the_hud_ends_them(self):
+        self.write("App.tsx", "export const App = () => <h1>Before</h1>;")
+        warmed, prompted, pools = set(), [], set()
+
+        def run(pool, model, effort, messages, schema, images=None, *, context_dirs=(), _warmup=False):
+            pools.add(pool)
+            key = (model, effort, tuple(context_dirs))
+            if _warmup:
+                warmed.add(key)
+                return {"ready": True}
+            prompted.append(key)
+            return self.plans.pop(0)
+
+        def after_warming(count, event):
+            def ready():
+                deadline = time.monotonic() + 5
+                while len(warmed) < count and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return event
+            return ready
+
+        self.plans = [
+            {"answer": "It is a heading.", "citations": [], "contradictions": [], "suggested_edit": None},
+            {"summary": "Changed", "edits": [{"file": "App.tsx", "search": "Before", "replace": "After"}]},
+        ]
+        self.events = [
+            after_warming(2, {"kind": "interact", "prompt": "What is this heading?"}),
+            {"kind": "interact", "prompt": "Change the heading to After"},
+            {"kind": "model_controls", "model": "carbon", "harness": "auto", "effort": None},
+            after_warming(4, {"kind": "closed"}),
+        ]
+        with (
+            patch.dict(os.environ, {"AGENT_DO_GLASS_NO_PREWARM": "", "AGENT_DO_GLASS_TEST_MODEL": ""}),
+            patch.object(glass_core, "select_harness", side_effect=lambda _h, m: glass_harness.MODELS[m].harness),
+            patch.object(glass_harness.WarmHarnessPool, "run", run),
+        ):
+            self.assertEqual(glass.main(["open", "--ios"]), 0)
+        ask, edit = ("neon", "high", ()), ("neon", "high", (self.root,))
+        self.assertEqual(prompted, [ask, edit], self.statuses())
+        self.assertEqual(warmed, {ask, edit, ("carbon", "high", ()), ("carbon", "high", (self.root,))})
+        self.assertEqual(len(pools), 1, "one pool serves the whole session")
+        self.assertTrue(pools.pop()._closed)
+        self.assertIn("After", (self.root / "App.tsx").read_text())
 
     def native_lifecycle_args(self, **overrides):
         args = glass.build_parser().parse_args(["open", "--ios", "--session", "alpha"])

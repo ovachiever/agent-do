@@ -697,6 +697,25 @@ class LiveEditSession:
             result.journal = TransactionJournal(self.history_path)
         return result
 
+    def edit_router(self, payload: dict[str, Any] | None = None) -> GlassModelRouter:
+        """Edits read the project; questions carry their evidence in the prompt."""
+        router = self.glass.model_router(payload)
+        router.context_dirs = tuple(dict.fromkeys([*router.context_dirs, self.cwd.resolve()]))
+        return router
+
+    def prewarm(self) -> None:
+        """Start the streams the next click will use. The router skips every route but agy."""
+        if os.environ.get(TEST_PATCHER_ENV):
+            return
+        self.glass.model_router().prewarm_async()
+        if not self.passive:
+            self.edit_router().prewarm_async()
+
+    def close(self) -> None:
+        """Stop the warm streams; every router of this session shares the pool Glass owns."""
+        if "glass" in self.__dict__:
+            self.glass.close()
+
 
 _GIT_TOPLEVEL_CACHE: dict[str, Path | None] = {}
 
@@ -1163,8 +1182,7 @@ def resolve_page_source_files(
 
 def _llm_patcher(session: LiveEditSession) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _patch(request: dict[str, Any]) -> dict[str, Any]:
-        router = session.glass.model_router(request.get("payload"))
-        router.context_dirs = tuple(dict.fromkeys([*router.context_dirs, session.cwd.resolve()]))
+        router = session.edit_router(request.get("payload"))
         result = router._call(request["messages"], request["schema"], request.get("images"), None)
         session.last_model_used = (router.last_backend or {}).get("model", router.model)
         return result
@@ -2688,6 +2706,7 @@ def _select_model(payload: dict[str, Any], session: LiveEditSession) -> dict[str
         options = session.glass.options
         options.model, options.harness, options.effort = session.model, session.harness, session.effort
         session.glass.router = router
+        session.prewarm()
     finally:
         _push_blade(session)
     return {"action": "model_controls", "ok": True, "model": router.model, "harness": router.harness, "effort": router.effort}
@@ -2976,56 +2995,60 @@ def run_native_canvas(args: argparse.Namespace) -> int:
         ),
     )
     _prepare_session_lifecycle(session, args)
-    with GlassHudProcess(target) as hud, sink.open("a", encoding="utf-8") as log:
-        session.native_hud = hud
-        _push_blade(session)
+    try:
+        session.prewarm()
+        with GlassHudProcess(target) as hud, sink.open("a", encoding="utf-8") as log:
+            session.native_hud = hud
+            _push_blade(session)
 
-        def refresh() -> dict[str, Any]:
-            current = inspect_native_hierarchy(
-                target, project_root=root, metro_url=metro
-            )
-            hud.send({"type": "elements", "items": current["elements"]})
-            return current
-
-        refresh()
-        try:
-            while True:
-                event = hud.receive()
-                if event is None:
-                    continue
-                log.write(
-                    json.dumps({"payload": event, "timestamp": time.time()}) + "\n"
+            def refresh() -> dict[str, Any]:
+                current = inspect_native_hierarchy(
+                    target, project_root=root, metro_url=metro
                 )
-                log.flush()
-                if as_json:
-                    print(json.dumps(event), flush=True)
-                if event.get("kind") in {"quit", "closed"}:
-                    return 0
-                if event.get("kind") == "request_elements":
-                    refresh()
-                elif event.get("kind") in CONTROL_KINDS | PROMPT_KINDS and (
-                    not passive or event["kind"] in PASSIVE_KINDS
-                ):
-                    try:
-                        if event["kind"] in CONTROL_KINDS:
-                            packet = event
-                        else:
-                            hud.send({"type": "status", "state": "editing"})
-                            packet = _native_packet(_route_prompt(event, session), refresh(), root)
-                        result = apply_live_canvas_event(packet, session)
-                        if result and result["ok"] and result["action"] != "model_controls":
-                            refresh()
-                    except (
-                        NativeBridgeError,
-                        LiveEditError,
-                        OSError,
-                        ValueError,
-                    ) as exc:
-                        hud.send(
-                            {"type": "status", "state": "error", "message": str(exc)}
-                        )
-        except KeyboardInterrupt:
-            return 0
+                hud.send({"type": "elements", "items": current["elements"]})
+                return current
+
+            refresh()
+            try:
+                while True:
+                    event = hud.receive()
+                    if event is None:
+                        continue
+                    log.write(
+                        json.dumps({"payload": event, "timestamp": time.time()}) + "\n"
+                    )
+                    log.flush()
+                    if as_json:
+                        print(json.dumps(event), flush=True)
+                    if event.get("kind") in {"quit", "closed"}:
+                        return 0
+                    if event.get("kind") == "request_elements":
+                        refresh()
+                    elif event.get("kind") in CONTROL_KINDS | PROMPT_KINDS and (
+                        not passive or event["kind"] in PASSIVE_KINDS
+                    ):
+                        try:
+                            if event["kind"] in CONTROL_KINDS:
+                                packet = event
+                            else:
+                                hud.send({"type": "status", "state": "editing"})
+                                packet = _native_packet(_route_prompt(event, session), refresh(), root)
+                            result = apply_live_canvas_event(packet, session)
+                            if result and result["ok"] and result["action"] != "model_controls":
+                                refresh()
+                        except (
+                            NativeBridgeError,
+                            LiveEditError,
+                            OSError,
+                            ValueError,
+                        ) as exc:
+                            hud.send(
+                                {"type": "status", "state": "error", "message": str(exc)}
+                            )
+            except KeyboardInterrupt:
+                return 0
+    finally:
+        session.close()
 
 
 def run_canvas(args: argparse.Namespace) -> int:
@@ -3098,196 +3121,201 @@ def run_canvas(args: argparse.Namespace) -> int:
     )
     _prepare_session_lifecycle(live_session, args)
 
-    client = BrowseDaemonClient(session)
-    client.ensure_started(headed=headed, cdp_port=cdp_port)
+    try:
+        if watch:
+            live_session.prewarm()
+        client = BrowseDaemonClient(session)
+        client.ensure_started(headed=headed, cdp_port=cdp_port)
 
-    bind_info = client.request(
-        {
-            "action": "expose",
-            "name": BINDING_NAME,
-            "mode": "binding",
-            "sinkPath": str(sink_path),
-        }
-    )
-    since_seq = int(bind_info.get("lastSeq") or 0)
-
-    client.request(
-        {
-            "action": "addinitscript",
-            "script": configured_script,
-            "evalNow": True,
-        }
-    )
-
-    current_url = ""
-    if cdp_port is not None:
-        try:
-            url_data = client.request({"action": "url"})
-            current_url = str(url_data.get("url") or "")
-        except DesignError:
-            current_url = ""
-
-    if not (cdp_port is not None and current_url.rstrip("/") == url.rstrip("/")):
-        nav_data = client.request(
-            {"action": "navigate", "url": url, "waitUntil": "load"},
-            timeout=60.0,
+        bind_info = client.request(
+            {
+                "action": "expose",
+                "name": BINDING_NAME,
+                "mode": "binding",
+                "sinkPath": str(sink_path),
+            }
         )
-        current_url = str(nav_data.get("url") or url)
+        since_seq = int(bind_info.get("lastSeq") or 0)
 
-    eval_resp = client.request(
-        {
-            "action": "evaluate",
-            "script": configured_script
-            + (";\nwindow.__AGENT_DO_CANVAS_WATCH_READY__ = true;" if watch else "")
-            + ";\nwindow.__AGENT_DO_CANVAS__ ? window.__AGENT_DO_CANVAS__.getState() : null;",
+        client.request(
+            {
+                "action": "addinitscript",
+                "script": configured_script,
+                "evalNow": True,
+            }
+        )
+
+        current_url = ""
+        if cdp_port is not None:
+            try:
+                url_data = client.request({"action": "url"})
+                current_url = str(url_data.get("url") or "")
+            except DesignError:
+                current_url = ""
+
+        if not (cdp_port is not None and current_url.rstrip("/") == url.rstrip("/")):
+            nav_data = client.request(
+                {"action": "navigate", "url": url, "waitUntil": "load"},
+                timeout=60.0,
+            )
+            current_url = str(nav_data.get("url") or url)
+
+        eval_resp = client.request(
+            {
+                "action": "evaluate",
+                "script": configured_script
+                + (";\nwindow.__AGENT_DO_CANVAS_WATCH_READY__ = true;" if watch else "")
+                + ";\nwindow.__AGENT_DO_CANVAS__ ? window.__AGENT_DO_CANVAS__.getState() : null;",
+            }
+        )
+        hud_state = eval_resp.get("result")
+        if not isinstance(hud_state, dict):
+            hud_state = {}
+
+        live_session.browser_eval = lambda script: client.request(
+            {"action": "evaluate", "script": script}, timeout=5.0
+        )
+        live_session.browser_reload = lambda: client.request({"action": "reload"})
+        # Always replace the HUD snapshot, including an empty reset on an attached page.
+        _push_blade(live_session)
+
+        receipt = {
+            "success": True,
+            "verb": "canvas",
+            "session": session,
+            "url": current_url or url,
+            "socket": str(client.socket_path),
+            "sink": str(sink_path),
+            "cdp": cdp_port,
+            "headed": headed,
+            "design": design_ctx["design_path"],
+            "tokens_loaded": len(design_ctx["tokens"]),
+            "primitives_loaded": len(design_ctx["primitives"]),
+            "proto_routes": design_ctx["proto_routes"],
+            "hud_mounted": bool(hud_state.get("mounted")),
+            "shadow_closed": bool(hud_state.get("shadowClosed")),
+            "live_edit": live_edit,
         }
-    )
-    hud_state = eval_resp.get("result")
-    if not isinstance(hud_state, dict):
-        hud_state = {}
 
-    live_session.browser_eval = lambda script: client.request(
-        {"action": "evaluate", "script": script}, timeout=5.0
-    )
-    live_session.browser_reload = lambda: client.request({"action": "reload"})
-    # Always replace the HUD snapshot, including an empty reset on an attached page.
-    _push_blade(live_session)
+        if not watch:
+            if as_json:
+                print(json.dumps(receipt, indent=2), flush=True)
+            else:
+                print(
+                    f"Canvas HUD active on {receipt['url']}\n"
+                    f"  session:    {session}\n"
+                    f"  socket:     {receipt['socket']}\n"
+                    f"  sink:       {receipt['sink']}\n"
+                    f"  tokens:     {receipt['tokens_loaded']} loaded"
+                    f" ({receipt['primitives_loaded']} primitives)\n"
+                    f"  prototypes: {', '.join(receipt['proto_routes']) or 'none'}",
+                    flush=True,
+                )
+            return 0
 
-    receipt = {
-        "success": True,
-        "verb": "canvas",
-        "session": session,
-        "url": current_url or url,
-        "socket": str(client.socket_path),
-        "sink": str(sink_path),
-        "cdp": cdp_port,
-        "headed": headed,
-        "design": design_ctx["design_path"],
-        "tokens_loaded": len(design_ctx["tokens"]),
-        "primitives_loaded": len(design_ctx["primitives"]),
-        "proto_routes": design_ctx["proto_routes"],
-        "hud_mounted": bool(hud_state.get("mounted")),
-        "shadow_closed": bool(hud_state.get("shadowClosed")),
-        "live_edit": live_edit,
-    }
-
-    if not watch:
-        if as_json:
-            print(json.dumps(receipt, indent=2), flush=True)
-        else:
+        if not as_json:
             print(
-                f"Canvas HUD active on {receipt['url']}\n"
-                f"  session:    {session}\n"
-                f"  socket:     {receipt['socket']}\n"
-                f"  sink:       {receipt['sink']}\n"
-                f"  tokens:     {receipt['tokens_loaded']} loaded"
-                f" ({receipt['primitives_loaded']} primitives)\n"
-                f"  prototypes: {', '.join(receipt['proto_routes']) or 'none'}",
+                f"Watching live canvas on {receipt['url']} "
+                f"(session={session}, sink={receipt['sink']}, "
+                f"live edits={'on' if live_edit else 'off (passive)'})...",
+                file=sys.stderr,
                 flush=True,
             )
-        return 0
 
-    if not as_json:
-        print(
-            f"Watching live canvas on {receipt['url']} "
-            f"(session={session}, sink={receipt['sink']}, "
-            f"live edits={'on' if live_edit else 'off (passive)'})...",
-            file=sys.stderr,
-            flush=True,
-        )
+        if watch:
+            test_patcher = os.environ.get(TEST_PATCHER_ENV)
 
-    if watch:
-        test_patcher = os.environ.get(TEST_PATCHER_ENV)
+            def _browser_screenshot() -> dict[str, Any] | None:
+                hide_js = (
+                    "(() => { const h = document.querySelector("
+                    + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
+                    + "); if (!h) return false; h.style.setProperty('visibility', 'hidden', 'important'); return true; })()"
+                )
+                show_js = (
+                    "(() => { const h = document.querySelector("
+                    + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
+                    + "); if (h) h.style.removeProperty('visibility'); return true; })()"
+                )
+                hid = False
+                try:
+                    resp = client.request({"action": "evaluate", "script": hide_js}, timeout=3.0)
+                    hid = bool((resp or {}).get("result"))
+                    shot = client.request({"action": "screenshot"}, timeout=10.0)
+                    b64 = str((shot or {}).get("base64") or "").strip()
+                    return {"mime_type": "image/png", "base64": b64} if b64 else None
+                finally:
+                    if hid:
+                        try:
+                            client.request({"action": "evaluate", "script": show_js}, timeout=3.0)
+                        except Exception:  # noqa: BLE001
+                            pass
 
-        def _browser_screenshot() -> dict[str, Any] | None:
-            hide_js = (
-                "(() => { const h = document.querySelector("
-                + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
-                + "); if (!h) return false; h.style.setProperty('visibility', 'hidden', 'important'); return true; })()"
+            def _emit_line(line: str, is_error: bool) -> None:
+                stream = sys.stderr if (as_json or is_error) else sys.stdout
+                print(line, file=stream, flush=True)
+
+            live_session.patcher = _env_test_patcher(test_patcher) if test_patcher else None
+            live_session.browser_screenshot = _browser_screenshot
+            live_session.emit = _emit_line
+            can_undo_init = any(c.enabled for c in live_session.changes)
+            _push_hud(
+                live_session,
+                "setLiveStatus",
+                {"state": "idle", "message": "Ready", "canUndo": can_undo_init},
             )
-            show_js = (
-                "(() => { const h = document.querySelector("
-                + json.dumps(globals().get("HOST_TAG", "agent-do-canvas"))
-                + "); if (h) h.style.removeProperty('visibility'); return true; })()"
-            )
-            hid = False
-            try:
-                resp = client.request({"action": "evaluate", "script": hide_js}, timeout=3.0)
-                hid = bool((resp or {}).get("result"))
-                shot = client.request({"action": "screenshot"}, timeout=10.0)
-                b64 = str((shot or {}).get("base64") or "").strip()
-                return {"mime_type": "image/png", "base64": b64} if b64 else None
-            finally:
-                if hid:
-                    try:
-                        client.request({"action": "evaluate", "script": show_js}, timeout=3.0)
-                    except Exception:  # noqa: BLE001
-                        pass
 
-        def _emit_line(line: str, is_error: bool) -> None:
-            stream = sys.stderr if (as_json or is_error) else sys.stdout
-            print(line, file=stream, flush=True)
+        stop_requested = False
 
-        live_session.patcher = _env_test_patcher(test_patcher) if test_patcher else None
-        live_session.browser_screenshot = _browser_screenshot
-        live_session.emit = _emit_line
-        can_undo_init = any(c.enabled for c in live_session.changes)
-        _push_hud(
-            live_session,
-            "setLiveStatus",
-            {"state": "idle", "message": "Ready", "canUndo": can_undo_init},
-        )
+        def _handle_stop(_signum: int, _frame: Any) -> None:
+            nonlocal stop_requested
+            stop_requested = True
 
-    stop_requested = False
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, _handle_stop)
+        signal.signal(signal.SIGTERM, _handle_stop)
+        try:
+            while not stop_requested:
+                drained = client.request(
+                    {
+                        "action": "expose",
+                        "name": BINDING_NAME,
+                        "mode": "drain",
+                        "sinceSeq": since_seq,
+                        "clear": True,
+                    },
+                    timeout=5.0,
+                )
+                events = drained.get("events") or []
+                batch: list[dict[str, Any]] = []
+                locked = False
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    seq = int(event.get("seq") or 0)
+                    if seq > since_seq:
+                        since_seq = seq
+                    if as_json:
+                        print(json.dumps(event, separators=(",", ":")), flush=True)
+                    else:
+                        print(format_human_event(event), flush=True)
+                    batch.append(event)
+                    if _is_lock_event(event):
+                        locked = True
+                        break
+                if live_session is not None and batch:
+                    if passive:
+                        batch = [e for e in batch if (e.get("payload") or e).get("kind") in PASSIVE_KINDS]
+                    apply_live_canvas_batch(batch, live_session)
+                if locked:
+                    return 0
+                time.sleep(0.05)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
-    def _handle_stop(_signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _handle_stop)
-    signal.signal(signal.SIGTERM, _handle_stop)
-    try:
-        while not stop_requested:
-            drained = client.request(
-                {
-                    "action": "expose",
-                    "name": BINDING_NAME,
-                    "mode": "drain",
-                    "sinceSeq": since_seq,
-                    "clear": True,
-                },
-                timeout=5.0,
-            )
-            events = drained.get("events") or []
-            batch: list[dict[str, Any]] = []
-            locked = False
-            for event in events:
-                if not isinstance(event, dict):
-                    continue
-                seq = int(event.get("seq") or 0)
-                if seq > since_seq:
-                    since_seq = seq
-                if as_json:
-                    print(json.dumps(event, separators=(",", ":")), flush=True)
-                else:
-                    print(format_human_event(event), flush=True)
-                batch.append(event)
-                if _is_lock_event(event):
-                    locked = True
-                    break
-            if live_session is not None and batch:
-                if passive:
-                    batch = [e for e in batch if (e.get("payload") or e).get("kind") in PASSIVE_KINDS]
-                apply_live_canvas_batch(batch, live_session)
-            if locked:
-                return 0
-            time.sleep(0.05)
-    except KeyboardInterrupt:
         return 0
     finally:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-
-    return 0
+        live_session.close()

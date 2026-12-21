@@ -1215,7 +1215,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_web_launch_resume_fresh_reset_and_named_sidecar(self):
         from types import SimpleNamespace
-        with patch.object(Path, "cwd", return_value=self.project.root), patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": "", "AGENT_DO_CANVAS_SINK": str(self.project.root / "events.jsonl")}):
+        with patch.object(Path, "cwd", return_value=self.project.root), patch.dict(os.environ, {"AGENT_DO_CANVAS_HISTORY": "", "AGENT_DO_CANVAS_SINK": str(self.project.root / "events.jsonl"), "AGENT_DO_GLASS_NO_PREWARM": "1"}):
             args = SimpleNamespace(url="https://lifecycle.test", design=self.project.root / "DESIGN.md", watch=True,
                                    passive=False, session="alpha", fresh=False, reset=False, json=True)
             target = glass_core.classify_target(args.url, session="alpha")
