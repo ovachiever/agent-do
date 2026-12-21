@@ -452,11 +452,13 @@ let deepNavy = NSColor(srgbRed: 0x09 / 255, green: 0x17 / 255, blue: 0x2A / 255,
 let sapphire = NSColor(srgbRed: 0x10 / 255, green: 0x2A / 255, blue: 0x4C / 255, alpha: 1)
 let iceHairline = NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.18)
 let receiptGreen = NSColor(srgbRed: 134 / 255, green: 239 / 255, blue: 172 / 255, alpha: 1)
-let panelScrim = NSColor(srgbRed: 8 / 255, green: 17 / 255, blue: 31 / 255, alpha: 0.89)
-let promptFill = NSColor(srgbRed: 15 / 255, green: 34 / 255, blue: 61 / 255, alpha: 0.90)
-let receiptFill = NSColor(srgbRed: 10 / 255, green: 41 / 255, blue: 34 / 255, alpha: 0.90)
+let panelScrim = NSColor(srgbRed: 8 / 255, green: 19 / 255, blue: 36 / 255, alpha: 0.50)
+let answerFill = NSColor(srgbRed: 9 / 255, green: 22 / 255, blue: 40 / 255, alpha: 0.78)
+let footerFill = NSColor(srgbRed: 8 / 255, green: 20 / 255, blue: 38 / 255, alpha: 0.76)
+let promptFill = NSColor(srgbRed: 15 / 255, green: 34 / 255, blue: 61 / 255, alpha: 0.82)
+let receiptFill = NSColor(srgbRed: 8 / 255, green: 34 / 255, blue: 28 / 255, alpha: 0.82)
 let receiptBorder = NSColor(srgbRed: 52 / 255, green: 211 / 255, blue: 153 / 255, alpha: 0.36)
-let checkpointFill = NSColor(srgbRed: 36 / 255, green: 27 / 255, blue: 11 / 255, alpha: 0.90)
+let checkpointFill = NSColor(srgbRed: 36 / 255, green: 27 / 255, blue: 11 / 255, alpha: 0.82)
 let checkpointBorder = NSColor(srgbRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 0.35)
 let selectionFill = NSColor(srgbRed: 12 / 255, green: 37 / 255, blue: 66 / 255, alpha: 0.90)
 let composerFill = NSColor(srgbRed: 6 / 255, green: 13 / 255, blue: 24 / 255, alpha: 0.88)
@@ -619,6 +621,13 @@ struct TurnProgress {
   let name: String
   let hp: Double
   let thought: String
+  let sceneFamily: String
+  let sceneCompletion: String
+  let backdropAsset: String
+  let actorAsset: String
+  let moteAsset: String
+  let propAsset: String
+  let gaugeMode: String
   let steps: [[String: String]]
   let received = ProcessInfo.processInfo.systemUptime
 
@@ -641,16 +650,25 @@ struct TurnProgress {
     self.thought = String(
       thought.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(240))
     self.steps = steps
+    sceneFamily = d["scene_family"] as? String ?? "battle"
+    sceneCompletion = d["scene_completion"] as? String ?? "VICTORY!"
+    backdropAsset = d["backdrop_asset"] as? String ?? "arena-bg"
+    actorAsset = d["actor_asset"] as? String ?? "prism-hero"
+    moteAsset = d["mote_asset"] as? String ?? "prism-slash"
+    propAsset =
+      d["prop_asset"] as? String
+      ?? ["hydra", "wyrm", "lich", "specter"].first {
+        name.lowercased().contains($0)
+      }.map { "boss-" + $0 } ?? "boss-golem"
+    gaugeMode = d["gauge_mode"] as? String ?? "drain"
   }
   static var optimistic: TurnProgress {
     TurnProgress([
       "active": true, "elapsed_ms": 0.0, "boss_mode": false,
       "boss_name": "Layout Golem", "boss_hp": 1.0, "thought": "",
       "steps": [
-        ["id": "locate", "label": "Locking target and layout", "state": "active"],
-        ["id": "think", "label": "Preparing response", "state": "pending"],
-        ["id": "verify", "label": "Verifying changes", "state": "pending"],
-        ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+        ["id": "locate", "label": "Reading selection and context", "state": "active"],
+        ["id": "think", "label": "Analyzing request", "state": "pending"],
       ],
     ])!
   }
@@ -663,23 +681,26 @@ struct TurnProgress {
 final class BossBattleView: NSView {
   static let spriteKeys = [
     "arena-bg", "prism-hero", "prism-slash", "boss-hydra", "boss-wyrm",
-    "boss-golem", "boss-lich", "boss-specter",
+    "boss-golem", "boss-lich", "boss-specter", "archive-bg", "atelier-bg",
+    "scene-explain", "scene-synthesize", "scene-audit", "scene-lineage",
+    "scene-restyle", "scene-structure", "scene-model-data", "scene-draft",
+    "mote-spark", "prop-discovery", "prop-craft",
   ]
+  static let directory =
+    ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"].map {
+      URL(fileURLWithPath: $0)
+    }
+    ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("assets/sprites")
   static let sprites: [String: CGImage] = {
-    let directory =
-      ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"].map {
-        URL(fileURLWithPath: $0)
-      }
-      ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-      .appendingPathComponent("assets/sprites")
     return Dictionary(
       uniqueKeysWithValues: spriteKeys.compactMap { key in
         guard
           let source = CGImageSourceCreateWithURL(
             directory.appendingPathComponent(key + ".png") as CFURL, nil),
           let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
-          image.width == (key == "arena-bg" ? 560 : 256),
-          image.height == (key == "arena-bg" ? 112 : 64)
+          image.width == (key.hasSuffix("-bg") ? 560 : 256),
+          image.height == (key.hasSuffix("-bg") ? 112 : 64)
         else { return nil }
         return (key, image)
       })
@@ -692,6 +713,12 @@ final class BossBattleView: NSView {
   }
   let name = NSTextField(labelWithString: "")
   private(set) var bossKey = "boss-golem"
+  private(set) var backdropKey = "arena-bg"
+  private(set) var actorKey = "prism-hero"
+  private(set) var moteKey = "prism-slash"
+  private(set) var filling = false
+  private(set) var propAlpha: CGFloat = 1
+  private(set) var recoil: CGFloat = 0
   private(set) var health = 1.0
   private(set) var heroFrame = 0
   private(set) var foeFrame = 0
@@ -721,33 +748,38 @@ final class BossBattleView: NSView {
     victory = false
   }
   func update(_ progress: TurnProgress) {
-    let key =
-      ["hydra", "wyrm", "lich", "specter"].first {
-        progress.name.lowercased().contains($0)
-      }.map { "boss-" + $0 } ?? "boss-golem"
-    if key == bossKey && progress.hp < health {
+    let key = progress.propAsset
+    let sameScene = key == bossKey && filling == (progress.gaugeMode == "fill")
+    filling = progress.gaugeMode == "fill"
+    if !filling && sameScene && progress.hp < health {
       recoilUntil = ProcessInfo.processInfo.systemUptime + 0.36
-    } else if key != bossKey {
+    } else if filling || !sameScene {
       recoilUntil = 0
     }
     bossKey = key
-    health = progress.hp
+    backdropKey = progress.backdropAsset
+    actorKey = progress.actorAsset
+    moteKey = progress.moteAsset
     victory =
-      progress.hp == 0
+      (filling ? progress.hp >= 1 : progress.hp <= 0)
       || (!progress.steps.isEmpty && progress.steps.allSatisfy { $0["state"] == "done" })
-    name.stringValue = progress.name.uppercased()
+    health = victory ? (filling ? 1 : 0) : progress.hp
+    propAlpha = victory && !filling ? 0.28 : 1
+    name.stringValue = victory ? progress.sceneCompletion : progress.name.uppercased()
     setAccessibilityLabel(
-      "Prism Hero vs. " + progress.name + (victory ? ". Complete." : ". Working on your request."))
+      progress.sceneFamily + ": " + progress.name
+        + (victory ? ". " + progress.sceneCompletion : ". Working on your request."))
     tick()
   }
   func tick(
     now: Double = ProcessInfo.processInfo.systemUptime,
     reducedMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
   ) {
-    let phase = reducedMotion ? 0 : Int(now / 0.12) % 4
-    heroFrame = victory ? 3 : [0, 0, 1, 2][phase]
-    foeFrame = victory || (!reducedMotion && now < recoilUntil) ? 3 : [0, 1, 0, 2][phase]
-    slashFrame = phase
+    let phase = reducedMotion ? 0 : Int(now / 0.12)
+    heroFrame = victory ? 3 : [0, 0, 1, 2][phase % 4]
+    recoil = !filling && !victory && !reducedMotion && now < recoilUntil ? 3 : 0
+    foeFrame = victory || recoil > 0 ? 3 : (filling ? phase % 3 : [0, 1, 0, 2][phase % 4])
+    slashFrame = phase % 4
     travel = reducedMotion ? 0.5 : now.truncatingRemainder(dividingBy: 1.2) / 1.2
     needsDisplay = true
   }
@@ -764,7 +796,7 @@ final class BossBattleView: NSView {
       context.draw(frames[frame], in: rect)
       context.restoreGState()
     }
-    if let bg = Self.sprites["arena-bg"] {
+    if let bg = Self.sprites[backdropKey] {
       let scale = max(bounds.width / 560, bounds.height / 112)
       context.draw(
         bg,
@@ -772,15 +804,15 @@ final class BossBattleView: NSView {
           x: (bounds.width - 560 * scale) / 2,
           y: (bounds.height - 112 * scale) / 2, width: 560 * scale, height: 112 * scale))
     }
-    sprite("prism-hero", frame: heroFrame, rect: CGRect(x: 8, y: 4, width: 48, height: 48))
+    sprite(actorKey, frame: heroFrame, rect: CGRect(x: 8, y: 4, width: 48, height: 48))
     if !victory {
       sprite(
-        "prism-slash", frame: slashFrame,
+        moteKey, frame: slashFrame,
         rect: CGRect(x: 48 + max(0, bounds.width - 138) * travel, y: 10, width: 34, height: 34))
     }
     sprite(
       bossKey, frame: foeFrame,
-      rect: CGRect(x: bounds.width - 58, y: 3, width: 50, height: 50), alpha: victory ? 0.28 : 1)
+      rect: CGRect(x: bounds.width - 58 + recoil, y: 3, width: 50, height: 50), alpha: propAlpha)
     let width = max(0, bounds.width - 16)
     let cyan = NSColor(calibratedRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
     for index in 0..<20 {
@@ -909,7 +941,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     glass.layer?.masksToBounds = true
     glass.appearance = NSAppearance(named: .darkAqua)
 
-    // Material alone follows the host window. This scrim holds contrast over white.
+    // Airy outer glass transmits light; text receives its own dark translucent platter.
     let scrim = NSView()
     scrim.identifier = NSUserInterfaceItemIdentifier("glass-scrim")
     scrim.wantsLayer = true
@@ -1024,9 +1056,23 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     masthead.addSubview(lockup)
     let nav = row([tabs, spacer(), pointer, newChat, checkpointButton])
 
-    let column = NSStackView(views: [
-      nav, scroll, originalRow, chipRow, composerRow, status,
-    ])
+    footer.orientation = .vertical
+    footer.alignment = .leading
+    footer.spacing = 8
+    footer.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+    footer.wantsLayer = true
+    footer.layer?.backgroundColor = footerFill.cgColor
+    footer.layer?.cornerRadius = 8
+    footer.layer?.borderColor = iceHairline.cgColor
+    footer.layer?.borderWidth = 1
+    for view in [originalRow, chipRow, composerRow, status] as [NSView] {
+      footer.addArrangedSubview(view)
+      view.widthAnchor.constraint(equalTo: footer.widthAnchor, constant: -16).isActive = true
+    }
+    nav.wantsLayer = true
+    nav.layer?.backgroundColor = footerFill.cgColor
+    nav.layer?.cornerRadius = 8
+    let column = NSStackView(views: [nav, scroll, footer])
     column.orientation = .vertical
     column.alignment = .leading
     column.spacing = 8
@@ -1090,7 +1136,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       block.wantsLayer = true
       block.layer?.cornerRadius = 8
       let fill =
-        tint == receiptGreen ? receiptFill : tint == checkpointGold ? checkpointFill : promptFill
+        tint == answerFill
+        ? answerFill
+        : tint == receiptGreen ? receiptFill : tint == checkpointGold ? checkpointFill : promptFill
       let border =
         tint == receiptGreen
         ? receiptBorder
@@ -1167,23 +1215,23 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
             self?.focusComposer()
           }
         ]
-        if turn["suggested_edit"] is String, !state.passive {
-          actions.append(
-            ActionButton("Apply Edit →", color: selectionCyan) { [weak self] in
-              guard let self else { return }
-              self.beginProgress()
-              emit(BladeEvent.applyThread(id, controls: self.controls))
-            }.enabled(editable))
-        }
         actions.append(
           ActionButton("×") { emit(BladeEvent.deleteThread(id)) }.labeled("Dismiss thread"))
         answer.append(row(actions))
       }
-      add(answer)
+      add(answer, tint: answerFill)
     }
     if let pendingPrompt {
       add([text(pendingPrompt)], tint: .white)
-      if let pendingError { add([text(pendingError, size: 11, color: .systemRed)]) }
+      if let pendingError {
+        add(
+          [
+            text(
+              pendingError, size: 11,
+              color: NSColor(srgbRed: 253 / 255, green: 164 / 255, blue: 175 / 255, alpha: 1))
+          ],
+          tint: answerFill)
+      }
     } else if state.chat.isEmpty && progress == nil {
       renderQuickStart()
     }
@@ -1308,7 +1356,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       }
     }
     if state.timeline.isEmpty {
-      add([text("Edits and checkpoints appear here.", color: mutedText)])
+      add([text("Edits and checkpoints appear here.", color: mutedText)], tint: answerFill)
     }
     let available = state.original["available"] as? Bool == true
     let current = state.original["is_current"] as? Bool == true
@@ -1847,6 +1895,12 @@ func selfTest() throws {
   try check(
     scrim.identifier?.rawValue == "glass-scrim" && scrim.frame == surface.bounds
       && surface.subviews.last === hud.handle, "full-frame scrim behind page and handle")
+  try check(
+    panelScrim.alphaComponent == 0.5 && footerFill.alphaComponent == 0.76,
+    "outer glass transmits light and footer retains a dark core")
+  try check(
+    hud.status.superview === hud.footer && hud.chipRow.superview === hud.footer
+      && hud.composerRow.superview === hud.footer, "footer dock owns all footer text")
   // WCAG 2.1 relative luminance, after source-over compositing actual view fills.
   // White is the brightest possible backing, independent of the system material.
   func over(_ foreground: NSColor, _ background: NSColor) -> NSColor {
@@ -1952,7 +2006,7 @@ func selfTest() throws {
   try measure(
     "panel_primary",
     all(NSTextField.self, in: hud.stream).first {
-      $0.textColor == .white && $0.superview?.layer?.backgroundColor == nil
+      $0.textColor == .white && $0.superview?.layer?.backgroundColor == answerFill.cgColor
     }!, minimum: 7)
   try measure("prompt", all(NSTextField.self, in: hud.stream).first!, minimum: 7)
   try measure(
@@ -1960,6 +2014,7 @@ func selfTest() throws {
     all(NSTextField.self, in: hud.stream).first {
       $0.textColor == receiptGreen
     }!, minimum: 9)
+  try check(!visible(["Apply Edit →"]), "Q&A never suggests an edit button")
   try check(!visible(["Edit live"]), "a conversation replaces the quick start")
   try check(
     ModelControls.efforts.first?.0 == "auto"
@@ -1968,22 +2023,38 @@ func selfTest() throws {
   hud.beginProgress()
   draw()
   try check(
-    visible(["Locking target and layout", "Preparing response", "Verifying changes"])
+    visible(["Reading selection and context", "Analyzing request"])
+      && !visible(["Verifying changes"]) && !visible(["Saving checkpoint"])
       && !all(NSProgressIndicator.self, in: surface).isEmpty
       && all(BossBattleView.self, in: surface).isEmpty, "normal checklist, no boss")
+  try measure(
+    "progress_primary",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.stringValue == "Reading selection and context"
+    }!, minimum: 7)
+  try measure(
+    "progress_muted",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.stringValue == "Analyzing request"
+    }!, minimum: 4.5)
   try check(TurnProgress.optimistic.thought.isEmpty, "optimistic thought is empty")
   try check(
-    all(NSTextField.self, in: surface).filter { $0.stringValue == "Locking target and layout" }
+    all(NSTextField.self, in: surface).filter { $0.stringValue == "Reading selection and context" }
       .count == 1,
     "active checklist label appears once")
   try check(
     (hud.progressTime.superview as? NSStackView)?.arrangedSubviews.last === hud.progressTime
       && hud.progressTime.superview?.subviews.contains(where: {
-        ($0 as? NSTextField)?.stringValue == "Locking target and layout"
+        ($0 as? NSTextField)?.stringValue == "Reading selection and context"
       }) == true, "timer belongs to active row")
   try check(
-    BossBattleView.sprites.count == 8 && BossBattleView.frames["prism-hero"]?.count == 4,
-    "all eight sprite assets decode and frame strips crop")
+    BossBattleView.sprites.count == 21 && BossBattleView.frames["prism-hero"]?.count == 4,
+    "all 21 sprite assets decode and frame strips crop")
+  for key in BossBattleView.spriteKeys {
+    try check(
+      BossBattleView.frames[key]?.count == (key.hasSuffix("-bg") ? 1 : 4),
+      "decoded frames: " + key)
+  }
   let bossCommand: [String: Any] = [
     "type": "progress", "active": true, "elapsed_ms": 12000.0,
     "boss_mode": true, "boss_name": "Line-Wrap Hydra", "boss_hp": 0.4,
@@ -2020,6 +2091,57 @@ func selfTest() throws {
     command["boss_name"] = name
     hud.bossBattle.update(TurnProgress(command)!)
     try check(hud.bossBattle.bossKey == key, "boss sprite mapping: " + name)
+  }
+  let manifestURL = BossBattleView.directory.appendingPathComponent("sprites.json")
+  let manifest =
+    try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+  let scenes = manifest["processes"] as! [String: [String: String]]
+  try check(scenes.count == 13, "all 13 canonical scenes")
+  for (process, scene) in scenes {
+    var command = bossCommand
+    for (wire, field) in [
+      ("scene_family", "family"), ("scene_completion", "completion"),
+      ("backdrop_asset", "backdrop"), ("actor_asset", "actor"),
+      ("mote_asset", "mote"), ("prop_asset", "prop"), ("gauge_mode", "gauge_mode"),
+    ] {
+      command[wire] = scene[field]!
+    }
+    let filling = scene["gauge_mode"] == "fill"
+    command["boss_hp"] = filling ? 0.0 : 1.0
+    hud.bossBattle.update(TurnProgress(command)!)
+    try check(
+      !hud.bossBattle.victory && hud.bossBattle.filling == filling,
+      "scene begins unfinished: " + process)
+    try check(
+      hud.bossBattle.backdropKey == scene["backdrop"]
+        && hud.bossBattle.actorKey == scene["actor"] && hud.bossBattle.moteKey == scene["mote"]
+        && hud.bossBattle.bossKey == scene["prop"], "scene assets: " + process)
+    command["boss_hp"] = 0.5
+    hud.bossBattle.update(TurnProgress(command)!)
+    if filling {
+      for (phase, frame) in [(0, 0), (1, 1), (2, 2), (3, 0)] {
+        hud.bossBattle.tick(now: Double(phase) * 0.12 + 0.01, reducedMotion: false)
+        try check(
+          hud.bossBattle.foeFrame == frame && hud.bossBattle.recoil == 0
+            && hud.bossBattle.propAlpha == 1, "bright fill loop without recoil: " + process)
+      }
+      hud.bossBattle.tick(reducedMotion: true)
+      try check(
+        hud.bossBattle.foeFrame == 0 && hud.bossBattle.travel == 0.5,
+        "fill reduced motion: " + process)
+    }
+    for completeBySteps in [false, true] {
+      command["boss_hp"] = completeBySteps ? 0.5 : (filling ? 1.0 : 0.0)
+      command["steps"] =
+        completeBySteps
+        ? [["id": "done", "label": "Complete", "state": "done"]] : bossCommand["steps"]
+      hud.bossBattle.update(TurnProgress(command)!)
+      try check(
+        hud.bossBattle.victory && hud.bossBattle.foeFrame == 3
+          && hud.bossBattle.health == (filling ? 1 : 0)
+          && hud.bossBattle.propAlpha == (filling ? 1 : 0.28)
+          && hud.bossBattle.name.stringValue == scene["completion"], "completion: " + process)
+    }
   }
   hud.bossBattle.update(TurnProgress(bossCommand)!)
   for (phase, hero, foe) in [(0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 2, 2)] {

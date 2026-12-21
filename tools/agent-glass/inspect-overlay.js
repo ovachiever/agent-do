@@ -2988,12 +2988,12 @@
     ".hover-tag .tok { color: #fcd34d; }",
     ".proto-bar { position: fixed; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; pointer-events: auto; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; }",
     ".sep { width: 1px; height: 15px; background: rgba(148, 163, 184, 0.22); margin: 0 2px; }",
-    ".blade { position: fixed; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; pointer-events: auto; background: rgba(8, 17, 31, 0.93); -webkit-backdrop-filter: blur(24px) saturate(1.25); backdrop-filter: blur(24px) saturate(1.25); border-left: 1px solid rgba(125, 211, 252, 0.22); font-size: 13px; line-height: 1.45; }",
+    ".blade { position: fixed; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; pointer-events: auto; background: rgba(8, 19, 36, 0.62); -webkit-backdrop-filter: blur(28px) saturate(1.45); backdrop-filter: blur(28px) saturate(1.45); border-left: 1px solid rgba(125, 211, 252, 0.22); font-size: 13px; line-height: 1.45; }",
     ".masthead { flex: none; display: flex; align-items: center; gap: 7px; height: 46px; margin: 0 -12px; padding: 0 8px 0 12px; background: linear-gradient(180deg, #09172a, #102a4c); border-top: 1px solid rgba(56, 189, 248, 0.45); border-bottom: 1px solid rgba(125, 211, 252, 0.18); }",
     ".mark { flex: none; width: 17px; height: 17px; fill: #38bdf8; }",
     ".brand { white-space: nowrap; font-size: 11.5px; font-weight: 500; color: #94a3b8; } .brand b { font-size: 13px; font-weight: 700; color: #38bdf8; }",
     ".masthead .pill { border-radius: 999px; color: #e0f2fe; background: rgba(56, 189, 248, 0.14); border-color: rgba(125, 211, 252, 0.32); }",
-    ".nav { flex: none; height: 36px; }",
+    ".nav { flex: none; height: 36px; background: rgba(8, 20, 38, 0.78); border-radius: 8px; }",
     ".handle { position: fixed; top: 50%; right: 0; transform: translateY(-50%); height: 72px; padding: 0; pointer-events: auto; border-radius: 10px 0 0 10px; border-right: 0; background: rgba(8, 17, 31, 0.95); }",
     ".row { display: flex; align-items: center; gap: 6px; }",
     ".grow { flex: 1; min-width: 0; }",
@@ -3011,7 +3011,7 @@
     ".menu .nested { display: flex; flex-direction: column; padding-left: 14px; } .menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid rgba(148, 163, 184, 0.2); }",
     ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
     ".stream > * { flex: none; overflow-wrap: anywhere; } .stream p { margin: 0; white-space: pre-wrap; }",
-    ".progress-card { align-self: stretch; padding: 10px; border: 1px solid #407ac177; border-radius: 10px; background: #102b4ed9; backdrop-filter: blur(18px); color: #dceeff; }",
+    ".progress-card { align-self: stretch; padding: 10px; border: 1px solid #407ac177; border-radius: 10px; background: rgba(16, 43, 78, 0.82); backdrop-filter: blur(18px); color: #dceeff; }",
     ".progress-time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
     ".progress-steps { list-style: none; margin: 8px 0; padding: 0; } .progress-steps li { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: #a9c3de; } .progress-steps li[data-state=active] { color: #e3f6ff; }",
     ".progress-dot { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; line-height: 10px; } .progress-dot.spinning { border: 1px solid #70dfff55; border-top-color: #70dfff; border-radius: 50%; animation: glass-spin 0.9s linear infinite; }",
@@ -3021,10 +3021,10 @@
     ".boss-hp { position: absolute; left: 8px; right: 8px; bottom: 3px; height: 3px; background: #38bdf82e; } .boss-hp-fill { height: 100%; background: #38bdf8; box-shadow: 0 0 4px #38bdf8; } .boss-hp::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(to right, transparent 0, transparent calc(5% - 2px), #091c36 calc(5% - 2px), #091c36 5%); }",
     "@keyframes glass-spin { to { transform: rotate(360deg); } }",
     "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning { animation: none; } }",
-    ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(15, 34, 61, 0.90); border: 1px solid rgba(125, 211, 252, 0.20); }",
-    ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }",
-    ".receipt { background: rgba(10, 41, 34, 0.92); border: 1px solid rgba(52, 211, 153, 0.36); } .receipt .summary { color: #86efac; }",
-    ".checkpoint { background: rgba(36, 27, 11, 0.92); border: 1px solid rgba(251, 191, 36, 0.35); } .checkpoint .summary { color: #fcd34d; }",
+    ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(15, 34, 61, 0.82); border: 1px solid rgba(125, 211, 252, 0.20); }",
+    ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; background: rgba(9, 22, 40, 0.80); border: 1px solid rgba(125, 211, 252, 0.18); border-radius: 8px; padding: 8px 10px; }",
+    ".receipt { background: rgba(8, 34, 28, 0.82); border: 1px solid rgba(52, 211, 153, 0.36); } .receipt .summary { color: #86efac; }",
+    ".checkpoint { background: rgba(36, 27, 11, 0.82); border: 1px solid rgba(251, 191, 36, 0.35); } .checkpoint .summary { color: #fcd34d; }",
     ".muted { color: #a8b8cc; font-size: 11px; } .error { color: #fda4af; }",
     ".original { padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.24); }",
     ".guide { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 10px; background: rgba(9, 23, 42, 0.90); border: 1px solid rgba(125, 211, 252, 0.22); }",
@@ -3034,6 +3034,7 @@
     ".chip .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
     ".tokens { display: grid; grid-template-columns: 96px 1fr; gap: 4px 6px; align-items: center; max-height: 34vh; overflow-y: auto; font-size: 11px; color: #94a3b8; }",
     ".tokens select { width: 100%; min-width: 0; background: #171b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 4px; padding: 3px 5px; font: inherit; }",
+    ".footer-dock { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 8px; border-radius: 8px; background: rgba(8, 20, 38, 0.78); border: 1px solid rgba(125, 211, 252, 0.18); }",
     ".composer { align-items: flex-end; }",
     "textarea { flex: 1; min-width: 0; resize: none; max-height: 40vh; background: rgba(6, 13, 24, 0.90); color: #f8fafc; border: 1px solid rgba(148, 163, 184, 0.34); border-radius: 8px; padding: 7px 9px; font: inherit; }",
     "textarea::placeholder { color: #a8b8cc; }",
@@ -3696,16 +3697,6 @@
             state.replyThread = id;
             focusComposer();
           }),
-          turn.suggested_edit && editable()
-            ? button("apply:" + id, "Apply Edit \u2192", function () {
-                submitPrompt(turn.suggested_edit, {
-                  kind: "apply_thread",
-                  threadId: id,
-                }).catch(function () {
-                  /* the stream already shows the failure */
-                });
-              }, { class: "cyan", disabled: busy() })
-            : null,
           button("dismiss:" + id, "\u00d7", function () {
             control("delete_thread", { threadId: id });
           }, { class: "bare", "aria-label": "Dismiss thread", disabled: busy() }),
@@ -3739,10 +3730,8 @@
     setProgress({ active: true, elapsed_ms: 0, boss_mode: false, boss_hp: 1,
       boss_name: "Layout Golem", thought: "",
       steps: [
-        { id: "locate", label: "Locking target and layout", state: "active" },
-        { id: "think", label: "Preparing response", state: "pending" },
-        { id: "verify", label: "Verifying changes", state: "pending" },
-        { id: "publish", label: "Saving checkpoint", state: "pending" },
+        { id: "locate", label: "Reading selection and context", state: "active" },
+        { id: "think", label: "Analyzing request", state: "pending" },
       ] });
   }
 
@@ -3782,7 +3771,7 @@
     }
     const width = data.getUint32(16), height = data.getUint32(20);
     if (data.getUint32(8) !== 13 || data.getUint32(12) !== 0x49484452 ||
-        width !== (key === "arena-bg" ? 560 : 256) || height !== (key === "arena-bg" ? 112 : 64) ||
+        width !== (key.endsWith("-bg") ? 560 : 256) || height !== (key.endsWith("-bg") ? 112 : 64) ||
         bytes[24] !== 8 || bytes[25] !== 6 || bytes[26] || bytes[27] || bytes[28]) {
       throw new Error("Unsupported sprite PNG layout: " + key);
     }
@@ -3836,7 +3825,7 @@
     return banner;
   }
 
-  function drawBoss(boss, key, phase, travel, victory, recoil) {
+  function drawBoss(boss, scene, phase, travel, victory, recoil) {
     const sources = state.config.sprites;
     if (boss.spriteSources !== sources) {
       boss.spriteSources = sources;
@@ -3866,13 +3855,13 @@
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, width, 68);
     const atlas = boss.spriteAtlas;
-    const heroFrame = victory ? 3 : [0, 0, 1, 2][phase];
-    const foeFrame = victory || recoil ? 3 : [0, 1, 0, 2][phase];
+    const heroFrame = victory ? 3 : [0, 0, 1, 2][phase % 4];
+    const foeFrame = victory || recoil ? 3 : (scene.fill ? phase % 3 : [0, 1, 0, 2][phase % 4]);
     boss.dataset.heroFrame = String(heroFrame);
     boss.dataset.foeFrame = String(foeFrame);
     boss.dataset.travel = String(travel);
     if (!atlas) return;
-    const background = atlas["arena-bg"];
+    const background = atlas[scene.backdrop];
     if (background) {
       const scale = Math.max(width / 560, 68 / 112);
       ctx.drawImage(background, (width - 560 * scale) / 2, (68 - 112 * scale) / 2, 560 * scale, 112 * scale);
@@ -3883,9 +3872,9 @@
       ctx.drawImage(atlas[name], frame * 64, 0, 64, 64, x, y, size, size);
       ctx.globalAlpha = 1;
     }
-    sprite("prism-hero", heroFrame, 8, 16, 48, 1);
-    if (!victory) sprite("prism-slash", phase, 48 + Math.max(0, width - 138) * travel, 24, 34, 1);
-    sprite(key, foeFrame, width - 58, 15, 50, victory ? 0.28 : 1);
+    sprite(scene.actor, heroFrame, 8, 16, 48, 1);
+    if (!victory) sprite(scene.mote, phase % 4, 48 + Math.max(0, width - 138) * travel, 24, 34, 1);
+    sprite(scene.prop, foeFrame, width - 58 + (recoil ? 3 : 0), 15, 50, victory && !scene.fill ? 0.28 : 1);
   }
 
   function renderProgress() {
@@ -3926,24 +3915,31 @@
       if (!boss) { boss = bossBanner(); progressCard.prepend(boss); }
       const name = p.boss_name || "Layout Golem";
       const hp = Math.max(0, Math.min(1, Number.isFinite(p.boss_hp) ? p.boss_hp : 1));
-      const victory = hp === 0 || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; }));
-      const key = "boss-" + (["hydra", "wyrm", "lich", "specter"].find(function (kind) {
+      const fill = p.gauge_mode === "fill";
+      const victory = (fill ? hp >= 1 : hp <= 0) || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; }));
+      const key = p.prop_asset || "boss-" + (["hydra", "wyrm", "lich", "specter"].find(function (kind) {
         return name.toLowerCase().includes(kind);
       }) || "golem");
+      const scene = {fill, prop: key, backdrop: p.backdrop_asset || "arena-bg",
+        actor: p.actor_asset || "prism-hero", mote: p.mote_asset || "prism-slash"};
       const now = performance.now();
-      if (boss.dataset.key === key && hp < Number(boss.dataset.hp)) boss.recoilUntil = now + 360;
-      else if (boss.dataset.key !== key) boss.recoilUntil = 0;
+      if (!fill && boss.dataset.gaugeMode === "drain" && boss.dataset.key === key && hp < Number(boss.dataset.hp)) boss.recoilUntil = now + 360;
+      else if (fill || boss.dataset.key !== key || boss.dataset.gaugeMode !== "drain") boss.recoilUntil = 0;
       boss.dataset.key = key;
+      boss.dataset.gaugeMode = fill ? "fill" : "drain";
+      boss.dataset.family = p.scene_family || "battle";
       boss.dataset.hp = String(hp);
       boss.dataset.victory = String(victory);
-      boss.setAttribute("aria-label", "Prism Hero vs. " + name + (victory ? ". Complete." : ". Working on your request."));
+      boss.setAttribute("aria-label", (p.scene_family || "battle") + ": " + name + (victory ? ". " + (p.scene_completion || "VICTORY!") : ". Working on your request."));
       const nameplate = boss.querySelector(".boss-name");
-      if (nameplate.textContent !== name.toUpperCase()) nameplate.textContent = name.toUpperCase();
-      boss.querySelector(".boss-hp-fill").style.width = (hp * 100) + "%";
+      const title = victory ? (p.scene_completion || "VICTORY!") : name.toUpperCase();
+      if (nameplate.textContent !== title) nameplate.textContent = title;
+      const gauge = victory ? (fill ? 1 : 0) : hp;
+      boss.querySelector(".boss-hp-fill").style.width = (gauge * 100) + "%";
       const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-      const phase = reduced ? 0 : Math.floor(now / 120) % 4;
-      drawBoss(boss, key, phase, reduced ? 0.5 : (now % 1200) / 1200,
-        victory, !reduced && now < boss.recoilUntil);
+      const phase = reduced ? 0 : Math.floor(now / 120);
+      drawBoss(boss, scene, phase, reduced ? 0.5 : (now % 1200) / 1200,
+        victory, !victory && !reduced && now < boss.recoilUntil);
       if (boss.dataset.loaded === "error") boss.querySelector(".boss-name").textContent = "ARENA UNAVAILABLE";
     } else if (boss) { boss.remove(); }
   }
@@ -3969,7 +3965,7 @@
       if (pending.error || !state.progress) {
         els.stream.appendChild(
           h("p", {
-            class: pending.error ? "error" : "muted",
+            class: pending.error ? "answer error" : "answer muted",
             text: pending.error || (pending.status === "sent" && !isConnected() ? "Sent" : "Working\u2026"),
           }),
         );
@@ -4021,7 +4017,7 @@
     });
     if (rows.length === 0) {
       els.stream.appendChild(
-        h("p", { class: "muted", text: "Edits and checkpoints appear here." }),
+        h("p", { class: "answer muted", text: "Edits and checkpoints appear here." }),
       );
     }
     const original = blade.original || {};
@@ -4730,11 +4726,7 @@
       ),
       menu,
       stream,
-      original,
-      chip,
-      tokens,
-      composerRow,
-      status,
+      h("div", { class: "footer-dock" }, original, chip, tokens, composerRow, status),
     );
     const handle = button("expand", "\u2039", function () {
       setCollapsed(false);

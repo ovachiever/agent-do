@@ -638,6 +638,12 @@ class NativeIntegrationTests(unittest.TestCase):
         progress = [c for c in self.commands if c["type"] == "progress"]
         self.assertTrue(progress[0]["active"])
         self.assertFalse(progress[0]["boss_mode"])
+        for snapshot in progress:
+            self.assertEqual(snapshot["scene_family"], "discovery")
+            self.assertEqual(snapshot["gauge_mode"], "fill")
+            self.assertEqual(snapshot["actor_asset"], "scene-explain")
+            self.assertNotIn("verify", [step["id"] for step in snapshot["steps"]])
+            self.assertNotIn("Saving checkpoint", [step["label"] for step in snapshot["steps"]])
         self.assertTrue(any(c["thought"] == "Checking the selected layout" for c in progress))
         self.assertFalse(progress[-1]["active"])
         self.assertTrue(all(step["state"] == "done" for step in progress[-1]["steps"]))
@@ -722,7 +728,7 @@ class NativeIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
     def test_native_blade_self_test(self):
-        """Execute windowless layout, sprites, progress and rendered-fill contrast assertions."""
+        """Execute windowless layout, all 13 scenes/21 strips, both gauges and contrast."""
         binary = design_native_bridge.ensure_canvas_glass_binary()
         done = subprocess.run(
             [str(binary), "--self-test"], capture_output=True, text=True,
@@ -735,6 +741,7 @@ class NativeIntegrationTests(unittest.TestCase):
             "panel_primary": 7, "panel_muted": 4.5, "guide_muted": 4.5,
             "composer": 7, "placeholder": 4.5, "selection": 4.5,
             "prompt": 7, "receipt": 9, "checkpoint": 7,
+            "progress_primary": 7, "progress_muted": 4.5,
         }
         self.assertEqual(set(receipt["over_white_contrast"]), set(thresholds))
         for surface, minimum in thresholds.items():
