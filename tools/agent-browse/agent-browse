@@ -547,7 +547,11 @@ ensure_browser_runtime() {
             break
         fi
     done
-    trap 'rm -rf "$lock_dir" 2>/dev/null || true' RETURN
+    # RETURN traps outlive a function's locals unless removed by the handler.
+    # Capture a shell-quoted path now and disarm before the caller can return.
+    local return_cleanup
+    printf -v return_cleanup 'trap - RETURN; rmdir -- %q 2>/dev/null || true' "$lock_dir"
+    trap "$return_cleanup" RETURN
 
     if [[ ! -d "$DAEMON_DIR/node_modules/playwright-core" ]]; then
         echo "agent-browse: installing Node dependencies on first launch..." >&2
