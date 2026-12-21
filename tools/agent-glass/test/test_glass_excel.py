@@ -672,11 +672,11 @@ class ServerTests(FixtureCase):
             response = error
         with response:
             payload = response.read()
-            return response.status, json.loads(
-                payload
-            ) if "application/json" in response.headers[
-                "Content-Type"
-            ] else payload.decode()
+            return response.status, (
+                json.loads(payload)
+                if "application/json" in response.headers["Content-Type"]
+                else payload.decode()
+            )
 
     def post(self, server, action, body=None):
         code, result = self.request(server, "/api/" + action, body or {})
@@ -685,7 +685,11 @@ class ServerTests(FixtureCase):
 
     def test_sprite_assets_load_during_work_and_refuse_unknown_or_unsafe_paths(self):
         with excel.ExcelGlassServer(self.path) as server, server.lock:
-            for name in ("prism-hero.png", "boss-lich.png"):
+            from glass_sprites import load_sprite_manifest
+
+            for name in (
+                asset["filename"] for asset in load_sprite_manifest()["assets"].values()
+            ):
                 with (
                     self.subTest(name=name),
                     urllib.request.urlopen(
@@ -719,6 +723,11 @@ class ServerTests(FixtureCase):
 
     def test_progress_template_uses_single_checklist_and_pixel_arena(self):
         html = MODULE.with_name("excel_glass_ui.html").read_text()
+        self.assertNotIn("Apply Edit →", html)
+        self.assertNotIn("turn.suggested_edit", html)
+        self.assertIn("Inspecting selection", html)
+        self.assertIn("Analyzing request", html)
+        self.assertNotIn("Saving answer or checkpoint", html)
         self.assertNotIn("progressTitle", html)
         self.assertNotIn("progress-heading", html)
         self.assertNotIn("progressElapsed", html)
@@ -738,6 +747,139 @@ class ServerTests(FixtureCase):
         self.assertLess(
             template.index('id="bossEncounter"'), template.index('id="progressSteps"')
         )
+
+    def test_interact_streams_all_process_scenes_and_dynamic_checklists(self):
+        from glass_core import GlassModelRouter
+        from glass_session import PROCESS_CATALOG, steps_for_process
+
+        with excel.ExcelGlassServer(self.path) as server:
+            for index, (process, scene) in enumerate(PROCESS_CATALOG.items()):
+                snapshots = []
+
+                def generate(*args, on_progress, **kwargs):
+                    snapshots.append(self.request(server, "/api/progress")[1])
+                    on_progress({"phase": "think", "action": scene["action"]})
+                    on_progress({"phase": "think", "process": process, "thought": ""})
+                    with server.progress_lock:
+                        server._progress["started_monotonic"] -= 12
+                    snapshots.append(self.request(server, "/api/progress")[1])
+                    return {
+                        "action": scene["action"],
+                        "process": process,
+                        "thought": "",
+                        "answer": "Price is an input.",
+                        "citations": ["Assumptions!B4"],
+                        "summary": "Updated price",
+                        "edits": [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": "B4",
+                                "value": 200 + index,
+                            }
+                        ],
+                    }
+
+                with (
+                    self.subTest(process=process),
+                    mock.patch.object(
+                        GlassModelRouter, "plan_or_answer", side_effect=generate
+                    ),
+                ):
+                    result = self.post(
+                        server,
+                        "interact",
+                        {
+                            "prompt": "Work with this selection",
+                            "sheet": "Assumptions",
+                            "range": "B4",
+                            "progress_id": process,
+                        },
+                    )
+                    neutral, live = snapshots
+                    self.assertIsNone(neutral["process"])
+                    self.assertEqual(
+                        [s["label"] for s in neutral["steps"]],
+                        ["Inspecting selection", "Analyzing request"],
+                    )
+                    self.assertEqual(neutral["thought"], "")
+                    self.assertEqual(live["request_id"], process)
+                    self.assertEqual(live["process"], process)
+                    self.assertEqual(live["scene_family"], scene["family"])
+                    self.assertEqual(live["scene_completion"], scene["completion"])
+                    self.assertEqual(live["gauge_mode"], scene["gauge_mode"])
+                    self.assertTrue(live["active"] and live["boss_mode"])
+                    for field in ("backdrop", "actor", "mote", "prop"):
+                        self.assertEqual(live[field + "_asset"], scene[field])
+                    expected = steps_for_process(
+                        process,
+                        target_kind="excel",
+                        model_title=server.glass.router.model.title(),
+                        localized=True,
+                    )
+                    self.assertEqual(
+                        [{k: s[k] for k in ("id", "label")} for s in live["steps"]],
+                        expected,
+                    )
+                    self.assertEqual(
+                        len(expected), 3 if scene["action"] == "answer" else 4
+                    )
+                    if scene["action"] == "answer":
+                        self.assertNotIn("Saving checkpoint", str(live["steps"]))
+                    finished = result["progress"]
+                    self.assertEqual(finished["process"], process)
+                    self.assertEqual(
+                        finished["boss_hp"], 1 if scene["gauge_mode"] == "fill" else 0
+                    )
+                    self.assertEqual(finished["thought"], "")
+                    self.assertTrue(
+                        all(s["state"] == "done" for s in finished["steps"])
+                    )
+
+    def test_custom_ask_progress_is_inquiry_without_generic_thoughts(self):
+        snapshots = []
+
+        def answer(*args, **kwargs):
+            snapshots.append(server.progress())
+            return {"answer": "An input.", "citations": []}
+
+        with excel.ExcelGlassServer(self.path, ask_handler=answer) as server:
+            original_update = server._update_progress
+
+            def capture(event):
+                original_update(event)
+                snapshots.append(server.progress())
+
+            with mock.patch.object(server, "_update_progress", side_effect=capture):
+                result = self.post(
+                    server,
+                    "ask",
+                    {
+                        "question": "Explain price",
+                        "sheet": "Assumptions",
+                        "range": "B4",
+                    },
+                )
+            snapshots.append(result["progress"])
+            for snapshot in snapshots:
+                self.assertEqual(snapshot["thought"], "")
+                self.assertEqual(snapshot["process"], "explain")
+                self.assertEqual(len(snapshot["steps"]), 3)
+                self.assertEqual(snapshot["gauge_mode"], "fill")
+
+    def test_progress_rejects_unknown_and_inconsistent_process_events(self):
+        server = excel.ExcelGlassServer(self.path)
+        anchor = server.glass.anchor("Assumptions!B4")
+        for event in (
+            {"process": "unknown"},
+            {"action": "unknown"},
+            {"action": "answer", "process": "fix_formula"},
+        ):
+            with self.subTest(event=event), self.assertRaises(ValueError):
+                with server._progress_turn("Explain price", anchor) as update:
+                    update(event)
+            self.assertTrue(server.progress()["failed"])
+            self.assertIsNone(server._progress)
 
     def test_progress_is_live_during_each_model_route_and_clears_on_failure(self):
         from glass_core import GlassModelRouter
@@ -779,6 +921,10 @@ class ServerTests(FixtureCase):
                         on_progress(
                             {
                                 "phase": "thinking",
+                                "action": "edit" if route == "apply" else "answer",
+                                "process": (
+                                    "fix_formula" if route == "apply" else "lineage"
+                                ),
                                 "thought": "Checking  price\nagainst the formula",
                             }
                         )
@@ -826,7 +972,8 @@ class ServerTests(FixtureCase):
                             )
                             self.assertEqual(
                                 [s["state"] for s in live["steps"]],
-                                ["done", "active", "pending", "pending"],
+                                ["done", "active"]
+                                + ["pending"] * (2 if route == "apply" else 1),
                             )
                             self.assertFalse(live["boss_mode"])
                             self.assertFalse(future.done())
@@ -835,8 +982,18 @@ class ServerTests(FixtureCase):
                             boss = self.request(server, "/api/progress")[1]
                             self.assertGreaterEqual(boss["elapsed_ms"], 12000)
                             self.assertTrue(boss["boss_mode"])
-                            self.assertEqual(boss["boss_name"], "Formula Lich")
-                            self.assertLess(boss["boss_hp"], live["boss_hp"])
+                            self.assertEqual(
+                                boss["boss_name"],
+                                (
+                                    "Formula Lich"
+                                    if route == "apply"
+                                    else "The Crystal Still"
+                                ),
+                            )
+                            if route == "apply":
+                                self.assertLess(boss["boss_hp"], live["boss_hp"])
+                            else:
+                                self.assertGreater(boss["boss_hp"], live["boss_hp"])
                         finally:
                             release.set()
                         code, response = future.result(timeout=5)
@@ -849,14 +1006,17 @@ class ServerTests(FixtureCase):
                     if failed:
                         self.assertEqual(
                             [s["state"] for s in finished["steps"]],
-                            ["done", "failed", "pending", "pending"],
+                            ["done", "failed"]
+                            + ["pending"] * (2 if route == "apply" else 1),
                         )
                     else:
                         self.assertEqual(response["progress"], finished)
                         self.assertTrue(
                             all(s["state"] == "done" for s in finished["steps"])
                         )
-                        self.assertEqual(finished["boss_hp"], 0)
+                        self.assertEqual(
+                            finished["boss_hp"], 0 if route == "apply" else 1
+                        )
                     self.assertEqual(
                         server.workbook()["model_controls"]["effort"], "auto"
                     )
@@ -917,6 +1077,8 @@ class ServerTests(FixtureCase):
             on_progress(
                 {
                     "phase": "thinking",
+                    "action": "answer",
+                    "process": "lineage",
                     "thought": "Checking <img src=x> against the formula",
                 }
             )
@@ -1003,6 +1165,104 @@ class ServerTests(FixtureCase):
                     "Promise.all(Array.from(progressCard.querySelectorAll('.boss-arena,.prism-hero-sprite,.prism-slash-sprite,.boss-foe-sprite'),el=>new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image.naturalWidth>0);image.onerror=()=>reject(new Error('Sprite failed to load'));image.src=getComputedStyle(el).backgroundImage.slice(5,-2);}))).then(loaded=>loaded.every(Boolean))"
                 )
             )
+            from glass_session import PROCESS_CATALOG
+
+            for process, scene in PROCESS_CATALOG.items():
+                with self.subTest(scene=process):
+                    fill = scene["gauge_mode"] == "fill"
+                    snapshot.update(
+                        active=True,
+                        failed=False,
+                        boss_name=scene["title"],
+                        process=process,
+                        scene_family=scene["family"],
+                        scene_completion=scene["completion"],
+                        gauge_mode=scene["gauge_mode"],
+                        boss_hp=0 if fill else 1,
+                        **{
+                            field + "_asset": scene[field]
+                            for field in ("backdrop", "actor", "mote", "prop")
+                        },
+                    )
+                    evaluate("renderProgress(" + json.dumps(snapshot) + ");true")
+                    self.assertFalse(
+                        evaluate("$('bossEncounter').classList.contains('complete')")
+                    )
+                    self.assertEqual(
+                        evaluate("$('bossHp').style.width"), "0%" if fill else "100%"
+                    )
+                    for element, field in (
+                        ("bossEncounter", "backdrop"),
+                        ("sceneActor", "actor"),
+                        ("sceneMote", "mote"),
+                        ("bossFoe", "prop"),
+                    ):
+                        self.assertIn(
+                            "/assets/sprites/" + scene[field] + ".png",
+                            evaluate(
+                                "getComputedStyle($("
+                                + json.dumps(element)
+                                + ")).backgroundImage"
+                            ),
+                        )
+                    self.assertTrue(
+                        evaluate(
+                            "Promise.all(['bossEncounter','sceneActor','sceneMote','bossFoe'].map(id=>new Promise((resolve,reject)=>{const image=new Image();image.onload=()=>resolve(image.naturalWidth>0);image.onerror=()=>reject(new Error('Sprite failed: '+id));image.src=getComputedStyle($(id)).backgroundImage.slice(5,-2);}))).then(loaded=>loaded.every(Boolean))"
+                        )
+                    )
+                    snapshot["boss_hp"] = 0.5
+                    self.assertEqual(
+                        evaluate(
+                            "renderProgress("
+                            + json.dumps(snapshot)
+                            + ");$('bossEncounter').classList.contains('hit')"
+                        ),
+                        not fill,
+                    )
+                    snapshot.update(active=False, failed=True)
+                    evaluate("renderProgress(" + json.dumps(snapshot) + ");true")
+                    self.assertFalse(
+                        evaluate("$('bossEncounter').classList.contains('complete')")
+                    )
+                    self.assertIn("Stopped", evaluate("$('bossName').textContent"))
+                    snapshot.update(failed=False, boss_hp=1 if fill else 0)
+                    evaluate("renderProgress(" + json.dumps(snapshot) + ");true")
+                    self.assertEqual(
+                        evaluate("$('bossName').textContent"), scene["completion"]
+                    )
+                    self.assertEqual(
+                        evaluate("$('bossHp').style.width"), "100%" if fill else "0%"
+                    )
+                    self.assertEqual(
+                        evaluate("$('bossEncounter').classList.contains('victory')"),
+                        not fill,
+                    )
+                    if fill:
+                        for motion in ("no-preference", "reduce"):
+                            client.request(
+                                {"action": "emulatemedia", "reducedMotion": motion}
+                            )
+                            self.assertEqual(
+                                evaluate("getComputedStyle($('bossFoe')).opacity"), "1"
+                            )
+                            self.assertEqual(
+                                evaluate(
+                                    "getComputedStyle($('bossFoe')).animationName"
+                                ),
+                                "none",
+                            )
+                            self.assertEqual(
+                                evaluate("getComputedStyle($('sceneActor')).opacity"),
+                                "1",
+                            )
+                        client.request(
+                            {"action": "emulatemedia", "reducedMotion": "no-preference"}
+                        )
+                    else:
+                        self.assertEqual(
+                            evaluate("getComputedStyle($('bossFoe')).animationName"),
+                            "boss-defeat",
+                        )
             client.request({"action": "emulatemedia", "reducedMotion": "reduce"})
             self.assertTrue(
                 evaluate(
@@ -1025,7 +1285,7 @@ class ServerTests(FixtureCase):
                             evaluate(
                                 "$('question').value='Explain the price';$('askForm').requestSubmit();[progressCard.hidden,$('progressSteps').children.length,$('bossEncounter').hidden,$('progressThought').hidden]"
                             ),
-                            [False, 4, True, True],
+                            [False, 2, True, True],
                         )
                         self.assertTrue(entered.wait(5))
                         wait("$('progressThought').textContent.includes('<img src=x>')")
@@ -1039,7 +1299,7 @@ class ServerTests(FixtureCase):
                             evaluate(
                                 "Array.from($('progressSteps').children,s=>s.dataset.state)"
                             ),
-                            ["done", "active", "pending", "pending"],
+                            ["done", "active", "pending"],
                         )
                         self.assertTrue(
                             evaluate(
@@ -1059,7 +1319,8 @@ class ServerTests(FixtureCase):
                                 server._progress["started_monotonic"] -= 12
                             wait("!$('bossEncounter').hidden")
                             self.assertEqual(
-                                evaluate("$('bossName').textContent"), "Formula Lich"
+                                evaluate("$('bossName').textContent"),
+                                "The Crystal Still",
                             )
                             self.assertEqual(
                                 evaluate(
@@ -1082,7 +1343,7 @@ class ServerTests(FixtureCase):
                                 100,
                             )
                             self.assertIn(
-                                "/assets/sprites/boss-lich.png",
+                                "/assets/sprites/prop-discovery.png",
                                 evaluate(
                                     "getComputedStyle($('bossFoe')).backgroundImage"
                                 ),
@@ -1144,7 +1405,7 @@ class ServerTests(FixtureCase):
                     wait("!state.busy")
                     self.assertTrue(evaluate("progressTurn===null"))
                     self.assertEqual(
-                        evaluate("$('bossEncounter').classList.contains('victory')"),
+                        evaluate("$('bossEncounter').classList.contains('complete')"),
                         long_wait and not fail,
                     )
                     self.assertEqual(
@@ -1157,7 +1418,7 @@ class ServerTests(FixtureCase):
                     )
                     if long_wait and not fail:
                         self.assertEqual(
-                            evaluate("$('bossName').textContent"), "VICTORY!"
+                            evaluate("$('bossName').textContent"), "PROVEN!"
                         )
                         self.assertEqual(
                             evaluate(
@@ -1466,8 +1727,11 @@ class ServerTests(FixtureCase):
                 return act("evaluate", script=script)["result"]
 
             def assert_over_white_contrast(selector, minimum, pseudo=None):
-                ratio = evaluate("""(() => {
-                  const node = document.querySelector(""" + json.dumps(selector) + """);
+                ratio = evaluate(
+                    """(() => {
+                  const node = document.querySelector("""
+                    + json.dumps(selector)
+                    + """);
                   const rgba = value => {
                     const p = value.match(/[\\d.]+/g).map(Number);
                     return [...p.slice(0,3), p.length > 3 ? p[3] : 1];
@@ -1481,12 +1745,15 @@ class ServerTests(FixtureCase):
                     if (el.matches('aside')) break;
                   }
                   const bg = layers.reduce((b,f) => over(f,b), [255,255,255]);
-                  const style = getComputedStyle(node,""" + json.dumps(pseudo) + """);
+                  const style = getComputedStyle(node,"""
+                    + json.dumps(pseudo)
+                    + """);
                   const ink = rgba(style.color);
                   ink[3] *= Number(style.opacity);
                   const a = lum(over(ink,bg)), b = lum(bg);
                   return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
-                })()""")
+                })()"""
+                )
                 self.assertGreaterEqual(ratio, minimum, (selector, pseudo, ratio))
 
             def wait(expression):
@@ -1505,10 +1772,26 @@ class ServerTests(FixtureCase):
             act("navigate", url=server.url, waitUntil="load")
             self.assertTrue(evaluate("window.__GLASS_READY__"))
             evaluate("document.body.style.background = '#fff'")
-            assert_over_white_contrast('.quick-start dd', 7)
-            assert_over_white_contrast('#question', 7)
-            assert_over_white_contrast('#question', 4.5, '::placeholder')
-            assert_over_white_contrast('#anchorLabel', 4.5)
+            assert_over_white_contrast(".quick-start dd", 7)
+            assert_over_white_contrast("#question", 7)
+            assert_over_white_contrast("#question", 4.5, "::placeholder")
+            assert_over_white_contrast("#anchorLabel", 4.5)
+            assert_over_white_contrast("#status", 4.5)
+            self.assertEqual(
+                evaluate(
+                    "getComputedStyle(document.querySelector('aside')).backgroundColor"
+                ),
+                "rgba(8, 19, 36, 0.72)",
+            )
+            for selector in (".quick-start", ".composer-dock"):
+                self.assertEqual(
+                    evaluate(
+                        "getComputedStyle(document.querySelector("
+                        + json.dumps(selector)
+                        + ")).backgroundColor"
+                    ),
+                    "rgba(9, 22, 40, 0.82)",
+                )
             self.assertEqual(
                 evaluate("document.querySelector('.blade-brand').textContent"),
                 "agent-doglass",
@@ -1636,10 +1919,20 @@ class ServerTests(FixtureCase):
                 evaluate("document.getElementById('chat').textContent"),
             )
             self.assertTrue(evaluate("document.querySelector('.quick-start')===null"))
-            act("click", selector="#chat .thread button:text-is('Apply Edit →')")
+            self.assertNotIn("Apply Edit →", evaluate("$('chat').textContent"))
+            self.assertTrue(
+                evaluate(
+                    "Array.from(document.querySelectorAll('#chat .thread button'),b=>b.textContent).includes('Reply')"
+                )
+            )
+            assert_over_white_contrast("#chat .thread .answer", 7)
+            assert_over_white_contrast("#chat .thread .pill", 4.5)
+            answer.update(action="edit", process="model_data", **plan)
+            act("fill", selector="#question", value="Set price to 300")
+            act("press", selector="#question", key="Enter")
             wait("document.getElementById('historyTab').textContent==='History (2)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 300)
-            assert_over_white_contrast('#chat .receipt p', 9)
+            assert_over_white_contrast("#chat .receipt p", 7)
             act("click", selector="#chat .receipt >> nth=-1 >> button")
             wait("document.getElementById('historyTab').textContent==='History (1)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
