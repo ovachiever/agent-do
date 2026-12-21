@@ -2844,16 +2844,21 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
         return None
     try:
         with ExitStack() as turn:
-            if payload.get("kind") in PROMPT_KINDS | {"ask"} or _is_edit_packet(payload):
+            if payload.get("kind") in PROMPT_KINDS:
+                payload = _route_prompt(payload, session)
+            if payload.get("kind") == "ask" or _is_edit_packet(payload):
                 from glass_session import _TurnProgress
                 progress_session = SimpleNamespace(
                     router=session.glass.model_router(payload), target=session.glass.target)
+                # This surface resolves intent before entering its ask/edit pipeline.
+                # Give the canonical progress owner that same decision so its steps
+                # and scene agree with the phases the pipeline will actually emit.
                 session.on_progress = turn.enter_context(_TurnProgress(
                     session.send_progress, progress_session,
                     _page_prompt_text(payload) or str(payload.get("comment") or ""),
-                    {"selector": payload.get("elementPath")}))
-            if payload.get("kind") in PROMPT_KINDS:
-                payload = _route_prompt(payload, session)
+                    {"selector": payload.get("elementPath")},
+                    mode="ask" if payload.get("kind") == "ask" else "apply",
+                    passive=session.passive))
             kind = payload.get("kind")
             if kind == "request_state":
                 _push_blade(session)

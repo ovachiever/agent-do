@@ -1834,16 +1834,14 @@ primitives:
             [
                 "Why so tight?", "It uses 8px.app/page.tsx:3",
                 "tighten it\u270e Tightened headerUndo", "\u270e Old tryUndone",
-                "Which token?", "--space-md.ReplyApply Edit \u2192\u00d7",
+                "Which token?", "--space-md.Reply\u00d7",
             ],
         )
         undo = self._press_and_read("undo:tx-1")
         self.assertEqual((undo["kind"], undo["tx_id"]), ("undo_entry", "tx-1"))
         dismiss = self._press_and_read("dismiss:t1")
         self.assertEqual((dismiss["kind"], dismiss["threadId"]), ("delete_thread", "t1"))
-        apply = self._press_and_read("apply:t1")
-        self.assertEqual((apply["kind"], apply["threadId"]), ("apply_thread", "t1"))
-        self.assertTrue(apply["sourceFiles"], "Apply carries the mounted sources")
+        self.assertIsNone(self._hud_rect("apply:t1"))
 
         self._click_hud("reply:t1")
         self.assertEqual((self._blade()["replyThread"], self._blade()["focused"]), ("t1", True))
@@ -2131,14 +2129,50 @@ primitives:
           const victory = boss.dataset.victory === 'true' && boss.dataset.heroFrame === '3'
             && boss.dataset.foeFrame === '3' && frozen !== arena.toDataURL();
           const finalTimer = list.lastElementChild.contains(card.querySelector('.progress-time'));
+          const scenes = SCENES;
+          const sceneChecks = [];
+          for (const [process, scene] of Object.entries(scenes)) {
+            const fill = scene.gauge_mode === 'fill';
+            const payload = {...p,scene_family:scene.family,scene_completion:scene.completion,
+              backdrop_asset:scene.backdrop,actor_asset:scene.actor,mote_asset:scene.mote,
+              prop_asset:scene.prop,gauge_mode:scene.gauge_mode,boss_hp:fill ? 0 : 1};
+            api.setProgress(payload);
+            const started = boss.dataset.victory === 'false' && boss.dataset.family === scene.family
+              && boss.querySelector('.boss-hp-fill').style.width === (fill ? '0%' : '100%');
+            api.setProgress({...payload,boss_hp:0.5});
+            const halfway = boss.querySelector('.boss-hp-fill').style.width === '50%'
+              && boss.dataset.key === scene.prop && (!fill || boss.dataset.foeFrame !== '3');
+            const completions = [];
+            for (const bySteps of [false,true]) {
+              api.setProgress({...payload,boss_hp:bySteps ? 0.5 : (fill ? 1 : 0),
+                steps:bySteps ? p.steps.map(s => ({...s,state:'done'})) : p.steps});
+              // Independently compose the completed arena from decoded strips.
+              const reference = document.createElement('canvas');
+              reference.width = arena.width; reference.height = 68;
+              const ctx = reference.getContext('2d'); ctx.imageSmoothingEnabled = false;
+              const scale = Math.max(arena.width/560,68/112);
+              ctx.drawImage(boss.spriteAtlas[scene.backdrop],(arena.width-560*scale)/2,
+                (68-112*scale)/2,560*scale,112*scale);
+              ctx.drawImage(boss.spriteAtlas[scene.actor],192,0,64,64,8,16,48,48);
+              ctx.globalAlpha = fill ? 1 : 0.28;
+              ctx.drawImage(boss.spriteAtlas[scene.prop],192,0,64,64,arena.width-58,15,50,50);
+              completions.push(boss.dataset.victory === 'true' && boss.dataset.foeFrame === '3'
+                && boss.querySelector('.boss-name').textContent === scene.completion
+                && boss.querySelector('.boss-hp-fill').style.width === (fill ? '100%' : '0%')
+                && arena.toDataURL() === reference.toDataURL());
+            }
+            sceneChecks.push({process,started,halfway,completions});
+          }
           api.setProgress({...p,active:false});
           const dismissed = !root.querySelector('.progress-card');
           api.updateConfig({sprites:{}}); api.setProgress(p);
           const fallback = getComputedStyle(root.querySelector('.boss-battle')).backgroundColor === 'rgb(9, 28, 54)';
           api.setProgress(null);
           document.removeEventListener('securitypolicyviolation', onViolation);
-          return {initial,recoil,keys,reduced,victory,finalTimer,dismissed,fallback};
+          return {initial,recoil,keys,reduced,victory,finalTimer,dismissed,fallback,sceneChecks};
         })()"""
+        from glass_sprites import load_sprite_manifest
+        script = script.replace("SCENES", json.dumps(load_sprite_manifest()["processes"]))
         for route in ("/proto-1", "/sprite-images"):
             with self.subTest(route=route):
                 self._ensure_canvas(route)
@@ -2150,7 +2184,12 @@ primitives:
                 self.assertEqual(initial["violations"], [])
                 self.assertEqual(initial["height"], 68)
                 self.assertEqual(initial["pixelated"], "pixelated")
-                self.assertEqual(initial["assetCount"], 8)
+                self.assertEqual(initial["assetCount"], 21)
+                self.assertEqual(len(result["sceneChecks"]), 13)
+                for scene in result["sceneChecks"]:
+                    self.assertTrue(scene["started"], scene)
+                    self.assertTrue(scene["halfway"], scene)
+                    self.assertEqual(scene["completions"], [True, True], scene)
                 self.assertEqual(result["recoil"], "3")
                 self.assertEqual(result["keys"], ["boss-wyrm", "boss-lich", "boss-specter", "boss-golem"])
                 for field in ("reduced", "victory", "finalTimer", "dismissed", "fallback"):
@@ -2255,7 +2294,10 @@ primitives:
             })()"""
         )
         self.assertEqual(res["waiting"]["stream"][0], "first")
-        self.assertIn("Locking target and layout", res["waiting"]["stream"][1])
+        self.assertIn("Reading selection and context", res["waiting"]["stream"][1])
+        self.assertIn("Analyzing request", res["waiting"]["stream"][1])
+        self.assertNotIn("Verifying changes", res["waiting"]["stream"][1])
+        self.assertNotIn("Saving checkpoint", res["waiting"]["stream"][1])
         self.assertTrue(res["waiting"]["progress"]["active"])
         self.assertTrue(res["waiting"]["sendDisabled"])
         self.assertIsNone(res["blocked"])
@@ -2475,6 +2517,22 @@ class WhiteBackdropContrastTests(unittest.TestCase):
             ], transactions:[], checkpoints:[{checkpoint_id:'cp1',number:1,label:'Saved'}],
             active_edit_count:1, original:{available:true}, capabilities:{}
           });
+          measure('answer', '.answer p');
+          measure('status', '.status');
+          measure('target', '.chip');
+          api.setProgress({active:true,elapsed_ms:0,boss_mode:false,boss_hp:1,
+            boss_name:'Layout Golem',thought:'Checking context',steps:[
+              {id:'locate',label:'Reading selection',state:'active'},
+              {id:'think',label:'Analyzing request',state:'pending'}]});
+          measure('progress_primary', '.progress-steps li[data-state=active]');
+          measure('progress_muted', '.progress-steps li[data-state=pending]');
+          measure('progress_thought', '.progress-thought');
+          api.setProgress(null);
+          const outer = rgb(getComputedStyle(root.querySelector('.blade')).backgroundColor);
+          if (outer[3] !== 0.62) throw new Error('Outer glass must transmit background light');
+          for (const selector of ['.chip','.composer','.status']) {
+            if (!root.querySelector(selector).closest('.footer-dock')) throw new Error('Missing footer dock');
+          }
           measure('prompt', '.card:not(.receipt)');
           measure('receipt', '.receipt .summary');
           measure('muted', '.receipt .muted');
@@ -2484,8 +2542,9 @@ class WhiteBackdropContrastTests(unittest.TestCase):
         })()"""
         ratios = client.request({"action": "evaluate", "script": script})["result"]
         for surface, minimum in {"guide": 7, "composer": 7, "placeholder": 4.5,
-                                 "prompt": 7, "receipt": 9, "muted": 4.5,
-                                 "checkpoint": 7}.items():
+                                 "prompt": 7, "answer": 7, "status": 4.5, "target": 4.5, "receipt": 9, "muted": 4.5,
+                                 "checkpoint": 7, "progress_primary": 7, "progress_muted": 4.5,
+                                 "progress_thought": 4.5}.items():
             with self.subTest(surface=surface):
                 self.assertGreaterEqual(ratios[surface], minimum)
 
