@@ -811,6 +811,50 @@ class PdfIntegration(unittest.TestCase):
         self.assertEqual(self.binary.stat().st_mtime_ns, before)
         self.assertTrue(self.native("--self-test")["ok"])
 
+    def test_progress_sprites_and_retina_preview(self):
+        preview = self.work / "boss-preview.png"
+        with patch.dict(os.environ, {"AGENT_DO_GLASS_BOSS_PREVIEW_PNG": str(preview)}):
+            report = self.native("--self-test")["progress_visual"]
+        self.assertEqual(report["active_label_count"], 1)
+        self.assertTrue(report["timer_in_active_row"])
+        self.assertTrue(report["timer_in_terminal_row"])
+        assets = json.loads((MODULE.parent / "assets/sprites/sprites.json").read_text())
+        self.assertEqual(
+            report["assets"],
+            {
+                name: [asset["width"], asset["height"]]
+                for name, asset in assets["assets"].items()
+            },
+        )
+        self.assertGreater(report["arena_colors"], 100)
+        png = preview.read_bytes()
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        width, height = struct.unpack(">II", png[16:24])
+        self.assertEqual([width, height], report["preview_pixels"])
+        self.assertEqual(width, 584)
+        self.assertGreater(height, 136)
+
+    def test_sprite_directory_override_is_authoritative(self):
+        sprites = self.work / "sprites"
+        sprites.mkdir()
+        originals = MODULE.parent / "assets/sprites"
+        for source in originals.glob("*.png"):
+            (sprites / source.name).write_bytes(source.read_bytes())
+        with patch.dict(os.environ, {"AGENT_DO_GLASS_SPRITES_DIR": str(sprites)}):
+            self.assertEqual(
+                len(self.native("--self-test")["progress_visual"]["assets"]), 8
+            )
+            # A broken override must fail the asset self-test, not silently use bundled art.
+            (sprites / "boss-lich.png").write_bytes(b"not a PNG")
+            result = subprocess.run(
+                [str(self.binary), "--self-test"], capture_output=True, text=True
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "Missing or invalid sprite asset: boss-lich",
+            json.loads(result.stdout)["error"],
+        )
+
     def test_live_engine_state_renders_in_the_companion_blade(self):
         environment = patch.dict(
             os.environ, {"AGENT_DO_GLASS_HOME": str(self.work / "glass-home")}
