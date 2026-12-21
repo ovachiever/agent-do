@@ -142,6 +142,7 @@
         typeof cfg.bindingName === "string" && cfg.bindingName
           ? cfg.bindingName
           : BINDING_NAME,
+      sprites: cfg.sprites && typeof cfg.sprites === "object" ? { ...cfg.sprites } : {},
       tokens:
         cfg.tokens && typeof cfg.tokens === "object" ? { ...cfg.tokens } : {},
       primitives:
@@ -3011,15 +3012,15 @@
     ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
     ".stream > * { flex: none; overflow-wrap: anywhere; } .stream p { margin: 0; white-space: pre-wrap; }",
     ".progress-card { align-self: stretch; padding: 10px; border: 1px solid #407ac177; border-radius: 10px; background: #102b4ed9; backdrop-filter: blur(18px); color: #dceeff; }",
-    ".progress-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; } .progress-time { font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
+    ".progress-time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
     ".progress-steps { list-style: none; margin: 8px 0; padding: 0; } .progress-steps li { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: #a9c3de; } .progress-steps li[data-state=active] { color: #e3f6ff; }",
     ".progress-dot { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; line-height: 10px; } .progress-dot.spinning { border: 1px solid #70dfff55; border-top-color: #70dfff; border-radius: 50%; animation: glass-spin 0.9s linear infinite; }",
     ".progress-thought { color: #b3d4f2; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }",
-    ".boss-battle { position: relative; height: 56px; margin-top: 8px; overflow: hidden; border-radius: 6px; background: #091c36; animation: glass-unfold 0.35s ease-out; } .boss-battle svg { width: 100%; height: 40px; } .boss-name { position: absolute; left: 68px; top: 4px; font-size: 10px; color: #b9ddff; }",
-    ".boss-hp { position: absolute; left: 68px; right: 12px; bottom: 8px; height: 3px; background: #284568; border-radius: 3px; overflow: hidden; } .boss-hp-fill { height: 100%; background: #6edbff; transform-origin: left; transition: transform 0.8s linear; }",
-    ".prism-slash { animation: glass-slash 1.2s ease-in infinite; } .boss-monster { animation: glass-hover 1.8s ease-in-out infinite alternate; }",
-    "@keyframes glass-spin { to { transform: rotate(360deg); } } @keyframes glass-slash { from { transform: translateX(0); opacity: 0; } 20% { opacity: 1; } to { transform: translateX(150px); opacity: 0; } } @keyframes glass-hover { to { transform: translateY(3px); } } @keyframes glass-unfold { from { height: 0; opacity: 0; } to { height: 56px; opacity: 1; } }",
-    "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning, .prism-slash, .boss-monster, .boss-battle { animation: none; } .boss-hp-fill { transition: none; } }",
+    ".boss-battle { position: relative; height: 68px; overflow: hidden; border-radius: 6px; background: #091c36 center / cover; } .boss-battle canvas { width: 100%; height: 68px; image-rendering: crisp-edges; image-rendering: pixelated; }",
+    ".boss-name { position: absolute; left: 8px; top: 3px; font: bold 9px ui-monospace, monospace; color: #b9ddff; text-shadow: 0 1px 2px #091c36; }",
+    ".boss-hp { position: absolute; left: 8px; right: 8px; bottom: 3px; height: 3px; background: #38bdf82e; } .boss-hp-fill { height: 100%; background: #38bdf8; box-shadow: 0 0 4px #38bdf8; } .boss-hp::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(to right, transparent 0, transparent calc(5% - 2px), #091c36 calc(5% - 2px), #091c36 5%); }",
+    "@keyframes glass-spin { to { transform: rotate(360deg); } }",
+    "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning { animation: none; } }",
     ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
     ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }",
     ".receipt { background: rgba(74, 222, 128, 0.12); } .receipt .summary { color: #86efac; }",
@@ -3736,7 +3737,7 @@
   function optimisticProgress() {
     if (state.progress) return;
     setProgress({ active: true, elapsed_ms: 0, boss_mode: false, boss_hp: 1,
-      boss_name: "Layout Golem", thought: "Locating the selected target",
+      boss_name: "Layout Golem", thought: "",
       steps: [
         { id: "locate", label: "Locking target and layout", state: "active" },
         { id: "think", label: "Preparing response", state: "pending" },
@@ -3761,35 +3762,130 @@
           return;
         }
         renderProgress();
-      }, 250);
+      }, 120);
     }
     if (wasActive !== Boolean(state.progress)) renderBlade();
     else renderProgress();
     return state.progress;
   }
 
+  // The shared packer emits non-interlaced 8-bit RGBA PNG strips. Decode their
+  // bytes without image URLs so the host's img-src policy stays fully enforced.
+  async function spriteCanvas(dataURL, key) {
+    if (typeof dataURL !== "string" || !dataURL.startsWith("data:image/png;base64,")) {
+      throw new Error("Invalid sprite: " + key);
+    }
+    const bytes = Uint8Array.from(atob(dataURL.slice(22)), function (c) { return c.charCodeAt(0); });
+    const data = new DataView(bytes.buffer);
+    if (bytes.length < 33 || data.getUint32(0) !== 0x89504e47 || data.getUint32(4) !== 0x0d0a1a0a) {
+      throw new Error("Invalid PNG: " + key);
+    }
+    const width = data.getUint32(16), height = data.getUint32(20);
+    if (data.getUint32(8) !== 13 || data.getUint32(12) !== 0x49484452 ||
+        width !== (key === "arena-bg" ? 560 : 256) || height !== (key === "arena-bg" ? 112 : 64) ||
+        bytes[24] !== 8 || bytes[25] !== 6 || bytes[26] || bytes[27] || bytes[28]) {
+      throw new Error("Unsupported sprite PNG layout: " + key);
+    }
+    const chunks = [];
+    let ended = false;
+    for (let offset = 8; offset + 12 <= bytes.length;) {
+      const length = data.getUint32(offset), type = data.getUint32(offset + 4);
+      if (length > bytes.length - offset - 12) throw new Error("Truncated PNG: " + key);
+      if (type === 0x49444154) chunks.push(bytes.slice(offset + 8, offset + 8 + length));
+      offset += length + 12;
+      if (type === 0x49454e44) { ended = true; break; }
+    }
+    if (!ended || !chunks.length) throw new Error("Incomplete PNG: " + key);
+    const stream = new Blob(chunks).stream().pipeThrough(new DecompressionStream("deflate"));
+    const raw = new Uint8Array(await new Response(stream).arrayBuffer());
+    const stride = width * 4;
+    if (raw.length !== (stride + 1) * height) throw new Error("Invalid sprite pixels: " + key);
+    const pixels = new Uint8ClampedArray(width * height * 4);
+    for (let y = 0; y < height; y += 1) {
+      const filter = raw[y * (stride + 1)];
+      if (filter > 4) throw new Error("Invalid PNG filter: " + key);
+      for (let x = 0; x < stride; x += 1) {
+        const index = y * stride + x;
+        const left = x >= 4 ? pixels[index - 4] : 0;
+        const up = y > 0 ? pixels[index - stride] : 0;
+        const corner = x >= 4 && y > 0 ? pixels[index - stride - 4] : 0;
+        let predictor = 0;
+        if (filter === 1) predictor = left;
+        if (filter === 2) predictor = up;
+        if (filter === 3) predictor = Math.floor((left + up) / 2);
+        if (filter === 4) {
+          const p = left + up - corner;
+          const a = Math.abs(p - left), b = Math.abs(p - up), c = Math.abs(p - corner);
+          predictor = a <= b && a <= c ? left : b <= c ? up : corner;
+        }
+        pixels[index] = (raw[y * (stride + 1) + x + 1] + predictor) & 255;
+      }
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = width; canvas.height = height;
+    canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    return canvas;
+  }
+
+  const spriteAtlases = new WeakMap();
   function bossBanner() {
     const banner = h("div", { class: "boss-battle", role: "img" });
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 264 40");
-    svg.setAttribute("aria-hidden", "true");
-    [
-      ["M24 5L42 17 24 30 6 17Z M24 12L36 20 24 33 12 20Z", "prism-hero", "#77dcff"],
-      ["M48 20L63 15 59 20 63 25Z", "prism-slash", "#b4f4ff"],
-      ["M222 11L217 4 231 10 242 6 240 16 251 21 242 32 223 33 214 24Z", "boss-monster", "#528ac7"],
-      ["M224 20L229 21 M235 20L239 18", "boss-eyes", "none"],
-    ].forEach(function (part) {
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", part[0]);
-      path.setAttribute("class", part[1]);
-      path.setAttribute("fill", part[2]);
-      path.setAttribute("stroke", "#a1e9ff");
-      svg.appendChild(path);
-    });
-    banner.append(svg, h("span", { class: "boss-name" }),
+    banner.append(h("canvas", { class: "boss-arena", "aria-hidden": "true" }),
+      h("span", { class: "boss-name" }),
       h("div", { class: "boss-hp" }, h("div", { class: "boss-hp-fill" })));
     return banner;
+  }
+
+  function drawBoss(boss, key, phase, travel, victory, recoil) {
+    const sources = state.config.sprites;
+    if (boss.spriteSources !== sources) {
+      boss.spriteSources = sources;
+      boss.spriteAtlas = null;
+      boss.dataset.loaded = "false";
+      if (!spriteAtlases.has(sources)) {
+        spriteAtlases.set(sources, Promise.all(Object.entries(sources).map(async function ([name, url]) {
+          return [name, await spriteCanvas(url, name)];
+        })).then(function (entries) { return Object.fromEntries(entries); }));
+      }
+      spriteAtlases.get(sources).then(function (atlas) {
+        if (boss.spriteSources !== sources) return;
+        boss.spriteAtlas = atlas;
+        boss.dataset.loaded = String(Object.keys(atlas).length);
+        if (boss.isConnected) renderProgress();
+      }).catch(function () {
+        if (boss.spriteSources !== sources) return;
+        boss.dataset.loaded = "error";
+        boss.setAttribute("aria-label", "Arena unavailable");
+        boss.querySelector(".boss-name").textContent = "ARENA UNAVAILABLE";
+      });
+    }
+    const canvas = boss.querySelector("canvas");
+    const width = Math.max(1, Math.round(boss.clientWidth));
+    if (canvas.width !== width || canvas.height !== 68) { canvas.width = width; canvas.height = 68; }
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, width, 68);
+    const atlas = boss.spriteAtlas;
+    const heroFrame = victory ? 3 : [0, 0, 1, 2][phase];
+    const foeFrame = victory || recoil ? 3 : [0, 1, 0, 2][phase];
+    boss.dataset.heroFrame = String(heroFrame);
+    boss.dataset.foeFrame = String(foeFrame);
+    boss.dataset.travel = String(travel);
+    if (!atlas) return;
+    const background = atlas["arena-bg"];
+    if (background) {
+      const scale = Math.max(width / 560, 68 / 112);
+      ctx.drawImage(background, (width - 560 * scale) / 2, (68 - 112 * scale) / 2, 560 * scale, 112 * scale);
+    }
+    function sprite(name, frame, x, y, size, alpha) {
+      if (!atlas[name]) return;
+      ctx.globalAlpha = alpha;
+      ctx.drawImage(atlas[name], frame * 64, 0, 64, 64, x, y, size, size);
+      ctx.globalAlpha = 1;
+    }
+    sprite("prism-hero", heroFrame, 8, 16, 48, 1);
+    if (!victory) sprite("prism-slash", phase, 48 + Math.max(0, width - 138) * travel, 24, 34, 1);
+    sprite(key, foeFrame, width - 58, 15, 50, victory ? 0.28 : 1);
   }
 
   function renderProgress() {
@@ -3798,36 +3894,57 @@
     const elapsed = Math.max(0, Number(p.elapsed_ms) || 0) + performance.now() - progressReceived;
     if (!progressCard) {
       progressCard = h("div", { class: "progress-card", role: "status", "aria-live": "polite" },
-        h("div", { class: "progress-head" }, h("span", { class: "progress-stage" }),
-          h("span", { class: "progress-time", "aria-live": "off" })),
         h("ul", { class: "progress-steps" }), h("p", { class: "progress-thought" }));
     }
     if (state.tab === "chat" && progressCard.parentNode !== els.stream) els.stream.appendChild(progressCard);
     const steps = Array.isArray(p.steps) ? p.steps : [];
-    const active = steps.find(function (step) { return step.state === "active"; });
-    progressCard.querySelector(".progress-stage").textContent = active ? active.label : "Working";
-    progressCard.querySelector(".progress-time").textContent = (elapsed / 1000).toFixed(1) + "s";
-    progressCard.querySelector(".progress-thought").textContent = String(p.thought || "").replace(/\s+/g, " ").slice(0, 240);
+    const activeIndex = steps.findIndex(function (step) { return step.state === "active"; });
+    const timedIndex = activeIndex < 0 ? steps.length - 1 : activeIndex;
+    let thoughtText = String(p.thought || "").replace(/\s+/g, " ").trim().slice(0, 240);
+    if (steps.some(function (step) { return step.label === thoughtText; })) thoughtText = "";
+    const thought = progressCard.querySelector(".progress-thought");
+    if (thought.textContent !== thoughtText) thought.textContent = thoughtText;
+    thought.hidden = !thoughtText;
     const list = progressCard.querySelector(".progress-steps");
     const signature = JSON.stringify(steps);
     if (list.dataset.steps !== signature) {
       list.textContent = "";
-      steps.forEach(function (step) {
-        list.appendChild(h("li", { "data-state": step.state },
+      steps.forEach(function (step, index) {
+        const item = h("li", { "data-state": step.state },
           h("span", { class: "progress-dot" + (step.state === "active" ? " spinning" : ""),
             text: step.state === "done" ? "✓" : step.state === "active" ? "" : "○", "aria-hidden": "true" }),
-          h("span", { text: step.label })));
+          h("span", { text: step.label }));
+        if (index === timedIndex) item.appendChild(h("span", { class: "progress-time", "aria-live": "off" }));
+        list.appendChild(item);
       });
       list.dataset.steps = signature;
     }
+    const timer = list.querySelector(".progress-time");
+    if (timer) timer.textContent = (elapsed / 1000).toFixed(1) + "s";
     let boss = progressCard.querySelector(".boss-battle");
     if (p.boss_mode === true || elapsed >= 11000) {
-      if (!boss) { boss = bossBanner(); progressCard.appendChild(boss); }
+      if (!boss) { boss = bossBanner(); progressCard.prepend(boss); }
       const name = p.boss_name || "Layout Golem";
-      boss.setAttribute("aria-label", "Prism Hero vs. " + name + ". Working on your request.");
-      boss.querySelector(".boss-name").textContent = name;
       const hp = Math.max(0, Math.min(1, Number.isFinite(p.boss_hp) ? p.boss_hp : 1));
-      boss.querySelector(".boss-hp-fill").style.transform = "scaleX(" + hp + ")";
+      const victory = hp === 0 || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; }));
+      const key = "boss-" + (["hydra", "wyrm", "lich", "specter"].find(function (kind) {
+        return name.toLowerCase().includes(kind);
+      }) || "golem");
+      const now = performance.now();
+      if (boss.dataset.key === key && hp < Number(boss.dataset.hp)) boss.recoilUntil = now + 360;
+      else if (boss.dataset.key !== key) boss.recoilUntil = 0;
+      boss.dataset.key = key;
+      boss.dataset.hp = String(hp);
+      boss.dataset.victory = String(victory);
+      boss.setAttribute("aria-label", "Prism Hero vs. " + name + (victory ? ". Complete." : ". Working on your request."));
+      const nameplate = boss.querySelector(".boss-name");
+      if (nameplate.textContent !== name.toUpperCase()) nameplate.textContent = name.toUpperCase();
+      boss.querySelector(".boss-hp-fill").style.width = (hp * 100) + "%";
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const phase = reduced ? 0 : Math.floor(now / 120) % 4;
+      drawBoss(boss, key, phase, reduced ? 0.5 : (now % 1200) / 1200,
+        victory, !reduced && now < boss.recoilUntil);
+      if (boss.dataset.loaded === "error") boss.querySelector(".boss-name").textContent = "ARENA UNAVAILABLE";
     } else if (boss) { boss.remove(); }
   }
 
@@ -4701,7 +4818,7 @@
     updateConfig: function (nextCfg) {
       const cfg = nextCfg && typeof nextCfg === "object" ? nextCfg : {};
       const normalized = normalizeConfig(cfg);
-      ["liveEdit", "watch"].forEach(function (key) {
+      ["liveEdit", "watch", "sprites"].forEach(function (key) {
         if (!Object.prototype.hasOwnProperty.call(cfg, key)) {
           normalized[key] = state.config[key];
         }

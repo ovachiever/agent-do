@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 import QuartzCore
 
 func emit(_ object: Any) {
@@ -636,7 +637,7 @@ struct TurnProgress {
   static var optimistic: TurnProgress {
     TurnProgress([
       "active": true, "elapsed_ms": 0.0, "boss_mode": false,
-      "boss_name": "Layout Golem", "boss_hp": 1.0, "thought": "Locating the selected target",
+      "boss_name": "Layout Golem", "boss_hp": 1.0, "thought": "",
       "steps": [
         ["id": "locate", "label": "Locking target and layout", "state": "active"],
         ["id": "think", "label": "Preparing response", "state": "pending"],
@@ -652,86 +653,142 @@ struct TurnProgress {
 }
 
 final class BossBattleView: NSView {
-  let slash = CAShapeLayer()
-  let hp = CALayer()
+  static let spriteKeys = [
+    "arena-bg", "prism-hero", "prism-slash", "boss-hydra", "boss-wyrm",
+    "boss-golem", "boss-lich", "boss-specter",
+  ]
+  static let sprites: [String: CGImage] = {
+    let directory =
+      ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"].map {
+        URL(fileURLWithPath: $0)
+      }
+      ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+      .appendingPathComponent("assets/sprites")
+    return Dictionary(
+      uniqueKeysWithValues: spriteKeys.compactMap { key in
+        guard
+          let source = CGImageSourceCreateWithURL(
+            directory.appendingPathComponent(key + ".png") as CFURL, nil),
+          let image = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          image.width == (key == "arena-bg" ? 560 : 256),
+          image.height == (key == "arena-bg" ? 112 : 64)
+        else { return nil }
+        return (key, image)
+      })
+  }()
+  static let frames: [String: [CGImage]] = sprites.mapValues { image in
+    guard image.width == 256 else { return [image] }
+    return (0..<4).compactMap {
+      image.cropping(to: CGRect(x: $0 * 64, y: 0, width: 64, height: 64))
+    }
+  }
   let name = NSTextField(labelWithString: "")
+  private(set) var bossKey = "boss-golem"
+  private(set) var health = 1.0
+  private(set) var heroFrame = 0
+  private(set) var foeFrame = 0
+  private(set) var slashFrame = 0
+  private(set) var travel = 0.0
+  private(set) var victory = false
+  private var recoilUntil = 0.0
+
   override init(frame: NSRect) {
     super.init(frame: frame)
     wantsLayer = true
-    layer?.backgroundColor =
-      NSColor(calibratedRed: 0.035, green: 0.11, blue: 0.21, alpha: 1).cgColor
     layer?.cornerRadius = 6
     layer?.masksToBounds = true
-    func shape(_ points: [CGPoint], color: NSColor) -> CAShapeLayer {
-      let path = CGMutablePath()
-      path.addLines(between: points)
-      path.closeSubpath()
-      let shape = CAShapeLayer()
-      shape.path = path
-      shape.fillColor = color.cgColor
-      shape.strokeColor = selectionCyan.cgColor
-      shape.lineWidth = 1
-      return shape
-    }
-    let hero = shape(
-      [
-        CGPoint(x: 10, y: 28), CGPoint(x: 27, y: 43),
-        CGPoint(x: 44, y: 28), CGPoint(x: 27, y: 13),
-      ], color: glassBlue)
-    layer?.addSublayer(hero)
-    let facet = shape(
-      [CGPoint(x: 27, y: 43), CGPoint(x: 27, y: 13), CGPoint(x: 44, y: 28)], color: selectionCyan)
-    layer?.addSublayer(facet)
-    let monster = shape(
-      [
-        CGPoint(x: 220, y: 15), CGPoint(x: 211, y: 26),
-        CGPoint(x: 219, y: 35), CGPoint(x: 215, y: 44), CGPoint(x: 230, y: 37),
-        CGPoint(x: 241, y: 43), CGPoint(x: 239, y: 31), CGPoint(x: 250, y: 25),
-        CGPoint(x: 241, y: 14),
-      ], color: glassBlue)
-    layer?.addSublayer(monster)
-    let slashPath = CGMutablePath()
-    slashPath.addLines(between: [
-      CGPoint(x: 49, y: 27), CGPoint(x: 64, y: 33), CGPoint(x: 60, y: 27), CGPoint(x: 64, y: 22),
-    ])
-    slashPath.closeSubpath()
-    slash.path = slashPath
-    slash.fillColor = selectionCyan.cgColor
-    layer?.addSublayer(slash)
-    let track = CALayer()
-    track.frame = CGRect(x: 68, y: 7, width: 178, height: 3)
-    track.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
-    layer?.addSublayer(track)
-    hp.frame = track.frame
-    hp.backgroundColor = selectionCyan.cgColor
-    layer?.addSublayer(hp)
-    name.frame = CGRect(x: 68, y: 31, width: 145, height: 17)
-    name.font = .systemFont(ofSize: 10)
+    name.font = .monospacedSystemFont(ofSize: 9, weight: .bold)
     name.textColor = .init(calibratedRed: 0.72, green: 0.87, blue: 1, alpha: 1)
     addSubview(name)
-    heightAnchor.constraint(equalToConstant: 56).isActive = true
-    widthAnchor.constraint(equalToConstant: 264).isActive = true
+    heightAnchor.constraint(equalToConstant: 68).isActive = true
   }
   required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-  override func viewDidMoveToWindow() {
-    super.viewDidMoveToWindow()
-    slash.removeAllAnimations()
-    if window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      let motion = CABasicAnimation(keyPath: "transform.translation.x")
-      motion.fromValue = 0
-      motion.toValue = 150
-      motion.duration = 1.2
-      motion.repeatCount = .infinity
-      slash.add(motion, forKey: "light-slash")
-    }
+  override func layout() {
+    super.layout()
+    name.frame = CGRect(x: 8, y: bounds.height - 17, width: max(0, bounds.width - 16), height: 14)
+  }
+  func reset() {
+    health = 1
+    recoilUntil = 0
+    victory = false
   }
   func update(_ progress: TurnProgress) {
-    name.stringValue = progress.name
-    setAccessibilityLabel("Prism Hero vs. " + progress.name + ". Working on your request.")
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    hp.frame.size.width = 178 * progress.hp
-    CATransaction.commit()
+    let key =
+      ["hydra", "wyrm", "lich", "specter"].first {
+        progress.name.lowercased().contains($0)
+      }.map { "boss-" + $0 } ?? "boss-golem"
+    if key == bossKey && progress.hp < health {
+      recoilUntil = ProcessInfo.processInfo.systemUptime + 0.36
+    } else if key != bossKey {
+      recoilUntil = 0
+    }
+    bossKey = key
+    health = progress.hp
+    victory =
+      progress.hp == 0
+      || (!progress.steps.isEmpty && progress.steps.allSatisfy { $0["state"] == "done" })
+    name.stringValue = progress.name.uppercased()
+    setAccessibilityLabel(
+      "Prism Hero vs. " + progress.name + (victory ? ". Complete." : ". Working on your request."))
+    tick()
+  }
+  func tick(
+    now: Double = ProcessInfo.processInfo.systemUptime,
+    reducedMotion: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+  ) {
+    let phase = reducedMotion ? 0 : Int(now / 0.12) % 4
+    heroFrame = victory ? 3 : [0, 0, 1, 2][phase]
+    foeFrame = victory || (!reducedMotion && now < recoilUntil) ? 3 : [0, 1, 0, 2][phase]
+    slashFrame = phase
+    travel = reducedMotion ? 0.5 : now.truncatingRemainder(dividingBy: 1.2) / 1.2
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    guard let context = NSGraphicsContext.current?.cgContext else { return }
+    context.interpolationQuality = .none
+    context.setShouldAntialias(false)
+    NSColor(calibratedRed: 0.035, green: 0.11, blue: 0.21, alpha: 1).setFill()
+    bounds.fill()
+    func sprite(_ key: String, frame: Int, rect: CGRect, alpha: CGFloat = 1) {
+      guard let frames = Self.frames[key], frames.indices.contains(frame) else { return }
+      context.saveGState()
+      context.setAlpha(alpha)
+      context.draw(frames[frame], in: rect)
+      context.restoreGState()
+    }
+    if let bg = Self.sprites["arena-bg"] {
+      let scale = max(bounds.width / 560, bounds.height / 112)
+      context.draw(
+        bg,
+        in: CGRect(
+          x: (bounds.width - 560 * scale) / 2,
+          y: (bounds.height - 112 * scale) / 2, width: 560 * scale, height: 112 * scale))
+    }
+    sprite("prism-hero", frame: heroFrame, rect: CGRect(x: 8, y: 4, width: 48, height: 48))
+    if !victory {
+      sprite(
+        "prism-slash", frame: slashFrame,
+        rect: CGRect(x: 48 + max(0, bounds.width - 138) * travel, y: 10, width: 34, height: 34))
+    }
+    sprite(
+      bossKey, frame: foeFrame,
+      rect: CGRect(x: bounds.width - 58, y: 3, width: 50, height: 50), alpha: victory ? 0.28 : 1)
+    let width = max(0, bounds.width - 16)
+    let cyan = NSColor(calibratedRed: 56 / 255, green: 189 / 255, blue: 248 / 255, alpha: 1)
+    for index in 0..<20 {
+      let segment = CGRect(
+        x: 8 + CGFloat(index) * width / 20, y: 3,
+        width: max(0, width / 20 - 2), height: 3)
+      context.setFillColor(cyan.withAlphaComponent(0.18).cgColor)
+      context.fill(segment)
+      if Double(index) < health * 20 {
+        context.saveGState()
+        context.setShadow(offset: .zero, blur: 3, color: cyan.cgColor)
+        context.setFillColor(cyan.cgColor)
+        context.fill(segment)
+        context.restoreGState()
+      }
+    }
   }
 }
 
@@ -1098,13 +1155,15 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     setProgress(.optimistic)
   }
   func setProgress(_ next: TurnProgress?) {
+    if progress == nil { bossBattle.reset() }
     progress = next?.active == true ? next : nil
     progressTimer?.invalidate()
     progressTimer = nil
     if progress != nil {
-      progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+      progressTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
         guard let self, let progress = self.progress else { return }
         self.progressTime.stringValue = progress.seconds
+        if progress.boss { self.bossBattle.tick() }
       }
     }
     render()
@@ -1114,9 +1173,14 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     progressTime.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     progressTime.textColor = selectionCyan
     progressTime.stringValue = progress.seconds
-    let title = progress.steps.first { $0["state"] == "active" }?["label"] ?? "Working"
-    var views: [NSView] = [row([text(title, size: 11, color: .white), progressTime])]
-    for step in progress.steps {
+    var views: [NSView] = []
+    if progress.boss {
+      bossBattle.update(progress)
+      views.append(bossBattle)
+    }
+    let timedIndex =
+      progress.steps.firstIndex { $0["state"] == "active" } ?? (progress.steps.count - 1)
+    for (index, step) in progress.steps.enumerated() {
       let active = step["state"] == "active"
       let bullet: NSView
       if active {
@@ -1130,18 +1194,24 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       } else {
         bullet = text(step["state"] == "done" ? "✓" : "○", size: 11, color: selectionCyan)
       }
-      views.append(
-        row([bullet, text(step["label"] ?? "", size: 11, color: active ? .white : mutedText)]))
+      var fields = [
+        bullet, text(step["label"] ?? "", size: 11, color: active ? .white : mutedText),
+      ]
+      if index == timedIndex { fields += [spacer(), progressTime] }
+      views.append(row(fields))
     }
-    views.append(
-      text(
-        progress.thought, size: 11,
-        color: .init(calibratedRed: 0.70, green: 0.83, blue: 0.95, alpha: 1)))
-    if progress.boss {
-      bossBattle.update(progress)
-      views.append(bossBattle)
+    if !progress.thought.isEmpty
+      && !progress.steps.contains(where: { $0["label"] == progress.thought })
+    {
+      views.append(
+        text(
+          progress.thought, size: 11,
+          color: .init(calibratedRed: 0.70, green: 0.83, blue: 0.95, alpha: 1)))
     }
     let card = add(views, tint: glassBlue)
+    for view in views where view is NSStackView || view === bossBattle {
+      view.widthAnchor.constraint(equalTo: card.widthAnchor, constant: -20).isActive = true
+    }
     card.layer?.borderColor = glassBlue.withAlphaComponent(0.45).cgColor
     card.layer?.borderWidth = 1
   }
@@ -1792,6 +1862,19 @@ func selfTest() throws {
     visible(["Locking target and layout", "Preparing response", "Verifying changes"])
       && !all(NSProgressIndicator.self, in: surface).isEmpty
       && all(BossBattleView.self, in: surface).isEmpty, "normal checklist, no boss")
+  try check(TurnProgress.optimistic.thought.isEmpty, "optimistic thought is empty")
+  try check(
+    all(NSTextField.self, in: surface).filter { $0.stringValue == "Locking target and layout" }
+      .count == 1,
+    "active checklist label appears once")
+  try check(
+    (hud.progressTime.superview as? NSStackView)?.arrangedSubviews.last === hud.progressTime
+      && hud.progressTime.superview?.subviews.contains(where: {
+        ($0 as? NSTextField)?.stringValue == "Locking target and layout"
+      }) == true, "timer belongs to active row")
+  try check(
+    BossBattleView.sprites.count == 8 && BossBattleView.frames["prism-hero"]?.count == 4,
+    "all eight sprite assets decode and frame strips crop")
   let bossCommand: [String: Any] = [
     "type": "progress", "active": true, "elapsed_ms": 12000.0,
     "boss_mode": true, "boss_name": "Line-Wrap Hydra", "boss_hp": 0.4,
@@ -1806,9 +1889,56 @@ func selfTest() throws {
   hud.apply(try decode(progressWire))
   draw()
   try check(
-    visible(["Line-Wrap Hydra", "Checking line wrapping", "✓"])
+    visible(["LINE-WRAP HYDRA", "Checking line wrapping", "✓"])
       && all(BossBattleView.self, in: surface).count == 1
-      && abs(hud.bossBattle.hp.frame.width - 71.2) < 0.1, "boss reveal and HP")
+      && hud.bossBattle.health == 0.4, "boss reveal and HP")
+  try check(hud.bossBattle.bossKey == "boss-hydra", "boss name selects hydra sprite")
+  try check(
+    (hud.bossBattle.superview as? NSStackView)?.arrangedSubviews.first === hud.bossBattle,
+    "arena precedes checklist")
+  var duplicateThought = bossCommand
+  duplicateThought["thought"] = "Drafting response"
+  hud.apply(duplicateThought)
+  draw()
+  try check(
+    all(NSTextField.self, in: surface).filter { $0.stringValue == "Drafting response" }.count == 1,
+    "thought matching a step is hidden")
+  for (name, key) in [
+    ("Slop Wyrm", "boss-wyrm"), ("Formula Lich", "boss-lich"),
+    ("Drift Specter", "boss-specter"), ("Layout Golem", "boss-golem"),
+  ] {
+    var command = bossCommand
+    command["boss_name"] = name
+    hud.bossBattle.update(TurnProgress(command)!)
+    try check(hud.bossBattle.bossKey == key, "boss sprite mapping: " + name)
+  }
+  hud.bossBattle.update(TurnProgress(bossCommand)!)
+  for (phase, hero, foe) in [(0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 2, 2)] {
+    hud.bossBattle.tick(now: Double(phase) * 0.12 + 0.01, reducedMotion: false)
+    try check(
+      hud.bossBattle.heroFrame == hero && hud.bossBattle.foeFrame == foe, "combat frame loop")
+  }
+  var hit = bossCommand
+  hit["boss_hp"] = 0.2
+  hud.bossBattle.update(TurnProgress(hit)!)
+  hud.bossBattle.tick(reducedMotion: false)
+  try check(hud.bossBattle.foeFrame == 3, "HP drop recoils")
+  hud.bossBattle.tick(now: 1, reducedMotion: true)
+  try check(
+    hud.bossBattle.heroFrame == 0 && hud.bossBattle.foeFrame == 0 && hud.bossBattle.travel == 0.5,
+    "reduced motion freezes combat")
+  var won = bossCommand
+  won["boss_hp"] = 0.0
+  won["steps"] = [["id": "done", "label": "Saved checkpoint", "state": "done"]]
+  hud.apply(won)
+  draw()
+  try check(
+    hud.bossBattle.victory && hud.bossBattle.heroFrame == 3 && hud.bossBattle.foeFrame == 3,
+    "victory and defeated frames")
+  try check(
+    hud.progressTime.superview?.subviews.contains(where: {
+      ($0 as? NSTextField)?.stringValue == "Saved checkpoint"
+    }) == true, "timer moves to final row without an active step")
   var finished = bossCommand
   finished["active"] = false
   hud.apply(finished)

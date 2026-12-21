@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent-design"))
 
 from glass_core import GlassAnchor, GlassModelRouter, TextPatchUnit, classify_target
 from glass_harness import DEFAULT_MODEL
+from glass_sprites import sprite_data_urls
 from types import SimpleNamespace
 
 from design_browser import DesignError
@@ -3140,6 +3141,7 @@ def run_canvas(args: argparse.Namespace) -> int:
     sink_path.touch(exist_ok=True)
 
     overlay_config = {
+        "sprites": sprite_data_urls(),
         "bindingName": BINDING_NAME,
         "tokens": design_ctx["tokens"],
         "primitives": design_ctx["primitives"],
