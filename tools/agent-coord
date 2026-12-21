@@ -307,6 +307,7 @@ Commands:
   project inspect                        Read coord-project/1 identity, migration and capabilities
   lead directory                         Current responsibility, presence and pending obligations
   work sync                              Reconcile Manna mutations and unresolved exchanges into coord-wake/1
+  work continue <item> [--note <text>]    Lead/operator continuation of the existing active worker
   work dispatch-bind <item> --parent-lead <id>  Record this authenticated caller as the dispatching Lead
   work ask <item> --operation <id> --note <text> [--reply-to <drop>]
                                          Durable question/reply, routed from current work responsibility
@@ -2179,8 +2180,94 @@ def reduce_pulse(existing: dict[str, Any] | None, payload: dict[str, Any]) -> di
         return None
 
     state["updated_at"] = now_iso()
+    if event in {"PreToolUse", "PostToolUse"}:
+        state["tool_progress_at"] = now().isoformat()
     state["event_count"] = int(state.get("event_count", 0) or 0) + 1
     return state
+
+
+def valid_wake_instruction(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        return len(value.encode("utf-8")) <= 2048 and all(
+            ch in "\t\n" or (ord(ch) >= 32 and not 127 <= ord(ch) <= 159) for ch in value)
+    except UnicodeError:
+        return False
+
+
+def wake_instruction(drop: dict[str, Any]) -> str:
+    value = (drop.get("for_work") or {}).get("wake_instruction")
+    return value if valid_wake_instruction(value) else WAKE_INSTRUCTION
+
+
+def reverse_jsonl(stream):
+    """Read complete tail records, including lines larger than a read block."""
+    position = stream.seek(0, os.SEEK_END)
+    fragments = []
+    while position:
+        size = min(position, 65536)
+        position -= size
+        stream.seek(position)
+        parts = stream.read(size).split(b"\n")
+        if len(parts) == 1:
+            fragments.append(parts[0])
+            continue
+        yield b"".join([parts[-1], *reversed(fragments)])
+        yield from reversed(parts[1:-1])
+        fragments = [parts[0]]
+    if fragments:
+        yield b"".join(reversed(fragments))
+
+
+def codex_capacity_failure(session: str) -> dict[str, Any] | None:
+    """Observe the latest turn only. Incomplete/ambiguous evidence cannot retry."""
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", session):
+        return None
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        paths = list((home / "sessions").glob(f"*/*/*/rollout-*-{session}.jsonl"))
+        if not paths:
+            return None
+        path = max(paths, key=lambda p: p.stat().st_mtime_ns)
+        with path.open("rb") as stream:
+            stat = os.fstat(stream.fileno())
+            failure = None
+            for raw in reverse_jsonl(stream):
+                if not raw.strip():
+                    continue
+                row = json.loads(raw)
+                if not isinstance(row, dict):
+                    return None
+                payload = row.get("payload") or {}
+                if not isinstance(payload, dict):
+                    return None
+                kind = payload.get("type")
+                boundary = kind in {"turn_started", "UserMessage", "user_message"} or payload.get("role") == "user"
+                if boundary:
+                    break
+                if kind == "task_complete":
+                    if failure:
+                        break
+                    error = payload.get("error")
+                    if not isinstance(error, dict) or not (
+                            error.get("codex_error_info") == "server_overloaded"
+                            or "at capacity" in str(error.get("message") or "").lower()):
+                        return None
+                    turn = payload.get("turn_id")
+                    stamp = row.get("timestamp") or payload.get("completed_at") or row.get("completed_at")
+                    failed_at = (datetime.fromtimestamp(stamp, timezone.utc)
+                                 if isinstance(stamp, (int, float)) and not isinstance(stamp, bool) else parse_iso(stamp))
+                    if not isinstance(turn, str) or not turn or not failed_at or failed_at.tzinfo is None:
+                        return None
+                    failure = {"turn_id": turn, "failed_at": failed_at.timestamp(), "tool_progress": False}
+                elif failure and kind in {"CommandExecution", "custom_tool_call", "function_call"}:
+                    failure["tool_progress"] = True
+            if failure:
+                return {**failure, "path": path, "stat": (stat.st_ino, stat.st_size, stat.st_mtime_ns)}
+    except (OSError, ValueError, UnicodeError, OverflowError):
+        return None
+    return None
 
 
 def pulse_agent_id(session_key: str) -> str:
@@ -3213,6 +3300,8 @@ class CoordStore:
             updated["agent_id"] = self.agent_id
             pulse[self.agent_id] = updated
             self._save_pulse(pulse)
+            if payload.get("hook_event_name") in {"PreToolUse", "PostToolUse"}:
+                self._settle_recovery_progress(self.agent_id, updated["tool_progress_at"])
             return updated
 
     def record_explicit_pulse(
@@ -3238,6 +3327,8 @@ class CoordStore:
             state["agent_id"] = agent_id
             state["status"] = status
             state["updated_at"] = timestamp
+            if status == "working" and activity and not clear_activity:
+                state["tool_progress_at"] = timestamp
             if clear_activity:
                 state.pop("activity", None)
             elif activity is not None:
@@ -3250,6 +3341,8 @@ class CoordStore:
             if changed:
                 pulse[agent_id] = state
                 self._save_pulse(pulse)
+                if status == "working" and activity and not clear_activity:
+                    self._settle_recovery_progress(agent_id, timestamp)
             return state, changed
 
     def branch_mismatch(self, focus: dict[str, Any] | None = None) -> dict[str, Any] | None:
@@ -4470,11 +4563,196 @@ class CoordStore:
             owner=owner, path=event.get("path") or ".manna/issues.jsonl", note=note, kind="action",
             request_digest=hashlib.sha256(json.dumps([source_event, owner, note], sort_keys=True).encode()).hexdigest(), field="for_work")
 
+    @staticmethod
+    def _settle_recovery(drops: list[dict[str, Any]], item: str, reason: str,
+                         actions: tuple[str, ...] = ("continue", "stalled")) -> list[str]:
+        settled = []
+        for drop in drops:
+            event = drop.get("for_work") or {}
+            if event.get("event_id") not in {f"{action}:{item}" for action in actions} or drop.get("status") == "resolved":
+                continue
+            drop["status"] = "resolved"
+            drop["resolved"] = {"by": "coord", "at": now_iso(), "reason": reason,
+                                "evidence": item, "revision": drop["revision"]}
+            drop["history"].append({"event": "resolved", **drop["resolved"]})
+            settled.append(drop["id"])
+        return settled
+
+    def _settle_recovery_progress(self, agent_id: str, stamp: str) -> None:
+        """Caller holds the Coord lock; pulse evidence never takes a board lock."""
+        principal = (self._load_agents().get(agent_id) or {}).get("manna") or {}
+        drops = self._load_drops()
+        changed = False
+        for drop in drops:
+            event = drop.get("for_work") or {}
+            worker = event.get("worker_principal") or {}
+            at, updated = parse_iso(stamp), parse_iso(drop.get("updated_at"))
+            if (event.get("action") in {"continue", "stalled"} and worker.get("proof")
+                    and all(principal.get(k) == worker.get(k) for k in ("session", "proof"))
+                    and at and updated and at > updated):
+                changed |= bool(self._settle_recovery(drops, event["item"], "Claimant resumed tool progress", (event["action"],)))
+        if changed:
+            self._save_drops(drops)
+
+    @staticmethod
+    def _continue_instruction(item: str, note: str | None = None) -> str:
+        instruction = (f"Continue {item} from your existing claim and current worktree state. "
+                       "Run agent-do coord drops --for-me, verify what already passed before the interruption, "
+                       "and finish the remaining verification and closure steps.")
+        if note is not None:
+            if not valid_wake_instruction(note):
+                raise CoordinationRefused("invalid_request", "Lead note must be nonempty text without control characters")
+            instruction += " Lead note: " + note.strip()
+        if not valid_wake_instruction(instruction):
+            raise CoordinationRefused("invalid_request", "Continuation instruction exceeds 2048 UTF-8 bytes")
+        return instruction
+
+    def _recovery_drop(self, drops: list[dict[str, Any]], view: dict[str, Any], item: str,
+                       action: str, principal: dict[str, Any] | None, worker: dict[str, Any],
+                       note: str, attempts: int, turn_id: str | None) -> dict[str, Any]:
+        """One semantic recovery record per item; revisions retain transport history."""
+        event_id = f"{action}:{item}"
+        event = {"event_id": event_id, "action": action, "item": item,
+                 "role": "worker" if action == "continue" else "lead", "path": ".manna/issues.jsonl",
+                 "auto_attempts": attempts, "last_turn_id": turn_id, "worker_principal": worker,
+                 "board_id": view["board_id"], "principal": principal}
+        if action == "continue":
+            event["wake_instruction"] = note
+        drop = next((d for d in drops if (d.get("for_work") or {}).get("event_id") == event_id), None)
+        if drop:
+            stamp = now().isoformat()
+            drop["history"].append({"event": "revised", "at": stamp, "by": self.agent_id,
+                                    "revision": drop["revision"] + 1, "previous_for_work": drop["for_work"]})
+            drop.update(revision=drop["revision"] + 1, status="open", acks={}, resolved=None,
+                        updated_at=stamp, for_work=event, for_agent_id=None, note=note)
+            drop.pop("bell_queued_at", None)
+        else:
+            drop = self._lead_drop_locked(drops, event=event_id, pin=event, owner="coord:recovery",
+                path=event["path"], note=note, kind="action", request_digest=event_id, field="for_work")
+            drop["history"][-1]["by"] = self.agent_id
+            drop["updated_at"] = now().isoformat()
+        drop["for"] = event["role"] + ":" + item
+        recipient = self._lead_recipient(drop, self._load_agents())
+        if recipient.get("agent_id"):
+            drop["for_agent_id"] = recipient["agent_id"]
+            if self._ring_locked(recipient["agent_id"]):
+                drop["bell_queued_at"] = now_iso()
+        return drop
+
+    def work_continue(self, item: str, note: str | None = None) -> dict[str, Any]:
+        instruction = self._continue_instruction(item, note)
+        self.register_self()
+        author = self._manna_identity or manna_identity()
+        root, view, leads = self._work_snapshot()
+        with self._work_locked(root, view, leads):
+            row = leads["work"].get(item) or {}
+            claim = row.get("claim") or {}
+            if claim.get("status") != "in_progress" or not claim.get("session") or not claim.get("proof"):
+                raise CoordinationRefused("invalid_work", "Continuation requires an in_progress item with an authenticated claimant")
+            principals = [self._routing_lead(item, leads).get("principal")]
+            for scope in ("project", "track:" + str(row.get("track"))):
+                appointments = leads.get("appointments", {}).get(scope) or []
+                if appointments:
+                    principals.append(appointments[-1].get("principal"))
+            record = self.self_record(refresh=False)
+            authorized = author and (author.get("operator") or any(
+                p and all(author.get(k) == p.get(k) for k in ("session", "proof")) for p in principals)
+                or (record.get("role") == "overseer" and classify_presence(record) == "active"))
+            if not authorized:
+                raise CoordinationRefused("missing_authority", "Continuation requires the routing Lead, appointed Lead, active overseer or operator")
+            drops = self._load_drops()
+            self._settle_recovery(drops, item, "Lead requested continuation", ("stalled",))
+            worker = {k: claim[k] for k in ("session", "proof")}
+            drop = self._recovery_drop(drops, view, item, "continue", worker, worker, instruction, 0, None)
+            self._save_drops(drops)
+            return {"success": True, "tool": "coord", "drop": self._drop_view(drop, self._load_agents())}
+
+    def _recover_capacity(self, agents: dict[str, dict[str, Any]]) -> None:
+        root, _ = canonical_board_root(self.project_root)
+        if not (root / ".manna/issues.jsonl").exists():
+            return  # Ordinary Coord projects have no Manna workers to recover.
+        observations = []
+        for agent_id, record in agents.items():
+            if record.get("runtime") != "codex" or not (record.get("manna") or {}).get("proof"):
+                continue
+            harness = (self._session_facts(agent_id, agents) or {}).get("harness") or {}
+            if harness.get("process") == "alive" and harness.get("session"):
+                failure = codex_capacity_failure(harness["session"])
+                if failure:
+                    observations.append((agent_id, record["manna"], failure))
+        if not observations:
+            return
+        root, view, leads = self._work_snapshot()
+        with self._work_locked(root, view, leads):
+            drops = self._load_drops()
+            pulses = self._load_pulse()
+            for agent_id, principal, failure in observations:
+                try:
+                    stat = failure["path"].stat()
+                except OSError:
+                    continue
+                if (stat.st_ino, stat.st_size, stat.st_mtime_ns) != failure["stat"]:
+                    continue  # The worker wrote newer evidence before the transaction.
+                facts = self._session_facts(agent_id, self._load_agents(), pulses) or {}
+                current = facts.get("harness") or {}
+                bound = facts.get("bound") or {}
+                if (current.get("process") != "alive" or bound.get("proof") != principal.get("proof")
+                        or bound.get("manna_session") != principal.get("session")):
+                    continue
+                for item, row in leads["work"].items():
+                    claim = row.get("claim") or {}
+                    if claim.get("status") != "in_progress" or not all(
+                            claim.get(k) == principal.get(k) for k in ("session", "proof")):
+                        continue
+                    if any(d.get("status") != "resolved" and (d.get("for_work") or {}).get("item") == item
+                           and (d.get("for_work") or {}).get("action") == "question"
+                           and (d.get("for_work") or {}).get("role") == "lead"
+                           and (d.get("for_work") or {}).get("author_principal") == {k: claim[k] for k in ("session", "proof")}
+                           for d in drops):
+                        continue
+                    recovery = [d for d in drops if (d.get("for_work") or {}).get("event_id") in {f"continue:{item}", f"stalled:{item}"}]
+                    handled = [d["for_work"] for d in recovery]
+                    handled.extend(h.get("previous_for_work") or {} for d in recovery for h in d.get("history", []))
+                    if any(event.get("last_turn_id") == failure["turn_id"] for event in handled):
+                        continue
+                    if any(o.get("item") == item and o.get("action") == "report"
+                           and (at := parse_iso(o.get("at"))) and at.timestamp() >= failure["failed_at"]
+                           for o in view.get("obligations", [])):
+                        continue
+                    previous = next((d for d in recovery if d["for_work"]["action"] == "continue"), None)
+                    attempts = (previous or {}).get("for_work", {}).get("auto_attempts", 0)
+                    progress = parse_iso((pulses.get(agent_id) or {}).get("tool_progress_at"))
+                    updated = parse_iso((previous or {}).get("updated_at"))
+                    if (previous and attempts == 0 and updated and failure["failed_at"] <= updated.timestamp()
+                            and previous["for_work"].get("last_turn_id") is None):
+                        continue  # An explicit Lead continuation already covers this interrupted turn.
+                    if (failure["tool_progress"] or (progress and updated and progress > updated)
+                            or (previous and previous["for_work"].get("worker_principal") != {k: claim[k] for k in ("session", "proof")})):
+                        attempts = 0
+                    if attempts < 2 and now().timestamp() - failure["failed_at"] < (15 if attempts == 0 else 45):
+                        continue
+                    worker = {k: claim[k] for k in ("session", "proof")}
+                    if attempts >= 2:
+                        self._settle_recovery(drops, item, "Capacity retries exhausted", ("continue",))
+                        self._recovery_drop(drops, view, item, "stalled", self._routing_lead(item, leads).get("principal"),
+                            worker, f"{item} hit model capacity 3 consecutive times after 15s and 45s retries. "
+                            f"Resume with agent-do coord work continue {item}.", attempts, failure["turn_id"])
+                    else:
+                        self._settle_recovery(drops, item, "Worker recovery restarted", ("stalled",))
+                        self._recovery_drop(drops, view, item, "continue", worker, worker,
+                            self._continue_instruction(item), attempts + 1, failure["turn_id"])
+            self._save_drops(drops)
+
     def work_sync(self) -> dict[str, Any]:
         root, view, leads = self._work_snapshot()
         with self._work_locked(root, view, leads):
             drops = self._load_drops()
             events = self._sync_responsibility(drops, leads)
+            completed = {item for item, row in leads["work"].items()
+                         if (row.get("claim") or {}).get("status") == "done"}
+            completed.update(o["item"] for o in view.get("obligations", []) if o.get("action") == "report")
+            for item in completed:
+                self._settle_recovery(drops, item, "Work completed or report submitted")
             dispatched_path = self.coord_root / "dispatched.json"
             dispatched_data = self._read_json(dispatched_path, {"dispatched_by": {}})
             dispatched = dispatched_data["dispatched_by"]
@@ -4591,7 +4869,8 @@ class CoordStore:
             settled = []
             for drop in drops:
                 event = drop.get("for_work") or {}
-                if (unmanaged and event.get("item") == item and event.get("action") in {"report", "done"}
+                if (event.get("item") == item and (event.get("action") in {"continue", "stalled"}
+                        or (unmanaged and event.get("action") in {"report", "done"}))
                         and drop.get("status") != "resolved"):
                     drop["status"] = "resolved"
                     drop["resolved"] = {"by": "manna", "at": now_iso(), "reason": "Completed worker reaped",
@@ -4859,6 +5138,15 @@ class CoordStore:
 
     def _staleness(self, drop: dict[str, Any]) -> dict[str, Any] | None:
         """Has the assignment moved since this drop pinned it? Read from the board, never assumed."""
+        work = drop.get("for_work") or {}
+        if work.get("action") in {"continue", "stalled"}:
+            row, board = self._board_item(str(work.get("item")))
+            if row is None:
+                return {"reason": "unverified", "detail": board.get("error")}
+            worker = work.get("worker_principal") or {}
+            if (row.get("status") != "in_progress" or row.get("claimed_by") != worker.get("session")
+                    or row.get("claim_token_hash") != worker.get("proof")):
+                return {"reason": "claim changed", "detail": "Recovery belongs to the recorded active claimant"}
         for_item = drop.get("for_item")
         if not isinstance(for_item, dict) or not for_item.get("id"):
             return None
@@ -5266,6 +5554,8 @@ class CoordStore:
                 "created_at": drop.get("created_at"),
                 "updated_at": drop.get("updated_at"),
                 "approval": drop.get("approval"),
+                **({"for_work_action": drop["for_work"]["action"]}
+                   if (drop.get("for_work") or {}).get("action") else {}),
             },
             "addressing": addressing,
             "assignment": dict(for_item) if for_item else None,
@@ -5312,6 +5602,7 @@ class CoordStore:
     def wake_list(self) -> dict[str, Any]:
         """Every open action drop as a wake demand: the actionable ones first, the held ones with their reasons."""
         record = self._register_wake_consumer()
+        self._recover_capacity(self._load_agents())
         agents = self._load_agents()
         pulse_map = self.pulse_map()
         demands: list[dict[str, Any]] = []
@@ -5387,7 +5678,7 @@ class CoordStore:
                         "duplicate": True,
                         "supersedes": None,
                         "demand": demand,
-                        "instruction": WAKE_INSTRUCTION,
+                        "instruction": wake_instruction(drop),
                         "contract": WAKE_CONTRACT,
                     }
                 return False, {
@@ -5492,7 +5783,7 @@ class CoordStore:
                 "duplicate": False,
                 "supersedes": superseded,
                 "demand": refreshed,
-                "instruction": WAKE_INSTRUCTION,
+                "instruction": wake_instruction(drop),
                 "contract": WAKE_CONTRACT,
             }
 
@@ -5606,7 +5897,7 @@ class CoordStore:
                         "at": stamp,
                         "by": by,
                         "evidence": dispatching.strip(),
-                        "instruction": WAKE_INSTRUCTION,
+                        "instruction": wake_instruction(drop),
                         "recipient": {
                             "agent_id": recipient.get("agent_id"),
                             "presence": recipient.get("presence"),
@@ -5704,6 +5995,7 @@ class CoordStore:
                 "demand_actionable": demand["actionable"],
                 "delivery_stage": demand["stage"],
                 "contract": WAKE_CONTRACT,
+                "instruction": wake_instruction(drop),
                 "note": "a transport receipt is never the recipient's acknowledgment; the delivery stage moves only on the recipient's ack or resolve",
             }
 
@@ -7312,6 +7604,9 @@ def parser() -> argparse.ArgumentParser:
     work_p = sub.add_parser("work")
     work_sub = work_p.add_subparsers(dest="work_command", required=True)
     work_sub.add_parser("sync")
+    resume = work_sub.add_parser("continue")
+    resume.add_argument("item")
+    resume.add_argument("--note")
     bind = work_sub.add_parser("dispatch-bind")
     bind.add_argument("item")
     bind.add_argument("--parent-lead", required=True)
@@ -7605,6 +7900,8 @@ def main(argv: list[str]) -> int:
         store = CoordStore(Path.cwd(), identify=args.work_command != "sync")
         if args.work_command == "sync":
             result = store.work_sync()
+        elif args.work_command == "continue":
+            result = store.work_continue(args.item, args.note)
         elif args.work_command == "dispatch-bind":
             result = store.work_dispatch_bind(args.item, args.parent_lead)
         else:
