@@ -22,7 +22,7 @@ sys.path.insert(0, str(TOOL))
 sys.path.insert(0, str(ROOT / "tools/agent-design"))
 sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 
-from glass_web_app import BrowseDaemonClient, load_design_context
+from glass_web_app import BrowseDaemonClient, DesignError, load_design_context
 
 VLQ_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
 
@@ -476,9 +476,8 @@ primitives:
         self.assertTrue(dom_check["exists"])
         self.assertEqual(dom_check["ignoreAttr"], "true")
         self.assertTrue(dom_check["shadowRootIsNull"])
-        # The HUD mounts in non-intercepting Interact mode; capture modes are opt-in.
+        # The page stays interactive; pointing is opt-in.
         self.assertEqual(dom_check["state"]["mode"], "interact")
-        self.assertFalse(dom_check["state"]["popoverOpen"])
         client.request(
             {
                 "action": "evaluate",
@@ -493,9 +492,9 @@ primitives:
         )["result"]
         self.assertTrue(line_math_res["complete"])
         self.assertNotIn("Branch Winner", line_math_res["text"]["rendered"])
-        self.assertNotIn("Annotate", line_math_res["text"]["rendered"])
+        self.assertNotIn("New Chat", line_math_res["text"]["rendered"])
 
-        # Mode 1: Real hardware coordinate click on #hero-cta + typing note into closed Shadow-DOM popover + Enter
+        # Mode 1: Real hardware coordinate click on #hero-cta + typing into the closed Shadow-DOM composer + Enter
         cta_box = client.request(
             {
                 "action": "evaluate",
@@ -1006,9 +1005,8 @@ primitives:
         self.assertEqual(payload["orResp"]["model"], "openai/gpt-6.1-terra")
         self.assertEqual(payload["orResp"]["text"], "openrouter-vision-ok")
 
-    def test_07_alt_drag_pointer_scrub_vue3_and_indexed_v3_sourcemap(self) -> None:
+    def test_07_vue3_and_indexed_v3_sourcemap(self) -> None:
         client = BrowseDaemonClient(self.session)
-        # Navigate fresh to /proto-1 so #feature-list starts with gap: var(--space-md) (16px)
         client.request(
             {
                 "action": "navigate",
@@ -1016,27 +1014,12 @@ primitives:
                 "waitUntil": "load",
             }
         )
-        # Exercise Alt+Drag pointer events (+15px from 16px = 31px -> snaps to var(--space-xl) = 32px),
         # Vue 3 __vueParentComponent metadata, and Indexed V3 SourceMap (`sections: [...]`) decoding
         seg = encode_vlq_segment([6, 0, 9, 4])
         res = client.request(
             {
                 "action": "evaluate",
                 "script": f"""(async () => {{
-                    const featList = document.getElementById('feature-list');
-                    const r = featList.getBoundingClientRect();
-                    const cx = Math.round(r.left + r.width / 2);
-                    const cy = Math.round(r.top + r.height / 2);
-                    window.dispatchEvent(new PointerEvent('pointerdown', {{
-                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx, clientY: cy
-                    }}));
-                    window.dispatchEvent(new PointerEvent('pointermove', {{
-                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx + 15, clientY: cy
-                    }}));
-                    window.dispatchEvent(new PointerEvent('pointerup', {{
-                      bubbles: true, cancelable: true, button: 0, altKey: true, clientX: cx + 15, clientY: cy
-                    }}));
-
                     const vueEl = document.getElementById('feat-b');
                     vueEl.__vueParentComponent = {{
                       type: {{ name: 'AcousticTrap', __file: 'src/components/AcousticTrap.vue' }},
@@ -1058,7 +1041,6 @@ primitives:
                     }};
                     const indexedPos = window.__AGENT_DO_CANVAS__.decodeSourceMapPosition(indexedMap, 21, 7);
                     return {{
-                      snappedGap: getComputedStyle(featList).gap,
                       vueMeta,
                       indexedPos
                     }};
@@ -1066,7 +1048,6 @@ primitives:
             }
         )["result"]
 
-        self.assertEqual(res["snappedGap"], "32px")
         self.assertEqual(
             res["vueMeta"]["sourceFile"], "src/components/AcousticTrap.vue"
         )
@@ -1078,8 +1059,8 @@ primitives:
         )
 
     # ------------------------------------------------------------------
-    # mn-a7dcfa: Interact default, native form passthrough, intentional
-    # Alt gestures, context-aware dropdowns, Next.js frames, live HUD.
+    # Pointing, native form passthrough, context-aware token controls,
+    # Next.js frames and live status.
     # ------------------------------------------------------------------
 
     PROBE_FIXTURE_JS = """(() => {
@@ -1174,6 +1155,12 @@ primitives:
             )
             self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self._eval(self.PROBE_FIXTURE_JS)
+        # The probe is pinned to the right edge; wait for the docked blade to push it clear.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not self._eval(
+            "document.getElementById('probe-zone').getBoundingClientRect().right <= innerWidth - window.__AGENT_DO_CANVAS__.getBladeState().reserved"
+        ):
+            time.sleep(0.02)
         return client
 
     def _real_click(self, x: int, y: int) -> None:
@@ -1190,6 +1177,14 @@ primitives:
             }})()"""
         )
 
+    def _blade(self) -> dict:
+        return self._eval("window.__AGENT_DO_CANVAS__.getBladeState()")
+
+    def _point_at(self, selector: str) -> None:
+        at = self._center(selector)
+        self._eval("window.__AGENT_DO_CANVAS__.setMode('click'); true")
+        self._real_click(at["x"], at["y"])
+
     def _state(self) -> dict:
         return self._eval("window.__AGENT_DO_CANVAS__.getState()")
 
@@ -1205,26 +1200,18 @@ primitives:
             time.sleep(0.05)
         return None
 
-    def test_08_interact_is_default_and_passes_native_clicks_hover_and_typing(
-        self,
-    ) -> None:
+    def test_08_page_stays_interactive_until_option_or_the_crosshair(self) -> None:
         client = self._ensure_canvas("/proto-1")
-        state = self._state()
-        self.assertEqual(state["mode"], "interact")
-        self.assertFalse(state["popoverOpen"])
-        self.assertEqual(state["live"]["pillVisible"], state["liveEdit"])
-        self.assertFalse(state["live"]["undoVisible"])
-        click_packets_before = len(
-            [p for p in self._payloads() if p.get("captureMode") == "click"]
-        )
+        self.assertEqual(self._state()["mode"], "interact")
+        emitted = self._state()["emittedCount"]
 
-        # A real hardware click on a page button reaches the app, opens nothing.
+        # A real hardware click on a page button reaches the app and selects nothing.
         cta = self._center("#hero-cta")
         self._real_click(cta["x"], cta["y"])
         self.assertEqual(self._eval("window.__ctaClicks"), 1)
-        self.assertFalse(self._state()["popoverOpen"])
+        self.assertEqual(self._blade()["selection"], "")
 
-        # No hover box in Interact mode unless Alt is held.
+        # No hover outline unless Option is held.
         copy = self._center("#hero-copy")
         client.request({"action": "mousemove", "x": copy["x"], "y": copy["y"] + 1})
         self.assertIsNone(self._state()["hoverTarget"])
@@ -1246,236 +1233,128 @@ primitives:
         typed = self._eval(
             "({ value: document.getElementById('probe-email').value, active: document.activeElement.id })"
         )
-        self.assertEqual(typed["value"], "studio@example.test")
-        self.assertEqual(typed["active"], "probe-email")
-        self.assertFalse(self._state()["popoverOpen"])
-        click_packets_after = len(
-            [p for p in self._payloads() if p.get("captureMode") == "click"]
-        )
-        self.assertEqual(click_packets_after, click_packets_before)
+        self.assertEqual(typed, {"value": "studio@example.test", "active": "probe-email"})
+        self.assertEqual(self._state()["emittedCount"], emitted)
 
-    def test_09_annotate_mode_never_hijacks_form_controls_and_escape_returns_to_interact(
-        self,
-    ) -> None:
+    def test_09_crosshair_takes_one_selection_then_hands_the_page_back(self) -> None:
         client = self._ensure_canvas("/proto-1")
-        controls = self._eval(
-            """(() => {
-                const api = window.__AGENT_DO_CANVAS__;
-                return {
-                  email: api.isEditableFormControl('#probe-email'),
-                  select: api.isEditableFormControl('#probe-select'),
-                  label: api.isEditableFormControl('#probe-label'),
-                  editable: api.isEditableFormControl('#probe-editable'),
-                  submit: api.isEditableFormControl('#probe-submit'),
-                  button: api.isEditableFormControl('#hero-cta'),
-                  paragraph: api.isEditableFormControl('#hero-copy')
-                };
-            })()"""
-        )
-        self.assertEqual(
-            controls,
-            {
-                "email": True,
-                "select": True,
-                "label": True,
-                "editable": True,
-                "submit": False,
-                "button": False,
-                "paragraph": False,
-            },
-        )
-
-        # Mode buttons inside the closed shadow root: click Annotate, then click it again to toggle back.
-        annotate_btn = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('click')")
-        self.assertIsNotNone(annotate_btn)
-        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
+        self._click_hud("pointer")
         self.assertEqual(self._state()["mode"], "click")
-        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
+        self._click_hud("pointer")
         self.assertEqual(self._state()["mode"], "interact")
-        self._real_click(annotate_btn["cx"], annotate_btn["cy"])
-        self.assertEqual(self._state()["mode"], "click")
 
-        # Annotate a paragraph, then click into the input: popover closes, typing passes through.
-        copy = self._center("#hero-copy")
-        self._real_click(copy["x"], copy["y"])
-        self.assertTrue(self._state()["popoverOpen"])
+        # Even a form control can be pointed at, and it does not receive the click.
+        self._click_hud("pointer")
         email = self._center("#probe-email")
         self._real_click(email["x"], email["y"])
-        self.assertFalse(self._state()["popoverOpen"])
-        client.request({"action": "inserttext", "text": "typed in annotate"})
-        typed = self._eval(
-            "({ value: document.getElementById('probe-email').value, active: document.activeElement.id, mode: window.__AGENT_DO_CANVAS__.getState().mode })"
+        blade = self._blade()
+        self.assertEqual(blade["selected"], ["#probe-email"])
+        self.assertEqual(blade["selection"], "input#probe-email")
+        self.assertTrue(blade["focused"])
+        self.assertEqual(self._state()["mode"], "interact")
+        cta = self._center("#hero-cta")
+        self._real_click(cta["x"], cta["y"])
+        self.assertEqual(self._eval("window.__ctaClicks"), 1)
+
+        # Shift keeps pointing, so elements accumulate; the same element toggles off.
+        self._eval(
+            "(() => {"
+            + self.POINTER_HELPERS_JS
+            + """
+                for (const sel of ['#feat-a', '#feat-b', '#probe-email']) {
+                  const c = centerOf(sel);
+                  clickAt(c.x, c.y, { altKey: true, shiftKey: true });
+                }
+                return true;
+            })()"""
         )
-        self.assertEqual(typed["value"], "typed in annotate")
-        self.assertEqual(typed["active"], "probe-email")
-        self.assertEqual(typed["mode"], "click")
+        self.assertEqual(self._blade()["selected"], ["#feat-a", "#feat-b"])
+        self.assertEqual(self._blade()["selection"], "2 elements")
+
+        # Escape backs out a step at a time, and the page only sees the key once we are done.
+        self._eval("window.__escapes = 0; window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__escapes += 1; }); true")
+        self._click_hud("pointer")
+        client.request({"action": "press", "key": "Escape"})
+        self.assertEqual(self._state()["mode"], "interact")
+        self.assertEqual(self._blade()["selection"], "2 elements")
+        client.request({"action": "press", "key": "Escape"})
+        self.assertEqual(self._blade()["selection"], "")
+        client.request({"action": "press", "key": "Escape"})
+        self.assertFalse(self._blade()["focused"])
+        self.assertEqual(self._eval("window.__escapes"), 0)
+        client.request({"action": "press", "key": "Escape"})
+        self.assertEqual(self._eval("window.__escapes"), 1)
 
         # Shift+Space must not freeze animations while a <select> is focused.
         self._eval("document.getElementById('probe-select').focus(); true")
         client.request({"action": "press", "key": "Shift+Space"})
         self.assertFalse(self._state()["frozen"])
 
-        # Escape closes the open popover first, then returns to Interact.
-        self._real_click(copy["x"], copy["y"])
-        self.assertTrue(self._state()["popoverOpen"])
-        client.request({"action": "press", "key": "Escape"})
-        state = self._state()
-        self.assertFalse(state["popoverOpen"])
-        self.assertEqual(state["mode"], "click")
-        client.request({"action": "press", "key": "Escape"})
-        self.assertEqual(self._state()["mode"], "interact")
-
-    def test_10_alt_click_annotates_an_input_even_in_interact_mode(self) -> None:
+    def test_10_option_click_sends_a_forensic_record_with_the_prompt(self) -> None:
         client = self._ensure_canvas("/proto-1")
-        self.assertEqual(self._state()["mode"], "interact")
-        opened = self._eval(
-            "(() => {"
-            + self.POINTER_HELPERS_JS
-            + """
-                const c = centerOf('#probe-email');
-                fire('pointerdown', c.x, c.y, { altKey: true });
-                fire('pointerup', c.x, c.y, { altKey: true });
-                clickAt(c.x, c.y, { altKey: true });
-                const s = api.getState();
-                return { popoverOpen: s.popoverOpen, selectedPath: s.selectedPath, mode: s.mode };
-            })()"""
-        )
-        self.assertTrue(opened["popoverOpen"])
-        self.assertEqual(opened["selectedPath"], "#probe-email")
-        self.assertEqual(opened["mode"], "interact")
-        time.sleep(0.1)
-        focus = self._eval(
-            "({ active: document.activeElement ? document.activeElement.tagName : null, value: document.getElementById('probe-email').value })"
-        )
-        self.assertEqual(focus["active"], "AGENT-DO-CANVAS")
-        self.assertEqual(focus["value"], "")
-
+        email = self._center("#probe-email")
+        client.request({"action": "keydown", "key": "Alt"})
+        self._real_click(email["x"], email["y"])
+        client.request({"action": "keyup", "key": "Alt"})
+        self.assertEqual(self._blade()["selected"], ["#probe-email"])
         client.request({"action": "inserttext", "text": "Label the email field"})
         client.request({"action": "press", "key": "Enter"})
         pkt = self._wait_for_payload(
-            lambda p: p.get("captureMode") == "click"
-            and p.get("comment") == "Label the email field"
+            lambda p: p.get("prompt") == "Label the email field"
         )
-        self.assertIsNotNone(pkt, "Alt+Click input annotation never reached the sink")
-        self.assertTrue(pkt["element"].startswith("input#probe-email"))
+        self.assertIsNotNone(pkt, "Option+click prompt never reached the sink")
+        self.assertEqual((pkt["kind"], pkt["captureMode"]), ("interact", "click"))
+        self.assertEqual(pkt["comment"], pkt["prompt"])
         self.assertEqual(pkt["elementPath"], "#probe-email")
-        self.assertFalse(self._state()["popoverOpen"])
+        self.assertEqual(pkt["selectionLabel"], "input#probe-email")
+        self.assertEqual([e["elementPath"] for e in pkt["selectedElements"]], ["#probe-email"])
+        self.assertEqual(self._blade()["selection"], "")
+        self.assertEqual(self._eval("document.getElementById('probe-email').value"), "")
 
-    def test_11_alt_drag_deadzone_gap_vs_padding_axis_lock_and_no_trailing_popover(
-        self,
-    ) -> None:
-        self._ensure_canvas("/proto-1")
-
-        # Under 6px is not a drag: nothing scrubs, and release is a short Alt+Click annotation.
-        deadzone = self._eval(
+    def test_11_option_drag_selects_a_region_and_never_trails_a_click(self) -> None:
+        client = self._ensure_canvas("/proto-1")
+        res = self._eval(
             "(() => {"
             + self.POINTER_HELPERS_JS
             + """
+                const alt = { altKey: true };
+                const a = document.getElementById('hero-cta').getBoundingClientRect();
+                const b = document.getElementById('secondary-cta').getBoundingClientRect();
                 const c = centerOf('#feat-b');
-                fire('pointerdown', c.x, c.y, { altKey: true });
-                fire('pointermove', c.x + 4, c.y + 2, { altKey: true });
-                const mid = api.getState();
-                const gapMid = getComputedStyle(document.getElementById('feature-list')).gap;
-                fire('pointerup', c.x + 4, c.y + 2, { altKey: true });
-                const after = api.getState();
-                return {
-                  pendingMid: mid.altScrubPending, activeMid: mid.altScrubActive, gapMid,
-                  popoverOpen: after.popoverOpen, selectedPath: after.selectedPath
-                };
-            })()"""
-        )
-        self.assertTrue(deadzone["pendingMid"])
-        self.assertFalse(deadzone["activeMid"])
-        self.assertEqual(deadzone["gapMid"], "16px")
-        self.assertTrue(deadzone["popoverOpen"])
-        self.assertEqual(deadzone["selectedPath"], "#feat-b")
-        self._client().request({"action": "press", "key": "Escape"})
-        self.assertFalse(self._state()["popoverOpen"])
+                fire('pointerdown', c.x, c.y, alt);
+                fire('pointermove', c.x + 4, c.y + 2, alt);
+                fire('pointerup', c.x + 4, c.y + 2, alt);
+                clickAt(c.x + 4, c.y + 2, alt);
+                const click = api.getBladeState();
 
-        # Text leaf inside a multi-child flex row -> scrubs the row gap; trailing click never annotates.
-        gap = self._eval(
-            "(() => {"
-            + self.POINTER_HELPERS_JS
-            + """
-                const c = centerOf('#feat-b');
-                fire('pointerdown', c.x, c.y, { altKey: true });
-                fire('pointermove', c.x + 15, c.y + 3, { altKey: true });
-                const during = {
-                  userSelect: document.documentElement.style.userSelect,
-                  active: api.getState().altScrubActive,
-                  pill: api.getState().lastScrubPill
-                };
-                fire('pointerup', c.x + 15, c.y + 3, { altKey: true });
-                clickAt(c.x + 15, c.y + 3, { altKey: true });
-                const s = api.getState();
+                fire('pointerdown', a.left - 4, a.top - 4, alt);
+                fire('pointermove', b.right + 4, b.bottom + 4, alt);
+                const during = document.documentElement.style.userSelect;
+                fire('pointerup', b.right + 4, b.bottom + 4, {});
+                clickAt(b.right + 4, b.bottom + 4, {});
                 return {
-                  during,
-                  userSelectAfter: document.documentElement.style.userSelect,
-                  gap: getComputedStyle(document.getElementById('feature-list')).gap,
-                  popoverOpen: s.popoverOpen
+                  click, during, after: document.documentElement.style.userSelect,
+                  region: api.getBladeState(), ctaClicks: window.__ctaClicks,
+                  width: Math.round(b.right - a.left + 8), height: Math.round(b.bottom - a.top + 8)
                 };
             })()"""
         )
-        self.assertEqual(gap["during"]["userSelect"], "none")
-        self.assertTrue(gap["during"]["active"])
+        self.assertEqual(res["click"]["selected"], ["#feat-b"], "under 6px is a click")
+        self.assertEqual((res["during"], res["after"]), ("none", ""))
         self.assertEqual(
-            gap["during"]["pill"], "<section> gap: var(--space-md) -> var(--space-xl)"
+            res["region"]["selection"], f"Region {res['width']}\u00d7{res['height']}"
         )
-        self.assertEqual(gap["userSelectAfter"], "")
-        self.assertEqual(gap["gap"], "32px")
-        self.assertFalse(gap["popoverOpen"])
-        gap_pkt = self._wait_for_payload(
-            lambda p: p.get("kind") == "token_tweak"
-            and p.get("elementPath") == "#feature-list"
-        )
-        self.assertIsNotNone(gap_pkt)
-        self.assertEqual(gap_pkt["tokenDiff"][0]["property"], "gap")
-        self.assertEqual(gap_pkt["tokenDiff"][0]["to"], "var(--space-xl)")
+        self.assertIn("#hero-cta", res["region"]["selected"])
+        self.assertIn("#secondary-cta", res["region"]["selected"])
+        self.assertEqual(res["ctaClicks"], 0)
 
-        # A 1-child element scrubs its own padding (8px + 9px -> snaps to --space-md 16px).
-        pad = self._eval(
-            "(() => {"
-            + self.POINTER_HELPERS_JS
-            + """
-                const r = document.getElementById('pad-wrap').getBoundingClientRect();
-                const x = Math.round(r.left + 3), y = Math.round(r.top + 3);
-                fire('pointerdown', x, y, { altKey: true });
-                fire('pointermove', x + 9, y, { altKey: true });
-                fire('pointerup', x + 9, y, { altKey: true });
-                clickAt(x + 9, y, { altKey: true });
-                return {
-                  padding: getComputedStyle(document.getElementById('pad-wrap')).paddingTop,
-                  popoverOpen: api.getState().popoverOpen,
-                  pill: api.getState().lastScrubPill
-                };
-            })()"""
-        )
-        self.assertEqual(pad["padding"], "16px")
-        self.assertFalse(pad["popoverOpen"])
-        self.assertTrue(pad["pill"].startswith("<div> padding: "))
-        pad_pkt = self._wait_for_payload(
-            lambda p: p.get("kind") == "token_tweak"
-            and p.get("elementPath") == "#pad-wrap"
-        )
-        self.assertIsNotNone(pad_pkt)
-        self.assertEqual(pad_pkt["tokenDiff"][0]["property"], "padding")
-        self.assertEqual(pad_pkt["tokenDiff"][0]["to"], "var(--space-md)")
-
-        # Axis lock: the first 6px+ move is vertical, so later horizontal travel is ignored.
-        axis = self._eval(
-            "(() => {"
-            + self.POINTER_HELPERS_JS
-            + """
-                const r = document.getElementById('pad-wrap').getBoundingClientRect();
-                const x = Math.round(r.left + 3), y = Math.round(r.top + 3);
-                fire('pointerdown', x, y, { altKey: true });
-                fire('pointermove', x + 1, y - 8, { altKey: true });
-                fire('pointermove', x + 30, y - 8, { altKey: true });
-                fire('pointerup', x + 30, y - 8, { altKey: true });
-                return getComputedStyle(document.getElementById('pad-wrap')).paddingTop;
-            })()"""
-        )
-        self.assertEqual(axis, "24px")
+        client.request({"action": "inserttext", "text": "Balance these"})
+        self._click_hud("send")
+        pkt = self._wait_for_payload(lambda p: p.get("prompt") == "Balance these")
+        self.assertIsNotNone(pkt)
+        self.assertEqual(pkt["captureMode"], "marquee")
+        self.assertAlmostEqual(pkt["region"]["width"], res["width"], delta=1)
+        self.assertGreaterEqual(len(pkt["selectedElements"]), 2)
 
     def test_12_context_aware_scrub_dropdowns_and_new_token_properties(self) -> None:
         self._ensure_canvas("/proto-1")
@@ -1592,29 +1471,16 @@ primitives:
         )
         self.assertEqual(res["mapped"]["formatted"], "app/login/login-actions.tsx:5:3")
 
-    def test_14_live_status_pill_on_live_applied_and_undo_emits_undo_edit(
-        self,
-    ) -> None:
+    def test_14_live_status_and_applied_edits(self) -> None:
         self._ensure_canvas("/proto-1")
-        enabled = self._eval(
-            """(() => {
-                const api = window.__AGENT_DO_CANVAS__;
-                api.updateConfig({ liveEdit: true });
-                return api.getState();
-            })()"""
-        )
-        self.assertTrue(enabled["liveEdit"])
-        self.assertTrue(enabled["live"]["pillVisible"])
-        self.assertEqual(enabled["live"]["label"], "LIVE")
-        self.assertFalse(enabled["live"]["undoVisible"])
-        self.assertIsNone(self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('undo')"))
-
         applying = self._eval(
             "window.__AGENT_DO_CANVAS__.setLiveStatus({ state: 'applying', message: 'Editing app/page.tsx...' })"
         )
-        self.assertEqual(applying["state"], "applying")
-        self.assertEqual(applying["label"], "Editing\u2026")
-        self.assertEqual(applying["message"], "Editing app/page.tsx...")
+        self.assertEqual(
+            applying,
+            {"state": "applying", "label": "Working\u2026", "message": "Editing app/page.tsx...", "canUndo": False},
+        )
+        self.assertTrue(self._hud_rect("new-chat")["disabled"])
 
         applied = self._eval(
             """(() => {
@@ -1635,49 +1501,21 @@ primitives:
         self.assertIn("#hero-actions", applied["before"])
         self.assertNotIn("#hero-actions", applied["after"])
         self.assertIn("#feat-a", applied["after"])
-        self.assertEqual(applied["snap"]["state"], "saved")
-        self.assertEqual(applied["snap"]["label"], "Saved \u2713")
-        self.assertEqual(applied["snap"]["message"], "app/page.tsx: Widen hero action gap")
-        self.assertEqual(applied["snap"]["clearedRules"], 1)
-        self.assertTrue(applied["snap"]["canUndo"])
-        self.assertTrue(applied["snap"]["undoVisible"])
-
-        errored = self._eval(
+        self.assertEqual(
+            applied["snap"],
+            {
+                "state": "saved",
+                "label": "Saved \u2713",
+                "message": "app/page.tsx: Widen hero action gap",
+                "canUndo": True,
+                "clearedRules": 1,
+            },
+        )
+        self._eval(
             "window.__AGENT_DO_CANVAS__.setLiveStatus({ state: 'error', message: 'No source file resolved' })"
         )
-        self.assertEqual(errored["label"], "Error")
-        self.assertTrue(errored["undoVisible"])
-
-        # Real hardware click on the Undo button inside the closed shadow root emits undo_edit.
-        undo_rect = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect('undo')")
-        self.assertIsNotNone(undo_rect)
-        marker = len(self._payloads())
-        self._real_click(undo_rect["cx"], undo_rect["cy"])
-        deadline = time.monotonic() + 5.0
-        undo_pkts: list[dict] = []
-        while time.monotonic() < deadline:
-            undo_pkts = [
-                p for p in self._payloads()[marker:] if p.get("kind") == "undo_edit"
-            ]
-            if undo_pkts:
-                break
-            time.sleep(0.05)
-        self.assertEqual(len(undo_pkts), 1, self._payloads()[marker:])
-        self.assertEqual(undo_pkts[0]["schema"], "agent-do.design.canvas.v2")
-        self.assertEqual(self._state()["live"]["state"], "applying")
-
-        reverted = self._eval(
-            """(() => {
-                const api = window.__AGENT_DO_CANVAS__;
-                api.setLiveStatus({ state: 'saved', message: 'Reverted app/page.tsx', canUndo: false });
-                const keep = api.updateConfig({});
-                const off = api.updateConfig({ liveEdit: false });
-                return { keep, off };
-            })()"""
-        )
-        self.assertTrue(reverted["keep"]["live"]["pillVisible"])
-        self.assertFalse(reverted["keep"]["live"]["undoVisible"])
-        self.assertFalse(reverted["off"]["live"]["pillVisible"])
+        self.assertEqual(self._blade()["status"], "Error: No source file resolved")
+        self.assertFalse(self._hud_rect("new-chat")["disabled"])
 
     def test_15_live_hud_methods_are_safe_before_mount(self) -> None:
         self._ensure_canvas("/proto-1")
@@ -1694,7 +1532,7 @@ primitives:
             "    const ctl = " + overlay_src + ";\n"
             "    const status = ctl.setLiveStatus({ state: 'applying', message: 'pre-mount' });\n"
             "    const applied = ctl.onLiveApplied({ file: 'app/page.tsx', summary: 'x', clearSelector: '#nope', canUndo: true });\n"
-            "    out = { mounted: ctl.getState().mounted, status, applied, undoRect: ctl.getHudButtonRect('undo') };\n"
+            "    out = { mounted: ctl.getState().mounted, status, applied, undoRect: ctl.getHudButtonRect('send') };\n"
             "  } finally {\n"
             "    delete document.readyState;\n"
             "    Object.defineProperty(window, '__AGENT_DO_CANVAS__', { value: saved, configurable: true, enumerable: false, writable: false });\n"
@@ -1705,7 +1543,6 @@ primitives:
         res = self._eval(script)
         self.assertFalse(res["mounted"])
         self.assertEqual(res["status"]["state"], "applying")
-        self.assertFalse(res["status"]["pillVisible"])
         self.assertEqual(res["applied"]["state"], "saved")
         self.assertTrue(res["applied"]["canUndo"])
         self.assertEqual(res["applied"]["clearedRules"], 0)
@@ -1715,7 +1552,7 @@ primitives:
         self.assertEqual(self._state()["mode"], "interact")
 
     # ------------------------------------------------------------------
-    # mn-27b8a9: Ask Page bar, whole-page blueprint, multi-file live edits.
+    # Companion blade, whole-page blueprint, multi-file live edits.
     # ------------------------------------------------------------------
 
     PAGE_FIXTURE_JS = """(() => {
@@ -1754,15 +1591,12 @@ primitives:
         self._eval(
             f"""(() => {{
                 const api = window.__AGENT_DO_CANVAS__;
-                api.updateConfig({{ liveEdit: {json.dumps(live_edit)} }});
+                api.updateConfig({{ watch: false, liveEdit: {json.dumps(live_edit)} }});
                 api.setLiveStatus({{ state: 'idle', message: '', canUndo: false }});
                 return true;
             }})()"""
         )
         return client
-
-    def _page_chat(self) -> dict:
-        return self._eval("window.__AGENT_DO_CANVAS__.getPageChatState()")
 
     def _hud_rect(self, name: str) -> dict | None:
         return self._eval(
@@ -1774,53 +1608,44 @@ primitives:
         self.assertIsNotNone(rect, f"HUD control {name} is not visible")
         self._real_click(rect["cx"], rect["cy"])
 
-    def test_16_ask_page_opens_by_button_and_shortcut_and_never_leaks_keys(
-        self,
-    ) -> None:
+    def test_16_command_k_toggles_the_composer_and_never_leaks_keys(self) -> None:
         client = self._ensure_page_fixture()
-        self.assertFalse(self._page_chat()["open"])
-        self.assertIsNone(self._hud_rect("page-input"))
-
-        self._click_hud("ask")
-        chat = self._page_chat()
-        self.assertTrue(chat["open"])
-        self.assertTrue(chat["focused"])
-        self.assertTrue(chat["sendDisabled"])
-        bar = self._hud_rect("page-input")
-        self.assertLess(bar["y"] + bar["height"], self._hud_rect("ask")["y"])
+        self.assertFalse(self._blade()["focused"])
+        self.assertTrue(self._hud_rect("send")["disabled"])
         self.assertIsNone(
             self._eval("document.querySelector('agent-do-canvas').shadowRoot")
         )
-        self._click_hud("ask")
-        self.assertFalse(self._page_chat()["open"])
 
-        # Both shortcuts toggle, focus returns to the page field the designer was in.
+        # Both shortcuts focus it, then give focus back to the field the designer was in.
         for shortcut in ("Meta+k", "Control+k"):
             self._eval("document.getElementById('probe-email').focus(); true")
             client.request({"action": "press", "key": shortcut})
-            self.assertTrue(self._page_chat()["focused"], shortcut)
+            self.assertTrue(self._blade()["focused"], shortcut)
             client.request({"action": "press", "key": shortcut})
-            self.assertFalse(self._page_chat()["open"], shortcut)
+            self.assertFalse(self._blade()["focused"], shortcut)
             self.assertEqual(self._eval("document.activeElement.id"), "probe-email")
 
-        # Typing, Enter-for-newline and Escape stay inside the bar.
+        # With something selected it means "the whole page": the selection goes, focus stays.
+        self._point_at("#feat-a")
         client.request({"action": "press", "key": "Meta+k"})
+        self.assertEqual((self._blade()["selection"], self._blade()["focused"]), ("", True))
+
+        # Typing, Shift+Enter and Escape stay inside the blade.
         self._eval("window.__hostKeys.length = 0; true")
         for key in ("k", "/", "Shift+Enter", "g", "Shift+Space"):
             client.request({"action": "press", "key": key})
-        chat = self._page_chat()
-        self.assertEqual(chat["draft"], "k/\ng ")
-        self.assertFalse(chat["sendDisabled"])
-        self.assertEqual(chat["history"], [])
+        blade = self._blade()
+        self.assertEqual(blade["draft"], "k/\ng ")
+        self.assertFalse(blade["sendDisabled"])
+        self.assertIsNone(blade["pending"])
         self.assertFalse(self._state()["frozen"])
-        self._eval("window.__AGENT_DO_CANVAS__.setMode('multi')")
         client.request({"action": "press", "key": "Escape"})
-        self.assertFalse(self._page_chat()["open"])
-        self.assertEqual(self._state()["mode"], "multi", "Escape closes only the bar")
+        self.assertFalse(self._blade()["focused"])
+        self.assertEqual(self._blade()["draft"], "k/\ng ", "Escape keeps the draft")
         self.assertEqual(self._eval("window.__hostKeys"), [])
         self.assertEqual(self._eval("document.getElementById('probe-email').value"), "")
 
-        # With the bar closed the page gets its keys back.
+        # Out of the blade the page gets its keys back.
         client.request({"action": "press", "key": "g"})
         self.assertIn("keydown:g", self._eval("window.__hostKeys"))
         self.assertIn("keyup:g", self._eval("window.__hostKeys"))
@@ -1832,8 +1657,9 @@ primitives:
         client.request({"action": "press", "key": "Meta+k"})
         client.request({"action": "inserttext", "text": "move the features above the hero"})
         client.request({"action": "press", "key": "Enter"})
-        pkt = self._wait_for_payload(lambda p: p.get("kind") == "page_prompt")
-        self.assertIsNotNone(pkt, "page_prompt never reached the sink")
+        pkt = self._wait_for_payload(lambda p: p.get("prompt") == "move the features above the hero")
+        self.assertIsNotNone(pkt, "the prompt never reached the sink")
+        self.assertEqual(pkt["kind"], "interact")
         self.assertEqual(pkt["captureMode"], "page_prompt")
         self.assertEqual(pkt["prompt"], "move the features above the hero")
         self.assertEqual(pkt["comment"], pkt["prompt"])
@@ -1881,90 +1707,151 @@ primitives:
         self.assertEqual(marks["body > nav"]["headingOrLabel"], "Prototype switcher")
         self.assertIn("main", {m["tag"] for m in pkt["landmarks"]})
 
-        # Without a live editor the turn is recorded as sent and the bar stays usable.
-        chat = self._page_chat()
-        self.assertEqual(chat["draft"], "")
-        self.assertEqual([t["status"] for t in chat["history"]], ["sent"])
+        # Without a watcher the prompt is recorded as sent and the composer stays usable.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self._blade()["pending"]["status"] != "sent":
+            time.sleep(0.02)
+        blade = self._blade()
+        self.assertEqual(blade["draft"], "")
+        self.assertEqual(blade["stream"], ["move the features above the hero", "Sent"])
         self.assertEqual(self._state()["live"]["state"], "idle")
 
-    def test_18_selected_regions_attach_to_the_bar_and_travel_with_the_prompt(
-        self,
-    ) -> None:
-        client = self._ensure_page_fixture()
-        self._eval("window.__AGENT_DO_CANVAS__.setMode('multi')")
-        client.request({"action": "press", "key": "Meta+k"})
-        for selector in ("#feat-a", "#feat-b"):
-            at = self._center(selector)
-            self._real_click(at["x"], at["y"])
-        chat = self._page_chat()
-        self.assertEqual(chat["attached"], ["#feat-a", "#feat-b"])
-        self.assertEqual(chat["attachedLabel"], "2 selected elements attached")
-        self.assertTrue(chat["focused"])
-        self.assertFalse(self._state()["popoverOpen"])
-
-        self._click_hud("page-chip-remove")
-        self.assertEqual(self._page_chat()["attached"], [])
-        self.assertIsNone(self._hud_rect("page-chip-remove"))
-
-        for selector in ("#feat-a", "#feat-b"):
-            at = self._center(selector)
-            self._real_click(at["x"], at["y"])
-        client.request({"action": "inserttext", "text": "put these side by side"})
-        self._click_hud("page-send")
-        pkt = self._wait_for_payload(
-            lambda p: p.get("kind") == "page_prompt"
-            and p.get("prompt") == "put these side by side"
-        )
-        self.assertIsNotNone(pkt)
-        self.assertEqual(
-            [e["elementPath"] for e in pkt["selectedElements"]], ["#feat-a", "#feat-b"]
-        )
-        self.assertIn("computedStyles", pkt["selectedElements"][0])
-        self.assertEqual(self._page_chat()["attached"], [])
-
-        # An element already open in the note popover becomes the bar's attachment.
-        self._eval("window.__AGENT_DO_CANVAS__.closePageChat()")
-        self._eval("window.__AGENT_DO_CANVAS__.setMode('click')")
-        at = self._center("#hero-copy")
-        self._real_click(at["x"], at["y"])
-        self.assertTrue(self._state()["popoverOpen"])
-        client.request({"action": "press", "key": "Meta+k"})
-        self.assertFalse(self._state()["popoverOpen"])
-        self.assertEqual(self._page_chat()["attachedLabel"], "<Hero> attached")
-
-    def test_19_history_strip_tracks_live_replies_errors_and_reverts(self) -> None:
-        self._ensure_page_fixture(live_edit=True)
-        res = self._eval(
-            """(async () => {
-                const api = window.__AGENT_DO_CANVAS__;
-                api.openPageChat();
-                const first = await api.submitPagePrompt('first');
-                const applying = { live: api.getState().live.state, sendDisabled: api.getPageChatState().sendDisabled };
-                api.onLiveApplied({ files: ['app/page.tsx', 'components/Header.tsx'], summary: 'Moved the header', canUndo: true });
-                const second = await api.submitPagePrompt('second');
-                api.setLiveStatus({ state: 'saved', message: 'Saved other.tsx' });
-                const unrelated = api.getPageChatState().history[1].status;
-                api.setLiveStatus({ state: 'error', message: 'search text not found', turnId: second.turnId });
-                const failed = api.getPageChatState().history;
-                api.setLiveStatus({ state: 'saved', message: 'Reverted 2 files', turnId: first.turnId, reverted: true, canUndo: false });
-                return { applying, unrelated, failed, reverted: api.getPageChatState().history, blank: await api.submitPagePrompt('   ') };
+    def test_18_docked_blade_reserves_space_and_restores_it(self) -> None:
+        client = self._ensure_canvas("/proto-1")
+        measure = """(() => {
+            const box = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return [Math.round(r.left), Math.round(r.right)]; };
+            return { inner: innerWidth, html: Math.round(document.documentElement.getBoundingClientRect().right),
+                     bar: box('bar'), corner: box('corner'), abs: box('abs'), left: box('left'),
+                     inline: ['bar', 'corner', 'abs', 'left'].map((id) => document.getElementById(id).style.cssText) };
+        })()"""
+        self._eval("window.__AGENT_DO_CANVAS__.setCollapsed(true); true")
+        self._eval(
+            """(() => {
+                document.body.insertAdjacentHTML('beforeend',
+                  '<div id="bar" style="position:fixed;left:0;right:0;bottom:0;height:20px"></div>' +
+                  '<button id="corner" style="position:fixed;right:12px;bottom:40px;width:48px">?</button>' +
+                  '<div id="abs" style="position:absolute;right:0;top:0;width:60px;height:10px"></div>' +
+                  '<div id="left" style="position:fixed;left:0;bottom:80px;width:50px;height:10px"></div>');
+                return true;
             })()"""
         )
-        self.assertEqual(res["applying"], {"live": "applying", "sendDisabled": True})
-        self.assertEqual(
-            res["unrelated"], "sent", "another edit's status must not land on a page turn"
+        free = self._eval(measure)
+        inner = free["inner"]
+        self.assertEqual((free["html"], free["bar"]), (inner, [0, inner]))
+        self.assertIsNone(self._hud_rect("composer"))
+
+        # The handle opens it: nothing the page owns is left underneath.
+        self._click_hud("expand")
+        docked = self._eval(measure)
+        edge = inner - 320
+        self.assertEqual(self._blade()["reserved"], 320)
+        self.assertEqual(docked["html"], edge)
+        self.assertEqual(docked["bar"], [0, edge])
+        self.assertEqual(docked["corner"], [free["corner"][0] - 320, free["corner"][1] - 320])
+        self.assertEqual(docked["abs"][1], edge)
+        self.assertEqual(docked["left"], free["left"])
+        self.assertGreaterEqual(self._hud_rect("chat")["x"], edge)
+
+        # Something the page adds later moves out of the way too.
+        self._eval(
+            "document.body.insertAdjacentHTML('beforeend', '<b id=\"toast\" style=\"position:fixed;right:0;top:0;width:90px\">Saved</b>'); true"
         )
+        deadline = time.monotonic() + 5.0
+        right = None
+        while time.monotonic() < deadline and right != edge:
+            right = self._eval("Math.round(document.getElementById('toast').getBoundingClientRect().right)")
+            time.sleep(0.05)
+        self.assertEqual(right, edge)
+
+        # Command-backslash puts the page back exactly as it was.
+        client.request({"action": "press", "key": "Meta+Backslash"})
+        self.assertEqual(self._eval(measure), free)
+        self.assertEqual(self._blade()["reserved"], 0)
+
+        # A reload keeps the choice.
+        client.request({"action": "reload"})
+        self.assertTrue(self._blade()["collapsed"])
+        self._eval("window.__AGENT_DO_CANVAS__.setCollapsed(false); true")
+
+    BLADE = {
+        "chat_items": [
+            {"kind": "thread", "thread_id": "t1", "turn_index": 0, "created_at": "2026-12-20T10:00:00+00:00",
+             "turns": [{"question": "Why so tight?", "answer": "It uses 8px.", "citations": ["app/page.tsx:3"], "suggested_edit": "Use 16px"}]},
+            {"kind": "edit_receipt", "tx_id": "tx-1", "summary": "Tightened header", "anchor_label": "tighten it",
+             "created_at": "2026-12-20T10:01:00+00:00", "can_undo": True},
+            {"kind": "edit_receipt", "tx_id": "tx-0", "summary": "Old try", "anchor_label": "Old try",
+             "created_at": "2026-12-20T10:01:30+00:00", "can_undo": False},
+            {"kind": "thread", "thread_id": "t1", "turn_index": 1, "created_at": "2026-12-20T10:02:00+00:00",
+             "turns": [{"question": "Which token?", "answer": "--space-md.", "citations": [], "suggested_edit": "Use --space-md"}]},
+        ],
+        "active_edit_count": 1,
+        "transactions": [
+            {"tx_id": "tx-1", "summary": "Tightened header", "anchor_label": "tighten it", "created_at": "2026-12-20T10:01:00+00:00", "status": "active"},
+            {"tx_id": "tx-0", "summary": "Old try", "anchor_label": "Old try", "created_at": "2026-12-20T10:01:30+00:00", "status": "undone"},
+        ],
+        "checkpoints": [{"checkpoint_id": "cp-1", "number": 1, "label": "Good", "created_at": "2026-12-20T10:03:00+00:00"}],
+        "original": {"available": True, "is_current": False},
+        "capabilities": {"can_export": False, "passive": False},
+        "model_controls": {"model": "opus", "harness": "auto", "effort": "high", "effort_explicit": False},
+    }
+
+    def _set_blade(self, **changes) -> None:
+        self._eval(
+            "(() => { const api = window.__AGENT_DO_CANVAS__; api.setBladeState("
+            + json.dumps({**self.BLADE, **changes})
+            + "); api.setLiveStatus({ state: 'idle', message: '' }); return true; })()"
+        )
+
+    def _press_and_read(self, name: str) -> dict:
+        """Click one blade control with the mouse and return the packet it emitted."""
+        count = self._state()["emittedCount"]
+        self._click_hud(name)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self._state()["emittedCount"] == count:
+            time.sleep(0.02)
+        self.assertGreater(self._state()["emittedCount"], count, name)
+        event = self._state()["lastEvent"]
+        self._eval("window.__AGENT_DO_CANVAS__.setLiveStatus({ state: 'idle', message: '' }); true")
+        return event
+
+    def test_19_chat_stream_actions(self) -> None:
+        client = self._ensure_page_fixture(live_edit=True)
+        self._set_blade()
+        blade = self._blade()
+        self.assertEqual(blade["historyTitle"], "History (1)")
         self.assertEqual(
-            [(t["prompt"], t["status"], t["reply"]) for t in res["failed"]],
+            blade["stream"],
             [
-                ("first", "saved", "Moved the header (2 files)"),
-                ("second", "error", "search text not found"),
+                "Why so tight?", "It uses 8px.app/page.tsx:3",
+                "tighten it\u270e Tightened headerUndo", "\u270e Old tryUndone",
+                "Which token?", "--space-md.ReplyApply Edit \u2192\u00d7",
             ],
         )
+        undo = self._press_and_read("undo:tx-1")
+        self.assertEqual((undo["kind"], undo["tx_id"]), ("undo_entry", "tx-1"))
+        dismiss = self._press_and_read("dismiss:t1")
+        self.assertEqual((dismiss["kind"], dismiss["threadId"]), ("delete_thread", "t1"))
+        apply = self._press_and_read("apply:t1")
+        self.assertEqual((apply["kind"], apply["threadId"]), ("apply_thread", "t1"))
+        self.assertTrue(apply["sourceFiles"], "Apply carries the mounted sources")
+
+        self._click_hud("reply:t1")
+        self.assertEqual((self._blade()["replyThread"], self._blade()["focused"]), ("t1", True))
+        client.request({"action": "inserttext", "text": "Is that a token?"})
+        reply = self._press_and_read("send")
         self.assertEqual(
-            [t["status"] for t in res["reverted"]], ["reverted", "error"]
+            (reply["kind"], reply["threadId"], reply["prompt"]),
+            ("interact", "t1", "Is that a token?"),
         )
-        self.assertIsNone(res["blank"])
+        self.assertIsNone(self._blade()["replyThread"])
+        new_chat = self._press_and_read("new-chat")
+        self.assertEqual(new_chat["kind"], "new_chat")
+
+        # Passive keeps the conversation and drops everything that writes.
+        self._set_blade(capabilities={"passive": True})
+        self.assertIsNone(self._hud_rect("apply:t1"))
+        self.assertIsNotNone(self._hud_rect("reply:t1"))
+        self.assertTrue(self._hud_rect("undo:tx-1")["disabled"])
 
     def test_20_watch_applies_a_typed_page_prompt_to_four_files_and_one_undo_click_reverts(
         self,
@@ -2005,10 +1892,13 @@ primitives:
         def wait_for(check, what: str) -> None:
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
-                if check():
-                    return
+                try:
+                    if check():
+                        return
+                except DesignError:
+                    pass  # Revert reloads the page; ask the next document.
                 time.sleep(0.05)
-            self.fail(f"timed out waiting for {what}: {self._page_chat()}")
+            self.fail(f"timed out waiting for {what}: {self._blade()}")
 
         client = self._ensure_page_fixture()
         self._eval("window.__AGENT_DO_CANVAS_WATCH_READY__ = false; true")
@@ -2038,12 +1928,12 @@ primitives:
             client.request({"action": "inserttext", "text": "tighten everything"})
             client.request({"action": "press", "key": "Enter"})
             wait_for(
-                lambda: [t["status"] for t in self._page_chat()["history"]] == ["saved"],
-                "the saved reply",
+                lambda: self._blade()["historyTitle"] == "History (1)" and not self._blade()["pending"],
+                "the edit receipt",
             )
-            turn = self._page_chat()["history"][0]
             self.assertEqual(
-                turn["reply"], "Tightened the page and added a filter bar (4 files)"
+                self._blade()["stream"],
+                ["tighten everything\u270e Tightened the page and added a filter barUndo"],
             )
             after = on_disk()
             self.assertIn("gap-2", after["src/components/Header.tsx"])
@@ -2051,14 +1941,28 @@ primitives:
             self.assertIn("20px", after[".design/tokens.css"])
             self.assertTrue(created.is_file())
 
-            self._click_hud("undo")
-            wait_for(
-                lambda: self._page_chat()["history"][0]["status"] == "reverted",
-                "the reverted reply",
-            )
+            # A checkpoint, then Original, then the checkpoint again: nothing is lost.
+            self._click_hud("history")
+            self._click_hud("checkpoint")
+            wait_for(lambda: len(self._blade()["stream"]) == 2, "the checkpoint row")
+            self._click_hud("revert:original")
+            wait_for(lambda: on_disk() == sources, "the original files")
+            self.assertFalse(created.exists())
+            wait_for(lambda: self._blade()["status"] == "Restored Original \u2713", "the refreshed page")
+            self.assertIsNone(self._eval("window.__hostKeys || null"), "Revert reloads the page")
+            self._click_hud("history")
+            wait_for(lambda: len(self._blade()["stream"]) == 1, "the checkpoint after the reload")
+            self.assertIn("Checkpoint 1", self._blade()["stream"][0])
+            self._click_hud(self._blade()["actions"][0])
+            wait_for(lambda: on_disk() == after, "the checkpointed files")
+            self.assertTrue(created.is_file())
+            wait_for(lambda: self._blade()["status"] == "Restored checkpoint 1 \u2713", "the second refresh")
+
+            self.assertEqual(self._blade()["historyTitle"], "History (1)")
+            self._click_hud(next(a for a in self._blade()["actions"] if a.startswith("undo:")))
+            wait_for(lambda: self._blade()["historyTitle"] == "History", "the undone receipt")
             self.assertEqual(on_disk(), sources)
             self.assertFalse(created.exists())
-            self.assertFalse(self._state()["live"]["undoVisible"])
             self._eval("window.__AGENT_DO_CANVAS__.triggerProtoAction('lock')")
             _, stderr = watch.communicate(timeout=15)
         finally:
@@ -2072,164 +1976,112 @@ primitives:
         self.assertEqual(watch.returncode, 0, stderr)
         self.assertIn("[live_edit] Reverted 4 files", stderr)
 
-    def test_21_page_bar_model_pills_and_react19_rsc_stack_paths(self) -> None:
-        self._ensure_page_fixture(live_edit=True)
+    def test_21_model_pill_and_react19_rsc_stack_paths(self) -> None:
+        self._ensure_page_fixture()
+        self.assertEqual(self._blade()["pill"], "Opus 5.5 \u2304")
+        self._click_hud("model")
+        for name in ("opus", "sonnet", "neon", "carbon", "astra", "sol"):
+            self.assertIsNotNone(self._hud_rect("model:" + name), name)
+        self.assertIsNone(self._hud_rect("effort:max"), "effort stays nested")
+        chosen = self._press_and_read("model:sonnet")
+        self.assertEqual(
+            (chosen["kind"], chosen["model"], chosen["harness"], chosen["effort"]),
+            ("model_controls", "sonnet", "auto", None),
+        )
+        self.assertEqual(self._blade()["pill"], "Sonnet 5.5 \u2304")
+        self._click_hud("model")
+        self._click_hud("effort")
+        self.assertEqual(self._press_and_read("effort:max")["effort"], "max")
+        self._click_hud("model")
+        self._click_hud("route")
+        self.assertEqual(self._press_and_read("route:claude")["harness"], "claude")
+
+        # The coordinator has the last word, so a refused pair snaps back.
+        self._set_blade()
+        self.assertEqual(
+            self._blade()["controls"],
+            {"model": "opus", "harness": "auto", "effort": "high", "effort_explicit": False},
+        )
         res = self._eval(
             """(async () => {
                 const api = window.__AGENT_DO_CANVAS__;
-                api.openPageChat();
-                const initial = api.getPageChatState();
-                api.setPageModel('neon');
-                const neonState = api.getPageChatState();
-                const pkt = await api.submitPagePrompt('switch palette');
-                api.onLiveApplied({
-                  turnId: pkt.turnId,
-                  files: ['app/page.tsx', 'app/globals.css'],
-                  summary: 'Updated palette and keyframes',
-                  model: 'google/gemini-4-neon',
-                  canUndo: true
-                });
-                const afterReply = api.getPageChatState();
-                api.setPageModel('auto');
-                const autoPkt = await api.submitPagePrompt('tighten grid');
+                api.updateConfig({harness:'codex', model:'astra', effort:'max'});
+                const configured = await api.submitPrompt('verify controls');
                 const rscFrame = api.selectAuthoringReactFrame(
                   'Error\\n    at LoginPage (about://React/Server/webpack-internal:///(rsc)/./app/login/page.tsx:45:87)'
                 );
                 const rscCleaned = api.cleanSourcePath(
                   'about://React/Server/webpack-internal:///(rsc)/./app/login/page.tsx'
                 );
-                api.updateConfig({harness:'codex', model:'astra', effort:'max'});
-                const configured = await api.submitPagePrompt('verify controls');
-                return { initial, neonState, pkt, afterReply, autoPkt, configured, rscFrame, rscCleaned };
+                return { configured, rscFrame, rscCleaned };
             })()"""
         )
-        self.assertEqual((res["initial"]["model"], res["initial"]["modelRef"]), ("opus", "anthropic/claude-opus-5-5"))
-        self.assertEqual(
-            (res["neonState"]["model"], res["neonState"]["modelRef"]),
-            ("neon", "google/gemini-4-neon"),
-        )
-        self.assertEqual(res["pkt"].get("model"), "neon")
-        self.assertEqual(res["pkt"].get("pageModel"), "neon")
-        self.assertEqual(
-            res["afterReply"]["history"][-1]["reply"],
-            "Updated palette and keyframes (2 files \u00b7 Neon)",
-        )
-        self.assertEqual(res["autoPkt"]["model"], "opus")
-        self.assertEqual(res["autoPkt"]["harness"], "auto")
-        self.assertEqual(res["autoPkt"]["effort"], "high")
-        self.assertEqual(res["autoPkt"].get("pageModel"), "opus")
         self.assertEqual((res["configured"]["harness"], res["configured"]["model"], res["configured"]["effort"]), ("codex", "astra", "max"))
         self.assertIsNotNone(res["rscFrame"])
         self.assertEqual(res["rscCleaned"], "app/login/page.tsx")
 
-    def test_22_right_hand_changes_drawer_removes_middle_change(self) -> None:
+    def test_22_history_tab_checkpoints_and_original(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        self._set_blade()
+        self.assertIsNone(self._hud_rect("checkpoint"))
+        self._click_hud("history")
+        blade = self._blade()
+        self.assertEqual(blade["tab"], "history")
+        self.assertRegex(blade["stream"][0], r"^\u2605 Checkpoint 1 \u00b7 Good \u00b7 \d+:\d\d\s?[AP]?M?Revert$")
+        self.assertRegex(blade["stream"][1], r"^Tightened headerUndo")
+        self.assertEqual(len(blade["stream"]), 2, "undone edits leave the list")
+        self.assertIsNone(self._hud_rect("composer"))
+
+        for name, kind, field, value in (
+            ("checkpoint", "save_checkpoint", "kind", "save_checkpoint"),
+            ("undo:tx-1", "undo_entry", "tx_id", "tx-1"),
+            ("revert:cp-1", "revert_to", "target_id", "cp-1"),
+            ("revert:original", "revert_to", "target_id", "original"),
+        ):
+            event = self._press_and_read(name)
+            self.assertEqual((event["kind"], event[field]), (kind, value))
+        # Original is anchored below everything else.
+        self.assertGreater(self._hud_rect("revert:original")["y"], self._hud_rect("undo:tx-1")["y"] + 200)
+
+        self._set_blade(original={"available": True, "is_current": True})
+        self.assertTrue(self._hud_rect("revert:original")["disabled"])
+        self._set_blade(original={"available": False, "is_current": False})
+        self.assertTrue(self._hud_rect("revert:original")["disabled"])
+
+    def test_23_pending_prompt_settles_or_shows_its_error(self) -> None:
         self._ensure_page_fixture(live_edit=True)
         res = self._eval(
             """(async () => {
                 const api = window.__AGENT_DO_CANVAS__;
-                api.setChangeHistory({
-                  activeCount: 3,
-                  totalCount: 3,
-                  canUndo: true,
-                  canReset: true,
-                  changes: [
-                    { id: 'chg-1', index: 1, kind: 'page_prompt', intent: 'tighten gap', summary: 'Tightened outer grid gap', files: ['app/page.tsx'], model: 'anthropic/claude-opus-5-5', enabled: true },
-                    { id: 'chg-2', index: 2, kind: 'page_prompt', intent: 'psychedelic eggs', summary: 'Added psychedelic floating eggs', files: ['app/page.tsx', 'app/globals.css'], model: 'anthropic/claude-opus-5-5', enabled: true },
-                    { id: 'chg-3', index: 3, kind: 'annotation', intent: 'compact footer', summary: 'Compacted footer padding', files: ['app/page.tsx'], model: 'anthropic/claude-sonnet-5-5', enabled: true }
-                  ]
-                });
-                const opened = api.openChangeDrawer();
-                const btnRect = api.getHudButtonRect('changes');
-                const rmRect = api.getHudButtonRect('change-remove:chg-2');
-                const removePkt = await api.requestRemoveChange('chg-2');
-                const resetPkt = await api.requestResetChanges();
-                const closed = api.closeChangeDrawer();
-                return { opened, btnRect, rmRect, removePkt, resetPkt, closed };
+                const first = await api.submitPrompt('first');
+                const waiting = api.getBladeState();
+                const blocked = await api.submitPrompt('too soon');
+                api.setLiveStatus({ state: 'applying', message: 'Other edit' });
+                const unrelated = api.getBladeState().pending;
+                api.setLiveStatus({ state: 'error', message: 'search text not found', turnId: first.turnId });
+                const failed = api.getBladeState();
+                const second = await api.submitPrompt('second');
+                api.onLiveApplied({ files: ['a.tsx', 'b.tsx'], summary: 'Moved it', turnId: second.turnId });
+                return { waiting, blocked, unrelated, failed, done: api.getBladeState(), blank: await api.submitPrompt('   ') };
             })()"""
         )
-        self.assertTrue(res["opened"]["open"])
-        self.assertEqual(res["opened"]["activeCount"], 3)
-        self.assertIsNotNone(res["btnRect"])
-        self.assertIsNotNone(res["rmRect"])
-        self.assertEqual(
-            (res["removePkt"]["kind"], res["removePkt"]["changeId"]),
-            ("remove_change", "chg-2"),
-        )
-        self.assertEqual(
-            (res["resetPkt"]["kind"], res["resetPkt"]["mode"]),
-            ("reset_changes", "all"),
-        )
-        self.assertFalse(res["closed"]["open"])
+        self.assertEqual(res["waiting"]["stream"], ["first", "Working\u2026"])
+        self.assertTrue(res["waiting"]["sendDisabled"])
+        self.assertIsNone(res["blocked"])
+        self.assertEqual(res["unrelated"]["prompt"], "first")
+        self.assertEqual(res["failed"]["stream"], ["first", "search text not found"])
+        self.assertIsNone(res["done"]["pending"])
+        self.assertIsNone(res["blank"])
 
-    def test_23_lifecycle_buttons_emit_actions_and_clear_rendered_history(self):
-        self._ensure_page_fixture(live_edit=True)
-        self._eval("""(() => {
-            const api = window.__AGENT_DO_CANVAS__;
-            api.openPageChat();
-            api.setThreads({threads:[{thread_id:'thread-1',turns:[{question:'Why?',answer:'Because',citations:[]}]}]});
-            api.setChangeHistory({activeCount:1,totalCount:1,changes:[{id:'tx-1',summary:'Changed',files:['a.tsx'],enabled:true}]});
-            api.openChangeDrawer();
-            api.setLiveStatus({state:'idle',message:'Ready'});
-            return true;
-        })()""")
-        for button, kind, extra in (("thread-dismiss:thread-1", "delete_thread", {"threadId": "thread-1"}),
-                                    ("threads-clear", "clear_threads", {}),
-                                    ("changes-lock", "reset_changes", {"mode": "clear"}),
-                                    ("changes-start-over", "start_over", {})):
-            self._eval("window.__AGENT_DO_CANVAS__.setLiveStatus({state:'idle',message:'Ready'}); true")
-            rect = self._eval("window.__AGENT_DO_CANVAS__.getHudButtonRect(" + json.dumps(button) + ")")
-            self.assertIsNotNone(rect, button)
-            self._real_click(round(rect["x"] + rect["width"] / 2), round(rect["y"] + rect["height"] / 2))
-            event = self._state()["lastEvent"]
-            self.assertEqual(event["kind"], kind, event)
-            for key, value in extra.items():
-                self.assertEqual(event[key], value)
-        result = self._eval("""(() => {
-            const api = window.__AGENT_DO_CANVAS__;
-            api.setThreads({threads:[]});
-            api.clearPageHistory();
-            api.setChangeHistory({activeCount:0,totalCount:0,changes:[]});
-            return {thread:api.getHudButtonRect('thread-dismiss:thread-1'),chat:api.getPageChatState(),changes:api.getChangeHistoryState()};
-        })()""")
-        self.assertIsNone(result["thread"])
-        self.assertEqual(result["chat"]["history"], [])
-        self.assertEqual(result["changes"]["changes"], [])
-
-
-    def test_24_excel_lifecycle_buttons_refresh_grid_threads_and_changes(self):
-        from test_glass_excel import fixture, excel
-        from glass_core import GlassAnchor
-        self._ensure_canvas()
-        path = fixture(self.project_dir / "controls.xlsx")
-        with excel.ExcelGlassServer(path) as server:
-            server.glass.store.create_thread(GlassAnchor("a", "sheet_range", "Price", {"sheet": "Assumptions", "range": "B4"}, {}), "Why?", "Input", citations=[])
-            server.apply({"ops": [{"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}]})
-            self._client().request({"action": "navigate", "url": server.url, "waitUntil": "load"})
-            result = self._eval("""(async () => {
-                await window.__GLASS_READY__;
-                const value = () => document.querySelector('#grid td[data-cell="B4"]').textContent;
-                const threads = () => document.querySelectorAll('#threads article').length;
-                const changes = () => document.querySelectorAll('#changes article').length;
-                const initial = {value:value(), threads:threads(), changes:changes()};
-                await document.getElementById('clearThreads').onclick();
-                const cleared = {value:value(), threads:threads(), changes:changes()};
-                document.getElementById('changesTab').click();
-                await document.getElementById('revertAll').onclick();
-                const reverted = value();
-                await mutate('/api/apply', {ops:[{op:'set_cell',sheet:'Assumptions',cell:'B4',value:300}]});
-                await document.getElementById('lockBaseline').onclick();
-                const locked = {value:value(), changes:changes()};
-                await mutate('/api/apply', {ops:[{op:'set_cell',sheet:'Assumptions',cell:'B4',value:400},{op:'add_sheet',sheet:'Draft'}]});
-                await document.getElementById('startOver').onclick();
-                return {initial,cleared,reverted,locked,started:{value:value(),threads:threads(),changes:changes()},sheets:state.book.sheets.map(s=>s.name)};
-            })()""")
-            self.assertEqual(result["initial"], {"value": "200", "threads": 1, "changes": 1})
-            self.assertEqual(result["cleared"], {"value": "200", "threads": 0, "changes": 1})
-            self.assertEqual(result["reverted"], "100")
-            self.assertEqual(result["locked"], {"value": "300", "changes": 0})
-            self.assertEqual(result["started"], {"value": "300", "threads": 0, "changes": 0})
-            self.assertNotIn("Draft", result["sheets"])
-
+        # Token controls sit under the chip for one element, and only when asked for.
+        self._point_at("#feature-list")
+        composer = self._hud_rect("composer")["y"]
+        chip = self._hud_rect("tokens")["y"]
+        self._click_hud("tokens")
+        self.assertLess(self._hud_rect("tokens")["y"], chip)
+        self.assertEqual(self._hud_rect("composer")["y"], composer)
+        self._click_hud("selection-clear")
+        self.assertIsNone(self._hud_rect("tokens"))
 
 
 if __name__ == "__main__":

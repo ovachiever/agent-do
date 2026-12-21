@@ -25,7 +25,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent-design"))
 
 from glass_core import GlassAnchor, GlassModelRouter, TextPatchUnit, classify_target
-from glass_harness import DEFAULT_MODEL, normalize_model
+from glass_harness import DEFAULT_MODEL
 from types import SimpleNamespace
 
 from design_browser import DesignError
@@ -577,13 +577,16 @@ def format_human_event(event: dict[str, Any]) -> str:
         state_word = "paused" if payload.get("frozen") else "resumed"
         return f"[animation_freeze] {state_word} ({payload.get('pausedCount', 0)} animations)"
 
-    if kind in ("remove_change", "reset_changes"):
-        target_id = payload.get("changeId") or payload.get("mode") or "all"
-        return f"[{kind}] {target_id}"
+    if kind in CONTROL_KINDS:
+        subject = next(
+            (payload[k] for k in ("tx_id", "target_id", "threadId", "label", "model") if payload.get(k)),
+            "",
+        )
+        return f"[{kind}] {subject}".rstrip()
 
-    if kind == "page_prompt":
+    if kind in ("interact", "page_prompt"):
         return (
-            f"[page_prompt] {payload.get('pathname') or ''} "
+            f"[{kind}] {payload.get('pathname') or ''} "
             f"({len(payload.get('sourceFiles') or [])} mounted files) "
             f'- "{_page_prompt_text(payload)}"'
         )
@@ -674,6 +677,7 @@ class LiveEditSession:
     native_screenshot_path: Path | None = None
     browser_eval: Callable[[str], Any] | None = None
     browser_screenshot: Callable[[], dict[str, Any] | None] | None = None
+    browser_reload: Callable[[], Any] | None = None
     emit: Callable[[str, bool], None] | None = None
     last_model_used: str | None = None
     target: Any = None
@@ -686,7 +690,7 @@ class LiveEditSession:
     def glass(self):
         from glass_session import GlassSession
         target = self.target or classify_target(self.project_root.as_uri())
-        result = GlassSession(target, SimpleNamespace(design=Path(self.design_path) if self.design_path else None, project_root=self.project_root, harness=self.harness, model=self.model, effort=self.effort))
+        result = GlassSession(target, SimpleNamespace(design=Path(self.design_path) if self.design_path else None, project_root=self.project_root, harness=self.harness, model=self.model, effort=self.effort, passive=self.passive))
         if self.history_path is not None:
             from glass_core import MarginaliaStore, TransactionJournal
             result.store = MarginaliaStore(self.history_path)
@@ -1197,10 +1201,6 @@ def _is_edit_packet(payload: dict[str, Any]) -> bool:
     if kind == "layout_reorder":
         od = payload.get("orderDiff")
         return isinstance(od, dict) and od.get("fromIndex") != od.get("toIndex")
-    if kind in ("remove_change", "reset_changes"):
-        target_id = payload.get("changeId") or payload.get("mode") or "all"
-        return f"[{kind}] {target_id}"
-
     if kind == "page_prompt":
         return bool(_page_prompt_text(payload))
     return False
@@ -1226,9 +1226,15 @@ def _merge_token_diffs(first: list[Any], later: list[Any]) -> list[dict[str, Any
     return [merged[p] for p in order]
 
 
-THREAD_CONTROL_KINDS = frozenset({"delete_thread", "clear_threads"})
-LIFECYCLE_KINDS = THREAD_CONTROL_KINDS | {"revert_all", "start_over", "lock_baseline"}
-CHANGE_HISTORY_KINDS = frozenset({"undo_edit", "remove_change", "reset_changes"}) | LIFECYCLE_KINDS
+# Blade wire protocol v2, shared by the native companion and the Web overlay.
+# Prompts carry words to route; controls act on the session and need no source.
+PROMPT_KINDS = frozenset({"interact", "apply_thread"})
+LIFECYCLE_KINDS = frozenset({"delete_thread", "new_chat", "save_checkpoint", "revert_to"})
+CONTROL_KINDS = LIFECYCLE_KINDS | {"undo_entry", "model_controls", "request_state"}
+# None of these can write to the target: a passive interact always asks.
+PASSIVE_KINDS = frozenset(
+    {"interact", "ask", "delete_thread", "new_chat", "save_checkpoint", "model_controls", "request_state"}
+)
 
 
 def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1236,7 +1242,7 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
 
     Rapid `token_tweak` packets on the same (sourceFile, elementPath) merge into one
     whose `tokenDiff` keeps the first `from` and the latest values per property.
-    History control and `page_prompt` packets are barriers: tweaks never merge across them.
+    Controls, questions and prompts are barriers: tweaks never merge across them.
     """
     out: list[dict[str, Any]] = []
     open_tweaks: dict[tuple[Any, Any], int] = {}
@@ -1244,7 +1250,7 @@ def coalesce_live_events(payloads: list[dict[str, Any]]) -> list[dict[str, Any]]
         if not isinstance(payload, dict):
             continue
         kind = payload.get("kind")
-        if kind in CHANGE_HISTORY_KINDS or kind in {"ask", "apply_thread"}:
+        if kind in CONTROL_KINDS or kind in PROMPT_KINDS or kind == "ask":
             out.append(payload)
             open_tweaks.clear()
             continue
@@ -1462,15 +1468,8 @@ def _rel(path: Path, session: LiveEditSession) -> str:
 
 def _push_hud(session: LiveEditSession, method: str, arg: dict[str, Any]) -> None:
     if session.native_hud is not None:
-        if method == "setChangeHistory":
-            session.native_hud.send(
-                {
-                    "type": "history",
-                    "entries": [{**row, "tx_id": row["id"]} for row in arg["changes"]],
-                }
-            )
-        elif method == "setThreads":
-            session.native_hud.send({"type": "threads", "items": arg["threads"]})
+        if method == "setBladeState":
+            session.native_hud.send({"type": "blade_state", **arg})
         elif method == "setLiveStatus":
             state = "editing" if arg["state"] == "applying" else arg["state"]
             session.native_hud.send(
@@ -1506,6 +1505,8 @@ def _files_label(rels: list[str]) -> str:
 
 
 def _change_intent_label(payload: dict[str, Any]) -> str:
+    if payload.get("intentLabel"):
+        return str(payload["intentLabel"])
     kind = str(payload.get("kind") or "")
     if kind == "page_prompt":
         return _page_prompt_text(payload)
@@ -1526,38 +1527,11 @@ def _change_intent_label(payload: dict[str, Any]) -> str:
     return f"{comp[0]}: {note}" if (comp and note) else (note or "Element edit")
 
 
-def session_history_snapshot(session: LiveEditSession) -> dict[str, Any]:
-    """Serializable view of `session.changes` for the right-hand HUD Changes drawer."""
-    rows: list[dict[str, Any]] = []
-    active_count = 0
-    for idx, entry in enumerate(session.changes, start=1):
-        if entry.enabled:
-            active_count += 1
-        rows.append(
-            {
-                "id": entry.id,
-                "index": idx,
-                "kind": entry.kind,
-                "intent": entry.intent,
-                "summary": entry.summary,
-                "files": list(entry.files),
-                "model": entry.model,
-                "turnId": entry.turn_id,
-                "enabled": bool(entry.enabled),
-                "rebased": bool(entry.rebased),
-            }
-        )
-    return {
-        "changes": rows,
-        "activeCount": active_count,
-        "totalCount": len(rows),
-        "canUndo": active_count > 0 or bool(session.undo_stack),
-        "canReset": active_count > 0,
-    }
-
-
-def _sync_change_history_hud(session: LiveEditSession) -> None:
-    _push_hud(session, "setChangeHistory", session_history_snapshot(session))
+def _push_blade(session: LiveEditSession) -> None:
+    """Send the whole Option 2B state; surfaces render it and keep no history of their own."""
+    state = session.glass.blade_state()
+    state["model_controls"]["effort_explicit"] = session.effort is not None
+    _push_hud(session, "setBladeState", state)
 
 
 def load_session_history(session: LiveEditSession) -> bool:
@@ -1583,6 +1557,8 @@ def _refresh_editor_history(session: LiveEditSession) -> None:
     """Derive editor turn context and Undo availability from active journal records."""
     frames: list[UndoFrame] = []
     page_hist: list[dict[str, Any]] = []
+    # New Chat drops the receipts, so later prompts stop citing the cleared conversation.
+    in_chat = {r["tx_id"] for r in session.glass.store.read().get("edit_receipts", [])}
     for entry in session.changes:
         if not entry.enabled:
             continue
@@ -1591,9 +1567,10 @@ def _refresh_editor_history(session: LiveEditSession) -> None:
         )
         if entry.kind == "page_prompt":
             frame.page_turn = {"turnId": entry.turn_id} if entry.turn_id else {}
-            page_hist.append(
-                {"prompt": entry.intent, "files": list(entry.files), "summary": entry.summary}
-            )
+            if entry.id in in_chat:
+                page_hist.append(
+                    {"prompt": entry.intent, "files": list(entry.files), "summary": entry.summary}
+                )
         frames.append(frame)
     session.undo_stack = frames
     session.page_history = page_hist
@@ -1624,15 +1601,8 @@ def _record_applied_change(
     if payload.get("kind") == "page_prompt":
         frame.page_turn = _page_turn_ref(payload)
     load_session_history(session)
-    _sync_change_history_hud(session)
+    _push_blade(session)
     return frame
-
-
-def _undo_last(session: LiveEditSession) -> dict[str, Any]:
-    active = [t for t in session.glass.journal.list_transactions() if t["status"] == "active"]
-    if not active:
-        return {"action": "undo", "ok": False, "reason": "empty"}
-    return _remove_change({"changeId": active[-1]["tx_id"]}, session)
 
 
 def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
@@ -1694,7 +1664,7 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
         "onLiveApplied",
         {"file": rel, "summary": summary, "clearSelector": payload.get("elementPath"), "canUndo": True},
     )
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + rel, "canUndo": True})
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + rel, "canUndo": True, **_page_turn_ref(payload)})
     _emit(session, f"[live_edit] Updated {rel}: {summary}")
     return {"action": "edit", "ok": True, "file": rel, "summary": summary, "tier": target.tier}
 
@@ -2645,7 +2615,7 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     if session.last_model_used:
         applied_payload["model"] = session.last_model_used
     _push_hud(session, "onLiveApplied", applied_payload)
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + label, "canUndo": True})
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Saved " + label, "canUndo": True, **turn})
     model_note = f" [{session.last_model_used}]" if session.last_model_used else ""
     _emit(session, f"[live_edit] Updated {', '.join(rels)}{model_note}: {summary}")
     result: dict[str, Any] = {"action": "page_edit", "ok": True, "files": rels, "summary": summary}
@@ -2654,78 +2624,144 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
     return result
 
 
-def _remove_change(payload, session):
-    tx = session.glass.journal.undo(str(payload.get("changeId") or ""))
+def _undo_entry(payload, session):
+    tx = session.glass.journal.undo(str(payload.get("tx_id") or ""))
     load_session_history(session)
-    _sync_change_history_hud(session)
+    _push_blade(session)
     rels = [_rel(Path(u["path"]), session) for u in tx["units"]]
-    turn_id = tx.get("verifications", {}).get("live", {}).get("turn_id")
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Reverted " + _files_label(rels), "canUndo": bool(session.changes), **({"turnId": turn_id, "reverted": True} if turn_id else {})})
+    can_undo = bool(session.changes)
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": "Reverted " + _files_label(rels), "canUndo": can_undo})
     _emit(session, "[live_edit] Reverted " + _files_label(rels) + ": " + ", ".join(rels))
-    return {"action": "undo", "ok": True, "changeId": tx["tx_id"],
-            "files": [_rel(Path(u["path"]), session) for u in tx["units"]], "canUndo": bool(session.changes)}
+    return {"action": "undo", "ok": True, "tx_id": tx["tx_id"], "files": rels, "canUndo": can_undo}
 
 
 def _lifecycle(action, payload, session):
-    if session.passive and action not in THREAD_CONTROL_KINDS:
-        raise LiveEditError("Passive mode does not permit edits or baseline changes")
+    """Conversation and version controls. Only revert_to writes to the target."""
+    glass = session.glass
     if action == "delete_thread":
-        session.glass.store.delete_thread(payload.get("threadId", ""))
-    elif action == "clear_threads":
-        session.glass.store.clear_threads()
-    elif action == "revert_all":
-        session.glass.journal.revert_all()
-    elif action == "start_over":
-        # A conflict aborts before erasing threads or history.
-        session.glass.journal.revert_all()
-        session.glass.store.clear_threads()
-        session.glass.journal.lock_baseline()
-    elif action == "lock_baseline":
-        session.glass.journal.lock_baseline()
+        glass.dismiss_thread(str(payload.get("threadId") or ""))
+        message = "Thread dismissed"
+    elif action == "new_chat":
+        glass.new_chat()
+        message = "New chat"
+    elif action == "save_checkpoint":
+        checkpoint = glass.save_checkpoint(payload.get("label") or None)["checkpoint"]
+        message = f"Saved checkpoint {checkpoint['number']}"
+    elif action == "revert_to":
+        message = _revert_to(str(payload.get("target_id") or ""), session)
     else:
         raise LiveEditError("Unknown lifecycle action")
     load_session_history(session)
-    _sync_change_history_hud(session)
-    _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
-    if action == "start_over":
-        _push_hud(session, "clearPageHistory", {})
-    messages = {"delete_thread": "Thread dismissed", "clear_threads": "Threads cleared",
-                "revert_all": "All edits reverted", "start_over": "Started over",
-                "lock_baseline": "Baseline locked"}
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": messages[action], "canUndo": bool(session.changes)})
-    return {"action": action, "ok": True, "canUndo": bool(session.changes)}
+    _push_blade(session)
+    can_undo = bool(session.changes)
+    _push_hud(session, "setLiveStatus", {"state": "saved", "message": message, "canUndo": can_undo})
+    return {"action": action, "ok": True, "canUndo": can_undo}
 
 
-def _reset_changes(payload, session):
-    mode = payload.get("mode", "all")
-    if mode not in {"all", "clear"}:
-        raise LiveEditError("Unknown reset mode")
-    result = _lifecycle("lock_baseline" if mode == "clear" else "revert_all", payload, session)
-    return {**result, "action": "reset_changes"}
+def _revert_to(target_id: str, session: LiveEditSession) -> str:
+    if session.passive:
+        raise LiveEditError("Passive mode does not permit edits")
+    session.glass.revert_to(target_id)
+    label = "Original" if target_id == "original" else next(
+        f"checkpoint {cp['number']}"
+        for cp in session.glass.history()["checkpoints"]
+        if cp["checkpoint_id"] == target_id
+    )
+    _emit(session, f"[live_edit] Restored {label}")
+    if session.browser_reload is None:
+        # Metro and Swift Inject watch the restored files; there is no page to refresh.
+        return "Restored " + label
+    try:
+        session.browser_reload()
+    except Exception as exc:  # noqa: BLE001 - the files are already restored
+        _emit(session, f"[live_edit] Page refresh failed: {exc}", error=True)
+        return f"Restored {label}. Reload the page to see it"
+    return "Restored " + label
+
+
+def _select_model(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    """Adopt the pill's choice; an incompatible pair is refused and the pill snaps back."""
+    choice = {k: payload.get(k) for k in ("model", "harness", "effort")}
+    try:
+        router = session.glass.model_router(choice)
+        session.model, session.harness, session.effort = router.model, router.harness, choice["effort"]
+        options = session.glass.options
+        options.model, options.harness, options.effort = session.model, session.harness, session.effort
+        session.glass.router = router
+    finally:
+        _push_blade(session)
+    return {"action": "model_controls", "ok": True, "model": router.model, "harness": router.harness, "effort": router.effort}
 
 
 def _prepare_session_lifecycle(session, args):
     if getattr(args, "reset", False):
-        _lifecycle("start_over", {}, session)
+        # A conflict aborts before erasing threads or history.
+        session.glass.revert_all(clear_threads=True, lock_baseline=True)
     elif getattr(args, "fresh", False):
-        _lifecycle("clear_threads", {}, session)
-    else:
-        load_session_history(session)
+        session.glass.new_chat()
+    load_session_history(session)
+
+
+def _route_prompt(payload: dict[str, Any], session: LiveEditSession) -> dict[str, Any]:
+    """Turn one blade prompt into the packet the ask or edit pipeline already owns.
+
+    Intent follows GlassSession.interact: local classification, and passive always asks.
+    Edits stay on this module's pipelines because they resolve mounted sources, link CSS
+    symbols and carry native context.
+    """
+    from glass_session import classify_prompt_intent
+
+    thread_id = str(payload.get("threadId") or "")
+    if payload.get("kind") == "apply_thread":
+        if session.passive:
+            raise LiveEditError("Passive mode does not permit edits")
+        return _thread_edit(payload, session, thread_id)
+    prompt = _page_prompt_text(payload)
+    if not prompt:
+        raise LiveEditError("Type a question or describe an edit")
+    if session.passive or classify_prompt_intent(prompt) == "ask":
+        return {**payload, "kind": "ask", "prompt": prompt}
+    if thread_id:
+        return _thread_edit(payload, session, thread_id, prompt)
+    # A native selection keeps its AX element or region; a Web one travels in selectedElements.
+    kind = "annotation" if payload.get("capture_mode") else "page_prompt"
+    return {**payload, "kind": kind, "prompt": prompt, "comment": prompt}
+
+
+def _thread_edit(
+    payload: dict[str, Any], session: LiveEditSession, thread_id: str, instruction: str = ""
+) -> dict[str, Any]:
+    store = session.glass.store
+    anchor, text = store.build_edit_instruction_from_thread(thread_id, instruction)
+    turn = next(t for t in store.list_threads() if t["thread_id"] == thread_id)["turns"][-1]
+    sources = list(payload.get("sourceFiles") or [])
+    if anchor.locator.get("path"):
+        sources.insert(0, {"sourceFile": f"{anchor.locator['path']}:{anchor.locator.get('line', 1)}"})
+    return {
+        **payload,
+        "kind": "page_prompt",
+        "prompt": text,
+        "comment": text,
+        "intentLabel": instruction or turn.get("suggested_edit") or turn["question"],
+        "sourceFiles": sources,
+    }
 
 
 def _ask_glass(payload, session):
     question = str(payload.get("prompt") or payload.get("comment") or "")
     loc = {"selector": payload.get("elementPath", "screen")}
     if payload.get("sourceFile"):
+        # A bundle can name a file outside this project; the selector still anchors the question.
         resolved = resolve_target_source_file(payload, session.project_root, session.cwd)
-        if resolved is None:
-            raise LiveEditError("Selected source could not be resolved")
-        loc = {"path": str(resolved.path), "line": resolved.line or 1}
+        if resolved is not None:
+            loc.update(path=str(resolved.path), line=resolved.line or 1)
     anchor = GlassAnchor(uuid.uuid4().hex, "native_ax" if session.native_target else "dom",
-                        loc.get("path") or loc["selector"], loc, {"target": session.glass.target.raw_target})
+                        payload.get("selectionLabel") or loc.get("path") or loc["selector"], loc,
+                        {"target": session.glass.target.raw_target})
+    _push_hud(session, "setLiveStatus", {"state": "applying", "message": "Thinking...", "canUndo": bool(session.changes), **_page_turn_ref(payload)})
     images = _capture_hud_free_viewport(session)
     if (session.native_target or session.browser_screenshot) and not images:
-        raise LiveEditError("Screenshot unavailable for Challenge / Ask")
+        raise LiveEditError("Screenshot unavailable for this question")
     history = []
     thread_id = payload.get("threadId")
     if thread_id:
@@ -2739,8 +2775,8 @@ def _ask_glass(payload, session):
     extra = {"citations": response["citations"], "suggested_edit": response["suggested_edit"], "model": router.model}
     thread = (session.glass.store.reply_thread(thread_id, question, response["answer"], **extra) if thread_id
               else session.glass.store.create_thread(anchor, question, response["answer"], **extra))
-    _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
-    _push_hud(session, "setLiveStatus", {"state": "saved", "message": response["answer"], "canUndo": bool(session.changes), **_page_turn_ref(payload)})
+    _push_blade(session)
+    _push_hud(session, "setLiveStatus", {"state": "idle", "message": "Answered", "canUndo": bool(session.changes), **_page_turn_ref(payload)})
     return {"action": "ask", "ok": True, "thread": thread}
 
 
@@ -2753,23 +2789,22 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
     if not isinstance(payload, dict):
         return None
     try:
+        if payload.get("kind") in PROMPT_KINDS:
+            payload = _route_prompt(payload, session)
         kind = payload.get("kind")
+        if kind == "request_state":
+            _push_blade(session)
+            return None
+        if kind == "model_controls":
+            return _select_model(payload, session)
         if kind in LIFECYCLE_KINDS:
             return _lifecycle(kind, payload, session)
         if kind == "ask":
             return _ask_glass(payload, session)
         if session.passive:
             raise LiveEditError("Passive mode does not permit edits")
-        if kind == "apply_thread":
-            anchor, instruction = session.glass.store.build_edit_instruction_from_thread(payload.get("threadId", ""))
-            payload = {**payload, "kind": "page_prompt", "prompt": instruction, "sourceFiles": [anchor.locator["path"]] if "path" in anchor.locator else []}
-            kind = "page_prompt"
-        if kind == "undo_edit":
-            return _undo_last(session)
-        if kind == "remove_change":
-            return _remove_change(payload, session)
-        if kind == "reset_changes":
-            return _reset_changes(payload, session)
+        if kind == "undo_entry":
+            return _undo_entry(payload, session)
         if not _is_edit_packet(payload):
             return None
         if kind == "page_prompt":
@@ -2784,7 +2819,7 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
                 "state": "error",
                 "message": message,
                 "canUndo": bool(session.undo_stack),
-                **(_page_turn_ref(payload) if payload.get("kind") == "page_prompt" else {}),
+                **_page_turn_ref(payload),
             },
         )
         _emit(session, f"[live_edit] Error: {message}", error=True)
@@ -2816,17 +2851,13 @@ def _native_packet(
     event: dict[str, Any], hierarchy: dict[str, Any], root: Path
 ) -> dict[str, Any]:
     """Translate the Glass wire protocol at its owning consumer boundary."""
-    if event.get("kind") in {"ask", "apply_thread"} | LIFECYCLE_KINDS:
-        return event
-    if event.get("kind") == "undo_entry":
-        return {"kind": "remove_change", "changeId": event.get("tx_id")}
+    if event.get("kind") == "ask":
+        element = event.get("element") or {}
+        return {**event, "elementPath": element.get("id") or "screen"}
     packet = dict(event)
-    packet["comment"] = event.get("note", "")
     packet["captureMode"] = event.get("capture_mode", "click")
     packet["landmarks"] = hierarchy.get("elements", [])
     packet["viewport"] = hierarchy.get("content_bounds", {})
-    if event.get("model_choice") is not None:
-        packet["model"] = normalize_model(event["model_choice"])
     elements = hierarchy.get("elements", [])
     if event.get("kind") == "annotation":
         if event.get("capture_mode") == "marquee":
@@ -2856,7 +2887,7 @@ def _native_packet(
                 entries.append({**candidate, "sourceFile": candidate["source_file"]})
     packet["selectedElements"] = entries if event.get("kind") == "annotation" else []
     packet["elements"] = entries
-    packet["sourceFiles"] = entries
+    packet["sourceFiles"] = [*(event.get("sourceFiles") or []), *entries]
     resolved = resolve_page_source_files(packet, root, root)
     sources = [
         p
@@ -2947,9 +2978,7 @@ def run_native_canvas(args: argparse.Namespace) -> int:
     _prepare_session_lifecycle(session, args)
     with GlassHudProcess(target) as hud, sink.open("a", encoding="utf-8") as log:
         session.native_hud = hud
-        hud.send({"type": "model_controls", "harness": session.glass.router.harness, "model": session.glass.router.model, "effort": session.glass.router.effort, "effort_explicit": session.effort is not None})
-        _sync_change_history_hud(session)
-        _push_hud(session, "setThreads", {"threads": session.glass.store.list_threads(status="open")})
+        _push_blade(session)
 
         def refresh() -> dict[str, Any]:
             current = inspect_native_hierarchy(
@@ -2974,21 +3003,18 @@ def run_native_canvas(args: argparse.Namespace) -> int:
                     return 0
                 if event.get("kind") == "request_elements":
                     refresh()
-                elif (not passive or event.get("kind") in {"ask"} | THREAD_CONTROL_KINDS) and event.get("kind") in {
-                    "annotation",
-                    "page_prompt",
-                    "undo_entry",
-                    "ask",
-                    "apply_thread",
-                } | LIFECYCLE_KINDS:
+                elif event.get("kind") in CONTROL_KINDS | PROMPT_KINDS and (
+                    not passive or event["kind"] in PASSIVE_KINDS
+                ):
                     try:
-                        hud.send({"type": "status", "state": "editing"})
-                        hierarchy = {} if event.get("kind") in LIFECYCLE_KINDS else refresh()
-                        packet = _native_packet(event, hierarchy, root)
+                        if event["kind"] in CONTROL_KINDS:
+                            packet = event
+                        else:
+                            hud.send({"type": "status", "state": "editing"})
+                            packet = _native_packet(_route_prompt(event, session), refresh(), root)
                         result = apply_live_canvas_event(packet, session)
-                        if result and result["ok"]:
+                        if result and result["ok"] and result["action"] != "model_controls":
                             refresh()
-                            _sync_change_history_hud(session)
                     except (
                         NativeBridgeError,
                         LiveEditError,
@@ -3053,6 +3079,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         "repoRoot": str(project_root),
         "showProtoBar": bool(design_ctx["proto_routes"]),
         "liveEdit": live_edit,
+        "watch": watch,
         "harness": getattr(args, "harness", "auto"),
         "model": GlassModelRouter(getattr(args, "model", DEFAULT_MODEL), harness=getattr(args, "harness", "auto"), effort=getattr(args, "effort", None)).model,
         "effort": getattr(args, "effort", None),
@@ -3122,11 +3149,9 @@ def run_canvas(args: argparse.Namespace) -> int:
     live_session.browser_eval = lambda script: client.request(
         {"action": "evaluate", "script": script}, timeout=5.0
     )
+    live_session.browser_reload = lambda: client.request({"action": "reload"})
     # Always replace the HUD snapshot, including an empty reset on an attached page.
-    _sync_change_history_hud(live_session)
-    _push_hud(live_session, "setThreads", {"threads": live_session.glass.store.list_threads(status="open")})
-    if getattr(args, "reset", False):
-        _push_hud(live_session, "clearPageHistory", {})
+    _push_blade(live_session)
 
     receipt = {
         "success": True,
@@ -3210,7 +3235,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         _push_hud(
             live_session,
             "setLiveStatus",
-            {"state": "idle", "message": "LIVE", "canUndo": can_undo_init},
+            {"state": "idle", "message": "Ready", "canUndo": can_undo_init},
         )
 
     stop_requested = False
@@ -3254,7 +3279,7 @@ def run_canvas(args: argparse.Namespace) -> int:
                     break
             if live_session is not None and batch:
                 if passive:
-                    batch = [e for e in batch if (e.get("payload") or e).get("kind") in {"ask"} | THREAD_CONTROL_KINDS]
+                    batch = [e for e in batch if (e.get("payload") or e).get("kind") in PASSIVE_KINDS]
                 apply_live_canvas_batch(batch, live_session)
             if locked:
                 return 0

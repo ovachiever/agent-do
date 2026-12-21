@@ -160,10 +160,19 @@ class NativeIntegrationTests(unittest.TestCase):
                     if p.suffix in {".tsx", ".swift"}
                 }
             )
-            history = [c for c in self.commands if c["type"] == "history"][-1]
-            return {"kind": "undo_entry", "tx_id": history["entries"][index]["tx_id"]}
+            active = [
+                t for t in self.blade()["transactions"] if t["status"] == "active"
+            ]
+            return {"kind": "undo_entry", "tx_id": active[index]["tx_id"]}
 
         return event
+
+    def blade(self):
+        """The last state the native companion was sent."""
+        return [c for c in self.commands if c["type"] == "blade_state"][-1]
+
+    def statuses(self):
+        return [c["state"] for c in self.commands if c["type"] == "status"]
 
     def test_exact_verbs_and_native_defaults(self):
         parser = design.build_parser()
@@ -240,10 +249,10 @@ class NativeIntegrationTests(unittest.TestCase):
                 ]
                 self.events = [
                     {
-                        "kind": "annotation",
+                        "kind": "interact",
                         "capture_mode": "click",
                         "element": {"id": "screen"},
-                        "note": "Update copy",
+                        "prompt": "Update copy",
                     },
                     self.undo(),
                     {"kind": "closed"},
@@ -302,7 +311,7 @@ class NativeIntegrationTests(unittest.TestCase):
             ]
             self.events = [
                 {
-                    "kind": "page_prompt",
+                    "kind": "interact",
                     "prompt": "Change both",
                     "model_choice": choice,
                 },
@@ -340,7 +349,7 @@ class NativeIntegrationTests(unittest.TestCase):
             }
         ]
         self.events = [
-            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change this"},
+            {"kind": "interact", "capture_mode": "click", "element": {"id": "screen"}, "prompt": "Change this"},
             {"kind": "closed"},
         ]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
@@ -369,10 +378,10 @@ class NativeIntegrationTests(unittest.TestCase):
         ]
         self.events = [
             {
-                "kind": "annotation",
+                "kind": "interact",
                 "capture_mode": "marquee",
                 "rect": {"x": 0, "y": 0, "width": 400, "height": 800},
-                "note": "Both",
+                "prompt": "Change both",
             },
             self.undo(),
             {"kind": "closed"},
@@ -392,7 +401,7 @@ class NativeIntegrationTests(unittest.TestCase):
             {"edits": [{"search": old, "replace": new}], "summary": old}
             for old, new in (("First", "One"), ("Second", "Two"))
         ]
-        annotation = {"kind": "annotation", "element": {"id": "screen"}, "note": "Edit"}
+        annotation = {"kind": "interact", "capture_mode": "click", "element": {"id": "screen"}, "prompt": "Change this"}
         self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("First", path.read_text())
@@ -430,9 +439,10 @@ class NativeIntegrationTests(unittest.TestCase):
             },
         ]
         annotation = {
-            "kind": "annotation",
+            "kind": "interact",
+            "capture_mode": "click",
             "element": {"id": "screen"},
-            "note": "Change this",
+            "prompt": "Change this",
         }
         self.events = [annotation, annotation, self.undo(0), {"kind": "closed"}]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
@@ -443,13 +453,190 @@ class NativeIntegrationTests(unittest.TestCase):
 
     def test_native_challenge_is_read_only_and_persistent(self):
         path = self.write("Views/Alpha.swift", "import SwiftUI\n// Before\n")
-        self.events = [{"kind": "ask", "prompt": "Why this layout?"}, {"kind": "closed"}]
+        self.events = [{"kind": "interact", "prompt": "Why this layout?"}, {"kind": "closed"}]
         answer = {"answer": "Check the spacing.", "citations": ["[Views/Alpha.swift:2]"], "contradictions": [], "suggested_edit": None}
         with patch.object(canvas.GlassModelRouter, "ask_socratic", return_value=answer):
             self.assertEqual(glass.main(["open", "--ios", "--passive"]), 0)
         self.assertEqual(path.read_text(), "import SwiftUI\n// Before\n")
         self.assertFalse(self.requests)
-        self.assertTrue(any(c.get("type") == "threads" and c.get("items") for c in self.commands))
+        self.assertEqual([i["kind"] for i in self.blade()["chat_items"]], ["thread"])
+        self.assertTrue(self.blade()["capabilities"]["passive"])
+
+    ANSWER = {
+        "answer": "The gap is 8 points.",
+        "citations": [],
+        "contradictions": [],
+        "suggested_edit": "Use a 16 point gap",
+    }
+
+    def screen(self, ext="swift"):
+        path = self.write(
+            f"Views/Screen.{ext}",
+            'import SwiftUI\nstruct Screen: View { var body: some View { Text("Before") } }\n',
+        )
+        self.hierarchy["elements"][0]["source_file"] = str(path)
+        return path
+
+    def test_interact_question_answers_without_editing_and_reply_can_apply(self):
+        path = self.screen()
+        before = path.read_text()
+        self.plans = [
+            {
+                "edits": [{"file": "Views/Screen.swift", "search": "Before", "replace": "After"}],
+                "summary": "Widened the gap",
+                "create_files": [],
+            }
+        ]
+
+        def thread(kind, **fields):
+            def event():
+                self.observed.append(path.read_text())
+                item = next(i for i in self.blade()["chat_items"] if i["kind"] == "thread")
+                return {"kind": kind, "threadId": item["thread_id"], **fields}
+
+            return event
+
+        self.events = [
+            {
+                "kind": "interact",
+                "prompt": "Why is this gap so tight?",
+                "capture_mode": "click",
+                "element": {"id": "screen"},
+                "selectionLabel": "Screen",
+            },
+            thread("interact", prompt="Is that a token?"),
+            thread("apply_thread"),
+            {"kind": "closed"},
+        ]
+        with patch.object(
+            canvas.GlassModelRouter, "ask_socratic", return_value=self.ANSWER
+        ) as ask:
+            self.assertEqual(glass.main(["open", "--ios"]), 0)
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(len(ask.call_args.kwargs["history"]), 1)
+        self.assertEqual(self.observed, [before, before], "a question never edits")
+        self.assertIn("After", path.read_text())
+        items = self.blade()["chat_items"]
+        self.assertEqual([i["kind"] for i in items], ["thread", "thread", "edit_receipt"])
+        self.assertEqual(items[0]["anchor"]["label"], "Screen")
+        self.assertEqual(items[-1]["summary"], "Widened the gap")
+        self.assertEqual(items[-1]["anchor_label"], "Use a 16 point gap")
+        self.assertEqual(self.blade()["active_edit_count"], 1)
+        self.assertNotIn("error", self.statuses())
+        self.assertIn("Use a 16 point gap", self.requests[-1]["messages"][-1]["content"])
+
+    def test_interact_imperative_edits_the_selection_or_the_whole_screen(self):
+        for selected in (True, False):
+            with self.subTest(selected=selected):
+                path = self.screen()
+                self.requests, self.commands = [], []
+                edit = {"search": "Before", "replace": "After"}
+                self.plans = [
+                    {"edits": [edit], "summary": "Copy"}
+                    if selected
+                    else {
+                        "edits": [{"file": "Views/Screen.swift", **edit}],
+                        "summary": "Copy",
+                        "create_files": [],
+                    }
+                ]
+                event = {"kind": "interact", "prompt": "Change the copy", "model": "sonnet"}
+                if selected:
+                    event.update(capture_mode="click", element={"id": "screen"})
+                self.events = [event, self.undo(), {"kind": "closed"}]
+                self.assertEqual(glass.main(["open", "--ios"]), 0)
+                self.assertIn("After", self.observed[-1]["Screen.swift"])
+                self.assertIn("Before", path.read_text())
+                self.assertEqual(
+                    self.requests[0]["model_override"], "anthropic/claude-sonnet-5-5"
+                )
+                receipt = self.blade()["chat_items"][-1]
+                self.assertEqual(
+                    (receipt["kind"], receipt["can_undo"]), ("edit_receipt", False)
+                )
+                self.assertNotIn("error", self.statuses())
+
+    def test_interact_question_needs_no_resolvable_source(self):
+        self.hierarchy["elements"] = []
+        self.events = [
+            {"kind": "interact", "prompt": "Should we split this screen?"},
+            {"kind": "closed"},
+        ]
+        with patch.object(
+            canvas.GlassModelRouter, "ask_socratic", return_value=self.ANSWER
+        ):
+            self.assertEqual(glass.main(["open", "--ios"]), 0)
+        self.assertNotIn("error", self.statuses())
+        self.assertEqual(len(self.blade()["chat_items"]), 1)
+
+    def test_checkpoints_and_original_restore_without_erasing_versions(self):
+        path = self.screen()
+        original = path.read_text()
+        self.plans = [
+            {"edits": [{"search": a, "replace": b}], "summary": b}
+            for a, b in (("Before", "First"), ("First", "Second"))
+        ]
+        edit = {
+            "kind": "interact",
+            "prompt": "Change the copy",
+            "capture_mode": "click",
+            "element": {"id": "screen"},
+        }
+        seen = []
+
+        def then(event):
+            def run():
+                seen.append((path.read_text(), self.blade()))
+                return event(self.blade()) if callable(event) else event
+
+            return run
+
+        self.events = [
+            edit,
+            {"kind": "save_checkpoint"},
+            edit,
+            then({"kind": "revert_to", "target_id": "original"}),
+            then(
+                lambda blade: {
+                    "kind": "revert_to",
+                    "target_id": blade["checkpoints"][0]["checkpoint_id"],
+                }
+            ),
+            then({"kind": "closed"}),
+        ]
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
+        self.assertNotIn("error", self.statuses())
+        self.assertIn("Second", seen[0][0])
+        self.assertEqual(seen[1][0], original)
+        self.assertTrue(seen[1][1]["original"]["is_current"])
+        self.assertEqual(seen[1][1]["active_edit_count"], 0)
+        self.assertEqual(len(seen[1][1]["checkpoints"]), 1, "Original keeps checkpoints")
+        self.assertIn("First", seen[2][0])
+        self.assertEqual(seen[2][1]["active_edit_count"], 1)
+
+    def test_model_pill_choice_persists_and_bad_pair_snaps_back(self):
+        def controls():
+            c = self.blade()["model_controls"]
+            return c["model"], c["harness"], c["effort"], c["effort_explicit"]
+
+        seen = []
+
+        def then(event):
+            return lambda: (seen.append(controls()), event)[1]
+
+        self.events = [
+            {"kind": "model_controls", "model": "sonnet", "harness": "auto", "effort": None},
+            then({"kind": "model_controls", "model": "sonnet", "harness": "codex", "effort": None}),
+            then({"kind": "model_controls", "model": "sol", "harness": "codex", "effort": "xhigh"}),
+            then({"kind": "new_chat"}),
+            then({"kind": "closed"}),
+        ]
+        self.assertEqual(glass.main(["open", "--ios"]), 0)
+        self.assertEqual(seen[0], ("sonnet", "auto", "medium", False))
+        self.assertEqual(seen[1], seen[0], "a refused pair keeps the working choice")
+        self.assertEqual(seen[2], ("sol", "codex", "xhigh", True))
+        self.assertEqual(seen[3], seen[2])
+        self.assertEqual(self.statuses().count("error"), 1)
 
     def native_lifecycle_args(self, **overrides):
         args = glass.build_parser().parse_args(["open", "--ios", "--session", "alpha"])
@@ -490,12 +677,13 @@ class NativeIntegrationTests(unittest.TestCase):
             _, store, journal, thread = self.seed_native_lifecycle()
             journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
             self.hierarchy = {"elements": [], "content_bounds": {}}
-            self.events = [{"kind": "delete_thread", "threadId": thread["thread_id"]}, {"kind": "clear_threads"},
-                           {"kind": "revert_all"}, {"kind": "lock_baseline"}, {"kind": "start_over"}, {"kind": "closed"}]
+            self.events = [{"kind": "delete_thread", "threadId": thread["thread_id"]}, {"kind": "new_chat"},
+                           {"kind": "save_checkpoint", "label": "Good"}, {"kind": "revert_to", "target_id": "original"}, {"kind": "closed"}]
             self.assertEqual(canvas.run_native_canvas(self.native_lifecycle_args()), 0)
             self.assertEqual(path.read_text(), "Before")
             self.assertEqual(store.list_threads(), [])
-            self.assertEqual(journal.list_transactions(), [])
+            self.assertEqual([t["status"] for t in journal.list_transactions()], ["undone"])
+            self.assertEqual(self.blade()["checkpoints"][0]["label"], "Good")
             self.assertFalse(any(c.get("state") == "error" for c in self.commands))
             self.assertFalse(self.requests)
 
@@ -523,7 +711,7 @@ class NativeIntegrationTests(unittest.TestCase):
             path = self.write("Views/Lifecycle.swift", "Before")
             _, store, journal, _ = self.seed_native_lifecycle()
             journal.apply("Change", "Screen", [glass_core.TextPatchUnit(str(path), "Before", "After")])
-            self.events = [{"kind": "start_over"}, {"kind": "clear_threads"}, {"kind": "closed"}]
+            self.events = [{"kind": "revert_to", "target_id": "original"}, {"kind": "new_chat"}, {"kind": "closed"}]
             self.assertEqual(canvas.run_native_canvas(self.native_lifecycle_args(passive=True)), 0)
             self.assertEqual(path.read_text(), "After")
             self.assertEqual(len(journal.list_transactions()), 1)
@@ -552,7 +740,7 @@ class NativeIntegrationTests(unittest.TestCase):
             {"edits": [{"search": "Before", "replace": "After"}], "summary": "Copy"}
         ]
         self.events = [
-            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            {"kind": "interact", "capture_mode": "click", "element": {"id": "screen"}, "prompt": "Change this"},
             {"kind": "closed"},
         ]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
@@ -564,7 +752,7 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertEqual(len(self.requests), 1)
 
     def test_token_only_workspace_never_becomes_a_screen_edit(self):
-        self.events = [{"kind": "page_prompt", "prompt": "Change"}, {"kind": "closed"}]
+        self.events = [{"kind": "interact", "prompt": "Change it"}, {"kind": "closed"}]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertFalse(self.requests)
         self.assertTrue(any(c.get("state") == "error" for c in self.commands))
@@ -603,7 +791,7 @@ class NativeIntegrationTests(unittest.TestCase):
                 "create_files": [],
             }
         ] * 2
-        self.events = [{"kind": "page_prompt", "prompt": "Both"}, {"kind": "closed"}]
+        self.events = [{"kind": "interact", "prompt": "Change both"}, {"kind": "closed"}]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertIn("Before", a.read_text())
         self.assertIn("Untouched", b.read_text())
@@ -616,6 +804,8 @@ class NativeIntegrationTests(unittest.TestCase):
             {"kind": "annotation", "note": "Change"},
             {"kind": "page_prompt", "prompt": "Change"},
             {"kind": "undo_entry", "tx_id": "unknown"},
+            {"kind": "apply_thread", "threadId": "unknown"},
+            {"kind": "revert_to", "target_id": "original"},
             {"kind": "closed"},
         ]
         with patch.object(canvas, "capture_target_screenshot") as capture:
@@ -628,7 +818,7 @@ class NativeIntegrationTests(unittest.TestCase):
         path = self.write("Views/Screen.swift", "import SwiftUI\n// Before\n")
         self.hierarchy["elements"][0]["source_file"] = str(path)
         self.events = [
-            {"kind": "annotation", "element": {"id": "screen"}, "note": "Change"},
+            {"kind": "interact", "capture_mode": "click", "element": {"id": "screen"}, "prompt": "Change this"},
             {"kind": "closed"},
         ]
         with patch.object(

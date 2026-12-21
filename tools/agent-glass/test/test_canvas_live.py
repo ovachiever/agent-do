@@ -124,6 +124,12 @@ class RecordingSession:
         return calls
 
 
+def undo_last(session) -> dict:
+    """Press Undo on the newest active receipt, as the blade does."""
+    active = [t for t in session.glass.blade_state()["transactions"] if t["status"] == "active"]
+    return dc.apply_live_canvas_event({"kind": "undo_entry", "tx_id": active[-1]["tx_id"]}, session)
+
+
 def tweak(prop: str, frm: str, to: str, *, element: str = "section.hero > div", source: str = "src/components/Hero.tsx:7:7") -> dict:
     return {
         "kind": "token_tweak",
@@ -269,8 +275,8 @@ class LiveEditTests(unittest.TestCase):
         self.assertEqual((by_prop["gap"]["from"], by_prop["gap"]["to"]), ("16px", "24px"))
         self.assertEqual((by_prop["padding"]["from"], by_prop["padding"]["to"]), ("0px", "8px"))
         self.assertEqual(merged[1]["elementPath"], "h1.text-xl")
-        barrier = dc.coalesce_live_events([tweak("gap", "16px", "20px"), {"kind": "undo_edit"}, tweak("gap", "20px", "24px")])
-        self.assertEqual([p["kind"] for p in barrier], ["token_tweak", "undo_edit", "token_tweak"])
+        barrier = dc.coalesce_live_events([tweak("gap", "16px", "20px"), {"kind": "undo_entry"}, tweak("gap", "20px", "24px")])
+        self.assertEqual([p["kind"] for p in barrier], ["token_tweak", "undo_entry", "token_tweak"])
 
         rec = RecordingSession(self.project, [_plan('className="gap-4 flex"', 'className="gap-6 flex"')])
         results = dc.apply_live_canvas_batch(
@@ -294,17 +300,17 @@ class LiveEditTests(unittest.TestCase):
             {"kind": "annotation", "comment": "bigger", "sourceFile": "src/components/Hero.tsx:6"}, rec.session
         )
         self.assertEqual(len(rec.session.undo_stack), 2)
-        undo1 = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo1 = undo_last(rec.session)
         self.assertEqual((undo1["ok"], undo1["canUndo"]), (True, True))
         self.assertEqual(self.project.hero.read_bytes(), after_first)
-        undo2 = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo2 = undo_last(rec.session)
         self.assertEqual((undo2["ok"], undo2["canUndo"]), (True, False))
         self.assertEqual(self.project.hero.read_bytes(), self.original)
         self.assertEqual(stat.S_IMODE(self.project.hero.stat().st_mode), 0o751)
         last_status = rec.hud_calls("setLiveStatus")[-1]
         self.assertEqual(last_status, {"state": "saved", "message": "Reverted src/components/Hero.tsx", "canUndo": False})
         self.assertTrue(any("Reverted src/components/Hero.tsx" in line for line, _ in rec.lines))
-        empty = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        empty = dc.apply_live_canvas_event({"kind": "undo_entry", "tx_id": ""}, rec.session)
         self.assertEqual(empty["ok"], False)
         self.assertEqual(self.project.hero.read_bytes(), self.original)
 
@@ -324,7 +330,69 @@ class LiveEditTests(unittest.TestCase):
         self.assertEqual(rec.requests, [])
         self.assertEqual(rec.session.glass.journal.list_transactions(), [])
         self.assertEqual(len(rec.session.glass.store.list_threads()[0]["turns"]), 2)
-        self.assertTrue(rec.hud_calls("setThreads"))
+        blade = rec.hud_calls("setBladeState")[-1]
+        self.assertEqual([i["kind"] for i in blade["chat_items"]], ["thread", "thread"])
+        self.assertEqual(blade["chat_items"][0]["turns"][0]["suggested_edit"], "Clarify the heading")
+
+    def test_interact_routes_questions_to_ask_and_imperatives_to_edits(self):
+        plan = {
+            "edits": [{"file": "src/components/Hero.tsx", "search": 'className="text-xl"', "replace": 'className="text-2xl"'}],
+            "create_files": [],
+            "summary": "Bigger title",
+        }
+        rec = RecordingSession(self.project, [plan, {**plan, "edits": [{**plan["edits"][0], "search": 'className="text-2xl"', "replace": 'className="text-3xl"'}]}])
+        picked = {
+            "captureMode": "click", "elementPath": "h1", "sourceFile": "src/components/Hero.tsx:6",
+            "selectionLabel": "<Hero> h1", "sourceFiles": [],
+            "selectedElements": [{"elementPath": "h1", "sourceFile": "src/components/Hero.tsx:6"}],
+        }
+        answer = {"answer": "It is small.", "citations": [], "contradictions": [], "suggested_edit": "Raise the title to text-3xl"}
+        with patch.object(dc.GlassModelRouter, "ask_socratic", return_value=answer) as model:
+            asked = dc.apply_live_canvas_event({"kind": "interact", "prompt": "Why is this title small?", "turnId": "t1", **picked}, rec.session)
+        self.assertEqual((asked["ok"], model.call_count, rec.requests), (True, 1, []))
+        self.assertEqual(self.project.hero.read_bytes(), self.original)
+        thread = rec.session.glass.store.list_threads()[0]
+        self.assertEqual(thread["anchor"]["label"], "<Hero> h1")
+        self.assertEqual(rec.hud_calls("setLiveStatus")[0], {"state": "applying", "message": "Thinking...", "canUndo": False, "turnId": "t1"})
+        self.assertEqual(rec.hud_calls("setLiveStatus")[-1]["state"], "idle")
+
+        # An imperative reply edits, carrying the discussion it answers.
+        edited = dc.apply_live_canvas_event({"kind": "interact", "prompt": "Make it larger", "threadId": thread["thread_id"], "sourceFiles": []}, rec.session)
+        self.assertTrue(edited["ok"], edited)
+        self.assertIn("text-2xl", self.project.hero.read_text())
+        self.assertIn("Make it larger", rec.requests[0]["messages"][1]["content"])
+        self.assertIn("Raise the title to text-3xl", rec.requests[0]["messages"][1]["content"])
+
+        # Apply Edit finds the file the question was about, with no help from the surface.
+        applied = dc.apply_live_canvas_event({"kind": "apply_thread", "threadId": thread["thread_id"], "turnId": "t3"}, rec.session)
+        self.assertTrue(applied["ok"], applied)
+        self.assertIn("text-3xl", self.project.hero.read_text())
+        blade = rec.hud_calls("setBladeState")[-1]
+        self.assertEqual([i["kind"] for i in blade["chat_items"]], ["thread", "edit_receipt", "edit_receipt"])
+        self.assertEqual([i.get("anchor_label") for i in blade["chat_items"][1:]], ["Make it larger", "Raise the title to text-3xl"])
+        self.assertEqual(blade["active_edit_count"], 2)
+
+        failed = dc.apply_live_canvas_event({"kind": "interact", "prompt": "Change it", "threadId": "gone", "turnId": "t4"}, rec.session)
+        self.assertFalse(failed["ok"])
+        self.assertEqual((rec.hud_calls("setLiveStatus")[-1]["state"], rec.hud_calls("setLiveStatus")[-1]["turnId"]), ("error", "t4"))
+
+    def test_passive_interact_always_asks(self):
+        rec = RecordingSession(self.project, [])
+        rec.session.passive = True
+        answer = {"answer": "I would raise it.", "citations": [], "contradictions": [], "suggested_edit": "Raise it"}
+        with patch.object(dc.GlassModelRouter, "ask_socratic", return_value=answer):
+            result = dc.apply_live_canvas_event({"kind": "interact", "prompt": "Change the title"}, rec.session)
+        self.assertTrue(result["ok"], result)
+        refused = dc.apply_live_canvas_event({"kind": "apply_thread", "threadId": result["thread"]["thread_id"]}, rec.session)
+        self.assertFalse(refused["ok"])
+        self.assertTrue(rec.hud_calls("setBladeState")[-1]["capabilities"]["passive"])
+        self.assertEqual((self.project.hero.read_bytes(), rec.requests), (self.original, []))
+
+    def test_reloaded_page_gets_its_state_back(self):
+        rec = RecordingSession(self.project, [])
+        self.assertIsNone(dc.apply_live_canvas_event({"kind": "request_state"}, rec.session))
+        self.assertEqual(len(rec.hud_calls("setBladeState")), 1)
+        self.assertEqual(rec.hud_calls("setLiveStatus"), [])
 
     def test_non_edit_packets_never_touch_files(self) -> None:
         rec = RecordingSession(self.project, [])
@@ -589,14 +657,14 @@ class PageEditTests(unittest.TestCase):
             ],
         )
 
-        undo = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo = undo_last(rec.session)
         self.assertEqual((undo["ok"], undo["canUndo"], sorted(undo["files"])), (True, False, sorted(files)))
         self.assertFalse(self.created.exists())
         self.assertEqual(self.snapshot(), self.before)
         self.assertEqual(rec.session.page_history, [])
         self.assertEqual(
             rec.hud_calls("setLiveStatus")[-1],
-            {"state": "saved", "message": "Reverted 4 files", "canUndo": False, "turnId": "turn-1", "reverted": True},
+            {"state": "saved", "message": "Reverted 4 files", "canUndo": False},
         )
         for rel in files:
             self.assertIn(rel, rec.lines[-1][0])
@@ -708,7 +776,7 @@ class PageEditTests(unittest.TestCase):
         self.assertEqual(len(rec.session.page_history), 2)
 
         # An undone turn leaves the conversation as well as the disk.
-        dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo_last(rec.session)
         self.assertEqual([t["prompt"] for t in rec.session.page_history], ["add a filter bar"])
         dc.apply_live_canvas_event(page_prompt("try again"), rec.session)
         self.assertNotIn("now tighten the header gap", rec.requests[2]["messages"][1]["content"])
@@ -721,12 +789,11 @@ class PageEditTests(unittest.TestCase):
         hero_mode = stat.S_IMODE(self.project.hero.stat().st_mode)
         dc.apply_live_canvas_event(tweak("gap", "16px", "24px"), rec.session)
         self.assertEqual(rec.session.undo_stack[-1], [(self.project.hero, hero_before, hero_mode)])
-        undo = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo = undo_last(rec.session)
         self.assertEqual(undo["files"], ["src/components/Hero.tsx"])
         self.assertEqual(self.snapshot(), after_page)
         self.assertEqual(len(rec.session.page_history), 1)
-        self.assertNotIn("reverted", rec.hud_calls("setLiveStatus")[-1])
-        dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+        undo_last(rec.session)
         self.assertEqual(self.snapshot(), self.before)
 
     def test_selected_line_picks_the_repeated_block_the_designer_meant(self) -> None:
@@ -808,7 +875,7 @@ class PageEditTests(unittest.TestCase):
                 rec.session,
             )
             # Invalid model strings fail before any provider call.
-            dc.apply_live_canvas_event({"kind": "undo_edit"}, rec.session)
+            undo_last(rec.session)
             dc.apply_live_canvas_event(
                 page_prompt("rebalance columns", model="evil/untrusted-model"),
                 rec.session,
@@ -973,7 +1040,7 @@ class PageEditTests(unittest.TestCase):
         self.assertTrue((self.project.root / "components/Eggs.tsx").exists())
 
         # Remove middle change chg-2: pure 3-way merge (zero extra LLM calls!) drops chg-2 while keeping chg-1 and chg-3!
-        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": ids[1]}, rec.session)
+        removed = dc.apply_live_canvas_event({"kind": "undo_entry", "tx_id": ids[1]}, rec.session)
         self.assertTrue(removed["ok"], removed)
         self.assertEqual(len(rec.requests), 3, "disjoint hunks in the same file must merge via 3-way git merge-file without calling LLM")
         self.assertEqual([c.id for c in rec.session.changes], [ids[0], ids[2]])
@@ -985,11 +1052,11 @@ class PageEditTests(unittest.TestCase):
         self.assertIn("Compact Footer", after_remove)
 
         # A second out-of-order inverse leaves the independent footer intact.
-        removed_first = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": ids[0]}, rec.session)
+        removed_first = dc.apply_live_canvas_event({"kind": "undo_entry", "tx_id": ids[0]}, rec.session)
         self.assertTrue(removed_first["ok"], removed_first)
         self.assertIn('<main className="grid gap-6">', self.page.read_text())
         self.assertIn("Compact Footer", self.page.read_text())
-        reset_res = dc.apply_live_canvas_event({"kind": "reset_changes"}, rec.session)
+        reset_res = dc.apply_live_canvas_event({"kind": "revert_to", "target_id": "original"}, rec.session)
         self.assertTrue(reset_res["ok"], reset_res)
         self.assertEqual(self.snapshot(), baseline_snap)
         self.assertEqual(rec.session.changes, [])
@@ -1018,7 +1085,7 @@ class PageEditTests(unittest.TestCase):
 
         before = self.snapshot()
         first, second = [c.id for c in rec.session.changes]
-        removed = dc.apply_live_canvas_event({"kind": "remove_change", "changeId": first}, rec.session)
+        removed = dc.apply_live_canvas_event({"kind": "undo_entry", "tx_id": first}, rec.session)
         self.assertFalse(removed["ok"], removed)
         self.assertIn(second, removed["error"])
         self.assertEqual(len(rec.requests), 2)
@@ -1043,7 +1110,7 @@ class PageEditTests(unittest.TestCase):
         rec3.session.history_path = hist_file
         self.assertTrue(dc.load_session_history(rec3.session))
         original = self.snapshot()
-        refused = dc.apply_live_canvas_event({"kind": "undo_edit"}, rec3.session)
+        refused = undo_last(rec3.session)
         self.assertFalse(refused["ok"])
         self.assertEqual(self.snapshot(), original)
 
@@ -1054,6 +1121,7 @@ class LifecycleTests(unittest.TestCase):
         self.addCleanup(self.project.cleanup)
         self.rec = RecordingSession(self.project)
         self.session = self.rec.session
+        self.session.target = glass_core.classify_target("https://lifecycle.test", session="alpha")
         self.session.history_path = self.project.root / "session.glass.json"
         self.original = self.project.hero.read_text()
         self.edited = self.original.replace("Acoustic Studio", "Edited Studio")
@@ -1072,60 +1140,76 @@ class LifecycleTests(unittest.TestCase):
         self.assertTrue(result[0]["ok"], result)
         return result[0]
 
-    def test_thread_controls_preserve_edits_and_clear_hud(self):
+    def blade(self):
+        return self.rec.hud_calls("setBladeState")[-1]
+
+    def test_dismiss_and_new_chat_clear_the_stream_and_keep_edits(self):
         self.event("delete_thread", threadId=self.thread["thread_id"])
+        self.assertEqual([i["kind"] for i in self.blade()["chat_items"]], ["edit_receipt"])
+        self.event("new_chat")
+        self.assertEqual(self.blade()["chat_items"], [])
+        self.assertEqual(self.blade()["active_edit_count"], 1)
+        self.assertEqual(self.session.page_history, [], "a new chat is not told about the old one")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+
+    def test_revert_moves_between_versions_and_refreshes_the_page(self):
+        reloads = []
+        self.session.browser_reload = lambda: reloads.append(self.project.hero.read_text())
+        self.event("save_checkpoint", label="Good title")
+        checkpoint = self.blade()["checkpoints"][0]
+        self.assertEqual((checkpoint["number"], checkpoint["label"]), (1, "Good title"))
+        self.assertEqual(reloads, [], "saving a checkpoint does not touch the page")
+
+        self.event("revert_to", target_id="original")
+        self.assertEqual(self.project.hero.read_text(), self.original)
+        self.assertEqual((self.session.changes, self.session.undo_stack), ([], []))
+        self.assertTrue(self.blade()["original"]["is_current"])
+        self.assertEqual(self.blade()["checkpoints"], [checkpoint])
+        self.assertEqual(self.rec.hud_calls("setLiveStatus")[-1], {"state": "saved", "message": "Restored Original", "canUndo": False})
+
+        self.event("revert_to", target_id=checkpoint["checkpoint_id"])
         self.assertEqual(self.project.hero.read_text(), self.edited)
         self.assertEqual(len(self.session.changes), 1)
-        self.assertEqual(self.rec.hud_calls("setThreads")[-1], {"threads": []})
-        self.event("clear_threads")
-        self.assertEqual(self.project.hero.read_text(), self.edited)
-
-    def test_revert_all_keeps_threads_and_clear_list_keeps_files(self):
-        self.event("reset_changes", mode="clear")
-        self.assertEqual(self.project.hero.read_text(), self.edited)
-        self.assertEqual(self.session.glass.journal.list_transactions(), [])
+        self.assertEqual(self.rec.hud_calls("setLiveStatus")[-1]["message"], "Restored checkpoint 1")
+        self.assertEqual(reloads, [self.original, self.edited], "files land before the page reloads")
         self.assertEqual(len(self.session.glass.store.list_threads()), 1)
-        after = self.edited.replace("Edited Studio", "Another Studio")
-        self.session.glass.journal.apply("Again", "Hero", [glass_core.TextPatchUnit(str(self.project.hero), self.edited, after)])
-        self.event("revert_all")
-        self.assertEqual(self.project.hero.read_text(), self.edited)
-        self.assertEqual(len(self.session.glass.store.list_threads()), 1)
-        self.assertEqual(self.session.changes, [])
-        self.assertEqual(self.session.undo_stack, [])
 
-    def test_start_over_restores_files_and_erases_all_history(self):
-        self.event("start_over")
+    def test_failed_page_refresh_still_reports_the_restore(self):
+        def offline():
+            raise dc.DesignError("daemon went away")
+
+        self.session.browser_reload = offline
+        self.event("revert_to", target_id="original")
         self.assertEqual(self.project.hero.read_text(), self.original)
-        self.assertEqual(self.session.glass.store.list_threads(), [])
-        self.assertEqual(self.session.glass.journal.list_transactions(), [])
-        self.assertEqual(self.session.page_history, [])
-        self.assertEqual(self.rec.hud_calls("setChangeHistory")[-1]["changes"], [])
-        self.assertEqual(self.rec.hud_calls("clearPageHistory"), [{}])
-        self.assertEqual(self.rec.hud_calls("setLiveStatus")[-1]["canUndo"], False)
+        self.assertIn("Reload the page", self.rec.hud_calls("setLiveStatus")[-1]["message"])
 
-    def test_start_over_conflict_rolls_back_and_retains_threads(self):
-        other = self.project.write("other.tsx", "before")
-        self.session.glass.journal.apply("Other", "Other", [glass_core.TextPatchUnit(str(other), "before", "after")])
-        self.project.hero.write_text("Human replacement")
+    def test_revert_to_unknown_version_changes_nothing(self):
         sidecar = self.session.glass.store.path.read_bytes()
-        result = dc.apply_live_canvas_event({"kind": "start_over"}, self.session)
+        result = dc.apply_live_canvas_event({"kind": "revert_to", "target_id": "cp-missing"}, self.session)
         self.assertFalse(result["ok"])
-        self.assertEqual(other.read_text(), "after")
-        self.assertEqual(self.project.hero.read_text(), "Human replacement")
-        self.assertEqual(self.session.glass.store.path.read_bytes(), sidecar)
-        self.assertEqual(self.rec.hud_calls("clearPageHistory"), [])
-
-    def test_passive_permits_thread_clearing_only(self):
-        self.session.passive = True
-        for action in ("start_over", "revert_all", "lock_baseline", "reset_changes", "undo_edit"):
-            result = dc.apply_live_canvas_event({"kind": action}, self.session)
-            self.assertFalse(result["ok"], action)
-        self.event("clear_threads")
         self.assertEqual(self.project.hero.read_text(), self.edited)
-        self.assertEqual(len(self.session.glass.journal.list_transactions()), 1)
+        self.assertEqual(self.session.glass.store.path.read_bytes(), sidecar)
+        self.assertEqual(self.rec.hud_calls("setLiveStatus")[-1]["state"], "error")
+
+    def test_passive_permits_conversation_and_checkpoints_only(self):
+        self.session.passive = True
+        tx_id = self.session.changes[0].id
+        for event in ({"kind": "revert_to", "target_id": "original"}, {"kind": "undo_entry", "tx_id": tx_id}):
+            result = dc.apply_live_canvas_event(event, self.session)
+            self.assertFalse(result["ok"], event)
+        self.event("save_checkpoint")
+        self.event("new_chat")
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(self.blade()["active_edit_count"], 1)
+
+    def test_retired_wire_kinds_do_nothing(self):
+        for kind in ("revert_all", "start_over", "lock_baseline", "clear_threads", "reset_changes", "remove_change", "undo_edit"):
+            self.assertIsNone(dc.apply_live_canvas_event({"kind": kind}, self.session), kind)
+        self.assertEqual(self.project.hero.read_text(), self.edited)
+        self.assertEqual(len(self.session.glass.store.list_threads()), 1)
 
     def test_lifecycle_events_are_coalescing_barriers(self):
-        for kind in dc.LIFECYCLE_KINDS:
+        for kind in dc.CONTROL_KINDS | dc.PROMPT_KINDS:
             result = dc.coalesce_live_events([tweak("gap", "1px", "2px"), {"kind": kind}, tweak("gap", "2px", "3px")])
             self.assertEqual([p["kind"] for p in result], ["token_tweak", kind, "token_tweak"])
 
@@ -1152,7 +1236,7 @@ class LifecycleTests(unittest.TestCase):
                     return scripts
 
             scripts = launch()
-            self.assertTrue(any("setThreads(" in script and "alpha" in script for script in scripts))
+            self.assertTrue(any("setBladeState(" in script and "alpha" in script for script in scripts))
             self.assertEqual(self.project.hero.read_text(), "new content")
             args.fresh = True
             launch()
@@ -1161,8 +1245,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(len(journal.list_transactions()), 1)
             args.reset = True
             scripts = launch()
-            self.assertTrue(any('setChangeHistory({"changes":[]' in script for script in scripts))
-            self.assertTrue(any('clearPageHistory(' in script for script in scripts))
+            self.assertTrue(any("setBladeState(" in script and '"transactions":[]' in script for script in scripts))
             self.assertEqual(self.project.hero.read_text(), self.edited)
             self.assertEqual(journal.list_transactions(), [])
             beta = glass_core.classify_target(args.url, session="beta").sidecar_path
@@ -1338,7 +1421,7 @@ class WatchLoopEndToEndTests(unittest.TestCase):
         self.assertNotIn("[live_edit]", proc.stderr)
         scripts = daemon.scripts()
         self.assertTrue(any('"liveEdit":false' in s for s in scripts))
-        self.assertTrue(any("setThreads" in p for p in daemon.hud_pushes()))
+        self.assertTrue(any("setBladeState" in p for p in daemon.hud_pushes()))
         self.assertFalse(any("onLiveApplied" in p for p in daemon.hud_pushes()))
 
 
