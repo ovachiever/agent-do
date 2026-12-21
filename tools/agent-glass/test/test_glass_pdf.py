@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import json
 import base64
+import hashlib
 import os
 from pathlib import Path
 import re
+import random
 import struct
 import subprocess
 import sys
@@ -141,6 +143,173 @@ def raster_fixture(path, width, height, pixels):
             + b"\nendstream",
         ],
     )
+
+
+def sparse_fixture(
+    objects, *, trailer=b"", header=b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n"
+):
+    """Independent classic-xref writer with arbitrary IDs, generations and order."""
+    data = bytearray(header)
+    entries = []
+    for (number, generation), body in objects:
+        entries.append((number, generation, len(data)))
+        data.extend(f"{number} {generation} obj\n".encode() + body + b"\nendobj\n")
+    xref = len(data)
+    data.extend(b"xref\n0 1\n0000000000 65535 f \n")
+    for number, generation, offset in sorted(entries):
+        data.extend(f"{number} 1\n{offset:010d} {generation:05d} n \n".encode())
+    data.extend(b"trailer\n<< /Size 9999 " + trailer + b" >>\n")
+    data.extend(f"startxref\n{xref}\n%%EOF\n".encode())
+    return bytes(data)
+
+
+def dense_objects(test, data):
+    """Check emitted offsets and Size independently of the production parser."""
+    xref = int(data.rsplit(b"startxref", 1)[1].split()[0])
+    lines = data[xref:].splitlines()
+    test.assertEqual(lines[0], b"xref")
+    first, count = map(int, lines[1].split())
+    test.assertEqual(first, 0)
+    test.assertEqual(lines[2], b"0000000000 65535 f ")
+    offsets = []
+    for number, line in enumerate(lines[3 : count + 2], 1):
+        test.assertRegex(line, rb"^\d{10} 00000 n $")
+        offset = int(line.split()[0])
+        test.assertTrue(data[offset:].startswith(f"{number} 0 obj\n".encode()))
+        offsets.append(offset)
+    test.assertEqual(len(offsets), count - 1)
+    test.assertEqual(lines[count + 2], b"trailer")
+    trailer = b"\n".join(lines[count + 3 :])
+    test.assertEqual(int(re.search(rb"/Size (\d+)", trailer)[1]), count)
+    offsets.append(xref)
+    return [data[a:b] for a, b in zip(offsets, offsets[1:])]
+
+
+class PdfCompaction(unittest.TestCase):
+    def test_lexical_spans_preserve_opaque_bytes_and_remap_real_references(self):
+        payload = b"\x00\xff12 0 R\nendstream\nendobj\nxref\n(12 0 R)\r\n"
+        literal = b"(outer (12 0 R) escaped \\(12 0 R\\) \\\r\n tail)"
+        comment = b"% 12 0 R\r\n"
+        leaf = b"<< /Value " + literal + b" /Hex <313220302052> " + comment + b">>"
+        data = sparse_fixture(
+            [
+                (
+                    (90, 4),
+                    b"<< /Refs [12\x00% between\n0 R 45 7 R] /Literal "
+                    + literal
+                    + b" /Nested << /Length 999 /Size 777 >> >>",
+                ),
+                (
+                    (45, 7),
+                    b"<< /Length 88 2 R /Nested << /Length 999 >> >>\nstream\r\n"
+                    + payload
+                    + b"\r\nendstream",
+                ),
+                ((12, 0), leaf),
+                ((88, 2), str(len(payload)).encode()),
+                ((500, 0), leaf),
+            ],
+            trailer=b"/Root 90 4 R /Info 500 0 R /Nested << /Size 123 >>",
+        )
+        result = pdf.compact_pdfunite_output(data)
+        objects = dense_objects(self, result)
+        self.assertEqual(len(objects), 4)
+        self.assertTrue(result.startswith(b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n"))
+        self.assertIn(b"/Refs [3\x00% between\n0 R 2 0 R]", objects[0])
+        self.assertIn(b"/Length 4 0 R /Nested << /Length 999 >>", objects[1])
+        self.assertIn(payload, objects[1])
+        self.assertIn(literal, objects[0])
+        self.assertIn(literal, objects[2])
+        self.assertIn(comment, objects[2])
+        self.assertIn(b"/Hex <313220302052>", objects[2])
+        self.assertIn(b"/Root 1 0 R /Info 3 0 R /Nested << /Size 123 >>", result)
+        self.assertEqual(pdf.compact_pdfunite_output(result), result)
+
+    def test_leaf_deduplication_requires_exact_bytes_and_no_outbound_refs(self):
+        # Even a hash collision cannot merge unequal bodies. Referencing objects
+        # retain identity, including two byte-identical parent-bearing records.
+        data = sparse_fixture(
+            [
+                ((12, 0), b"(same)"),
+                ((20, 0), b" \n(same)\t"),
+                ((30, 0), b"(different)"),
+                ((40, 0), b"<< /Parent 12 0 R >>"),
+                ((50, 0), b"<< /Parent 12 0 R >>"),
+            ],
+            trailer=b"/Root 40 0 R",
+        )
+        with patch.object(pdf.hashlib, "sha256") as digest:
+            digest.return_value.digest.return_value = b"collision"
+            result = pdf.compact_pdfunite_output(data)
+        objects = dense_objects(self, result)
+        self.assertEqual(len(objects), 4)
+        self.assertIn(b"(same)", objects[0])
+        self.assertIn(b"(different)", objects[1])
+        self.assertIn(b"/Parent 1 0 R", objects[2])
+        self.assertIn(b"/Parent 1 0 R", objects[3])
+
+    def test_direct_length_escaped_names_and_stream_endings(self):
+        for eol in (b"\n", b"\r\n"):
+            for ending in (b"", b"\n", b"\r", b"\r\n"):
+                with self.subTest(eol=eol, ending=ending):
+                    payload = b"12 0 R\x00\xffendstream"
+                    body = (
+                        f"<< /Le#6egth {len(payload)} /Empty [] >>\nstream".encode()
+                        + eol
+                        + payload
+                        + ending
+                        + b"endstream"
+                    )
+                    result = pdf.compact_pdfunite_output(
+                        sparse_fixture(
+                            [
+                                ((12, 0), body),
+                                ((90, 0), body),
+                            ],
+                            trailer=b"/Root 12 0 R",
+                        )
+                    )
+                    self.assertEqual(len(dense_objects(self, result)), 1)
+                    self.assertIn(payload + ending + b"endstream", result)
+
+    def test_malformed_or_unsupported_inputs_fail_closed(self):
+        good = sparse_fixture(
+            [((12, 0), b"<< /Value (safe) >>")], trailer=b"/Root 12 0 R"
+        )
+        invalid = [
+            good.replace(b"%PDF-1.7", b"%PDF-1.X"),
+            good.replace(b"12 0 obj", b"13 0 obj"),
+            good.replace(b"endobj", b"broken"),
+            good.replace(b"%%EOF", b"%%BAD"),
+            good.replace(b"/Root 12 0 R", b"/Root 99 0 R"),
+            good.replace(b"/Size 9999", b"/Size 9999 /Prev 0"),
+            good.replace(b"/Size 9999", b"/Size 9999 /XRefStm 0"),
+            good.replace(b"/Size 9999", b"/Size 9999 /Encrypt 12 0 R"),
+        ]
+        # A live xref entry must address the object header, not preceding EOL.
+        offset = len(b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n")
+        invalid.append(
+            good.replace(
+                f"{offset:010d} 00000 n".encode(), f"{offset - 1:010d} 00000 n".encode()
+            )
+        )
+        for body in (
+            b"<< /Length 1 >>\nstream\nabc\nendstream",
+            b"<< /Length 99999 >>\nstream\nabc\nendstream",
+            b"<< /Length -1 >>\nstream\nabc\nendstream",
+            b"<< /Nested << /Length 3 >> >>\nstream\nabc\nendstream",
+            b"<< /Length 12 0 R >>\nstream\nabc\nendstream",
+            b"<< /Length 3 /Length 4 >>\nstream\nabc\nendstream",
+            b"<< /Length 3 >>\nstream abc\nendstream",
+            b"(unterminated",
+            b"<nothex>",
+            b"[1 2",
+            b"<< /Bad#name 1 >>",
+        ):
+            invalid.append(sparse_fixture([((12, 0), body)], trailer=b"/Root 12 0 R"))
+        for number, data in enumerate(invalid):
+            with self.subTest(case=number), self.assertRaises(pdf.PdfError):
+                pdf.compact_pdfunite_output(data)
 
 
 class PdfIntegration(unittest.TestCase):
@@ -1050,6 +1219,140 @@ class PdfIntegration(unittest.TestCase):
             f"\n41-page splice: {elapsed:.3f}s, {len(before)} -> {len(after)} bytes; 1 page inspected"
         )
 
+    def test_three_turn_41_page_splice_is_dense_bounded_and_lossless(self):
+        source = self.orphan_dir / "shared-form-binder.pdf"
+        rng = random.Random(130)
+        # A shared, reference-free vector Form with a substantial compressed
+        # binary payload exposes leaf duplication independently of xref growth.
+        commands = b"BT /F1 14 Tf 40 680 Td (Shared vector body) Tj ET\n"
+        commands += (
+            b"\n".join(b"% " + rng.randbytes(64).hex().encode() for _ in range(2048))
+            + b"\n"
+        )
+        shared = zlib.compress(commands)
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 << /Type /Font /Subtype /Type1 "
+            b"/BaseFont /Helvetica >> >> >> /Filter /FlateDecode "
+            + f"/Length {len(shared)} >>\nstream\n".encode()
+            + shared
+            + b"\nendstream",
+        ]
+        streams, kids = [], []
+        for page in range(1, 42):
+            number = len(objects) + 1
+            kids.append(f"{number} 0 R")
+            content = zlib.compress(
+                f"BT /F1 14 Tf 40 740 Td (Member {page:02d}) Tj ET\n/Shared Do\n".encode()
+            )
+            streams.append(content)
+            objects.extend(
+                [
+                    f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+                    f"/Resources << /Font << /F1 3 0 R >> /XObject << /Shared 4 0 R >> >> "
+                    f"/Contents {number + 1} 0 R >>".encode(),
+                    f"<< /Filter /FlateDecode /Length {len(content)} >>\nstream\n".encode()
+                    + content
+                    + b"\nendstream",
+                ]
+            )
+        objects[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count 41 >>".encode()
+        write_fixture_objects(source, objects)
+
+        def png_pixels():
+            prefix = self.work / "shared-render"
+            subprocess.run(
+                ["pdftoppm", "-png", "-r", "72", str(source), str(prefix)],
+                check=True,
+                capture_output=True,
+            )
+            pages = {}
+            for path in self.work.glob("shared-render-*.png"):
+                data = path.read_bytes()
+                self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+                p, chunks, header = 8, [], b""
+                while p < len(data):
+                    length = int.from_bytes(data[p : p + 4], "big")
+                    kind, chunk = data[p + 4 : p + 8], data[p + 8 : p + 8 + length]
+                    if kind == b"IHDR":
+                        header = chunk
+                    elif kind == b"IDAT":
+                        chunks.append(chunk)
+                    p += length + 12
+                # Equal IHDR and decoded scanlines imply bit-identical pixels;
+                # PNG ancillary metadata is deliberately outside this check.
+                pages[int(path.stem.rsplit("-", 1)[1])] = hashlib.sha256(
+                    header + zlib.decompress(b"".join(chunks))
+                ).digest()
+            self.assertEqual(len(pages), 41)
+            return pages
+
+        baseline = png_pixels()
+        baseline_size = source.stat().st_size
+        session = GlassSession(core.classify_target(str(source)))
+        self.addCleanup(session.close)
+        edited, sizes, counts = {}, [], []
+        with patch.object(
+            pdf, "apply_orphan_pdf_edit", wraps=pdf.apply_orphan_pdf_edit
+        ) as apply:
+            for page in (1, 20, 40):
+                text = f"Updated member {page:02d}"
+                plan = {
+                    "summary": "Edit binder heading",
+                    "edits": [
+                        {
+                            "type": "replace_rect_text",
+                            "page": page,
+                            "quote": f"Member {page:02d}",
+                            "text": text,
+                        }
+                    ],
+                }
+                anchor = session.anchor(f"p{page}:'Member {page:02d}'")
+                with patch.object(session, "_plan", return_value=plan):
+                    session.apply("Rewrite heading", anchor=anchor)
+                edited[page] = text
+                data = source.read_bytes()
+                sizes.append(len(data))
+                counts.append(len(dense_objects(self, data)))
+                self.assertEqual(data.count(shared), 1)
+                self.assertNotRegex(data, rb"/Subtype\s*/Image\b")
+                rendered = png_pixels()
+                extracted = pdf._run(["pdftotext", "-raw", str(source), "-"]).split(
+                    "\f"
+                )
+                for untouched in set(range(1, 42)) - edited.keys():
+                    self.assertIn(streams[untouched - 1], data)
+                    self.assertEqual(rendered[untouched], baseline[untouched])
+                    self.assertIn(f"Member {untouched:02d}", extracted[untouched - 1])
+                    self.assertIn("Shared vector body", extracted[untouched - 1])
+                # Inspect the published file, independently of Glass's cached
+                # index, so page carriers and journal publication are exercised.
+                inspected = pdf.index_pdf_document(source)
+                cached, _ = session._pdf_state()
+                self.assertEqual(cached.sha256, pdf._sha(source))
+                for changed, replacement in edited.items():
+                    self.assertIn(replacement, extracted[changed - 1])
+                    self.assertEqual(
+                        [r["text"] for r in inspected.page(changed).replacements],
+                        [replacement],
+                    )
+                    self.assertEqual(
+                        cached.page(changed).replacements,
+                        inspected.page(changed).replacements,
+                    )
+                self.assertEqual(pdf.compact_pdfunite_output(data), data)
+            self.assertEqual(apply.call_count, 3)
+            self.assertTrue(all(c.kwargs["prepare_only"] for c in apply.call_args_list))
+        self.assertLess(max(sizes), baseline_size * 2)
+        self.assertLess(max(sizes) - min(sizes), 100_000)
+        self.assertLess(max(counts), counts[0] * 2)
+        self.assertLessEqual(counts[2] - counts[1], counts[1] - counts[0] + 2)
+        print(f"\n41-page three-turn splice: bytes={sizes}; live objects={counts}")
+
     def test_splice_evaluates_structural_and_region_operations_in_order(self):
         result = pdf.apply_orphan_pdf_edit(
             self.binder,
@@ -1086,9 +1389,10 @@ class PdfIntegration(unittest.TestCase):
     def test_structural_only_splice_never_calls_pdfkit_and_single_page_is_copied(self):
         index = pdf.index_pdf_document(self.binder)
         original_pixels = self.pixels(self.binder, 3)
-        with patch.object(pdf, "_native") as native, patch.object(
-            pdf, "_run", wraps=pdf._run
-        ) as run:
+        with (
+            patch.object(pdf, "_native") as native,
+            patch.object(pdf, "_run", wraps=pdf._run) as run,
+        ):
             result = pdf.apply_orphan_pdf_edit(
                 self.binder,
                 [
@@ -1275,6 +1579,24 @@ class PdfIntegration(unittest.TestCase):
         run.assert_not_called()
         self.assertEqual(self.binder.read_bytes(), before)
 
+    def test_compaction_failure_prevents_artifact_recording_and_publication(self):
+        before = self.binder.read_bytes()
+        with (
+            patch.object(
+                pdf,
+                "compact_pdfunite_output",
+                side_effect=pdf.PdfError("Invalid PDF xref"),
+            ) as compact,
+            patch.object(pdf, "_artifact_unit", wraps=pdf._artifact_unit) as artifact,
+            self.assertRaisesRegex(pdf.PdfError, "Invalid PDF xref"),
+        ):
+            pdf.apply_orphan_pdf_edit(
+                self.binder, [{"type": "reorder_pages", "pages": [3, 2, 1]}]
+            )
+        compact.assert_called_once()
+        artifact.assert_not_called()
+        self.assertEqual(self.binder.read_bytes(), before)
+
     def test_splice_failure_and_prepare_only_preserve_original(self):
         index = pdf.index_pdf_document(self.binder)
         before = self.binder.read_bytes()
@@ -1291,8 +1613,9 @@ class PdfIntegration(unittest.TestCase):
                 raise pdf.PdfError("merge failed")
             return run(args, **kwargs)
 
-        with patch.object(pdf, "_run", side_effect=fail_merge), self.assertRaisesRegex(
-            pdf.PdfError, "merge failed"
+        with (
+            patch.object(pdf, "_run", side_effect=fail_merge),
+            self.assertRaisesRegex(pdf.PdfError, "merge failed"),
         ):
             pdf.apply_orphan_pdf_edit(self.binder, [operation], index=index)
         self.assertEqual(self.binder.read_bytes(), before)
@@ -1309,13 +1632,18 @@ class PdfIntegration(unittest.TestCase):
         for missing in ("pdfseparate", "pdfunite"):
             with self.subTest(missing=missing):
                 index = pdf.index_pdf_document(self.binder)
-                with patch.object(
-                    pdf.shutil,
-                    "which",
-                    side_effect=lambda name: None if name == missing else which(name),
-                ), patch.object(
-                    pdf, "index_pdf_document", wraps=pdf.index_pdf_document
-                ) as inspect:
+                with (
+                    patch.object(
+                        pdf.shutil,
+                        "which",
+                        side_effect=lambda name: None
+                        if name == missing
+                        else which(name),
+                    ),
+                    patch.object(
+                        pdf, "index_pdf_document", wraps=pdf.index_pdf_document
+                    ) as inspect,
+                ):
                     result = pdf.apply_orphan_pdf_edit(
                         self.binder,
                         [

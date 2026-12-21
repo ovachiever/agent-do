@@ -34,6 +34,356 @@ class PdfError(RuntimeError):
     """An unmet prerequisite or failed verification; no success is implied."""
 
 
+_PDF_SPACE = b"\x00\t\n\x0c\r "
+_PDF_DELIMITERS = b"()<>[]{}/%"
+
+
+@dataclass
+class _PdfValue:
+    kind: str
+    start: int
+    end: int
+    value: Any
+
+
+class _PdfSyntax:
+    """ISO 32000-1 lexical spans, retaining all bytes outside rewritten integers.
+
+    Stream payloads are consumed separately by their declared Length, never
+    tokenized. This intentionally accepts standalone classic-xref pdfunite
+    output, not arbitrary incremental, encrypted or object-stream PDFs.
+    """
+
+    def __init__(self, data: bytes, pos: int = 0):
+        self.data, self.pos = data, pos
+        self.refs: list[tuple[_PdfValue, _PdfValue, tuple[int, int]]] = []
+
+    def token(self) -> _PdfValue:
+        data, n = self.data, len(self.data)
+        p = self.pos
+        while p < n:
+            if data[p] in _PDF_SPACE:
+                p += 1
+            elif data[p] == ord("%"):
+                while p < n and data[p] not in b"\r\n":
+                    p += 1
+            else:
+                break
+        start = p
+        kind = "word"
+        if p == n:
+            kind = "eof"
+        elif data[p] == ord("("):
+            kind, depth = "string", 1
+            p += 1
+            while p < n and depth:
+                c = data[p]
+                p += 1
+                if c == ord("\\"):
+                    # Escaped delimiters and line continuations are opaque.
+                    if p < n:
+                        p += 1
+                elif c == ord("("):
+                    depth += 1
+                elif c == ord(")"):
+                    depth -= 1
+            if depth:
+                raise PdfError("Unterminated PDF literal string")
+        elif data[p : p + 2] in (b"<<", b">>"):
+            kind, p = "delimiter", p + 2
+        elif data[p] == ord("<"):
+            kind, p = "string", p + 1
+            while p < n and data[p] != ord(">"):
+                if data[p] not in _PDF_SPACE + b"0123456789abcdefABCDEF":
+                    raise PdfError("Invalid PDF hex string")
+                p += 1
+            if p == n:
+                raise PdfError("Unterminated PDF hex string")
+            p += 1
+        elif data[p] == ord("/"):
+            kind, p = "name", p + 1
+            while p < n and data[p] not in _PDF_SPACE + _PDF_DELIMITERS:
+                p += 1
+        elif data[p] in _PDF_DELIMITERS:
+            kind, p = "delimiter", p + 1
+        else:
+            while p < n and data[p] not in _PDF_SPACE + _PDF_DELIMITERS:
+                p += 1
+        raw = data[start:p]
+        value: Any = raw
+        if kind == "name":
+            decoded = bytearray()
+            i = 1
+            while i < len(raw):
+                if raw[i] == ord("#"):
+                    digits = raw[i + 1 : i + 3]
+                    if len(digits) != 2 or any(
+                        c not in b"0123456789abcdefABCDEF" for c in digits
+                    ):
+                        raise PdfError("Invalid PDF name escape")
+                    decoded.append(int(digits, 16))
+                    i += 3
+                else:
+                    decoded.append(raw[i])
+                    i += 1
+            value = bytes(decoded)
+        elif kind == "word":
+            number = raw[1:] if raw[:1] in (b"+", b"-") else raw
+            if number and number.isdigit():
+                kind, value = "int", int(raw)
+            elif number.count(b".") == 1 and number.replace(b".", b"").isdigit():
+                kind = "real"
+        self.pos = p
+        return _PdfValue(kind, start, p, value)
+
+    def expect(self, value: bytes) -> _PdfValue:
+        token = self.token()
+        if token.kind != "word" or token.value != value:
+            raise PdfError(f"Expected PDF keyword {value!r}")
+        return token
+
+    def integer(self) -> int:
+        token = self.token()
+        if token.kind != "int" or token.value < 0:
+            raise PdfError("Expected nonnegative PDF integer")
+        return token.value
+
+    def value(self, depth: int = 0) -> _PdfValue:
+        if depth > 128:
+            raise PdfError("PDF container nesting exceeds compaction limit")
+        token = self.token()
+        if token.kind == "int" and token.value >= 0:
+            saved = self.pos
+            gen = self.token()
+            if gen.kind == "int" and gen.value >= 0:
+                marker = self.token()
+                if marker.kind == "word" and marker.value == b"R":
+                    key = (token.value, gen.value)
+                    self.refs.append((token, gen, key))
+                    return _PdfValue("ref", token.start, marker.end, key)
+            self.pos = saved
+        if token.kind == "delimiter" and token.value in (b"<<", b"["):
+            dictionary = token.value == b"<<"
+            closing = b">>" if dictionary else b"]"
+            entries: dict[bytes, _PdfValue] = {}
+            while True:
+                saved = self.pos
+                child = self.token()
+                if child.kind == "delimiter" and child.value == closing:
+                    return _PdfValue(
+                        "dict" if dictionary else "array",
+                        token.start,
+                        child.end,
+                        entries if dictionary else None,
+                    )
+                if dictionary:
+                    if child.kind != "name" or child.value in entries:
+                        raise PdfError("Invalid or duplicate PDF dictionary key")
+                    entries[child.value] = self.value(depth + 1)
+                else:
+                    self.pos = saved
+                    self.value(depth + 1)
+        if token.kind in {"int", "real", "name", "string"} or (
+            token.kind == "word" and token.value in (b"true", b"false", b"null")
+        ):
+            return token
+        raise PdfError("Invalid PDF object value")
+
+
+def compact_pdfunite_output(data: bytes) -> bytes:
+    """Densify a standalone pdfunite xref and share byte-identical value leaves.
+
+    Parse and validate the complete input before emitting anything. All live
+    objects come from xref offsets; neither object boundaries nor references
+    are inferred by searching strings or compressed stream bytes.
+    """
+    if (
+        not data.startswith(b"%PDF-1.")
+        or len(data) < 9
+        or data[7] not in b"01234567"
+        or data[8:9] not in (b"\r", b"\n")
+    ):
+        raise PdfError("Expected PDF 1.x header from pdfunite")
+    end = data.rstrip(_PDF_SPACE)
+    if not end.endswith(b"%%EOF"):
+        raise PdfError("Missing PDF EOF marker")
+    tail = data.rfind(b"startxref", 0, len(end) - 5)
+    if tail < 0:
+        raise PdfError("Missing PDF startxref")
+    syntax = _PdfSyntax(data, tail)
+    syntax.expect(b"startxref")
+    xref = syntax.integer()
+    if data[syntax.pos :].strip(_PDF_SPACE) != b"%%EOF" or xref >= tail:
+        raise PdfError("Invalid PDF startxref offset or suffix")
+    syntax = _PdfSyntax(data, xref)
+    if syntax.expect(b"xref").start != xref:
+        raise PdfError("PDF xref offset does not address xref")
+    live: dict[tuple[int, int], int] = {}
+    seen: set[int] = set()
+    while True:
+        saved = syntax.pos
+        token = syntax.token()
+        if token.kind == "word" and token.value == b"trailer":
+            break
+        syntax.pos = saved
+        first, count = syntax.integer(), syntax.integer()
+        if count > (tail - syntax.pos) // 5:
+            raise PdfError("Truncated PDF xref subsection")
+        for number in range(first, first + count):
+            offset, generation = syntax.integer(), syntax.integer()
+            state = syntax.token()
+            if (
+                number in seen
+                or generation > 65535
+                or (state.kind != "word" or state.value not in (b"n", b"f"))
+            ):
+                raise PdfError("Invalid or overlapping PDF xref entries")
+            seen.add(number)
+            if state.value == b"n":
+                if number == 0 or not 0 < offset < xref:
+                    raise PdfError("Invalid live PDF object offset")
+                live[(number, generation)] = offset
+    trailer = syntax.value()
+    if trailer.kind != "dict" or not live:
+        raise PdfError("Missing PDF trailer dictionary or live objects")
+    if any(key in trailer.value for key in (b"Prev", b"XRefStm", b"Encrypt")):
+        raise PdfError("Compaction requires standalone unencrypted classic xref")
+    size = trailer.value.get(b"Size")
+    # pdfunite can report the live count here even with sparse object numbers.
+    # The authoritative subsection ranges, not this stale Size, own the input.
+    if size is None or size.kind != "int" or size.value < 1:
+        raise PdfError("Invalid PDF trailer Size")
+    syntax.expect(b"startxref")
+    if syntax.integer() != xref or data[syntax.pos :].strip(_PDF_SPACE) != b"%%EOF":
+        raise PdfError("Invalid PDF trailer suffix")
+    trailer_refs = syntax.refs
+    ordered = sorted(live, key=live.__getitem__)
+    offsets = [live[key] for key in ordered] + [xref]
+    if len(set(offsets)) != len(offsets):
+        raise PdfError("PDF objects share an xref offset")
+    header = data[: offsets[0]]
+    if _PdfSyntax(header).token().kind != "eof":
+        raise PdfError("Unexpected bytes before first PDF object")
+    slices = {key: data[offsets[i] : offsets[i + 1]] for i, key in enumerate(ordered)}
+
+    def object_start(key: tuple[int, int]) -> _PdfSyntax:
+        if key not in slices:
+            raise PdfError(f"Missing PDF indirect object {key}")
+        scan = _PdfSyntax(slices[key])
+        if scan.data[0] not in b"0123456789":
+            raise PdfError("PDF object offset does not address its header")
+        if (scan.integer(), scan.integer()) != key:
+            raise PdfError("PDF object header disagrees with xref")
+        scan.expect(b"obj")
+        return scan
+
+    def stream_length(value: _PdfValue | None) -> int:
+        if value is not None and value.kind == "ref":
+            scan = object_start(value.value)
+            length = scan.integer()
+            scan.expect(b"endobj")
+            if scan.token().kind != "eof":
+                raise PdfError("Invalid indirect PDF stream Length")
+            return length
+        if value is None or value.kind != "int" or value.value < 0:
+            raise PdfError("Invalid PDF stream Length")
+        return value.value
+
+    # Store validated token spans once, then use the complete map for emission.
+    objects = []
+    remap: dict[tuple[int, int], int] = {}
+    leaves: dict[bytes, list[tuple[bytes, int]]] = {}
+    for key in ordered:
+        scan = object_start(key)
+        body_start = scan.pos
+        value = scan.value()
+        token = scan.token()
+        if token.kind == "word" and token.value == b"stream":
+            if value.kind != "dict":
+                raise PdfError("PDF stream has no dictionary")
+            p = scan.pos
+            if scan.data[p : p + 2] == b"\r\n":
+                p += 2
+            elif scan.data[p : p + 1] == b"\n":
+                p += 1
+            else:
+                raise PdfError("PDF stream requires an EOL")
+            p += stream_length(value.value.get(b"Length"))
+            if scan.data[p : p + 2] == b"\r\n":
+                p += 2
+            elif scan.data[p : p + 1] in (b"\r", b"\n"):
+                p += 1
+            scan.pos = p
+            if p >= len(scan.data) or scan.expect(b"endstream").start != p:
+                raise PdfError("PDF stream Length does not align with endstream")
+            token = scan.token()
+        if token.kind != "word" or token.value != b"endobj":
+            raise PdfError("PDF object does not end with endobj")
+        if scan.token().kind != "eof":
+            raise PdfError("Unexpected bytes after PDF endobj")
+        body_end = token.start
+        body = scan.data[body_start:body_end].strip(_PDF_SPACE)
+        digest = hashlib.sha256(body).digest() if not scan.refs else None
+        if digest is not None:
+            duplicate = next(
+                (number for other, number in leaves.get(digest, []) if other == body),
+                None,
+            )
+            if duplicate is not None:
+                remap[key] = duplicate
+                continue
+        number = len(objects) + 1
+        remap[key] = number
+        objects.append((scan.data, body_start, body_end, scan.refs))
+        if digest is not None:
+            leaves.setdefault(digest, []).append((body, number))
+
+    def rewrite(source, start, stop, refs, changes=()):
+        edits = list(changes)
+        for obj, gen, key in refs:
+            if key not in remap:
+                raise PdfError(f"Dangling PDF indirect reference {key}")
+            edits.extend(
+                (
+                    (obj.start, obj.end, str(remap[key]).encode()),
+                    (gen.start, gen.end, b"0"),
+                )
+            )
+        chunks = []
+        for left, right, replacement in sorted(edits):
+            chunks.extend((source[start:left], replacement))
+            start = right
+        chunks.append(source[start:stop])
+        return b"".join(chunks)
+
+    output = bytearray(header)
+    new_offsets = []
+    for number, (source, start, stop, refs) in enumerate(objects, 1):
+        new_offsets.append(len(output))
+        output.extend(f"{number} 0 obj\n".encode())
+        output.extend(rewrite(source, start, stop, refs).strip(_PDF_SPACE))
+        output.extend(b"\nendobj\n")
+    new_xref = len(output)
+    if new_xref > 9_999_999_999:
+        raise PdfError("PDF exceeds classic xref offset range")
+    count = len(objects) + 1
+    output.extend(f"xref\n0 {count}\n0000000000 65535 f \n".encode())
+    for offset in new_offsets:
+        output.extend(f"{offset:010d} 00000 n \n".encode())
+    output.extend(b"trailer\n")
+    output.extend(
+        rewrite(
+            data,
+            trailer.start,
+            trailer.end,
+            trailer_refs,
+            [(size.start, size.end, str(count).encode())],
+        )
+    )
+    output.extend(f"\nstartxref\n{new_xref}\n%%EOF\n".encode())
+    return bytes(output)
+
+
 def _run(args: list[str], *, timeout: float = 120, input: str | None = None) -> str:
     try:
         result = subprocess.run(
@@ -1267,6 +1617,7 @@ def apply_orphan_pdf_edit(
                 shutil.copyfile(page_files[0], out)
             else:
                 _run(["pdfunite", *map(str, page_files), str(out)])
+                out.write_bytes(compact_pdfunite_output(out.read_bytes()))
             final_page_count = len(page_files)
             result = {
                 "ok": True,
