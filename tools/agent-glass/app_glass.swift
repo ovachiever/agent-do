@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import QuartzCore
 
 func emit(_ object: Any) {
   guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
@@ -44,7 +45,7 @@ func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
     let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
     let type = object["type"] as? String,
-    ["elements", "status", "blade_state", "quit"].contains(type)
+    ["elements", "status", "blade_state", "progress", "quit"].contains(type)
   else {
     throw NSError(
       domain: "canvas-glass", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid HUD command"])
@@ -67,6 +68,8 @@ func decode(_ line: String) throws -> [String: Any] {
     guard let state = object["state"] as? String,
       ["idle", "editing", "saved", "error"].contains(state)
     else { throw invalid() }
+  case "progress":
+    guard TurnProgress(object) != nil else { throw invalid() }
   case "blade_state":
     guard BladeState(object) != nil else { throw invalid() }
   default: break
@@ -254,7 +257,8 @@ struct ModelControls: Equatable {
     ("sonnet", "Sonnet 5.5"), ("astra", "Astra"), ("sol", "Sol"),
   ]
   static let efforts = [
-    ("auto", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
+    ("auto", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"),
+    ("max", "Max"),
   ]
   static let routes = [
     ("auto", "Auto"), ("claude", "Claude"), ("agy", "Agy"), ("codex", "Codex"), ("api", "API"),
@@ -599,6 +603,138 @@ class ComposerField: NSTextField {
   }
 }
 
+struct TurnProgress {
+  let active: Bool
+  let elapsed: Double
+  let boss: Bool
+  let name: String
+  let hp: Double
+  let thought: String
+  let steps: [[String: String]]
+  let received = ProcessInfo.processInfo.systemUptime
+
+  init?(_ value: Any?) {
+    guard let d = value as? [String: Any], let active = d["active"] as? Bool,
+      let elapsed = d["elapsed_ms"] as? Double, elapsed.isFinite, elapsed >= 0,
+      let boss = d["boss_mode"] as? Bool, let name = d["boss_name"] as? String,
+      let hp = d["boss_hp"] as? Double, hp.isFinite, (0...1).contains(hp),
+      let thought = d["thought"] as? String, let steps = d["steps"] as? [[String: String]],
+      steps.allSatisfy({
+        $0["id"] != nil && $0["label"] != nil
+          && ["pending", "active", "done", "failed"].contains($0["state"] ?? "")
+      })
+    else { return nil }
+    self.active = active
+    self.elapsed = elapsed
+    self.boss = boss
+    self.name = name
+    self.hp = hp
+    self.thought = String(
+      thought.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(240))
+    self.steps = steps
+  }
+  static var optimistic: TurnProgress {
+    TurnProgress([
+      "active": true, "elapsed_ms": 0.0, "boss_mode": false,
+      "boss_name": "Layout Golem", "boss_hp": 1.0, "thought": "Locating the selected target",
+      "steps": [
+        ["id": "locate", "label": "Locking target and layout", "state": "active"],
+        ["id": "think", "label": "Preparing response", "state": "pending"],
+        ["id": "verify", "label": "Verifying changes", "state": "pending"],
+        ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+      ],
+    ])!
+  }
+  var seconds: String {
+    String(
+      format: "%.1fs", (elapsed / 1000) + max(0, ProcessInfo.processInfo.systemUptime - received))
+  }
+}
+
+final class BossBattleView: NSView {
+  let slash = CAShapeLayer()
+  let hp = CALayer()
+  let name = NSTextField(labelWithString: "")
+  override init(frame: NSRect) {
+    super.init(frame: frame)
+    wantsLayer = true
+    layer?.backgroundColor =
+      NSColor(calibratedRed: 0.035, green: 0.11, blue: 0.21, alpha: 1).cgColor
+    layer?.cornerRadius = 6
+    layer?.masksToBounds = true
+    func shape(_ points: [CGPoint], color: NSColor) -> CAShapeLayer {
+      let path = CGMutablePath()
+      path.addLines(between: points)
+      path.closeSubpath()
+      let shape = CAShapeLayer()
+      shape.path = path
+      shape.fillColor = color.cgColor
+      shape.strokeColor = selectionCyan.cgColor
+      shape.lineWidth = 1
+      return shape
+    }
+    let hero = shape(
+      [
+        CGPoint(x: 10, y: 28), CGPoint(x: 27, y: 43),
+        CGPoint(x: 44, y: 28), CGPoint(x: 27, y: 13),
+      ], color: glassBlue)
+    layer?.addSublayer(hero)
+    let facet = shape(
+      [CGPoint(x: 27, y: 43), CGPoint(x: 27, y: 13), CGPoint(x: 44, y: 28)], color: selectionCyan)
+    layer?.addSublayer(facet)
+    let monster = shape(
+      [
+        CGPoint(x: 220, y: 15), CGPoint(x: 211, y: 26),
+        CGPoint(x: 219, y: 35), CGPoint(x: 215, y: 44), CGPoint(x: 230, y: 37),
+        CGPoint(x: 241, y: 43), CGPoint(x: 239, y: 31), CGPoint(x: 250, y: 25),
+        CGPoint(x: 241, y: 14),
+      ], color: glassBlue)
+    layer?.addSublayer(monster)
+    let slashPath = CGMutablePath()
+    slashPath.addLines(between: [
+      CGPoint(x: 49, y: 27), CGPoint(x: 64, y: 33), CGPoint(x: 60, y: 27), CGPoint(x: 64, y: 22),
+    ])
+    slashPath.closeSubpath()
+    slash.path = slashPath
+    slash.fillColor = selectionCyan.cgColor
+    layer?.addSublayer(slash)
+    let track = CALayer()
+    track.frame = CGRect(x: 68, y: 7, width: 178, height: 3)
+    track.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+    layer?.addSublayer(track)
+    hp.frame = track.frame
+    hp.backgroundColor = selectionCyan.cgColor
+    layer?.addSublayer(hp)
+    name.frame = CGRect(x: 68, y: 31, width: 145, height: 17)
+    name.font = .systemFont(ofSize: 10)
+    name.textColor = .init(calibratedRed: 0.72, green: 0.87, blue: 1, alpha: 1)
+    addSubview(name)
+    heightAnchor.constraint(equalToConstant: 56).isActive = true
+    widthAnchor.constraint(equalToConstant: 264).isActive = true
+  }
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    slash.removeAllAnimations()
+    if window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      let motion = CABasicAnimation(keyPath: "transform.translation.x")
+      motion.fromValue = 0
+      motion.toValue = 150
+      motion.duration = 1.2
+      motion.repeatCount = .infinity
+      slash.add(motion, forKey: "light-slash")
+    }
+  }
+  func update(_ progress: TurnProgress) {
+    name.stringValue = progress.name
+    setAccessibilityLabel("Prism Hero vs. " + progress.name + ". Working on your request.")
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    hp.frame.size.width = 178 * progress.hp
+    CATransaction.commit()
+  }
+}
+
 class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var target: [String: Any]
   var elements: [[String: Any]] = []
@@ -608,6 +744,10 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var replyThread: String?
   var pendingPrompt: String?
   var pendingError: String?
+  var progress: TurnProgress?
+  var progressTimer: Timer?
+  let progressTime = NSTextField(labelWithString: "")
+  let bossBattle = BossBattleView(frame: .zero)
   var working = false
   var collapsed = false
   /// The ⊕ toggle; holding Option points for as long as it is down.
@@ -935,6 +1075,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
           actions.append(
             ActionButton("Apply Edit →", color: selectionCyan) { [weak self] in
               guard let self else { return }
+              self.beginProgress()
               emit(BladeEvent.applyThread(id, controls: self.controls))
             }.enabled(editable))
         }
@@ -946,14 +1087,63 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
     if let pendingPrompt {
       add([text(pendingPrompt)], tint: .white)
-      add([
-        text(
-          pendingError ?? "Working…", size: 11,
-          color: pendingError == nil ? mutedText : .systemRed)
-      ])
-    } else if state.chat.isEmpty {
+      if let pendingError { add([text(pendingError, size: 11, color: .systemRed)]) }
+    } else if state.chat.isEmpty && progress == nil {
       renderQuickStart()
     }
+    renderProgress()
+  }
+  func beginProgress() {
+    working = true
+    setProgress(.optimistic)
+  }
+  func setProgress(_ next: TurnProgress?) {
+    progress = next?.active == true ? next : nil
+    progressTimer?.invalidate()
+    progressTimer = nil
+    if progress != nil {
+      progressTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
+        guard let self, let progress = self.progress else { return }
+        self.progressTime.stringValue = progress.seconds
+      }
+    }
+    render()
+  }
+  func renderProgress() {
+    guard let progress, progress.active else { return }
+    progressTime.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+    progressTime.textColor = selectionCyan
+    progressTime.stringValue = progress.seconds
+    let title = progress.steps.first { $0["state"] == "active" }?["label"] ?? "Working"
+    var views: [NSView] = [row([text(title, size: 11, color: .white), progressTime])]
+    for step in progress.steps {
+      let active = step["state"] == "active"
+      let bullet: NSView
+      if active {
+        let spinner = NSProgressIndicator()
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.widthAnchor.constraint(equalToConstant: 12).isActive = true
+        spinner.heightAnchor.constraint(equalToConstant: 12).isActive = true
+        spinner.startAnimation(nil)
+        bullet = spinner
+      } else {
+        bullet = text(step["state"] == "done" ? "✓" : "○", size: 11, color: selectionCyan)
+      }
+      views.append(
+        row([bullet, text(step["label"] ?? "", size: 11, color: active ? .white : mutedText)]))
+    }
+    views.append(
+      text(
+        progress.thought, size: 11,
+        color: .init(calibratedRed: 0.70, green: 0.83, blue: 0.95, alpha: 1)))
+    if progress.boss {
+      bossBattle.update(progress)
+      views.append(bossBattle)
+    }
+    let card = add(views, tint: glassBlue)
+    card.layer?.borderColor = glassBlue.withAlphaComponent(0.45).cgColor
+    card.layer?.borderWidth = 1
   }
   func renderQuickStart() {
     let card = add(
@@ -1083,6 +1273,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     pendingPrompt = prompt
     pendingError = nil
     working = true
+    setProgress(.optimistic)
     replyThread = nil
     selection = nil
     viewport.needsDisplay = true
@@ -1242,10 +1433,12 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       guard let next = BladeState(command) else { return }
       state = next
       controls = next.controls
+      if let value = command["progress"] { setProgress(TurnProgress(value)) }
       if !state.chat.contains(where: { $0["thread_id"] as? String == replyThread }) {
         replyThread = nil
       }
       render()
+    case "progress": setProgress(TurnProgress(command))
     case "status": showStatus(command["state"] as? String ?? "", command["message"] as? String)
     case "quit": closeHUD()
     default: break
@@ -1254,6 +1447,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func showStatus(_ kind: String, _ message: String?) {
     let detail = message ?? ""
     working = kind == "editing"
+    if !working { setProgress(nil) }
     switch kind {
     case "editing": status.stringValue = detail.isEmpty ? "Working…" : detail
     case "saved": status.stringValue = detail.isEmpty ? "Saved ✓" : detail + " ✓"
@@ -1310,6 +1504,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     guard !closed else { return }
     closed = true
     timer?.invalidate()
+    progressTimer?.invalidate()
     inputSource?.cancel()
     for monitor in monitors { NSEvent.removeMonitor(monitor) }
     emit(["kind": "closed"])
@@ -1338,7 +1533,10 @@ func selfTest() throws {
   let state: [String: Any] = [
     "type": "blade_state", "active_edit_count": 1,
     "chat_items": [
-      ["kind": "thread", "thread_id": "t1", "turn_index": 0, "turns": [["question": "Why?", "answer": "A"]]],
+      [
+        "kind": "thread", "thread_id": "t1", "turn_index": 0,
+        "turns": [["question": "Why?", "answer": "A"]],
+      ],
       ["kind": "edit_receipt", "tx_id": "tx-1", "summary": "Tightened gap", "can_undo": true],
       [
         "kind": "thread", "thread_id": "t1", "turn_index": 1,
@@ -1346,15 +1544,26 @@ func selfTest() throws {
       ],
     ],
     "transactions": [
-      ["tx_id": "tx-1", "summary": "Tightened gap", "status": "active", "created_at": "2026-12-20T10:00:00+00:00"],
-      ["tx_id": "tx-0", "summary": "Old", "status": "undone", "created_at": "2026-12-20T09:00:00+00:00"],
+      [
+        "tx_id": "tx-1", "summary": "Tightened gap", "status": "active",
+        "created_at": "2026-12-20T10:00:00+00:00",
+      ],
+      [
+        "tx_id": "tx-0", "summary": "Old", "status": "undone",
+        "created_at": "2026-12-20T09:00:00+00:00",
+      ],
     ],
     "checkpoints": [
-      ["checkpoint_id": "cp-1", "number": 1, "label": "Good", "created_at": "2026-12-20T11:00:00+00:00"]
+      [
+        "checkpoint_id": "cp-1", "number": 1, "label": "Good",
+        "created_at": "2026-12-20T11:00:00+00:00",
+      ]
     ],
     "original": ["available": true, "is_current": false],
     "capabilities": ["passive": false],
-    "model_controls": ["model": "sonnet", "harness": "auto", "effort": "medium", "effort_explicit": false],
+    "model_controls": [
+      "model": "sonnet", "harness": "auto", "effort": "medium", "effort_explicit": false,
+    ],
   ]
   let commands: [[String: Any]] = [
     ["type": "elements", "items": [["frame": rectJSON(viewport)]]],
@@ -1365,9 +1574,11 @@ func selfTest() throws {
     let decoded = try decode(String(data: encoded, encoding: .utf8)!)
     try check(decoded["type"] as? String == command["type"] as? String, "command decoding")
   }
-  let wire = try decode(String(data: try JSONSerialization.data(withJSONObject: state), encoding: .utf8)!)
+  let wire = try decode(
+    String(data: try JSONSerialization.data(withJSONObject: state), encoding: .utf8)!)
   guard let blade = BladeState(wire) else {
-    throw NSError(domain: "self-test", code: 1, userInfo: [NSLocalizedDescriptionKey: "blade state"])
+    throw NSError(
+      domain: "self-test", code: 1, userInfo: [NSLocalizedDescriptionKey: "blade state"])
   }
   try check(blade.historyTitle == "History (1)", "active edit count")
   try check(BladeState().historyTitle == "History", "empty history title")
@@ -1379,7 +1590,8 @@ func selfTest() throws {
     "thread actions sit on the last turn")
   try check(!blade.passive && blade.original["available"] as? Bool == true, "blade capabilities")
   try check(
-    clockTime("2026-12-20T15:42:07.123456+00:00", timeZone: TimeZone(identifier: "UTC")!) == "3:42 PM"
+    clockTime("2026-12-20T15:42:07.123456+00:00", timeZone: TimeZone(identifier: "UTC")!)
+      == "3:42 PM"
       && clockTime(nil) == "", "checkpoint time")
   func without(_ key: String, _ value: Any? = nil) throws -> String {
     var copy = state
@@ -1446,32 +1658,44 @@ func selfTest() throws {
   try check(controls.pillTitle == "Sonnet 5.5 ⌄", "pill names the model")
   try check(controls.fields["effort"] is NSNull, "default effort stays with the model")
   controls = controls.choosing("model:opus").choosing("route:claude")
-  try check(controls.fields["effort"] is NSNull && controls.pillTitle == "Opus 5.5 ⌄", "model choice")
+  try check(
+    controls.fields["effort"] is NSNull && controls.pillTitle == "Opus 5.5 ⌄", "model choice")
   controls = controls.choosing("effort:max")
   let menu = controls.menu(target: nil, action: nil)
   try check(
-    menu.items.prefix(6).map(\.title) == ["Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol"]
+    menu.items.prefix(6).map(\.title) == [
+      "Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol",
+    ]
       && menu.items.suffix(2).map(\.title) == ["Effort", "Route"], "pill menu")
-  func ticked(_ menu: NSMenu?) -> [String] { menu?.items.filter { $0.state == .on }.map(\.title) ?? [] }
+  func ticked(_ menu: NSMenu?) -> [String] {
+    menu?.items.filter { $0.state == .on }.map(\.title) ?? []
+  }
   try check(
     ticked(menu) == ["Opus 5.5"] && ticked(menu.items[7].submenu) == ["Max"]
       && ticked(menu.items[8].submenu) == ["Claude"], "nested effort and route")
 
   let element = Selection(
-    element: ["id": "0.1", "role": "AXButton", "label": "Pay \"now\""], rect: viewport, isRegion: false)
+    element: ["id": "0.1", "role": "AXButton", "label": "Pay \"now\""], rect: viewport,
+    isRegion: false)
   let region = Selection(
     element: [:], rect: CGRect(x: 1, y: 2, width: 30, height: 40), isRegion: true)
   let events: [(String, [String: Any], [String: String])] = [
     (
       "interact",
       BladeEvent.interact("line\nquote\"", controls: controls, selection: element, thread: nil),
-      ["prompt": "line\nquote\"", "capture_mode": "click", "selectionLabel": "Pay \"now\"", "effort": "max"]
+      [
+        "prompt": "line\nquote\"", "capture_mode": "click", "selectionLabel": "Pay \"now\"",
+        "effort": "max",
+      ]
     ),
     (
       "interact", BladeEvent.interact("Why?", controls: controls, selection: region, thread: "t1"),
       ["capture_mode": "marquee", "selectionLabel": "Region 30×40", "threadId": "t1"]
     ),
-    ("apply_thread", BladeEvent.applyThread("t1", controls: controls), ["threadId": "t1", "model": "opus"]),
+    (
+      "apply_thread", BladeEvent.applyThread("t1", controls: controls),
+      ["threadId": "t1", "model": "opus"]
+    ),
     ("model_controls", BladeEvent.modelControls(controls), ["harness": "claude", "effort": "max"]),
     ("delete_thread", BladeEvent.deleteThread("t1"), ["threadId": "t1"]),
     ("undo_entry", BladeEvent.undo("tx-1"), ["tx_id": "tx-1"]),
@@ -1533,7 +1757,8 @@ func selfTest() throws {
   try check(
     visible(Blade.quickStart.flatMap { [$0.0, $0.1] })
       && visible(["Target", "Ask", "Edit live"])
-      && Blade.quickStart[0].1.contains("⌥-drag") && Blade.quickStart[2].1.contains("live in source"),
+      && Blade.quickStart[0].1.contains("⌥-drag")
+      && Blade.quickStart[2].1.contains("live in source"),
     "empty state teaches ⌥-drag and live edits")
   try check(
     visible(["Whole view · Hold ⌥ to click or ⌥-drag an area"]) && hud.chipClear.isHidden,
@@ -1557,6 +1782,44 @@ func selfTest() throws {
   hud.state = blade
   draw()
   try check(!visible(["Edit live"]), "a conversation replaces the quick start")
+  try check(
+    ModelControls.efforts.first?.0 == "auto"
+      && controls.choosing("effort:auto").fields["effort"] as? String == "auto",
+    "explicit adaptive effort")
+  hud.beginProgress()
+  draw()
+  try check(
+    visible(["Locking target and layout", "Preparing response", "Verifying changes"])
+      && !all(NSProgressIndicator.self, in: surface).isEmpty
+      && all(BossBattleView.self, in: surface).isEmpty, "normal checklist, no boss")
+  let bossCommand: [String: Any] = [
+    "type": "progress", "active": true, "elapsed_ms": 12000.0,
+    "boss_mode": true, "boss_name": "Line-Wrap Hydra", "boss_hp": 0.4,
+    "thought": "Checking line wrapping",
+    "steps": [
+      ["id": "locate", "label": "Locked target", "state": "done"],
+      ["id": "think", "label": "Drafting response", "state": "active"],
+    ],
+  ]
+  let progressWire = String(
+    data: try JSONSerialization.data(withJSONObject: bossCommand), encoding: .utf8)!
+  hud.apply(try decode(progressWire))
+  draw()
+  try check(
+    visible(["Line-Wrap Hydra", "Checking line wrapping", "✓"])
+      && all(BossBattleView.self, in: surface).count == 1
+      && abs(hud.bossBattle.hp.frame.width - 71.2) < 0.1, "boss reveal and HP")
+  var finished = bossCommand
+  finished["active"] = false
+  hud.apply(finished)
+  draw()
+  try check(
+    hud.progress == nil && hud.progressTimer == nil
+      && all(BossBattleView.self, in: surface).isEmpty, "completion dismisses progress")
+  hud.beginProgress()
+  hud.showStatus("error", "Stopped")
+  draw()
+  try check(hud.progress == nil && hud.progressTimer == nil, "failure dismisses progress")
   hud.tabs.selectedSegment = 1
   draw()
   try check(

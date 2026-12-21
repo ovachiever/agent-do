@@ -573,6 +573,25 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertNotIn("error", self.statuses())
         self.assertEqual(len(self.blade()["chat_items"]), 1)
 
+    def test_progress_stream_and_completion_reach_native_pipe(self):
+        self.events = [
+            {"kind": "model_controls", "model": "neon", "harness": "auto", "effort": "auto"},
+            {"kind": "interact", "prompt": "Why this layout?"},
+            {"kind": "closed"},
+        ]
+        def answer(*args, on_progress, **kwargs):
+            on_progress({"phase": "think", "thought": "Checking the selected layout"})
+            return self.ANSWER
+        with patch.object(canvas.GlassModelRouter, "ask_socratic", side_effect=answer):
+            self.assertEqual(glass.main(["open", "--ios"]), 0)
+        progress = [c for c in self.commands if c["type"] == "progress"]
+        self.assertTrue(progress[0]["active"])
+        self.assertFalse(progress[0]["boss_mode"])
+        self.assertTrue(any(c["thought"] == "Checking the selected layout" for c in progress))
+        self.assertFalse(progress[-1]["active"])
+        self.assertTrue(all(step["state"] == "done" for step in progress[-1]["steps"]))
+        self.assertEqual(self.blade()["model_controls"]["effort"], "auto")
+
     def test_checkpoints_and_original_restore_without_erasing_versions(self):
         path = self.screen()
         original = path.read_text()
@@ -636,18 +655,18 @@ class NativeIntegrationTests(unittest.TestCase):
             then({"kind": "closed"}),
         ]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
-        self.assertEqual(seen[0], ("sonnet", "auto", "medium", False))
+        self.assertEqual(seen[0], ("sonnet", "auto", "auto", False))
         self.assertEqual(seen[1], seen[0], "a refused pair keeps the working choice")
         self.assertEqual(seen[2], ("sol", "codex", "xhigh", True))
         self.assertEqual(seen[3], seen[2])
         self.assertEqual(self.statuses().count("error"), 1)
 
-    def test_blade_defaults_to_neon_high_auto(self):
+    def test_blade_defaults_to_neon_adaptive_auto(self):
         self.events = [{"kind": "closed"}]
         self.assertEqual(glass.main(["open", "--ios"]), 0)
         self.assertEqual(
             self.blade()["model_controls"],
-            {"model": "neon", "harness": "auto", "effort": "high", "effort_explicit": False},
+            {"model": "neon", "harness": "auto", "effort": "auto", "effort_explicit": False},
         )
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
@@ -662,7 +681,7 @@ class NativeIntegrationTests(unittest.TestCase):
         self.write("App.tsx", "export const App = () => <h1>Before</h1>;")
         warmed, prompted, pools = set(), [], set()
 
-        def run(pool, model, effort, messages, schema, images=None, *, context_dirs=(), _warmup=False):
+        def run(pool, model, effort, messages, schema, images=None, *, context_dirs=(), _warmup=False, briefing="", on_progress=None):
             pools.add(pool)
             key = (model, effort, tuple(context_dirs))
             if _warmup:
@@ -695,9 +714,9 @@ class NativeIntegrationTests(unittest.TestCase):
             patch.object(glass_harness.WarmHarnessPool, "run", run),
         ):
             self.assertEqual(glass.main(["open", "--ios"]), 0)
-        ask, edit = ("neon", "high", ()), ("neon", "high", (self.root,))
+        ask, edit = ("neon", "low", ()), ("neon", "high", (self.root,))
         self.assertEqual(prompted, [ask, edit], self.statuses())
-        self.assertEqual(warmed, {ask, edit, ("carbon", "high", ()), ("carbon", "high", (self.root,))})
+        self.assertEqual(warmed, {ask, ("neon", "low", (self.root,)), ("carbon", "low", ()), ("carbon", "low", (self.root,))})
         self.assertEqual(len(pools), 1, "one pool serves the whole session")
         self.assertTrue(pools.pop()._closed)
         self.assertIn("After", (self.root / "App.tsx").read_text())

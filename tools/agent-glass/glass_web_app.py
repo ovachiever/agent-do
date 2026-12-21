@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from base64 import b64decode
+from contextlib import ExitStack
 
 import argparse
 from dataclasses import dataclass, field
@@ -17,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 from urllib.parse import unquote, urlparse
@@ -95,6 +97,7 @@ SKIPPED_SOURCE_DIRS = {
 LIVE_EDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "thought": {"type": "string", "description": "Brief public status summary, never private reasoning"},
         "edits": {
             "type": "array",
             "items": {
@@ -109,14 +112,15 @@ LIVE_EDIT_SCHEMA: dict[str, Any] = {
         },
         "summary": {"type": "string"},
     },
-    "required": ["edits", "summary"],
+    "required": ["thought", "edits", "summary"],
     "additionalProperties": False,
 }
 LIVE_EDIT_SYSTEM_PROMPT = (
+    "Emit thought FIRST: a brief public status sentence about the work, never private reasoning. "
     "You are a precise front-end source editor wired to a live design canvas. "
     "The designer just acted on a rendered element; change the source file so the "
     "running app reflects that intent after hot reload. Return JSON only: "
-    '{"edits": [{"search": "...", "replace": "..."}], "summary": "..."}. '
+    '{"thought": "Public status", "edits": [{"search": "...", "replace": "..."}], "summary": "..."}. '
     "Every `search` must be copied verbatim from the file (exact whitespace, at least "
     "one full line, long enough to be unique near the target line). Keep edits minimal: "
     "touch only the element described, preserve formatting and imports, and prefer the "
@@ -126,6 +130,7 @@ LIVE_EDIT_SYSTEM_PROMPT = (
 PAGE_EDIT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "thought": {"type": "string", "description": "Brief public status summary, never private reasoning"},
         "edits": {
             "type": "array",
             "items": {
@@ -154,16 +159,17 @@ PAGE_EDIT_SCHEMA: dict[str, Any] = {
         "summary": {"type": "string"},
     },
     # Strict-schema providers refuse an object whose `required` omits a property.
-    "required": ["edits", "create_files", "summary"],
+    "required": ["thought", "edits", "create_files", "summary"],
     "additionalProperties": False,
 }
 MAX_PAGE_PLAN_ATTEMPTS = 2
 PAGE_EDIT_SYSTEM_PROMPT = (
+    "Emit thought FIRST: a brief public status sentence about the work, never private reasoning. "
     "You are a senior front-end engineer and visual art director wired to a live design "
     "canvas. The designer is talking to the whole page (and when a live viewport PNG is "
     "attached, you can see the current rendered page directly). Change its source files so "
     "the running app reflects the direction after hot reload. Return JSON only: "
-    '{"edits": [{"file": "...", "search": "...", "replace": "..."}], '
+    '{"thought": "Public status", "edits": [{"file": "...", "search": "...", "replace": "..."}], '
     '"create_files": [{"file": "...", "content": "..."}], "summary": "..."}.\n'
     "Edits & Coupled Completeness: `file` is a path exactly as given in a <<<FILE path=...>>> "
     "header. Every `search` is copied verbatim from that file (exact whitespace, at least one "
@@ -685,6 +691,18 @@ class LiveEditSession:
     model: str = DEFAULT_MODEL
     effort: str | None = None
     passive: bool = False
+    progress: dict[str, Any] | None = None
+    on_progress: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    hud_lock: Any = field(default_factory=threading.RLock, repr=False)
+
+    def progress_stage(self, phase: str, thought: str) -> None:
+        if self.on_progress is not None:
+            self.on_progress({"phase": phase, "thought": thought})
+
+    def send_progress(self, snapshot: dict[str, Any]) -> None:
+        with self.hud_lock:
+            self.progress = snapshot if snapshot["active"] else None
+            _push_hud(self, "setProgress", snapshot)
 
     @cached_property
     def glass(self):
@@ -1183,7 +1201,11 @@ def resolve_page_source_files(
 def _llm_patcher(session: LiveEditSession) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _patch(request: dict[str, Any]) -> dict[str, Any]:
         router = session.edit_router(request.get("payload"))
-        result = router._call(request["messages"], request["schema"], request.get("images"), None)
+        payload = request.get("payload") or {}
+        router._request_context(_page_prompt_text(payload) or str(payload.get("comment") or ""),
+                                {"selector": payload.get("elementPath")}, session.on_progress)
+        result = router._call(request["messages"], request["schema"], request.get("images"), None,
+                              session.on_progress)
         session.last_model_used = (router.last_backend or {}).get("model", router.model)
         return result
 
@@ -1485,30 +1507,33 @@ def _rel(path: Path, session: LiveEditSession) -> str:
 
 
 def _push_hud(session: LiveEditSession, method: str, arg: dict[str, Any]) -> None:
-    if session.native_hud is not None:
-        if method == "setBladeState":
-            session.native_hud.send({"type": "blade_state", **arg})
-        elif method == "setLiveStatus":
-            state = "editing" if arg["state"] == "applying" else arg["state"]
-            session.native_hud.send(
-                {"type": "status", "state": state, "message": arg.get("message", "")}
-            )
-        return
-    if session.browser_eval is None:
-        return
-    script = (
-        "window.__AGENT_DO_CANVAS__ && typeof window.__AGENT_DO_CANVAS__."
-        + method
-        + ' === "function" && window.__AGENT_DO_CANVAS__.'
-        + method
-        + "("
-        + json.dumps(arg, separators=(",", ":"))
-        + ");"
-    )
-    try:
-        session.browser_eval(script)
-    except Exception:  # noqa: BLE001 - HUD updates are best effort
-        pass
+    with session.hud_lock:
+        if session.native_hud is not None:
+            if method == "setBladeState":
+                session.native_hud.send({"type": "blade_state", **arg})
+            elif method == "setProgress":
+                session.native_hud.send({**arg, "type": "progress"})
+            elif method == "setLiveStatus":
+                state = "editing" if arg["state"] == "applying" else arg["state"]
+                session.native_hud.send(
+                    {"type": "status", "state": state, "message": arg.get("message", "")}
+                )
+            return
+        if session.browser_eval is None:
+            return
+        script = (
+            "window.__AGENT_DO_CANVAS__ && typeof window.__AGENT_DO_CANVAS__."
+            + method
+            + ' === "function" && window.__AGENT_DO_CANVAS__.'
+            + method
+            + "("
+            + json.dumps(arg, separators=(",", ":"))
+            + ");"
+        )
+        try:
+            session.browser_eval(script)
+        except Exception:  # noqa: BLE001 - HUD updates are best effort
+            pass
 
 
 def _emit(session: LiveEditSession, line: str, *, error: bool = False) -> None:
@@ -1548,6 +1573,7 @@ def _change_intent_label(payload: dict[str, Any]) -> str:
 def _push_blade(session: LiveEditSession) -> None:
     """Send the whole Option 2B state; surfaces render it and keep no history of their own."""
     state = session.glass.blade_state()
+    state["progress"] = session.progress
     state["model_controls"]["effort_explicit"] = session.effort is not None
     _push_hud(session, "setBladeState", state)
 
@@ -1612,6 +1638,7 @@ def _record_applied_change(
         units.append(TextPatchUnit(str(path), (before or b"").decode(), (data or b"").decode(),
                                    before_exists=before is not None, after_exists=data is not None))
         frame.append((path, before, mode))
+    session.progress_stage("publish", "Saving verified changes")
     session.glass.journal.apply(summary, _change_intent_label(payload), units,
         verifications={"unique_source_matches": True, "live": {"kind": payload.get("kind"),
             "intent": _change_intent_label(payload), "payload": payload, "model": model, "turn_id": turn_id}})
@@ -1650,6 +1677,7 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
     _append_native_context(messages, session)
     images = _capture_hud_free_viewport(session) if session.native_target else []
     patcher = session.patcher or _llm_patcher(session)
+    session.progress_stage("think", "Preparing the selected edit")
     plan = patcher(
         {
             "payload": payload,
@@ -1667,6 +1695,7 @@ def _apply_edit(payload: dict[str, Any], session: LiveEditSession) -> dict[str, 
     )
     if not isinstance(plan, dict):
         raise LiveEditError("edit plan must be a JSON object")
+    session.progress_stage("verify", "Checking source changes")
     updated = apply_search_replace(content, plan.get("edits"), target.line)
     summary = str(plan.get("summary") or "source updated").strip()
     _record_applied_change(
@@ -2567,6 +2596,7 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
         if images:
             req["images"] = images
         try:
+            session.progress_stage("think", "Preparing source changes")
             candidate_plan = patcher(req)
         except AssertionError:
             # Single-plan unit-test mocks raise AssertionError when their queue ends on retry.
@@ -2577,6 +2607,7 @@ def _apply_page_prompt(payload: dict[str, Any], session: LiveEditSession) -> dic
             raise LiveEditError("edit plan must be a JSON object")
         plan = candidate_plan
         try:
+            session.progress_stage("verify", "Checking source changes and styles")
             writes = plan_page_writes(plan, labels, session, line_hints)
             break
         except LiveEditError as exc:
@@ -2789,8 +2820,11 @@ def _ask_glass(payload, session):
             raise LiveEditError("Unknown or resolved thread")
         anchor, history = GlassAnchor(**thread["anchor"]), thread["turns"]
     router = session.glass.model_router(payload)
+    session.progress_stage("think", "Preparing an answer")
     response = router.ask_socratic(question, target=session.glass.target, anchor=anchor,
-        context={"selection": payload, "sources": session.glass.source_context(anchor)}, history=history, images=images)
+        context={"selection": payload, "sources": session.glass.source_context(anchor)}, history=history, images=images,
+        on_progress=session.on_progress)
+    session.progress_stage("publish", "Saving the answer")
     extra = {"citations": response["citations"], "suggested_edit": response["suggested_edit"], "model": router.model}
     thread = (session.glass.store.reply_thread(thread_id, question, response["answer"], **extra) if thread_id
               else session.glass.store.create_thread(anchor, question, response["answer"], **extra))
@@ -2808,27 +2842,36 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
     if not isinstance(payload, dict):
         return None
     try:
-        if payload.get("kind") in PROMPT_KINDS:
-            payload = _route_prompt(payload, session)
-        kind = payload.get("kind")
-        if kind == "request_state":
-            _push_blade(session)
-            return None
-        if kind == "model_controls":
-            return _select_model(payload, session)
-        if kind in LIFECYCLE_KINDS:
-            return _lifecycle(kind, payload, session)
-        if kind == "ask":
-            return _ask_glass(payload, session)
-        if session.passive:
-            raise LiveEditError("Passive mode does not permit edits")
-        if kind == "undo_entry":
-            return _undo_entry(payload, session)
-        if not _is_edit_packet(payload):
-            return None
-        if kind == "page_prompt":
-            return _apply_page_prompt(payload, session)
-        return _apply_edit(payload, session)
+        with ExitStack() as turn:
+            if payload.get("kind") in PROMPT_KINDS | {"ask"} or _is_edit_packet(payload):
+                from glass_session import _TurnProgress
+                progress_session = SimpleNamespace(
+                    router=session.glass.model_router(payload), target=session.glass.target)
+                session.on_progress = turn.enter_context(_TurnProgress(
+                    session.send_progress, progress_session,
+                    _page_prompt_text(payload) or str(payload.get("comment") or ""),
+                    {"selector": payload.get("elementPath")}))
+            if payload.get("kind") in PROMPT_KINDS:
+                payload = _route_prompt(payload, session)
+            kind = payload.get("kind")
+            if kind == "request_state":
+                _push_blade(session)
+                return None
+            if kind == "model_controls":
+                return _select_model(payload, session)
+            if kind in LIFECYCLE_KINDS:
+                return _lifecycle(kind, payload, session)
+            if kind == "ask":
+                return _ask_glass(payload, session)
+            if session.passive:
+                raise LiveEditError("Passive mode does not permit edits")
+            if kind == "undo_entry":
+                return _undo_entry(payload, session)
+            if not _is_edit_packet(payload):
+                return None
+            if kind == "page_prompt":
+                return _apply_page_prompt(payload, session)
+            return _apply_edit(payload, session)
     except Exception as exc:  # noqa: BLE001 - errors must never stop the watch loop
         message = str(exc) or exc.__class__.__name__
         _push_hud(
@@ -2843,6 +2886,8 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
         )
         _emit(session, f"[live_edit] Error: {message}", error=True)
         return {"action": "error", "ok": False, "error": message}
+    finally:
+        session.on_progress = None
 
 
 def apply_live_canvas_batch(

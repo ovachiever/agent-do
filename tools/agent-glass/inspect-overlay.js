@@ -56,6 +56,7 @@
     replyThread: null,
     returnFocus: null,
     pending: null,
+    progress: null,
     controls: {
       model: "neon",
       harness: "auto",
@@ -2930,6 +2931,7 @@
     state.pending = turn;
     clearSelection();
     if (isConnected()) {
+      optimisticProgress();
       setLiveStatus({ state: "applying", message: "Reading the page" });
     }
     renderBlade();
@@ -3008,6 +3010,16 @@
     ".menu .nested { display: flex; flex-direction: column; padding-left: 14px; } .menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid rgba(148, 163, 184, 0.2); }",
     ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
     ".stream > * { flex: none; overflow-wrap: anywhere; } .stream p { margin: 0; white-space: pre-wrap; }",
+    ".progress-card { align-self: stretch; padding: 10px; border: 1px solid #407ac177; border-radius: 10px; background: #102b4ed9; backdrop-filter: blur(18px); color: #dceeff; }",
+    ".progress-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; } .progress-time { font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
+    ".progress-steps { list-style: none; margin: 8px 0; padding: 0; } .progress-steps li { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: #a9c3de; } .progress-steps li[data-state=active] { color: #e3f6ff; }",
+    ".progress-dot { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; line-height: 10px; } .progress-dot.spinning { border: 1px solid #70dfff55; border-top-color: #70dfff; border-radius: 50%; animation: glass-spin 0.9s linear infinite; }",
+    ".progress-thought { color: #b3d4f2; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }",
+    ".boss-battle { position: relative; height: 56px; margin-top: 8px; overflow: hidden; border-radius: 6px; background: #091c36; animation: glass-unfold 0.35s ease-out; } .boss-battle svg { width: 100%; height: 40px; } .boss-name { position: absolute; left: 68px; top: 4px; font-size: 10px; color: #b9ddff; }",
+    ".boss-hp { position: absolute; left: 68px; right: 12px; bottom: 8px; height: 3px; background: #284568; border-radius: 3px; overflow: hidden; } .boss-hp-fill { height: 100%; background: #6edbff; transform-origin: left; transition: transform 0.8s linear; }",
+    ".prism-slash { animation: glass-slash 1.2s ease-in infinite; } .boss-monster { animation: glass-hover 1.8s ease-in-out infinite alternate; }",
+    "@keyframes glass-spin { to { transform: rotate(360deg); } } @keyframes glass-slash { from { transform: translateX(0); opacity: 0; } 20% { opacity: 1; } to { transform: translateX(150px); opacity: 0; } } @keyframes glass-hover { to { transform: translateY(3px); } } @keyframes glass-unfold { from { height: 0; opacity: 0; } to { height: 56px; opacity: 1; } }",
+    "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning, .prism-slash, .boss-monster, .boss-battle { animation: none; } .boss-hp-fill { transition: none; } }",
     ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
     ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }",
     ".receipt { background: rgba(74, 222, 128, 0.12); } .receipt .summary { color: #86efac; }",
@@ -3614,6 +3626,7 @@
   }
 
   function control(kind, fields) {
+    if (kind === "apply_thread" && isConnected()) optimisticProgress();
     if (isConnected()) {
       setLiveStatus({ state: "applying", message: "Updating" });
     }
@@ -3624,6 +3637,7 @@
     if (next && Array.isArray(next.chat_items)) {
       state.blade = next;
       adoptControls(next.model_controls);
+      if (Object.prototype.hasOwnProperty.call(next, "progress")) setProgress(next.progress);
       if (
         !next.chat_items.some(function (item) {
           return item.thread_id === state.replyThread;
@@ -3715,6 +3729,108 @@
     );
   }
 
+  let progressTimer = null;
+  let progressReceived = 0;
+  let progressCard = null;
+
+  function optimisticProgress() {
+    if (state.progress) return;
+    setProgress({ active: true, elapsed_ms: 0, boss_mode: false, boss_hp: 1,
+      boss_name: "Layout Golem", thought: "Locating the selected target",
+      steps: [
+        { id: "locate", label: "Locking target and layout", state: "active" },
+        { id: "think", label: "Preparing response", state: "pending" },
+        { id: "verify", label: "Verifying changes", state: "pending" },
+        { id: "publish", label: "Saving checkpoint", state: "pending" },
+      ] });
+  }
+
+  function setProgress(snapshot) {
+    const wasActive = Boolean(state.progress);
+    state.progress = snapshot && snapshot.active === true ? snapshot : null;
+    progressReceived = performance.now();
+    if (!state.progress) {
+      clearInterval(progressTimer);
+      progressTimer = null;
+      if (progressCard) progressCard.remove();
+      progressCard = null;
+    } else if (!progressTimer) {
+      progressTimer = setInterval(function () {
+        if (!hostEl || !hostEl.isConnected) {
+          setProgress(null);
+          return;
+        }
+        renderProgress();
+      }, 250);
+    }
+    if (wasActive !== Boolean(state.progress)) renderBlade();
+    else renderProgress();
+    return state.progress;
+  }
+
+  function bossBanner() {
+    const banner = h("div", { class: "boss-battle", role: "img" });
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 264 40");
+    svg.setAttribute("aria-hidden", "true");
+    [
+      ["M24 5L42 17 24 30 6 17Z M24 12L36 20 24 33 12 20Z", "prism-hero", "#77dcff"],
+      ["M48 20L63 15 59 20 63 25Z", "prism-slash", "#b4f4ff"],
+      ["M222 11L217 4 231 10 242 6 240 16 251 21 242 32 223 33 214 24Z", "boss-monster", "#528ac7"],
+      ["M224 20L229 21 M235 20L239 18", "boss-eyes", "none"],
+    ].forEach(function (part) {
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", part[0]);
+      path.setAttribute("class", part[1]);
+      path.setAttribute("fill", part[2]);
+      path.setAttribute("stroke", "#a1e9ff");
+      svg.appendChild(path);
+    });
+    banner.append(svg, h("span", { class: "boss-name" }),
+      h("div", { class: "boss-hp" }, h("div", { class: "boss-hp-fill" })));
+    return banner;
+  }
+
+  function renderProgress() {
+    const p = state.progress;
+    if (!p || !els) return;
+    const elapsed = Math.max(0, Number(p.elapsed_ms) || 0) + performance.now() - progressReceived;
+    if (!progressCard) {
+      progressCard = h("div", { class: "progress-card", role: "status", "aria-live": "polite" },
+        h("div", { class: "progress-head" }, h("span", { class: "progress-stage" }),
+          h("span", { class: "progress-time", "aria-live": "off" })),
+        h("ul", { class: "progress-steps" }), h("p", { class: "progress-thought" }));
+    }
+    if (state.tab === "chat" && progressCard.parentNode !== els.stream) els.stream.appendChild(progressCard);
+    const steps = Array.isArray(p.steps) ? p.steps : [];
+    const active = steps.find(function (step) { return step.state === "active"; });
+    progressCard.querySelector(".progress-stage").textContent = active ? active.label : "Working";
+    progressCard.querySelector(".progress-time").textContent = (elapsed / 1000).toFixed(1) + "s";
+    progressCard.querySelector(".progress-thought").textContent = String(p.thought || "").replace(/\s+/g, " ").slice(0, 240);
+    const list = progressCard.querySelector(".progress-steps");
+    const signature = JSON.stringify(steps);
+    if (list.dataset.steps !== signature) {
+      list.textContent = "";
+      steps.forEach(function (step) {
+        list.appendChild(h("li", { "data-state": step.state },
+          h("span", { class: "progress-dot" + (step.state === "active" ? " spinning" : ""),
+            text: step.state === "done" ? "✓" : step.state === "active" ? "" : "○", "aria-hidden": "true" }),
+          h("span", { text: step.label })));
+      });
+      list.dataset.steps = signature;
+    }
+    let boss = progressCard.querySelector(".boss-battle");
+    if (p.boss_mode === true || elapsed >= 11000) {
+      if (!boss) { boss = bossBanner(); progressCard.appendChild(boss); }
+      const name = p.boss_name || "Layout Golem";
+      boss.setAttribute("aria-label", "Prism Hero vs. " + name + ". Working on your request.");
+      boss.querySelector(".boss-name").textContent = name;
+      const hp = Math.max(0, Math.min(1, Number.isFinite(p.boss_hp) ? p.boss_hp : 1));
+      boss.querySelector(".boss-hp-fill").style.transform = "scaleX(" + hp + ")";
+    } else if (boss) { boss.remove(); }
+  }
+
   function renderChat() {
     const items = state.blade.chat_items;
     items.forEach(function (item, index) {
@@ -3733,13 +3849,15 @@
     const pending = state.pending;
     if (pending) {
       els.stream.appendChild(h("p", { class: "card", text: pending.prompt }));
-      els.stream.appendChild(
-        h("p", {
-          class: pending.error ? "error" : "muted",
-          text: pending.error || (pending.status === "sent" && !isConnected() ? "Sent" : "Working\u2026"),
-        }),
-      );
-    } else if (items.length === 0) {
+      if (pending.error || !state.progress) {
+        els.stream.appendChild(
+          h("p", {
+            class: pending.error ? "error" : "muted",
+            text: pending.error || (pending.status === "sent" && !isConnected() ? "Sent" : "Working\u2026"),
+          }),
+        );
+      }
+    } else if (items.length === 0 && !state.progress) {
       const guide = h("div", { class: "guide" });
       QUICK_START.forEach(function (row) {
         guide.appendChild(
@@ -3842,6 +3960,7 @@
     stream.textContent = "";
     if (chat) {
       renderChat();
+      renderProgress();
     } else {
       renderHistory();
     }
@@ -4099,6 +4218,7 @@
     if (typeof opts.canUndo === "boolean") {
       state.live.canUndo = opts.canUndo;
     }
+    if (state.live.state !== "applying") setProgress(null);
     settlePending(opts.turnId);
     renderBlade();
     return getLiveSnapshot();
@@ -4184,6 +4304,8 @@
       pill: els ? els.pill.textContent : "",
       controls: { ...state.controls },
       pending: state.pending ? { ...state.pending } : null,
+      progress: state.progress ? { ...state.progress } : null,
+      bossVisible: Boolean(progressCard && progressCard.isConnected && progressCard.querySelector(".boss-battle")),
       status: els ? els.status.textContent : "",
       stream: els
         ? Array.from(els.stream.children).map(function (el) {
@@ -4618,6 +4740,7 @@
     },
     getBladeState,
     setBladeState,
+    setProgress,
     setCollapsed,
     focusComposer,
     submitPrompt,
