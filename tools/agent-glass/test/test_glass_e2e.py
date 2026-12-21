@@ -825,11 +825,15 @@ class Wave3Integration(unittest.TestCase):
     def test_41_page_context_preserves_text_geometry_and_scopes_sources(self):
         context = self.context()
         self.assertEqual(
-            [p["text"] for p in context["pages"]], [p.text for p in self.pages]
+            [p["page"] for p in context["pages"] if "text" in p], [19, 20, 21]
         )
-        self.assertEqual(
-            [p["page"] for p in context["pages"] if "lines" in p], [19, 20, 21]
-        )
+        for row, source in zip(context["pages"], self.pages):
+            self.assertNotIn("lines", row)
+            self.assertNotIn("replacements", row)
+            if "text" in row:
+                self.assertEqual(row["text"], source.text)
+            else:
+                self.assertEqual(row["preview"], source.text[:240])
         self.assertEqual(
             set(context["sources"]), {str(self.sources[19]), str(self.css)}
         )
@@ -840,17 +844,17 @@ class Wave3Integration(unittest.TestCase):
         )
         self.assertLess(after, before / 5)
         print(
-            f"\n41-page synthetic context JSON: {before} -> {after} bytes ({before / after:.2f}x); full text retained"
+            f"\n41-page synthetic context JSON: {before} -> {after} bytes ({before / after:.2f}x); focused semantic text"
         )
 
     def test_whole_document_and_question_sources(self):
         self.assertEqual(len(self.context(None)["sources"]), 42)
         self.assertEqual(len(self.context(editing=False)["sources"]), 42)
         self.assertEqual(
-            [p["page"] for p in self.context("p1")["pages"] if "lines" in p], [1, 2]
+            [p["page"] for p in self.context("p1")["pages"] if "text" in p], [1, 2]
         )
         self.assertEqual(
-            [p["page"] for p in self.context("p41")["pages"] if "lines" in p], [40, 41]
+            [p["page"] for p in self.context("p41")["pages"] if "text" in p], [40, 41]
         )
 
     def test_raw_markdown_ocr_fitting_uses_visual_surgery_only_with_explicit_region(
@@ -910,7 +914,12 @@ class Wave3Integration(unittest.TestCase):
         self.assertEqual(
             (router.harness, router.model, router.effort), ("agy", "carbon", "low")
         )
-        self.assertIn(self.root, router.context_dirs)
+        self.assertEqual(router.context_dirs, ())
+        from glass_core import GlassModelRouter
+
+        self.assertEqual(
+            GlassModelRouter(context_dirs=[self.root]).context_dirs, (self.root,)
+        )
         with self.assertRaises(GlassError):
             self.session.model_router({"harness": "claude", "model": "astra"})
 
@@ -960,7 +969,10 @@ class Wave3Integration(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         for call in run.call_args_list:
             self.assertEqual(call.args[:3], ("codex", "sol", "low"))
-            self.assertIn(self.root, call.kwargs["context_dirs"])
+        # The Wave 2 Web patcher still explicitly grants cwd; the shared
+        # GlassSession question router no longer adds directories implicitly.
+        self.assertEqual(run.call_args_list[0].kwargs["context_dirs"], (self.root,))
+        self.assertEqual(run.call_args_list[1].kwargs["context_dirs"], ())
         self.assertEqual(run.call_args.args[5], [b"\x89PNG\r\n\x1a\n"])
 
     def test_relative_pdf_source_plan_from_unrelated_cwd(self):
@@ -1000,6 +1012,7 @@ class Wave3Integration(unittest.TestCase):
                 with (
                     patch.object(self.session, "context", return_value=(context, [])),
                     patch.object(self.session, "_plan", return_value=plan),
+                    patch.object(pdf, "index_pdf_document", return_value=self.index),
                     patch.object(
                         pdf,
                         "discover_pdf_sources",
@@ -1072,6 +1085,8 @@ class Wave3Integration(unittest.TestCase):
                     return_value=Path("/fixture/pdf_glass"),
                 ),
                 patch("glass_session.subprocess.Popen") as launch,
+                patch.object(pdf, "index_pdf_document", return_value=self.index),
+                patch.object(pdf, "discover_pdf_sources", return_value=self.backing),
                 patch.object(
                     self.session, "interact", return_value={"intent": "apply"}
                 ),
@@ -1132,6 +1147,8 @@ class Wave3Integration(unittest.TestCase):
                 pdf, "ensure_pdf_glass_binary", return_value=Path("/fixture/pdf_glass")
             ),
             patch("glass_session.subprocess.Popen") as launch,
+            patch.object(pdf, "index_pdf_document", return_value=self.index),
+            patch.object(pdf, "discover_pdf_sources", return_value=self.backing),
             patch.object(self.session, "ask") as ask,
         ):
             launch.return_value.__enter__.return_value = process

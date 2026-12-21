@@ -7,6 +7,8 @@ from dataclasses import asdict
 import json
 import hashlib
 import copy
+import os
+import threading
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -27,7 +29,7 @@ from glass_core import (
     parse_anchor_spec,
     extract_citations,
 )
-from glass_harness import DEFAULT_MODEL
+from glass_harness import DEFAULT_MODEL, WarmHarnessPool
 import glass_excel as excel
 import glass_pdf as pdf
 
@@ -306,6 +308,12 @@ class GlassSession:
             cell_applier=apply_cells,
             rebuild_callback=self._rebuild_pdf if target.kind == "pdf" else None,
         )
+        self._cache_lock = threading.RLock()
+        self._pdf_cache = None
+        self._workbook_cache = None
+        self._prewarm_thread = None
+        self._closed = False
+        self._warm_pool = WarmHarnessPool()
         self.router = router or self.model_router()
 
     def option(self, name, default=None):
@@ -313,11 +321,6 @@ class GlassSession:
 
     def model_router(self, event=None):
         event = event or {}
-        roots = [self.path.resolve().parent] if self.path else [self.project_root()]
-        source = self.option("source")
-        if source:
-            source = Path(source).resolve()
-            roots.append(source if source.is_dir() else source.parent)
         return GlassModelRouter(
             event.get("model")
             or event.get("model_choice")
@@ -325,8 +328,136 @@ class GlassSession:
             or self.option("model", DEFAULT_MODEL),
             harness=event.get("harness", self.option("harness", "auto")),
             effort=event.get("effort", self.option("effort")),
-            context_dirs=list(dict.fromkeys(roots)),
+            warm_pool=self._warm_pool,
         )
+
+    @staticmethod
+    def _stat_signature(path):
+        path = Path(path).expanduser().resolve()
+        try:
+            stat = path.stat()
+            return str(path), stat.st_mtime_ns, stat.st_size
+        except FileNotFoundError:
+            return str(path), None, None
+
+    def _pdf_signature(self, sources=None):
+        # Include both manifest candidates, including absence, so adding a binding
+        # invalidates an already-open orphan document's discovery result.
+        paths = [
+            self.path,
+            self.path.with_suffix(".glass-sources.json"),
+            self.path.parent / ".glass-sources.json",
+        ]
+        source = self.option("source")
+        if source:
+            paths.append(Path(source))
+        if sources is not None:
+            paths.extend(sources.paths + sources.stylesheets)
+            if sources.manifest:
+                paths.append(sources.manifest)
+        return (
+            str(source) if source is not None else None,
+            os.environ.get("AGENT_OBSIDIAN_VAULT_PATH", ""),
+            tuple(self._stat_signature(p) for p in dict.fromkeys(paths)),
+        )
+
+    def _pdf_state(self):
+        with self._cache_lock:
+            if self._pdf_cache is not None:
+                signature, index, sources = self._pdf_cache
+                if signature == self._pdf_signature(sources):
+                    return index, sources
+            before = self._pdf_signature()
+            index = pdf.index_pdf_document(self.path)
+            sources = pdf.discover_pdf_sources(
+                self.path, self.option("source"), index=index
+            )
+            if before != self._pdf_signature():
+                raise GlassConflictError(
+                    "Target or source binding changed during indexing"
+                )
+            self._pdf_cache = (self._pdf_signature(sources), index, sources)
+            return index, sources
+
+    def _workbook_model(self):
+        with self._cache_lock:
+            signature = self._stat_signature(self.path)
+            if (
+                self._workbook_cache is not None
+                and self._workbook_cache[0] == signature
+            ):
+                return self._workbook_cache[1]
+            model = excel.load_workbook_model(self.path)
+            if signature != self._stat_signature(self.path):
+                raise GlassConflictError("Workbook changed during indexing")
+            self._workbook_cache = (signature, model)
+            return model
+
+    def _invalidate_cache(self):
+        with self._cache_lock:
+            self._pdf_cache = self._workbook_cache = None
+
+    def prewarm_async(self):
+        with self._cache_lock:
+            if self._closed or self._prewarm_thread is not None:
+                return self._prewarm_thread
+            self.router.prewarm_async()
+
+            def warm_target():
+                try:
+                    if self.target.kind == "pdf":
+                        self._pdf_state()
+                    elif self.target.kind == "excel":
+                        self._workbook_model()
+                except Exception:
+                    pass  # Foreground indexing retains its normal error path.
+
+            self._prewarm_thread = threading.Thread(target=warm_target, daemon=True)
+            self._prewarm_thread.start()
+            return self._prewarm_thread
+
+    def close(self):
+        self._closed = True
+        self._warm_pool.close()
+        self.router.close()
+        if self._prewarm_thread is not None:
+            self._prewarm_thread.join()
+        self._invalidate_cache()
+
+    def _needs_visual_evidence(self, anchor, prompt, *, editing):
+        kind, loc = self.target.kind, anchor.locator
+        if kind == "excel":
+            return not editing and bool(
+                re.search(
+                    r"\b(?:visual|screenshot|look|colou?r|layout|style|border|alignment)\b",
+                    prompt,
+                    re.I,
+                )
+            )
+        visual = bool(
+            re.search(
+                r"\b(?:fit|single[ -]line|one line|wrap|overflow|clip|overlap|colou?r|contrast|font|size|align|alignment|chart|diagram|image|figure|background|style|styling|layout|spacing|margin|callout|highlight|look|visual|screenshot|typography|animation)\b",
+                prompt,
+                re.I,
+            )
+        )
+        if kind == "pdf":
+            if loc.get("rect_pt") and not loc.get("quote"):
+                return True
+            index, _ = self._pdf_state()
+            pages = [index.page(int(loc["page"]))] if "page" in loc else index.pages
+            return visual or any(
+                not row.lines or any(line.get("ocr") for line in row.lines)
+                for row in pages
+            )
+        if kind in {"web", "native_app"}:
+            region = any(
+                loc.get(key)
+                for key in ("rect", "rect_pt", "bounds", "region", "marquee")
+            )
+            selected_text = any(loc.get(key) for key in ("quote", "selector", "path"))
+            return visual or (editing and (region or not selected_text))
+        return False
 
     def history(self):
         data = self.journal.read()
@@ -430,7 +561,10 @@ class GlassSession:
     def revert_to(self, target_id):
         if self.option("passive", False):
             raise GlassError("Passive mode does not permit edits")
-        return {**self.journal.revert_to(target_id), **self.history()}
+        try:
+            return {**self.journal.revert_to(target_id), **self.history()}
+        finally:
+            self._invalidate_cache()
 
     def export_copy(self, dest_path, *, source_id="current"):
         if self.target.kind not in {"pdf", "excel", "doc"} or self.path is None:
@@ -474,6 +608,7 @@ class GlassSession:
             reverted = self.journal.revert_all()
         finally:
             self.journal.rebuild_callback = rebuild
+            self._invalidate_cache()
         cleared_threads = self.store.clear_threads() if clear_threads else 0
         cleared_transactions = self.journal.lock_baseline() if lock_baseline else 0
         return {
@@ -500,7 +635,7 @@ class GlassSession:
         if self.target.kind == "pdf":
             locator.setdefault("page", self.option("page", 1))
         if self.target.kind == "excel":
-            model = excel.load_workbook_model(self.path)
+            model = self._workbook_model()
             locator.setdefault("sheet", self.option("sheet") or model.sheet_names[0])
             locator.setdefault("range", "A1")
         return GlassAnchor(
@@ -523,7 +658,7 @@ class GlassSession:
         kind, loc = self.target.kind, anchor.locator
         pictures = []
         if kind == "pdf":
-            index = pdf.index_pdf_document(self.path)
+            index, sources = self._pdf_state()
             page = int(loc.get("page", 1))
             index.page(page)
             context = {
@@ -531,27 +666,33 @@ class GlassSession:
                 "pages": [],
                 "artifact_sha256": index.sha256,
             }
-            sources = pdf.discover_pdf_sources(
-                self.path, self.option("source"), index=index
-            )
             context["page_source_map"] = {
                 str(n): str(p) for n, p in sources.page_sources.items()
             }
+            full_pages = {page - 1, page, page + 1} if "page" in loc else set()
+            if not editing or "page" not in loc:
+                full_pages.update(
+                    row.page
+                    for row in index.retrieve(
+                        question, page=page if "page" in loc else None, limit=4
+                    )
+                )
             for row in index.pages:
                 entry = {
                     "page": row.page,
                     "headings": row.headings,
                     "word_count": row.word_count,
                     "stub": row.stub,
-                    "text": row.text,
                     "source_path": (
                         str(sources.page_sources[row.page])
                         if row.page in sources.page_sources
                         else None
                     ),
                 }
-                if abs(row.page - page) <= 1:
-                    entry.update(asdict(row))
+                if row.page in full_pages:
+                    entry["text"] = row.text
+                else:
+                    entry["preview"] = row.text[:240]
                 context["pages"].append(entry)
             paths = sources.paths
             if editing and "page" in loc:
@@ -599,14 +740,6 @@ class GlassSession:
             )
             if visual_surgery:
                 context["edit_route"] = "visual_region_surgery"
-            self.router.context_dirs = tuple(
-                dict.fromkeys(
-                    [
-                        *getattr(self.router, "context_dirs", ()),
-                        *(p.parent for p in sources.paths + sources.stylesheets),
-                    ]
-                )
-            )
             context["orphan_pages"] = sorted(
                 set(range(1, index.page_count + 1)) - set(sources.page_sources)
             )
@@ -624,7 +757,7 @@ class GlassSession:
                 )
                 pictures.append(Path(visual["image_path"]).read_bytes())
         elif kind == "excel":
-            model = excel.load_workbook_model(self.path)
+            model = self._workbook_model()
             context = excel.inspect_range(model, loc["sheet"], loc["range"])
             graph = excel.FormulaGraph(model)
             context["workbook"] = {
@@ -773,7 +906,11 @@ class GlassSession:
             if thread is None:
                 raise GlassError("Unknown or resolved thread")
             anchor, history = GlassAnchor(**thread["anchor"]), thread["turns"]
-        context, pictures = self.context(anchor, question, images=True)
+        context, pictures = self.context(
+            anchor,
+            question,
+            images=self._needs_visual_evidence(anchor, question, editing=False),
+        )
         response = self.router.ask_socratic(
             question,
             target=self.target,
@@ -828,7 +965,12 @@ class GlassSession:
             )
         if not instruction.strip():
             raise GlassError("An edit instruction or --from-thread is required")
-        context, pictures = self.context(anchor, instruction, images=True, editing=True)
+        context, pictures = self.context(
+            anchor,
+            instruction,
+            editing=True,
+            images=self._needs_visual_evidence(anchor, instruction, editing=True),
+        )
         kind = self.target.kind
         schema_key = (
             "excel"
@@ -876,9 +1018,7 @@ class GlassSession:
         elif kind == "pdf":
             # Domain adapter prepares and verifies candidates; the journal publishes them.
             if context["sources"]:
-                self.rebuild_sources = pdf.discover_pdf_sources(
-                    self.path, self.option("source")
-                )
+                _, self.rebuild_sources = self._pdf_state()
 
                 def _rewrite_source_prose(
                     candidate_text: str, lint_report: dict
@@ -937,6 +1077,7 @@ class GlassSession:
                 )
             finally:
                 self.journal.rebuild_callback = rebuild
+                self._invalidate_cache()
         else:
             from glass_web_app import (
                 LiveEditSession,
@@ -1022,15 +1163,18 @@ class GlassSession:
                 raise GlassError("Edit did not change any cells")
             if self.path.read_bytes() != before:
                 raise GlassConflictError("Workbook changed during planning")
-            return self.journal.apply(
-                summary,
-                label,
-                [unit],
-                verifications=result["integrity"],
-                verifier=lambda paths: excel.verify_workbook_integrity(
-                    next(iter(paths.values()))
-                ),
-            )
+            try:
+                return self.journal.apply(
+                    summary,
+                    label,
+                    [unit],
+                    verifications=result["integrity"],
+                    verifier=lambda paths: excel.verify_workbook_integrity(
+                        next(iter(paths.values()))
+                    ),
+                )
+            finally:
+                self._invalidate_cache()
 
     def _rebuild_pdf(self, prepared, output):
         if getattr(self, "rebuild_sources", None) is None:
@@ -1076,237 +1220,244 @@ class GlassSession:
                 {},
                 [Path(p) for p in evidence.get("stylesheets", [])],
             )
-        return {"transaction": self.journal.undo(tx_id)}
+        try:
+            return {"transaction": self.journal.undo(tx_id)}
+        finally:
+            self._invalidate_cache()
 
 
 def open_document(session, args):
-    if session.target.kind not in {"pdf", "excel"}:
-        raise GlassError("Open expects a Web, native, PDF or workbook target")
-    if getattr(args, "reset", False):
-        if args.passive:
-            raise GlassError("--reset cannot be combined with --passive")
-        session.revert_all(clear_threads=True, lock_baseline=True)
-    elif getattr(args, "fresh", False):
-        session.clear_threads()
-    if session.target.kind == "excel":
-        server = excel.ExcelGlassServer(session.path, glass_session=session).start()
-        try:
-            print(
-                json.dumps(
-                    {
-                        "success": True,
-                        "url": server.url
-                        + (
-                            "/?" + urlencode({"sheet": args.sheet})
-                            if args.sheet
-                            else ""
-                        ),
-                    }
-                ),
-                flush=True,
-            )
-            # Serving does not launch a browser or spreadsheet application.
-            server.worker.join()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            server.close()
-        return 0
-    command = [
-        str(pdf.ensure_pdf_glass_binary()),
-        "--ui",
-        str(session.path),
-        "--page",
-        str(args.page),
-        "--harness",
-        session.router.harness,
-        "--model",
-        session.router.model,
-        "--effort",
-        session.router.effort,
-    ]
-    with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
-    ) as process:
-        protocol_version = 1
+    try:
+        session.prewarm_async()
+        if session.target.kind not in {"pdf", "excel"}:
+            raise GlassError("Open expects a Web, native, PDF or workbook target")
+        if getattr(args, "reset", False):
+            if args.passive:
+                raise GlassError("--reset cannot be combined with --passive")
+            session.revert_all(clear_threads=True, lock_baseline=True)
+        elif getattr(args, "fresh", False):
+            session.clear_threads()
+        if session.target.kind == "excel":
+            server = excel.ExcelGlassServer(session.path, glass_session=session).start()
+            try:
+                print(
+                    json.dumps(
+                        {
+                            "success": True,
+                            "url": server.url
+                            + (
+                                "/?" + urlencode({"sheet": args.sheet})
+                                if args.sheet
+                                else ""
+                            ),
+                        }
+                    ),
+                    flush=True,
+                )
+                # Serving does not launch a browser or spreadsheet application.
+                server.worker.join()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                server.close()
+            return 0
+        command = [
+            str(pdf.ensure_pdf_glass_binary()),
+            "--ui",
+            str(session.path),
+            "--page",
+            str(args.page),
+            "--harness",
+            session.router.harness,
+            "--model",
+            session.router.model,
+            "--effort",
+            session.router.effort,
+        ]
+        with subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
+        ) as process:
+            protocol_version = 1
 
-        def send(value):
-            process.stdin.write(json.dumps(value) + "\n")
-            process.stdin.flush()
+            def send(value):
+                process.stdin.write(json.dumps(value) + "\n")
+                process.stdin.flush()
 
-        def refresh():
-            if protocol_version >= 2:
-                send({"type": "blade_state", **session.blade_state()})
-                return
-            threads = []
-            for t in session.store.list_threads(status="open"):
-                threads.append(
+            def refresh():
+                if protocol_version >= 2:
+                    send({"type": "blade_state", **session.blade_state()})
+                    return
+                threads = []
+                for t in session.store.list_threads(status="open"):
+                    threads.append(
+                        {
+                            "id": t["thread_id"],
+                            **t["anchor"]["locator"],
+                            "question": t["turns"][-1].get("question", ""),
+                            "text": t["turns"][-1]["answer"],
+                            "references": [
+                                c["locator"]
+                                for c in extract_citations(
+                                    t["turns"][-1]["answer"]
+                                    + " "
+                                    + " ".join(t["turns"][-1]["citations"])
+                                )
+                                if c["kind"] == "pdf_region"
+                            ],
+                        }
+                    )
+                send({"type": "threads", "items": threads})
+                send(
                     {
-                        "id": t["thread_id"],
-                        **t["anchor"]["locator"],
-                        "question": t["turns"][-1].get("question", ""),
-                        "text": t["turns"][-1]["answer"],
-                        "references": [
-                            c["locator"]
-                            for c in extract_citations(
-                                t["turns"][-1]["answer"]
-                                + " "
-                                + " ".join(t["turns"][-1]["citations"])
-                            )
-                            if c["kind"] == "pdf_region"
+                        "type": "changes",
+                        "items": [
+                            {"id": t["tx_id"], "summary": t["summary"]}
+                            for t in session.journal.list_transactions()
+                            if t["status"] == "active"
                         ],
                     }
                 )
-            send({"type": "threads", "items": threads})
-            send(
-                {
-                    "type": "changes",
-                    "items": [
-                        {"id": t["tx_id"], "summary": t["summary"]}
-                        for t in session.journal.list_transactions()
-                        if t["status"] == "active"
-                    ],
-                }
-            )
 
-        try:
-            for line in process.stdout:
-                event = json.loads(line)
-                kind = event.get("type")
-                if kind == "closed":
-                    break
-                if kind == "ready":
-                    protocol_version = int(event.get("protocol", 1))
-                    refresh()
-                    continue
-                if kind not in {
-                    "ask_selection",
-                    "doc_prompt",
-                    "edit_selection",
-                    "promote_thread",
-                    "undo_entry",
-                    "dismiss_thread",
-                    "clear_threads",
-                    "revert_all",
-                    "start_over",
-                    "lock_baseline",
-                    "interact",
-                    "new_chat",
-                    "save_checkpoint",
-                    "revert_to",
-                    "export_copy",
-                }:
-                    continue
-                try:
-                    if kind in {
+            try:
+                for line in process.stdout:
+                    event = json.loads(line)
+                    kind = event.get("type")
+                    if kind == "closed":
+                        break
+                    if kind == "ready":
+                        protocol_version = int(event.get("protocol", 1))
+                        refresh()
+                        continue
+                    if kind not in {
+                        "ask_selection",
+                        "doc_prompt",
+                        "edit_selection",
+                        "promote_thread",
+                        "undo_entry",
                         "dismiss_thread",
                         "clear_threads",
-                        "lock_baseline",
                         "revert_all",
                         "start_over",
+                        "lock_baseline",
+                        "interact",
                         "new_chat",
                         "save_checkpoint",
                         "revert_to",
                         "export_copy",
                     }:
-                        if args.passive and kind in {
+                        continue
+                    try:
+                        if kind in {
+                            "dismiss_thread",
+                            "clear_threads",
                             "lock_baseline",
                             "revert_all",
                             "start_over",
+                            "new_chat",
+                            "save_checkpoint",
                             "revert_to",
+                            "export_copy",
                         }:
-                            raise GlassError("Passive mode does not permit edits")
-                        if kind == "new_chat":
-                            session.new_chat()
-                        elif kind == "save_checkpoint":
-                            session.save_checkpoint(event.get("label"))
-                        elif kind == "export_copy":
-                            session.export_copy(
-                                event["path"],
-                                source_id=event.get("source_id", "current"),
-                            )
-                        elif kind == "revert_to":
-                            session.revert_to(event["target_id"])
-                            send(
-                                {
-                                    "type": "reload_pdf",
-                                    "path": str(session.path),
-                                    "preserve_scroll": True,
-                                }
-                            )
-                        elif kind == "dismiss_thread":
-                            session.dismiss_thread(event.get("thread_id", ""))
-                        elif kind == "clear_threads":
-                            session.clear_threads()
-                        elif kind == "lock_baseline":
-                            session.lock_baseline()
-                        else:
-                            session.revert_all(
-                                clear_threads=kind == "start_over",
-                                lock_baseline=kind == "start_over",
-                            )
-                            send(
-                                {
-                                    "type": "reload_pdf",
-                                    "path": str(session.path),
-                                    "preserve_scroll": True,
-                                }
-                            )
-                        refresh()
-                        send({"type": "status", "text": "Ready"})
-                        continue
-                    anchor = session.anchor(f"p{event.get('page', args.page)}")
-                    anchor.locator.update(
-                        {k: event[k] for k in ("rect_pt", "quote") if k in event}
-                    )
-                    if kind in {"doc_prompt", "interact"} and "page" not in event:
-                        anchor.locator.pop("page", None)
-                    session.router = session.model_router(event)
-                    if kind == "interact":
-                        result = session.interact(
-                            event.get("prompt", ""),
-                            anchor=anchor,
-                            thread_id=event.get("thread_id"),
-                            passive=args.passive,
+                            if args.passive and kind in {
+                                "lock_baseline",
+                                "revert_all",
+                                "start_over",
+                                "revert_to",
+                            }:
+                                raise GlassError("Passive mode does not permit edits")
+                            if kind == "new_chat":
+                                session.new_chat()
+                            elif kind == "save_checkpoint":
+                                session.save_checkpoint(event.get("label"))
+                            elif kind == "export_copy":
+                                session.export_copy(
+                                    event["path"],
+                                    source_id=event.get("source_id", "current"),
+                                )
+                            elif kind == "revert_to":
+                                session.revert_to(event["target_id"])
+                                send(
+                                    {
+                                        "type": "reload_pdf",
+                                        "path": str(session.path),
+                                        "preserve_scroll": True,
+                                    }
+                                )
+                            elif kind == "dismiss_thread":
+                                session.dismiss_thread(event.get("thread_id", ""))
+                            elif kind == "clear_threads":
+                                session.clear_threads()
+                            elif kind == "lock_baseline":
+                                session.lock_baseline()
+                            else:
+                                session.revert_all(
+                                    clear_threads=kind == "start_over",
+                                    lock_baseline=kind == "start_over",
+                                )
+                                send(
+                                    {
+                                        "type": "reload_pdf",
+                                        "path": str(session.path),
+                                        "preserve_scroll": True,
+                                    }
+                                )
+                            refresh()
+                            send({"type": "status", "text": "Ready"})
+                            continue
+                        anchor = session.anchor(f"p{event.get('page', args.page)}")
+                        anchor.locator.update(
+                            {k: event[k] for k in ("rect_pt", "quote") if k in event}
                         )
-                        if result["intent"] == "apply":
-                            send(
-                                {
-                                    "type": "reload_pdf",
-                                    "path": str(session.path),
-                                    "preserve_scroll": True,
-                                }
-                            )
-                    elif kind in {"ask_selection", "doc_prompt"}:
-                        session.ask(
-                            event.get("prompt", ""),
-                            anchor=anchor,
-                            thread_id=event.get("thread_id"),
-                        )
-                    elif not args.passive:
-                        if kind == "undo_entry":
-                            session.undo(event.get("entry_id"))
-                        else:
-                            session.apply(
+                        if kind in {"doc_prompt", "interact"} and "page" not in event:
+                            anchor.locator.pop("page", None)
+                        session.router = session.model_router(event)
+                        if kind == "interact":
+                            result = session.interact(
                                 event.get("prompt", ""),
                                 anchor=anchor,
-                                from_thread=event.get("thread_id"),
+                                thread_id=event.get("thread_id"),
+                                passive=args.passive,
                             )
-                        send(
-                            {
-                                "type": "reload_pdf",
-                                "path": str(session.path),
-                                "preserve_scroll": True,
-                            }
-                        )
-                    else:
-                        raise GlassError("Passive mode does not permit edits")
-                    refresh()
-                    send({"type": "status", "text": "Ready"})
-                except Exception as exc:
-                    send({"type": "status", "text": str(exc)})
-        finally:
-            if process.poll() is None:
-                process.terminate()
-            process.wait(timeout=10)
-    return 0
+                            if result["intent"] == "apply":
+                                send(
+                                    {
+                                        "type": "reload_pdf",
+                                        "path": str(session.path),
+                                        "preserve_scroll": True,
+                                    }
+                                )
+                        elif kind in {"ask_selection", "doc_prompt"}:
+                            session.ask(
+                                event.get("prompt", ""),
+                                anchor=anchor,
+                                thread_id=event.get("thread_id"),
+                            )
+                        elif not args.passive:
+                            if kind == "undo_entry":
+                                session.undo(event.get("entry_id"))
+                            else:
+                                session.apply(
+                                    event.get("prompt", ""),
+                                    anchor=anchor,
+                                    from_thread=event.get("thread_id"),
+                                )
+                            send(
+                                {
+                                    "type": "reload_pdf",
+                                    "path": str(session.path),
+                                    "preserve_scroll": True,
+                                }
+                            )
+                        else:
+                            raise GlassError("Passive mode does not permit edits")
+                        refresh()
+                        send({"type": "status", "text": "Ready"})
+                    except Exception as exc:
+                        send({"type": "status", "text": str(exc)})
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                process.wait(timeout=10)
+        return 0
+    finally:
+        session.close()

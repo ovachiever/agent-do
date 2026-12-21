@@ -5,6 +5,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+from dataclasses import replace
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -430,6 +434,263 @@ class TransportTests(unittest.TestCase):
                 runner=runner,
             )
         runner.assert_not_called()
+
+
+# Exercise actual OS pipes and child reaping without launching a model or app.
+STREAM_CHILD = r"""import json, sys, time
+from pathlib import Path
+for line in sys.stdin:
+    event = json.loads(line)
+    assert event["event"] == "user" and event["message"]["role"] == "user"
+    prompt = event["message"]["content"]
+    if "TEST:timeout" in prompt:
+        time.sleep(30)
+    if "TEST:eof" in prompt:
+        sys.exit(0)
+    if "TEST:partial-eof" in prompt:
+        print(json.dumps({"event":"assistant","message":"partial"}), flush=True)
+        sys.exit(0)
+    if "TEST:auth" in prompt:
+        result = {"status":"ERROR", "error":"Not logged in. Please sign in"}
+    elif "TEST:stderr-auth" in prompt:
+        print("Authentication required", file=sys.stderr, flush=True)
+        result = {"status":"ERROR"}
+    elif "TEST:failure" in prompt:
+        result = {"status":"ERROR", "error":"private child output"}
+    elif "TEST:malformed" in prompt:
+        print("private bad json", flush=True)
+        continue
+    else:
+        for frame in Path.cwd().glob("*.png"):
+            assert frame.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+        response = {"ready": True} if "Independent warmup check" in prompt else {"answer":prompt}
+        if "TEST:schema" in prompt:
+            response = {}
+        result = {"status":"SUCCESS", "response":json.dumps(response)}
+        if "TEST:tokens" in prompt:
+            result["usage"] = {"input_tokens":8001,"cache_read_tokens":40000}
+    print(json.dumps({"event":"result", "result":result}), flush=True)
+"""
+
+
+class WarmPoolTests(unittest.TestCase):
+    def setUp(self):
+        self.spawned = []
+        self.real_popen = subprocess.Popen
+        self.spawn_patch = patch.object(
+            harness.subprocess, "Popen", side_effect=self.spawn
+        )
+        self.spawn_patch.start()
+        self.addCleanup(self.spawn_patch.stop)
+        self.pool = harness.WarmHarnessPool()
+        self.addCleanup(self.pool.close)
+
+    def spawn(self, argv, **kw):
+        child = self.real_popen([sys.executable, "-u", "-c", STREAM_CHILD], **kw)
+        self.spawned.append((child, argv, kw))
+        return child
+
+    def call(self, prompt="wording", **kwargs):
+        return self.pool.run(
+            "neon", "high", [{"role": "user", "content": prompt}], SCHEMA, **kwargs
+        )
+
+    def assert_reaped(self):
+        for child, _, kw in self.spawned:
+            self.assertIsNotNone(child.poll())
+            self.assertFalse(Path(kw["cwd"]).exists())
+
+    def test_default_neon_and_multiturn_ndjson_reuse_isolated_evidence(self):
+        self.assertEqual(harness.DEFAULT_MODEL, "neon")
+        first = self.call("first request", images=[PNG])["answer"]
+        second = self.call("second request")["answer"]
+        self.assertEqual(len(self.spawned), 1)
+        child, argv, kw = self.spawned[0]
+        self.assertIn("Independent Glass request #1", first)
+        self.assertIn("Independent Glass request #2", second)
+        self.assertIn("REQUIRED_JSON_SCHEMA", second)
+        self.assertNotIn("first request", second)
+        self.assertNotIn("turn-1-frame-1.png", second)
+        self.assertIn("turn-1-frame-1.png", first)
+        self.assertEqual(list(Path(kw["cwd"]).glob("*.png")), [])
+        self.assertEqual(argv.count("--add-dir"), 1)
+        self.assertNotIn("--json-schema", argv)
+        self.assertEqual(argv[argv.index("--input-format") + 1], "stream-json")
+        self.assertEqual(argv[argv.index("--output-format") + 1], "stream-json")
+        self.assertEqual(kw["env"]["AGENT_DO_HOOK_SKIP"], "1")
+        self.pool.close()
+        self.assert_reaped()
+        with self.assertRaisesRegex(harness.HarnessError, "closed"):
+            self.call()
+
+    def test_explicit_contexts_key_workers_and_do_not_merge_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.call()
+            self.call(context_dirs=[directory, directory])
+            self.call(context_dirs=[directory])
+            self.pool.run("carbon", "high", [], SCHEMA)
+            self.pool.run("neon", "low", [], SCHEMA)
+            self.assertEqual(len(self.spawned), 4)
+            self.assertEqual(self.spawned[1][1].count("--add-dir"), 2)
+
+    def test_concurrent_turns_cannot_cross_responses(self):
+        with ThreadPoolExecutor(max_workers=6) as executor:
+            responses = list(
+                executor.map(lambda i: self.call(f"turn value {i}")["answer"], range(6))
+            )
+        self.assertEqual(len(self.spawned), 1)
+        for i, response in enumerate(responses):
+            self.assertIn(f"USER:\nturn value {i}", response)
+
+    def test_prewarm_idempotent_and_foreground_reuses_worker(self):
+        self.assertEqual(self.pool.prewarm("neon", "high"), {"ready": True})
+        self.pool.prewarm("neon", "high")
+        self.assertIn("request #2", self.call()["answer"])
+        self.assertEqual(len(self.spawned), 1)
+
+    def test_turn_and_token_limits_recycle(self):
+        for _ in range(harness.MAX_WARM_TURNS):
+            self.call()
+        self.assert_reaped()
+        self.call("TEST:tokens")
+        self.assertEqual(len(self.spawned), 2)
+        self.assert_reaped()
+        self.call()
+        self.assertEqual(len(self.spawned), 3)
+
+    def test_timeout_closes_and_reaps_then_next_request_recovers(self):
+        with patch.dict(
+            harness.MODELS, {"neon": replace(harness.MODELS["neon"], timeout=0.2)}
+        ):
+            start = time.monotonic()
+            with self.assertRaisesRegex(
+                harness.HarnessError, "timed out after 0.2 seconds"
+            ):
+                self.call("TEST:timeout", images=[PNG])
+            self.assertLess(time.monotonic() - start, 3)
+        self.assert_reaped()
+        self.call()
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_blocked_stdin_also_obeys_deadline(self):
+        def blocked(argv, **kw):
+            child = self.real_popen(
+                [sys.executable, "-c", "import time; time.sleep(30)"], **kw
+            )
+            self.spawned.append((child, argv, kw))
+            return child
+
+        with (
+            patch.object(harness.subprocess, "Popen", side_effect=blocked),
+            patch.dict(
+                harness.MODELS, {"neon": replace(harness.MODELS["neon"], timeout=0.2)}
+            ),
+        ):
+            start = time.monotonic()
+            with self.assertRaisesRegex(harness.HarnessError, "timed out"):
+                self.call("x" * 2_000_000)
+            self.assertLess(time.monotonic() - start, 3)
+        self.assert_reaped()
+
+    def test_close_interrupts_inflight_turn(self):
+        errors = []
+
+        def request():
+            try:
+                self.call("TEST:timeout")
+            except harness.HarnessError as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=request)
+        thread.start()
+        deadline = time.monotonic() + 2
+        while not self.spawned and time.monotonic() < deadline:
+            time.sleep(0.001)
+        self.pool.close()
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assert_reaped()
+
+    def test_interrupted_turn_retires_stream_before_next_request(self):
+        self.pool.prewarm("neon", "high")
+        worker = next(iter(self.pool._workers.values()))
+        with patch.object(worker.lines, "get", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.call("interrupted")
+        self.assert_reaped()
+        self.assertIn("next request", self.call("next request")["answer"])
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_auth_and_invalid_results_fail_closed_without_raw_output(self):
+        for tag in ("auth", "stderr-auth", "failure", "schema", "malformed"):
+            with self.subTest(tag=tag):
+                with self.assertRaises(harness.HarnessError) as caught:
+                    self.call("TEST:" + tag, images=[PNG])
+                self.assertEqual(
+                    isinstance(caught.exception, harness.HarnessUnauthenticated),
+                    "auth" in tag,
+                )
+                self.assertNotIn("private", str(caught.exception))
+                self.assert_reaped()
+
+    def test_idle_broken_pipe_restarts_once(self):
+        self.pool.prewarm("neon", "high")
+        child = self.spawned[0][0]
+        original = child.stdin
+        child.stdin = Mock(write=Mock(side_effect=BrokenPipeError()))
+        try:
+            self.call()
+        finally:
+            original.close()
+        self.assertEqual(len(self.spawned), 2)
+
+    def test_idle_eof_restarts_once_but_partial_response_never_retries(self):
+        self.pool.prewarm("neon", "high")
+        with self.assertRaisesRegex(harness.HarnessError, "stream closed"):
+            self.call("TEST:eof")
+        self.assertEqual(len(self.spawned), 2)
+        self.pool.prewarm("neon", "high")
+        before = len(self.spawned)
+        with self.assertRaisesRegex(harness.HarnessError, "stream closed"):
+            self.call("TEST:partial-eof")
+        self.assertEqual(len(self.spawned), before)
+        self.assert_reaped()
+
+    def test_validation_before_spawn_and_oneshot_runner_precedence(self):
+        for kwargs in ({"images": [b"jpeg"]}, {"context_dirs": ["/missing/glass"]}):
+            with self.assertRaises(harness.HarnessError):
+                self.call(**kwargs)
+        self.assertEqual(self.spawned, [])
+        runner = Mock(
+            return_value=subprocess.CompletedProcess([], 0, json.dumps(ANSWER), "")
+        )
+        self.assertEqual(
+            harness.run_harness(
+                "agy", "neon", "high", [], SCHEMA, runner=runner, warm_pool=self.pool
+            ),
+            ANSWER,
+        )
+        self.assertEqual(self.spawned, [])
+        runner.assert_called_once()
+
+    def test_background_prewarm_opt_out_and_errors(self):
+        for env in (
+            {"AGENT_DO_GLASS_NO_PREWARM": "1"},
+            {"AGENT_DO_GLASS_TEST_MODEL": "fixture"},
+        ):
+            with patch.dict(os.environ, env):
+                self.assertIsNone(self.pool.prewarm_async("neon", "high"))
+        self.assertEqual(self.spawned, [])
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(
+                self.pool, "prewarm", side_effect=harness.HarnessError("safe")
+            ),
+        ):
+            thread = self.pool.prewarm_async("neon", "high")
+            thread.join(timeout=2)
+            self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":

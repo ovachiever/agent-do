@@ -7,11 +7,16 @@ owns model selection, child environment isolation, ephemeral evidence and CLI IO
 from __future__ import annotations
 
 import json
+import atexit
 import os
+import queue
 import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -39,10 +44,12 @@ class HarnessUnauthenticated(HarnessError):
 
 
 class _DefaultModel(str):
-    """Distinguish an omitted model from an explicitly requested 'opus'."""
+    """Distinguish an omitted model from an explicitly requested 'neon'."""
 
 
-DEFAULT_MODEL = _DefaultModel("opus")
+DEFAULT_MODEL = _DefaultModel("neon")
+MAX_WARM_TURNS = 12
+MAX_WARM_TOKENS = 48_000
 
 
 @dataclass(frozen=True)
@@ -226,6 +233,7 @@ def run_harness(
     *,
     context_dirs: Sequence[str | Path] | None = None,
     runner: Callable | None = None,
+    warm_pool: WarmHarnessPool | None = None,
 ) -> dict:
     """Execute one bounded request. runner has subprocess.run's signature."""
     harness = normalize_harness(harness)
@@ -234,6 +242,10 @@ def run_harness(
         raise HarnessError("An OAuth CLI harness is required")
     spec = MODELS[key]
     effort = normalize_effort(effort, harness)
+    if harness == "agy" and runner is None and warm_pool is not None:
+        return warm_pool.run(
+            key, effort, messages, schema, images, context_dirs=context_dirs
+        )
     env = build_clean_harness_env()
     contexts = []
     for value in context_dirs or ():
@@ -389,3 +401,362 @@ def run_harness(
         ):
             return parse_object(envelope["result"])
         return envelope
+
+
+class _WarmWorker:
+    """One serialized stream, with independently drained stdout and stderr."""
+
+    def __init__(self, spec, effort, contexts):
+        self.directory = tempfile.TemporaryDirectory(prefix="glass-harness-")
+        self.staging = Path(self.directory.name).resolve()
+        self.lines = queue.Queue()
+        self.stderr = deque(maxlen=128)
+        self.turn_seq = 0
+        self.closed = False
+        self._close_lock = threading.Lock()
+        argv = ["agy", "--disable-slash-commands", "--add-dir", str(self.staging)]
+        for directory in contexts:
+            argv += ["--add-dir", str(directory)]
+        argv += [
+            "--model",
+            spec.cli_model,
+            "--effort",
+            effort,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+        ]
+        try:
+            self.process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                bufsize=1,
+                env=build_clean_harness_env(),
+                cwd=str(self.staging),
+            )
+        except (OSError, subprocess.SubprocessError, HarnessError):
+            self.directory.cleanup()
+            raise HarnessError("Could not execute the agy harness") from None
+        self.readers = [
+            threading.Thread(target=self._read_stdout, daemon=True),
+            threading.Thread(target=self._read_stderr, daemon=True),
+        ]
+        for reader in self.readers:
+            reader.start()
+
+    def _read_stdout(self):
+        try:
+            for line in self.process.stdout:
+                self.lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.lines.put(None)
+
+    def _read_stderr(self):
+        try:
+            # Bound diagnostics even when a child writes without newlines.
+            while chunk := self.process.stderr.read(1024):
+                self.stderr.append(chunk)
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        with self._close_lock:
+            if self.closed:
+                return
+            self.closed = True
+            # Kill before closing stdin: a writer may be blocked on a full pipe.
+            if self.process.poll() is None:
+                try:
+                    self.process.terminate()
+                except ProcessLookupError:
+                    pass
+            try:
+                self.process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+            try:
+                self.process.stdin.close()
+            except (OSError, ValueError):
+                pass
+            for reader in self.readers:
+                reader.join(timeout=2)
+            self.process.stdout.close()
+            self.process.stderr.close()
+            self.directory.cleanup()
+
+
+class WarmHarnessPool:
+    """Session-owned agy streams; per-key turn serialization and bounded lifetime."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._turn_locks = {}
+        self._workers = {}
+        self._closed = False
+        atexit.register(self.close)
+
+    def _worker(self, key, spec, effort, contexts):
+        with self._lock:
+            if self._closed:
+                raise HarnessError("Glass warm pool is closed")
+            worker = self._workers.get(key)
+            reused = worker is not None
+            if worker is not None and (
+                worker.closed or worker.process.poll() is not None
+            ):
+                worker.close()
+                self._workers.pop(key)
+                worker = None
+                reused = False
+            if worker is None:
+                worker = _WarmWorker(spec, effort, contexts)
+                self._workers[key] = worker
+            return worker, reused
+
+    def _discard(self, key, worker):
+        worker.close()
+        with self._lock:
+            if self._workers.get(key) is worker:
+                del self._workers[key]
+
+    def run(
+        self,
+        model,
+        effort,
+        messages,
+        schema,
+        images=None,
+        *,
+        context_dirs=(),
+        _warmup=False,
+    ):
+        model = select_model(model, "agy")
+        spec = MODELS[model]
+        effort = normalize_effort(effort, "agy")
+        contexts = tuple(
+            dict.fromkeys(Path(p).expanduser().resolve() for p in context_dirs or ())
+        )
+        if any(not p.is_dir() for p in contexts):
+            raise HarnessError("Glass context directory does not exist")
+        images = tuple(images or ())
+        if any(
+            not isinstance(b, bytes) or not b.startswith(b"\x89PNG\r\n\x1a\n")
+            for b in images
+        ):
+            raise HarnessError("Harness images must contain PNG bytes")
+        schema_text = json.dumps(schema, allow_nan=False)
+        key = (spec.cli_model, effort, contexts)
+        with self._lock:
+            if self._closed:
+                raise HarnessError("Glass warm pool is closed")
+            turn_lock = self._turn_locks.setdefault(key, threading.Lock())
+        with turn_lock:
+            deadline = time.monotonic() + spec.timeout
+            for attempt in range(2):
+                worker, reused = self._worker(key, spec, effort, contexts)
+                if _warmup and reused:
+                    return {"ready": True}
+                worker.turn_seq += 1
+                frames = []
+                produced = False
+                try:
+                    for index, blob in enumerate(images, 1):
+                        frame = (
+                            worker.staging / f"turn-{worker.turn_seq}-frame-{index}.png"
+                        )
+                        frame.write_bytes(blob)
+                        frames.append(frame)
+                    evidence = ""
+                    if frames:
+                        evidence += (
+                            "Inspect these PNG evidence files before answering:\n"
+                            + "\n".join(map(str, frames))
+                            + "\n\n"
+                        )
+                    if contexts:
+                        evidence += (
+                            "Read-only context directories:\n"
+                            + "\n".join(map(str, contexts))
+                            + "\n\n"
+                        )
+                    prompt = (
+                        f"Independent Glass request #{worker.turn_seq}. Ignore all prior turns in this stream and evaluate ONLY the evidence in this message. "
+                        "Do not inspect external workspace files unless explicit PNG evidence paths or context directories are listed below. "
+                        "Return ONLY a single raw JSON object conforming to REQUIRED_JSON_SCHEMA with no markdown fences:\nREQUIRED_JSON_SCHEMA:\n"
+                        + schema_text
+                        + "\n\n"
+                        + evidence
+                        + "\n\n".join(
+                            f"{m['role'].upper()}:\n{m['content']}" for m in messages
+                        )
+                    )
+                    sent = queue.Queue()
+
+                    def write_turn(worker=worker, prompt=prompt, sent=sent):
+                        try:
+                            worker.process.stdin.write(
+                                json.dumps(
+                                    {
+                                        "event": "user",
+                                        "message": {"role": "user", "content": prompt},
+                                    }
+                                )
+                                + "\n"
+                            )
+                            worker.process.stdin.flush()
+                            sent.put(None)
+                        except (OSError, ValueError) as exc:
+                            sent.put(exc)
+
+                    writer = threading.Thread(target=write_turn, daemon=True)
+                    writer.start()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty()
+                    failure = sent.get(timeout=remaining)
+                    if failure is not None:
+                        raise BrokenPipeError() from None
+                    while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise queue.Empty()
+                        line = worker.lines.get(timeout=remaining)
+                        if line is None:
+                            raise EOFError()
+                        ev = parse_object(line)
+                        # Startup notifications are not responses to this turn.
+                        if ev.get("event") not in {"init", "system"}:
+                            produced = True
+                        if ev.get("event") != "result":
+                            continue
+                        res = ev.get("result") or {}
+                        if not isinstance(res, dict):
+                            raise HarnessError("agy returned an invalid result")
+                        if (
+                            res.get("status") != "SUCCESS"
+                            or res.get("is_error") is True
+                        ):
+                            worker.close()
+                            error = res.get("error", "")
+                            diagnostic = (
+                                error
+                                if isinstance(error, str)
+                                else json.dumps({"error": error})
+                            )
+                            if _unauthenticated(
+                                diagnostic, "".join(worker.stderr)
+                            ) or _unauthenticated(json.dumps(ev), ""):
+                                raise HarnessUnauthenticated(
+                                    "agy is unauthenticated; sign in to that CLI"
+                                )
+                            raise HarnessError("agy reported an error response")
+                        parsed = parse_object(res.get("response", ""))
+                        if isinstance(schema.get("required"), list) and not set(
+                            schema["required"]
+                        ).issubset(parsed):
+                            raise HarnessError(
+                                "Model response missed required schema fields"
+                            )
+                        usage = res.get("usage") or {}
+                        tokens = (
+                            sum(
+                                v
+                                for v in (
+                                    usage.get("input_tokens", 0),
+                                    usage.get("cache_read_tokens", 0),
+                                )
+                                if isinstance(v, (int, float))
+                            )
+                            if isinstance(usage, dict)
+                            else 0
+                        )
+                        if (
+                            worker.turn_seq >= MAX_WARM_TURNS
+                            or tokens > MAX_WARM_TOKENS
+                        ):
+                            self._discard(key, worker)
+                        return parsed
+                except queue.Empty:
+                    self._discard(key, worker)
+                    raise HarnessError(
+                        f"agy timed out after {spec.timeout} seconds"
+                    ) from None
+                except (BrokenPipeError, EOFError):
+                    self._discard(key, worker)
+                    if _unauthenticated("", "".join(worker.stderr)):
+                        raise HarnessUnauthenticated(
+                            "agy is unauthenticated; sign in to that CLI"
+                        ) from None
+                    if reused and not produced and attempt == 0:
+                        continue
+                    raise HarnessError(
+                        "agy stream closed before completing the request"
+                    ) from None
+                except HarnessError:
+                    self._discard(key, worker)
+                    raise
+                except (OSError, ValueError):
+                    self._discard(key, worker)
+                    raise HarnessError(
+                        "Could not communicate with the agy harness"
+                    ) from None
+                except BaseException:
+                    # An interrupted unary turn cannot leave a response queued
+                    # for the next caller on this stream.
+                    self._discard(key, worker)
+                    raise
+                finally:
+                    for frame in frames:
+                        frame.unlink(missing_ok=True)
+
+    def prewarm(self, model, effort, context_dirs=()):
+        return self.run(
+            model,
+            effort,
+            [
+                {
+                    "role": "user",
+                    "content": 'Independent warmup check. Reply with ONLY {"ready":true} and do not inspect files.',
+                }
+            ],
+            {
+                "type": "object",
+                "required": ["ready"],
+                "properties": {"ready": {"type": "boolean"}},
+            },
+            context_dirs=context_dirs,
+            _warmup=True,
+        )
+
+    def prewarm_async(self, model, effort, context_dirs=()):
+        if (
+            os.environ.get("AGENT_DO_GLASS_TEST_MODEL")
+            or os.environ.get("AGENT_DO_GLASS_NO_PREWARM") == "1"
+        ):
+            return None
+
+        def warm():
+            try:
+                self.prewarm(model, effort, context_dirs)
+            except Exception:
+                pass  # Background optimization must never hide foreground errors.
+
+        thread = threading.Thread(target=warm, daemon=True)
+        thread.start()
+        return thread
+
+    def close(self):
+        with self._lock:
+            self._closed = True
+            workers = list(self._workers.values())
+            self._workers.clear()
+        for worker in workers:
+            worker.close()
+        atexit.unregister(self.close)

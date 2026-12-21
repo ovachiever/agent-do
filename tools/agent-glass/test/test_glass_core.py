@@ -931,9 +931,9 @@ class RouterTests(TempCase):
             router.ask_socratic("why", model="Carbon")
             self.assertEqual((router.harness, router.model), ("agy", "carbon"))
             router.ask_socratic("again")
-            self.assertEqual((router.harness, router.model), ("claude", "opus"))
+            self.assertEqual((router.harness, router.model), ("agy", "neon"))
             self.assertEqual(
-                [call.args[0] for call in which.call_args_list], ["agy", "claude"]
+                [call.args[0] for call in which.call_args_list], ["agy", "agy"]
             )
 
     def test_auto_missing_cli_uses_api_but_explicit_missing_cli_fails(self):
@@ -981,7 +981,7 @@ class RouterTests(TempCase):
             router = core.GlassModelRouter(harness="api")
             router.ask_socratic("why")
             self.assertEqual(router.last_backend["model"], "google/gemini-4-neon")
-            self.assertEqual(router.model, "opus")
+            self.assertEqual(router.model, "neon")
 
     def test_auto_auth_fallback_requires_requested_provider_credentials(self):
         from types import SimpleNamespace

@@ -160,38 +160,45 @@ def main(argv: Sequence[str] | None = None):
         from glass_session import GlassSession
 
         session = GlassSession(target, args)
-        if args.verb == "inspect":
-            result = session.inspect(args.select)
-        elif args.verb == "ask":
-            result = session.ask(args.text or "", args.select, thread_id=args.thread)
-        elif args.verb == "apply":
-            result = session.apply(
-                args.text or "", args.select, from_thread=args.from_thread
-            )
-        else:
-            if args.checkpoint is not None:
-                result = session.save_checkpoint(args.checkpoint)
-            elif args.revert:
-                result = session.revert_to(args.revert)
-            elif args.export_path:
-                result = session.export_copy(
-                    args.export_path, source_id=args.source_id or "current"
+        try:
+            if args.verb == "inspect":
+                result = session.inspect(args.select)
+            elif args.verb == "ask":
+                result = session.ask(
+                    args.text or "", args.select, thread_id=args.thread
                 )
-            elif args.list:
-                result = session.history()
-            elif args.all:
-                result = session.revert_all(clear_threads=args.clear_threads)
+            elif args.verb == "apply":
+                result = session.apply(
+                    args.text or "", args.select, from_thread=args.from_thread
+                )
             else:
-                if args.lock_baseline:
-                    result = session.lock_baseline()
-                elif args.tx_id or not args.clear_threads:
-                    result = session.undo(args.tx_id)
+                if args.checkpoint is not None:
+                    result = session.save_checkpoint(args.checkpoint)
+                elif args.revert:
+                    result = session.revert_to(args.revert)
+                elif args.export_path:
+                    result = session.export_copy(
+                        args.export_path, source_id=args.source_id or "current"
+                    )
+                elif args.list:
+                    result = session.history()
+                elif args.all:
+                    result = session.revert_all(clear_threads=args.clear_threads)
                 else:
-                    result = {}
-                if args.clear_threads:
-                    result.update(session.clear_threads())
-        print(json.dumps({"success": True, "verb": args.verb, **result}, default=str))
-        return 0
+                    if args.lock_baseline:
+                        result = session.lock_baseline()
+                    elif args.tx_id or not args.clear_threads:
+                        result = session.undo(args.tx_id)
+                    else:
+                        result = {}
+                    if args.clear_threads:
+                        result.update(session.clear_threads())
+            print(
+                json.dumps({"success": True, "verb": args.verb, **result}, default=str)
+            )
+            return 0
+        finally:
+            session.close()
     except Exception as exc:
         print(
             json.dumps(

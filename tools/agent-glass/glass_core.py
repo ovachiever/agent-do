@@ -39,6 +39,7 @@ from glass_harness import (
     MODELS,
     HarnessError,
     HarnessUnauthenticated,
+    WarmHarnessPool,
     normalize_effort,
     normalize_harness,
     parse_object,
@@ -1675,6 +1676,7 @@ class GlassModelRouter:
         harness_runner: Callable | None = None,
         credential_runner: Callable | None = None,
         context_dirs: Sequence[str | Path] | None = None,
+        warm_pool: WarmHarnessPool | None = None,
     ):
         try:
             harness = normalize_harness(harness)
@@ -1698,12 +1700,34 @@ class GlassModelRouter:
         self.harness_runner = harness_runner
         self.credential_runner = credential_runner
         self.context_dirs = tuple(context_dirs or ())
+        self._warm_pool = warm_pool
         self._hydrated = False
         self._fixtures = None
         spec = os.environ.get("AGENT_DO_GLASS_TEST_MODEL")
         if model_callable is None and spec:
             value = json.loads(Path(spec).expanduser().read_text())
             self._fixtures = value if isinstance(value, list) else [value]
+
+    def prewarm_async(self):
+        if (
+            self._warm_pool is None
+            or self.model_callable is not None
+            or self.harness_runner is not None
+            or self._fixtures is not None
+            or os.environ.get("AGENT_DO_GLASS_TEST_MODEL")
+            or os.environ.get("AGENT_DO_GLASS_NO_PREWARM") == "1"
+            or select_harness(self._requested_harness, self._requested_model) != "agy"
+        ):
+            return None
+        return self._warm_pool.prewarm_async(
+            self._requested_model,
+            self._requested_effort or MODELS[self._requested_model].effort,
+            self.context_dirs,
+        )
+
+    def close(self):
+        if self._warm_pool is not None:
+            self._warm_pool.close()
 
     def _api_call(self, choice, messages, schema, images, *, require_credentials=False):
         if not self._hydrated:
@@ -1774,6 +1798,7 @@ class GlassModelRouter:
                         images,
                         context_dirs=self.context_dirs,
                         runner=self.harness_runner,
+                        warm_pool=self._warm_pool,
                     )
                 except HarnessUnauthenticated:
                     if self._requested_harness != "auto":
