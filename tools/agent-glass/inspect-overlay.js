@@ -142,6 +142,7 @@
         typeof cfg.bindingName === "string" && cfg.bindingName
           ? cfg.bindingName
           : BINDING_NAME,
+      sprites: cfg.sprites && typeof cfg.sprites === "object" ? { ...cfg.sprites } : {},
       tokens:
         cfg.tokens && typeof cfg.tokens === "object" ? { ...cfg.tokens } : {},
       primitives:
@@ -3011,15 +3012,16 @@
     ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
     ".stream > * { flex: none; overflow-wrap: anywhere; } .stream p { margin: 0; white-space: pre-wrap; }",
     ".progress-card { align-self: stretch; padding: 10px; border: 1px solid #407ac177; border-radius: 10px; background: #102b4ed9; backdrop-filter: blur(18px); color: #dceeff; }",
-    ".progress-head { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; } .progress-time { font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
+    ".progress-time { margin-left: auto; font-variant-numeric: tabular-nums; white-space: nowrap; color: #9cceff; }",
     ".progress-steps { list-style: none; margin: 8px 0; padding: 0; } .progress-steps li { display: flex; align-items: center; gap: 7px; margin: 4px 0; color: #a9c3de; } .progress-steps li[data-state=active] { color: #e3f6ff; }",
     ".progress-dot { display: inline-block; width: 10px; height: 10px; flex: 0 0 10px; line-height: 10px; } .progress-dot.spinning { border: 1px solid #70dfff55; border-top-color: #70dfff; border-radius: 50%; animation: glass-spin 0.9s linear infinite; }",
     ".progress-thought { color: #b3d4f2; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }",
-    ".boss-battle { position: relative; height: 56px; margin-top: 8px; overflow: hidden; border-radius: 6px; background: #091c36; animation: glass-unfold 0.35s ease-out; } .boss-battle svg { width: 100%; height: 40px; } .boss-name { position: absolute; left: 68px; top: 4px; font-size: 10px; color: #b9ddff; }",
-    ".boss-hp { position: absolute; left: 68px; right: 12px; bottom: 8px; height: 3px; background: #284568; border-radius: 3px; overflow: hidden; } .boss-hp-fill { height: 100%; background: #6edbff; transform-origin: left; transition: transform 0.8s linear; }",
-    ".prism-slash { animation: glass-slash 1.2s ease-in infinite; } .boss-monster { animation: glass-hover 1.8s ease-in-out infinite alternate; }",
-    "@keyframes glass-spin { to { transform: rotate(360deg); } } @keyframes glass-slash { from { transform: translateX(0); opacity: 0; } 20% { opacity: 1; } to { transform: translateX(150px); opacity: 0; } } @keyframes glass-hover { to { transform: translateY(3px); } } @keyframes glass-unfold { from { height: 0; opacity: 0; } to { height: 56px; opacity: 1; } }",
-    "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning, .prism-slash, .boss-monster, .boss-battle { animation: none; } .boss-hp-fill { transition: none; } }",
+    ".boss-battle { position: relative; height: 68px; overflow: hidden; border-radius: 6px; background: #091c36 center / cover; } .boss-battle, .boss-battle span { image-rendering: crisp-edges; image-rendering: pixelated; }",
+    ".boss-name { position: absolute; left: 8px; top: 3px; font: bold 9px ui-monospace, monospace; color: #b9ddff; text-shadow: 0 1px 2px #091c36; }",
+    ".boss-sprite-hero, .boss-sprite-slash, .boss-sprite-foe { position: absolute; background-size: 400% 100%; background-repeat: no-repeat; } .boss-sprite-hero { width: 48px; height: 48px; left: 8px; bottom: 4px; } .boss-sprite-slash { width: 34px; height: 34px; bottom: 10px; } .boss-sprite-foe { width: 50px; height: 50px; right: 8px; bottom: 3px; }",
+    ".boss-hp { position: absolute; left: 8px; right: 8px; bottom: 3px; height: 3px; background: #38bdf82e; } .boss-hp-fill { height: 100%; background: #38bdf8; box-shadow: 0 0 4px #38bdf8; } .boss-hp::after { content: ''; position: absolute; inset: 0; background: repeating-linear-gradient(to right, transparent 0, transparent calc(5% - 2px), #091c36 calc(5% - 2px), #091c36 5%); }",
+    "@keyframes glass-spin { to { transform: rotate(360deg); } }",
+    "@media (prefers-reduced-motion: reduce) { .progress-dot.spinning { animation: none; } }",
     ".card { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
     ".answer { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }",
     ".receipt { background: rgba(74, 222, 128, 0.12); } .receipt .summary { color: #86efac; }",
@@ -3736,7 +3738,7 @@
   function optimisticProgress() {
     if (state.progress) return;
     setProgress({ active: true, elapsed_ms: 0, boss_mode: false, boss_hp: 1,
-      boss_name: "Layout Golem", thought: "Locating the selected target",
+      boss_name: "Layout Golem", thought: "",
       steps: [
         { id: "locate", label: "Locking target and layout", state: "active" },
         { id: "think", label: "Preparing response", state: "pending" },
@@ -3761,7 +3763,7 @@
           return;
         }
         renderProgress();
-      }, 250);
+      }, 120);
     }
     if (wasActive !== Boolean(state.progress)) renderBlade();
     else renderProgress();
@@ -3770,24 +3772,10 @@
 
   function bossBanner() {
     const banner = h("div", { class: "boss-battle", role: "img" });
-    const ns = "http://www.w3.org/2000/svg";
-    const svg = document.createElementNS(ns, "svg");
-    svg.setAttribute("viewBox", "0 0 264 40");
-    svg.setAttribute("aria-hidden", "true");
-    [
-      ["M24 5L42 17 24 30 6 17Z M24 12L36 20 24 33 12 20Z", "prism-hero", "#77dcff"],
-      ["M48 20L63 15 59 20 63 25Z", "prism-slash", "#b4f4ff"],
-      ["M222 11L217 4 231 10 242 6 240 16 251 21 242 32 223 33 214 24Z", "boss-monster", "#528ac7"],
-      ["M224 20L229 21 M235 20L239 18", "boss-eyes", "none"],
-    ].forEach(function (part) {
-      const path = document.createElementNS(ns, "path");
-      path.setAttribute("d", part[0]);
-      path.setAttribute("class", part[1]);
-      path.setAttribute("fill", part[2]);
-      path.setAttribute("stroke", "#a1e9ff");
-      svg.appendChild(path);
-    });
-    banner.append(svg, h("span", { class: "boss-name" }),
+    banner.append(h("span", { class: "boss-sprite-hero", "aria-hidden": "true" }),
+      h("span", { class: "boss-sprite-slash", "aria-hidden": "true" }),
+      h("span", { class: "boss-sprite-foe", "aria-hidden": "true" }),
+      h("span", { class: "boss-name" }),
       h("div", { class: "boss-hp" }, h("div", { class: "boss-hp-fill" })));
     return banner;
   }
@@ -3798,36 +3786,74 @@
     const elapsed = Math.max(0, Number(p.elapsed_ms) || 0) + performance.now() - progressReceived;
     if (!progressCard) {
       progressCard = h("div", { class: "progress-card", role: "status", "aria-live": "polite" },
-        h("div", { class: "progress-head" }, h("span", { class: "progress-stage" }),
-          h("span", { class: "progress-time", "aria-live": "off" })),
         h("ul", { class: "progress-steps" }), h("p", { class: "progress-thought" }));
     }
     if (state.tab === "chat" && progressCard.parentNode !== els.stream) els.stream.appendChild(progressCard);
     const steps = Array.isArray(p.steps) ? p.steps : [];
-    const active = steps.find(function (step) { return step.state === "active"; });
-    progressCard.querySelector(".progress-stage").textContent = active ? active.label : "Working";
-    progressCard.querySelector(".progress-time").textContent = (elapsed / 1000).toFixed(1) + "s";
-    progressCard.querySelector(".progress-thought").textContent = String(p.thought || "").replace(/\s+/g, " ").slice(0, 240);
+    const activeIndex = steps.findIndex(function (step) { return step.state === "active"; });
+    const timedIndex = activeIndex < 0 ? steps.length - 1 : activeIndex;
+    let thoughtText = String(p.thought || "").replace(/\s+/g, " ").trim().slice(0, 240);
+    if (steps.some(function (step) { return step.label === thoughtText; })) thoughtText = "";
+    const thought = progressCard.querySelector(".progress-thought");
+    if (thought.textContent !== thoughtText) thought.textContent = thoughtText;
+    thought.hidden = !thoughtText;
     const list = progressCard.querySelector(".progress-steps");
     const signature = JSON.stringify(steps);
     if (list.dataset.steps !== signature) {
       list.textContent = "";
-      steps.forEach(function (step) {
-        list.appendChild(h("li", { "data-state": step.state },
+      steps.forEach(function (step, index) {
+        const item = h("li", { "data-state": step.state },
           h("span", { class: "progress-dot" + (step.state === "active" ? " spinning" : ""),
             text: step.state === "done" ? "✓" : step.state === "active" ? "" : "○", "aria-hidden": "true" }),
-          h("span", { text: step.label })));
+          h("span", { text: step.label }));
+        if (index === timedIndex) item.appendChild(h("span", { class: "progress-time", "aria-live": "off" }));
+        list.appendChild(item);
       });
       list.dataset.steps = signature;
     }
+    const timer = list.querySelector(".progress-time");
+    if (timer) timer.textContent = (elapsed / 1000).toFixed(1) + "s";
     let boss = progressCard.querySelector(".boss-battle");
     if (p.boss_mode === true || elapsed >= 11000) {
-      if (!boss) { boss = bossBanner(); progressCard.appendChild(boss); }
+      if (!boss) { boss = bossBanner(); progressCard.prepend(boss); }
       const name = p.boss_name || "Layout Golem";
-      boss.setAttribute("aria-label", "Prism Hero vs. " + name + ". Working on your request.");
-      boss.querySelector(".boss-name").textContent = name;
       const hp = Math.max(0, Math.min(1, Number.isFinite(p.boss_hp) ? p.boss_hp : 1));
-      boss.querySelector(".boss-hp-fill").style.transform = "scaleX(" + hp + ")";
+      const victory = hp === 0 || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; }));
+      const key = "boss-" + (["hydra", "wyrm", "lich", "specter"].find(function (kind) {
+        return name.toLowerCase().includes(kind);
+      }) || "golem");
+      const now = performance.now();
+      if (boss.dataset.key === key && hp < Number(boss.dataset.hp)) boss.recoilUntil = now + 360;
+      else if (boss.dataset.key !== key) boss.recoilUntil = 0;
+      boss.dataset.key = key;
+      boss.dataset.hp = String(hp);
+      boss.dataset.victory = String(victory);
+      boss.setAttribute("aria-label", "Prism Hero vs. " + name + (victory ? ". Complete." : ". Working on your request."));
+      const nameplate = boss.querySelector(".boss-name");
+      if (nameplate.textContent !== name.toUpperCase()) nameplate.textContent = name.toUpperCase();
+      boss.querySelector(".boss-hp-fill").style.width = (hp * 100) + "%";
+      const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const phase = reduced ? 0 : Math.floor(now / 120) % 4;
+      function sprite(element, asset, frame) {
+        const url = state.config.sprites[asset];
+        if (element.spriteURL !== url || !element.style.backgroundImage) {
+          element.style.backgroundImage = typeof url === "string" && url.startsWith("data:image/png;base64,")
+            ? 'url("' + url + '")' : "none";
+          element.spriteURL = url;
+        }
+        element.style.backgroundPositionX = (frame * 100 / 3) + "%";
+        element.dataset.frame = String(frame);
+      }
+      sprite(boss, "arena-bg", 0);
+      boss.style.backgroundPositionX = "center";
+      sprite(boss.querySelector(".boss-sprite-hero"), "prism-hero", victory ? 3 : [0, 0, 1, 2][phase]);
+      const foe = boss.querySelector(".boss-sprite-foe");
+      sprite(foe, key, victory || (!reduced && now < boss.recoilUntil) ? 3 : [0, 1, 0, 2][phase]);
+      foe.style.opacity = victory ? "0.28" : "1";
+      const slash = boss.querySelector(".boss-sprite-slash");
+      sprite(slash, "prism-slash", phase);
+      slash.hidden = victory;
+      slash.style.left = (48 + Math.max(0, boss.clientWidth - 138) * (reduced ? 0.5 : (now % 1200) / 1200)) + "px";
     } else if (boss) { boss.remove(); }
   }
 
@@ -4701,7 +4727,7 @@
     updateConfig: function (nextCfg) {
       const cfg = nextCfg && typeof nextCfg === "object" ? nextCfg : {};
       const normalized = normalizeConfig(cfg);
-      ["liveEdit", "watch"].forEach(function (key) {
+      ["liveEdit", "watch", "sprites"].forEach(function (key) {
         if (!Object.prototype.hasOwnProperty.call(cfg, key)) {
           normalized[key] = state.config[key];
         }

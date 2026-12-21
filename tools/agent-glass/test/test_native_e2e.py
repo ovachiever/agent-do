@@ -671,9 +671,12 @@ class NativeIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
     def test_native_blade_self_test(self):
-        """The binary checks its own masthead, tabs, quick start and target line, windowless."""
+        """The binary executes windowless layout, sprite loading, frame and progress assertions."""
         binary = design_native_bridge.ensure_canvas_glass_binary()
-        done = subprocess.run([str(binary), "--self-test"], capture_output=True, text=True)
+        done = subprocess.run(
+            [str(binary), "--self-test"], capture_output=True, text=True,
+            env={**os.environ, "AGENT_DO_GLASS_SPRITES_DIR": str(TOOL / "assets/sprites")},
+        )
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         self.assertEqual(json.loads(done.stdout), {"ok": True})
 

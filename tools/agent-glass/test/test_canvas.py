@@ -301,13 +301,16 @@ class StrictCspServer:
             def do_GET(self) -> None:  # noqa: N802
                 outer.requests.append(self.path)
                 route = self.path.split("?", 1)[0]
-                if route in ("/", "/proto-1", "/proto-2", "/proto-3"):
+                if route in ("/", "/proto-1", "/proto-2", "/proto-3", "/sprite-images"):
                     body = build_strict_csp_fixture_html(outer.base_url, route).encode(
                         "utf-8"
                     )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Security-Policy", STRICT_CSP)
+                    policy = STRICT_CSP
+                    if route == "/sprite-images":
+                        policy += "; img-src data:"
+                    self.send_header("Content-Security-Policy", policy)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -2015,13 +2018,122 @@ primitives:
             self.assertIn(part, text)
         for key in ("boss", "transportWait"):
             self.assertTrue(result[key]["bossVisible"])
-            self.assertIn("Line-Wrap Hydra", " ".join(result[key]["stream"]))
+            self.assertIn("LINE-WRAP HYDRA", " ".join(result[key]["stream"]))
         for key in ("completed", "failed"):
             self.assertIsNone(result[key]["progress"])
             self.assertFalse(result[key]["bossVisible"])
         self._click_hud("model")
         self._click_hud("effort")
         self.assertEqual(self._press_and_read("effort:auto")["effort"], "auto")
+
+    def test_sprite_images_respect_host_csp(self) -> None:
+        self._ensure_page_fixture()
+        result = self._eval("""(async () => {
+          const api = window.__AGENT_DO_CANVAS__;
+          api.setProgress({active:true,elapsed_ms:12000,boss_mode:true,boss_hp:1,
+            boss_name:'Layout Golem',thought:'',steps:[{id:'work',label:'Preparing response',state:'active'}]});
+          const loaded = await new Promise(resolve => {
+            const image = new Image(); image.onload = () => resolve(true);
+            image.onerror = () => resolve(false);
+            image.src = window.__AGENT_DO_CANVAS_CONFIG.sprites['prism-hero'];
+          });
+          const blade = api.getBladeState(); api.setProgress(null);
+          return {loaded,blade};
+        })()""")
+        self.assertFalse(result["loaded"], "The host's image-blocking policy remains enforced")
+        self.assertTrue(result["blade"]["bossVisible"])
+        self.assertIn("Preparing response", " ".join(result["blade"]["stream"]))
+
+    def test_progress_sprite_dom_and_stable_timer(self) -> None:
+        self._ensure_canvas("/sprite-images")
+        # Capture the real closed root only while this test mounts a fresh overlay.
+        overlay = (TOOL / "inspect-overlay.js").read_text().rstrip().rstrip(";")
+        result = self._eval("""(async () => {
+          document.querySelector('agent-do-canvas').remove();
+          delete window.__AGENT_DO_CANVAS__;
+          let root;
+          const attach = Element.prototype.attachShadow;
+          Element.prototype.attachShadow = function (options) {
+            const created = attach.call(this, options);
+            if (this.localName === 'agent-do-canvas') root = created;
+            return created;
+          };
+          let api;
+          try { api = """ + overlay + """; }
+          finally { Element.prototype.attachShadow = attach; }
+          api.updateConfig({watch:false});
+          const p = {active:true,elapsed_ms:12000,boss_mode:true,boss_hp:0.8,
+            boss_name:'Line-Wrap Hydra',thought:'Preparing response',steps:[
+              {id:'locate',label:'Locked target',state:'done'},
+              {id:'think',label:'Preparing response',state:'active'}]};
+          api.setProgress(p);
+          const card = root.querySelector('.progress-card');
+          const list = card.querySelector('.progress-steps');
+          const row = list.lastElementChild;
+          const timer = row.querySelector('.progress-time');
+          const before = timer.textContent;
+          const boss = card.querySelector('.boss-battle');
+          const sprites = window.__AGENT_DO_CANVAS_CONFIG.sprites;
+          const loaded = await Promise.all(Object.values(sprites).map(src => new Promise(resolve => {
+            const image = new Image(); image.onload = () => resolve(image.naturalWidth > 0);
+            image.onerror = () => resolve(false); image.src = src;
+          })));
+          await new Promise(resolve => setTimeout(resolve, 260));
+          const initial = {
+            noHeader: !card.querySelector('.progress-head,.progress-stage'),
+            singleLabel: card.textContent.split('Preparing response').length === 2,
+            thoughtHidden: card.querySelector('.progress-thought').hidden,
+            timerOnActive: timer.parentElement.dataset.state === 'active',
+            stable: row === list.lastElementChild && timer === row.querySelector('.progress-time'),
+            ticking: before !== timer.textContent,
+            arenaFirst: card.firstElementChild === boss,
+            height: boss.getBoundingClientRect().height,
+            pixelated: getComputedStyle(boss.querySelector('.boss-sprite-hero')).imageRendering,
+            embedded: boss.querySelector('.boss-sprite-foe').style.backgroundImage.includes(sprites['boss-hydra']),
+            assetCount: loaded.length, loaded: loaded.every(Boolean)
+          };
+          api.setProgress({...p,boss_hp:0.4});
+          const recoil = boss.querySelector('.boss-sprite-foe').dataset.frame;
+          const keys = [];
+          for (const name of ['Slop Wyrm','Formula Lich','Drift Specter','Layout Golem']) {
+            api.setProgress({...p,boss_name:name}); keys.push(boss.dataset.key);
+          }
+          const match = window.matchMedia;
+          window.matchMedia = query => query.includes('prefers-reduced-motion') ? {matches:true} : match.call(window,query);
+          api.setProgress(p);
+          const frozen = [boss.querySelector('.boss-sprite-hero').dataset.frame,
+            boss.querySelector('.boss-sprite-foe').dataset.frame,
+            boss.querySelector('.boss-sprite-slash').style.left];
+          await new Promise(resolve => setTimeout(resolve, 260));
+          const reduced = frozen.join() === [boss.querySelector('.boss-sprite-hero').dataset.frame,
+            boss.querySelector('.boss-sprite-foe').dataset.frame,
+            boss.querySelector('.boss-sprite-slash').style.left].join();
+          window.matchMedia = match;
+          api.setProgress({...p,boss_hp:0,thought:'',steps:p.steps.map(s => ({...s,state:'done'}))});
+          const victory = boss.dataset.victory === 'true' && boss.querySelector('.boss-sprite-hero').dataset.frame === '3'
+            && boss.querySelector('.boss-sprite-foe').dataset.frame === '3'
+            && boss.querySelector('.boss-sprite-foe').style.opacity === '0.28'
+            && boss.querySelector('.boss-sprite-slash').hidden;
+          const finalTimer = list.lastElementChild.contains(card.querySelector('.progress-time'));
+          api.setProgress({...p,active:false});
+          const dismissed = !root.querySelector('.progress-card');
+          api.updateConfig({sprites:{}}); api.setProgress(p);
+          const fallback = root.querySelector('.boss-battle').style.backgroundImage === 'none';
+          api.setProgress(null);
+          return {initial,recoil,keys,reduced,victory,finalTimer,dismissed,fallback};
+        })()""")
+        initial = result["initial"]
+        for field in ("noHeader", "singleLabel", "thoughtHidden", "timerOnActive", "stable",
+                      "ticking", "arenaFirst", "embedded", "loaded"):
+            self.assertTrue(initial[field], field)
+        self.assertEqual(initial["height"], 68)
+        self.assertEqual(initial["pixelated"], "pixelated")
+        self.assertEqual(initial["assetCount"], 8)
+        self.assertEqual(result["recoil"], "3")
+        self.assertEqual(result["keys"], ["boss-wyrm", "boss-lich", "boss-specter", "boss-golem"])
+        for field in ("reduced", "victory", "finalTimer", "dismissed", "fallback"):
+            self.assertTrue(result[field], field)
+        self._ensure_canvas("/proto-1")
 
     def test_21_model_pill_and_react19_rsc_stack_paths(self) -> None:
         self._ensure_page_fixture()
