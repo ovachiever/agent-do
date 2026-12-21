@@ -48,7 +48,7 @@
     .sheet-footer { padding:8px 16px; min-height:42px; display:flex; gap:12px; flex-wrap:wrap; align-items:center; border-top:1px solid var(--rule); font-size:12px; }
     #stats { flex:1; }
     .sheet-footer button { padding:3px 7px; }
-    aside { --paper:#263845; --stock:#20313e; --ink:#f8fafc; --muted:#a8b8cc; --rule:#50606d; --blue:#a6ceff; --select:#354c5c; color:var(--ink); border-left:1px solid var(--rule); display:flex; flex-direction:column; min-height:0; background:rgba(8,17,31,.95); -webkit-backdrop-filter:blur(24px) saturate(1.25); backdrop-filter:blur(24px) saturate(1.25); }
+    aside { --paper:#263845; --stock:#20313e; --ink:#f8fafc; --muted:#a8b8cc; --rule:#50606d; --blue:#a6ceff; --select:#354c5c; color:var(--ink); border-left:1px solid var(--rule); display:flex; flex-direction:column; min-height:0; background:rgba(8,19,36,.72); -webkit-backdrop-filter:blur(28px) saturate(1.4); backdrop-filter:blur(28px) saturate(1.4); }
     aside :focus-visible { outline-color:#b6d7ff; }
     .blade-header { position:relative; flex-shrink:0; border-bottom:1px solid rgba(125,211,252,.18); }
     .blade-masthead { min-height:46px; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; background:linear-gradient(135deg, #09172a 0%, #102a4c 100%); border-top:1px solid rgba(56,189,248,.45); border-bottom:1px solid rgba(125,211,252,.18); }
@@ -71,16 +71,17 @@
     #modelMenu select { width:100%; margin:4px 0; color:var(--ink); background:var(--stock); border:1px solid var(--rule); padding:5px; }
     .drawer-body { padding:16px; overflow:auto; flex:1; min-height:0; overflow-wrap:anywhere; }
     .empty { color:var(--muted); padding:16px 0; line-height:1.6; }
-    .quick-start { margin:0; padding:14px; background:rgba(9,23,42,.90); border:1px solid rgba(125,211,252,.22); border-radius:8px; }
+    .thread,.receipt,.quick-start,.composer-dock { background:rgba(9,22,40,.82); border:1px solid rgba(125,211,252,.18); border-radius:8px; }
+    .quick-start { margin:0; padding:14px; }
     .quick-start div + div { margin-top:16px; }
     .quick-start dt { color:#38bdf8; font-size:12px; font-weight:600; margin-bottom:4px; }
     .quick-start dd { margin:0; color:#cbd5e1; font-size:12px; line-height:1.6; text-wrap:pretty; }
-    .thread { padding-bottom:18px; margin-bottom:18px; border-bottom:1px solid var(--rule); }
+    .thread { padding:12px; margin-bottom:18px; }
     .thread h3,.change h3 { font-size:14px; font-weight:600; margin:8px 0; }
     .answer { white-space:pre-wrap; line-height:1.6; }
     .thread button { font-size:12px; margin:3px 3px 0 0; }
     aside .pill { color:#bddbff; border-color:#597085; background:transparent; }
-    .receipt { padding:10px; margin-bottom:16px; background:rgba(10,41,34,.92); border:1px solid rgba(52,211,153,.36); border-left:3px solid #34d399; color:#86efac; border-radius:3px; }
+    .receipt { padding:10px; margin-bottom:16px; border-left:3px solid #34d399; color:#86efac; }
     .receipt button { float:right; font-size:12px; padding:2px 7px; }
     .receipt p { margin:0; }
     .progress-card { margin-top:12px; padding:12px; border:1px solid #38bdf84d; border-radius:8px; background:linear-gradient(145deg,#102a4cdd,#09172aeb); backdrop-filter:blur(16px); }
@@ -103,10 +104,11 @@
     #bossName { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e0f2fe; font:700 10px ui-monospace,monospace; text-transform:uppercase; text-shadow:0 1px 2px #09172a; }
     .boss-health { margin-left:auto; width:38%; flex-shrink:0; height:5px; background:#09172acc; overflow:hidden; border-radius:2px; box-shadow:0 0 5px #38bdf866; }
     #bossHp { height:100%; width:100%; background:repeating-linear-gradient(to right,#38bdf8 0 6px,transparent 6px 8px); transition:width .35s linear; }
-    .boss-arena.hit .boss-foe-sprite { background-position:100% 0; animation:boss-recoil .24s steps(1) both; }
-    .boss-arena.victory .prism-hero-sprite { animation:none; background-position:100% 0; }
-    .boss-arena.victory .prism-slash-sprite,.progress-card.failed .prism-slash-sprite { display:none; }
+    .boss-arena[data-gauge=drain].hit .boss-foe-sprite { background-position:100% 0; animation:boss-recoil .24s steps(1) both; }
+    .boss-arena.complete .prism-hero-sprite { animation:none; background-position:100% 0; }
+    .boss-arena.complete .prism-slash-sprite,.progress-card.failed .prism-slash-sprite { display:none; }
     .boss-arena.victory .boss-foe-sprite { background-position:100% 0; animation:boss-defeat .65s ease-out both; }
+    .boss-arena[data-gauge=fill].complete .boss-foe-sprite { animation:none; background-position:100% 0; opacity:1; }
     .progress-card.failed .boss-arena * { animation:none; }
     @keyframes progress-spin { to { transform:rotate(360deg); } }
     @keyframes battle-frames { 0%,100% { background-position:0 0; } 33.333% { background-position:33.333333% 0; } 66.667% { background-position:66.666667% 0; } }
@@ -126,7 +128,8 @@
     .cell-change { display:flex; align-items:center; gap:5px; flex-wrap:wrap; font-size:12px; margin:8px 0; }
     .cell-change span { flex:1; min-width:65px; white-space:pre-wrap; }
     .change details summary { margin:8px 0; cursor:pointer; color:var(--muted); font-size:12px; }
-    form.composer { padding:12px; border-top:1px solid var(--rule); }
+    .composer-dock { margin:0 12px 12px; flex-shrink:0; }
+    form.composer { padding:12px; }
     textarea { width:100%; resize:vertical; min-height:88px; border:1px solid var(--rule); color:#f8fafc; background:#060d18e6; padding:10px; border-radius:5px; }
     textarea::placeholder { color:#a8b8cc; opacity:1; }
     .composer-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; }
@@ -182,6 +185,7 @@
       </div>
       <div id="historyActions" class="history-actions" hidden><button id="saveCheckpoint">+ Save Checkpoint</button><button id="exportCopy" title="Export Copy (⌘⇧S)">Export Copy…</button></div>
       <div id="chat" class="drawer-body" role="tabpanel" aria-labelledby="chatTab"></div><div id="history" class="drawer-body" role="tabpanel" aria-labelledby="historyTab" hidden></div>
+      <footer class="composer-dock">
       <form class="composer" id="askForm">
         <div class="selection-chip"><span id="anchorLabel"></span><button id="clearSelection" type="button" aria-label="Use whole workbook">×</button></div>
         <div id="replyContext" hidden>Replying to a thread <button id="cancelReply" type="button">×</button></div>
@@ -189,6 +193,7 @@
         <div class="composer-actions"><button class="primary" id="send" type="submit">Send</button></div>
       </form>
       <div class="status-line"><span id="status" role="status" aria-live="polite">Loading workbook</span></div>
+      </footer>
     </aside>
   </div>
   <dialog id="checkpointDialog"><form id="checkpointForm"><h2>Save Checkpoint</h2><label for="checkpointLabel">Label (optional)</label><input id="checkpointLabel" maxlength="200" autocomplete="off"><footer><button type="button" id="cancelCheckpoint">Cancel</button><button type="submit" class="primary">Save Checkpoint</button></footer></form></dialog>
@@ -196,8 +201,8 @@
   <template id="progressTemplate">
     <article class="progress-card" aria-label="Workbook progress" hidden>
       <div id="bossEncounter" class="boss-arena" aria-label="Prism Hero encounter" hidden>
-        <div class="prism-hero-sprite" aria-hidden="true"></div>
-        <div class="prism-slash-sprite" aria-hidden="true"></div>
+        <div id="sceneActor" class="prism-hero-sprite" aria-hidden="true"></div>
+        <div id="sceneMote" class="prism-slash-sprite" aria-hidden="true"></div>
         <div id="bossFoe" class="boss-foe-sprite" aria-hidden="true"></div>
         <div class="boss-hud"><strong id="bossName"></strong><div class="boss-health" role="progressbar" aria-label="Encounter health" aria-valuemin="0" aria-valuemax="100"><div id="bossHp"></div></div></div>
       </div>
@@ -241,19 +246,30 @@
       const thought=(snapshot.thought || '').trim();
       $('progressThought').hidden=!thought || snapshot.steps.some(step=>step.label.trim()===thought);
       $('progressThought').textContent=$('progressThought').hidden?'':thought;
-      const arena=$('bossEncounter'), victory=snapshot.boss_mode===true&&!snapshot.active&&!snapshot.failed;
+      const arena=$('bossEncounter'), complete=snapshot.boss_mode===true&&!snapshot.active&&!snapshot.failed;
+      const gauge=snapshot.gauge_mode || 'drain', victory=complete&&gauge==='drain';
       const hp=Math.max(0,Math.min(1,snapshot.boss_hp));
       const bossName=snapshot.boss_name || '';
       const bossKey=['hydra','wyrm','lich','specter'].find(name=>bossName.toLowerCase().includes(name)) || 'golem';
-      const hit=snapshot.boss_mode===true&&snapshot.active&&arena.dataset.boss===bossKey&&hp<Number(arena.dataset.hp);
+      const prop=snapshot.prop_asset || 'boss-'+bossKey;
+      const hit=gauge==='drain'&&snapshot.boss_mode===true&&snapshot.active&&arena.dataset.prop===prop&&hp<Number(arena.dataset.hp);
       arena.hidden=snapshot.boss_mode!==true;
+      arena.dataset.gauge=gauge;
+      arena.dataset.family=snapshot.scene_family || 'battle';
+      arena.setAttribute('aria-label',bossName || 'Work in progress');
+      arena.classList.toggle('complete',complete);
       arena.classList.toggle('victory',victory);
       if(hit){clearTimeout(bossHitTimer);arena.classList.remove('hit');void arena.offsetWidth;arena.classList.add('hit');bossHitTimer=setTimeout(()=>arena.classList.remove('hit'),240);}
-      else if(!snapshot.active || arena.dataset.boss!==bossKey){clearTimeout(bossHitTimer);arena.classList.remove('hit');}
-      arena.dataset.boss=bossKey;arena.dataset.hp=String(hp);
-      $('bossFoe').style.backgroundImage='url("/assets/sprites/boss-'+bossKey+'.png")';
-      $('bossName').textContent=victory?'VICTORY!':bossName+(snapshot.failed?' · Stopped':'');
+      else if(gauge!=='drain' || !snapshot.active || arena.dataset.prop!==prop){clearTimeout(bossHitTimer);arena.classList.remove('hit');}
+      arena.dataset.prop=prop;arena.dataset.hp=String(hp);
+      const sprite=asset=>'url("/assets/sprites/'+encodeURIComponent(asset)+'.png")';
+      arena.style.backgroundImage=sprite(snapshot.backdrop_asset || 'arena-bg');
+      $('sceneActor').style.backgroundImage=sprite(snapshot.actor_asset || 'prism-hero');
+      $('sceneMote').style.backgroundImage=sprite(snapshot.mote_asset || 'prism-slash');
+      $('bossFoe').style.backgroundImage=sprite(prop);
+      $('bossName').textContent=complete?(snapshot.scene_completion || (victory?'VICTORY!':'Complete')):bossName+(snapshot.failed?' · Stopped':'');
       $('bossHp').style.width=(hp*100)+'%';
+      $('bossHp').parentElement.setAttribute('aria-label',gauge==='fill'?'Scene completion':'Encounter health');
       $('bossHp').parentElement.setAttribute('aria-valuenow',String(Math.round(hp*100)));
       if(atBottom)feed.scrollTop=feed.scrollHeight;
     }
@@ -265,10 +281,8 @@
     function beginProgress() {
       clearTimeout(progressHideTimer);
       const turn={id:crypto.randomUUID(),controller:new AbortController(),polling:false,timer:null,frame:null,observedAt:performance.now(),snapshot:{active:true,elapsed_ms:0,boss_mode:false,boss_name:'',boss_hp:1,thought:'',steps:[
-        {id:'locate',label:'Locating workbook target',state:'active'},
-        {id:'think',label:modelNames[state.model]+' preparing response',state:'pending'},
-        {id:'verify',label:'Checking formulas and changes',state:'pending'},
-        {id:'publish',label:'Saving answer or checkpoint',state:'pending'},
+        {id:'locate',label:'Inspecting selection',state:'active'},
+        {id:'think',label:'Analyzing request',state:'pending'},
       ]}};
       progressTurn=turn;renderProgress(turn.snapshot);$('progressConnection').hidden=true;
       $('chat').scrollTop=$('chat').scrollHeight;
@@ -346,7 +360,6 @@
         for(const contradiction of turn.contradictions||[])article.append(text('p',contradiction,'answer'));
         article.append(action('Reply',()=>replyTo(item)));
         const dismiss=action('×',()=>mutate('/api/delete_thread',{thread_id:item.thread_id}));dismiss.setAttribute('aria-label','Dismiss thread');article.append(dismiss);
-        if(turn.suggested_edit){const apply=action('Apply Edit →',()=>mutate('/api/apply',{...context(),instruction:turn.suggested_edit,thread_id:item.thread_id}));apply.disabled=state.book.capabilities.passive;article.append(apply);}
         stream.append(article);
       }
       stream.append(progressCard);

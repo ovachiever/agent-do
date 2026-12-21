@@ -1704,9 +1704,35 @@ class ExcelGlassServer:
             return copy.deepcopy(snapshot)
 
     def _update_progress(self, event):
+        from glass_session import PROCESS_CATALOG, steps_for_process
+
         with self.progress_lock:
             if self._progress is None:
                 return
+            action = event.get("action", self._progress_action)
+            process = event.get("process", self._progress["process"])
+            if action is not None and (
+                not isinstance(action, str) or action not in {"answer", "edit"}
+            ):
+                raise ValueError("Unknown progress action")
+            if "process" in event:
+                if not isinstance(process, str) or process not in PROCESS_CATALOG:
+                    raise ValueError("Unknown progress process")
+                scene_action = PROCESS_CATALOG[process]["action"]
+                if action is not None and action != scene_action:
+                    raise ValueError("Inconsistent progress action/process")
+                action = scene_action
+            elif action != self._progress_action:
+                process = "explain" if action == "answer" else "draft"
+            if process is not None:
+                self._progress["steps"] = steps_for_process(
+                    process,
+                    target_kind="excel",
+                    model_title=self.glass.router.model.title(),
+                    localized=self._progress["localized"],
+                )
+            self._progress_action = action
+            self._progress["process"] = process
             phase = event.get("phase", "think")
             phase = "think" if phase in {"thinking", "tool"} else phase
             if phase in {step["id"] for step in self._progress["steps"]}:
@@ -1714,27 +1740,38 @@ class ExcelGlassServer:
             self._progress["thought"] = event.get("thought", self._progress["thought"])
 
     @contextmanager
-    def _progress_turn(self, prompt, anchor, request_id=None):
+    def _progress_turn(self, prompt, anchor, request_id=None, *, mode="interact"):
         with self.progress_lock:
             self._progress_request_id = request_id
+            self._progress_action = None
             self._progress = {
                 "steps": [
-                    {"id": "locate", "label": "Locating workbook target"},
-                    {
-                        "id": "think",
-                        "label": f"{self.glass.router.model.title()} preparing response",
-                    },
-                    {"id": "verify", "label": "Checking formulas and changes"},
-                    {"id": "publish", "label": "Saving answer or checkpoint"},
+                    {"id": "locate", "label": "Inspecting selection"},
+                    {"id": "think", "label": "Analyzing request"},
                 ],
+                "process": None,
                 "active_step_id": "locate",
-                "thought": "Locating the selected target",
+                "thought": "",
                 "started_monotonic": time.monotonic(),
                 "effort": self.glass.router.effective_effort(prompt, anchor),
                 "localized": self.glass.router.localized_request(prompt, anchor),
                 "seed": prompt + " excel",
             }
             self._last_progress = {"boss_mode": False}
+            if mode == "ask" or self.glass.option("passive", False):
+                self._update_progress(
+                    {"phase": "locate", "action": "answer", "process": "explain"}
+                )
+            elif mode == "apply":
+                self._update_progress(
+                    {
+                        "phase": "locate",
+                        "action": "edit",
+                        "process": (
+                            "fix_layout" if self._progress["localized"] else "draft"
+                        ),
+                    }
+                )
         failed = True
         try:
             yield self._update_progress
@@ -1744,7 +1781,7 @@ class ExcelGlassServer:
                 if not failed:
                     self._progress["active_step_id"] = None
                 self._progress["thought"] = (
-                    "Stopped before completion" if failed else "Ready"
+                    "Stopped before completion" if failed else ""
                 )
                 snapshot = self.progress()
                 snapshot.update(active=False, failed=failed)
@@ -1927,15 +1964,15 @@ class ExcelGlassServer:
         self.glass.router = self.glass.model_router(body)
         question = body.get("question", "")
         with self._progress_turn(
-            question, self.glass.anchor(select), body.get("progress_id")
+            question, self.glass.anchor(select), body.get("progress_id"), mode="ask"
         ) as on_progress:
             if self.ask_handler is not None:
                 context = self._context(body)
-                on_progress({"phase": "think", "thought": "Preparing an answer"})
+                on_progress({"phase": "think", "thought": ""})
                 response = self.ask_handler(
                     question, context, model_choice=self.glass.router.model
                 )
-                on_progress({"phase": "publish", "thought": "Saving the answer"})
+                on_progress({"phase": "publish", "thought": ""})
                 thread = self.glass.store.create_thread(
                     self.glass.anchor(select),
                     question,
@@ -1960,10 +1997,13 @@ class ExcelGlassServer:
         instruction = body.get("instruction", "")
         select = excel_select(body, self.path)
         with self._progress_turn(
-            instruction or summary, self.glass.anchor(select), body.get("progress_id")
+            instruction or summary,
+            self.glass.anchor(select),
+            body.get("progress_id"),
+            mode="apply",
         ) as on_progress:
             if ops is None and self.nl_apply_handler is not None:
-                on_progress({"phase": "think", "thought": "Preparing the edit"})
+                on_progress({"phase": "think", "thought": ""})
                 proposed = self.nl_apply_handler(
                     instruction,
                     self._context(body),
@@ -1971,9 +2011,7 @@ class ExcelGlassServer:
                 )
                 ops, summary = proposed["ops"], proposed["summary"]
             if ops is not None:
-                on_progress(
-                    {"phase": "verify", "thought": "Checking formulas and changes"}
-                )
+                on_progress({"phase": "verify", "thought": ""})
                 tx = self.glass.apply_workbook(ops, summary, on_progress=on_progress)
             else:
                 tx = self.glass.apply(
