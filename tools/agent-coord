@@ -4397,17 +4397,22 @@ class CoordStore:
     def _routing_lead(self, item: str, leads: dict[str, Any]) -> dict[str, Any]:
         """Coord routing provenance only; never create or alter a Manna appointment."""
         appointment = leads["work"].get(item, {}).get("appointment") or {}
-        if appointment.get("principal"):
-            return appointment
         dispatched = self._read_json(self.coord_root / "dispatched.json", {"dispatched_by": {}})["dispatched_by"]
         record = dispatched.get(item)
-        if record is None:
+        if item not in dispatched:
             return appointment
         if (not isinstance(record, dict) or record.get("item") != item
                 or not isinstance(record.get("principal"), dict)
                 or not all(isinstance(record["principal"].get(key), str) and record["principal"][key]
                            for key in ("session", "proof"))):
             raise CoordinationRefused("invalid_state", f"Invalid dispatch binding for {item}")
+        if appointment.get("principal"):
+            dispatch_at = parse_iso(record.get("at"))
+            appoint_at = parse_iso(appointment.get("at"))
+            # A later dispatch owns routing until an explicit appointment
+            # supersedes it. Incomplete chronology preserves the appointment.
+            if not (dispatch_at and appoint_at and dispatch_at > appoint_at):
+                return appointment
         return {**record, "source": "dispatched_by"}
 
     def work_dispatch_bind(self, item: str, parent_lead: str) -> dict[str, Any]:
@@ -4479,7 +4484,9 @@ class CoordStore:
             for obligation in view.get("obligations", []):
                 item_id = obligation["item"]
                 routing = self._routing_lead(item_id, leads) if obligation.get("role") == "lead" else {}
-                principal = obligation.get("principal") or routing.get("principal")
+                # The Teams snapshot carries an appointment, not the causal
+                # routing decision shared by questions and completion wakes.
+                principal = routing.get("principal") if obligation.get("role") == "lead" else obligation.get("principal")
                 dispatch_record = dispatched.get(item_id) if isinstance(dispatched.get(item_id), dict) else None
                 issue_done = bool(obligation.get("issue_done")) or obligation.get("action") == "done"
                 if (obligation.get("unmanaged") and issue_done and dispatch_record

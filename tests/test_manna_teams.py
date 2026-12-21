@@ -11,11 +11,13 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -192,9 +194,95 @@ class Fixture:
             "reason": "fixture leadership", "briefs": []})
 
 
+class RoutingLeadCausality(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.coord = runpy.run_path(str(COORD))
+
+    def test_precedence_and_incomplete_chronology(self):
+        store = object.__new__(self.coord['CoordStore'])
+        store.coord_root = Path('/fixture')
+        item = 'mn-abc123'
+        record = {'item': item, 'principal': {'session': 'fresh', 'proof': 'fixture'},
+                  'at': '2026-12-21T12:00:02Z'}
+        for scope in ('project', 'track', 'item'):
+            for at, dispatch_at, expected in [
+                ('2026-12-21T12:00:01Z', record['at'], 'fresh'),
+                (record['at'], record['at'], 'appointed'),
+                ('2026-12-21T12:00:03Z', record['at'], 'appointed'),
+                (None, record['at'], 'appointed'),
+                ('invalid', record['at'], 'appointed'),
+                (record['at'], None, 'appointed'),
+                (record['at'], 'invalid', 'appointed'),
+            ]:
+                appointment = {'principal': {'session': 'appointed', 'proof': 'fixture'}, 'at': at, 'scope': scope}
+                leads = {'work': {item: {'appointment': appointment}}}
+                with self.subTest(scope=scope, at=at, dispatch_at=dispatch_at), patch.object(
+                        store, '_read_json', return_value={'dispatched_by': {item: {**record, 'at': dispatch_at}}}):
+                    self.assertEqual(store._routing_lead(item, leads)['principal']['session'], expected)
+        with patch.object(store, '_read_json', return_value={'dispatched_by': {}}):
+            self.assertEqual(store._routing_lead(item, leads), appointment)
+            self.assertEqual(store._routing_lead(item, {'work': {}}), {})
+        with patch.object(store, '_read_json', return_value={'dispatched_by': {item: record}}):
+            self.assertEqual(store._routing_lead(item, {'work': {}}), {**record, 'source': 'dispatched_by'})
+
+    def test_appointment_cannot_hide_corrupt_dispatch(self):
+        store = object.__new__(self.coord['CoordStore'])
+        store.coord_root = Path('/fixture')
+        item = 'mn-abc123'
+        leads = {'work': {item: {'appointment': {'principal': {'session': 'appointed', 'proof': 'fixture'}}}}}
+        for record in (None, [], {}, {'item': item, 'principal': 'invalid'},
+                       {'item': 'mn-ffffff', 'principal': {'session': 'lead', 'proof': 'fixture'}},
+                       {'item': item, 'principal': {'session': 'lead', 'proof': ''}}):
+            with self.subTest(record=record), patch.object(store, '_read_json', return_value={'dispatched_by': {item: record}}):
+                with self.assertRaises(self.coord['CoordinationRefused']) as raised:
+                    store._routing_lead(item, leads)
+                self.assertEqual(raised.exception.reason, 'invalid_state')
+
+
 class TeamsTests(unittest.TestCase):
     def setUp(self):
         self.f = Fixture(self.addCleanup)
+
+    def test_fresh_dispatch_supersedes_old_appointment_until_transfer(self):
+        f = self.f
+        f.lead('lead')
+        # Coord stamps whole seconds; ensure the real dispatch is strictly
+        # later than the real Manna appointment, without rewriting either.
+        time.sleep(1.05)
+        for item in (f.item, f.other):
+            f.coord('successor', ['work', 'dispatch-bind', item, '--parent-lead', 'ses_successor'])
+            f.manna('worker', ['claim', item])
+        question = f.coord('worker', ['work', 'ask', f.item, '--operation', 'fresh-lead', '--note', 'Ruling?'])['drop']
+        self.assertEqual(question['for_work']['principal'], f.principal('successor'))
+        report = f.base / 'turnover-report.md'
+        report.write_text('Verified fixture completion.\n')
+        f.manna('worker', ['submit', f.item, '--report', str(report)])
+        f.manna('worker', ['done', f.item])
+        f.manna('worker', ['done', f.other])
+        f.coord('worker', ['work', 'sync'])
+
+        def assert_wakes(actor, previous=frozenset()):
+            demands = f.coord('fixture-host-consumer', ['drops', '--wake'])['demands']
+            work = [d for d in demands if (d.get('work') or {}).get('item') in (f.item, f.other)
+                    and d['drop']['id'] not in previous]
+            self.assertEqual({(d['work']['item'], d['work']['action']) for d in work},
+                             {(f.item, 'question'), (f.item, 'report'), (f.other, 'done')})
+            recipient = f.coord(actor, ['whoami'])['agent_id']
+            self.assertEqual({d['recipient']['agent_id'] for d in work}, {recipient})
+            self.assertTrue(all(d['drop']['status'] == 'open' for d in work))
+            return {d['drop']['id'] for d in work}
+
+        previous = assert_wakes('successor')
+        f.lead('other-worker', expected=1)
+        f.coord('worker', ['work', 'sync'])
+        # Transfer emits new delivery records, preserving historical pins.
+        assert_wakes('other-worker', previous)
+        subsequent = f.coord('worker', ['work', 'ask', f.item, '--operation', 'transferred-lead', '--note', 'Next ruling?'])['drop']
+        self.assertEqual(subsequent['for_work']['principal'], f.principal('other-worker'))
+        historical = next(d for d in f.coord('worker', ['drops', '--all'])['drops'] if d['id'] == question['id'])
+        self.assertEqual(historical['for_work']['principal'], f.principal('successor'))
+        self.assertEqual(historical['status'], 'open')
 
     def test_causal_dispatch_routing_and_appointment_precedence(self):
         f = self.f

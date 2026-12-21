@@ -95,6 +95,19 @@ def clean_environment():
     return env
 
 
+def caller_tmux_socket(environ=None) -> str | None:
+    """Capture the caller's existing server before cleaning worker identity."""
+    env = os.environ if environ is None else environ
+    candidate = env.get('TMUX', '').split(',', 1)[0].strip()
+    if candidate:
+        try:
+            if stat.S_ISSOCK(Path(candidate).stat().st_mode):
+                return candidate
+        except OSError:
+            pass
+    return None
+
+
 def caller_lead(binary, root, override=None):
     """Capture process identity before any worker environment is cleaned, across repos."""
     if override is not None and not re.fullmatch(PARENT_LEAD_PATTERN, override):
@@ -664,7 +677,7 @@ def main(argv=None):
         state = core(binary, 'state', cwd=checkout_root())
         root = Path(state['root']).resolve()
         rows = {row['id']: row for row in state['all']}
-        target = args.socket or os.environ.get('AGENT_DO_TMUX_SOCKET') or None
+        target = args.socket or os.environ.get('AGENT_DO_TMUX_SOCKET') or caller_tmux_socket() or None
         ids = list(args.ids)
         if args.verb == 'dispatch':
             args.parent_lead, caller_principal = caller_lead(binary, root, args.parent_lead)
