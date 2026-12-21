@@ -24,6 +24,8 @@ import uuid
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin
 
+from glass_core import _atomic_bytes
+
 TOOL = Path(__file__).resolve().parent
 REPO = TOOL.parents[1]
 
@@ -531,21 +533,6 @@ def _assert_unchanged(path: Path, digest: str) -> None:
         raise PdfError(f"File changed since indexing: {path}")
 
 
-def _atomic(path: Path, data: bytes) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        if path.exists():
-            os.chmod(name, path.stat().st_mode & 0o777)
-        os.replace(name, path)
-    finally:
-        Path(name).unlink(missing_ok=True)
-
-
 def _artifact_unit(
     path: Path, before: bytes, after: bytes, store: Path
 ) -> dict[str, Any]:
@@ -553,7 +540,7 @@ def _artifact_unit(
     hashes = [hashlib.sha256(b).hexdigest() for b in (before, after)]
     blobs = [store / f"{h}.pdf" for h in hashes]
     for p, data in zip(blobs, (before, after)):
-        _atomic(p, data)
+        _atomic_bytes(p, data)
     return {
         "kind": "binary_artifact",
         "path": str(path),
@@ -1028,12 +1015,12 @@ def apply_source_backed_pdf_edit(
         try:
             for p, text in candidates.items():
                 if text.encode() != before[p]:
-                    _atomic(p, text.encode())
+                    _atomic_bytes(p, text.encode())
                     applied.append(p)
-            _atomic(path, after_pdf)
+            _atomic_bytes(path, after_pdf)
         except Exception:
             for p in reversed(applied):
-                _atomic(p, before[p])
+                _atomic_bytes(p, before[p])
             raise
     verifications["pdf_sha256"] = _sha(path)
     return {"summary": summary, "verifications": verifications, "units": units}
@@ -1110,7 +1097,7 @@ def apply_orphan_pdf_edit(
         unit = _artifact_unit(path, path.read_bytes(), out.read_bytes(), root / "blobs")
         result_sha = _sha(out)
         if not prepare_only:
-            _atomic(path, out.read_bytes())
+            _atomic_bytes(path, out.read_bytes())
     return {
         "summary": summary,
         "units": [unit],
@@ -1194,11 +1181,11 @@ def lift_orphan_pdf_to_html(
     unit = _artifact_unit(
         path, path.read_bytes(), rebuilt.read_bytes(), root.parent.parent / "blobs"
     )
-    _atomic(manifest, after_manifest.encode())
+    _atomic_bytes(manifest, after_manifest.encode())
     try:
-        _atomic(path, rebuilt.read_bytes())
+        _atomic_bytes(path, rebuilt.read_bytes())
     except Exception:
-        _atomic(manifest, before_manifest.encode())
+        _atomic_bytes(manifest, before_manifest.encode())
         raise
     return {
         "summary": "Lift orphan PDF to editable HTML",

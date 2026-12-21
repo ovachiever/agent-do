@@ -6,7 +6,6 @@ No --ui, NSApplication launch, desktop installation, or model API call occurs.
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -20,10 +19,12 @@ from unittest.mock import patch
 import zlib
 
 MODULE = Path(__file__).resolve().parents[1] / "glass_pdf.py"
-spec = importlib.util.spec_from_file_location("glass_pdf", MODULE)
-pdf = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = pdf
-spec.loader.exec_module(pdf)
+sys.path.insert(0, str(MODULE.parent))
+import glass_core as core  # noqa: E402
+import glass_pdf as pdf  # noqa: E402
+from glass_session import GlassSession  # noqa: E402
+
+DOC_ID = "0123456789abcdef0123456789abcdef"
 
 
 def fixture(
@@ -505,6 +506,123 @@ class PdfIntegration(unittest.TestCase):
         self.assertEqual(self.binary.stat().st_mtime_ns, before)
         self.assertTrue(self.native("--self-test")["ok"])
 
+    def test_live_engine_state_renders_in_the_companion_blade(self):
+        environment = patch.dict(
+            os.environ, {"AGENT_DO_GLASS_HOME": str(self.work / "glass-home")}
+        )
+        environment.start()
+        self.addCleanup(environment.stop)
+        session = GlassSession(
+            core.GlassTarget("pdf", str(self.orphan), str(self.orphan))
+        )
+
+        def render():
+            state = self.work / "state.json"
+            state.write_text(
+                json.dumps({"type": "blade_state", **session.blade_state()})
+            )
+            return self.native("--self-test", "--blade-state", state)
+
+        shown = render()
+        self.assertEqual(
+            (shown["model"], shown["history_title"]), ("Opus 5.5 ⌄", "History")
+        )
+        thread = session.store.create_thread(
+            session.anchor("p1:40,40,200,30"),
+            "Is the balance due?",
+            "Yes, in July [p. 1].",
+            citations=["[p. 1]"],
+            suggested_edit="Say due in July.",
+        )
+        session.store.reply_thread(thread["thread_id"], "All of it?", "All of it.")
+        tx = [
+            session.journal.apply(
+                f"Set balance to {amount}",
+                "p1",
+                pdf.apply_orphan_pdf_edit(
+                    self.orphan,
+                    [
+                        {
+                            "type": "replace_rect_text",
+                            "page": 1,
+                            "quote": before,
+                            "text": f"Balance {amount}",
+                        }
+                    ],
+                    prepare_only=True,
+                )["units"],
+            )
+            for before, amount in (
+                ("Balance $4,200", "$5,000"),
+                ("Balance $5,000", "$6,000"),
+            )
+        ]
+        session.save_checkpoint("Reviewed")
+        session.undo(tx[1]["tx_id"])
+        shown = render()
+        self.assertEqual(shown["history_title"], "History (1)")
+        self.assertEqual(
+            shown["chat"],
+            [
+                "Is the balance due?",
+                "Yes, in July [p. 1].",
+                "All of it?",
+                "All of it.",
+                "✎ Set balance to $5,000 · p. 1",
+                "✎ Set balance to $6,000 · p. 1 · Undone",
+            ],
+        )
+        for action in ("Apply Edit →", "Reply", "Undo"):
+            self.assertEqual(shown["chat_actions"].count(action), 1, action)
+        self.assertRegex(shown["history"][0], r"^Checkpoint 1 · “Reviewed” · ")
+        self.assertEqual(
+            shown["history"][1:],
+            ["Set balance to $5,000 · p. 1", "Original (Before Glass)"],
+        )
+        self.assertEqual(
+            shown["history_actions"],
+            ["Revert", "Export…", "Undo", "Revert", "Export Original…"],
+        )
+        session.revert_to("original")
+        self.assertEqual(
+            render()["history_actions"][-2:], ["Current", "Export Original…"]
+        )
+
+    def test_native_writes_keep_document_identity_and_permissions(self):
+        operations = self.work / "operations.json"
+        operations.write_text(
+            json.dumps([{"type": "reorder_pages", "pages": [2, 1, 3]}])
+        )
+        self.binder.chmod(0o640)
+        core._stamp_doc_id(self.binder, DOC_ID)
+        fresh = self.work / "fresh.pdf"
+        for args in (
+            ("--mutate", self.binder, "--ops-json", operations, "--out", self.binder),
+            ("--merge-pdfs", self.binder, self.binder, self.orphan),
+            ("--slice-pdf", self.binder, "--pages", "1,2", "--out", self.binder),
+            ("--slice-pdf", self.binder, "--pages", "1", "--out", fresh),
+        ):
+            inode = self.binder.stat().st_ino
+            self.native(*args)
+            self.assertEqual(core._doc_id(self.binder), DOC_ID)
+            self.assertEqual(self.binder.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(self.binder.stat().st_ino == inode, args[-1] == fresh)
+        self.assertEqual(pdf.index_pdf_document(self.binder).page_count, 2)
+        self.assertIsNone(core._doc_id(fresh))
+        core._stamp_doc_id(self.orphan, DOC_ID)
+        pdf.apply_orphan_pdf_edit(
+            self.orphan,
+            [
+                {
+                    "type": "replace_rect_text",
+                    "page": 1,
+                    "quote": "Balance $4,200",
+                    "text": "Balance $6,300",
+                }
+            ],
+        )
+        self.assertEqual(core._doc_id(self.orphan), DOC_ID)
+
     def test_inspect_binder_coordinates_and_page_filter(self):
         data = self.native("--inspect", self.binder, "--pages", "2,3")
         self.assertEqual(data["page_count"], 3)
@@ -616,6 +734,7 @@ class PdfIntegration(unittest.TestCase):
     def test_source_reflow_real_deai_and_revert(self):
         before_pdf = self.binder.read_bytes()
         before_text = self.sources[0].read_text()
+        core._stamp_doc_id(self.binder, DOC_ID)
         result = pdf.apply_source_backed_pdf_edit(
             self.binder,
             [
@@ -635,6 +754,7 @@ class PdfIntegration(unittest.TestCase):
         self.assertEqual(index.page_count, 3)
         self.assertIn("$1,800", index.pages[0].text)
         self.assertIn("twelve analysts", index.pages[1].text)
+        self.assertEqual(core._doc_id(self.binder), DOC_ID)
         self.assertTrue(result["verifications"]["deai"][str(self.sources[0])]["clean"])
         self.assertEqual(set(result), {"summary", "units", "verifications"})
         # Replay Core descriptors only, no second production journal in this adapter.
@@ -857,7 +977,9 @@ class PdfIntegration(unittest.TestCase):
         self.assertIn("Payment due in July.", page.text)
 
     def test_orphan_html_lift_promotes_to_source_reflow(self):
+        core._stamp_doc_id(self.orphan, DOC_ID)
         result = pdf.lift_orphan_pdf_to_html(self.orphan)
+        self.assertEqual(core._doc_id(self.orphan), DOC_ID)
         self.assertEqual(result["verifications"]["images_extracted"], 1)
         sources = pdf.discover_pdf_sources(self.orphan)
         self.assertTrue(sources.paths)
