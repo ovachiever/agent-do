@@ -27,7 +27,7 @@ from design_native_bridge import (  # noqa: E402
 
 class DesktopDocumentAdapter(Protocol):
     target_hint: str
-    quick_start: str
+    quick_start: list[list[str]]
 
     def is_available(self) -> bool: ...
     def open_and_target(
@@ -58,7 +58,39 @@ on findWorkbook(filePath)
 end findWorkbook
 """
 
-OPEN_SCRIPT = """
+# Excel panes are inside CGWindow frames. Keep their rank and geometry together.
+_DESCRIBE_WINDOW = """
+on describeWorkbook(wb)
+    tell application id "com.microsoft.Excel"
+        set win to window 1 of wb
+        set visible of win to true
+        try
+            set collapsed of win to false
+        end try
+        try
+            activate object win
+        end try
+        set winCaption to caption of win
+        set onscreenRank to 0
+        set onscreenCount to 0
+        repeat with candidateWin in windows
+            if visible of candidateWin is true and collapsed of candidateWin is false then
+                set onscreenCount to onscreenCount + 1
+                if caption of candidateWin is winCaption and entry_index of candidateWin is entry_index of win then set onscreenRank to onscreenCount
+            end if
+        end repeat
+        set winLeft to left position of win
+        set winTop to top of win
+        set winWidth to width of win
+        set winHeight to height of win
+        return (name of wb) & linefeed & winCaption & linefeed & onscreenRank & linefeed & onscreenCount & linefeed & winLeft & linefeed & winTop & linefeed & winWidth & linefeed & winHeight
+    end tell
+end describeWorkbook
+"""
+
+OPEN_SCRIPT = (
+    _DESCRIBE_WINDOW
+    + """
 on run argv
     set filePath to item 1 of argv
     set sheetName to item 2 of argv
@@ -66,11 +98,25 @@ on run argv
         activate
         set wb to open workbook workbook file name filePath
         if sheetName is not "" then activate object worksheet sheetName of wb
-        set visible of window 1 of wb to true
-        return (name of wb) & linefeed & (caption of window 1 of wb)
     end tell
+    return my describeWorkbook(wb)
 end run
 """
+)
+
+FIT_WINDOW_SCRIPT = (
+    _FIND_WORKBOOK
+    + _DESCRIBE_WINDOW
+    + """
+on run argv
+    set wb to my findWorkbook(item 1 of argv)
+    tell application id "com.microsoft.Excel"
+        set width of window 1 of wb to (item 2 of argv as real)
+    end tell
+    return my describeWorkbook(wb)
+end run
+"""
+)
 
 FLUSH_SCRIPT = (
     _FIND_WORKBOOK
@@ -124,6 +170,7 @@ end run
 
 RELOAD_SCRIPT = (
     _FIND_WORKBOOK
+    + _DESCRIBE_WINDOW
     + """
 on run argv
     set filePath to item 1 of argv
@@ -161,7 +208,7 @@ on run argv
             if savedRow is not missing value then set scroll row of active pane of win2 to savedRow
             if savedColumn is not missing value then set scroll column of active pane of win2 to savedColumn
         end try
-        return (name of wb2) & linefeed & (caption of win2)
+        return my describeWorkbook(wb2)
     end tell
 end run
 """
@@ -210,8 +257,18 @@ def _windows() -> list[dict[str, Any]]:
 
 class ExcelDesktopAdapter:
     bundle_id = "com.microsoft.Excel"
-    target_hint = "this workbook"
-    quick_start = "Select cells in Excel, then ask a question or describe a change."
+    target_hint = "Whole workbook · Click or drag cells to target"
+    quick_start = [
+        [
+            "Target",
+            "Click any cell or drag a range in the sheet (click × for the whole workbook).",
+        ],
+        ["Ask", "Question formulas, totals, drivers, or cross-sheet assumptions."],
+        [
+            "Edit live",
+            "Describe formula, table, or style changes. Undo any edit in History.",
+        ],
+    ]
 
     def __init__(self, *, app_finder=None, osascript_runner=None, window_lister=None):
         self.app_finder = app_finder or _find_excel
@@ -224,28 +281,89 @@ class ExcelDesktopAdapter:
     def _target(
         self, path: Path, description: str, *, previous_window_id=None
     ) -> NativeTarget:
-        titles = {path.name, path.stem, *description.strip().splitlines()}
-        titles.discard("")
+        lines = description.strip().splitlines()
+        titles = {path.name, path.stem, *lines[:2]} - {""}
+        rank = onscreen_count = 0
+        pane = None
+        if len(lines) == 8:
+            try:
+                rank, onscreen_count = map(int, lines[2:4])
+                pane = tuple(map(float, lines[4:]))
+            except ValueError as exc:
+                raise GlassError("Invalid Excel window geometry") from exc
         deadline = time.monotonic() + 5
         while True:
             windows = [
-                w for w in self.windows() if w["owner_name"] == "Microsoft Excel"
+                w
+                for w in self.windows()
+                if w["owner_name"] == "Microsoft Excel"
+                and w["window_id"] != previous_window_id
             ]
-            matched = [w for w in windows if w["title"] in titles]
-            candidates = matched or (windows if len(windows) == 1 else [])
-            candidates = [w for w in candidates if w["window_id"] != previous_window_id]
-            if len(candidates) == 1:
-                return NativeTarget(**candidates[0])
+            titled = [w for w in windows if w.get("title") and w["title"] in titles]
+            if len(titled) == 1:
+                return self._make_target(titled[0])
+            if pane:
+                left, top, width, height = pane
+                geom = []
+                for w in titled or windows:
+                    b = w["bounds"]
+                    if (
+                        abs(b["x"] - left) <= 32
+                        and abs(b["width"] - width) <= 48
+                        and b["y"] <= top + 12
+                        and b["y"] + b["height"] >= top + height - 12
+                    ):
+                        geom.append(w)
+                if len(geom) == 1:
+                    return self._make_target(geom[0])
+                if len(geom) > 1:
+                    if 1 <= rank <= len(windows) and windows[rank - 1] in geom:
+                        return self._make_target(windows[rank - 1])
+                    if rank == 1:
+                        return self._make_target(geom[0])
+                if len(windows) == onscreen_count and 1 <= rank <= len(windows):
+                    return self._make_target(windows[rank - 1])
+            if len(windows) == 1:
+                return self._make_target(windows[0])
             if time.monotonic() >= deadline:
                 raise GlassError(f"No unambiguous Excel window for {path.name}")
             time.sleep(0.1)
+
+    @staticmethod
+    def _make_target(window) -> NativeTarget:
+        return NativeTarget(
+            **{
+                key: window[key]
+                for key in (
+                    "window_id",
+                    "pid",
+                    "owner_name",
+                    "title",
+                    "bounds",
+                    "screen_bounds",
+                )
+                if key in window
+            }
+        )
 
     def open_and_target(self, path: Path, *, sheet: str | None = None) -> NativeTarget:
         if not self.is_available():
             raise GlassError("Native Excel requires Microsoft Excel.app on macOS")
         path = path.expanduser().resolve()
         description = self.run(OPEN_SCRIPT, [str(path), sheet or ""])
-        return self._target(path, description)
+        target = self._target(path, description)
+        lines = description.strip().splitlines()
+        if target.screen_bounds and len(lines) == 8:
+            sb, tb = target.screen_bounds, target.bounds
+            reach = 332.0
+            excess = tb["x"] + tb["width"] + reach - sb["x"] - sb["width"]
+            new_width = float(lines[6]) - excess
+            if excess > 4 and tb["x"] - reach < sb["x"] and new_width >= 720:
+                description = self.run(
+                    FIT_WINDOW_SCRIPT, [str(path), str(round(new_width, 1))]
+                )
+                target = self._target(path, description)
+        return target
 
     def flush_unsaved_changes(self, target: NativeTarget, path: Path) -> bool:
         result = self.run(FLUSH_SCRIPT, [str(path.expanduser().resolve())]).strip()
@@ -307,9 +425,8 @@ def open_native_document(
     """Run one serial document owner; only progress writes run off its thread."""
     from glass_session import _TurnProgress
 
-    # Capture the origin before even Excel's first save can rewrite ZIP metadata.
-    if not session.journal.read().get("origin"):
-        session.save_checkpoint("Before Glass")
+    # Opening is read-only; preserve pre-save bytes without creating history.
+    initial_bytes = session.path.read_bytes()
     target = adapter.open_and_target(session.path, sheet=getattr(args, "sheet", None))
     passive = bool(getattr(args, "passive", False))
     last_locator = suppressed_locator = None
@@ -360,6 +477,12 @@ def open_native_document(
                     "Excel refresh failed; reopen Glass before further workbook operations"
                 )
             if adapter.flush_unsaved_changes(target, session.path):
+                with session.journal.locked() as data:
+                    if not data.get("origin"):
+                        session.journal._capture_origin(
+                            data, {str(session.path): initial_bytes}
+                        )
+                        session.journal.save(data)
                 session._invalidate_cache()
 
         def reload():

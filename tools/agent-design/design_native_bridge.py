@@ -74,6 +74,7 @@ class NativeTarget:
     name: str | None = None
     runtime: str | None = None
     metro_url: str | None = None
+    screen_bounds: dict[str, float] | None = None
 
     def arguments(self) -> list[str]:
         return ["--pid", str(self.pid), "--window-id", str(self.window_id)]

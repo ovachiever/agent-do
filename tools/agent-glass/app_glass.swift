@@ -82,7 +82,8 @@ func decode(_ line: String) throws -> [String: Any] {
       ["x", "y", "width", "height"].allSatisfy({ key in
         guard let number = bounds[key] else { return false }
         return CFGetTypeID(number) != CFBooleanGetTypeID()
-          && number.doubleValue.isFinite && number.doubleValue >= 0
+          && number.doubleValue.isFinite
+          && (!["width", "height"].contains(key) || number.doubleValue >= 0)
       })
     else { throw invalid() }
   case "host_selection":
@@ -110,10 +111,15 @@ func argument(_ key: String) -> String? {
   guard let index = arguments.firstIndex(of: key), index + 1 < arguments.count else { return nil }
   return arguments[index + 1]
 }
+func cocoa(_ r: CGRect) -> CGRect {
+  let top = NSScreen.screens.first?.frame.maxY ?? 0
+  return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
+}
 func windows(matchingArguments: Bool = true) -> [[String: Any]] {
   let rows =
     CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]] ?? []
+  let screens = NSScreen.screens.map { cocoa($0.visibleFrame) }
   return rows.compactMap { row in
     guard (row[kCGWindowLayer as String] as? Int) == 0,
       let raw = row[kCGWindowBounds as String] as? [String: Any],
@@ -134,6 +140,7 @@ func windows(matchingArguments: Bool = true) -> [[String: Any]] {
     if matchingArguments, let filter = argument("--window-id"), Int(filter) != id { return nil }
     return [
       "window_id": id, "pid": pid, "owner_name": owner, "title": title, "bounds": rectJSON(bounds),
+      "screen_bounds": rectJSON(hostScreen(bounds, screens)),
     ]
   }
 }
@@ -1742,10 +1749,6 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
     render()
   }
-  func cocoa(_ r: CGRect) -> CGRect {
-    let top = NSScreen.screens.first?.frame.maxY ?? 0
-    return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
-  }
   func dockBlade() {
     // cocoa() is its own inverse, so it also turns visible frames into top-left rects.
     let screen = hostScreen(lastBounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
@@ -1892,7 +1895,9 @@ func selfTest() throws {
       "retarget rejects malformed " + key)
   }
   for key in ["x", "y", "width", "height"] {
-    for value: Any in [-1, true, "10", NSNull()] {
+    for value: Any
+      in (["width", "height"].contains(key) ? [-1, true, "10", NSNull()] : [true, "10", NSNull()])
+    {
       var target = documentTarget
       var bounds = rectJSON(window).mapValues { $0 as Any }
       bounds[key] = value
@@ -2544,6 +2549,13 @@ func selfTest() throws {
 do {
   if arguments.contains("--self-test") {
     try selfTest()
+  } else if arguments.contains("--validate-commands") {
+    var count = 0
+    while let line = readLine() {
+      _ = try decode(line)
+      count += 1
+    }
+    emit(["ok": true, "commands": count])
   } else if arguments.contains("--list-windows") {
     emit(windows())
   } else if arguments.contains("--dump-ax") || arguments.contains("--hud") {

@@ -1,6 +1,7 @@
 """Hermetic native host tests; AppleScript is compiled, never executed."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -73,6 +74,82 @@ class AdapterTests(unittest.TestCase):
         with patch.object(desktop.time, "monotonic", side_effect=[0, 6]):
             with self.assertRaisesRegex(core.GlassError, "unambiguous"):
                 self.adapter._target(self.path, "")
+
+    def test_empty_titles_match_pane_geometry_and_stacked_rank(self):
+        front = window(2942, "")
+        front["bounds"] = dict(x=0, y=30, width=2560, height=1327)
+        back = window(2943, "")
+        back["bounds"] = dict(x=579, y=274, width=1402, height=859)
+        # The canonical onscreen window list excludes the minimized third workbook.
+        self.lister.return_value = [front, back]
+        description = "Book.xlsx\nBook\n1\n2\n1\n84\n2558\n1131"
+        self.assertEqual(self.adapter._target(self.path, description).window_id, 2942)
+        self.lister.return_value = [dict(front, window_id=42), front]
+        self.assertEqual(self.adapter._target(self.path, description).window_id, 42)
+        self.assertEqual(
+            self.adapter._target(
+                self.path, description.replace("\n1\n2\n", "\n2\n2\n")
+            ).window_id,
+            2942,
+        )
+
+    def test_rank_requires_matching_count_without_geometry(self):
+        self.lister.return_value = [window(3, ""), window(4, "")]
+        description = "Book\nBook\n2\n2\n999\n999\n2000\n500"
+        self.assertEqual(self.adapter._target(self.path, description).window_id, 4)
+        with patch.object(desktop.time, "monotonic", side_effect=[0, 6]):
+            with self.assertRaisesRegex(core.GlassError, "unambiguous"):
+                self.adapter._target(
+                    self.path, description.replace("\n2\n2\n", "\n2\n3\n")
+                )
+
+    def test_monitor_fit_uses_local_screen_and_refreshes_target(self):
+        for x, y in ((0, 30), (-2560, 30), (0, -1440), (2560, -1440)):
+            with self.subTest(x=x, y=y):
+                before = window(2942, "")
+                before.update(
+                    bounds=dict(x=x, y=y, width=2560, height=1327),
+                    screen_bounds=dict(x=x, y=y, width=2560, height=1327),
+                )
+                after = dict(before, bounds=dict(x=x, y=y, width=2228, height=1327))
+                self.lister.side_effect = [[before], [after]]
+                self.runner.side_effect = [
+                    f"Book\nBook\n1\n1\n{x + 1}\n{y + 54}\n2558\n1131",
+                    f"Book\nBook\n1\n1\n{x + 1}\n{y + 54}\n2226\n1131",
+                ]
+                self.runner.reset_mock()
+                with patch.object(self.adapter, "is_available", return_value=True):
+                    target = self.adapter.open_and_target(self.path)
+                self.assertEqual(self.runner.call_count, 2)
+                self.assertEqual(
+                    self.runner.call_args.args,
+                    (desktop.FIT_WINDOW_SCRIPT, [str(self.path), "2226.0"]),
+                )
+                self.assertLessEqual(
+                    target.bounds["x"] + target.bounds["width"] + 328,
+                    target.screen_bounds["x"] + target.screen_bounds["width"],
+                )
+
+    def test_fit_preserves_windows_with_room_and_minimum_width(self):
+        for x, width, screen_width in (
+            (0, 900, 2560),
+            (400, 2160, 2560),
+            (0, 900, 1000),
+        ):
+            with self.subTest(x=x, width=width):
+                row = window()
+                row.update(
+                    bounds=dict(x=x, y=30, width=width, height=900),
+                    screen_bounds=dict(x=0, y=30, width=screen_width, height=900),
+                )
+                self.lister.return_value = [row]
+                self.runner.return_value = (
+                    f"Book\nBook\n1\n1\n{x + 1}\n84\n{width - 2}\n700"
+                )
+                self.runner.reset_mock()
+                with patch.object(self.adapter, "is_available", return_value=True):
+                    self.adapter.open_and_target(self.path)
+                self.assertEqual(self.runner.call_count, 1)
 
     def test_flush_requires_explicit_acknowledgement(self):
         for reply, expected in (("saved\n", True), ("unchanged\n", False)):
@@ -170,7 +247,14 @@ class AdapterTests(unittest.TestCase):
     )
     def test_applescript_compiles_without_executing_excel(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name in ("OPEN", "FLUSH", "SELECTION", "NAVIGATE", "RELOAD"):
+            for name in (
+                "OPEN",
+                "FLUSH",
+                "SELECTION",
+                "NAVIGATE",
+                "RELOAD",
+                "FIT_WINDOW",
+            ):
                 with self.subTest(script=name):
                     result = subprocess.run(
                         ["osacompile", "-o", str(Path(directory) / f"{name}.scpt")],
@@ -228,7 +312,10 @@ class NativeLoopTests(unittest.TestCase):
         self.addCleanup(self.session.close)
         self.session.model_router = Mock(return_value=self.router)
         self.target = desktop.NativeTarget(**window(title=self.path.name))
-        self.adapter = Mock(target_hint="this workbook", quick_start="Select cells")
+        self.adapter = Mock(
+            target_hint=desktop.ExcelDesktopAdapter.target_hint,
+            quick_start=desktop.ExcelDesktopAdapter.quick_start,
+        )
         self.adapter.open_and_target.return_value = self.target
         self.adapter.flush_unsaved_changes.return_value = False
         self.adapter.read_selection.return_value = self.selection("B4")
@@ -313,6 +400,65 @@ class NativeLoopTests(unittest.TestCase):
         self.assertTrue(self.hud.closed)
         return self.hud.sent
 
+    def test_open_and_unchanged_answer_create_no_origin_or_checkpoint(self):
+        self.run_loop([{"kind": "ready"}, {"kind": "closed"}])
+        self.assertFalse(self.session.journal.path.exists())
+        self.assertNotIn("origin", self.session.journal.read())
+        self.run_loop([{"kind": "interact", "prompt": "Explain price"}])
+        self.assertNotIn("origin", self.session.journal.read())
+        self.assertEqual(self.session.journal.read().get("checkpoints", []), [])
+
+    @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
+    def test_real_swift_decodes_exact_document_commands_without_windows(self):
+        self.adapter.reload_from_disk.return_value = desktop.NativeTarget(
+            **dict(
+                window(2, self.path.name),
+                bounds=dict(x=-2560, y=-1440, width=900, height=700),
+            ),
+            screen_bounds=dict(x=-2560, y=-1440, width=2560, height=1440),
+        )
+        sent = self.run_loop(
+            [
+                {"kind": "ready"},
+                {"kind": "save_checkpoint", "label": "Manual"},
+                {"kind": "revert_to", "target_id": "original"},
+            ]
+        )
+        commands = [
+            m
+            for m in sent
+            if m["type"] in {"blade_state", "host_selection", "tracking", "retarget"}
+        ]
+        self.assertEqual(
+            {m["type"] for m in commands},
+            {"blade_state", "host_selection", "tracking", "retarget"},
+        )
+        retarget = next(m["target"] for m in commands if m["type"] == "retarget")
+        self.assertEqual(
+            set(retarget), {"window_id", "pid", "owner_name", "title", "bounds"}
+        )
+        binary = desktop.ensure_canvas_glass_binary()
+        result = subprocess.run(
+            [str(binary), "--validate-commands"],
+            input="".join(json.dumps(m) + "\n" for m in commands),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(
+            json.loads(result.stdout), {"ok": True, "commands": len(commands)}
+        )
+        invalid = dict(commands[0], quick_start="Select cells")
+        rejected = subprocess.run(
+            [str(binary), "--validate-commands"],
+            input=json.dumps(invalid),
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+
     def test_live_selection_clear_suppression_and_change(self):
         def change():
             self.adapter.read_selection.return_value = self.selection("B6")
@@ -351,6 +497,7 @@ class NativeLoopTests(unittest.TestCase):
         self.adapter.reload_from_disk.assert_not_called()
         origin = self.session.journal.read()["origin"]["files"][str(self.path)]
         self.assertEqual(origin["sha256"], hashlib.sha256(self.original).hexdigest())
+        self.assertEqual(self.session.journal.read().get("checkpoints", []), [])
         thread = self.session.store.list_threads()[0]
         self.assertEqual(thread["anchor"]["locator"], self.selection("B4")["locator"])
 
