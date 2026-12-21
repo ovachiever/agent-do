@@ -30,7 +30,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from xml.etree import ElementTree as ET
 
 NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -1684,7 +1684,9 @@ class ExcelGlassServer:
 
         model = load_workbook_model(self.path)
         graph = FormulaGraph(model)
+        blade = self.glass.blade_state()
         return {
+            **blade,
             "name": self.path.name,
             "date1904": model.date1904,
             "model_controls": {
@@ -1744,9 +1746,76 @@ class ExcelGlassServer:
                 }
                 for t in self.glass.store.list_threads(status="open")
             ],
-            "capabilities": {"ask": True, "natural_language_edit": True},
+            "capabilities": {
+                **blade["capabilities"],
+                "ask": True,
+                "natural_language_edit": not blade["capabilities"]["passive"],
+            },
             "integrity": verify_workbook_integrity(model),
         }
+
+    def interact(self, body):
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("A prompt is required")
+        scope = body.get("scope", "selection")
+        if scope not in {"selection", "workbook"}:
+            raise ValueError("Scope must be selection or workbook")
+        self.glass.router = self.glass.model_router(body)
+        anchor = self.glass.anchor(
+            excel_select({} if scope == "workbook" else body, self.path)
+        )
+        if scope == "workbook":
+            self._context({"scope": "workbook"})  # Enforce the workbook context bound.
+            anchor.label = "Whole workbook"
+            anchor.locator["scope"] = "workbook"
+        result = self.glass.interact(
+            prompt, anchor=anchor, thread_id=body.get("thread_id")
+        )
+        # Contradictions belong to the persisted turn, so refresh and replies
+        # retain the evidence returned by the shared question router.
+        if result.get("thread") and result.get("contradictions"):
+            with self.glass.store.locked() as data:
+                thread = next(
+                    t
+                    for t in data["threads"]
+                    if t["thread_id"] == result["thread"]["thread_id"]
+                )
+                thread["turns"][-1]["contradictions"] = result["contradictions"]
+                self.glass.store.save(data)
+        return {**result, "blade_state": self.workbook()}
+
+    def version_action(self, action, body):
+        if action == "new_chat":
+            result = self.glass.new_chat()
+        elif action == "save_checkpoint":
+            result = self.glass.save_checkpoint(body.get("label"))
+        elif action == "revert_to":
+            result = self.glass.revert_to(body["target_id"])
+        elif action == "export":
+            result = self.glass.export_copy(
+                body["path"], source_id=body.get("source_id", "current")
+            )
+        else:
+            raise ValueError("Unknown version action")
+        # workbook() reloads from disk, including after a snapshot restoration.
+        state = self.workbook()
+        if action == "revert_to" and not state["integrity"]["ok"]:
+            raise IntegrityError(state["integrity"]["errors"])
+        return {**result, "blade_state": state}
+
+    def export_download(self, source_id):
+        # Export through the journal to a fresh inode outside the history vault.
+        # The response contains only document bytes, never Glass identity xattrs.
+        with tempfile.TemporaryDirectory(
+            prefix=".glass-download-", dir=self.path.parent
+        ) as directory:
+            path = Path(directory) / self.path.name
+            self.glass.export_copy(path, source_id=source_id)
+            integrity = verify_workbook_integrity(path)
+            if not integrity["ok"]:
+                raise IntegrityError(integrity["errors"])
+            return path.read_bytes()
 
     def _context(self, body):
         model = load_workbook_model(self.path)
@@ -1824,7 +1893,11 @@ class ExcelGlassServer:
         }
 
     def lifecycle(self, action, body):
-        if action in {"revert_all", "start_over", "lock_baseline"} and self.glass.option("passive", False):
+        if action in {
+            "revert_all",
+            "start_over",
+            "lock_baseline",
+        } and self.glass.option("passive", False):
             raise ValueError("Passive mode does not permit edits or baseline changes")
         if action == "delete_thread":
             self.glass.store.delete_thread(body["thread_id"])
@@ -1852,14 +1925,18 @@ class ExcelGlassServer:
             def log_message(self, *_):
                 pass
 
-            def reply(self, code, payload, content_type="application/json"):
+            def reply(
+                self, code, payload, content_type="application/json", headers=None
+            ):
                 content = (
                     json.dumps(payload, allow_nan=False).encode()
                     if content_type == "application/json"
                     else payload
                 )
                 self.send_response(code)
-                self.send_header("Content-Type", content_type + "; charset=utf-8")
+                self.send_header("Content-Type", content_type)
+                for name, value in (headers or {}).items():
+                    self.send_header(name, value)
                 self.send_header("Content-Length", str(len(content)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
@@ -1917,15 +1994,51 @@ class ExcelGlassServer:
                             result = studio._context(body)
                         elif parsed.path == "/api/ask" and post:
                             result = studio.ask(body)
+                        elif parsed.path == "/api/interact" and post:
+                            result = studio.interact(body)
+                        elif post and parsed.path in {
+                            "/api/new_chat",
+                            "/api/save_checkpoint",
+                            "/api/revert_to",
+                            "/api/export",
+                        }:
+                            result = studio.version_action(
+                                parsed.path.rsplit("/", 1)[1], body
+                            )
+                        elif parsed.path == "/api/export_download":
+                            content = studio.export_download(
+                                body.get("source_id", "current")
+                            )
+                            suffix = studio.path.suffix.lower()
+                            mime = {
+                                ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                ".csv": "text/csv; charset=utf-8",
+                                ".tsv": "text/tab-separated-values; charset=utf-8",
+                            }.get(suffix, "application/octet-stream")
+                            filename = studio.path.stem + "-copy" + suffix
+                            safe_name = re.sub(r"[^A-Za-z0-9 ._()-]", "_", filename)
+                            return self.reply(
+                                200,
+                                content,
+                                mime,
+                                {
+                                    "Content-Disposition": f"attachment; filename=\"{safe_name}\"; filename*=UTF-8''{quote(filename)}"
+                                },
+                            )
                         elif parsed.path == "/api/apply" and post:
                             result = studio.apply(body)
                         elif parsed.path == "/api/undo" and post:
                             result = studio.undo(body)
                         elif post and parsed.path in {
-                            "/api/delete_thread", "/api/clear_threads", "/api/revert_all",
-                            "/api/start_over", "/api/lock_baseline",
+                            "/api/delete_thread",
+                            "/api/clear_threads",
+                            "/api/revert_all",
+                            "/api/start_over",
+                            "/api/lock_baseline",
                         }:
-                            result = studio.lifecycle(parsed.path.rsplit("/", 1)[1], body)
+                            result = studio.lifecycle(
+                                parsed.path.rsplit("/", 1)[1], body
+                            )
                         else:
                             return self.reply(404, {"error": "Unknown endpoint"})
                         self.reply(200, result)
