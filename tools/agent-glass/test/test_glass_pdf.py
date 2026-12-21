@@ -7,6 +7,7 @@ No --ui, NSApplication launch, desktop installation, or model API call occurs.
 from __future__ import annotations
 
 import json
+import base64
 import os
 from pathlib import Path
 import re
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 import zlib
@@ -35,6 +37,7 @@ def fixture(
     form: bool = False,
     dark: bool = False,
     font_size: int = 14,
+    keywords: str | None = None,
 ) -> None:
     """Small real vector PDF, including a selectable table and optional RGB image."""
     objects: list[bytes] = [
@@ -96,10 +99,14 @@ def fixture(
     objects[1] = (
         f"<< /Type /Pages /Count {len(pages)} /Kids [{' '.join(kids)}] >>".encode()
     )
-    write_fixture_objects(path, objects)
+    info_id = None
+    if keywords is not None:
+        objects.append(f"<< /Keywords ({keywords}) >>".encode())
+        info_id = len(objects)
+    write_fixture_objects(path, objects, info_id=info_id)
 
 
-def write_fixture_objects(path, objects):
+def write_fixture_objects(path, objects, *, info_id=None):
     data = bytearray(b"%PDF-1.4\n")
     offsets = [0]
     for i, obj in enumerate(objects, 1):
@@ -110,7 +117,11 @@ def write_fixture_objects(path, objects):
     for offset in offsets[1:]:
         data.extend(f"{offset:010d} 00000 n \n".encode())
     data.extend(
-        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+        (
+            f"trailer\n<< /Size {len(offsets)} /Root 1 0 R"
+            + (f" /Info {info_id} 0 R" if info_id else "")
+            + f" >>\nstartxref\n{xref}\n%%EOF\n"
+        ).encode()
     )
     path.write_bytes(data)
 
@@ -968,6 +979,359 @@ class PdfIntegration(unittest.TestCase):
             pdf.apply_orphan_pdf_edit(
                 self.orphan, [{"type": "delete_pages", "pages": [1]}], index=index
             )
+
+    def test_filtered_index_keeps_document_page_numbers_and_count(self):
+        with patch.object(pdf, "_native", wraps=pdf._native) as native:
+            index = pdf.index_pdf_document(self.binder, pages=[3, 1])
+        native.assert_called_once_with("--inspect", str(self.binder), "--pages", "3,1")
+        self.assertEqual(index.page_count, 3)
+        self.assertEqual({p.page for p in index.pages}, {1, 3})
+        self.assertIn("Cash forecast", index.page(3).text)
+        with self.assertRaisesRegex(pdf.PdfError, "not indexed"):
+            index.page(2)
+        for pages in ([], [0], [-1], [True], [1.5], [4]):
+            with self.subTest(pages=pages), self.assertRaises(pdf.PdfError):
+                pdf.index_pdf_document(self.binder, pages=pages)
+        with patch.object(pdf.shutil, "which", return_value=None):
+            portable = pdf.index_pdf_document(self.binder, pages=[3])
+        self.assertEqual(portable.page_count, 3)
+        self.assertEqual([p.page for p in portable.pages], [3])
+
+    def test_multipage_orphan_splice_preserves_untouched_vector_bytes_and_work_budget(
+        self,
+    ):
+        source = self.work / "vector-binder.pdf"
+        fixture(
+            source,
+            [[f"Member {n}", "Selectable vector body"] for n in range(41)],
+            form=True,
+        )
+        before = source.read_bytes()
+        streams = re.findall(rb"stream\n(.*?)\nendstream", before, re.S)
+        untouched_pixels = self.pixels(source, 2)
+        index = pdf.index_pdf_document(source)
+        started = time.monotonic()
+        with patch.object(pdf, "_native", wraps=pdf._native) as native:
+            result = pdf.apply_orphan_pdf_edit(
+                source,
+                [
+                    {
+                        "type": "replace_rect_text",
+                        "page": 1,
+                        "quote": "Member 0",
+                        "text": "Updated member",
+                        "font_size": 14,
+                    }
+                ],
+                index=index,
+            )
+        elapsed = time.monotonic() - started
+        # A deterministic speed budget: exactly one single-page mutation and
+        # one single-page inspection, regardless of the binder's page count.
+        self.assertEqual(
+            [c.args[0] for c in native.call_args_list], ["--mutate", "--inspect"]
+        )
+        inspect = native.call_args_list[1].args
+        self.assertEqual(inspect[2:], ("--pages", "1"))
+        self.assertNotEqual(inspect[1], str(source))
+        after = source.read_bytes()
+        for stream in streams[2:]:
+            self.assertIn(stream, after)
+        self.assertEqual(self.pixels(source, 2), untouched_pixels)
+        # Touched-page rendering can rasterize the edited page. Untouched
+        # Form XObject streams must survive byte-for-byte and stay selectable.
+        text = pdf._run(["pdftotext", "-raw", str(source), "-"]).split("\f")
+        self.assertIn("Updated member", text[0])
+        for n in range(1, 41):
+            self.assertIn(f"Member {n}", text[n])
+        self.assertEqual(result["verifications"]["page_count"], 41)
+        self.assertLess(len(after), len(before) + 1_000_000)
+        print(
+            f"\n41-page splice: {elapsed:.3f}s, {len(before)} -> {len(after)} bytes; 1 page inspected"
+        )
+
+    def test_splice_evaluates_structural_and_region_operations_in_order(self):
+        result = pdf.apply_orphan_pdf_edit(
+            self.binder,
+            [
+                {"type": "reorder_pages", "pages": [3, 1, 2]},
+                {
+                    "type": "replace_rect_text",
+                    "page": 1,
+                    "quote": "02 - Cash forecast",
+                    "text": "Updated forecast",
+                },
+                {"type": "delete_pages", "pages": [2]},
+                {
+                    "type": "replace_rect_text",
+                    "page": 2,
+                    "quote": "01 - Staffing plan",
+                    "text": "Updated staffing",
+                },
+                {
+                    "type": "add_callout",
+                    "page": 2,
+                    "quote": "Hiring starts in April.",
+                    "text": "Review date",
+                },
+                {"type": "reorder_pages", "pages": [2, 1]},
+            ],
+        )
+        self.assertEqual(result["verifications"]["page_count"], 2)
+        index = pdf.index_pdf_document(self.binder)
+        self.assertIn("Updated staffing", index.page(1).text)
+        self.assertIn("Updated forecast", index.page(2).text)
+        self.assertIn("twelve analysts", index.page(1).text)
+
+    def test_structural_only_splice_never_calls_pdfkit_and_single_page_is_copied(self):
+        index = pdf.index_pdf_document(self.binder)
+        original_pixels = self.pixels(self.binder, 3)
+        with patch.object(pdf, "_native") as native, patch.object(
+            pdf, "_run", wraps=pdf._run
+        ) as run:
+            result = pdf.apply_orphan_pdf_edit(
+                self.binder,
+                [
+                    {"type": "reorder_pages", "pages": [3, 1, 2]},
+                    {"type": "delete_pages", "pages": [2, 3, 3]},
+                ],
+                index=index,
+            )
+        native.assert_not_called()
+        self.assertEqual([c.args[0][0] for c in run.call_args_list], ["pdfseparate"])
+        self.assertEqual(result["verifications"]["page_count"], 1)
+        self.assertEqual(self.pixels(self.binder), original_pixels)
+
+    def test_splice_preserves_editorial_records_across_repeat_edits_and_page_moves(
+        self,
+    ):
+        pdf.apply_orphan_pdf_edit(
+            self.binder,
+            [
+                {
+                    "type": "replace_rect_text",
+                    "page": 1,
+                    "quote": "00 - Budget overview",
+                    "text": "First replacement",
+                }
+            ],
+        )
+        index = pdf.index_pdf_document(self.binder)
+        self.assertEqual(index.page(1).replacements[0]["text"], "First replacement")
+        pdf.apply_orphan_pdf_edit(
+            self.binder,
+            [
+                {"type": "reorder_pages", "pages": [3, 2, 1]},
+                {
+                    "type": "replace_rect_text",
+                    "page": 3,
+                    "quote": "First replacement",
+                    "text": "Final replacement",
+                },
+                {"type": "delete_pages", "pages": [2]},
+                {"type": "reorder_pages", "pages": [2, 1]},
+            ],
+            index=index,
+        )
+        result = pdf.index_pdf_document(self.binder)
+        self.assertEqual(result.page_count, 2)
+        self.assertEqual(
+            [r["text"] for r in result.page(1).replacements], ["Final replacement"]
+        )
+        self.assertNotIn("First replacement", result.page(1).text)
+        self.assertEqual(result.page(2).replacements, [])
+
+    def test_legacy_keywords_migrate_once_then_use_lossless_splice(self):
+        records = [
+            [
+                {
+                    "text": "Legacy replacement",
+                    "rect_pt": {"x": 40, "y": 38, "width": 300, "height": 24},
+                    "font_size": 14,
+                    "method": "cover_and_redraw",
+                    "security_redaction": False,
+                }
+            ],
+            [],
+            [],
+        ]
+        encoded = base64.b64encode(json.dumps(records).encode()).decode()
+        fixture(
+            self.binder,
+            [["Legacy replacement"], ["Second heading"], ["Untouched third page"]],
+            form=True,
+            keywords="Glass editorial replacement:" + encoded,
+        )
+        index = pdf.index_pdf_document(self.binder)
+        self.assertTrue(index.metadata["legacy_editorial_metadata"])
+        untouched = self.pixels(self.binder, 3)
+        result = pdf.apply_orphan_pdf_edit(
+            self.binder,
+            [
+                {
+                    "type": "replace_rect_text",
+                    "page": 2,
+                    "quote": "Second heading",
+                    "text": "Second replacement",
+                }
+            ],
+            index=index,
+        )
+        self.assertNotIn("mutations", result["verifications"]["native"])
+        self.assertEqual(self.pixels(self.binder, 3), untouched)
+        migrated = pdf.index_pdf_document(self.binder)
+        self.assertFalse(migrated.metadata["legacy_editorial_metadata"])
+        self.assertEqual(
+            [r["text"] for r in migrated.page(1).replacements], ["Legacy replacement"]
+        )
+        self.assertEqual(
+            [r["text"] for r in migrated.page(2).replacements], ["Second replacement"]
+        )
+        with patch.object(pdf, "_native", wraps=pdf._native) as native:
+            pdf.apply_orphan_pdf_edit(
+                self.binder,
+                [{"type": "reorder_pages", "pages": [3, 1, 2]}],
+                index=migrated,
+            )
+        native.assert_not_called()
+        moved = pdf.index_pdf_document(self.binder)
+        self.assertEqual(moved.page(2).replacements[0]["text"], "Legacy replacement")
+        self.assertEqual(moved.page(3).replacements[0]["text"], "Second replacement")
+
+    def test_orphan_session_reuses_untouched_index_after_publish_and_reedit(self):
+        source = self.orphan_dir / "cached.pdf"
+        fixture(
+            source,
+            [["First heading"], ["Second heading"], ["Third heading"]],
+            form=True,
+        )
+        session = GlassSession(core.classify_target(str(source)))
+        self.addCleanup(session.close)
+        with patch.object(
+            pdf, "index_pdf_document", wraps=pdf.index_pdf_document
+        ) as inspect:
+            for old, new in (
+                ("First heading", "Second version"),
+                ("Second version", "Final version"),
+            ):
+                anchor = session.anchor(f"p1:'{old}'")
+                plan = {
+                    "summary": "Edit heading",
+                    "edits": [
+                        {
+                            "type": "replace_rect_text",
+                            "page": 1,
+                            "quote": old,
+                            "text": new,
+                        }
+                    ],
+                }
+                with patch.object(session, "_plan", return_value=plan):
+                    session.apply("Rewrite heading", anchor=anchor)
+                cached, _ = session._pdf_state()
+                self.assertIn(new, cached.page(1).text)
+                self.assertIn("Third heading", cached.page(3).text)
+                self.assertEqual(cached.sha256, pdf._sha(source))
+            self.assertEqual(
+                inspect.call_count, 3
+            )  # One initial binder + two touched pages.
+            self.assertEqual(
+                [c.kwargs for c in inspect.call_args_list[1:]],
+                [{"pages": [1]}, {"pages": [1]}],
+            )
+            fixture(source, [["External change"]])
+            self.assertEqual(session._pdf_state()[0].page_count, 1)
+            self.assertEqual(inspect.call_count, 4)
+
+    def test_invalid_operations_fail_before_any_pdf_processing(self):
+        index = pdf.index_pdf_document(self.binder)
+        before = self.binder.read_bytes()
+        invalid = [
+            {"type": "unknown"},
+            *[{"type": "add_highlight", "page": n, "x": 40} for n in (0, 4, True, "1")],
+            *[
+                {"type": "delete_pages", "pages": ns}
+                for ns in ([], [0], [4], [1, 2, 3])
+            ],
+            *[
+                {"type": "reorder_pages", "pages": ns}
+                for ns in ([1, 1, 3], [1, 2], [1, 2, 4])
+            ],
+        ]
+        with patch.object(pdf, "_native") as native, patch.object(pdf, "_run") as run:
+            for op in invalid:
+                with self.subTest(op=op), self.assertRaises(pdf.PdfError):
+                    pdf.apply_orphan_pdf_edit(self.binder, [op], index=index)
+            with self.assertRaises(pdf.PdfError):
+                pdf.apply_orphan_pdf_edit(
+                    self.binder,
+                    [
+                        {"type": "delete_pages", "pages": [1]},
+                        {"type": "add_highlight", "page": 3, "x": 40},
+                    ],
+                    index=index,
+                )
+        native.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(self.binder.read_bytes(), before)
+
+    def test_splice_failure_and_prepare_only_preserve_original(self):
+        index = pdf.index_pdf_document(self.binder)
+        before = self.binder.read_bytes()
+        operation = {
+            "type": "replace_rect_text",
+            "page": 2,
+            "quote": "01 - Staffing plan",
+            "text": "Updated staffing",
+        }
+        run = pdf._run
+
+        def fail_merge(args, **kwargs):
+            if args[0] == "pdfunite":
+                raise pdf.PdfError("merge failed")
+            return run(args, **kwargs)
+
+        with patch.object(pdf, "_run", side_effect=fail_merge), self.assertRaisesRegex(
+            pdf.PdfError, "merge failed"
+        ):
+            pdf.apply_orphan_pdf_edit(self.binder, [operation], index=index)
+        self.assertEqual(self.binder.read_bytes(), before)
+        result = pdf.apply_orphan_pdf_edit(
+            self.binder, [operation], index=index, prepare_only=True
+        )
+        self.assertEqual(self.binder.read_bytes(), before)
+        self.assertNotEqual(
+            Path(result["units"][0]["after_blob_path"]).read_bytes(), before
+        )
+
+    def test_native_path_without_splice_tools_scopes_verification(self):
+        which = pdf.shutil.which
+        for missing in ("pdfseparate", "pdfunite"):
+            with self.subTest(missing=missing):
+                index = pdf.index_pdf_document(self.binder)
+                with patch.object(
+                    pdf.shutil,
+                    "which",
+                    side_effect=lambda name: None if name == missing else which(name),
+                ), patch.object(
+                    pdf, "index_pdf_document", wraps=pdf.index_pdf_document
+                ) as inspect:
+                    result = pdf.apply_orphan_pdf_edit(
+                        self.binder,
+                        [
+                            {
+                                "type": "replace_rect_text",
+                                "page": 2,
+                                "quote": "01 - Staffing plan",
+                                "text": "Updated staffing",
+                            }
+                        ],
+                        index=index,
+                        prepare_only=True,
+                    )
+                self.assertEqual(inspect.call_count, 1)
+                self.assertEqual(inspect.call_args.kwargs, {"pages": [2]})
+                self.assertEqual(result["verifications"]["page_count"], 3)
 
     def test_orphan_vector_edit_metadata_and_binary_revert(self):
         self.assertFalse(pdf.discover_pdf_sources(self.orphan).paths)

@@ -445,6 +445,15 @@ class GlassSession:
             if loc.get("rect_pt") and not loc.get("quote"):
                 return True
             index, _ = self._pdf_state()
+            if not visual and loc.get("quote") and loc.get("page"):
+                matched = [
+                    line
+                    for line in index.page(int(loc["page"])).lines
+                    if pdf._normal(str(loc["quote"]))
+                    in pdf._normal(str(line.get("text", "")))
+                ]
+                if matched and all(not line.get("ocr") for line in matched):
+                    return False
             pages = [index.page(int(loc["page"]))] if "page" in loc else index.pages
             return visual or any(
                 not row.lines or any(line.get("ocr") for line in row.lines)
@@ -1054,8 +1063,14 @@ class GlassSession:
                     prepare_only=True,
                 )
             else:
+                orphan_index, orphan_sources = self._pdf_state()
+                orphan_signature = self._pdf_signature(orphan_sources)
                 result = pdf.apply_orphan_pdf_edit(
-                    self.path, plan["edits"], summary=plan["summary"], prepare_only=True
+                    self.path,
+                    plan["edits"],
+                    index=orphan_index,
+                    summary=plan["summary"],
+                    prepare_only=True,
                 )
             if context["sources"]:
                 result["verifications"]["source_paths"] = [
@@ -1078,6 +1093,18 @@ class GlassSession:
             finally:
                 self.journal.rebuild_callback = rebuild
                 self._invalidate_cache()
+            if result.get("index") is not None:
+                # Reuse untouched pages after publishing the verified candidate.
+                # External edits or source-binding changes still invalidate it.
+                with self._cache_lock:
+                    signature = self._pdf_signature(orphan_sources)
+                    if (
+                        signature[:2] == orphan_signature[:2]
+                        and signature[2][1:] == orphan_signature[2][1:]
+                        and pdf._sha(self.path) == result["index"].sha256
+                        and signature == self._pdf_signature(orphan_sources)
+                    ):
+                        self._pdf_cache = (signature, result["index"], orphan_sources)
         else:
             from glass_web_app import (
                 LiveEditSession,

@@ -22,6 +22,7 @@ func require(_ condition: Bool, _ message: String) throws {
   if !condition { throw Failure(message) }
 }
 let editorialMarker = "Glass editorial replacement:"
+let editorialPageMarker = "urn:agent-do:glass-editorial:"
 func editorialRecords(_ page: PDFPage) -> [[String: Any]] {
   page.annotations.compactMap { annotation in
     guard annotation.userName == "Glass editorial replacement", let content = annotation.contents,
@@ -43,10 +44,27 @@ func addEditorialRecord(_ record: [String: Any], to page: PDFPage) throws {
 func openPDF(_ path: String) throws -> PDFDocument {
   guard let doc = PDFDocument(url: URL(fileURLWithPath: path)), !doc.isLocked, doc.pageCount > 0
   else { throw Failure("Cannot read unlocked PDF: \(path)") }
-  // Embedded metadata travels with the PDF and the Core binary-artifact journal.
-  // Rehydrate only invisible editorial records; never re-draw already baked ink.
+  // Page-local carriers survive lossless splitting, merging and reordering.
+  // Remove transport links in memory, then rehydrate the invisible records.
+  var hasPageRecords = false
+  for i in 0..<doc.pageCount {
+    guard let page = doc.page(at: i) else { throw Failure("Missing editorial page") }
+    for annotation in page.annotations {
+      guard let url = annotation.url?.absoluteString, url.hasPrefix(editorialPageMarker) else {
+        continue
+      }
+      guard let data = Data(base64Encoded: String(url.dropFirst(editorialPageMarker.count))),
+        let records = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
+      else { throw Failure("Invalid Glass page editorial metadata") }
+      hasPageRecords = true
+      page.removeAnnotation(annotation)
+      for record in records { try addEditorialRecord(record, to: page) }
+    }
+  }
+  // Existing documents remain readable; new writes use page-local carriers.
+  // Never re-draw already baked ink while rehydrating either representation.
   let keywords = doc.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []
-  for keyword in keywords where keyword.hasPrefix(editorialMarker) {
+  for keyword in keywords where !hasPageRecords && keyword.hasPrefix(editorialMarker) {
     guard let data = Data(base64Encoded: String(keyword.dropFirst(editorialMarker.count))),
       let rows = try JSONSerialization.jsonObject(with: data) as? [[[String: Any]]],
       rows.count == doc.pageCount
@@ -101,13 +119,8 @@ func writePDF(_ pages: [PDFPage], to path: String, attributes: [AnyHashable: Any
   ] {
     if let value = attributes[key] as? String { info[native] = value }
   }
-  var keywords = (attributes[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []).filter {
+  let keywords = (attributes[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? []).filter {
     !$0.hasPrefix(editorialMarker)
-  }
-  let records = pages.map(editorialRecords)
-  if records.contains(where: { !$0.isEmpty }) {
-    keywords.append(
-      editorialMarker + (try JSONSerialization.data(withJSONObject: records)).base64EncodedString())
   }
   info[kCGPDFContextKeywords] = keywords
   guard let cg = CGContext(temporary as CFURL, mediaBox: nil, info as CFDictionary) else {
@@ -139,6 +152,14 @@ func writePDF(_ pages: [PDFPage], to path: String, attributes: [AnyHashable: Any
       annotation.draw(with: .mediaBox, in: cg)
     }
     cg.restoreGState()
+    let records = editorialRecords(page)
+    if !records.isEmpty {
+      let encoded = try JSONSerialization.data(withJSONObject: records).base64EncodedString()
+      guard let url = URL(string: editorialPageMarker + encoded) else {
+        throw Failure("Cannot encode Glass page editorial metadata")
+      }
+      cg.setURL(url as CFURL, for: CGRect(x: 0, y: 0, width: 0.001, height: 0.001))
+    }
     cg.endPDFPage()
   }
   cg.closePDF()
@@ -306,6 +327,8 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
   let attrs = doc.documentAttributes ?? [:]
   return [
     "page_count": doc.pageCount, "title": attrs[PDFDocumentAttribute.titleAttribute] ?? "",
+    "legacy_editorial_metadata": (attrs[PDFDocumentAttribute.keywordsAttribute] as? [String] ?? [])
+      .contains(where: { $0.hasPrefix(editorialMarker) }),
     "creator": attrs[PDFDocumentAttribute.creatorAttribute] ?? "",
     "producer": attrs[PDFDocumentAttribute.producerAttribute] ?? "", "pages": rows,
   ]

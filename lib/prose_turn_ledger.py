@@ -57,6 +57,7 @@ GENERATOR_SUFFIXES = frozenset({".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".ba
 SKIP_DIR_NAMES = frozenset({
     ".git", ".venv", "venv", "node_modules", ".manna", ".coord", ".zpc", ".dev",
     "dist", "build", "target", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".system_generated", ".user_uploaded",
 })
 SKIP_PATH_SEQUENCES = (("tests", "fixtures"),)
 
