@@ -33,9 +33,20 @@ def array_lines(name: str) -> list[str]:
 
 class InstallSpecCoherence(unittest.TestCase):
     def test_every_registered_claude_hook_has_an_installed_wrapper(self) -> None:
-        registered = {
-            line.split("|")[-2] for line in array_lines("CLAUDE_SETTINGS_SPECS")
-        }
+        rows = array_lines("CLAUDE_SETTINGS_SPECS")
+        seen: set[tuple[str, str]] = set()
+        duplicates: list[tuple[str, str]] = []
+        for line in rows:
+            key = (line.split("|", 1)[0], line.split("|")[-2])
+            if key in seen:
+                duplicates.append(key)
+            seen.add(key)
+        self.assertEqual(
+            duplicates,
+            [],
+            f"CLAUDE_SETTINGS_SPECS splits one hook across multiple rows on an event: {duplicates}",
+        )
+        registered = {line.split("|")[-2] for line in rows}
         installed = {line.split("|")[0] for line in array_lines("CLAUDE_HOOK_SPECS")}
         missing = sorted(registered - installed)
         self.assertEqual(
@@ -207,6 +218,134 @@ class CodexHooksMerge(unittest.TestCase):
             sum(entry["command"] == command for g in groups for entry in g["hooks"]), 1
         )
         self.assertEqual(groups[0]["matcher"], "personal-matcher")
+
+    def test_widened_matcher_migrates_stale_subset_and_cleans_emptied_group(
+        self,
+    ) -> None:
+        codex_cmd = "python3 ~/.codex/hooks/agent-do-pretooluse-check.py"
+        self.seed(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": codex_cmd,
+                                    "timeout": 10,
+                                    "statusMessage": "Checking agent-do tool preference",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+        out = self.merge("apply")
+        self.assertIn(f"UPDATED|PreToolUse|{codex_cmd}", out)
+        pre_groups = json.loads(self.target.read_text())["hooks"]["PreToolUse"]
+        self.assertFalse(any(g.get("matcher") == "Bash" for g in pre_groups))
+        widened = [
+            g for g in pre_groups if g.get("matcher") == "Bash|Agent|Task|spawn_agent"
+        ]
+        self.assertEqual(len(widened), 1)
+        self.assertEqual(widened[0]["hooks"][0]["command"], codex_cmd)
+        self.assertEqual(
+            widened[0]["hooks"][0]["statusMessage"],
+            "Checking agent-do tool preference",
+        )
+        self.assertIn("NOCHANGE|", self.merge("apply"))
+
+        claude_functions = (
+            self.functions
+            + "\n"
+            + re.search(r"CLAUDE_SETTINGS_SPECS=\(\n.*?\n\)", INSTALL, re.S).group(0)
+        )
+        for name in ("claude_settings_stream", "claude_settings_merge"):
+            claude_functions += "\n" + re.search(
+                rf"^{name}\(\) \{{\n.*?^\}}", INSTALL, re.M | re.S
+            ).group(0)
+        claude_env = dict(
+            self.env,
+            CLAUDE_SETTINGS_PATH=str(self.target),
+            CLAUDE_HOOKS_DIR=str(self.home / ".claude/hooks"),
+        )
+        self.seed(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "matcher": "Bash",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "~/.claude/hooks/agent-do-pretooluse-check.py",
+                                    "timeout": 10,
+                                },
+                                {
+                                    "type": "command",
+                                    "command": "~/.claude/hooks/agent-do-zpc-trigger.py",
+                                    "timeout": 5,
+                                },
+                            ],
+                        },
+                        {
+                            "matcher": "",
+                            "hooks": [{"type": "command", "command": "personal-guard"}],
+                        },
+                    ]
+                }
+            }
+        )
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                claude_functions + '\nclaude_settings_merge "$1"',
+                "test",
+                "apply",
+            ],
+            env=claude_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(
+            "UPDATED|PreToolUse|~/.claude/hooks/agent-do-pretooluse-check.py",
+            res.stdout,
+        )
+        self.assertIn(
+            "UPDATED|PreToolUse|~/.claude/hooks/agent-do-zpc-trigger.py", res.stdout
+        )
+        claude_groups = {
+            g.get("matcher", ""): [h["command"] for h in g["hooks"]]
+            for g in json.loads(self.target.read_text())["hooks"]["PreToolUse"]
+        }
+        self.assertNotIn("Bash", claude_groups)
+        self.assertEqual(
+            claude_groups["Bash|Agent|Task"],
+            ["~/.claude/hooks/agent-do-pretooluse-check.py"],
+        )
+        self.assertEqual(
+            claude_groups["Bash|Read|Edit|Write|MultiEdit"],
+            ["~/.claude/hooks/agent-do-zpc-trigger.py"],
+        )
+        self.assertIn("personal-guard", claude_groups[""])
+        res2 = subprocess.run(
+            [
+                "bash",
+                "-c",
+                claude_functions + '\nclaude_settings_merge "$1"',
+                "test",
+                "apply",
+            ],
+            env=claude_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("NOCHANGE|", res2.stdout)
 
     def test_relocated_hooks(self) -> None:
         self.env["CODEX_HOOKS_DIR"] = str(self.home / "relocated")

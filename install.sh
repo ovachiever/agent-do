@@ -242,8 +242,7 @@ CLAUDE_SETTINGS_SPECS=(
     "Stop||agent-do-hygiene-stop-gate.py|30"
     "PreToolUse|Bash|Agent|Task|agent-do-pretooluse-check.py|5"
     "UserPromptSubmit||agent-do-zpc-trigger.py|10"
-    "PreToolUse|Bash|agent-do-zpc-trigger.py|5"
-    "PreToolUse|Read|Edit|Write|MultiEdit|agent-do-zpc-trigger.py|5"
+    "PreToolUse|Bash|Read|Edit|Write|MultiEdit|agent-do-zpc-trigger.py|5"
     "SessionEnd||agent-do-coord-stop.sh|10"
     "PostToolUse|ExitPlanMode|agent-do-zpc-position-nudge.sh|5"
     "PostToolUse|Edit|Write|agent-do-quantity-check.py|5"
@@ -612,32 +611,74 @@ if owned:
         else:
             del hooks[event]
 
+def matcher_tokens(value):
+    return {part for part in value.split("|") if part}
+
+
 if mode == "apply":
     for event, matcher, command, timeout in specs:
         groups = hooks.get(event, [])
         if not isinstance(groups, list):
             fail(f"{target}: hooks.{event} is not a list; refusing to write")
         # Dedupe on the command across every group of the event, not just the
-        # group we would write into. A command registered under some other
-        # matcher is still registered; adding ours would double-fire it.
-        already = any(
-            isinstance(entry, dict) and entry.get("command") == command
-            for group in groups if isinstance(group, dict)
-            for entry in (group.get("hooks") or [])
-        )
-        if already:
-            print(f"PRESENT|{event}|{command}")
-            continue
+        # group we would write into. When an earlier install registered this
+        # exact command under a narrower strict-subset matcher (e.g. "Bash"
+        # before "Bash|Agent|Task"), migrate it in place to the widened matcher
+        # while leaving custom user matchers untouched.
+        matching_groups = [
+            group
+            for group in groups
+            if isinstance(group, dict)
+            and any(
+                isinstance(entry, dict) and entry.get("command") == command
+                for entry in (group.get("hooks") or [])
+            )
+        ]
+        if matching_groups:
+            new_tokens = matcher_tokens(matcher)
+            can_widen = bool(new_tokens) and all(
+                bool(matcher_tokens(group.get("matcher", "")))
+                and matcher_tokens(group.get("matcher", "")) < new_tokens
+                for group in matching_groups
+            )
+            if not can_widen:
+                print(f"PRESENT|{event}|{command}")
+                continue
+            migrated_entry = None
+            surviving_groups = []
+            for group in groups:
+                if group not in matching_groups:
+                    surviving_groups.append(group)
+                    continue
+                entries = group.get("hooks") or []
+                remaining = []
+                for entry in entries:
+                    if isinstance(entry, dict) and entry.get("command") == command:
+                        if migrated_entry is None:
+                            migrated_entry = dict(entry)
+                            migrated_entry.setdefault("type", "command")
+                            migrated_entry.setdefault("timeout", timeout)
+                    else:
+                        remaining.append(entry)
+                if remaining:
+                    group["hooks"] = remaining
+                    surviving_groups.append(group)
+            groups = surviving_groups
+            entry_to_add = migrated_entry or hook_entry(command, timeout)
+            verb = "UPDATED"
+        else:
+            entry_to_add = hook_entry(command, timeout)
+            verb = "ADDED"
         for group in groups:
             if isinstance(group, dict) and group.get("matcher", "") == matcher:
-                group.setdefault("hooks", []).append(hook_entry(command, timeout))
+                group.setdefault("hooks", []).append(entry_to_add)
                 break
         else:
-            groups.append({"matcher": matcher, "hooks": [hook_entry(command, timeout)]})
+            groups.append({"matcher": matcher, "hooks": [entry_to_add]})
         hooks[event] = groups
         data["hooks"] = hooks
         changed.append(command)
-        print(f"ADDED|{event}|{command}")
+        print(f"{verb}|{event}|{command}")
 
 elif mode == "remove":
     owned = {(event, command) for event, _matcher, command, _timeout in specs}
