@@ -849,7 +849,7 @@ class Wave3Integration(unittest.TestCase):
 
     def test_whole_document_and_question_sources(self):
         self.assertEqual(len(self.context(None)["sources"]), 42)
-        self.assertEqual(len(self.context(editing=False)["sources"]), 42)
+        self.assertEqual(len(self.context(editing=False)["sources"]), 2)
         self.assertEqual(
             [p["page"] for p in self.context("p1")["pages"] if "text" in p], [1, 2]
         )
@@ -1156,7 +1156,7 @@ class Wave3Integration(unittest.TestCase):
         command = launch.call_args.args[0]
         self.assertEqual(
             command[-6:],
-            ["--harness", "codex", "--model", "astra", "--effort", "xhigh"],
+            ["--harness", "codex", "--model", "astra", "--effort", "max"],
         )
         self.assertEqual(
             (

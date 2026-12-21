@@ -254,14 +254,14 @@ struct ModelControls: Equatable {
     ("sonnet", "Sonnet 5.5"), ("astra", "Astra"), ("sol", "Sol"),
   ]
   static let efforts = [
-    ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
+    ("auto", "Auto"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
   ]
   static let routes = [
     ("auto", "Auto"), ("claude", "Claude"), ("agy", "Agy"), ("codex", "Codex"), ("api", "API"),
   ]
   var model = "neon"
   var harness = "auto"
-  var effort = "high"
+  var effort = "auto"
   var effortExplicit = false
 
   init() {}
@@ -279,7 +279,7 @@ struct ModelControls: Equatable {
   var pillTitle: String {
     (Self.models.first { $0.0 == model }?.1 ?? model) + " ⌄"
   }
-  /// An effort the user never chose is null, so each model keeps its own default.
+  /// An effort the user never chose is null, so the router adapts it per request.
   var fields: [String: Any] {
     ["model": model, "harness": harness, "effort": effortExplicit ? effort : NSNull()]
   }
@@ -1441,8 +1441,8 @@ func selfTest() throws {
   var controls = blade.controls
   try check(
     ModelControls().pillTitle == "Neon ⌄" && ModelControls().harness == "auto"
-      && ModelControls().effort == "high" && ModelControls().fields["effort"] is NSNull,
-    "default is Neon, High, Auto")
+      && ModelControls().effort == "auto" && ModelControls().fields["effort"] is NSNull,
+    "default is Neon with adaptive effort and Auto route")
   try check(controls.pillTitle == "Sonnet 5.5 ⌄", "pill names the model")
   try check(controls.fields["effort"] is NSNull, "default effort stays with the model")
   controls = controls.choosing("model:opus").choosing("route:claude")

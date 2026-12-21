@@ -771,7 +771,7 @@ class RouterTests(TempCase):
                         kwargs["effort"],
                         kwargs["timeout_seconds"],
                     ),
-                    (name, effort, timeout),
+                    (name, "high", timeout),
                 )
                 self.assertIn("denominators", args[1][0]["content"])
                 self.assertEqual(
@@ -904,9 +904,7 @@ class RouterTests(TempCase):
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(router.harness, backend)
                 self.assertEqual(router.model, key)
-                self.assertEqual(
-                    router.effort, "xhigh" if backend == "codex" else "max"
-                )
+                self.assertEqual(router.effort, "max")
                 self.assertEqual(
                     router.last_backend["model"], harness.MODELS[key].cli_model
                 )
@@ -1673,15 +1671,43 @@ class VaultAndCheckpointTests(TempCase):
         session = self.session(self.file("report.md", "before"))
         with (
             patch.object(session, "ask", return_value={}) as ask,
-            patch.object(session, "apply", return_value={}) as apply,
+            patch.object(session, "_edit_context", return_value=({}, [], "code", "")),
+            patch.object(
+                session.router,
+                "plan_or_answer",
+                side_effect=[
+                    {
+                        "action": "answer",
+                        "thought": "Checking.",
+                        "answer": "Because.",
+                        "citations": [],
+                        "suggested_edit": None,
+                    },
+                    {
+                        "action": "edit",
+                        "thought": "Changing.",
+                        "summary": "Changed.",
+                        "edits": [
+                            {
+                                "file": "report.md",
+                                "search": "before",
+                                "replace": "after",
+                            }
+                        ],
+                    },
+                ],
+            ) as plan,
+            patch.object(session, "_execute_plan", return_value={}) as apply,
         ):
             self.assertEqual(
                 session.interact("Change it", passive=True)["intent"], "ask"
             )
             self.assertEqual(session.interact("Why?")["intent"], "ask")
             self.assertEqual(session.interact("Change it")["intent"], "apply")
-            self.assertEqual(ask.call_count, 2)
+            ask.assert_called_once()
+            self.assertEqual(plan.call_count, 2)
             apply.assert_called_once()
+        session.clear_threads()
         thread = session.store.create_thread(self.anchor(), "Why?", "Because")
         tx = self.edit(session, "before", "after")
         session.store.reply_thread(thread["thread_id"], "And then?", "Next")

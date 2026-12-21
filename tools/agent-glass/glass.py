@@ -53,7 +53,11 @@ def build_parser():
                 "--model", choices=MODEL_CHOICES, default=DEFAULT_MODEL
             )
             command.add_argument("--harness", choices=HARNESS_CHOICES, default="auto")
-            command.add_argument("--effort", choices=EFFORT_CHOICES)
+            command.add_argument(
+                "--effort",
+                choices=EFFORT_CHOICES,
+                help="auto adapts effort to the selected target (default)",
+            )
         if verb == "ask":
             command.add_argument("--thread")
         if verb == "apply":

@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import hashlib
+import importlib.util
+from functools import lru_cache
 import html
 from html.parser import HTMLParser
 import json
@@ -950,6 +952,17 @@ def _to_html(path: Path, text: str) -> str:
     return text
 
 
+def print_html_document(client, preview: Path, output: Path) -> None:
+    client.request({"action": "navigate", "url": preview.as_uri(), "waitUntil": "load"})
+    client.request(
+        {
+            "action": "evaluate",
+            "script": "document.fonts.ready.then(() => { if ([...document.images].some(i => !i.complete || !i.naturalWidth)) { throw new Error('Print asset failed to load'); } return true; })",
+        }
+    )
+    client.request({"action": "pdf", "path": str(output)})
+
+
 def _compile_sources(
     sources: list[tuple[Path, str]],
     css: str,
@@ -957,6 +970,7 @@ def _compile_sources(
     workspace: Path,
     *,
     stylesheets: dict[Path, str] | None = None,
+    print_html: Callable[[Path, Path], None] | None = None,
 ) -> list[int]:
     if not sources:
         raise PdfError("No source members to compile")
@@ -969,7 +983,12 @@ def _compile_sources(
             target = directory / "member.pdf"
             counts.extend(
                 _compile_sources(
-                    [member], css, target, directory, stylesheets=stylesheets
+                    [member],
+                    css,
+                    target,
+                    directory,
+                    stylesheets=stylesheets,
+                    print_html=print_html,
                 )
             )
             members.append(target)
@@ -1036,25 +1055,21 @@ def _compile_sources(
         )
     preview = workspace / "print.html"
     preview.write_text(document)
-    session = "glass-pdf-" + uuid.uuid4().hex[:12]
-    command = ["agent-do", "browse", "--session", session]
-    # agent-browse owns the isolated headless Chromium lifecycle and print path.
-    try:
-        _run([*command, "open", preview.as_uri()])
-        _run([*command, "wait", "--stable", "--timeout-ms", "30000"])
-        _run(
-            [
-                *command,
-                "eval",
-                "document.fonts.ready.then(() => { if ([...document.images].some(i => !i.complete || !i.naturalWidth)) { throw new Error('Print asset failed to load'); } return true; })",
-            ]
-        )
-        _run([*command, "pdf", str(output)])
-    finally:
-        _run([*command, "close"])
+    if print_html is not None:
+        print_html(preview, output)
+    else:
+        from glass_web_app import BrowseDaemonClient
+
+        client = BrowseDaemonClient("glass-pdf-" + uuid.uuid4().hex[:12])
+        try:
+            client.ensure_started(headed=False, cdp_port=None)
+            print_html_document(client, preview, output)
+        finally:
+            if client.ping():
+                client.request({"action": "close"})
     if not output.is_file() or not output.read_bytes().startswith(b"%PDF-"):
         raise PdfError("Headless print produced no PDF")
-    return [index_pdf_document(output).page_count]
+    return [index_pdf_document(output, pages=[1]).page_count]
 
 
 def _merge_pdfs(members: list[Path], output: Path) -> None:
@@ -1197,7 +1212,49 @@ def _staging_root(path: Path) -> Path:
     return root
 
 
+@lru_cache(maxsize=1)
+def _deai_module():
+    spec = importlib.util.spec_from_file_location(
+        "glass_deai", REPO / "tools/agent-deai/deai.py"
+    )
+    if spec is None or spec.loader is None:
+        raise ImportError("deai module is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@lru_cache(maxsize=1)
+def _deai_rules():
+    return _deai_module().load()
+
+
 def _lint(path: Path) -> dict[str, Any]:
+    try:
+        module = _deai_module()
+    except (ImportError, OSError):
+        module = None
+    if module is not None:
+        try:
+            catalog, packs = _deai_rules()
+            files, _ = module.lint_paths([str(path)], "auto", catalog, packs)
+            return {
+                "schema": "deai-result-v1",
+                "tool": "deai",
+                "command": "lint",
+                "success": True,
+                "register": "auto",
+                "files": files,
+                "clean": all(f["clean"] for f in files),
+                "total_files": len(files),
+                "total_findings": sum(len(f["findings"]) for f in files),
+                "provenance": {
+                    f["path"]: packs[f["resolved_register"]]["provenance"]
+                    for f in files
+                },
+            }
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise PdfError(f"deai verification failed: {exc}") from exc
     cli = str(REPO / "agent-do") if (REPO / "agent-do").is_file() else "agent-do"
     try:
         result = subprocess.run(
@@ -1258,6 +1315,7 @@ def apply_source_backed_pdf_edit(
     rewrite: Callable[[str, dict[str, Any]], str] | None = None,
     summary: str = "Reflow backing sources",
     prepare_only: bool = False,
+    print_html: Callable[[Path, Path], None] | None = None,
 ) -> dict[str, Any]:
     """Prepare or apply edits after lint and independent member compilation.
 
@@ -1353,6 +1411,8 @@ def apply_source_backed_pdf_edit(
             candidates[p].encode() != before[p] for p in sources.stylesheets
         )
         stylesheet_candidates = {p: candidates[p] for p in sources.stylesheets}
+        updated_index = None
+        updated_sources = None
         if manifest_data is None:
             _compile_sources(
                 [(p, candidates[p]) for p in sources.paths],
@@ -1360,10 +1420,20 @@ def apply_source_backed_pdf_edit(
                 rebuilt,
                 work,
                 stylesheets=stylesheet_candidates,
+                print_html=print_html,
             )
         else:
+            lossless = (
+                not styles_changed
+                and shutil.which("pdfseparate")
+                and shutil.which("pdfunite")
+            )
+            if lossless:
+                _run(["pdfseparate", str(path), str(work / "orig-%d.pdf")])
             members = []
             next_page = 1
+            retained_pages = []
+            changed_pages = []
             verifications["compiled_members"] = []
             verifications["preserved_members"] = []
             for i, (p, entry) in enumerate(
@@ -1379,19 +1449,55 @@ def apply_source_backed_pdf_edit(
                         target,
                         directory,
                         stylesheets=stylesheet_candidates,
+                        print_html=print_html,
                     )
-                    count = index_pdf_document(target).page_count
+                    count = index_pdf_document(target, pages=[1]).page_count
+                    changed_pages.extend(range(next_page, next_page + count))
+                    members.append(target)
                     verifications["compiled_members"].append(str(p))
                 else:
-                    _slice_pdf(path, entry["pages"], target)
+                    if lossless:
+                        members.extend(work / f"orig-{n}.pdf" for n in entry["pages"])
+                    else:
+                        _slice_pdf(path, entry["pages"], target)
+                        members.append(target)
                     count = len(entry["pages"])
+                    retained_pages.extend(
+                        replace(index.page(n), page=next_page + offset)
+                        for offset, n in enumerate(entry["pages"])
+                    )
                     verifications["preserved_members"].append(str(p))
                 entry["pages"] = list(range(next_page, next_page + count))
                 next_page += count
-                members.append(target)
-            _merge_pdfs(members, rebuilt)
-            if index_pdf_document(rebuilt).page_count != next_page - 1:
+            if lossless:
+                _run(["pdfunite", *map(str, members), str(rebuilt)])
+                rebuilt.write_bytes(compact_pdfunite_output(rebuilt.read_bytes()))
+            else:
+                _merge_pdfs(members, rebuilt)
+            counted = index_pdf_document(rebuilt, pages=[1])
+            if counted.page_count != next_page - 1:
                 raise PdfError("Merged page count differs from manifest ranges")
+            changed = (
+                index_pdf_document(rebuilt, pages=changed_pages).pages
+                if changed_pages
+                else []
+            )
+            updated_index = PdfIndex(
+                path,
+                sorted(retained_pages + changed, key=lambda p: p.page),
+                counted.metadata,
+                counted.sha256,
+            )
+            updated_sources = PdfSources(
+                list(sources.paths),
+                {
+                    n: p
+                    for p, entry in zip(sources.paths, manifest_data["sources"])
+                    for n in entry["pages"]
+                },
+                list(sources.stylesheets),
+                sources.manifest,
+            )
             if manifest_data != json.loads(before[sources.manifest]):
                 candidates[sources.manifest] = (
                     json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n"
@@ -1417,7 +1523,13 @@ def apply_source_backed_pdf_edit(
                 raise PdfError(f"Source changed during rebuild: {p}")
         if prepare_only:
             verifications["pdf_sha256"] = hashlib.sha256(after_pdf).hexdigest()
-            return {"summary": summary, "verifications": verifications, "units": units}
+            return {
+                "summary": summary,
+                "verifications": verifications,
+                "units": units,
+                "index": updated_index,
+                "sources": updated_sources,
+            }
         applied: list[Path] = []
         try:
             for p, text in candidates.items():
@@ -1430,7 +1542,13 @@ def apply_source_backed_pdf_edit(
                 _atomic_bytes(p, before[p])
             raise
     verifications["pdf_sha256"] = _sha(path)
-    return {"summary": summary, "verifications": verifications, "units": units}
+    return {
+        "summary": summary,
+        "verifications": verifications,
+        "units": units,
+        "index": updated_index,
+        "sources": updated_sources,
+    }
 
 
 def apply_orphan_pdf_edit(

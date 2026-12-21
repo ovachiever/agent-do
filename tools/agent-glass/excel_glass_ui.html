@@ -143,7 +143,7 @@
         </div>
         <div id="modelMenu" hidden>
           <div class="model-options" aria-label="Model"><button data-model="neon">Neon</button><button data-model="carbon">Carbon</button><button data-model="opus">Opus 5.5</button><button data-model="sonnet">Sonnet 5.5</button><button data-model="astra">Astra</button><button data-model="sol">Sol</button></div>
-          <details><summary>Effort</summary><select id="effort" aria-label="Effort"><option value="low">Low</option><option value="medium">Medium</option><option value="high" selected>High</option><option value="xhigh">XHigh</option><option value="max">Max</option></select></details>
+          <details><summary>Effort</summary><select id="effort" aria-label="Effort"><option value="auto" selected>Auto</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option><option value="xhigh">XHigh</option><option value="max">Max</option></select></details>
           <details><summary>Route</summary><select id="harness" aria-label="Route"><option value="auto">Auto (OAuth)</option><option value="claude">Claude</option><option value="agy">Agy</option><option value="codex">Codex</option><option value="api">API</option></select></details>
         </div>
       </div>
@@ -179,7 +179,7 @@
     function modelMenu(open) { $('modelMenu').hidden=!open;$('modelPill').setAttribute('aria-expanded',String(open)); }
     function modelLabel() { $('modelPill').textContent=modelNames[state.model]+' ⌄';for(const button of document.querySelectorAll('[data-model]'))button.setAttribute('aria-pressed',String(button.dataset.model===state.model)); }
     $('modelPill').onclick=()=>modelMenu($('modelMenu').hidden);
-    for(const button of document.querySelectorAll('[data-model]'))button.onclick=()=>{state.model=button.dataset.model;if(!state.effortChosen)$('effort').value=state.model==='sonnet'?'medium':'high';modelLabel();modelMenu(false);};
+    for(const button of document.querySelectorAll('[data-model]'))button.onclick=()=>{state.model=button.dataset.model;if(!state.effortChosen)$('effort').value='auto';modelLabel();modelMenu(false);};
     $('effort').addEventListener('change',()=>{state.effortChosen=true;});
     function context() { return {sheet:state.sheet,range:region(),scope:state.scope,model:state.model,harness:$('harness').value,...(state.effortChosen?{effort:$('effort').value}:{})}; }
     function selectionLabel() { const whole=state.scope==='workbook';$('anchorLabel').textContent=whole?'Whole workbook · Click or drag cells to target a range':'Selected: '+state.sheet+'!'+region();$('clearSelection').hidden=whole;$('anchorLabel').parentElement.classList.toggle('selected',!whole); }

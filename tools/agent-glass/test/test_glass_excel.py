@@ -687,10 +687,18 @@ class ServerTests(FixtureCase):
         answer = {
             "answer": "Price comes from Assumptions!B4.",
             "citations": ["Assumptions!B4"],
-            "contradictions": ["The estimate differs from the current price."],
+            "thought": "Checking price.",
+            "action": "answer",
+            "summary": "",
+            "edits": [],
             "suggested_edit": "Set price to 200",
         }
         plan = {
+            "action": "edit",
+            "thought": "Updating price.",
+            "answer": "",
+            "citations": [],
+            "suggested_edit": None,
             "summary": "Raised price",
             "edits": [
                 {"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}
@@ -699,10 +707,9 @@ class ServerTests(FixtureCase):
         with (
             excel.ExcelGlassServer(self.path) as server,
             mock.patch.object(
-                GlassModelRouter, "ask_socratic", return_value=answer
-            ) as asked,
-            mock.patch.object(
-                GlassModelRouter, "plan_structured_edit", return_value=plan
+                GlassModelRouter,
+                "plan_or_answer",
+                side_effect=[answer, answer, answer, plan],
             ) as planned,
         ):
             before = self.path.read_bytes()
@@ -720,12 +727,16 @@ class ServerTests(FixtureCase):
             )
             self.assertEqual(result["intent"], "ask")
             self.assertEqual(self.path.read_bytes(), before)
-            self.assertEqual(asked.call_args.kwargs["anchor"].locator["range"], "B4")
+            self.assertEqual(
+                planned.call_args.kwargs["context"]["selection"]["range"], "B4"
+            )
             self.assertEqual(server.glass.router.model, "carbon")
             thread_id = result["thread"]["thread_id"]
             self.assertEqual(
-                result["blade_state"]["chat_items"][0]["turns"][0]["contradictions"],
-                answer["contradictions"],
+                result["blade_state"]["chat_items"][0]["turns"][0].get(
+                    "contradictions", []
+                ),
+                [],
             )
             reply = self.post(
                 server,
@@ -733,17 +744,16 @@ class ServerTests(FixtureCase):
                 {"prompt": "What supports it?", "thread_id": thread_id},
             )
             self.assertEqual(len(reply["blade_state"]["chat_items"]), 2)
-            self.assertEqual(len(asked.call_args.kwargs["history"]), 1)
+            self.assertEqual(len(planned.call_args.kwargs["context"]["history"]), 1)
             whole = self.post(
                 server,
                 "interact",
                 {"prompt": "Compare the sheets", "scope": "workbook"},
             )
-            self.assertEqual(asked.call_args.kwargs["anchor"].label, "Whole workbook")
             self.assertEqual(
-                asked.call_args.kwargs["anchor"].locator["scope"], "workbook"
+                planned.call_args.kwargs["context"]["selection"]["scope"], "workbook"
             )
-            self.assertEqual(len(asked.call_args.kwargs["context"]["workbook"]), 3)
+            self.assertEqual(len(planned.call_args.kwargs["context"]["workbook"]), 3)
             self.assertEqual(whole["intent"], "ask")
             changed = self.post(
                 server,
@@ -751,6 +761,7 @@ class ServerTests(FixtureCase):
                 {"prompt": "Set price to 200", "sheet": "Assumptions", "range": "B4"},
             )
             self.assertEqual(changed["intent"], "apply")
+            self.assertEqual(planned.call_count, 4)
             self.assertEqual(
                 planned.call_args.kwargs["context"]["selection"]["range"], "B4"
             )
@@ -925,9 +936,12 @@ class ServerTests(FixtureCase):
             lambda: client.request({"action": "close"}) if client.ping() else None
         )
         answer = {
-            "answer": "Price is an input.",
+            "answer": "Price is an input. Compare the forecast.",
             "citations": ["Assumptions!B4"],
-            "contradictions": ["Compare the forecast."],
+            "thought": "Checking price.",
+            "action": "answer",
+            "summary": "",
+            "edits": [],
             "suggested_edit": "Set price to 300",
         }
         plan = {
@@ -938,7 +952,7 @@ class ServerTests(FixtureCase):
         }
         with (
             excel.ExcelGlassServer(self.path) as server,
-            mock.patch.object(GlassModelRouter, "ask_socratic", return_value=answer),
+            mock.patch.object(GlassModelRouter, "plan_or_answer", return_value=answer),
             mock.patch.object(
                 GlassModelRouter, "plan_structured_edit", return_value=plan
             ),
@@ -979,7 +993,7 @@ class ServerTests(FixtureCase):
             )
             self.assertEqual(
                 evaluate("[state.model, $('effort').value, $('harness').value]"),
-                ["neon", "high", "auto"],
+                ["neon", "auto", "auto"],
             )
             self.assertEqual(
                 evaluate(
@@ -1288,7 +1302,7 @@ class ServerTests(FixtureCase):
                 workbook["model_controls"],
                 {
                     "model": "neon",
-                    "effort": "high",
+                    "effort": "auto",
                     "harness": "auto",
                     "effort_explicit": False,
                 },
@@ -1342,7 +1356,7 @@ class ServerTests(FixtureCase):
                     server.glass.router.model,
                     server.glass.router.effort,
                 ),
-                ("codex", "astra", "xhigh"),
+                ("codex", "astra", "max"),
             )
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
             status, undone = self.request(

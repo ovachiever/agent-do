@@ -586,6 +586,131 @@ class PdfIntegration(unittest.TestCase):
         )
         return target, manifest, first, second, css
 
+    def test_unified_one_turn_source_binder_two_edits_preserve_40_vector_pages(self):
+        target = self.work / "source-binder.pdf"
+        first = self.work / "selected.html"
+        other = self.work / "untouched.html"
+        css = self.work / "style.css"
+        text = "The team has twelve analysts."
+        first.write_text(f"<html><body><p>{text}</p></body></html>")
+        other.write_text(
+            "\n".join(f"<section>Untouched section {n}</section>" for n in range(2, 42))
+        )
+        css.write_text("@page {size:letter;margin:40pt} p {font:14pt Helvetica}")
+        fixture(target, [[text]] + [[f"Untouched section {n}"] for n in range(2, 42)])
+        original = target.read_bytes()
+        streams = re.findall(rb"stream\n(.*?)\nendstream", original, re.S)[1:]
+        target.with_suffix(".glass-sources.json").write_text(
+            json.dumps(
+                {
+                    "sources": [
+                        {"path": first.name, "pages": [1]},
+                        {"path": other.name, "pages": list(range(2, 42))},
+                    ],
+                    "stylesheets": [css.name],
+                }
+            )
+        )
+        calls = []
+
+        def model(*args, **kwargs):
+            calls.append(kwargs)
+            old, new = ("twelve", "ten") if len(calls) == 1 else ("ten", "eight")
+            payload = json.loads(args[1][1]["content"])
+            self.assertNotIn(str(other), payload["context"]["sources"])
+            self.assertNotIn("raw_sources", payload["context"])
+            self.assertIn("selection_geometry", payload["context"])
+            return {
+                "thought": "Shortening the selected line.",
+                "action": "edit",
+                "summary": "Shortened the line.",
+                "edits": [{"path": str(first), "search": old, "replacement": new}],
+                "answer": "",
+                "citations": [],
+                "suggested_edit": None,
+            }
+
+        session = GlassSession(
+            core.classify_target(str(target)),
+            router=core.GlassModelRouter(model_callable=model),
+        )
+        self.addCleanup(session.close)
+        with (
+            patch.object(
+                pdf, "_slice_pdf", side_effect=AssertionError("Quartz slice forbidden")
+            ),
+            patch.object(
+                pdf, "_merge_pdfs", side_effect=AssertionError("Quartz merge forbidden")
+            ),
+            patch.object(
+                pdf, "index_pdf_document", wraps=pdf.index_pdf_document
+            ) as indexer,
+            patch.object(
+                pdf,
+                "render_pdf_page",
+                side_effect=AssertionError("Vector screenshot forbidden"),
+            ),
+        ):
+            session._pdf_state()
+            preserved_page = session._pdf_state()[0].page(41)
+            indexer.reset_mock()
+            times = []
+            for turn, word in enumerate(("twelve", "ten"), 1):
+                progress = []
+                start = time.monotonic()
+                result = session.interact(
+                    "get this to fit on one line",
+                    f"p1:'The team has {word} analysts.'",
+                    on_progress=progress.append,
+                )
+                times.append(time.monotonic() - start)
+                self.assertEqual(result["intent"], "apply")
+                self.assertEqual(len(calls), turn)
+                self.assertEqual(calls[-1]["effort"], "low")
+                for stream in streams:
+                    self.assertIn(stream, target.read_bytes())
+                self.assertLess(target.stat().st_size, 2 * len(original) + 100000)
+                self.assertEqual(
+                    session._pdf_state()[0].page(41).text, preserved_page.text
+                )
+                self.assertEqual(session._pdf_state()[0].page_count, 41)
+                self.assertEqual(
+                    [p["phase"] for p in progress],
+                    ["locate", "think", "verify", "publish"],
+                )
+            self.assertTrue(
+                all(c.kwargs.get("pages") == [1] for c in indexer.call_args_list)
+            )
+        self.assertIn("eight", first.read_text())
+        self.assertEqual(len(session.journal.list_transactions()), 2)
+        print(
+            f"\n41-page source two-turn fixture: {times}, {len(original)} -> {target.stat().st_size} bytes; untouched streams preserved"
+        )
+
+    def test_in_process_deai_matches_cli_payload(self):
+        path = self.work / "lint.md"
+        path.write_text("Cash grew by ten percent.\n")
+        expected = json.loads(
+            subprocess.run(
+                [
+                    str(pdf.REPO / "agent-do"),
+                    "deai",
+                    "lint",
+                    str(path),
+                    "--register",
+                    "auto",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+        )
+        with patch.object(
+            pdf.subprocess, "run", side_effect=AssertionError("No lint subprocess")
+        ):
+            self.assertEqual(pdf._lint(path), expected)
+
     def test_incremental_manifest_page_shift_prepare_publish_and_journal_undo(self):
         sys.path.insert(0, str(MODULE.parent))
         from glass_core import TransactionJournal
@@ -952,7 +1077,9 @@ class PdfIntegration(unittest.TestCase):
         self.assertIn("twelve analysts", index.pages[1].text)
         self.assertEqual(core._doc_id(self.binder), DOC_ID)
         self.assertTrue(result["verifications"]["deai"][str(self.sources[0])]["clean"])
-        self.assertEqual(set(result), {"summary", "units", "verifications"})
+        self.assertEqual(
+            set(result), {"summary", "units", "verifications", "index", "sources"}
+        )
         # Replay Core descriptors only, no second production journal in this adapter.
         for unit in reversed(result["units"]):
             path = Path(unit["path"])

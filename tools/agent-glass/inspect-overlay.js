@@ -59,7 +59,7 @@
     controls: {
       model: "neon",
       harness: "auto",
-      effort: "high",
+      effort: "auto",
       effort_explicit: false,
     },
     blade: {
@@ -105,6 +105,7 @@
     sol: "Sol",
   };
   const EFFORTS = {
+    auto: "Auto",
     low: "Low",
     medium: "Medium",
     high: "High",

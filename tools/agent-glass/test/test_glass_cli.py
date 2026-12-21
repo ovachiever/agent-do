@@ -85,6 +85,91 @@ class SessionTests(unittest.TestCase):
         self.session = sessions.GlassSession(core.classify_target(str(self.path)))
         self.addCleanup(self.session.close)
 
+    def test_unified_answer_and_passive_never_mutate(self):
+        answer = {
+            "thought": "Checking the selected sentence.",
+            "action": "answer",
+            "summary": "",
+            "edits": [],
+            "answer": "The text is selectable [p. 20].",
+            "citations": ["[p. 20]"],
+            "suggested_edit": None,
+        }
+        model = Mock(return_value=answer)
+        self.session.router = core.GlassModelRouter(model_callable=model)
+        with patch.object(self.session, "_execute_plan") as apply:
+            result = self.session.interact(
+                "What does this mean?", "p20:'Selectable text'"
+            )
+            self.assertEqual(result["intent"], "ask")
+            self.assertEqual(len(self.session.store.list_threads()), 1)
+            apply.assert_not_called()
+        self.assertEqual(model.call_count, 1)
+        schema = model.call_args.kwargs["json_schema"]
+        self.assertEqual(next(iter(schema["properties"])), "thought")
+        model.return_value = {
+            "answer": "An explanation.",
+            "citations": [],
+            "contradictions": [],
+            "suggested_edit": "Shorten it.",
+        }
+        with patch.object(self.session.router, "plan_or_answer") as plan:
+            self.assertEqual(
+                self.session.interact("Change this", "p20", passive=True)["intent"],
+                "ask",
+            )
+            plan.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b"pdf fixture")
+        self.assertFalse(self.session.journal.list_transactions())
+
+    def test_source_windows_are_compact_for_answers_and_keep_full_conflict_guard(self):
+        lines = [f"<p>Paragraph {n}</p>\n" for n in range(1000)]
+        lines[500] = "<p>Selectable text</p>\n"
+        self.source.write_text("".join(lines))
+        other = self.root / "unrelated.html"
+        other.write_text("Unrelated material" * 20000)
+        self.sources.paths.append(other)
+        self.sources.page_sources[1] = other
+        anchor = self.session.anchor("p20:'Selectable text'")
+        for editing in (False, True):
+            context, _ = self.session.context(anchor, editing=editing)
+            self.assertNotIn(str(other), context["sources"])
+            self.assertLess(len(context["sources"][str(self.source)]), 3000)
+            self.assertEqual(
+                context["raw_sources"][str(self.source)], self.source.read_text()
+            )
+            self.assertNotIn("raw_sources", self.session._model_context(context))
+            self.assertEqual(
+                context["selection_geometry"]["lines"][0]["characters"], 15
+            )
+            self.assertEqual(context["selection_geometry"]["rect_pt"]["width"], 50)
+        context["artifact_sha256"] = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.source.write_text(self.source.read_text() + "Outside the source window")
+        with self.assertRaisesRegex(core.GlassConflictError, "Source changed"):
+            self.session._execute_plan(
+                "Shorten",
+                anchor,
+                context,
+                "pdf_source",
+                {
+                    "summary": "Shortened text",
+                    "edits": [
+                        {
+                            "path": str(self.source),
+                            "search": "Selectable text",
+                            "replacement": "Text",
+                        }
+                    ],
+                },
+            )
+
+    def test_target_briefing_caps_styles_and_prewarm_uses_low(self):
+        self.style.write_text("p {color:black}\n" * 2000)
+        briefing = json.loads(self.session.target_briefing())
+        self.assertLessEqual(sum(map(len, briefing["stylesheets"].values())), 16384)
+        self.assertEqual(briefing["kind"], "pdf")
+        self.assertIn("public status", briefing["rules"])
+
     def test_session_routers_share_pool_without_implicit_directory_permissions(self):
         self.assertEqual(self.session.router.context_dirs, ())
         other = self.session.model_router({"model": "carbon"})
@@ -188,8 +273,9 @@ class SessionTests(unittest.TestCase):
             "Check color contrast",
             "Look at spacing",
         ):
-            self.assertTrue(
-                self.session._needs_visual_evidence(anchor, prompt, editing=True)
+            self.assertEqual(
+                self.session._needs_visual_evidence(anchor, prompt, editing=True),
+                prompt == "Check color contrast",
             )
         region = self.session.anchor("p20:1,2,50,12")
         self.assertTrue(
@@ -252,7 +338,7 @@ class SessionTests(unittest.TestCase):
                     anchor, "Explain this sentence", editing=editing
                 )
             )
-        self.assertTrue(
+        self.assertFalse(
             self.session._needs_visual_evidence(anchor, "Change font", editing=True)
         )
         row.lines.append({"text": "Selectable text", "ocr": True})
@@ -436,7 +522,7 @@ class CLIAndRouterTests(unittest.TestCase):
             self.assertEqual(args.model, "neon")
         router = core.GlassModelRouter()
         self.assertEqual(
-            (router.model, router.harness, router.effort), ("neon", "auto", "high")
+            (router.model, router.harness, router.effort), ("neon", "auto", "auto")
         )
         with (
             patch.object(harness.shutil, "which", return_value=None),
@@ -486,7 +572,7 @@ class CLIAndRouterTests(unittest.TestCase):
         ):
             router = core.GlassModelRouter(warm_pool=pool)
             router.prewarm_async()
-            pool.prewarm_async.assert_called_once_with("neon", "high", ())
+            pool.prewarm_async.assert_called_once_with("neon", "low", (), briefing="")
         router.close()
         pool.close.assert_called_once()
 
@@ -532,6 +618,133 @@ class CLIAndRouterTests(unittest.TestCase):
                     glass.main(["inspect", "binder.pdf"]), 2 if failure else 0
                 )
             session.close.assert_called_once()
+
+
+class OneTurnContracts(unittest.TestCase):
+    def test_adaptive_effort_preserves_public_auto_and_explicit_override(self):
+        for backend, model, local in (
+            ("agy", "neon", "low"),
+            ("claude", "opus", "medium"),
+            ("codex", "astra", "medium"),
+        ):
+            router = core.GlassModelRouter(
+                model, harness=backend, model_callable=Mock()
+            )
+            for loc in (
+                {"quote": "text"},
+                {"selector": "h1"},
+                {"path": "file.py"},
+                {"range": "A1:C5"},
+            ):
+                self.assertEqual(router.effective_effort("Fit this", loc), local)
+                self.assertEqual(
+                    router.effective_effort("Reconcile across all pages", loc), "high"
+                )
+            for loc in (
+                {},
+                {"rect_pt": [1, 2, 3, 4]},
+                {"range": "A:Z"},
+                {"range": "A1:XFD1048576"},
+                {"scope": "workbook", "range": "A1:B5"},
+            ):
+                self.assertEqual(router.effective_effort("Check it", loc), "high")
+            for effort in harness.EFFORT_CHOICES[1:]:
+                pinned = core.GlassModelRouter(model, harness=backend, effort=effort)
+                self.assertEqual(
+                    pinned.effective_effort("audit", {"quote": "x"}), effort
+                )
+            self.assertEqual(router.effort, "auto")
+        calls = Mock(
+            return_value={
+                "answer": "OK",
+                "citations": [],
+                "contradictions": [],
+                "suggested_edit": None,
+            }
+        )
+        router = core.GlassModelRouter("neon", model_callable=calls)
+        router.ask_socratic(
+            "Fit?",
+            anchor=core.GlassAnchor("a", "pdf_region", "Selected", {"quote": "x"}, {}),
+        )
+        self.assertEqual(calls.call_args.kwargs["effort"], "low")
+        self.assertEqual(router.effort, "auto")
+        router.ask_socratic("Audit the whole document")
+        self.assertEqual(calls.call_args.kwargs["effort"], "high")
+
+    def test_stream_public_status_partial_escapes_throttle_and_reasoning_exclusion(
+        self,
+    ):
+        events = []
+        stream = harness._PublicStatusStream(events.append)
+        with patch.object(harness.time, "monotonic", side_effect=[1, 1.01, 1.2, 1.21]):
+            for chunk in (
+                '{"thought":"Checking ',
+                "the ",
+                '\\"heading\\"',
+                ' now","action":"answer"}',
+            ):
+                stream.feed({"event": "step_update", "step": {"text_delta": chunk}})
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[-1]["thought"], 'Checking the "heading"')
+        stream.feed(
+            {
+                "event": "step_update",
+                "step": {"type": "thinking", "text_delta": '{"thought":"private"}'},
+            }
+        )
+        stream.finish({"thought": 'Checking the "heading" now'})
+        self.assertEqual(events[-1]["thought"], 'Checking the "heading" now')
+        self.assertNotIn("private", json.dumps(events))
+        stream.feed({"event": "step_update", "step": {"type": "tool_call"}})
+
+    def test_progress_thresholds_completion_and_ticker_cleanup(self):
+        steps = [
+            {"id": i, "label": i} for i in ("locate", "think", "verify", "publish")
+        ]
+        for elapsed, expected in ((6, False), (10.999, False), (11, True)):
+            with patch.object(sessions.time, "monotonic", return_value=100 + elapsed):
+                state = sessions.compute_progress_state(
+                    steps=steps,
+                    active_step_id="think",
+                    thought="Checking text",
+                    started_monotonic=100,
+                    effort="low",
+                    localized=True,
+                    seed="fit text",
+                )
+            self.assertEqual(state["boss_mode"], expected)
+            self.assertEqual(state["boss_name"], "Line-Wrap Hydra")
+            self.assertEqual(state["steps"][0]["state"], "done")
+        seed = next(
+            str(n) for n in range(100) if sessions.zlib.crc32(str(n).encode()) % 4 == 0
+        )
+        with patch.object(sessions.time, "monotonic", return_value=106.5):
+            state = sessions.compute_progress_state(
+                steps=steps,
+                active_step_id="think",
+                thought="Checking",
+                started_monotonic=100,
+                effort="high",
+                localized=False,
+                seed=seed,
+            )
+        self.assertTrue(state["boss_mode"])
+        events = []
+        session = SimpleNamespace(
+            router=core.GlassModelRouter(), target=SimpleNamespace(kind="pdf")
+        )
+        ticker = sessions._TurnProgress(events.append, session, "fit", {"quote": "x"})
+        with self.assertRaises(ValueError):
+            with ticker as update:
+                update({"phase": "verify", "thought": "Verifying"})
+                raise ValueError("Stop")
+        self.assertFalse(ticker.thread.is_alive())
+        self.assertFalse(events[-1]["active"])
+        self.assertEqual(events[-1]["boss_hp"], 0.0)
+        self.assertIn("Stopped", events[-1]["thought"])
+        self.assertEqual(events[-1]["steps"][2]["state"], "failed")
+        self.assertEqual(events[-1]["steps"][3]["state"], "pending")
 
 
 class BrowserProvisioningTests(unittest.TestCase):

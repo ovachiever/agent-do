@@ -107,7 +107,9 @@ class SelectionTests(unittest.TestCase):
             "codex": ("low", "medium", "high", "xhigh", "xhigh"),
             "api": ("low", "medium", "high", "max", "max"),
         }.items():
-            for requested, actual in zip(harness.EFFORT_CHOICES, expected):
+            for requested, actual in zip(
+                harness.EFFORT_CHOICES, ("auto", *expected), strict=True
+            ):
                 self.assertEqual(harness.normalize_effort(requested, backend), actual)
             self.assertEqual(harness.normalize_effort("med", backend), "medium")
         for bad in ("ultra", "", None):
@@ -443,6 +445,8 @@ for line in sys.stdin:
     event = json.loads(line)
     assert event["event"] == "user" and event["message"]["role"] == "user"
     prompt = event["message"]["content"]
+    if "TEST:progress" in prompt:
+        print(json.dumps({"event":"step_update","step":{"text_delta":'{"thought":"Checking the selected heading'}}), flush=True)
     if "TEST:timeout" in prompt:
         time.sleep(30)
     if "TEST:eof" in prompt:
@@ -547,6 +551,36 @@ class WarmPoolTests(unittest.TestCase):
         self.pool.prewarm("neon", "high")
         self.assertIn("request #2", self.call()["answer"])
         self.assertEqual(len(self.spawned), 1)
+
+    def test_target_briefing_is_seeded_once_and_public_status_streams_live(self):
+        events = []
+        first = self.pool.run(
+            "neon",
+            "low",
+            [{"role": "user", "content": "TEST:progress"}],
+            SCHEMA,
+            briefing="Target PDF with p {font-size:12pt}",
+            on_progress=events.append,
+        )
+        self.assertEqual(len(self.spawned), 1)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(
+            events[0], {"phase": "thinking", "thought": "Checking the selected heading"}
+        )
+        self.assertIn("Reference the Turn-0 Target Briefing", first["answer"])
+        self.assertIn("request #2", first["answer"])
+        second = self.pool.run(
+            "neon",
+            "low",
+            [{"role": "user", "content": "Second edit"}],
+            SCHEMA,
+            briefing="Updated current structure",
+        )
+        self.assertIn("request #3", second["answer"])
+        worker = next(iter(self.pool._workers.values()))
+        self.assertEqual(worker.briefing, "Target PDF with p {font-size:12pt}")
+        self.pool.close()
+        self.assert_reaped()
 
     def test_turn_and_token_limits_recycle(self):
         for _ in range(harness.MAX_WARM_TURNS):

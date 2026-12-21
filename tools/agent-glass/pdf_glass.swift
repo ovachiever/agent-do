@@ -742,14 +742,14 @@ struct ModelControls {
     ("Astra", "astra", "codex"), ("Sol", "sol", "codex"),
   ]
   static let efforts: [Choice] = [
-    ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
+    ("Auto", "auto"), ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
   ]
   static let routes: [Choice] = [
     ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"), ("Codex", "codex"),
     ("Direct API", "api"),
   ]
   private(set) var model = "neon"
-  private(set) var effort = "high"
+  private(set) var effort = "auto"
   private(set) var route = "auto"
   private var home: String { Self.models.first { $0.id == model }?.route ?? "" }
   var title: String { Self.models.first { $0.id == model }?.title ?? model }
@@ -2295,8 +2295,8 @@ func fixtureState() -> [String: Any] {
   try require(
     blade.modelPill.title == "Neon ⌄"
       && NSDictionary(dictionary: blade.controls.payload).isEqual(to: [
-        "model": "neon", "effort": "high", "harness": "auto",
-      ]), "Default model must be Neon, High, Auto")
+        "model": "neon", "effort": "auto", "harness": "auto",
+      ]), "Default model must be Neon with adaptive effort and Auto route")
   try require(
     blade.masthead.brand.stringValue == "agent-do glass"
       && blade.masthead.frame.width == CompanionBlade.width
@@ -2371,7 +2371,7 @@ func fixtureState() -> [String: Any] {
     menu.items.map(\.title) == [
       "Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol", "", "Effort", "Route",
     ] && menu.items.filter { $0.state == .on }.map(\.title) == ["Sonnet 5.5"]
-      && menu.items[7].submenu?.items.map(\.title) == ["Low", "Med", "High", "XHigh", "Max"]
+      && menu.items[7].submenu?.items.map(\.title) == ["Auto", "Low", "Med", "High", "XHigh", "Max"]
       && menu.items[8].submenu?.items.map(\.title) == [
         "Auto (OAuth)", "Claude", "Antigravity", "Codex", "Direct API",
       ], "Model menu failed")
@@ -2387,7 +2387,7 @@ func fixtureState() -> [String: Any] {
   var strict = ModelControls()
   try require(
     (try? strict.configure(["effort": "low", "model": "unknown"])) == nil
-      && strict.effort == "high", "Invalid controls applied")
+      && strict.effort == "auto", "Invalid controls applied")
   let config: [String: Any] = ["model": "neon", "harness": "auto", "effort": "medium"]
   func with(_ event: [String: Any]) -> [String: Any] { event.merging(config) { $1 } }
 
@@ -2632,7 +2632,7 @@ do {
       path: required("--ui"), page: Int(option("--page") ?? "1") ?? 1,
       defaults: [
         "harness": option("--harness") ?? "auto", "model": option("--model") ?? "Neon",
-        "effort": option("--effort") ?? "high",
+        "effort": option("--effort") ?? "auto",
       ])
     let app = NSApplication.shared
     app.setActivationPolicy(.regular)
