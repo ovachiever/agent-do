@@ -205,6 +205,91 @@ def apply_cells(path, cells):
     excel._commit_model(model, candidate)
 
 
+def resolve_pdf_source_edit_paths(edits, context_sources, pdf_dir):
+    """Resolve harness-relative paths only within the selected source context."""
+    message = "PDF edit names a source outside the selected context"
+    for edit in edits:
+        raw = edit.get("path") if isinstance(edit, dict) else None
+        if not isinstance(raw, str) or not raw.strip() or ".." in Path(raw).parts:
+            raise GlassError(message)
+        path = Path(raw).expanduser()
+        candidates = [raw]
+        if not path.is_absolute():
+            candidates.append(str((Path(pdf_dir) / path).resolve()))
+        candidates.append(str(path.resolve()))
+        match = next((key for key in candidates if key in context_sources), None)
+        if match is None and not path.is_absolute():
+            parts = path.parts
+            matches = [
+                key
+                for key in context_sources
+                if Path(key).parts[-len(parts) :] == parts
+            ]
+            if not matches:
+                matches = [
+                    key for key in context_sources if Path(key).name == path.name
+                ]
+            if len(matches) == 1:
+                match = matches[0]
+        if match is None:
+            raise GlassError(message)
+        edit["path"] = match
+    return edits
+
+
+def classify_prompt_intent(prompt: str) -> str:
+    """Conservative local routing. Questions and observations never authorize edits."""
+    text = prompt.strip().lower()
+    if "?" in text or re.search(
+        r"\b(?:what if|should we|explain|compare|analyze|analyse|inspect|evaluate|assess)\b",
+        text,
+    ):
+        return "ask"
+    text = re.sub(r"^(?:please\s+)", "", text)
+    verb = text.split(maxsplit=1)[0] if text else ""
+    return (
+        "apply"
+        if verb
+        in {
+            "change",
+            "set",
+            "update",
+            "replace",
+            "shorten",
+            "tighten",
+            "make",
+            "turn",
+            "move",
+            "remove",
+            "delete",
+            "add",
+            "insert",
+            "rename",
+            "bold",
+            "italicize",
+            "align",
+            "resize",
+            "fit",
+            "fix",
+            "rewrite",
+            "reword",
+            "trim",
+            "cut",
+            "swap",
+            "increase",
+            "decrease",
+            "raise",
+            "lower",
+            "round",
+            "format",
+            "recolor",
+            "highlight",
+            "reorder",
+        }
+        else "ask"
+    )
+
+
 class GlassSession:
     def __init__(self, target, options=None, *, router=None):
         self.target, self.options = target, options
@@ -213,9 +298,11 @@ class GlassSession:
             self.path is None or not self.path.is_file()
         ):
             raise GlassError("PDF and workbook targets must be existing local files")
-        self.store = MarginaliaStore(target.sidecar_path)
+        sidecar = target.sidecar_path
+        self.store = MarginaliaStore(sidecar, target_path=self.path)
         self.journal = TransactionJournal(
-            target.sidecar_path,
+            sidecar,
+            target_path=self.path,
             cell_applier=apply_cells,
             rebuild_callback=self._rebuild_pdf if target.kind == "pdf" else None,
         )
@@ -242,10 +329,113 @@ class GlassSession:
         )
 
     def history(self):
+        data = self.journal.read()
+        origin = data.get("origin")
         return {
             "threads": self.store.list_threads(),
-            "transactions": self.journal.list_transactions(),
+            "transactions": data.get("transactions", []),
+            "checkpoints": [
+                {k: cp[k] for k in ("checkpoint_id", "number", "label", "created_at")}
+                for cp in data.get("checkpoints", [])
+            ],
+            "original": {
+                "available": bool(origin),
+                "captured_at": origin.get("captured_at") if origin else None,
+                "is_current": bool(origin)
+                and all(
+                    Path(p).exists() == state["exists"]
+                    and (
+                        not state["exists"]
+                        or hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                        == state["sha256"]
+                    )
+                    for p, state in origin["files"].items()
+                ),
+            },
         }
+
+    def blade_state(self):
+        """Option 2B contract: turns, receipts and checkpoints in chronological order."""
+        history = self.history()
+        transactions = history["transactions"]
+        active = {t["tx_id"] for t in transactions if t["status"] == "active"}
+        chat = []
+        for thread in history["threads"]:
+            for turn_index, turn in enumerate(thread["turns"]):
+                chat.append(
+                    {
+                        "kind": "thread",
+                        **thread,
+                        "turns": [turn],
+                        "turn_index": turn_index,
+                        "created_at": turn["created_at"],
+                    }
+                )
+        chat.extend(
+            {"kind": "edit_receipt", **r, "can_undo": r["tx_id"] in active}
+            for r in self.store.read().get("edit_receipts", [])
+        )
+        return {
+            "chat_items": sorted(chat, key=lambda item: item["created_at"]),
+            "active_edit_count": len(active),
+            "transactions": [
+                {
+                    k: t[k]
+                    for k in (
+                        "tx_id",
+                        "summary",
+                        "anchor_label",
+                        "created_at",
+                        "status",
+                    )
+                }
+                for t in transactions
+            ],
+            "checkpoints": history["checkpoints"],
+            "original": history["original"],
+            "capabilities": {
+                "can_export": self.target.kind in {"pdf", "excel", "doc"},
+                "passive": bool(self.option("passive", False)),
+            },
+            "model_controls": {
+                "model": self.router.model,
+                "harness": self.router.harness,
+                "effort": self.router.effort,
+            },
+        }
+
+    def interact(
+        self, prompt, select=None, *, thread_id=None, anchor=None, passive=False
+    ):
+        intent = (
+            "ask"
+            if passive or self.option("passive", False)
+            else classify_prompt_intent(prompt)
+        )
+        if intent == "ask":
+            result = self.ask(prompt, select, thread_id=thread_id, anchor=anchor)
+        else:
+            result = self.apply(prompt, select, from_thread=thread_id, anchor=anchor)
+        return {**result, "intent": intent}
+
+    def new_chat(self):
+        return self.clear_threads()
+
+    def save_checkpoint(self, label=None):
+        cp = self.journal.save_checkpoint(
+            label, tracked_paths=[self.path] if self.path else []
+        )
+        return {"checkpoint": cp, **self.history()}
+
+    def revert_to(self, target_id):
+        if self.option("passive", False):
+            raise GlassError("Passive mode does not permit edits")
+        return {**self.journal.revert_to(target_id), **self.history()}
+
+    def export_copy(self, dest_path, *, source_id="current"):
+        if self.target.kind not in {"pdf", "excel", "doc"} or self.path is None:
+            raise GlassError("Export Copy is only supported for file targets")
+        return self.journal.export_snapshot(self.path, dest_path, source_id=source_id)
 
     def dismiss_thread(self, thread_id: str) -> dict:
         self.store.delete_thread(thread_id)
@@ -650,12 +840,10 @@ class GlassSession:
                 != context["artifact_sha256"]
             ):
                 raise GlassConflictError("Target changed while the edit was planned")
-        if schema_key == "pdf_source" and any(
-            str(Path(edit.get("path", "")).resolve()) not in context["sources"]
-            for edit in plan.get("edits", [])
-            if isinstance(edit, dict)
-        ):
-            raise GlassError("PDF edit names a source outside the selected context")
+        if schema_key == "pdf_source":
+            resolve_pdf_source_edit_paths(
+                plan.get("edits", []), context["sources"], self.path.parent
+            )
         if any(
             Path(p).read_text() != text
             for p, text in context.get("sources", {}).items()
@@ -897,12 +1085,16 @@ def open_document(session, args):
     with subprocess.Popen(
         command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
     ) as process:
+        protocol_version = 1
 
         def send(value):
             process.stdin.write(json.dumps(value) + "\n")
             process.stdin.flush()
 
         def refresh():
+            if protocol_version >= 2:
+                send({"type": "blade_state", **session.blade_state()})
+                return
             threads = []
             for t in session.store.list_threads(status="open"):
                 threads.append(
@@ -941,6 +1133,7 @@ def open_document(session, args):
                 if kind == "closed":
                     break
                 if kind == "ready":
+                    protocol_version = int(event.get("protocol", 1))
                     refresh()
                     continue
                 if kind not in {
@@ -954,6 +1147,11 @@ def open_document(session, args):
                     "revert_all",
                     "start_over",
                     "lock_baseline",
+                    "interact",
+                    "new_chat",
+                    "save_checkpoint",
+                    "revert_to",
+                    "export_copy",
                 }:
                     continue
                 try:
@@ -963,14 +1161,37 @@ def open_document(session, args):
                         "lock_baseline",
                         "revert_all",
                         "start_over",
+                        "new_chat",
+                        "save_checkpoint",
+                        "revert_to",
+                        "export_copy",
                     }:
                         if args.passive and kind in {
                             "lock_baseline",
                             "revert_all",
                             "start_over",
+                            "revert_to",
                         }:
                             raise GlassError("Passive mode does not permit edits")
-                        if kind == "dismiss_thread":
+                        if kind == "new_chat":
+                            session.new_chat()
+                        elif kind == "save_checkpoint":
+                            session.save_checkpoint(event.get("label"))
+                        elif kind == "export_copy":
+                            session.export_copy(
+                                event["path"],
+                                source_id=event.get("source_id", "current"),
+                            )
+                        elif kind == "revert_to":
+                            session.revert_to(event["target_id"])
+                            send(
+                                {
+                                    "type": "reload_pdf",
+                                    "path": str(session.path),
+                                    "preserve_scroll": True,
+                                }
+                            )
+                        elif kind == "dismiss_thread":
                             session.dismiss_thread(event.get("thread_id", ""))
                         elif kind == "clear_threads":
                             session.clear_threads()
@@ -995,10 +1216,25 @@ def open_document(session, args):
                     anchor.locator.update(
                         {k: event[k] for k in ("rect_pt", "quote") if k in event}
                     )
-                    if kind == "doc_prompt" and "page" not in event:
+                    if kind in {"doc_prompt", "interact"} and "page" not in event:
                         anchor.locator.pop("page", None)
                     session.router = session.model_router(event)
-                    if kind in {"ask_selection", "doc_prompt"}:
+                    if kind == "interact":
+                        result = session.interact(
+                            event.get("prompt", ""),
+                            anchor=anchor,
+                            thread_id=event.get("thread_id"),
+                            passive=args.passive,
+                        )
+                        if result["intent"] == "apply":
+                            send(
+                                {
+                                    "type": "reload_pdf",
+                                    "path": str(session.path),
+                                    "preserve_scroll": True,
+                                }
+                            )
+                    elif kind in {"ask_selection", "doc_prompt"}:
                         session.ask(
                             event.get("prompt", ""),
                             anchor=anchor,

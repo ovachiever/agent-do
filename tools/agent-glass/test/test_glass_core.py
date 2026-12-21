@@ -21,6 +21,11 @@ class TempCase(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        env = patch.dict(
+            os.environ, {"AGENT_DO_GLASS_HOME": str(self.root / "vault-home")}
+        )
+        env.start()
+        self.addCleanup(env.stop)
 
     def file(self, name, text):
         path = self.root / name
@@ -74,7 +79,7 @@ class TargetTests(TempCase):
     def test_sidecars_stable_separate_and_configurable(self):
         target = core.classify_target(str(self.root / "Budget.pdf"))
         self.assertEqual(
-            core.sidecar_path_for(target), self.root / ".Budget.pdf.glass.json"
+            core.sidecar_path_for(target).parent.parent, core.glass_home() / "vault"
         )
         (self.root / ".git").mkdir()
         sidecar = core.sidecar_path_for(target)
@@ -647,6 +652,28 @@ class CellJournalTests(TempCase):
             {"Unit Economics!B4": [1, None], "Unit Economics!F10": [4, "=2+2"]},
         )
 
+    def test_checkpoint_restores_partial_cell_undo_state(self):
+        first = asdict(self.unit())
+        first["cells"].extend(asdict(self.unit("F10", 2, 4, "=1+1", "=2+2"))["cells"])
+        tx = self.journal.apply("Two cells", "Sheet", [first])
+        full = self.journal.save_checkpoint("Both cells")
+        self.journal.undo(tx["tx_id"], cells={("Unit Economics", "B4")})
+        partial = self.journal.save_checkpoint("One cell")
+        self.journal.revert_to(full["checkpoint_id"])
+        self.assertEqual(
+            len(self.journal.list_transactions()[0]["units"][0]["cells"]), 2
+        )
+        self.assertNotIn("undone_cells", self.journal.list_transactions()[0])
+        self.journal.revert_to(partial["checkpoint_id"])
+        self.assertEqual(
+            len(self.journal.list_transactions()[0]["units"][0]["cells"]), 1
+        )
+        self.journal.undo(tx["tx_id"])
+        self.assertEqual(
+            json.loads(self.workbook.read_text()),
+            {"Unit Economics!B4": [1, None], "Unit Economics!F10": [2, "=1+1"]},
+        )
+
     def test_overlapping_cells_name_transaction_without_callback_or_write(self):
         t1 = self.journal.apply("1", "B4", [self.unit()])
         t2 = self.journal.apply("2", "B4", [self.unit("$b$4", 10, 20)])
@@ -1178,12 +1205,8 @@ class RouterTests(TempCase):
         outside.write_bytes(b"%PDF-1.4")
         t_default = core.classify_target(str(outside))
         t_named = core.classify_target(str(outside), session="cfo-pass")
-        self.assertEqual(
-            core.sidecar_path_for(t_default, directory=None),
-            outside.parent / ".Deck.pdf.glass.json"
-            if core._repo_for(outside) is None
-            else core.sidecar_path_for(t_default),
-        )
+        self.assertEqual(t_default.sidecar_path.parent, t_named.sidecar_path.parent)
+        self.assertTrue(t_named.sidecar_path.name.endswith("--cfo-pass.glass.json"))
         repo_dir = self.root / "repo"
         (repo_dir / ".git").mkdir(parents=True)
         in_repo = repo_dir / "Model.xlsx"
@@ -1197,10 +1220,9 @@ class RouterTests(TempCase):
             ext.write_bytes(b"%PDF-1.4")
             e1 = core.classify_target(str(ext))
             e2 = core.classify_target(str(ext), session="legal.1")
-            self.assertEqual(e1.sidecar_path, ext.parent / ".Binder.pdf.glass.json")
-            self.assertEqual(
-                e2.sidecar_path, ext.parent / ".Binder.pdf.legal.1.glass.json"
-            )
+            self.assertEqual(e1.sidecar_path.parent.parent, core.glass_home() / "vault")
+            self.assertEqual(e1.sidecar_path.parent, e2.sidecar_path.parent)
+            self.assertTrue(e2.sidecar_path.name.endswith("--legal.1.glass.json"))
         for bad in ("../escape", ".hidden", "a/b", "bad space", "x" * 65):
             with self.assertRaises(core.GlassError):
                 core.classify_target(str(outside), session=bad)
@@ -1216,7 +1238,7 @@ class RouterTests(TempCase):
         journal.apply(
             "Edit 1", "p1", [core.TextPatchUnit(str(doc), "alpha\n", "beta\n")]
         )
-        t1 = store.create_thread(self.anchor(), "Q1?", "A1")
+        store.create_thread(self.anchor(), "Q1?", "A1")
         t2 = store.create_thread(self.anchor(), "Q2?", "A2")
         store.resolve_thread(t2["thread_id"], "done")
         self.assertEqual(store.clear_threads(status="open"), 1)
@@ -1265,7 +1287,7 @@ class RouterTests(TempCase):
             ["undone", "undone", "undone"],
         )
 
-    def test_lock_baseline_clears_history_and_collects_unshared_blobs(self):
+    def test_lock_baseline_clears_history_and_preserves_original_blobs(self):
         with tempfile.TemporaryDirectory() as td:
             folder = Path(td)
             art = folder / "report.pdf"
@@ -1304,10 +1326,382 @@ class RouterTests(TempCase):
             )
             self.assertEqual(j1.lock_baseline(), 1)
             self.assertEqual(j1.list_transactions(), [])
-            self.assertFalse((j1.blob_dir / only_j1_digest).exists())
+            self.assertTrue((j1.blob_dir / only_j1_digest).exists())
             self.assertTrue((j1.blob_dir / shared_digest).exists())
             self.assertEqual(j2.lock_baseline(), 1)
-            self.assertFalse(j2.blob_dir.exists())
+            self.assertTrue((j2.blob_dir / shared_digest).exists())
+            j2.revert_to("original")
+            self.assertEqual(art.read_bytes(), b"v1")
+
+
+class VaultAndCheckpointTests(TempCase):
+    def session(self, path, **kwargs):
+        from glass_session import GlassSession
+
+        return GlassSession(core.classify_target(str(path)), **kwargs)
+
+    def edit(self, session, before, after):
+        return session.journal.apply(
+            "Changed heading",
+            "Heading",
+            [core.TextPatchUnit(str(session.path), before, after)],
+        )
+
+    def test_read_only_resolution_does_not_create_vault_or_stamp_file(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.assertEqual(session.history()["transactions"], [])
+        self.assertEqual(session.blade_state()["chat_items"], [])
+        self.assertFalse(core.glass_home().exists())
+        self.assertIsNone(core._doc_id(path))
+
+    def test_native_xattr_move_rename_and_atomic_edit_preserve_history(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.edit(session, "before", "after")
+        identity = core._doc_id(path)
+        self.assertEqual(identity, session.journal.doc_id)
+        cp = session.save_checkpoint()["checkpoint"]
+        moved = self.root / "moved" / "renamed.md"
+        moved.parent.mkdir()
+        path.rename(moved)
+        self.assertEqual(core._doc_id(moved), identity)
+        reopened = self.session(moved)
+        self.assertEqual(reopened.journal.path, session.journal.path)
+        reopened.revert_to("original")
+        self.assertEqual(moved.read_text(), "before")
+        self.assertFalse(path.exists())
+        reopened.revert_to(cp["checkpoint_id"])
+        self.assertEqual(moved.read_text(), "after")
+        reopened.undo()
+        self.assertEqual(moved.read_text(), "before")
+        self.assertEqual(core._doc_id(moved), identity)
+        index = json.loads((core.glass_home() / "index.json").read_text())
+        self.assertEqual(
+            index["docs"][identity]["latest_sha256"], core._file_digest(moved)
+        )
+        self.assertEqual(
+            set(index["docs"][identity]["known_paths"]), {str(path), str(moved)}
+        )
+
+    def test_hash_recovery_without_xattr_and_unsupported_filesystem(self):
+        path = self.file("report.md", "before")
+        with (
+            patch.object(core, "_stamp_doc_id"),
+            patch.object(core, "_doc_id", return_value=None),
+        ):
+            session = self.session(path)
+            self.edit(session, "before", "after")
+            moved = self.root / "renamed.md"
+            moved.write_bytes(path.read_bytes())
+            path.unlink()
+            reopened = self.session(moved)
+            self.assertEqual(reopened.journal.path, session.journal.path)
+            reopened.revert_to("original")
+            self.assertEqual(moved.read_text(), "before")
+        # The next write on a supported volume stamps the adopted identity.
+        reopened.save_checkpoint()
+        self.assertEqual(core._doc_id(moved), session.journal.doc_id)
+
+    def test_hash_recovers_real_copy_without_attribute(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.edit(session, "before", "after")
+        moved = self.root / "elsewhere.md"
+        moved.write_bytes(path.read_bytes())
+        self.assertIsNone(core._doc_id(moved))
+        path.unlink()
+        reopened = self.session(moved)
+        self.assertEqual(reopened.journal.path, session.journal.path)
+        reopened.revert_to("original")
+        self.assertEqual(moved.read_bytes(), b"before")
+        self.assertEqual(core._doc_id(moved), session.journal.doc_id)
+
+    def test_os_xattr_errors_fall_back_without_stopping_edits(self):
+        path = self.file("report.md", "before")
+        with (
+            patch.object(
+                core.os, "getxattr", create=True, side_effect=OSError("unsupported")
+            ),
+            patch.object(
+                core.os, "setxattr", create=True, side_effect=OSError("unsupported")
+            ),
+        ):
+            session = self.session(path)
+            self.edit(session, "before", "after")
+            self.assertIsNone(core._doc_id(path))
+            self.assertEqual(self.session(path).journal.path, session.journal.path)
+            self.assertEqual(path.read_text(), "after")
+
+    def test_record_deletion_seals_pre_edit_bytes_and_restores(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        path.unlink()
+        session.journal.record(
+            "Deleted file",
+            "Report",
+            [core.TextPatchUnit(str(path), "before", "", after_exists=False)],
+        )
+        cp = session.journal.save_checkpoint()
+        session.journal.revert_to("original")
+        self.assertEqual(path.read_bytes(), b"before")
+        session.journal.revert_to(cp["checkpoint_id"])
+        self.assertFalse(path.exists())
+
+    def test_target_publication_failure_rolls_back_bytes_and_index(self):
+        path = self.file("report.md", "before")
+        second = self.file("source.md", "second")
+        session = self.session(path)
+        session.save_checkpoint()
+        original_index = json.loads((core.glass_home() / "index.json").read_text())
+        replace = core.os.replace
+        failed = False
+
+        def fail_target(src, dest):
+            nonlocal failed
+            if Path(dest) == second and not failed:
+                failed = True
+                raise OSError("target write failed")
+            return replace(src, dest)
+
+        with patch.object(core.os, "replace", side_effect=fail_target):
+            with self.assertRaisesRegex(OSError, "target write failed"):
+                session.journal.apply(
+                    "Two files",
+                    "Report",
+                    [
+                        core.TextPatchUnit(str(path), "before", "after"),
+                        core.TextPatchUnit(str(second), "second", "changed"),
+                    ],
+                )
+        self.assertTrue(failed)
+        self.assertEqual(path.read_text(), "before")
+        self.assertEqual(second.read_text(), "second")
+        self.assertEqual(session.history()["transactions"], [])
+        self.assertEqual(
+            json.loads((core.glass_home() / "index.json").read_text()), original_index
+        )
+
+    def test_atomic_bytes_preserves_real_extended_attribute(self):
+        path = self.file("report.md", "before")
+        identity = "1234567890abcdef" * 2
+        core._stamp_doc_id(path, identity)
+        self.assertEqual(core._doc_id(path), identity)
+        core._atomic_bytes(path, b"after")
+        self.assertEqual(core._doc_id(path), identity)
+
+    def test_legacy_migration_imports_blobs_and_removes_only_old_sidecars(self):
+        path = self.file("report.pdf", "before")
+        legacy = self.root / ".report.pdf.glass.json"
+        journal = core.TransactionJournal(legacy)
+        before, after = journal.store_blob(b"before"), journal.store_blob(b"after")
+        journal.apply(
+            "PDF edit",
+            "p1",
+            [
+                core.ArtifactSnapshotUnit(
+                    str(path),
+                    before,
+                    after,
+                    str(journal.blob_dir / before),
+                    str(journal.blob_dir / after),
+                )
+            ],
+        )
+        cp = journal.save_checkpoint()
+        session = self.session(path)
+        self.assertEqual(len(session.history()["transactions"]), 1)
+        self.assertTrue(legacy.exists())  # Pure reads do not migrate or stamp.
+        session.save_checkpoint("Migrated")
+        self.assertFalse(legacy.exists())
+        self.assertFalse(legacy.with_suffix(".json.lock").exists())
+        data = session.journal.read()
+        self.assertNotIn(str(self.root / "blobs"), json.dumps(data))
+        self.assertTrue((self.root / "blobs" / before).exists())
+        session.revert_to("original")
+        self.assertEqual(path.read_bytes(), b"before")
+        session.revert_to(cp["checkpoint_id"])
+        self.assertEqual(path.read_bytes(), b"after")
+
+    def test_conflicting_legacy_and_vault_histories_are_not_discarded(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.edit(session, "before", "after")
+        legacy = path.parent / ".report.md.glass.json"
+        legacy.write_text(
+            json.dumps({"version": 1, "threads": [{"independent": True}]})
+        )
+        before_legacy, before_vault = (
+            legacy.read_bytes(),
+            session.journal.path.read_bytes(),
+        )
+        with self.assertRaisesRegex(core.GlassError, "refusing to discard"):
+            session.save_checkpoint()
+        self.assertEqual(legacy.read_bytes(), before_legacy)
+        self.assertEqual(session.journal.path.read_bytes(), before_vault)
+        self.assertEqual(path.read_text(), "after")
+
+    def test_checkpoint_branches_repeated_restore_new_file_and_selective_undo(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        first = self.edit(session, "before", "one")
+        cp1 = session.save_checkpoint("  First   save  ")["checkpoint"]
+        self.assertEqual(cp1["label"], "First save")
+        session.revert_to("original")
+        second = self.edit(session, "before", "two")
+        created = self.root / "new.md"
+        session.journal.apply(
+            "Added note",
+            "Note",
+            [core.TextPatchUnit(str(created), "", "new", before_exists=False)],
+        )
+        cp2 = session.save_checkpoint()["checkpoint"]
+        for target, expected, exists in [
+            (cp1["checkpoint_id"], "one", False),
+            ("original", "before", False),
+            (cp2["checkpoint_id"], "two", True),
+        ] * 2:
+            session.revert_to(target)
+            self.assertEqual(path.read_text(), expected)
+            self.assertEqual(created.exists(), exists)
+            self.assertEqual(len(session.history()["checkpoints"]), 2)
+        session.revert_to(cp1["checkpoint_id"])
+        session.undo(first["tx_id"])
+        self.assertEqual(path.read_text(), "before")
+        session.revert_to(cp2["checkpoint_id"])
+        session.undo(second["tx_id"])
+        self.assertEqual(path.read_text(), "before")
+        session.lock_baseline()
+        session.revert_to(cp1["checkpoint_id"])
+        session.undo(first["tx_id"])
+        self.assertEqual(path.read_text(), "before")
+
+    def test_failed_restore_keeps_files_history_and_snapshots(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.edit(session, "before", "after")
+        session.save_checkpoint()
+        saved = session.journal.path.read_bytes()
+        with patch.object(session.journal, "save", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                session.revert_to("original")
+        self.assertEqual(path.read_text(), "after")
+        self.assertEqual(session.journal.path.read_bytes(), saved)
+        data = session.journal.read()
+        Path(data["origin"]["files"][str(path)]["blob_path"]).write_bytes(b"corrupt")
+        with self.assertRaises(core.GlassError):
+            session.revert_to("original")
+        self.assertEqual(path.read_text(), "after")
+
+    def test_export_exact_snapshots_and_no_document_identity(self):
+        path = self.file("report.pdf", "original PDF bytes")
+        session = self.session(path)
+        self.edit(session, "original PDF bytes", "new PDF bytes")
+        cp = session.save_checkpoint()["checkpoint"]
+        session.revert_to("original")
+        dest = self.root / "copy.pdf"
+        for target, expected in [
+            ("current", b"original PDF bytes"),
+            ("original", b"original PDF bytes"),
+            (cp["checkpoint_id"], b"new PDF bytes"),
+        ]:
+            dest.write_bytes(b"old")
+            core._stamp_doc_id(dest, "a" * 32)
+            result = session.export_copy(dest, source_id=target)
+            self.assertEqual(dest.read_bytes(), expected)
+            self.assertEqual(result["bytes"], len(expected))
+            self.assertIsNone(core._doc_id(dest))
+        with self.assertRaises(core.GlassError):
+            session.export_copy(path)
+        with self.assertRaises(core.GlassError):
+            session.export_copy(dest, source_id="cp-missing")
+        from glass_session import GlassSession
+
+        for target in (
+            core.classify_target("https://example.com"),
+            core.classify_target(ios=True),
+        ):
+            with self.assertRaisesRegex(
+                core.GlassError, "only supported for file targets"
+            ):
+                GlassSession(target).export_copy(dest)
+
+    def test_export_reopens_independently_even_after_source_is_removed(self):
+        path = self.file("report.md", "before")
+        session = self.session(path)
+        self.edit(session, "before", "after")
+        cp = session.save_checkpoint()["checkpoint"]
+        for source_id in ("current", "original", cp["checkpoint_id"]):
+            dest = self.root / f"export-{source_id}.md"
+            session.export_copy(dest, source_id=source_id)
+            exported = self.session(dest)
+            self.assertNotEqual(exported.journal.path, session.journal.path)
+            self.assertEqual(exported.history()["transactions"], [])
+            self.assertEqual(exported.history()["checkpoints"], [])
+            self.assertFalse(exported.history()["original"]["available"])
+            self.assertIsNone(core._doc_id(dest))
+        path.unlink()
+        reopened = self.session(dest)
+        self.assertEqual(reopened.journal.path, exported.journal.path)
+        self.assertEqual(reopened.history()["transactions"], [])
+        reopened.save_checkpoint()
+        self.assertEqual(core._doc_id(dest), reopened.journal.doc_id)
+        self.assertNotEqual(core._doc_id(dest), session.journal.doc_id)
+
+    def test_intent_routing_receipts_new_chat_and_history(self):
+        from glass_session import classify_prompt_intent
+
+        for prompt in (
+            "Why change this?",
+            "Make this shorter?",
+            "Compare these totals",
+            "what if we cut this",
+            "Should we change it",
+            "This is too long",
+            "Do not delete this",
+            "Explain the difference",
+        ):
+            self.assertEqual(classify_prompt_intent(prompt), "ask", prompt)
+        for prompt in (
+            "Change the title",
+            "Please shorten this",
+            "Set tax to 5%",
+            "Reorder the pages",
+            "Fix the typo",
+        ):
+            self.assertEqual(classify_prompt_intent(prompt), "apply", prompt)
+        session = self.session(self.file("report.md", "before"))
+        with (
+            patch.object(session, "ask", return_value={}) as ask,
+            patch.object(session, "apply", return_value={}) as apply,
+        ):
+            self.assertEqual(
+                session.interact("Change it", passive=True)["intent"], "ask"
+            )
+            self.assertEqual(session.interact("Why?")["intent"], "ask")
+            self.assertEqual(session.interact("Change it")["intent"], "apply")
+            self.assertEqual(ask.call_count, 2)
+            apply.assert_called_once()
+        thread = session.store.create_thread(self.anchor(), "Why?", "Because")
+        tx = self.edit(session, "before", "after")
+        session.store.reply_thread(thread["thread_id"], "And then?", "Next")
+        session.save_checkpoint()
+        state = session.blade_state()
+        self.assertEqual(
+            [c["kind"] for c in state["chat_items"]],
+            ["thread", "edit_receipt", "thread"],
+        )
+        self.assertEqual(state["active_edit_count"], 1)
+        self.assertTrue(state["chat_items"][1]["can_undo"])
+        session.undo(tx["tx_id"])
+        self.assertFalse(session.blade_state()["chat_items"][1]["can_undo"])
+        self.assertTrue(session.blade_state()["original"]["is_current"])
+        session.new_chat()
+        state = session.blade_state()
+        self.assertEqual(state["chat_items"], [])
+        self.assertEqual(len(state["transactions"]), 1)
+        self.assertEqual(len(state["checkpoints"]), 1)
+        self.assertTrue(state["original"]["available"])
 
 
 if __name__ == "__main__":

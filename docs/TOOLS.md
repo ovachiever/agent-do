@@ -2177,6 +2177,7 @@ Concurrency: `mixed`
 - apply verified source edits, PDF vector operations or integrity-gated workbook mutations and selectively undo independent transactions
 - route models through read-only OAuth harnesses or explicit API access with harness/model/effort controls
 - reflow .glass-sources.json binders and perform lossless orphan PDF region surgery
+- keep standalone history in a move-proof vault; save checkpoints, restore Original and export copies
 
 **Commands**
 
@@ -2184,7 +2185,7 @@ Concurrency: `mixed`
 - `inspect`: inspect [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--select ANCHOR] [--session NAME] [--json]
 - `ask`: ask [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] \<question> [--select ANCHOR] [--thread THREAD_ID] [--session NAME] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
 - `apply`: apply [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<instruction>] [--session NAME] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH] [--harness auto|claude|agy|codex|api] [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
-- `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>|--list|--all|--lock-baseline] [--clear-threads] [--session NAME] [--json]
+- `undo`: undo [\<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [\<tx_id>|--list|--all|--lock-baseline|--checkpoint [LABEL]|--revert TARGET|--export PATH] [--from TARGET] [--clear-threads] [--session NAME] [--json]
 
 **Examples**
 

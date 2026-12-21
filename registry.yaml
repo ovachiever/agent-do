@@ -120,6 +120,7 @@ tools:
       mutations and selectively undo independent transactions
     - route models through read-only OAuth harnesses or explicit API access with harness/model/effort controls
     - reflow .glass-sources.json binders and perform lossless orphan PDF region surgery
+    - keep standalone history in a move-proof vault; save checkpoints, restore Original and export copies
     commands:
       open: open [<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [--metro [URL]]
         [--source PATH] [--page N] [--sheet NAME] [--cdp PORT] [--session NAME] [--design
@@ -134,7 +135,8 @@ tools:
         [--session NAME] [--select ANCHOR] [--from-thread THREAD_ID] [--source PATH] [--design PATH]
         [--harness auto|claude|agy|codex|api]
         [--model opus|sonnet|neon|carbon|astra|sol] [--effort low|medium|high|xhigh|max] [--json]
-      undo: undo [<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [<tx_id>|--list|--all|--lock-baseline]
+      undo: undo [<target>] [--ios [BUNDLE_ID]] [--app NAME_OR_PID] [<tx_id>|--list|--all|--lock-baseline|--checkpoint [LABEL]|--revert TARGET|--export PATH]
+        [--from TARGET]
         [--clear-threads] [--session NAME] [--json]
     examples:
     - intent: challenge a PDF

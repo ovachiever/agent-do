@@ -7,6 +7,7 @@ Run: python3 -S -m unittest discover -s tools/agent-glass/test -p test_glass_exc
 import copy
 import importlib.util
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -66,6 +67,9 @@ class FixtureCase(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        vault = mock.patch.dict(os.environ, {"AGENT_DO_GLASS_HOME": str(Path(self.temp.name) / "vault-home")})
+        vault.start()
+        self.addCleanup(vault.stop)
         self.path = fixture(Path(self.temp.name) / "financial.xlsx")
 
     def model(self):
