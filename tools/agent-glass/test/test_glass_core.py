@@ -736,6 +736,7 @@ class RouterTests(TempCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.response = {
+            "process": "explain",
             "answer": "Reconcile revenue [p. 29]",
             "citations": ["[p. 29]"],
             "contradictions": ["Totals differ"],
