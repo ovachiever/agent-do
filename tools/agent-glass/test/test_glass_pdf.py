@@ -523,10 +523,24 @@ class PdfIntegration(unittest.TestCase):
             )
             return self.native("--self-test", "--blade-state", state)
 
+        header = {
+            "brand": "agent-do glass",
+            "model": "Neon ⌄",
+            "chat_title": "Ask & Edit",
+            "history_title": "History",
+            "new_thread": "+ New",
+            "target": "Whole PDF · Highlight text or ⌥-drag an area to target",
+        }
         shown = render()
         self.assertEqual(
-            (shown["model"], shown["history_title"]), ("Opus 5.5 ⌄", "History")
+            {k: shown[k] for k in header},
+            header,
         )
+        self.assertEqual(
+            [line.split(":")[0] for line in shown["chat"]],
+            ["Target", "Ask", "Edit live"],
+        )
+        self.assertIn("⌥-drag any area on the page", shown["chat"][0])
         thread = session.store.create_thread(
             session.anchor("p1:40,40,200,30"),
             "Is the balance due?",
@@ -587,6 +601,8 @@ class PdfIntegration(unittest.TestCase):
         self.assertEqual(
             render()["history_actions"][-2:], ["Current", "Export Original…"]
         )
+        session.new_chat()
+        self.assertIn("⌥-drag any area on the page", render()["chat"][0])
 
     def test_native_writes_keep_document_identity_and_permissions(self):
         operations = self.work / "operations.json"
