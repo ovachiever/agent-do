@@ -3175,7 +3175,7 @@ def run_canvas(args: argparse.Namespace) -> int:
         live_session.browser_eval = lambda script: client.request(
             {"action": "evaluate", "script": script}, timeout=5.0
         )
-        live_session.browser_reload = lambda: client.request({"action": "reload"})
+        live_session.browser_reload = lambda: client.request({"action": "reload", "waitUntil": "load"})
         # Always replace the HUD snapshot, including an empty reset on an attached page.
         _push_blade(live_session)
 

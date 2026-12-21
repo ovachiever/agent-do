@@ -678,6 +678,28 @@ class ProseTurnLedgerAndStopGateTests(unittest.TestCase):
                 ledger.discover_turn_documents("never-started", str(self.project)), []
             )
 
+    def test_runtime_logs_and_uploads_never_enter_prose_turn_ledger(self):
+        with patch.dict(os.environ, self.env):
+            ledger.mark_turn_start("runtime-paths", str(self.project), "inspect output")
+            for folder in (".system_generated", ".user_uploaded"):
+                for base in (self.project, self.root / "external"):
+                    path = base / folder / "steps/1/output.txt"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text("It is worth noting that these are runtime logs.\n")
+                    ledger.record_tool_activity(
+                        "runtime-paths", str(self.project), "Bash",
+                        {"command": f"cat {shlex.quote(str(path))}"},
+                    )
+                    self.assertTrue(ledger.is_skipped(path))
+            self.assertEqual(ledger.discover_turn_documents("runtime-paths", str(self.project)), [])
+            prose = self.project / "output.txt"
+            prose.write_text("This is an authored document.\n")
+            ledger.record_tool_activity(
+                "runtime-paths", str(self.project), "Write", {"file_path": str(prose)},
+            )
+            self.assertFalse(ledger.is_skipped(prose))
+            self.assertTrue(ledger.discover_turn_documents("runtime-paths", str(self.project)))
+
     def test_source_wins_dedup_and_standalone_rendered_generator_hint(self):
         with patch.dict(os.environ, self.env):
             ledger.mark_turn_start("dedup-both", str(self.project), "render dossier")

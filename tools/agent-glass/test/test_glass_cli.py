@@ -3,6 +3,7 @@
 from contextlib import redirect_stdout, redirect_stderr
 from dataclasses import replace
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -240,6 +241,97 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(
                     self.session._needs_visual_evidence(anchor, "Rewrite", editing=True)
                 )
+
+    def test_pdf_quote_gate_ignores_unrelated_ocr_but_requires_selected_ocr(self):
+        anchor = self.session.anchor("p20:'Selectable text'")
+        row = self.index.page(20)
+        row.lines.append({"text": "Raster logo", "ocr": True})
+        for editing in (False, True):
+            self.assertFalse(
+                self.session._needs_visual_evidence(
+                    anchor, "Explain this sentence", editing=editing
+                )
+            )
+        self.assertTrue(
+            self.session._needs_visual_evidence(anchor, "Change font", editing=True)
+        )
+        row.lines.append({"text": "Selectable text", "ocr": True})
+        self.assertTrue(
+            self.session._needs_visual_evidence(
+                anchor, "Rewrite sentence", editing=True
+            )
+        )
+        row.lines = [{"text": "Raster logo", "ocr": True}]
+        self.assertTrue(
+            self.session._needs_visual_evidence(
+                anchor, "Rewrite sentence", editing=True
+            )
+        )
+        anchor.locator.pop("quote")
+        self.assertTrue(
+            self.session._needs_visual_evidence(anchor, "Explain", editing=False)
+        )
+
+    def test_orphan_apply_passes_cached_index(self):
+        self.index.sha256 = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        self.source_mock.return_value = pdf.PdfSources([], {})
+        anchor = self.session.anchor("p20:'Selectable text'")
+        edits = [
+            {
+                "type": "replace_rect_text",
+                "page": 20,
+                "quote": "Selectable text",
+                "text": "Updated text",
+            }
+        ]
+        with (
+            patch.object(
+                self.session,
+                "_plan",
+                return_value={"summary": "Edit text", "edits": edits},
+            ),
+            patch.object(
+                pdf,
+                "apply_orphan_pdf_edit",
+                side_effect=pdf.PdfError("stop at mutation"),
+            ) as apply,
+        ):
+            with self.assertRaisesRegex(pdf.PdfError, "stop at mutation"):
+                self.session.apply("Rewrite sentence", anchor=anchor)
+        self.index_mock.assert_called_once()
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.args, (self.path.resolve(), edits))
+        self.assertIs(apply.call_args.kwargs["index"], self.index)
+        self.assertEqual(apply.call_args.kwargs["summary"], "Edit text")
+        self.assertTrue(apply.call_args.kwargs["prepare_only"])
+
+    def test_canvas_reload_requests_document_load_before_returning(self):
+        import glass_web_app as web
+
+        client = Mock(socket_path=self.root / "browse.sock")
+        client.request.return_value = {}
+        live = Mock()
+        context = {
+            "project_root": self.root,
+            "tokens": {},
+            "primitives": {},
+            "proto_routes": [],
+            "design_path": None,
+        }
+        args = SimpleNamespace(url="http://localhost:3000", json=True)
+        with (
+            patch.object(web, "load_design_context", return_value=context),
+            patch.object(web, "build_configured_overlay_script", return_value=""),
+            patch.object(web, "LiveEditSession", return_value=live),
+            patch.object(web, "BrowseDaemonClient", return_value=client),
+            patch.object(web, "_prepare_session_lifecycle"),
+            patch.object(
+                web, "_push_blade", side_effect=lambda session: session.browser_reload()
+            ),
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(web.run_canvas(args), 0)
+        client.request.assert_any_call({"action": "reload", "waitUntil": "load"})
 
     def test_ask_and_apply_use_gate_not_unconditional_images(self):
         anchor = self.session.anchor("p20:'Selectable text'")

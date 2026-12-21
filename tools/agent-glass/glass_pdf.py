@@ -8,7 +8,7 @@ journal. Cover-and-redraw is editorial replacement, not security redaction.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import html
 from html.parser import HTMLParser
@@ -19,7 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 import uuid
 import xml.etree.ElementTree as ET
 from urllib.parse import urljoin
@@ -138,7 +138,7 @@ class PdfIndex:
 
     @property
     def page_count(self) -> int:
-        return len(self.pages)
+        return int(self.metadata.get("page_count", len(self.pages)))
 
     @property
     def toc(self) -> list[dict[str, Any]]:
@@ -154,9 +154,12 @@ class PdfIndex:
         ]
 
     def page(self, number: int) -> PdfPage:
-        if not 1 <= number <= len(self.pages):
+        if not 1 <= number <= self.page_count:
             raise PdfError(f"Page out of range: {number}")
-        return self.pages[number - 1]
+        for row in self.pages:
+            if row.page == number:
+                return row
+        raise PdfError(f"Page was not indexed: {number}")
 
     def retrieve(
         self, query: str, *, page: int | None = None, limit: int = 5
@@ -258,22 +261,32 @@ def _poppler_inspect(path: Path) -> dict[str, Any]:
     return {"page_count": len(rows), "pages": rows, "backend": "pdftotext"}
 
 
-def index_pdf_document(pdf_path: Path) -> PdfIndex:
+def index_pdf_document(
+    pdf_path: Path, *, pages: Sequence[int] | None = None
+) -> PdfIndex:
     path = Path(pdf_path).resolve()
     digest = _sha(path)
-    data = (
-        _native("--inspect", str(path))
-        if shutil.which("xcrun")
-        else _poppler_inspect(path)
-    )
-    pages = []
+    selected = list(pages) if pages is not None else None
+    if selected is not None and (
+        not selected or any(type(p) is not int or p < 1 for p in selected)
+    ):
+        raise PdfError("pages must be a nonempty sequence of 1-based page numbers")
+    args = ["--inspect", str(path)]
+    if selected is not None:
+        args += ["--pages", ",".join(str(p) for p in selected)]
+    data = _native(*args) if shutil.which("xcrun") else _poppler_inspect(path)
+    if selected is not None and any(p > data["page_count"] for p in selected):
+        raise PdfError("Page out of range")
+    indexed_pages = []
     for row in data["pages"]:
+        if selected is not None and row["page"] not in selected:
+            continue
         lines = row.get("lines", [])
         # The first short lines are section candidates; keep the full page text separately.
         headings = [
             r["text"].strip() for r in lines[:6] if 0 < len(r["text"].split()) <= 14
         ][:3]
-        pages.append(
+        indexed_pages.append(
             PdfPage(
                 page=row["page"],
                 text=row["text"],
@@ -287,7 +300,7 @@ def index_pdf_document(pdf_path: Path) -> PdfIndex:
         )
     _assert_unchanged(path, digest)
     return PdfIndex(
-        path, pages, {k: v for k, v in data.items() if k != "pages"}, digest
+        path, indexed_pages, {k: v for k, v in data.items() if k != "pages"}, digest
     )
 
 
@@ -1084,21 +1097,49 @@ def apply_orphan_pdf_edit(
     if not operations:
         raise PdfError("No PDF operations supplied")
     ops = []
+    # Resolve selections against their original page even when preceding
+    # structural operations have changed that page's current number.
+    page_rows = [index.page(p) for p in range(1, index.page_count + 1)]
     for operation in operations:
         op = dict(operation)
+        kind = op.get("type")
+        if kind in {"delete_pages", "reorder_pages"}:
+            numbers = op.get("pages")
+            if (
+                not isinstance(numbers, list)
+                or not numbers
+                or any(type(p) is not int for p in numbers)
+            ):
+                raise PdfError("pages required")
+            if kind == "delete_pages":
+                if len(set(numbers)) >= len(page_rows):
+                    raise PdfError("Cannot delete every page")
+                if any(not 1 <= p <= len(page_rows) for p in numbers):
+                    raise PdfError("Page out of range")
+                page_rows = [
+                    row for p, row in enumerate(page_rows, 1) if p not in numbers
+                ]
+            else:
+                if sorted(numbers) != list(range(1, len(page_rows) + 1)):
+                    raise PdfError("Reorder must be a complete page permutation")
+                page_rows = [page_rows[p - 1] for p in numbers]
+            ops.append(op)
+            continue
+        if kind not in {"replace_rect_text", "add_highlight", "add_callout"}:
+            raise PdfError("Unsupported mutation")
+        number = op.get("page")
+        if type(number) is not int or not 1 <= number <= len(page_rows):
+            raise PdfError(f"Page out of range: {number}")
+        row = page_rows[number - 1]
         has_explicit_rect = "rect_pt" in op or "x" in op
-        if (
-            op.get("type") in {"replace_rect_text", "add_highlight", "add_callout"}
-            and not has_explicit_rect
-        ):
-            op["rect_pt"] = index.selection_rect(int(op["page"]), op.get("quote", ""))
+        if not has_explicit_rect:
+            op["rect_pt"] = index.selection_rect(row.page, op.get("quote", ""))
         if op.get("type") == "replace_rect_text" and (
             not has_explicit_rect or bool(op.get("quote"))
         ):
             # PDF glyph boxes omit line leading and trailing same-line room.
             # Keep erase_rect_pt tight on the old glyphs while allocating layout
             # leading and same-line horizontal whitespace up to neighboring ink.
-            row = index.page(int(op["page"]))
             base_rect = (
                 dict(op["rect_pt"])
                 if isinstance(op.get("rect_pt"), dict)
@@ -1159,32 +1200,136 @@ def apply_orphan_pdf_edit(
         work = Path(name)
         spec = work / "ops.json"
         out = work / "result.pdf"
-        spec.write_text(json.dumps(ops))
-        result = _native(
-            "--mutate", str(path), "--ops-json", str(spec), "--out", str(out)
-        )
-        inspected = index_pdf_document(out)
-        for op in ops:
-            if op["type"] == "replace_rect_text" and not any(
-                _normal(op["text"]) in _normal(p.text) for p in inspected.pages
-            ):
-                raise PdfError("Replacement text is not extractable from result")
+        current_rows = list(index.pages)
+        if (
+            index.page_count > 1
+            # Legacy Glass records need one native transaction to migrate from
+            # document Keywords to page carriers before pages can be separated.
+            and not index.metadata.get("legacy_editorial_metadata")
+            and shutil.which("pdfseparate")
+            and shutil.which("pdfunite")
+        ):
+            _run(["pdfseparate", str(path), str(work / "orig-%d.pdf")])
+            page_files = [
+                work / f"orig-{p}.pdf" for p in range(1, index.page_count + 1)
+            ]
+            native_results = []
+            step = 0
+            while step < len(ops):
+                op = ops[step]
+                if op["type"] == "delete_pages":
+                    page_files = [
+                        p for n, p in enumerate(page_files, 1) if n not in op["pages"]
+                    ]
+                    current_rows = [
+                        row
+                        for n, row in enumerate(current_rows, 1)
+                        if n not in op["pages"]
+                    ]
+                    step += 1
+                elif op["type"] == "reorder_pages":
+                    page_files = [page_files[n - 1] for n in op["pages"]]
+                    current_rows = [current_rows[n - 1] for n in op["pages"]]
+                    step += 1
+                else:
+                    # Region edits on different pages commute until the next
+                    # structural operation. Keep each page's edit order intact.
+                    grouped: dict[int, list[dict[str, Any]]] = {}
+                    while step < len(ops) and ops[step]["type"] not in {
+                        "delete_pages",
+                        "reorder_pages",
+                    }:
+                        region = ops[step]
+                        grouped.setdefault(region["page"], []).append(
+                            {**region, "page": 1}
+                        )
+                        step += 1
+                    for number, regions in grouped.items():
+                        spec = work / f"ops-{step}-{number}.json"
+                        target = work / f"mutated-{step}-{number}.pdf"
+                        spec.write_text(json.dumps(regions))
+                        native_results.append(
+                            _native(
+                                "--mutate",
+                                str(page_files[number - 1]),
+                                "--ops-json",
+                                str(spec),
+                                "--out",
+                                str(target),
+                            )
+                        )
+                        inspected = _verify_pdf_replacements(target, regions)
+                        current_rows[number - 1] = (
+                            inspected or index_pdf_document(target)
+                        ).page(1)
+                        page_files[number - 1] = target
+            if len(page_files) == 1:
+                shutil.copyfile(page_files[0], out)
+            else:
+                _run(["pdfunite", *map(str, page_files), str(out)])
+            final_page_count = len(page_files)
+            result = {
+                "ok": True,
+                "page_count": final_page_count,
+                "mutations": native_results,
+            }
+        else:
+            spec.write_text(json.dumps(ops))
+            result = _native(
+                "--mutate", str(path), "--ops-json", str(spec), "--out", str(out)
+            )
+            shifted = any(op["type"] in {"delete_pages", "reorder_pages"} for op in ops)
+            inspected = _verify_pdf_replacements(out, ops, shifted=shifted)
+            if inspected is not None:
+                if shifted:
+                    current_rows = inspected.pages
+                else:
+                    inspected_rows = {row.page: row for row in inspected.pages}
+                    current_rows = [
+                        inspected_rows.get(row.page, row) for row in index.pages
+                    ]
+            else:
+                current_rows = page_rows
+            final_page_count = result["page_count"]
         _assert_unchanged(path, index.sha256)
         unit = _artifact_unit(path, path.read_bytes(), out.read_bytes(), root / "blobs")
         result_sha = _sha(out)
+        updated_index = PdfIndex(
+            path,
+            [replace(row, page=n) for n, row in enumerate(current_rows, 1)],
+            {"page_count": final_page_count},
+            result_sha,
+        )
         if not prepare_only:
             _atomic_bytes(path, out.read_bytes())
     return {
         "summary": summary,
         "units": [unit],
+        "index": updated_index,
         "verifications": {
             "native": result,
             "security_redaction": False,
             "method": "cover_and_redraw",
-            "page_count": inspected.page_count,
+            "page_count": final_page_count,
             "pdf_sha256": result_sha,
         },
     }
+
+
+def _verify_pdf_replacements(
+    path: Path, operations: list[dict[str, Any]], *, shifted: bool = False
+) -> PdfIndex | None:
+    replacements = [op for op in operations if op["type"] == "replace_rect_text"]
+    if not replacements:
+        return None
+    inspected = index_pdf_document(
+        path, pages=None if shifted else sorted({op["page"] for op in replacements})
+    )
+    for op in replacements:
+        rows = inspected.pages if shifted else [inspected.page(op["page"])]
+        if not any(_normal(op["text"]) in _normal(row.text) for row in rows):
+            raise PdfError("Replacement text is not extractable from result")
+    return inspected
 
 
 def lift_orphan_pdf_to_html(
