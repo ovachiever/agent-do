@@ -18,8 +18,8 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
-import hygiene_turn_ledger as ledger
-import hook_runner
+import hygiene_turn_ledger as ledger  # noqa: E402
+import hook_runner  # noqa: E402
 
 
 def load(name, path):
@@ -227,18 +227,136 @@ class HygieneHooks(unittest.TestCase):
             self.assertEqual(gate.run(self.payload()), {})
 
     def test_clean_waiver_receipt_does_not_continue_turn(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                self.start()
+                body = self.payload(event="PreToolUse", tool_name="Write", tool_input={"file_path": "source.py"})
+                ledger.record(body)
+                (self.repo / "source.py").write_text(
+                    "# hygiene-allow: tls-verification-disabled -- Deliberate scanner fixture.\n"
+                    "requests.get(url, verify=False)\n" * count)
+                ledger.record({**body, "hook_event_name": "PostToolUse"})
+                answer = gate.run(self.payload())
+                self.assertNotIn("decision", answer)
+                self.assertNotIn("followup_message", answer)
+                for line in range(1, count * 2, 2):
+                    self.assertIn(
+                        f"source.py:{line} [tls-verification-disabled] Deliberate scanner fixture.",
+                        answer["systemMessage"],
+                    )
+                self.assertIsNone(ledger.load_state(ledger.session_key(body)))
+
+    def test_many_clean_waivers_emit_only_bounded_summary(self):
+        for count in (3, 20):
+            with self.subTest(count=count):
+                self.start()
+                for name, lines in (("source.py", count - 1), ("second.py", 1)):
+                    body = self.payload(event="PreToolUse", tool_name="Write", tool_input={"file_path": name})
+                    ledger.record(body)
+                    (self.repo / name).write_text(
+                        "# hygiene-allow: tls-verification-disabled -- Deliberate scanner fixture.\n"
+                        "requests.get(url, verify=False)\n" * lines)
+                    ledger.record({**body, "hook_event_name": "PostToolUse"})
+                _, manifest = ledger.manifest(ledger.session_key(body))
+                full = gate.lint(str(self.repo), manifest)
+                self.assertEqual(len(full["waivers"]), count)
+                answer = gate.run(self.payload())
+                self.assertEqual(answer, {"systemMessage": (
+                    f"{ledger.GATE_MARKER}: clean ({count} attributed waivers across 2 files)"
+                )})
+                self.assertLessEqual(len(answer["systemMessage"]), 160)
+                self.assertNotIn("\n", answer["systemMessage"])
+                self.assertIsNone(ledger.load_state(ledger.session_key(body)))
+
+    def test_metadata_only_tracked_workflow_touches_have_no_receipt(self):
+        paths = (".handoff/history.md", ".manna/issues.jsonl")
+        token = "ghp_" + "A" * 36
+        for name in paths:
+            path = self.repo / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps({"fixture": token}) + "\n")
+        (self.repo / ".hygiene.yaml").write_text(
+            "waivers:\n  - rule: secret-literal\n    path: '*'\n"
+            "    reason: Deliberate historical scanner fixture.\n")
+        self.git("add", *paths, ".hygiene.yaml")
+        self.git("commit", "-qm", "historical fixtures")
         self.start()
-        body = self.payload(event="PreToolUse", tool_name="Write", tool_input={"file_path": "source.py"})
-        ledger.record(body)
-        # Deliberately unsafe TLS configuration, explicitly attributed as a fixture.
-        (self.repo / "source.py").write_text(
-            "# hygiene-allow-file: tls-verification-disabled -- Deliberate scanner fixture.\n"
-            "requests.get(url, verify=False)\n")
-        ledger.record({**body, "hook_event_name": "PostToolUse"})
-        answer = gate.run(self.payload())
-        self.assertNotIn("decision", answer)
-        self.assertIn("waivers", answer["systemMessage"])
-        self.assertIsNone(ledger.load_state(ledger.session_key(body)))
+        command = "touch -t 202001010000 " + " ".join(paths)
+        self.tool("a", "PreToolUse", command)
+        subprocess.run(command.split(), cwd=self.repo, check=True)
+        self.tool("a", "PostToolUse", command)
+        _, manifest = ledger.manifest(ledger.session_key(self.payload()))
+        self.assertEqual(set(manifest["touched"]), set(paths))
+        result = gate.lint(str(self.repo), manifest)
+        self.assertEqual(result["checked_files"], 0)
+        self.assertEqual(result["findings"], [])
+        self.assertEqual(result["waivers"], [])
+        self.assertEqual(gate.run(self.payload()), {})
+        # Explicit lint and audit still expose the historical waiver details.
+        for mode in (("lint", *paths), ("audit",)):
+            output = subprocess.run(
+                [str(ROOT / "agent-do"), "hygiene", *mode, "--json"],
+                cwd=self.repo, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(len(json.loads(output.stdout)["waivers"]), 2)
+
+    def test_turn_manifest_keeps_changed_new_and_deleted_paths_in_scope(self):
+        token = "ghp_" + "A" * 36
+        original = ("# hygiene-allow-file: secret-literal -- Deliberate scanner fixture.\n"
+                    + token + "\n")
+        (self.repo / "history.txt").write_text(original)
+        self.git("add", "history.txt")
+        self.git("commit", "-qm", "historical fixture")
+        self.start()
+        for kind in ("changed", "created_untracked", "deleted_or_moved", "untracked"):
+            with self.subTest(kind=kind):
+                name = "new.txt" if kind == "untracked" else "history.txt"
+                (self.repo / name).write_text(original + ("changed\n" if kind == "changed" else ""))
+                manifest = {"touched": [name], "created_untracked": [], "deleted_or_moved": []}
+                if kind in ("created_untracked", "deleted_or_moved"):
+                    manifest[kind] = [name]
+                result = gate.lint(str(self.repo), manifest)
+                self.assertEqual(result["findings"], [])
+                self.assertEqual(len(result["waivers"]), 1)
+                self.assertEqual(result["checked_files"], 1)
+
+    def test_unchanged_canonical_doc_still_checks_links(self):
+        (self.repo / "README.md").write_text("# Fixture\n\n[Missing](missing.py)\n")
+        self.git("add", "README.md")
+        self.git("commit", "-qm", "broken historical link")
+        self.start()
+        result = gate.lint(str(self.repo), {
+            "touched": ["README.md"], "created_untracked": [], "deleted_or_moved": [],
+        })
+        self.assertEqual(result["checked_files"], 0)
+        self.assertTrue(any(f["path"] == "README.md" for f in result["findings"]))
+
+    def test_turn_manifest_compares_symlink_kind_and_target_bytes(self):
+        link = self.repo / "fixture-link"
+        link.symlink_to("source.py")
+        self.git("add", "fixture-link")
+        self.git("commit", "-qm", "link fixture")
+        self.start()
+        manifest = {"touched": [link.name], "created_untracked": [], "deleted_or_moved": []}
+        self.assertEqual(gate.lint(str(self.repo), manifest)["checked_files"], 0)
+        link.unlink()
+        link.symlink_to("README.md")
+        self.assertEqual(gate.lint(str(self.repo), manifest)["checked_files"], 1)
+        link.unlink()
+        link.write_text("source.py")
+        self.assertEqual(gate.lint(str(self.repo), manifest)["checked_files"], 1)
+
+    def test_turn_manifest_does_not_confuse_lossy_decoding_with_equal_bytes(self):
+        file = self.repo / "fixture.txt"
+        file.write_bytes(b"\xff")
+        self.git("add", file.name)
+        self.git("commit", "-qm", "byte fixture")
+        self.start()
+        file.write_bytes(b"\xfe")
+        result = gate.lint(str(self.repo), {
+            "touched": [file.name], "created_untracked": [], "deleted_or_moved": [],
+        })
+        self.assertEqual(result["checked_files"], 1)
 
     def test_codex_session_start_installs_guard_only_in_git_without_opt_out(self):
         for toplevel, enabled, expected in ((self.repo, "1", 1), (None, "1", 0), (self.repo, "0", 0)):

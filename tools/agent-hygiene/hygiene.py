@@ -420,6 +420,7 @@ def scan(args, root, ref_lines=None):
         )
         selected = set()
         manifest = None
+        created_or_deleted = set()
         if args.turn_manifest:
             manifest = json.loads(Path(args.turn_manifest).read_text())
             if not isinstance(manifest, dict) or any(
@@ -431,8 +432,10 @@ def scan(args, root, ref_lines=None):
             # Manifest paths are repository-relative, independent of the hook cwd.
             for item in manifest["touched"] + manifest["created_untracked"]:
                 selected.add(local_path(root, str(root / item)))
-            for item in manifest["deleted_or_moved"]:
+            created_or_deleted = {
                 local_path(root, str(root / item))
+                for item in manifest["created_untracked"] + manifest["deleted_or_moved"]
+            }
             check_docs_flag |= bool(manifest["deleted_or_moved"])
         elif args.command == "audit":
             selected.update(entries)
@@ -457,6 +460,7 @@ def scan(args, root, ref_lines=None):
                 names(policy.git(root, "diff", "--cached", "--name-only", "-z"))
             )
         baseline = {}
+        baseline_symlinks = set()
         if manifest:
             try:
                 raw = policy.git(root, "ls-tree", "-rz", "HEAD")
@@ -468,6 +472,8 @@ def scan(args, root, ref_lines=None):
                     mode, kind, oid = header.split()
                     if os.fsdecode(path) in selected and kind == b"blob":
                         baseline[os.fsdecode(path)] = oid.decode()
+                        if mode == b"120000":
+                            baseline_symlinks.add(os.fsdecode(path))
             baseline_data = blobs(root, baseline.values())
         missing_data = blobs(
             root,
@@ -488,15 +494,27 @@ def scan(args, root, ref_lines=None):
                 oid = entries.get(path, ("", ""))[1]
                 if oid not in missing_data:
                     continue
-                text = decode(missing_data[oid])
+                content = missing_data[oid]
             elif file.is_dir() and not file.is_symlink():
                 continue
             else:
-                text = (
-                    os.readlink(file)
+                content = (
+                    os.fsencode(os.readlink(file))
                     if file.is_symlink()
-                    else decode(file.read_bytes())
+                    else file.read_bytes()
                 )
+            # A metadata-only touch has no turn delta. Compare raw Git content
+            # and link kind so decoding cannot hide a real byte or target change.
+            if (
+                manifest
+                and path in entries
+                and path in baseline
+                and path not in created_or_deleted
+                and file.is_symlink() == (path in baseline_symlinks)
+                and content == baseline_data[baseline[path]]
+            ):
+                continue
+            text = os.fsdecode(content) if file.is_symlink() else decode(content)
             result["checked_files"] += 1
             tracked = path in entries
             # Audit includes untracked path clutter, but does not treat untracked

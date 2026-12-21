@@ -117,6 +117,14 @@ def run(payload: dict) -> dict:
         ledger.clear_turn(key)
         waivers = result.get("waivers", [])
         if waivers:
+            if len(waivers) > 2:
+                file_count = len({w["path"] for w in waivers})
+                return {
+                    "systemMessage": (
+                        f"{ledger.GATE_MARKER}: clean "
+                        f"({len(waivers)} attributed waivers across {file_count} files)"
+                    )
+                }
             receipt = "; ".join(
                 f"{w['path']}:{w['line']} [{w['rule']}] {w['reason']}" for w in waivers
             )
