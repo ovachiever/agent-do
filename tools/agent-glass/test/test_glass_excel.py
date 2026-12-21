@@ -5,7 +5,6 @@ Run: python3 -S -m unittest discover -s tools/agent-glass/test -p test_glass_exc
 """
 
 import copy
-import importlib.util
 import json
 import os
 import sys
@@ -22,10 +21,7 @@ from xml.etree import ElementTree as ET
 
 MODULE = Path(__file__).resolve().parents[1] / "glass_excel.py"
 sys.path.insert(0, str(MODULE.parent))
-spec = importlib.util.spec_from_file_location("glass_excel", MODULE)
-excel = importlib.util.module_from_spec(spec)
-sys.modules[spec.name] = excel
-spec.loader.exec_module(excel)
+import glass_excel as excel  # noqa: E402
 
 
 def fixture(path, *, opaque=False):
