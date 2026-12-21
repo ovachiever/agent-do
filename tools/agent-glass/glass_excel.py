@@ -24,7 +24,9 @@ import secrets
 import stat
 import tempfile
 import threading
+import time
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1671,7 +1673,85 @@ class ExcelGlassServer:
 
         self.glass = glass_session or GlassSession(classify_target(str(self.path)))
         self.lock = threading.RLock()
+        # Progress reads must never wait on the workbook/model operation lock.
+        self.progress_lock = threading.RLock()
+        self._progress = None
+        self._progress_request_id = None
+        self._last_progress = {
+            "active": False,
+            "elapsed_ms": 0,
+            "boss_mode": False,
+            "boss_name": "",
+            "boss_hp": 0.0,
+            "thought": "",
+            "steps": [],
+        }
         self.server = self.worker = None
+
+    def progress(self):
+        from glass_session import compute_progress_state
+
+        with self.progress_lock:
+            if self._progress is None:
+                return copy.deepcopy(self._last_progress)
+            snapshot = compute_progress_state(**self._progress)
+            snapshot["request_id"] = self._progress_request_id
+            # An encounter stays open even if a later stage changes its timing.
+            snapshot["boss_mode"] |= self._last_progress["boss_mode"]
+            self._last_progress = snapshot
+            return copy.deepcopy(snapshot)
+
+    def _update_progress(self, event):
+        with self.progress_lock:
+            if self._progress is None:
+                return
+            phase = event.get("phase", "think")
+            phase = "think" if phase in {"thinking", "tool"} else phase
+            if phase in {step["id"] for step in self._progress["steps"]}:
+                self._progress["active_step_id"] = phase
+            self._progress["thought"] = event.get("thought", self._progress["thought"])
+
+    @contextmanager
+    def _progress_turn(self, prompt, anchor, request_id=None):
+        with self.progress_lock:
+            self._progress_request_id = request_id
+            self._progress = {
+                "steps": [
+                    {"id": "locate", "label": "Locating workbook target"},
+                    {
+                        "id": "think",
+                        "label": f"{self.glass.router.model.title()} preparing response",
+                    },
+                    {"id": "verify", "label": "Checking formulas and changes"},
+                    {"id": "publish", "label": "Saving answer or checkpoint"},
+                ],
+                "active_step_id": "locate",
+                "thought": "Locating the selected target",
+                "started_monotonic": time.monotonic(),
+                "effort": self.glass.router.effective_effort(prompt, anchor),
+                "localized": self.glass.router.localized_request(prompt, anchor),
+                "seed": prompt + " excel",
+            }
+            self._last_progress = {"boss_mode": False}
+        failed = True
+        try:
+            yield self._update_progress
+            failed = False
+        finally:
+            with self.progress_lock:
+                if not failed:
+                    self._progress["active_step_id"] = None
+                self._progress["thought"] = (
+                    "Stopped before completion" if failed else "Ready"
+                )
+                snapshot = self.progress()
+                snapshot.update(active=False, failed=failed)
+                if failed:
+                    for step in snapshot["steps"]:
+                        if step["state"] == "active":
+                            step["state"] = "failed"
+                self._last_progress = snapshot
+                self._progress = None
 
     @property
     def url(self):
@@ -1769,9 +1849,15 @@ class ExcelGlassServer:
             self._context({"scope": "workbook"})  # Enforce the workbook context bound.
             anchor.label = "Whole workbook"
             anchor.locator["scope"] = "workbook"
-        result = self.glass.interact(
-            prompt, anchor=anchor, thread_id=body.get("thread_id")
-        )
+        with self._progress_turn(
+            prompt, anchor, body.get("progress_id")
+        ) as on_progress:
+            result = self.glass.interact(
+                prompt,
+                anchor=anchor,
+                thread_id=body.get("thread_id"),
+                on_progress=on_progress,
+            )
         # Contradictions belong to the persisted turn, so refresh and replies
         # retain the evidence returned by the shared question router.
         if result.get("thread") and result.get("contradictions"):
@@ -1837,22 +1923,31 @@ class ExcelGlassServer:
     def ask(self, body):
         select = excel_select(body, self.path)
         self.glass.router = self.glass.model_router(body)
-        if self.ask_handler is not None:
-            context = self._context(body)
-            response = self.ask_handler(
-                body.get("question", ""), context, model_choice=self.glass.router.model
+        question = body.get("question", "")
+        with self._progress_turn(
+            question, self.glass.anchor(select), body.get("progress_id")
+        ) as on_progress:
+            if self.ask_handler is not None:
+                context = self._context(body)
+                on_progress({"phase": "think", "thought": "Preparing an answer"})
+                response = self.ask_handler(
+                    question, context, model_choice=self.glass.router.model
+                )
+                on_progress({"phase": "publish", "thought": "Saving the answer"})
+                thread = self.glass.store.create_thread(
+                    self.glass.anchor(select),
+                    question,
+                    response["answer"],
+                    citations=response["citations"],
+                    suggested_edit=response.get("suggested_edit"),
+                )
+                return {"id": thread["thread_id"], **response}
+            result = self.glass.ask(
+                question,
+                select,
+                thread_id=body.get("thread_id"),
+                on_progress=on_progress,
             )
-            thread = self.glass.store.create_thread(
-                self.glass.anchor(select),
-                body.get("question", ""),
-                response["answer"],
-                citations=response["citations"],
-                suggested_edit=response.get("suggested_edit"),
-            )
-            return {"id": thread["thread_id"], **response}
-        result = self.glass.ask(
-            body.get("question", ""), select, thread_id=body.get("thread_id")
-        )
         return {"id": result["thread"]["thread_id"], **result}
 
     def apply(self, body):
@@ -1860,21 +1955,31 @@ class ExcelGlassServer:
         if self.glass.option("passive", False):
             raise ValueError("Passive mode does not permit edits")
         ops, summary = body.get("ops"), body.get("summary", "Edited cells")
-        if ops is None and self.nl_apply_handler is not None:
-            proposed = self.nl_apply_handler(
-                body.get("instruction", ""),
-                self._context(body),
-                model_choice=self.glass.router.model,
-            )
-            ops, summary = proposed["ops"], proposed["summary"]
-        if ops is not None:
-            tx = self.glass.apply_workbook(ops, summary)
-        else:
-            tx = self.glass.apply(
-                body.get("instruction", ""),
-                excel_select(body, self.path),
-                from_thread=body.get("thread_id"),
-            )["transaction"]
+        instruction = body.get("instruction", "")
+        select = excel_select(body, self.path)
+        with self._progress_turn(
+            instruction or summary, self.glass.anchor(select), body.get("progress_id")
+        ) as on_progress:
+            if ops is None and self.nl_apply_handler is not None:
+                on_progress({"phase": "think", "thought": "Preparing the edit"})
+                proposed = self.nl_apply_handler(
+                    instruction,
+                    self._context(body),
+                    model_choice=self.glass.router.model,
+                )
+                ops, summary = proposed["ops"], proposed["summary"]
+            if ops is not None:
+                on_progress(
+                    {"phase": "verify", "thought": "Checking formulas and changes"}
+                )
+                tx = self.glass.apply_workbook(ops, summary, on_progress=on_progress)
+            else:
+                tx = self.glass.apply(
+                    instruction,
+                    select,
+                    from_thread=body.get("thread_id"),
+                    on_progress=on_progress,
+                )["transaction"]
         return {
             "ok": True,
             "transaction_id": tx["tx_id"],
@@ -1976,6 +2081,8 @@ class ExcelGlassServer:
                             raise ValueError("Request must be an object")
                     else:
                         body = {k: v[-1] for k, v in parse_qs(parsed.query).items()}
+                    if parsed.path == "/api/progress" and not post:
+                        return self.reply(200, studio.progress())
                     with studio.lock:
                         if parsed.path == "/" and not post:
                             html = (
@@ -2041,6 +2148,12 @@ class ExcelGlassServer:
                             )
                         else:
                             return self.reply(404, {"error": "Unknown endpoint"})
+                        if post and parsed.path in {
+                            "/api/interact",
+                            "/api/ask",
+                            "/api/apply",
+                        }:
+                            result = {**result, "progress": studio.progress()}
                         self.reply(200, result)
                 except IntegrityError as error:
                     self.reply(

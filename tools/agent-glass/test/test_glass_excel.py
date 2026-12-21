@@ -10,11 +10,13 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from xml.etree import ElementTree as ET
 
@@ -681,6 +683,358 @@ class ServerTests(FixtureCase):
         self.assertEqual(code, 200, result)
         return result
 
+    def test_progress_is_live_during_each_model_route_and_clears_on_failure(self):
+        from glass_core import GlassModelRouter
+
+        answer = {
+            "answer": "Price is an input.",
+            "citations": [],
+            "thought": "Checking price",
+            "action": "answer",
+            "summary": "",
+            "edits": [],
+            "suggested_edit": None,
+        }
+        plan = {
+            "summary": "Raised price",
+            "edits": [
+                {"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}
+            ],
+        }
+        for route, method, payload, result in [
+            ("interact", "plan_or_answer", {"prompt": "Explain price"}, answer),
+            ("ask", "ask_socratic", {"question": "Explain price"}, answer),
+            (
+                "apply",
+                "plan_structured_edit",
+                {"instruction": "Set price to 200"},
+                plan,
+            ),
+        ]:
+            with self.subTest(route=route), excel.ExcelGlassServer(self.path) as server:
+                idle = self.request(server, "/api/progress")[1]
+                self.assertFalse(idle["active"])
+                self.assertFalse(idle["boss_mode"])
+                self.assertEqual(idle["steps"], [])
+                for failed in (False, True):
+                    entered, release = threading.Event(), threading.Event()
+
+                    def generate(*args, on_progress, **kwargs):
+                        on_progress(
+                            {
+                                "phase": "thinking",
+                                "thought": "Checking  price\nagainst the formula",
+                            }
+                        )
+                        entered.set()
+                        if not release.wait(10):
+                            raise AssertionError(
+                                "Test did not release the model fixture"
+                            )
+                        if failed:
+                            raise ValueError("Model fixture refused")
+                        return result
+
+                    with (
+                        mock.patch.object(
+                            GlassModelRouter, method, side_effect=generate
+                        ),
+                        ThreadPoolExecutor(max_workers=1) as pool,
+                    ):
+                        future = pool.submit(
+                            self.request,
+                            server,
+                            "/api/" + route,
+                            {
+                                **payload,
+                                "sheet": "Assumptions",
+                                "range": "B4",
+                                "effort": "auto",
+                                "progress_id": "test-turn",
+                            },
+                        )
+                        try:
+                            self.assertTrue(entered.wait(5))
+                            # GET must finish while POST still holds the workbook lock.
+                            with urllib.request.urlopen(
+                                server.url + "/api/progress", timeout=2
+                            ) as response:
+                                live = json.load(response)
+                                self.assertEqual(
+                                    response.headers["Cache-Control"], "no-store"
+                                )
+                            self.assertTrue(live["active"])
+                            self.assertEqual(live["request_id"], "test-turn")
+                            self.assertEqual(
+                                live["thought"], "Checking price against the formula"
+                            )
+                            self.assertEqual(
+                                [s["state"] for s in live["steps"]],
+                                ["done", "active", "pending", "pending"],
+                            )
+                            self.assertFalse(live["boss_mode"])
+                            self.assertFalse(future.done())
+                            with server.progress_lock:
+                                server._progress["started_monotonic"] -= 12
+                            boss = self.request(server, "/api/progress")[1]
+                            self.assertGreaterEqual(boss["elapsed_ms"], 12000)
+                            self.assertTrue(boss["boss_mode"])
+                            self.assertEqual(boss["boss_name"], "Formula Lich")
+                            self.assertLess(boss["boss_hp"], live["boss_hp"])
+                        finally:
+                            release.set()
+                        code, response = future.result(timeout=5)
+                    self.assertEqual(code, 400 if failed else 200, response)
+                    finished = self.request(server, "/api/progress")[1]
+                    self.assertFalse(finished["active"])
+                    self.assertEqual(finished["failed"], failed)
+                    self.assertIsNone(server._progress)
+                    self.assertEqual(finished, self.request(server, "/api/progress")[1])
+                    if failed:
+                        self.assertEqual(
+                            [s["state"] for s in finished["steps"]],
+                            ["done", "failed", "pending", "pending"],
+                        )
+                    else:
+                        self.assertEqual(response["progress"], finished)
+                        self.assertTrue(
+                            all(s["state"] == "done" for s in finished["steps"])
+                        )
+                        self.assertEqual(finished["boss_hp"], 0)
+                    self.assertEqual(
+                        server.workbook()["model_controls"]["effort"], "auto"
+                    )
+
+    def test_progress_direct_edits_auto_effort_and_origin_guard(self):
+        with excel.ExcelGlassServer(self.path) as server:
+            for effort in ("max", "auto"):
+                result = self.post(
+                    server,
+                    "apply",
+                    {
+                        "ops": [
+                            {
+                                "op": "set_cell",
+                                "sheet": "Assumptions",
+                                "cell": "B4",
+                                "value": 201 if effort == "max" else 202,
+                            }
+                        ],
+                        "effort": effort,
+                    },
+                )
+                self.assertFalse(result["progress"]["active"])
+                self.assertFalse(result["progress"]["failed"])
+                self.assertFalse(result["progress"]["boss_mode"])
+                self.assertEqual(server.workbook()["model_controls"]["effort"], effort)
+                self.assertTrue(server.workbook()["model_controls"]["effort_explicit"])
+            self.assertEqual(
+                self.request(
+                    server,
+                    "/api/progress",
+                    headers={"Origin": "https://example.invalid"},
+                )[0],
+                403,
+            )
+            self.assertEqual(
+                self.request(
+                    server, "/api/progress", headers={"Host": "example.invalid"}
+                )[0],
+                403,
+            )
+            self.assertEqual(self.request(server, "/api/progress", {})[0], 404)
+
+    def test_headless_live_progress_checklist_boss_and_failure(self):
+        from glass_core import GlassModelRouter
+        from glass_web_app import BrowseDaemonClient
+        import uuid
+
+        client = BrowseDaemonClient("glass-progress-test-" + uuid.uuid4().hex[:12])
+        self.addCleanup(
+            lambda: client.request({"action": "close"}) if client.ping() else None
+        )
+        entered, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        fail = False
+
+        def generate(*args, on_progress, **kwargs):
+            on_progress(
+                {
+                    "phase": "thinking",
+                    "thought": "Checking <img src=x> against the formula",
+                }
+            )
+            entered.set()
+            if not release.wait(20):
+                raise AssertionError("Test did not release the model fixture")
+            if fail:
+                raise ValueError("Model fixture refused")
+            return {
+                "action": "answer",
+                "thought": "Checked price",
+                "answer": "Price is an input.",
+                "citations": [],
+                "summary": "",
+                "edits": [],
+                "suggested_edit": None,
+            }
+
+        with (
+            excel.ExcelGlassServer(self.path) as server,
+            mock.patch.object(GlassModelRouter, "plan_or_answer", side_effect=generate),
+        ):
+            client.ensure_started(headed=False, cdp_port=None)
+
+            def evaluate(script):
+                return client.request({"action": "evaluate", "script": script})[
+                    "result"
+                ]
+
+            def wait(expression):
+                evaluate(
+                    "new Promise((resolve,reject)=>{const observer=new MutationObserver(check);const timeout=setTimeout(()=>{observer.disconnect();reject(new Error('DOM condition timed out'));},10000);function check(){if("
+                    + expression
+                    + "){observer.disconnect();clearTimeout(timeout);resolve(true);}}observer.observe(document.body,{subtree:true,childList:true,attributes:true,characterData:true});check();})"
+                )
+
+            client.request({"action": "viewport", "width": 1280, "height": 900})
+            client.request(
+                {"action": "navigate", "url": server.url, "waitUntil": "load"}
+            )
+            self.assertTrue(evaluate("window.__GLASS_READY__"))
+            self.assertTrue(
+                evaluate("progressCard.hidden && $('bossEncounter').hidden")
+            )
+            self.assertEqual(
+                evaluate("Array.from($('effort').options,o=>o.text)"),
+                ["Auto", "Low", "Med", "High", "XHigh", "Max"],
+            )
+            for long_wait, fail in [(False, False), (True, False), (True, True)]:
+                with self.subTest(long_wait=long_wait, failed=fail):
+                    entered.clear()
+                    release.clear()
+                    try:
+                        self.assertEqual(
+                            evaluate(
+                                "$('question').value='Explain the price';$('askForm').requestSubmit();[progressCard.hidden,$('progressSteps').children.length,$('bossEncounter').hidden]"
+                            ),
+                            [False, 4, True],
+                        )
+                        self.assertTrue(entered.wait(5))
+                        wait("$('progressThought').textContent.includes('<img src=x>')")
+                        self.assertEqual(
+                            evaluate(
+                                "$('progressThought').querySelectorAll('img').length"
+                            ),
+                            0,
+                        )
+                        self.assertEqual(
+                            evaluate(
+                                "Array.from($('progressSteps').children,s=>s.dataset.state)"
+                            ),
+                            ["done", "active", "pending", "pending"],
+                        )
+                        self.assertEqual(
+                            evaluate(
+                                "getComputedStyle(document.querySelector('[data-state=active] .step-mark')).animationName"
+                            ),
+                            "progress-spin",
+                        )
+                        self.assertTrue(evaluate("$('bossEncounter').hidden"))
+                        if long_wait:
+                            with server.progress_lock:
+                                server._progress["started_monotonic"] -= 12
+                            wait("!$('bossEncounter').hidden")
+                            self.assertEqual(
+                                evaluate("$('bossName').textContent"), "Formula Lich"
+                            )
+                            self.assertEqual(
+                                evaluate(
+                                    "$('bossEncounter').getBoundingClientRect().height"
+                                ),
+                                56,
+                            )
+                            self.assertGreaterEqual(
+                                float(
+                                    evaluate(
+                                        "$('progressElapsed').textContent.slice(0,-1)"
+                                    )
+                                ),
+                                12,
+                            )
+                            self.assertLess(
+                                evaluate(
+                                    "Number($('bossHp').parentElement.getAttribute('aria-valuenow'))"
+                                ),
+                                100,
+                            )
+                        self.assertFalse(
+                            evaluate("$('bossEncounter').classList.contains('victory')")
+                        )
+                        screenshot_dir = os.environ.get("GLASS_EXCEL_SCREENSHOT_DIR")
+                        if screenshot_dir and not fail:
+                            destination = Path(screenshot_dir).resolve()
+                            destination.mkdir(parents=True, exist_ok=True)
+                            client.request(
+                                {
+                                    "action": "screenshot",
+                                    "path": str(
+                                        destination
+                                        / (
+                                            "progress-boss.png"
+                                            if long_wait
+                                            else "progress-fast.png"
+                                        )
+                                    ),
+                                }
+                            )
+                        if long_wait and not fail:
+                            client.request(
+                                {"action": "viewport", "width": 375, "height": 812}
+                            )
+                            self.assertTrue(
+                                evaluate(
+                                    "progressCard.getBoundingClientRect().width <= $('chat').clientWidth"
+                                )
+                            )
+                            self.assertTrue(
+                                evaluate(
+                                    "$('bossEncounter').scrollWidth <= $('bossEncounter').clientWidth"
+                                )
+                            )
+                            if screenshot_dir:
+                                client.request(
+                                    {
+                                        "action": "screenshot",
+                                        "path": str(
+                                            destination / "progress-mobile.png"
+                                        ),
+                                    }
+                                )
+                            client.request(
+                                {"action": "viewport", "width": 1280, "height": 900}
+                            )
+                    finally:
+                        release.set()
+                    wait("!state.busy")
+                    self.assertTrue(evaluate("progressTurn===null"))
+                    self.assertEqual(
+                        evaluate("$('bossEncounter').classList.contains('victory')"),
+                        long_wait and not fail,
+                    )
+                    self.assertEqual(
+                        evaluate("progressCard.classList.contains('failed')"), fail
+                    )
+                    if fail:
+                        self.assertEqual(
+                            evaluate("$('status').textContent"), "Model fixture refused"
+                        )
+                    wait("progressCard.hidden")
+                    self.assertEqual(
+                        evaluate("document.querySelectorAll('.progress-card').length"),
+                        1,
+                    )
+
     def test_interact_routes_through_session_and_retains_turns_and_receipts(self):
         from glass_core import GlassModelRouter
 
@@ -1110,7 +1464,7 @@ class ServerTests(FixtureCase):
             act("click", selector="#chat .thread button:text-is('Apply Edit →')")
             wait("document.getElementById('historyTab').textContent==='History (2)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 300)
-            act("click", selector="#chat .receipt:last-child button")
+            act("click", selector="#chat .receipt >> nth=-1 >> button")
             wait("document.getElementById('historyTab').textContent==='History (1)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)
             act("click", selector="#newChat")
