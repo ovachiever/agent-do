@@ -1236,7 +1236,7 @@ def read_rgba_png(path):
 class SpriteAssetTests(unittest.TestCase):
     def test_all_assets_have_valid_dimensions_alpha_density_and_no_chroma(self):
         manifest = sprites.load_sprite_manifest()
-        keys = {"arena-bg", *sprite_build.SUBJECTS}
+        keys = set(sprite_build.ASSET_KEYS)
         self.assertEqual(set(manifest["assets"]), keys)
         self.assertEqual(manifest["bosses"], sprite_build.BOSSES)
         for key in keys:
@@ -1245,13 +1245,14 @@ class SpriteAssetTests(unittest.TestCase):
                 path = sprites.SPRITES_DIR / asset["filename"]
                 width, height, pixels = read_rgba_png(path)
                 self.assertEqual(
-                    (width, height), (560, 112) if key == "arena-bg" else (256, 64)
+                    (width, height),
+                    (560, 112) if key in sprite_build.BACKDROPS else (256, 64),
                 )
                 self.assertEqual((asset["width"], asset["height"]), (width, height))
                 self.assertEqual(
                     asset["sha256"], hashlib.sha256(path.read_bytes()).hexdigest()
                 )
-                if key == "arena-bg":
+                if key in sprite_build.BACKDROPS:
                     self.assertTrue(all(a == 255 for a in pixels[3::4]))
                     continue
                 self.assertEqual(
@@ -1282,14 +1283,14 @@ class SpriteAssetTests(unittest.TestCase):
                     ]
                     xs, ys = [x for x, y in points], [y for x, y in points]
                     self.assertLessEqual(abs((min(xs) + max(xs)) / 2 - 32), 0.5)
-                    if key == "prism-slash":
+                    if sprite_build.mode_for(key) == "projectile":
                         self.assertLessEqual(abs((min(ys) + max(ys)) / 2 - 32), 0.5)
                     else:
                         self.assertEqual(max(ys), 61)
 
     def test_shared_helpers_and_path_boundaries(self):
         urls = sprites.sprite_data_urls()
-        self.assertEqual(set(urls), {"arena-bg", *sprite_build.SUBJECTS})
+        self.assertEqual(set(urls), set(sprite_build.ASSET_KEYS))
         for key, url in urls.items():
             self.assertTrue(url.startswith("data:image/png;base64,"))
             self.assertEqual(
@@ -1511,14 +1512,14 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 evidence = sprite_build.build(media_call=media, run=run)
-            self.assertEqual(len(calls), len(sprite_build.SUBJECTS) + 2)
+            self.assertEqual(len(calls), len(sprite_build.ASSET_KEYS) + 1)
             self.assertTrue(all(call["model"] == sprite_build.MODEL for call in calls))
             self.assertEqual(
-                len(list(output.glob("*.png"))), len(sprite_build.SUBJECTS) + 1
+                len(list(output.glob("*.png"))), len(sprite_build.ASSET_KEYS)
             )
             self.assertEqual(
                 len(json.loads((output / "sprites.json").read_text())["assets"]),
-                len(sprite_build.SUBJECTS) + 1,
+                len(sprite_build.ASSET_KEYS),
             )
 
             # Repacking all saved images never spends another model request.
@@ -1527,7 +1528,9 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "ROOT", root),
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
-                sprite_build.build(resume=evidence, media_call=forbidden, run=run)
+                sprite_build.build(
+                    resume=evidence, force=True, media_call=forbidden, run=run
+                )
             forbidden.assert_not_called()
             self.assertTrue((evidence / "previous" / "sprites.json").is_file())
 
@@ -1546,7 +1549,7 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
-                    sprite_build.build(media_call=media, run=rejected)
+                    sprite_build.build(force=True, media_call=media, run=rejected)
             self.assertEqual(len(calls), 3)
             self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, before)
 
@@ -1556,12 +1559,17 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 with self.assertRaisesRegex(RuntimeError, "evidence changed"):
-                    sprite_build.build(resume=evidence, media_call=forbidden, run=run)
+                    sprite_build.build(
+                        resume=evidence, force=True, media_call=forbidden, run=run
+                    )
             self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, before)
 
     def test_generator_refuses_other_models(self):
         with tempfile.TemporaryDirectory() as folder:
-            with patch.object(sprite_build, "ROOT", Path(folder)):
+            with (
+                patch.object(sprite_build, "ROOT", Path(folder)),
+                patch.object(sprite_build, "SPRITES_DIR", Path(folder) / "assets"),
+            ):
                 with self.assertRaisesRegex(RuntimeError, "different model"):
                     sprite_build.build(
                         media_call=Mock(return_value={"model": "another-image-model"}),
@@ -1591,7 +1599,7 @@ class SpritePackerTests(unittest.TestCase):
                 patch.object(sprite_build, "SPRITES_DIR", output),
             ):
                 evidence = sprite_build.build(media_call=media, run=run)
-                self.assertEqual(media.call_count, len(sprite_build.SUBJECTS) + 1)
+                self.assertEqual(media.call_count, len(sprite_build.ASSET_KEYS))
                 for attempt in (2, 3):
                     sprite_build.build(
                         resume=evidence,
@@ -1601,7 +1609,7 @@ class SpritePackerTests(unittest.TestCase):
                         run=run,
                     )
                     self.assertEqual(
-                        media.call_count, len(sprite_build.SUBJECTS) + attempt
+                        media.call_count, len(sprite_build.ASSET_KEYS) + attempt - 1
                     )
                     manifest = json.loads((output / "sprites.json").read_text())
                     self.assertEqual(
@@ -1615,8 +1623,12 @@ class SpritePackerTests(unittest.TestCase):
                         media_call=media,
                         run=run,
                     )
-                self.assertEqual(media.call_count, len(sprite_build.SUBJECTS) + 3)
-                self.assertFalse(output.exists())
+                self.assertEqual(media.call_count, len(sprite_build.ASSET_KEYS) + 2)
+                self.assertFalse((output / "prism-slash.png").exists())
+                self.assertEqual(
+                    {path.stem for path in output.glob("*.png")},
+                    set(sprite_build.ASSET_KEYS) - {"prism-slash"},
+                )
                 self.assertEqual(
                     len(list(evidence.glob("rejected-assets-*/sprites.json"))), 3
                 )
