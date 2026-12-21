@@ -5,6 +5,7 @@ import CoreGraphics
 import Foundation
 import PDFKit
 import Quartz
+import UniformTypeIdentifiers
 import Vision
 
 struct Failure: Error, CustomStringConvertible {
@@ -61,9 +62,34 @@ func boxData(_ rect: CGRect) -> CFData {
   var box = rect
   return withUnsafeBytes(of: &box) { Data($0) as CFData }
 }
+// Glass finds a moved document's history through this attribute (glass_core.GLASS_DOC_ID_XATTR).
+let glassIDAttribute = "com.agentdo.glass.id"
+func glassID(_ path: String) -> Data? {
+  let size = getxattr(path, glassIDAttribute, nil, 0, 0, 0)
+  guard size > 0 else { return nil }
+  var value = Data(count: size)
+  let read = value.withUnsafeMutableBytes {
+    getxattr(path, glassIDAttribute, $0.baseAddress, size, 0, 0)
+  }
+  return read == size ? value : nil
+}
+func stampGlassID(_ id: Data, on path: String) throws {
+  let result = id.withUnsafeBytes {
+    setxattr(path, glassIDAttribute, $0.baseAddress, id.count, 0, 0)
+  }
+  try require(result == 0, "Cannot preserve the Glass document ID on \(path)")
+}
+// The replacement is a new inode, so identity and permissions must move onto it first.
+func replaceFile(_ output: URL, with temporary: URL) throws {
+  if let id = glassID(output.path) { try stampGlassID(id, on: temporary.path) }
+  if let mode = try? FileManager.default.attributesOfItem(atPath: output.path)[.posixPermissions] {
+    try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: temporary.path)
+  }
+  try require(rename(temporary.path, output.path) == 0, "Cannot replace \(output.path)")
+}
 func writePDF(_ pages: [PDFPage], to path: String, attributes: [AnyHashable: Any] = [:]) throws {
   try require(!pages.isEmpty, "Cannot write an empty PDF")
-  let output = URL(fileURLWithPath: path)
+  let output = URL(fileURLWithPath: path).resolvingSymlinksInPath()
   let temporary = output.deletingLastPathComponent().appendingPathComponent(
     ".glass-\(UUID().uuidString).pdf")
   defer { try? FileManager.default.removeItem(at: temporary) }
@@ -118,7 +144,7 @@ func writePDF(_ pages: [PDFPage], to path: String, attributes: [AnyHashable: Any
   cg.closePDF()
   try require(
     try openPDF(temporary.path).pageCount == pages.count, "Vector PDF verification failed")
-  try Data(contentsOf: temporary).write(to: output, options: .atomic)
+  try replaceFile(output, with: temporary)
 }
 func pageAt(_ doc: PDFDocument, _ number: Int) throws -> PDFPage {
   guard number > 0, let page = doc.page(at: number - 1) else {
@@ -203,6 +229,15 @@ func selectedQuote(_ page: PDFPage, rect r: CGRect) -> String {
     .compactMap { $0["text"] as? String }
   return ocr.joined(separator: "\n")
 }
+// Below this many body words a page is treated as artwork: inspection adds OCR lines, and a
+// drag that starts away from any character draws a box.
+let lowTextWords = 15
+func bodyMargin(_ page: PDFPage) -> CGFloat { min(72, page.bounds(for: .cropBox).height * 0.1) }
+func bodyWordCount(_ page: PDFPage) -> Int {
+  let body = page.bounds(for: .cropBox).insetBy(dx: 0, dy: bodyMargin(page))
+  return cleanLineText(page.selection(for: body)?.string ?? "")
+    .split(whereSeparator: \.isWhitespace).count
+}
 func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
   var rows = [[String: Any]]()
   for number in pages {
@@ -226,7 +261,7 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
         lines.append(line)
       }
     }
-    let margin = min(72.0, b.height * 0.1)
+    let margin = bodyMargin(page)
     let bodyWords = lines.reduce(0) { acc, line in
       let y = (line["y"] as? CGFloat) ?? 0
       let h = (line["height"] as? CGFloat) ?? 0
@@ -235,7 +270,7 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
       return acc + text.split(whereSeparator: \.isWhitespace).count
     }
     var usedOCR = false
-    if bodyWords < 15 {
+    if bodyWords < lowTextWords {
       let nativeRects: [CGRect] = lines.compactMap {
         try? parsedRect($0, page: page).insetBy(dx: -4, dy: -3)
       }
@@ -541,18 +576,20 @@ func mutate(_ doc: PDFDocument, operations: [[String: Any]]) throws -> PDFDocume
   }
   return doc
 }
-func fixture() throws -> PDFDocument {
+func fixture(
+  _ pages: [String] = (1...3).map { "Section \($0)\nRevenue $1,200\nMargin 25 percent" }
+) throws -> PDFDocument {
   let data = NSMutableData()
   var media = CGRect(x: 0, y: 0, width: 612, height: 792)
   guard let consumer = CGDataConsumer(data: data),
     let cg = CGContext(consumer: consumer, mediaBox: &media, nil)
   else { throw Failure("Fixture context") }
-  for i in 1...3 {
+  for text in pages {
     cg.beginPDFPage(nil)
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
     NSAttributedString(
-      string: "Section \(i)\nRevenue $1,200\nMargin 25 percent",
+      string: text,
       attributes: [.font: NSFont(name: "Helvetica", size: 16)!]
     ).draw(in: CGRect(x: 40, y: 620, width: 500, height: 120))
     NSGraphicsContext.restoreGraphicsState()
@@ -562,7 +599,7 @@ func fixture() throws -> PDFDocument {
   guard let doc = PDFDocument(data: data as Data) else { throw Failure("Fixture decode") }
   return doc
 }
-func selfTest() throws {
+@MainActor func selfTest() throws {
   let doc = try fixture()
   let page = try pageAt(doc, 1)
   try require(doc.pageCount == 3 && (page.string ?? "").contains("Revenue"), "Extraction failed")
@@ -581,21 +618,996 @@ func selfTest() throws {
     ])
   try require(
     (result.page(at: 0)?.string ?? "").contains("Updated $2,400"), "Replacement not selectable")
-  emit(["ok": true])
+  try surfaceSelfTest()
+  var report: [String: Any] = ["ok": true]
+  if let path = option("--blade-state") {
+    // Lets the engine's own tests prove that its live state still decodes and renders here.
+    let data = try Data(contentsOf: URL(fileURLWithPath: path))
+    guard let message = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw Failure("Blade state must be an object")
+    }
+    let blade = CompanionBlade()
+    try blade.update(BladeState(message))
+    report["model"] = blade.modelPill.title
+    for (tab, stack) in [("chat", blade.chatStack), ("history", blade.historyStack)] {
+      report[tab] = descendants(stack, NSTextField.self).map(\.stringValue)
+      report[tab + "_actions"] = descendants(stack, ActionButton.self).map(\.title)
+    }
+    report["history_title"] = blade.tabs.label(forSegment: 1)
+  }
+  emit(report)
 }
 
-// UI protocol: stdin accepts reload_pdf, status, threads and changes. Thread rows
-// carry id, page, rect_pt, text, and references [{page, rect_pt}]. All actions echo IDs.
+// UI protocol v2. stdout: ready{protocol: 2}, then one event per action. stdin: blade_state
+// replaces the whole blade, reload_pdf swaps the document, status ends the oldest pending action.
+
+/// The one model pill: a model, plus an effort and a route that only its menu shows.
+struct ModelControls {
+  typealias Choice = (title: String, id: String)
+  static let models: [(title: String, id: String, route: String)] = [
+    ("Opus 5.5", "opus", "claude"), ("Sonnet 5.5", "sonnet", "claude"),
+    ("Neon", "neon", "agy"), ("Carbon", "carbon", "agy"),
+    ("Astra", "astra", "codex"), ("Sol", "sol", "codex"),
+  ]
+  static let efforts: [Choice] = [
+    ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
+  ]
+  static let routes: [Choice] = [
+    ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"), ("Codex", "codex"),
+    ("Direct API", "api"),
+  ]
+  private(set) var model = "opus"
+  private(set) var effort = "high"
+  private(set) var route = "auto"
+  private var home: String { Self.models.first { $0.id == model }?.route ?? "" }
+  var title: String { Self.models.first { $0.id == model }?.title ?? model }
+  var payload: [String: Any] { ["model": model, "effort": effort, "harness": route] }
+
+  /// Accepts ids or titles, and changes nothing unless every supplied value is known.
+  mutating func configure(_ message: [String: Any]) throws {
+    func resolve(_ key: String, _ choices: [Choice], _ current: String) throws -> String {
+      guard let value = message[key] as? String else { return current }
+      guard
+        let match = choices.first(where: {
+          $0.id.caseInsensitiveCompare(value) == .orderedSame
+            || $0.title.caseInsensitiveCompare(value) == .orderedSame
+        })
+      else { throw Failure("Unsupported \(key): \(value)") }
+      return match.id
+    }
+    let next = (
+      try resolve("model", Self.models.map { ($0.title, $0.id) }, model),
+      try resolve("effort", Self.efforts, effort), try resolve("harness", Self.routes, route)
+    )
+    (model, effort, route) = next
+  }
+  mutating func pick(_ kind: String, _ id: String) {
+    switch kind {
+    case "model":
+      model = id
+      // A pinned CLI only runs its own models; any other choice returns the route to Auto.
+      if !["auto", "api", home].contains(route) { route = "auto" }
+    case "effort": effort = id
+    default:
+      route = id
+      if !["auto", "api", home].contains(id),
+        let flagship = Self.models.first(where: { $0.route == id })
+      {
+        model = flagship.id
+      }
+    }
+  }
+  @MainActor func menu(target: AnyObject, action: Selector) -> NSMenu {
+    let menu = NSMenu()
+    func add(_ kind: String, _ choices: [Choice], selected: String, to menu: NSMenu) {
+      for choice in choices {
+        let item = menu.addItem(withTitle: choice.title, action: action, keyEquivalent: "")
+        item.target = target
+        item.representedObject = [kind, choice.id]
+        item.state = choice.id == selected ? .on : .off
+      }
+    }
+    add("model", Self.models.map { ($0.title, $0.id) }, selected: model, to: menu)
+    menu.addItem(.separator())
+    for (title, kind, choices, selected) in [
+      ("Effort", "effort", Self.efforts, effort), ("Route", "harness", Self.routes, route),
+    ] {
+      let submenu = NSMenu(title: title)
+      add(kind, choices, selected: selected, to: submenu)
+      menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = submenu
+    }
+    return menu
+  }
+}
+
+/// What the next prompt is about: PDF text, a drawn box, or an earlier conversation.
+struct Selection {
+  enum Source { case text, box, reply }
+  var source: Source
+  var page: Int?
+  var rect: [String: Any]?
+  var quote = ""
+  var threadID: String?
+  init(_ source: Source, page: Int?, rect: [String: Any]?, quote: String, threadID: String? = nil) {
+    self.source = source
+    self.page = page
+    self.rect = rect
+    self.quote = quote
+    self.threadID = threadID
+  }
+  var payload: [String: Any] {
+    var event: [String: Any] = [:]
+    event["page"] = page
+    event["rect_pt"] = rect
+    if page != nil, !quote.isEmpty { event["quote"] = quote }
+    event["thread_id"] = threadID
+    return event
+  }
+  var label: String {
+    let words = quote.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    let detail =
+      words.isEmpty ? (rect == nil ? nil : "Selected area") : "“\(words.prefix(90))”"
+    let place = [page.map { "p. \($0)" } ?? "Whole document", detail].compactMap { $0 }
+      .joined(separator: " · ")
+    return source == .reply ? "Reply · \(place)" : place
+  }
+}
+struct Citation: Equatable {
+  let page: Int
+  let end: Int?
+  var title: String { end.map { "pp. \(page)–\($0)" } ?? "p. \(page)" }
+}
+/// Page references in reading order of the PDF, written as [p. 3] or [pp. 3-5].
+func citations(in text: String) -> [Citation] {
+  let pattern = #"\[pp?\.\s*([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?\]"#
+  guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+  let source = text as NSString
+  var found = [Citation]()
+  for match in regex.matches(in: text, range: NSRange(location: 0, length: source.length)) {
+    guard let page = Int(source.substring(with: match.range(at: 1))) else { continue }
+    let last = match.range(at: 2)
+    let end = last.location == NSNotFound ? nil : Int(source.substring(with: last))
+    if let end, end < page { continue }
+    let citation = Citation(page: page, end: end == page ? nil : end)
+    if !found.contains(citation) { found.append(citation) }
+  }
+  return found.sorted { ($0.page, $0.end ?? $0.page) < ($1.page, $1.end ?? $1.page) }
+}
+func displayTime(_ value: String) -> String {
+  let parser = ISO8601DateFormatter()
+  var date = parser.date(from: value)
+  if date == nil {
+    parser.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    date = parser.date(from: value)
+  }
+  guard let date else { return value }
+  let formatter = DateFormatter()
+  formatter.dateStyle = Calendar.current.isDateInToday(date) ? .none : .medium
+  formatter.timeStyle = .short
+  return formatter.string(from: date)
+}
+
+struct ChatTurn {
+  let threadID: String
+  let question: String
+  let answer: String
+  let suggestedEdit: String?
+  let anchor: Selection
+  let citations: [Citation]
+  let open: Bool
+  var latest = false
+}
+struct EditEntry {
+  let id: String
+  let summary: String
+  let page: Int?
+  let createdAt: String
+  let canUndo: Bool
+  var title: String { page.map { "\(summary) · p. \($0)" } ?? summary }
+}
+struct CheckpointEntry {
+  let id: String
+  let number: Int
+  let label: String
+  let createdAt: String
+}
+enum ChatItem {
+  case turn(ChatTurn)
+  case receipt(EditEntry)
+}
+struct BladeState {
+  var chat: [ChatItem] = []
+  var activeEditCount = 0
+  var edits: [EditEntry] = []
+  var checkpoints: [CheckpointEntry] = []
+  var originalAvailable = false
+  var originalIsCurrent = false
+  var passive = false
+  var canExport = true
+  var controls: [String: Any] = [:]
+  var historyTitle: String { activeEditCount > 0 ? "History (\(activeEditCount))" : "History" }
+  init() {}
+  init(_ message: [String: Any]) throws {
+    func rows(_ key: String) throws -> [[String: Any]] {
+      guard let rows = message[key] as? [[String: Any]] else {
+        throw Failure("blade_state requires \(key)")
+      }
+      return rows
+    }
+    func string(_ row: [String: Any], _ key: String) throws -> String {
+      guard let value = row[key] as? String else { throw Failure("blade_state requires \(key)") }
+      return value
+    }
+    func edit(_ row: [String: Any], canUndo: Bool) throws -> EditEntry {
+      let label = row["anchor_label"] as? String ?? ""
+      let page = label.range(of: #"^p\d+"#, options: .regularExpression)
+        .flatMap { Int(label[$0].dropFirst()) }
+      return EditEntry(
+        id: try string(row, "tx_id"), summary: try string(row, "summary"), page: page,
+        createdAt: try string(row, "created_at"), canUndo: canUndo)
+    }
+    guard let count = message["active_edit_count"] as? Int else {
+      throw Failure("blade_state requires active_edit_count")
+    }
+    activeEditCount = count
+    var lastTurn: [String: Int] = [:]
+    for row in try rows("chat_items") {
+      switch row["kind"] as? String {
+      case "thread":
+        guard let turn = (row["turns"] as? [[String: Any]])?.first else {
+          throw Failure("Thread item requires a turn")
+        }
+        let anchor = (row["anchor"] as? [String: Any])?["locator"] as? [String: Any] ?? [:]
+        // The CLI records rectangles as [x, y, width, height]; the page UI records an object.
+        let list = (anchor["rect_pt"] as? [NSNumber]).flatMap { $0.count == 4 ? $0 : nil }
+        let rect =
+          list.map { ["x": $0[0], "y": $0[1], "width": $0[2], "height": $0[3]] as [String: Any] }
+          ?? anchor["rect_pt"] as? [String: Any]
+        let id = try string(row, "thread_id")
+        let answer = try string(turn, "answer")
+        let suggestion = (turn["suggested_edit"] as? String)?
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        // Stored citations are text from the model or parsed {label, locator} records.
+        let cited = (turn["citations"] as? [Any] ?? []).compactMap {
+          $0 as? String ?? ($0 as? [String: Any])?["label"] as? String
+        }
+        lastTurn[id] = chat.count
+        chat.append(
+          .turn(
+            ChatTurn(
+              threadID: id, question: try string(turn, "question"), answer: answer,
+              suggestedEdit: suggestion?.isEmpty == false ? suggestion : nil,
+              anchor: Selection(
+                .reply, page: anchor["page"] as? Int, rect: rect,
+                quote: anchor["quote"] as? String ?? "", threadID: id),
+              citations: citations(in: ([answer] + cited).joined(separator: " ")),
+              open: row["status"] as? String == "open")))
+      case "edit_receipt":
+        chat.append(.receipt(try edit(row, canUndo: row["can_undo"] as? Bool ?? false)))
+      default: throw Failure("Unknown chat item")
+      }
+    }
+    for index in lastTurn.values {
+      if case .turn(var turn) = chat[index] {
+        turn.latest = true
+        chat[index] = .turn(turn)
+      }
+    }
+    edits = try rows("transactions").filter { $0["status"] as? String == "active" }
+      .map { try edit($0, canUndo: true) }
+    checkpoints = try rows("checkpoints").map { row in
+      guard let number = row["number"] as? Int else { throw Failure("Checkpoint requires number") }
+      return CheckpointEntry(
+        id: try string(row, "checkpoint_id"), number: number, label: try string(row, "label"),
+        createdAt: try string(row, "created_at"))
+    }
+    let original = message["original"] as? [String: Any] ?? [:]
+    originalAvailable = original["available"] as? Bool ?? false
+    originalIsCurrent = original["is_current"] as? Bool ?? false
+    let capabilities = message["capabilities"] as? [String: Any] ?? [:]
+    passive = capabilities["passive"] as? Bool ?? false
+    canExport = capabilities["can_export"] as? Bool ?? true
+    controls = message["model_controls"] as? [String: Any] ?? [:]
+  }
+}
+
 class FlippedClipView: NSClipView {
   override var isFlipped: Bool { true }
 }
+/// Blade colors are fixed because the blade is always dark, whatever the system appearance.
+enum Ink {
+  static let text = NSColor(white: 1, alpha: 0.92)
+  static let quiet = NSColor(white: 1, alpha: 0.62)
+  static let line = NSColor(white: 1, alpha: 0.16)
+  static let bubble = NSColor(white: 1, alpha: 0.10)
+  static let green = NSColor(srgbRed: 0.45, green: 0.86, blue: 0.58, alpha: 1)
+  static let gold = NSColor(srgbRed: 0.96, green: 0.78, blue: 0.36, alpha: 1)
+  static let red = NSColor(srgbRed: 1, green: 0.62, blue: 0.58, alpha: 1)
+}
+final class ActionButton: NSButton {
+  private var handler: () -> Void = {}
+  convenience init(
+    _ title: String, quiet: Bool = false, tip: String? = nil, handler: @escaping () -> Void
+  ) {
+    self.init(title: title, target: nil, action: nil)
+    self.handler = handler
+    target = self
+    action = #selector(fire)
+    controlSize = .small
+    font = .systemFont(ofSize: 11, weight: quiet ? .regular : .medium)
+    toolTip = tip
+    if quiet {
+      isBordered = false
+      contentTintColor = Ink.quiet
+    } else {
+      bezelStyle = .rounded
+    }
+    setContentCompressionResistancePriority(.required, for: .horizontal)
+  }
+  convenience init(symbol: String, label: String, tip: String, handler: @escaping () -> Void) {
+    self.init("", quiet: true, tip: tip, handler: handler)
+    image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+    imagePosition = .imageOnly
+    setAccessibilityLabel(label)
+    widthAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
+    heightAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
+  }
+  @objc private func fire() { handler() }
+}
+/// Wraps while typing and grows to about six lines, then scrolls inside the field.
+final class ComposerField: NSTextField {
+  override var intrinsicContentSize: NSSize {
+    let bounds = NSRect(x: 0, y: 0, width: preferredMaxLayoutWidth, height: 10_000)
+    let height = cell?.cellSize(forBounds: bounds).height ?? 17
+    return NSSize(width: NSView.noIntrinsicMetric, height: min(100, max(17, height)))
+  }
+}
+/// One node of the version tree. Rows touch, so their lines join into a single rail.
+final class RailNode: NSView {
+  let symbol: String
+  let color: NSColor
+  let first: Bool
+  let last: Bool
+  init(_ symbol: String, _ color: NSColor, first: Bool, last: Bool) {
+    (self.symbol, self.color, self.first, self.last) = (symbol, color, first, last)
+    super.init(frame: .zero)
+    setAccessibilityElement(false)
+  }
+  required init?(coder: NSCoder) { nil }
+  override var isFlipped: Bool { true }
+  override func draw(_ dirtyRect: NSRect) {
+    let glyph = NSAttributedString(
+      string: symbol, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: color])
+    let size = glyph.size()
+    let top: CGFloat = 9
+    Ink.line.setFill()
+    if !first { NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: top - 1).fill() }
+    if !last {
+      let start = top + size.height + 1
+      NSRect(x: bounds.midX - 0.5, y: start, width: 1, height: max(0, bounds.height - start)).fill()
+    }
+    glyph.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: top))
+  }
+}
+
+/// Option 2B: Chat and History beside the page. It renders blade_state and sends events, and
+/// reaches the PDF only through the closures its controller supplies.
+final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
+  static let width: CGFloat = 320
+  static let inset: CGFloat = 14
+  static let content = width - 2 * inset
+
+  var send: ([String: Any]) -> Void = { _ in }
+  var show: (Selection) -> Void = { _ in }
+  var export: (_ sourceID: String, _ suffix: String) -> Void = { _, _ in }
+  var releaseHighlight: () -> Void = {}
+  var pageCount = 0
+
+  private(set) var shown = BladeState()
+  private(set) var controls = ModelControls()
+  private var controlsPicked = false
+  private var pending: [[String: Any]] = []
+  private var asked: String?
+  private var reloaded = false
+  var selection: Selection? { didSet { showSelection() } }
+
+  let tabs = NSSegmentedControl(
+    labels: ["Chat", "History"], trackingMode: .selectOne, target: nil, action: nil)
+  let modelPill = NSButton(title: "", target: nil, action: nil)
+  let composer = ComposerField()
+  let status = NSTextField(wrappingLabelWithString: "")
+  let selectionLabel = NSTextField(labelWithString: "")
+  let chatStack = NSStackView()
+  let historyStack = NSStackView()
+  private(set) lazy var newChat = ActionButton(
+    "+ New Chat", tip: "Clear this conversation. Edits and checkpoints stay."
+  ) { [weak self] in self?.startNewChat() }
+  private(set) lazy var sendButton = ActionButton(
+    symbol: "arrow.up.circle.fill", label: "Send", tip: "Send (Return)"
+  ) { [weak self] in self?.sendPrompt() }
+  private(set) lazy var saveCheckpoint = ActionButton(
+    "+ Save Checkpoint", tip: "Keep this version so you can return to it"
+  ) { [weak self] in self?.dispatch(["type": "save_checkpoint"]) }
+  private(set) lazy var exportCopy = ActionButton(
+    "Export Copy…", tip: "Save a separate PDF of the current version (⌘⇧S)"
+  ) { [weak self] in self?.export("current", "Copy") }
+  private let selectionPill = NSStackView()
+  private let chatView = NSStackView()
+  private let historyView = NSStackView()
+
+  init() {
+    super.init(frame: .zero)
+    material = .hudWindow
+    blendingMode = .behindWindow
+    state = .active
+    appearance = NSAppearance(named: .darkAqua)
+    build()
+    showControls()
+    showSelection()
+    showTab()
+    render()
+  }
+  required init?(coder: NSCoder) { nil }
+
+  // MARK: Events
+
+  func configure(_ message: [String: Any]) throws {
+    try controls.configure(message)
+    showControls()
+  }
+  func configured(_ event: [String: Any]) -> [String: Any] {
+    event.merging(controls.payload) { _, control in control }
+  }
+  /// The host handles events in order and answers each with exactly one status.
+  func dispatch(_ event: [String: Any]) {
+    pending.append(event)
+    send(event)
+    showProgress()
+  }
+  private func kind(_ event: [String: Any]?) -> String { event?["type"] as? String ?? "" }
+  private func isPending(_ kinds: String...) -> Bool {
+    pending.contains { kinds.contains(kind($0)) }
+  }
+  func sendPrompt() {
+    let text = composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !text.isEmpty, asked == nil else { return }
+    var event = selection?.payload ?? [:]
+    event["type"] = "interact"
+    event["prompt"] = text
+    asked = text
+    composer.stringValue = ""
+    composer.invalidateIntrinsicContentSize()
+    dispatch(configured(event))
+    renderChat(scrollToLatest: true)
+  }
+  func startNewChat() {
+    clearSelection()
+    dispatch(["type": "new_chat"])
+    focusComposer()
+  }
+  func clearSelection() {
+    selection = nil
+    releaseHighlight()
+  }
+  func focusComposer() {
+    tabs.selectedSegment = 0
+    showTab()
+    window?.makeFirstResponder(composer)
+  }
+  func update(_ next: BladeState) throws {
+    if !controlsPicked { try configure(next.controls) }
+    let grew = next.chat.count > shown.chat.count
+    shown = next
+    if kind(pending.first) == "interact" { asked = nil }
+    if let id = selection?.threadID,
+      !next.chat.contains(where: {
+        if case .turn(let turn) = $0 { return turn.threadID == id && turn.open }
+        return false
+      })
+    {
+      clearSelection()
+    }
+    render(scrollToLatest: grew)
+  }
+  func documentReloaded() { reloaded = true }
+  /// "Ready" completes the oldest pending event. Any other text is the reason it failed.
+  func settle(_ text: String) {
+    let event = pending.isEmpty ? nil : pending.removeFirst()
+    let changed = reloaded
+    reloaded = false
+    if text == "Ready" {
+      switch kind(event) {
+      case "save_checkpoint": status.stringValue = "Checkpoint saved ✓"
+      case "export_copy":
+        let path = event?["path"] as? String ?? ""
+        status.stringValue = "Exported \(URL(fileURLWithPath: path).lastPathComponent) ✓"
+      default: status.stringValue = changed ? "Saved ✓" : ""
+      }
+      status.textColor = Ink.quiet
+      showProgress()
+    } else {
+      if kind(event) == "interact" {
+        // The question was not recorded, so give the words back unless new ones were typed.
+        if composer.stringValue.isEmpty { composer.stringValue = asked ?? "" }
+        composer.invalidateIntrinsicContentSize()
+        asked = nil
+      }
+      showProgress()
+      status.stringValue = text
+      status.textColor = Ink.red
+      render()
+    }
+    status.toolTip = status.stringValue
+  }
+  private func showProgress() {
+    if !pending.isEmpty {
+      status.stringValue = isPending("interact", "promote_thread") ? "Thinking…" : "Working…"
+      status.textColor = Ink.quiet
+    }
+    sendButton.isEnabled = asked == nil
+    newChat.isEnabled = !isPending("new_chat")
+    saveCheckpoint.isEnabled = !isPending("save_checkpoint")
+  }
+  @objc private func openModelMenu() {
+    controls.menu(target: self, action: #selector(pickControl(_:))).popUp(
+      positioning: nil, at: NSPoint(x: 0, y: modelPill.bounds.maxY + 4), in: modelPill)
+  }
+  @objc func pickControl(_ item: NSMenuItem) {
+    guard let choice = item.representedObject as? [String], choice.count == 2 else { return }
+    controlsPicked = true
+    controls.pick(choice[0], choice[1])
+    showControls()
+  }
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+    guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+    sendPrompt()
+    return true
+  }
+  func controlTextDidChange(_ notification: Notification) {
+    composer.invalidateIntrinsicContentSize()
+  }
+
+  // MARK: Layout
+
+  private func label(
+    _ text: String, size: CGFloat = 12.5, weight: NSFont.Weight = .regular,
+    color: NSColor = Ink.text, width: CGFloat, selectable: Bool = false
+  ) -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: text)
+    field.font = .systemFont(ofSize: size, weight: weight)
+    field.textColor = color
+    field.isSelectable = selectable
+    field.preferredMaxLayoutWidth = width
+    field.widthAnchor.constraint(equalToConstant: width).isActive = true
+    return field
+  }
+  private func row(_ views: [NSView], spacing: CGFloat = 8) -> NSStackView {
+    let row = NSStackView(views: views)
+    row.spacing = spacing
+    return row
+  }
+  private func card(_ views: [NSView], width: CGFloat, fill: NSColor) -> NSStackView {
+    let card = NSStackView(views: views)
+    card.orientation = .vertical
+    card.alignment = .leading
+    card.spacing = 6
+    card.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
+    card.wantsLayer = true
+    card.layer?.backgroundColor = fill.cgColor
+    card.layer?.cornerRadius = 8
+    card.widthAnchor.constraint(equalToConstant: width).isActive = true
+    return card
+  }
+  private func spread(_ leading: [NSView], _ trailing: [NSView]) -> NSStackView {
+    let bar = NSStackView()
+    bar.setViews(leading, in: .leading)
+    bar.setViews(trailing, in: .trailing)
+    bar.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+    return bar
+  }
+  private func scroller(_ stack: NSStackView, spacing: CGFloat) -> NSScrollView {
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = spacing
+    stack.edgeInsets = NSEdgeInsets(top: 4, left: Self.inset, bottom: 12, right: Self.inset)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    let scroll = NSScrollView()
+    scroll.contentView = FlippedClipView()
+    scroll.drawsBackground = false
+    scroll.hasVerticalScroller = true
+    scroll.scrollerStyle = .overlay
+    scroll.autohidesScrollers = true
+    scroll.documentView = stack
+    NSLayoutConstraint.activate([
+      stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor),
+      stack.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
+      stack.widthAnchor.constraint(equalToConstant: Self.width),
+      scroll.widthAnchor.constraint(equalToConstant: Self.width),
+    ])
+    scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+    return scroll
+  }
+  private func build() {
+    tabs.selectedSegment = 0
+    tabs.segmentDistribution = .fillEqually
+    tabs.target = self
+    tabs.action = #selector(showTab)
+    tabs.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+    modelPill.bezelStyle = .rounded
+    modelPill.controlSize = .small
+    modelPill.font = .systemFont(ofSize: 11, weight: .medium)
+    modelPill.target = self
+    modelPill.action = #selector(openModelMenu)
+    modelPill.toolTip = "Model, effort and route"
+
+    selectionLabel.font = .systemFont(ofSize: 11)
+    selectionLabel.textColor = Ink.text
+    selectionLabel.lineBreakMode = .byTruncatingTail
+    selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    selectionPill.setViews([selectionLabel], in: .leading)
+    selectionPill.setViews(
+      [
+        ActionButton(symbol: "xmark", label: "Clear selection", tip: "Clear selection") {
+          [weak self] in self?.clearSelection()
+        }
+      ], in: .trailing)
+    selectionPill.edgeInsets = NSEdgeInsets(top: 1, left: 10, bottom: 1, right: 4)
+    selectionPill.wantsLayer = true
+    selectionPill.layer?.backgroundColor = Ink.bubble.cgColor
+    selectionPill.layer?.cornerRadius = 8
+    selectionPill.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+
+    composer.isBordered = false
+    composer.drawsBackground = false
+    composer.focusRingType = .none
+    composer.font = .systemFont(ofSize: 13)
+    composer.textColor = Ink.text
+    composer.lineBreakMode = .byWordWrapping
+    composer.cell?.wraps = true
+    composer.cell?.isScrollable = false
+    composer.preferredMaxLayoutWidth = Self.content - 46
+    composer.delegate = self
+    composer.setAccessibilityLabel("Ask a question or describe an edit")
+    sendButton.contentTintColor = .controlAccentColor
+    sendButton.symbolConfiguration = .init(pointSize: 18, weight: .regular)
+    let entry = NSView()
+    for view in [composer, sendButton] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+      entry.addSubview(view)
+    }
+    NSLayoutConstraint.activate([
+      composer.widthAnchor.constraint(equalToConstant: composer.preferredMaxLayoutWidth),
+      composer.leadingAnchor.constraint(equalTo: entry.leadingAnchor, constant: 10),
+      composer.topAnchor.constraint(equalTo: entry.topAnchor, constant: 9),
+      composer.bottomAnchor.constraint(equalTo: entry.bottomAnchor, constant: -9),
+      sendButton.trailingAnchor.constraint(equalTo: entry.trailingAnchor, constant: -6),
+      sendButton.bottomAnchor.constraint(equalTo: entry.bottomAnchor, constant: -5),
+    ])
+    entry.wantsLayer = true
+    entry.layer?.cornerRadius = 10
+    entry.layer?.borderWidth = 1
+    entry.layer?.borderColor = Ink.line.cgColor
+    entry.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+
+    for (view, parts) in [
+      (chatView, [scroller(chatStack, spacing: 10), selectionPill, entry]),
+      (
+        historyView,
+        [spread([saveCheckpoint, exportCopy], []), scroller(historyStack, spacing: 0)]
+      ),
+    ] {
+      view.setViews(parts, in: .top)
+      view.orientation = .vertical
+      view.spacing = 8
+    }
+    status.font = .systemFont(ofSize: 11)
+    status.maximumNumberOfLines = 3
+    status.cell?.truncatesLastVisibleLine = true
+    status.preferredMaxLayoutWidth = Self.content
+    status.setAccessibilityLabel("Status")
+    NSLayoutConstraint.activate([
+      status.widthAnchor.constraint(equalToConstant: Self.content),
+      status.heightAnchor.constraint(greaterThanOrEqualToConstant: 15),
+    ])
+    let root = NSStackView(views: [
+      tabs, spread([modelPill], [newChat]), chatView, historyView, status,
+    ])
+    root.orientation = .vertical
+    root.spacing = 10
+    root.edgeInsets = NSEdgeInsets(top: 12, left: 0, bottom: 10, right: 0)
+    root.translatesAutoresizingMaskIntoConstraints = false
+    addSubview(root)
+    NSLayoutConstraint.activate([
+      widthAnchor.constraint(equalToConstant: Self.width),
+      root.leadingAnchor.constraint(equalTo: leadingAnchor),
+      root.trailingAnchor.constraint(equalTo: trailingAnchor),
+      root.topAnchor.constraint(equalTo: topAnchor),
+      root.bottomAnchor.constraint(equalTo: bottomAnchor),
+    ])
+  }
+  @objc func showTab() {
+    chatView.isHidden = tabs.selectedSegment != 0
+    historyView.isHidden = tabs.selectedSegment == 0
+  }
+  private func showControls() {
+    modelPill.title = "\(controls.title) ⌄"
+    modelPill.setAccessibilityLabel("Model: \(controls.title)")
+  }
+  private func showSelection() {
+    selectionPill.isHidden = selection == nil
+    selectionLabel.stringValue = selection?.label ?? ""
+    selectionLabel.toolTip = selection?.quote
+  }
+
+  // MARK: Rendering
+
+  private func render(scrollToLatest: Bool = false) {
+    tabs.setLabel(shown.historyTitle, forSegment: 1)
+    composer.placeholderString =
+      shown.passive ? "Ask a question…" : "Ask a question or describe an edit…"
+    exportCopy.isHidden = !shown.canExport
+    renderChat(scrollToLatest: scrollToLatest)
+    renderHistory()
+  }
+  private func replace(_ stack: NSStackView, with views: [NSView]) {
+    for view in stack.arrangedSubviews { view.removeFromSuperview() }
+    for view in views { stack.addArrangedSubview(view) }
+  }
+  /// A row action that cannot fire twice; the next state or failure redraws it. Actions that call
+  /// a model read the pill when clicked, not when drawn.
+  private func verb(
+    _ title: String, _ event: [String: Any], usesModel: Bool = false, quiet: Bool = false,
+    tip: String
+  ) -> ActionButton {
+    weak var made: ActionButton?
+    let button = ActionButton(title, quiet: quiet, tip: tip) { [weak self] in
+      guard let self else { return }
+      made?.isEnabled = false
+      self.dispatch(usesModel ? self.configured(event) : event)
+    }
+    made = button
+    return button
+  }
+  private func bubble(_ question: String, about anchor: Selection?) -> NSView {
+    let width = Self.content - 28
+    var parts = [NSView]()
+    if let anchor, anchor.page != nil {
+      let place = Selection(.text, page: anchor.page, rect: anchor.rect, quote: anchor.quote)
+      let link = ActionButton(place.label, quiet: true, tip: "Show on page") { [weak self] in
+        self?.show(anchor)
+      }
+      link.lineBreakMode = .byTruncatingTail
+      link.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+      link.widthAnchor.constraint(lessThanOrEqualToConstant: width - 20).isActive = true
+      parts.append(link)
+    }
+    parts.append(label(question, weight: .medium, width: width - 20, selectable: true))
+    return spread([], [card(parts, width: width, fill: Ink.bubble)])
+  }
+  private func views(for turn: ChatTurn) -> [NSView] {
+    var views = [
+      bubble(turn.question, about: turn.anchor),
+      label(turn.answer, width: Self.content, selectable: true),
+    ]
+    let pills = turn.citations.map { citation -> NSView in
+      // A citation of the discussed page returns to the discussed region.
+      let target =
+        citation.page == turn.anchor.page
+        ? turn.anchor : Selection(.text, page: citation.page, rect: nil, quote: "")
+      let exists = citation.page <= pageCount
+      let pill = ActionButton(
+        citation.title,
+        tip: exists ? "Go to page \(citation.page)" : "This PDF has \(pageCount) pages"
+      ) { [weak self] in self?.show(target) }
+      pill.isEnabled = exists
+      return pill
+    }
+    for start in stride(from: 0, to: pills.count, by: 4) {
+      views.append(spread([row(Array(pills[start..<min(start + 4, pills.count)]), spacing: 6)], []))
+    }
+    var actions = [NSView]()
+    if turn.suggestedEdit != nil, !shown.passive {
+      let apply = verb(
+        "Apply Edit →", ["type": "promote_thread", "thread_id": turn.threadID], usesModel: true,
+        tip: turn.suggestedEdit ?? "")
+      apply.bezelColor = .controlAccentColor
+      actions.append(apply)
+    }
+    var quiet = [NSView]()
+    if turn.latest {
+      if turn.open {
+        quiet.append(
+          ActionButton("Reply", quiet: true, tip: "Continue this conversation") { [weak self] in
+            self?.releaseHighlight()
+            self?.selection = turn.anchor
+            self?.focusComposer()
+          })
+      }
+      let dismiss = verb(
+        "×", ["type": "dismiss_thread", "thread_id": turn.threadID], quiet: true,
+        tip: "Dismiss this conversation")
+      dismiss.setAccessibilityLabel("Dismiss this conversation")
+      dismiss.widthAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
+      quiet.append(dismiss)
+    }
+    if !(actions + quiet).isEmpty { views.append(spread(actions, quiet)) }
+    return views
+  }
+  private func undo(_ edit: EditEntry) -> ActionButton {
+    verb(
+      "Undo", ["type": "undo_entry", "entry_id": edit.id], tip: "Undo only this edit")
+  }
+  private func renderChat(scrollToLatest: Bool) {
+    var views = [NSView]()
+    var latest: NSView?
+    for item in shown.chat {
+      switch item {
+      case .turn(let turn):
+        let added = self.views(for: turn)
+        latest = added.first
+        views += added
+      case .receipt(let edit):
+        let undoable = edit.canUndo && !shown.passive
+        let text = label(
+          "✎ \(edit.title)" + (edit.canUndo ? "" : " · Undone"), size: 12, weight: .medium,
+          color: edit.canUndo ? Ink.green : Ink.quiet, width: Self.content - (undoable ? 82 : 20))
+        let line = row(undoable ? [text, undo(edit)] : [text])
+        let receipt = card(
+          [line], width: Self.content,
+          fill: Ink.green.withAlphaComponent(edit.canUndo ? 0.14 : 0.05))
+        latest = receipt
+        views.append(receipt)
+      }
+    }
+    if let asked {
+      let waiting = bubble(asked, about: selection)
+      latest = waiting
+      views.append(waiting)
+    }
+    if views.isEmpty {
+      views = [
+        label(
+          "Select text, or hold ⌥ and drag a box, then ask about it"
+            + (shown.passive ? "." : " or describe an edit.")
+            + "\n\n⌘K asks about the whole document.",
+          size: 12, color: Ink.quiet, width: Self.content)
+      ]
+    }
+    replace(chatStack, with: views)
+    if scrollToLatest, let latest { reveal(latest) }
+  }
+  private func reveal(_ view: NSView) {
+    guard let clip = chatStack.superview as? NSClipView else { return }
+    layoutSubtreeIfNeeded()
+    let top = clip.convert(view.bounds, from: view).minY - 4
+    let end = max(0, chatStack.frame.height - clip.bounds.height)
+    clip.scroll(to: NSPoint(x: 0, y: min(max(0, top), end)))
+    clip.enclosingScrollView?.reflectScrolledClipView(clip)
+  }
+  private func node(
+    _ symbol: String, _ color: NSColor, _ views: [NSView], first: Bool, last: Bool,
+    highlighted: Bool = false
+  ) -> NSView {
+    let column = card(
+      views, width: Self.content - 26,
+      fill: highlighted ? Ink.gold.withAlphaComponent(0.12) : .clear)
+    let rail = RailNode(symbol, color, first: first, last: last)
+    rail.widthAnchor.constraint(equalToConstant: 20).isActive = true
+    let line = NSView()
+    for view in [rail, column] {
+      view.translatesAutoresizingMaskIntoConstraints = false
+      line.addSubview(view)
+    }
+    NSLayoutConstraint.activate([
+      line.widthAnchor.constraint(equalToConstant: Self.content),
+      rail.leadingAnchor.constraint(equalTo: line.leadingAnchor),
+      rail.topAnchor.constraint(equalTo: line.topAnchor),
+      rail.bottomAnchor.constraint(equalTo: line.bottomAnchor),
+      column.trailingAnchor.constraint(equalTo: line.trailingAnchor),
+      column.topAnchor.constraint(equalTo: line.topAnchor, constant: 1),
+      column.bottomAnchor.constraint(equalTo: line.bottomAnchor, constant: -5),
+    ])
+    return line
+  }
+  /// Newest first: active edits and checkpoints as they happened, then the file before Glass.
+  private func renderHistory() {
+    enum Entry {
+      case edit(EditEntry)
+      case checkpoint(CheckpointEntry)
+      var createdAt: String {
+        switch self {
+        case .edit(let edit): return edit.createdAt
+        case .checkpoint(let checkpoint): return checkpoint.createdAt
+        }
+      }
+    }
+    let entries = (shown.edits.map(Entry.edit) + shown.checkpoints.map(Entry.checkpoint))
+      .sorted { $0.createdAt > $1.createdAt }
+    let width = Self.content - 46
+    var views = [NSView]()
+    for (index, entry) in entries.enumerated() {
+      let first = index == 0
+      let last = index == entries.count - 1 && !shown.originalAvailable
+      switch entry {
+      case .edit(let edit):
+        let text = label(edit.title, size: 12, width: width - (shown.passive ? 0 : 62))
+        views.append(
+          node(
+            "●", Ink.green, [row(shown.passive ? [text] : [text, undo(edit)])],
+            first: first, last: last))
+      case .checkpoint(let checkpoint):
+        let title =
+          "Checkpoint \(checkpoint.number) · “\(checkpoint.label)” · "
+          + displayTime(checkpoint.createdAt)
+        views.append(
+          node(
+            "★", Ink.gold,
+            [
+              label(title, size: 12, weight: .medium, color: Ink.gold, width: width),
+              versionActions(
+                checkpoint.id, export: "Export…", suffix: "Checkpoint \(checkpoint.number)"),
+            ], first: first, last: last, highlighted: true))
+      }
+    }
+    if shown.originalAvailable {
+      views.append(
+        node(
+          "◎", Ink.text,
+          [
+            label("Original (Before Glass)", size: 12, weight: .medium, width: width),
+            versionActions(
+              "original", export: "Export Original…", suffix: "Original",
+              current: shown.originalIsCurrent),
+          ], first: entries.isEmpty, last: true))
+    }
+    if views.isEmpty {
+      views = [
+        label(
+          "No edits yet. Every edit appears here with its own Undo, and the original file is kept.",
+          size: 12, color: Ink.quiet, width: Self.content)
+      ]
+    }
+    replace(historyStack, with: views)
+  }
+  private func versionActions(
+    _ id: String, export title: String, suffix: String, current: Bool = false
+  ) -> NSStackView {
+    var actions = [NSView]()
+    if !shown.passive {
+      let revert = verb(
+        current ? "Current" : "Revert", ["type": "revert_to", "target_id": id],
+        tip: "Return the PDF to this version. Saved versions stay.")
+      revert.isEnabled = !current
+      actions.append(revert)
+    }
+    if shown.canExport {
+      actions.append(
+        ActionButton(title, quiet: true, tip: "Save this version as a separate PDF") {
+          [weak self] in self?.export(id, suffix)
+        })
+    }
+    return row(actions)
+  }
+}
+
+// MARK: - Page
+
 class GlassOverlay: NSView {
   weak var owner: MarqueePDFView?
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
   override func draw(_ dirtyRect: NSRect) { owner?.drawAnchors() }
 }
 class MarqueePDFView: PDFView {
+  enum Drag { case text, box }
   let overlay = GlassOverlay()
+  private var anchor: NSPoint?
+  private(set) var selectionRect: NSRect?
+  /// The finished box, kept in page points so it stays on its content while scrolling.
+  private(set) var region: (page: PDFPage, rect: CGRect)?
+  var selected: ((PDFPage, CGRect) -> Void)?
+  var deselected: (() -> Void)?
+  var anchors: [Selection] = [] { didSet { refreshOverlay() } }
+
   func installOverlay() {
     overlay.owner = self
     overlay.frame = bounds
@@ -609,16 +1621,31 @@ class MarqueePDFView: PDFView {
   }
   @objc func refreshOverlay() { overlay.needsDisplay = true }
   deinit { NotificationCenter.default.removeObserver(self) }
-  var marquee = false
-  var anchor: NSPoint?
-  var selectionRect: NSRect?
-  var selected: ((PDFPage, CGRect) -> Void)?
-  var badges: [[String: Any]] = []
+
+  /// Option always draws a box. Otherwise text wins wherever there is text to select, and a box
+  /// starts only on artwork: a low-text page, away from any character, link or form field.
+  func drag(at point: NSPoint, option: Bool) -> Drag {
+    if option { return .box }
+    guard let page = page(for: point, nearest: false) else { return .text }
+    let spot = convert(point, to: page)
+    let interactive = page.annotation(at: spot).map { $0.type == "Link" || $0.type == "Widget" }
+    if interactive == true || page.characterIndex(at: spot) != NSNotFound { return .text }
+    return bodyWordCount(page) < lowTextWords ? .box : .text
+  }
+  func clearRegion() {
+    selectionRect = nil
+    region = nil
+    refreshOverlay()
+  }
   override func mouseDown(with event: NSEvent) {
-    if marquee || event.modifierFlags.contains(.option) {
+    let point = convert(event.locationInWindow, from: nil)
+    if region != nil {
+      clearRegion()
+      deselected?()
+    }
+    if drag(at: point, option: event.modifierFlags.contains(.option)) == .box {
       clearSelection()
-      anchor = convert(event.locationInWindow, from: nil)
-      selectionRect = nil
+      anchor = point
     } else {
       super.mouseDown(with: event)
     }
@@ -635,208 +1662,80 @@ class MarqueePDFView: PDFView {
     refreshOverlay()
   }
   override func mouseUp(with event: NSEvent) {
-    guard anchor != nil else {
+    guard let start = anchor else {
       super.mouseUp(with: event)
       return
     }
     anchor = nil
-    guard let r = selectionRect else { return }
-    if let page = page(for: CGPoint(x: r.midX, y: r.midY), nearest: false) {
-      let clipped = convert(r, to: page).intersection(page.bounds(for: .cropBox))
-      if !clipped.isEmpty { selected?(page, topRect(clipped, page)) }
-    }
+    let drawn = selectionRect
+    clearRegion()
+    // A few points of movement is a click, not a box.
+    guard let drawn, drawn.width >= 4, drawn.height >= 4,
+      let page = page(for: start, nearest: true)
+    else { return }
+    let clipped = convert(drawn, to: page).intersection(page.bounds(for: .cropBox))
+    guard !clipped.isEmpty else { return }
+    region = (page, clipped)
+    refreshOverlay()
+    selected?(page, topRect(clipped, page))
   }
   func drawAnchors() {
-    if let r = selectionRect {
+    if let r = selectionRect ?? region.map({ convert($0.rect, from: $0.page) }) {
       NSColor.systemTeal.withAlphaComponent(0.18).setFill()
       r.fill()
       NSColor.systemTeal.setStroke()
       NSBezierPath(rect: r).stroke()
     }
-    for badge in badges {
-      guard let n = badge["page"] as? Int, let doc = document, let page = try? pageAt(doc, n),
-        let r = try? parsedRect(badge, page: page)
+    for anchor in anchors {
+      guard let n = anchor.page, let rect = anchor.rect, let doc = document,
+        let page = try? pageAt(doc, n), let r = try? parsedRect(rect, page: page)
       else { continue }
       let box = convert(pdfRect(r, page), from: page)
-      NSAttributedString(
-        string: "💬 #\(badge["id"] ?? "")",
-        attributes: [
-          .font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor,
-          .backgroundColor: NSColor.controlBackgroundColor,
-        ]
-      ).draw(at: NSPoint(x: box.maxX + 4, y: box.maxY - 18))
+      NSAttributedString(string: "💬", attributes: [.font: NSFont.systemFont(ofSize: 12)])
+        .draw(at: NSPoint(x: box.maxX + 4, y: box.maxY - 18))
     }
   }
 }
+
+// MARK: - Window
+
 class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let path: String
   let startPage: Int
-  let pdf = MarqueePDFView(), window = NSWindow(), thumbnail = PDFThumbnailView()
-  let prompt = NSTextField(), status = NSTextField(labelWithString: "Idle"), model = NSPopUpButton()
-  let harness = NSPopUpButton(), effort = NSPopUpButton()
-  let selectionLabel = NSTextField(labelWithString: "No selection")
-  let pointer = NSSegmentedControl(
-    labels: ["Text", "Box"], trackingMode: .selectOne, target: nil, action: nil)
   let defaults: [String: Any]
-  let mode = NSSegmentedControl(
-    labels: ["Read / Select", "Challenge", "Edit"], trackingMode: .selectOne, target: nil,
-    action: nil)
-  let tabs = NSTabView(), threadStack = NSStackView(), changeStack = NSStackView()
-  var chosen: [String: Any] = [:]
-  var actions: [String: () -> Void] = [:]
+  let pdf = MarqueePDFView(), thumbnail = PDFThumbnailView(), blade = CompanionBlade()
+  private var window: NSWindow?
+  var send: ([String: Any]) -> Void = emit
+  /// Asks where to save, given a suggested file name. Self-test replaces the native panel.
+  lazy var chooseDestination: (String, @escaping (URL) -> Void) -> Void = {
+    [weak self] name, done in
+    guard let self, let window = self.window else { return }
+    let panel = NSSavePanel()
+    panel.nameFieldStringValue = name
+    panel.directoryURL = URL(fileURLWithPath: self.path).deletingLastPathComponent()
+    panel.allowedContentTypes = [.pdf]
+    panel.beginSheetModal(for: window) { response in
+      if response == .OK, let url = panel.url { done(url) }
+    }
+  }
   init(path: String, page: Int, defaults: [String: Any] = [:]) {
     self.path = path
     startPage = page
     self.defaults = defaults
   }
-  func button(_ title: String, action: @escaping () -> Void) -> NSButton {
-    let b = NSButton(title: title, target: self, action: #selector(clicked(_:)))
-    let id = UUID().uuidString
-    b.identifier = NSUserInterfaceItemIdentifier(id)
-    actions[id] = action
-    return b
-  }
-  @objc func clicked(_ sender: NSButton) {
-    if let id = sender.identifier?.rawValue { actions[id]?() }
-  }
-  @objc func changedMode() {
-    prompt.placeholderString = "Select text or drag a box, then ask or edit"
-  }
-  @objc func changedPointer() { pdf.marquee = pointer.selectedSegment == 1 }
-  private func modelFamily(_ key: String) -> String {
-    switch key {
-    case "opus", "sonnet": return "claude"
-    case "neon", "carbon": return "agy"
-    case "astra", "sol": return "codex"
-    default: return ""
+
+  func buildContent() throws -> NSView {
+    let doc = try openPDF(path)
+    pdf.document = doc
+    try blade.configure(defaults)
+    blade.pageCount = doc.pageCount
+    blade.send = { [weak self] in self?.send($0) }
+    blade.show = { [weak self] in self?.jump($0) }
+    blade.export = { [weak self] in self?.exportVersion($0, suffix: $1) }
+    blade.releaseHighlight = { [weak self] in
+      self?.pdf.clearSelection()
+      self?.pdf.clearRegion()
     }
-  }
-  @objc func changedHarness() {
-    let h = harness.selectedItem?.representedObject as? String ?? "auto"
-    let m = model.selectedItem?.representedObject as? String ?? "opus"
-    guard ["claude", "agy", "codex"].contains(h), modelFamily(m) != h else { return }
-    let flagship = ["claude": "Opus 5.5", "agy": "Neon", "codex": "Astra"][h] ?? "Opus 5.5"
-    model.selectItem(withTitle: flagship)
-  }
-  @objc func changedModel() {
-    let h = harness.selectedItem?.representedObject as? String ?? "auto"
-    let m = model.selectedItem?.representedObject as? String ?? "opus"
-    guard ["claude", "agy", "codex"].contains(h), modelFamily(m) != h else { return }
-    harness.selectItem(at: 0)
-  }
-  @objc func changedPage() {
-    guard let page = pdf.currentPage else { return }
-    let b = page.bounds(for: .cropBox)
-    let margin = min(72.0, page.bounds(for: .cropBox).height * 0.1)
-    let body = CGRect(x: b.minX, y: b.minY + margin, width: b.width, height: b.height - 2 * margin)
-    let count = cleanLineText(page.selection(for: body)?.string ?? "").split(
-      whereSeparator: \.isWhitespace
-    ).count
-    pointer.selectedSegment = count < 15 ? 1 : 0
-    changedPointer()
-  }
-  func updateSelectionLabel() {
-    guard let page = chosen["page"] as? Int else {
-      selectionLabel.stringValue = "No selection"
-      return
-    }
-    let quote = (chosen["quote"] as? String ?? "").split(whereSeparator: \.isWhitespace).joined(
-      separator: " ")
-    selectionLabel.stringValue =
-      "p. \(page) · \(quote.isEmpty ? "Box selection" : String(quote.prefix(90)))"
-    selectionLabel.toolTip = quote
-  }
-  @objc func changedSelection() {
-    guard let selection = pdf.currentSelection, let page = selection.pages.first,
-      let doc = pdf.document, !(selection.string ?? "").isEmpty
-    else {
-      chosen = [:]
-      updateSelectionLabel()
-      return
-    }
-    chosen = [
-      "page": doc.index(for: page) + 1,
-      "rect_pt": rectData(topRect(selection.bounds(for: page), page), page),
-      "quote": selection.string ?? "",
-    ]
-    pdf.selectionRect = nil
-    pdf.refreshOverlay()
-    updateSelectionLabel()
-  }
-  func clearChosen() {
-    pdf.clearSelection()
-    pdf.selectionRect = nil
-    pdf.refreshOverlay()
-    chosen = [:]
-    updateSelectionLabel()
-  }
-  func configuredAction(_ event: [String: Any]) -> [String: Any] {
-    var result = event
-    result["harness"] = harness.selectedItem?.representedObject as? String ?? "auto"
-    result["model"] = model.titleOfSelectedItem ?? "Opus 5.5"
-    result["effort"] = effort.selectedItem?.representedObject as? String ?? "high"
-    return result
-  }
-  func configure(_ message: [String: Any]) throws {
-    var changes = [(NSPopUpButton, NSMenuItem)]()
-    for (key, popup) in [("harness", harness), ("model", model), ("effort", effort)] {
-      guard let value = message[key] as? String else { continue }
-      guard
-        let item = popup.itemArray.first(where: {
-          $0.title.caseInsensitiveCompare(value) == .orderedSame
-            || ($0.representedObject as? String)?.caseInsensitiveCompare(value) == .orderedSame
-        })
-      else { throw Failure("Unsupported \(key): \(value)") }
-      changes.append((popup, item))
-    }
-    for (popup, item) in changes { popup.select(item) }
-  }
-  @objc func sendPrompt() {
-    let text = prompt.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty else { return }
-    var event = chosen
-    if let selection = pdf.currentSelection, let page = selection.pages.first,
-      let doc = pdf.document
-    {
-      event = [
-        "page": doc.index(for: page) + 1,
-        "rect_pt": rectData(topRect(selection.bounds(for: page), page), page),
-        "quote": selection.string ?? "",
-      ]
-    }
-    event["type"] =
-      event["page"] == nil
-      ? "doc_prompt" : (mode.selectedSegment == 2 ? "edit_selection" : "ask_selection")
-    event["prompt"] = text
-    emit(configuredAction(event))
-    status.stringValue = "Thinking…"
-    prompt.stringValue = ""
-  }
-  func applicationDidFinishLaunching(_ notification: Notification) {
-    do {
-      pdf.document = try openPDF(path)
-      pdf.go(to: try pageAt(pdf.document!, startPage))
-    } catch {
-      emit(["type": "error", "error": "\(error)"])
-      NSApp.terminate(nil)
-      return
-    }
-    window.setContentSize(NSSize(width: 1280, height: 850))
-    window.title = "Glass · \(URL(fileURLWithPath:path).lastPathComponent)"
-    window.styleMask = [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView]
-    window.titlebarAppearsTransparent = true
-    window.delegate = self
-    let root = NSStackView()
-    root.orientation = .vertical
-    root.spacing = 0
-    root.translatesAutoresizingMaskIntoConstraints = false
-    window.contentView = root
-    let split = NSSplitView()
-    split.isVertical = true
-    split.dividerStyle = .thin
-    thumbnail.pdfView = pdf
-    thumbnail.thumbnailSize = NSSize(width: 85, height: 110)
-    thumbnail.widthAnchor.constraint(equalToConstant: 110).isActive = true
     pdf.autoScales = true
     pdf.displayMode = .singlePageContinuous
     pdf.displayDirection = .vertical
@@ -844,131 +1743,115 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     pdf.installOverlay()
     pdf.selected = { [weak self] page, r in
       guard let self, let doc = self.pdf.document else { return }
-      self.chosen = [
-        "page": doc.index(for: page) + 1, "rect_pt": rectData(r, page),
-        "quote": selectedQuote(page, rect: r),
-      ]
-      self.updateSelectionLabel()
-      self.window.makeFirstResponder(self.prompt)
+      self.blade.selection = Selection(
+        .box, page: doc.index(for: page) + 1, rect: rectData(r, page),
+        quote: selectedQuote(page, rect: r))
+      self.askAboutSelection()
+    }
+    pdf.deselected = { [weak self] in
+      if self?.blade.selection?.source == .box { self?.blade.selection = nil }
     }
     NotificationCenter.default.addObserver(
       self, selector: #selector(changedSelection), name: .PDFViewSelectionChanged, object: pdf)
-    NotificationCenter.default.addObserver(
-      self, selector: #selector(changedPage), name: .PDFViewPageChanged, object: pdf)
-    split.addArrangedSubview(thumbnail)
-    split.addArrangedSubview(pdf)
-    tabs.widthAnchor.constraint(greaterThanOrEqualToConstant: 300).isActive = true
-    for (title, stack) in [("Threads", threadStack), ("Changes", changeStack)] {
-      stack.orientation = .vertical
-      stack.alignment = .leading
-      stack.spacing = 12
-      stack.edgeInsets = NSEdgeInsets(top: 16, left: 12, bottom: 16, right: 12)
-      let scroll = NSScrollView()
-      scroll.contentView = FlippedClipView()
-      scroll.hasVerticalScroller = true
-      scroll.documentView = stack
-      stack.translatesAutoresizingMaskIntoConstraints = false
-      stack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
-      let item = NSTabViewItem(identifier: title)
-      item.label = title
-      item.view = scroll
-      tabs.addTabViewItem(item)
+    thumbnail.pdfView = pdf
+    thumbnail.thumbnailSize = NSSize(width: 85, height: 110)
+    thumbnail.widthAnchor.constraint(equalToConstant: 110).isActive = true
+    thumbnail.isHidden = true
+    pdf.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let root = NSStackView(views: [thumbnail, pdf, blade])
+    root.spacing = 0
+    root.distribution = .fill
+    for view in root.arrangedSubviews {
+      view.topAnchor.constraint(equalTo: root.topAnchor).isActive = true
+      view.bottomAnchor.constraint(equalTo: root.bottomAnchor).isActive = true
     }
-    split.addArrangedSubview(tabs)
-    root.addArrangedSubview(split)
-    let dock = NSVisualEffectView()
-    dock.material = .hudWindow
-    dock.appearance = NSAppearance(named: .darkAqua)
-    dock.blendingMode = .withinWindow
-    let controls = NSStackView()
-    controls.orientation = .vertical
-    controls.alignment = .leading
-    controls.spacing = 8
-    controls.translatesAutoresizingMaskIntoConstraints = false
-    mode.selectedSegment = 0
-    mode.target = self
-    mode.action = #selector(changedMode)
-    pointer.target = self
-    pointer.action = #selector(changedPointer)
-    harness.target = self
-    harness.action = #selector(changedHarness)
-    model.target = self
-    model.action = #selector(changedModel)
-    for (title, id) in [
-      ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"),
-      ("Codex", "codex"), ("Direct API", "api"),
-    ] {
-      harness.addItem(withTitle: title)
-      harness.lastItem?.representedObject = id
+    pdf.go(to: try pageAt(doc, startPage))
+    return root
+  }
+  func readyEvent() -> [String: Any] {
+    ["type": "ready", "protocol": 2, "path": path, "page_count": blade.pageCount]
+  }
+  func mainMenu() -> NSMenu {
+    let main = NSMenu()
+    func add(_ title: String, _ items: [(String, Selector, String, NSEvent.ModifierFlags)]) {
+      let menu = NSMenu(title: title)
+      for (name, action, key, modifiers) in items {
+        let item = menu.addItem(withTitle: name, action: action, keyEquivalent: key)
+        item.keyEquivalentModifierMask = modifiers
+        // Everything else belongs to the focused text, the window or the application.
+        if responds(to: action) { item.target = self }
+      }
+      main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
     }
-    model.addItems(withTitles: ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"])
-    for item in model.itemArray {
-      item.representedObject = item.title.components(separatedBy: " ").first?.lowercased()
+    add("Glass", [("Quit Glass", #selector(NSApplication.terminate(_:)), "q", .command)])
+    add(
+      "File",
+      [
+        ("Export Copy…", #selector(exportCurrent), "s", [.command, .shift]),
+        ("Close", #selector(NSWindow.performClose(_:)), "w", .command),
+      ])
+    add(
+      "Edit",
+      [
+        ("Undo", Selector(("undo:")), "z", .command),
+        ("Redo", Selector(("redo:")), "z", [.command, .shift]),
+        ("Cut", #selector(NSText.cut(_:)), "x", .command),
+        ("Copy", #selector(NSText.copy(_:)), "c", .command),
+        ("Paste", #selector(NSText.paste(_:)), "v", .command),
+        ("Select All", #selector(NSText.selectAll(_:)), "a", .command),
+      ])
+    add(
+      "View",
+      [
+        ("Ask Whole Document", #selector(askDocument), "k", .command),
+        ("Show or Hide Page Thumbnails", #selector(toggleThumbnails), "s", [.command, .option]),
+        ("Show or Hide Companion", #selector(toggleBlade), "\\", .command),
+      ])
+    return main
+  }
+  func buildWindow() throws -> NSWindow {
+    let window = NSWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 1280, height: 850),
+      styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered,
+      defer: false)
+    window.isReleasedWhenClosed = false
+    window.title = URL(fileURLWithPath: path).lastPathComponent
+    window.contentMinSize = NSSize(width: 760, height: 480)
+    window.delegate = self
+    window.contentView = try buildContent()
+    for (symbol, label, tip, side, action) in [
+      (
+        "sidebar.left", "Page thumbnails", "Page thumbnails (⌘⌥S)",
+        NSLayoutConstraint.Attribute.leading, { [weak self] in self?.toggleThumbnails() }
+      ),
+      (
+        "sidebar.right", "Companion", "Companion (⌘\\)", .trailing,
+        { [weak self] in self?.toggleBlade() }
+      ),
+    ] as [(String, String, String, NSLayoutConstraint.Attribute, () -> Void)] {
+      let button = ActionButton(symbol: symbol, label: label, tip: tip, handler: action)
+      button.contentTintColor = .secondaryLabelColor
+      button.frame = NSRect(x: 0, y: 0, width: 36, height: 28)
+      let accessory = NSTitlebarAccessoryViewController()
+      accessory.view = button
+      accessory.layoutAttribute = side
+      window.addTitlebarAccessoryViewController(accessory)
     }
-    harness.target = self
-    harness.action = #selector(changedHarness)
-    model.target = self
-    model.action = #selector(changedModel)
-    for (title, id) in [
-      ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
-    ] {
-      effort.addItem(withTitle: title)
-      effort.lastItem?.representedObject = id
-    }
-    effort.selectItem(withTitle: "High")
-    do { try configure(defaults) } catch {
-      emit(["type": "error", "error": "\(error)"])
+    return window
+  }
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    let window: NSWindow
+    do { window = try buildWindow() } catch {
+      send(["type": "error", "error": "\(error)"])
       NSApp.terminate(nil)
       return
     }
-    changedPage()
-    prompt.target = self
-    prompt.action = #selector(sendPrompt)
-    prompt.placeholderString = "Ask this document"
-    prompt.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
-    let ask = button("Ask Doc ⌘K") { [weak self] in
-      self?.clearChosen()
-      self?.window.makeFirstResponder(self?.prompt)
-    }
-    ask.keyEquivalent = "k"
-    ask.keyEquivalentModifierMask = .command
-    let toolbar = NSStackView()
-    let entry = NSStackView()
-    let selectionRow = NSStackView()
-    for row in [toolbar, entry, selectionRow] {
-      row.spacing = 8
-      controls.addArrangedSubview(row)
-    }
-    for view in [
-      button("▥") { [weak self] in
-        guard let self else { return }
-        self.thumbnail.isHidden.toggle()
-      }, mode, pointer, ask, NSTextField(labelWithString: "Harness"), harness,
-      NSTextField(labelWithString: "Model"), model, NSTextField(labelWithString: "Effort"), effort,
-    ] { toolbar.addArrangedSubview(view) }
-    for view in [prompt, button("Send") { [weak self] in self?.sendPrompt() }, status] {
-      entry.addArrangedSubview(view)
-    }
-    selectionLabel.lineBreakMode = .byTruncatingTail
-    selectionRow.addArrangedSubview(selectionLabel)
-    selectionRow.addArrangedSubview(button("Clear ×") { [weak self] in self?.clearChosen() })
-    entry.widthAnchor.constraint(equalTo: controls.widthAnchor).isActive = true
-    selectionRow.widthAnchor.constraint(equalTo: controls.widthAnchor).isActive = true
-    prompt.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    dock.addSubview(controls)
-    NSLayoutConstraint.activate([
-      controls.leadingAnchor.constraint(equalTo: dock.leadingAnchor, constant: 12),
-      controls.trailingAnchor.constraint(equalTo: dock.trailingAnchor, constant: -12),
-      controls.topAnchor.constraint(equalTo: dock.topAnchor, constant: 14),
-      controls.bottomAnchor.constraint(equalTo: dock.bottomAnchor, constant: -14),
-    ])
-    root.addArrangedSubview(dock)
-    split.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
-    dock.widthAnchor.constraint(equalTo: root.widthAnchor).isActive = true
+    self.window = window
+    NSApp.mainMenu = mainMenu()
     window.center()
     window.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
-    emit(["type": "ready", "path": path, "page_count": pdf.document!.pageCount])
+    send(readyEvent())
     DispatchQueue.global().async { [weak self] in
       while let line = readLine() {
         if let data = line.data(using: .utf8),
@@ -980,181 +1863,452 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
       DispatchQueue.main.async { NSApp.terminate(nil) }
     }
   }
-  func jump(_ row: [String: Any]) {
-    guard let n = row["page"] as? Int, let doc = pdf.document, let page = try? pageAt(doc, n) else {
+
+  @objc func toggleThumbnails() { thumbnail.isHidden.toggle() }
+  @objc func toggleBlade() { blade.isHidden.toggle() }
+  @objc func exportCurrent() { exportVersion("current", suffix: "Copy") }
+  @objc func askDocument() {
+    blade.isHidden = false
+    blade.clearSelection()
+    blade.focusComposer()
+  }
+  private func askAboutSelection() {
+    if !blade.isHidden { blade.focusComposer() }
+  }
+  @objc func changedSelection() {
+    guard let selection = pdf.currentSelection, let page = selection.pages.first,
+      let doc = pdf.document, let quote = selection.string, !quote.isEmpty
+    else {
+      // Boxes and replies clear the text highlight themselves and must outlive it.
+      if blade.selection?.source == .text { blade.selection = nil }
       return
     }
-    if let r = try? parsedRect(row, page: page) {
-      pdf.go(
-        to: PDFDestination(
-          page: page, at: CGPoint(x: pdfRect(r, page).minX, y: pdfRect(r, page).maxY)))
-    } else {
-      pdf.go(to: page)
+    pdf.clearRegion()
+    blade.selection = Selection(
+      .text, page: doc.index(for: page) + 1,
+      rect: rectData(topRect(selection.bounds(for: page), page), page), quote: quote)
+  }
+  func exportVersion(_ sourceID: String, suffix: String) {
+    let stem = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+    chooseDestination("\(stem) - \(suffix).pdf") { [weak self] url in
+      self?.blade.dispatch(["type": "export_copy", "path": url.path, "source_id": sourceID])
     }
+  }
+  func jump(_ target: Selection) {
+    guard let n = target.page, let doc = pdf.document, let page = try? pageAt(doc, n) else {
+      return
+    }
+    glide {
+      if let rect = target.rect, let r = try? parsedRect(rect, page: page) {
+        let spot = pdfRect(r, page)
+        self.pdf.go(to: PDFDestination(page: page, at: CGPoint(x: spot.minX, y: spot.maxY)))
+      } else {
+        self.pdf.go(to: page)
+      }
+    }
+  }
+  /// Scrolls to where `move` lands. The final `move` settles pages laid out along the way.
+  private func glide(_ move: @escaping () -> Void) {
+    guard pdf.window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+      let clip = pdf.documentView?.enclosingScrollView?.contentView
+    else { return move() }
+    let start = clip.bounds.origin
+    move()
+    let end = clip.bounds.origin
+    guard start != end else { return }
+    clip.setBoundsOrigin(start)
+    NSAnimationContext.runAnimationGroup(
+      { context in
+        context.duration = 0.25
+        clip.animator().setBoundsOrigin(end)
+      }, completionHandler: move)
   }
   func receive(_ message: [String: Any]) {
     do {
       switch message["type"] as? String {
-      case "config": try configure(message)
+      case "config": try blade.configure(message)
       case "reload_pdf":
         guard let path = message["path"] as? String else { throw Failure("reload path required") }
-        let doc = try openPDF(path)
-        let old = pdf.document
-        let page = pdf.currentPage
-        let destination = pdf.currentDestination
-        let index = page.flatMap { old?.index(for: $0) } ?? 0
-        let scale = pdf.scaleFactor
-        let auto = pdf.autoScales
-        pdf.document = doc
-        if message["preserve_scroll"] as? Bool ?? true,
-          let target = doc.page(at: min(index, doc.pageCount - 1))
-        {
-          pdf.autoScales = false
-          pdf.scaleFactor = scale
-          pdf.layoutDocumentView()
-          pdf.go(
-            to: PDFDestination(
-              page: target,
-              at: destination?.point ?? CGPoint(x: 0, y: target.bounds(for: .cropBox).maxY)))
-          if auto {
-            pdf.autoScales = true
-            pdf.scaleFactor = scale
-          }
+        try reload(path, preserveScroll: message["preserve_scroll"] as? Bool ?? true)
+        send(["type": "reloaded", "path": path])
+      case "blade_state":
+        let state = try BladeState(message)
+        try blade.update(state)
+        pdf.anchors = state.chat.compactMap {
+          if case .turn(let turn) = $0, turn.latest { return turn.anchor }
+          return nil
         }
-        clearChosen()
-        changedPage()
-        status.stringValue = "Saved ✓"
-        emit(["type": "reloaded", "path": path])
-      case "status": status.stringValue = message["text"] as? String ?? "Idle"
-      case "threads", "changes":
-        let isThread = message["type"] as? String == "threads"
-        let stack = isThread ? threadStack : changeStack
-        for view in stack.arrangedSubviews {
-          stack.removeArrangedSubview(view)
-          view.removeFromSuperview()
-        }
-        let rows = message["items"] as? [[String: Any]] ?? []
-        if isThread {
-          pdf.badges = rows
-          pdf.refreshOverlay()
-          if let selectedThread = chosen["thread_id"] as? String,
-            !rows.contains(where: { $0["id"] as? String == selectedThread })
-          {
-            clearChosen()
-          }
-        }
-        if !rows.isEmpty {
-          let actions: [(String, String)] = isThread
-            ? [("Clear Threads", "clear_threads")]
-            : [("Revert All", "revert_all"), ("Revert & Start Over", "start_over"),
-              ("Lock Baseline", "lock_baseline")]
-          let toolbar = NSStackView()
-          toolbar.spacing = 4
-          for (title, kind) in actions {
-            let action = button(title) { emit(["type": kind]) }
-            action.controlSize = .mini
-            action.font = NSFont.systemFont(ofSize: 10)
-            toolbar.addArrangedSubview(action)
-          }
-          stack.addArrangedSubview(toolbar)
-        } else if !isThread {
-          let empty = NSTextField(wrappingLabelWithString: "No active uncommitted changes")
-          empty.font = NSFont.systemFont(ofSize: 12)
-          empty.textColor = .secondaryLabelColor
-          stack.addArrangedSubview(empty)
-        }
-        for (idx, row) in rows.enumerated() {
-          if isThread {
-            let pageNum = row["page"] as? Int
-            let q = (row["question"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let prefix = pageNum.map { "p. \($0) · " } ?? ""
-            let qLabel = NSTextField(wrappingLabelWithString: "\(prefix)\(q.isEmpty ? "Thread" : q)")
-            qLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
-            qLabel.textColor = .secondaryLabelColor
-            qLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 250).isActive = true
-            let dismiss = button("×") {
-              emit(["type": "dismiss_thread", "thread_id": row["id"] ?? ""])
-            }
-            dismiss.controlSize = .small
-            dismiss.toolTip = "Dismiss thread"
-            let header = NSStackView(views: [qLabel, dismiss])
-            header.alignment = .top
-            header.spacing = 6
-            stack.addArrangedSubview(header)
-          }
-          let label = NSTextField(
-            wrappingLabelWithString: row["text"] as? String ?? row["summary"] as? String ?? "")
-          label.font = NSFont.systemFont(ofSize: 12.5)
-          label.widthAnchor.constraint(lessThanOrEqualToConstant: 280).isActive = true
-          stack.addArrangedSubview(label)
-          if isThread {
-            var seenPages = Set<Int>()
-            var uniqueRefs = [(Int, [String: Any])]()
-            for ref in row["references"] as? [[String: Any]] ?? [row] {
-              if let n = ref["page"] as? Int, seenPages.insert(n).inserted {
-                uniqueRefs.append((n, ref))
-              }
-            }
-            uniqueRefs.sort { $0.0 < $1.0 }
-            var chunk = [NSView]()
-            for (n, ref) in uniqueRefs {
-              let pill = button("p. \(n)") { [weak self] in self?.jump(ref) }
-              pill.controlSize = .small
-              chunk.append(pill)
-              if chunk.count == 4 {
-                let rStack = NSStackView(views: chunk)
-                rStack.spacing = 6
-                stack.addArrangedSubview(rStack)
-                chunk.removeAll()
-              }
-            }
-            if !chunk.isEmpty {
-              let rStack = NSStackView(views: chunk)
-              rStack.spacing = 6
-              stack.addArrangedSubview(rStack)
-            }
-            let replyBtn = button("Reply") { [weak self] in
-              self?.pdf.clearSelection()
-              self?.chosen = row
-              self?.chosen["thread_id"] = row["id"]
-              self?.updateSelectionLabel()
-              self?.mode.selectedSegment = 1
-              self?.changedMode()
-              self?.window.makeFirstResponder(self?.prompt)
-            }
-            let applyBtn = button("Apply as Edit →") { [weak self] in
-              guard let self else { return }
-              emit(
-                self.configuredAction(["type": "promote_thread", "thread_id": row["id"] ?? ""]))
-            }
-            let actionsRow = NSStackView(views: [replyBtn, applyBtn])
-            actionsRow.spacing = 8
-            stack.addArrangedSubview(actionsRow)
-          } else {
-            stack.addArrangedSubview(
-              button("× Undo this change") {
-                emit(["type": "undo_entry", "entry_id": row["id"] ?? ""])
-              })
-          }
-          if idx + 1 < rows.count {
-            let sep = NSBox()
-            sep.boxType = .separator
-            sep.widthAnchor.constraint(equalToConstant: 276).isActive = true
-            stack.addArrangedSubview(sep)
-          }
-        }
-        if let docView = stack.superview {
-          docView.scroll(NSPoint(x: 0, y: 0))
-        }
+      case "status": blade.settle(message["text"] as? String ?? "Ready")
       default: throw Failure("Unknown stdin message")
       }
-    } catch { emit(["type": "error", "error": "\(error)"]) }
+    } catch { send(["type": "error", "error": "\(error)"]) }
+  }
+  private func reload(_ path: String, preserveScroll: Bool) throws {
+    let doc = try openPDF(path)
+    let old = pdf.document
+    let page = pdf.currentPage
+    let destination = pdf.currentDestination
+    let index = page.flatMap { old?.index(for: $0) } ?? 0
+    let scale = pdf.scaleFactor
+    let auto = pdf.autoScales
+    // Page positions may have moved, so nothing selected on the old document still applies.
+    blade.clearSelection()
+    pdf.document = doc
+    blade.pageCount = doc.pageCount
+    if preserveScroll, let target = doc.page(at: min(index, doc.pageCount - 1)) {
+      pdf.autoScales = false
+      pdf.scaleFactor = scale
+      pdf.layoutDocumentView()
+      pdf.go(
+        to: PDFDestination(
+          page: target,
+          at: destination?.point ?? CGPoint(x: 0, y: target.bounds(for: .cropBox).maxY)))
+      if auto {
+        pdf.autoScales = true
+        pdf.scaleFactor = scale
+      }
+    }
+    blade.documentReloaded()
   }
   func windowWillClose(_ notification: Notification) {
-    emit(["type": "closed"])
+    send(["type": "closed"])
     NSApp.terminate(nil)
   }
   deinit { NotificationCenter.default.removeObserver(self) }
+}
+
+func fixtureState() -> [String: Any] {
+  func thread(_ id: String, _ turn: Int, _ values: [String: Any], _ locator: [String: Any])
+    -> [String: Any]
+  {
+    [
+      "kind": "thread", "thread_id": id, "turn_index": turn, "status": "open",
+      "anchor": ["locator": locator], "turns": [values], "created_at": "2026-01-01T09:00:00+00:00",
+    ]
+  }
+  func edit(_ id: String, _ extra: [String: Any]) -> [String: Any] {
+    [
+      "tx_id": id, "summary": "Tightened table padding", "anchor_label": "p3",
+      "created_at": "2026-01-01T09:05:00.123456+00:00",
+    ].merging(extra) { $1 }
+  }
+  let region: [String: Any] = ["page": 2, "quote": "Revenue $1,200", "rect_pt": [40, 60, 200, 30]]
+  return [
+    "type": "blade_state",
+    "chat_items": [
+      thread(
+        "t1", 0,
+        [
+          "question": "Why?", "answer": "Growth [p. 3], [pp. 1-2] and [p. 9].",
+          "citations": ["[p. 3]", ["label": "[p. 2]"]], "suggested_edit": NSNull(),
+        ], region),
+      ["kind": "edit_receipt", "can_undo": true].merging(edit("tx1", [:])) { $1 },
+      ["kind": "edit_receipt", "can_undo": false].merging(edit("tx0", [:])) { $1 },
+      thread(
+        "t1", 1,
+        [
+          "question": "And margin?", "answer": "Held.", "citations": [String](),
+          "suggested_edit": "Say margin held.",
+        ], region),
+    ],
+    "active_edit_count": 1,
+    "transactions": [edit("tx0", ["status": "undone"]), edit("tx1", ["status": "active"])],
+    "checkpoints": [
+      [
+        "checkpoint_id": "cp-1", "number": 1, "label": "Approved",
+        "created_at": "2026-01-01T09:06:00+00:00",
+      ]
+    ],
+    "original": ["available": true, "is_current": false],
+    "capabilities": ["can_export": true, "passive": false],
+    "model_controls": ["model": "sonnet", "harness": "auto", "effort": "medium"],
+  ]
+}
+/// Stops at controls, whose own subviews are private to AppKit.
+@MainActor func descendants<T: NSView>(_ view: NSView, _ type: T.Type) -> [T] {
+  view.subviews.flatMap { child in
+    if let match = child as? T { return [match] }
+    return child is NSControl ? [] : descendants(child, type)
+  }
+}
+/// Drives the real surface through its protocol. No window or application is ever created.
+@MainActor func surfaceSelfTest() throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+    "glass-self-test-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let path = directory.appendingPathComponent("Plan.pdf").path
+  let dense = String(repeating: "Revenue grew because pricing held through renewal. ", count: 6)
+  let doc = try fixture([dense, "Section 2\nRevenue $1,200", "Section 3"])
+  let pages = (0..<doc.pageCount).compactMap { doc.page(at: $0) }
+
+  // Replacing a PDF keeps its Glass identity and permissions; a new PDF gains neither.
+  try writePDF(pages, to: path)
+  try require(glassID(path) == nil, "New PDF inherited an identity")
+  let id = Data("0123456789abcdef0123456789abcdef".utf8)
+  try stampGlassID(id, on: path)
+  try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: path)
+  try writePDF(pages, to: path)
+  let mode = try FileManager.default.attributesOfItem(atPath: path)[.posixPermissions] as? Int
+  try require(glassID(path) == id && mode == 0o640, "PDF identity lost on replacement")
+
+  let controller = GlassController(path: path, page: 1, defaults: ["model": "opus"])
+  let blade = controller.blade
+  var events = [[String: Any]]()
+  controller.send = { events.append($0) }
+  let root = try controller.buildContent()
+  root.frame = NSRect(x: 0, y: 0, width: 1280, height: 850)
+  root.layoutSubtreeIfNeeded()
+  func last() -> [String: Any] { events.last ?? [:] }
+  func expect(_ expected: [String: Any], _ name: String) throws {
+    try require(NSDictionary(dictionary: last()).isEqual(to: expected), "\(name): \(last())")
+  }
+  func finish(_ text: String = "Ready") { controller.receive(["type": "status", "text": text]) }
+  func click(_ title: String, in view: NSView, _ index: Int = 0) throws {
+    let found = descendants(view, ActionButton.self).filter { $0.title == title }
+    try require(index < found.count, "Missing button \(title)")
+    found[index].performClick(nil)
+  }
+  func text(_ view: NSView) -> [String] { descendants(view, NSTextField.self).map(\.stringValue) }
+  try require(controller.readyEvent()["protocol"] as? Int == 2, "Ready must declare protocol 2")
+  try require(
+    blade.frame.width == CompanionBlade.width && controller.pdf.frame.maxX <= blade.frame.minX
+      && controller.pdf.frame.height == root.frame.height,
+    "Blade must sit beside a full-height page")
+  let keys = controller.mainMenu().items.flatMap { $0.submenu?.items ?? [] }
+  for (key, modifiers) in [
+    ("k", NSEvent.ModifierFlags.command), ("\\", .command), ("s", [.command, .shift]),
+    ("s", [.command, .option]),
+  ] {
+    try require(
+      keys.contains {
+        $0.keyEquivalent == key && $0.keyEquivalentModifierMask == modifiers
+          && $0.target === controller
+      }, "Missing shortcut \(key)")
+  }
+
+  // blade_state
+  controller.receive(fixtureState())
+  let state = blade.shown
+  guard state.chat.count == 4, case .turn(let first) = state.chat[0],
+    case .receipt(let receipt) = state.chat[1], case .turn(let second) = state.chat[3]
+  else { throw Failure("Chat order lost") }
+  try require(
+    first.citations.map(\.title) == ["pp. 1–2", "p. 2", "p. 3", "p. 9"] && !first.latest
+      && second.latest && second.suggestedEdit == "Say margin held.", "Turn decoding failed")
+  try require(
+    first.anchor.rect?["width"] as? Int == 200 && receipt.page == 3 && receipt.canUndo
+      && state.edits.map(\.id) == ["tx1"] && state.checkpoints.map(\.id) == ["cp-1"]
+      && state.originalAvailable && !state.originalIsCurrent, "State decoding failed")
+  try require(
+    blade.tabs.label(forSegment: 1) == "History (1)" && BladeState().historyTitle == "History",
+    "History count failed")
+  try require(
+    descendants(blade.chatStack, ActionButton.self).first { $0.title == "p. 9" }?.isEnabled
+      == false, "A citation past the last page must not be clickable")
+  for (tab, stack) in [(1, blade.historyStack), (0, blade.chatStack)] {
+    blade.tabs.selectedSegment = tab
+    blade.showTab()
+    root.layoutSubtreeIfNeeded()
+    let frames = stack.arrangedSubviews.map { $0.alignmentRect(forFrame: $0.frame) }
+    try require(
+      frames.allSatisfy {
+        $0.minX == CompanionBlade.inset && $0.width == CompanionBlade.content && $0.height > 0
+      }, "Blade rows must keep both margins: \(frames)")
+  }
+  let short = blade.composer.frame.height
+  blade.composer.stringValue = String(repeating: "Shorten this paragraph. ", count: 5)
+  blade.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+  root.layoutSubtreeIfNeeded()
+  try require(
+    blade.composer.frame.height > short * 2
+      && blade.composer.superview!.frame.height == blade.composer.frame.height + 18,
+    "Composer must grow with its text")
+  blade.composer.stringValue = ""
+  controller.receive(["type": "blade_state"])
+  try require(last()["type"] as? String == "error" && blade.shown.chat.count == 4, "Bad state")
+
+  // One pill holds the model, effort and route.
+  let pill = blade.controls
+  try require(
+    blade.modelPill.title == "Sonnet 5.5 ⌄" && pill.payload["effort"] as? String == "medium",
+    "Model controls not adopted")
+  let menu = pill.menu(target: blade, action: #selector(CompanionBlade.pickControl(_:)))
+  try require(
+    menu.items.map(\.title) == [
+      "Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol", "", "Effort", "Route",
+    ] && menu.items.filter { $0.state == .on }.map(\.title) == ["Sonnet 5.5"]
+      && menu.items[7].submenu?.items.map(\.title) == ["Low", "Med", "High", "XHigh", "Max"]
+      && menu.items[8].submenu?.items.map(\.title) == [
+        "Auto (OAuth)", "Claude", "Antigravity", "Codex", "Direct API",
+      ], "Model menu failed")
+  blade.pickControl(menu.items[8].submenu!.items[3])
+  try require(
+    blade.controls.payload["model"] as? String == "astra", "Route must select its flagship")
+  blade.pickControl(menu.items[2])
+  try require(
+    blade.controls.payload["harness"] as? String == "auto"
+      && blade.modelPill.title == "Neon ⌄", "Model must release an incompatible route")
+  controller.receive(fixtureState())
+  try require(blade.modelPill.title == "Neon ⌄", "State overwrote the chosen model")
+  var strict = ModelControls()
+  try require(
+    (try? strict.configure(["effort": "low", "model": "unknown"])) == nil
+      && strict.effort == "high", "Invalid controls applied")
+  let config: [String: Any] = ["model": "neon", "harness": "auto", "effort": "medium"]
+  func with(_ event: [String: Any]) -> [String: Any] { event.merging(config) { $1 } }
+
+  // Selection follows the pointer; there is no mode to set.
+  let pdf = controller.pdf
+  func spot(_ page: Int, _ x: CGFloat, _ y: CGFloat) throws -> NSPoint {
+    pdf.convert(NSPoint(x: x, y: y), from: try pageAt(pdf.document!, page))
+  }
+  func character(_ page: Int) throws -> NSPoint {
+    let box = try pageAt(pdf.document!, page).characterBounds(at: 0)
+    return try spot(page, box.midX, box.midY)
+  }
+  for (point, option, mode, name) in [
+    (try character(1), false, MarqueePDFView.Drag.text, "text"),
+    (try spot(1, 300, 200), false, .text, "whitespace on a text page"),
+    (try character(1), true, .box, "option over text"),
+    (try character(2), false, .text, "text on a low-text page"),
+    (try spot(2, 300, 200), false, .box, "artwork on a low-text page"),
+  ] { try require(pdf.drag(at: point, option: option) == mode, "Drag over \(name) failed") }
+  func drag(_ from: NSPoint, _ to: NSPoint) throws {
+    for (type, point) in [
+      (NSEvent.EventType.leftMouseDown, from), (.leftMouseDragged, to), (.leftMouseUp, to),
+    ] {
+      guard
+        let event = NSEvent.mouseEvent(
+          with: type, location: pdf.convert(point, to: nil), modifierFlags: .option, timestamp: 0,
+          windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+      else { throw Failure("Cannot create a mouse event") }
+      switch type {
+      case .leftMouseDown: pdf.mouseDown(with: event)
+      case .leftMouseDragged: pdf.mouseDragged(with: event)
+      default: pdf.mouseUp(with: event)
+      }
+    }
+  }
+  try drag(try spot(2, 30, 620), try spot(2, 400, 745))
+  try require(
+    blade.selection?.source == .box && blade.selection?.page == 2
+      && blade.selection?.quote.contains("Revenue") == true && pdf.region != nil, "Box failed")
+  try drag(try spot(2, 30, 620), try spot(2, 31, 621))
+  try require(blade.selection == nil && pdf.region == nil, "A click must clear the box")
+  let page1 = try pageAt(pdf.document!, 1)
+  pdf.setCurrentSelection(page1.selection(for: NSRange(location: 0, length: 7)), animate: false)
+  try require(
+    blade.selection?.label == "p. 1 · “Revenue”" && blade.selection?.source == .text,
+    "Text selection failed")
+  let picked = blade.selection!.payload
+
+  // Chat events
+  blade.composer.stringValue = "  What drives this?  "
+  blade.sendPrompt()
+  try expect(
+    with(picked.merging(["type": "interact", "prompt": "What drives this?"]) { $1 }), "interact")
+  try require(
+    blade.status.stringValue == "Thinking…" && blade.composer.stringValue.isEmpty
+      && text(blade.chatStack).contains("What drives this?"), "Pending question not shown")
+  let count = events.count
+  blade.composer.stringValue = "Second"
+  blade.sendPrompt()
+  try require(events.count == count, "A second question must wait for the first")
+  blade.composer.stringValue = ""
+  finish("Model unavailable")
+  try require(
+    blade.status.stringValue == "Model unavailable"
+      && blade.composer.stringValue == "What drives this?", "A failed question must be returned")
+  controller.askDocument()
+  blade.sendPrompt()
+  try expect(with(["type": "interact", "prompt": "What drives this?"]), "whole-document interact")
+  controller.receive(["type": "reload_pdf", "path": path, "preserve_scroll": true])
+  controller.receive(fixtureState())
+  finish()
+  try require(
+    blade.status.stringValue == "Saved ✓" && !text(blade.chatStack).contains("What drives this?"),
+    "Completed edit status failed")
+  try click("Reply", in: blade.chatStack)
+  try require(blade.selection?.label.hasPrefix("Reply · p. 2 · “Revenue") == true, "Reply label")
+  blade.composer.stringValue = "Go on"
+  blade.sendPrompt()
+  try require(
+    last()["thread_id"] as? String == "t1" && last()["page"] as? Int == 2
+      && last()["type"] as? String == "interact", "Reply lost its conversation")
+  finish()
+  try require(
+    descendants(blade.chatStack, ActionButton.self).filter { $0.title == "Reply" }.count == 1,
+    "Only the latest turn carries conversation actions")
+  try click("Apply Edit →", in: blade.chatStack)
+  try expect(with(["type": "promote_thread", "thread_id": "t1"]), "promote_thread")
+  finish()
+  try click("×", in: blade.chatStack)
+  try expect(["type": "dismiss_thread", "thread_id": "t1"], "dismiss_thread")
+  finish()
+  try click("Undo", in: blade.chatStack)
+  try expect(["type": "undo_entry", "entry_id": "tx1"], "inline undo")
+  let undone = events.count
+  try click("Undo", in: blade.chatStack)
+  try require(events.count == undone, "Undo must not fire twice")
+  finish("Overlapping changes")
+  blade.newChat.performClick(nil)
+  try expect(["type": "new_chat"], "new_chat")
+  try require(blade.selection == nil && !blade.newChat.isEnabled, "New chat kept its selection")
+  finish()
+
+  // History events
+  blade.tabs.selectedSegment = 1
+  blade.showTab()
+  try require(
+    text(blade.historyStack).last == "Original (Before Glass)"
+      && text(blade.historyStack).first?.hasPrefix("Checkpoint 1 · “Approved” · ") == true
+      && text(blade.historyStack).contains("Tightened table padding · p. 3"), "Version tree failed")
+  try click("Undo", in: blade.historyStack)
+  try expect(["type": "undo_entry", "entry_id": "tx1"], "history undo")
+  finish()
+  blade.saveCheckpoint.performClick(nil)
+  try expect(["type": "save_checkpoint"], "save_checkpoint")
+  finish()
+  try click("Revert", in: blade.historyStack, 0)
+  try expect(["type": "revert_to", "target_id": "cp-1"], "revert to checkpoint")
+  finish()
+  try click("Revert", in: blade.historyStack, 1)
+  try expect(["type": "revert_to", "target_id": "original"], "revert to original")
+  finish()
+  var suggested = ""
+  controller.chooseDestination = { name, done in
+    suggested = name
+    done(directory.appendingPathComponent(name))
+  }
+  for (name, source, run) in [
+    ("Plan - Copy.pdf", "current", { blade.exportCopy.performClick(nil) }),
+    ("Plan - Checkpoint 1.pdf", "cp-1", { try click("Export…", in: blade.historyStack) }),
+    ("Plan - Original.pdf", "original", { try click("Export Original…", in: blade.historyStack) }),
+  ] as [(String, String, () throws -> Void)] {
+    try run()
+    try expect(
+      [
+        "type": "export_copy", "source_id": source,
+        "path": directory.appendingPathComponent(name).path,
+      ], "export \(source)")
+    try require(suggested == name, "Suggested export name failed: \(suggested)")
+    finish()
+    try require(blade.status.stringValue == "Exported \(name) ✓", "Export status failed")
+  }
+  var passive = fixtureState()
+  passive["capabilities"] = ["can_export": true, "passive": true]
+  passive["original"] = ["available": true, "is_current": true]
+  controller.receive(passive)
+  try require(
+    !descendants(blade, ActionButton.self).contains {
+      ["Undo", "Revert", "Apply Edit →"].contains($0.title)
+    }, "Passive mode offered an edit")
+  passive["capabilities"] = ["can_export": true, "passive": false]
+  controller.receive(passive)
+  try require(
+    descendants(blade.historyStack, ActionButton.self).first { $0.title == "Current" }?.isEnabled
+      == false, "Current original must not offer a revert")
 }
 let args = Array(CommandLine.arguments.dropFirst())
 func option(_ name: String) -> String? {
@@ -1167,7 +2321,7 @@ func required(_ name: String) throws -> String {
 }
 do {
   if args.first == "--self-test" {
-    try selfTest()
+    try MainActor.assumeIsolated { try selfTest() }
   } else if args.first == "--inspect" {
     let doc = try openPDF(required("--inspect"))
     let pages =
@@ -1232,7 +2386,7 @@ do {
     app.run()
   } else {
     throw Failure(
-      "Usage: pdf-glass --self-test | --inspect PDF [--pages CSV] | --render PDF --page N --out PNG [--scale 2] [--crop x,y,w,h] | --mutate PDF --ops-json JSON --out PDF | --merge-pdfs OUT IN... | --slice-pdf PDF --pages CSV --out PDF | --ui PDF [--page N] [--harness NAME] [--model NAME] [--effort NAME]"
+      "Usage: pdf-glass --self-test [--blade-state JSON] | --inspect PDF [--pages CSV] | --render PDF --page N --out PNG [--scale 2] [--crop x,y,w,h] | --mutate PDF --ops-json JSON --out PDF | --merge-pdfs OUT IN... | --slice-pdf PDF --pages CSV --out PDF | --ui PDF [--page N] [--harness NAME] [--model NAME] [--effort NAME]"
     )
   }
 } catch {
