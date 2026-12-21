@@ -24,6 +24,7 @@ import shutil
 from pathlib import Path
 from urllib.parse import urlparse
 
+
 # The repo copy lives at <repo>/hooks/claude/, so lib/ is two parents up.
 # But the INSTALLED copy (~/.claude/hooks/) is not inside the repo, so that
 # relative path misses — fall back to AGENT_DO_REPO, the ~/.agent-do install
@@ -31,9 +32,11 @@ from urllib.parse import urlparse
 # wherever the hook is installed.
 def _candidate_lib_dirs() -> list[Path]:
     seen: list[Path] = []
+
     def add(p: Path) -> None:
         if p not in seen:
             seen.append(p)
+
     add(Path(__file__).resolve().parent.parent.parent / "lib")
     repo_env = os.environ.get("AGENT_DO_REPO")
     if repo_env:
@@ -76,69 +79,69 @@ except ModuleNotFoundError:
 # Patterns that have agent-do equivalents — grouped by tool
 AGENT_DO_PATTERNS = {
     # === Vercel ===
-    r'\bvercel\b': ('vercel', 'agent-do vercel'),
-    r'\bnpx\s+vercel\b': ('vercel', 'agent-do vercel'),
-    r'\bcurl\b.*\bapi\.vercel\.com\b': ('vercel', 'agent-do vercel'),
-
+    r"\bvercel\b": ("vercel", "agent-do vercel"),
+    r"\bnpx\s+vercel\b": ("vercel", "agent-do vercel"),
+    r"\bcurl\b.*\bapi\.vercel\.com\b": ("vercel", "agent-do vercel"),
     # === Render ===
-    r'\brender\s+(services|deploys|deploy)\b': ('render', 'agent-do render'),
-    r'\bcurl\b.*\bapi\.render\.com\b': ('render', 'agent-do render'),
-
+    r"\brender\s+(services|deploys|deploy)\b": ("render", "agent-do render"),
+    r"\bcurl\b.*\bapi\.render\.com\b": ("render", "agent-do render"),
     # === Supabase ===
-    r'\bsupabase\b': ('supabase', 'agent-do supabase'),
-    r'\bnpx\s+supabase\b': ('supabase', 'agent-do supabase'),
-    r'\bcurl\b.*\bsupabase\.(co|com|io)\b': ('supabase', 'agent-do supabase'),
-
+    r"\bsupabase\b": ("supabase", "agent-do supabase"),
+    r"\bnpx\s+supabase\b": ("supabase", "agent-do supabase"),
+    r"\bcurl\b.*\bsupabase\.(co|com|io)\b": ("supabase", "agent-do supabase"),
     # === Browser automation ===
-    r'\bnpx\s+playwright\b': ('browse', 'agent-do browse'),
-    r'\bplaywright\s+(test|codegen|install|show-report)\b': ('browse', 'agent-do browse'),
-    r'\bpuppeteer\b': ('browse', 'agent-do browse'),
-    r'\bselenium\b': ('browse', 'agent-do browse'),
-
+    r"\bnpx\s+playwright\b": ("browse", "agent-do browse"),
+    r"\bplaywright\s+(test|codegen|install|show-report)\b": (
+        "browse",
+        "agent-do browse",
+    ),
+    r"\bpuppeteer\b": ("browse", "agent-do browse"),
+    r"\bselenium\b": ("browse", "agent-do browse"),
     # === iOS Simulator ===
-    r'\bxcrun\s+simctl\b': ('ios', 'agent-do ios'),
-    r'\bsimctl\b': ('ios', 'agent-do ios'),
-
+    r"\bxcrun\s+simctl\b": ("ios", "agent-do ios"),
+    r"\bsimctl\b": ("ios", "agent-do ios"),
     # === Android Emulator ===
-    r'\badb\s+(shell|install|uninstall|push|pull|logcat|devices)': ('android', 'agent-do android'),
-    r'\bemulator\s': ('android', 'agent-do android'),
-
+    r"\badb\s+(shell|install|uninstall|push|pull|logcat|devices)": (
+        "android",
+        "agent-do android",
+    ),
+    r"\bemulator\s": ("android", "agent-do android"),
     # === Desktop GUI ===
-    r'\bosascript\b': ('macos', 'agent-do macos'),
-    r'\bautomator\b': ('macos', 'agent-do macos'),
-
+    r"\bosascript\b": ("macos", "agent-do macos"),
+    r"\bautomator\b": ("macos", "agent-do macos"),
     # === Google Cloud ===
-    r'\bgcloud\s+(auth|projects|iam|secrets|run|functions|compute)\b': ('gcp', 'agent-do gcp'),
-    r'\bcurl\b.*\bgoogleapis\.com\b': ('gcp', 'agent-do gcp'),
-
+    r"\bgcloud\s+(auth|projects|iam|secrets|run|functions|compute)\b": (
+        "gcp",
+        "agent-do gcp",
+    ),
+    r"\bcurl\b.*\bgoogleapis\.com\b": ("gcp", "agent-do gcp"),
     # === Docker ===
-    r'\bdocker\s+(ps|logs|exec|run|start|stop|compose)\b': ('docker', 'agent-do docker'),
-
+    r"\bdocker\s+(ps|logs|exec|run|start|stop|compose)\b": (
+        "docker",
+        "agent-do docker",
+    ),
     # === Kubernetes ===
-    r'\bkubectl\s': ('k8s', 'agent-do k8s'),
-
+    r"\bkubectl\s": ("k8s", "agent-do k8s"),
     # === SSH ===
-    r'\bssh\s+\S+@': ('ssh', 'agent-do ssh'),
-    r'\bscp\s': ('ssh', 'agent-do ssh'),
-
+    r"\bssh\s+\S+@": ("ssh", "agent-do ssh"),
+    r"\bscp\s": ("ssh", "agent-do ssh"),
     # === Database ===
-    r'\bpsql\s': ('db', 'agent-do db'),
-    r'\bmysql\s': ('db', 'agent-do db'),
-
+    r"\bpsql\s": ("db", "agent-do db"),
+    r"\bmysql\s": ("db", "agent-do db"),
     # === Cloud ===
-    r'\baws\s+(s3|ec2|lambda|iam)\b': ('cloud', 'agent-do cloud'),
-    r'\baz\s+(vm|storage|webapp)\b': ('cloud', 'agent-do cloud'),
-
+    r"\baws\s+(s3|ec2|lambda|iam)\b": ("cloud", "agent-do cloud"),
+    r"\baz\s+(vm|storage|webapp)\b": ("cloud", "agent-do cloud"),
     # === Image ===
-    r'\b(convert|mogrify|identify)\s.*\.(png|jpg|jpeg|gif|webp)': ('image', 'agent-do image'),
-    r'\bffmpeg\b.*\.(png|jpg|jpeg|gif)': ('image', 'agent-do image'),
-
+    r"\b(convert|mogrify|identify)\s.*\.(png|jpg|jpeg|gif|webp)": (
+        "image",
+        "agent-do image",
+    ),
+    r"\bffmpeg\b.*\.(png|jpg|jpeg|gif)": ("image", "agent-do image"),
     # === Video ===
-    r'\bffmpeg\b.*\.(mp4|mkv|avi|mov|webm)': ('video', 'agent-do video'),
-
+    r"\bffmpeg\b.*\.(mp4|mkv|avi|mov|webm)": ("video", "agent-do video"),
     # === Audio ===
-    r'\bffmpeg\b.*\.(mp3|wav|ogg|flac|m4a)': ('audio', 'agent-do audio'),
-    r'\bwhisper\b': ('audio', 'agent-do audio'),
+    r"\bffmpeg\b.*\.(mp3|wav|ogg|flac|m4a)": ("audio", "agent-do audio"),
+    r"\bwhisper\b": ("audio", "agent-do audio"),
 }
 
 DOCS_FETCH_PATTERN = re.compile(
@@ -149,16 +152,16 @@ URL_PATTERN = re.compile(r"https?://[^\s'\"<>]+")
 
 # Skip these entirely — no nudge needed
 SKIP_PATTERNS = [
-    r'(^|/)agent-do\b',
-    r'(^|/)agent-(browse|browser|tui|ios|android|macos|manna|render|vercel|supabase|gcp|zpc)',
-    r'^(ls|cat|head|tail|wc|grep|rg|find|which|pwd|cd|echo|printf)\b',
-    r'^(mkdir|rm|cp|mv|touch|chmod|chown|ln|stat|file|diff)\b',
-    r'^(git|npm|yarn|pnpm|pip|python|node|ruby|cargo|go|make|cmake|just)\b',
-    r'^(brew|apt|yum|dnf|pacman)\b',
-    r'^(jq|yq|sed|awk|sort|uniq|tee|xargs|tr|cut|paste)\b',
-    r'^(curl\s.*localhost|curl\s.*127\.0\.0\.1|curl\s.*\[::1\])',
-    r'--help\s*$',
-    r'--version\s*$',
+    r"(^|/)agent-do\b",
+    r"(^|/)agent-(browse|browser|tui|ios|android|macos|manna|render|vercel|supabase|gcp|zpc)",
+    r"^(ls|cat|head|tail|wc|grep|rg|find|which|pwd|cd|echo|printf)\b",
+    r"^(mkdir|rm|cp|mv|touch|chmod|chown|ln|stat|file|diff)\b",
+    r"^(git|npm|yarn|pnpm|pip|python|node|ruby|cargo|go|make|cmake|just)\b",
+    r"^(brew|apt|yum|dnf|pacman)\b",
+    r"^(jq|yq|sed|awk|sort|uniq|tee|xargs|tr|cut|paste)\b",
+    r"^(curl\s.*localhost|curl\s.*127\.0\.0\.1|curl\s.*\[::1\])",
+    r"--help\s*$",
+    r"--version\s*$",
 ]
 
 
@@ -217,9 +220,9 @@ import time
 AGENT_DO_HOME = Path(os.environ.get("AGENT_DO_HOME", Path.home() / ".agent-do"))
 NUDGE_STATE_DIR = AGENT_DO_HOME / "nudges"
 NUDGE_STATE_TTL_DAYS = 7
-NUDGE_FRIENDLY_AFTER = 1   # after N hard nudges for a tool, degrade to friendly
-NUDGE_SILENT_AFTER = 3     # after N total nudges for a tool, suppress entirely
-GAP_WINDOW_SECONDS = 300   # raw CLI within this many seconds of agent-do = gap
+NUDGE_FRIENDLY_AFTER = 1  # after N hard nudges for a tool, degrade to friendly
+NUDGE_SILENT_AFTER = 3  # after N total nudges for a tool, suppress entirely
+GAP_WINDOW_SECONDS = 300  # raw CLI within this many seconds of agent-do = gap
 
 
 def _resolve_session_id(input_data: dict) -> str:
@@ -238,7 +241,12 @@ def _session_state_path(session_id: str) -> Path:
 
 
 def _empty_state() -> dict:
-    return {"demonstrated": {}, "nudge_counts": {}, "last_agent_do_tool": None, "gap_events": []}
+    return {
+        "demonstrated": {},
+        "nudge_counts": {},
+        "last_agent_do_tool": None,
+        "gap_events": [],
+    }
 
 
 def _load_session_state(session_id: str) -> dict:
@@ -301,13 +309,15 @@ def _verb_safety_note(tool: str, verb: str) -> str | None:
         return None
     attributes = get_tool_contract_attributes(info)
     first = verb.split()[0]
-    flags = sorted({
-        attr
-        for v, attrs in attributes.items()
-        if v == verb or v.split()[0] == first
-        for attr in attrs
-        if attr in ("destructive", "sensitive")
-    })
+    flags = sorted(
+        {
+            attr
+            for v, attrs in attributes.items()
+            if v == verb or v.split()[0] == first
+            for attr in attrs
+            if attr in ("destructive", "sensitive")
+        }
+    )
     if not flags:
         return None
     what = " and ".join(flags)
@@ -330,7 +340,7 @@ def _extract_agent_do_invocation(command: str) -> tuple[str | None, str]:
     tool = match.group(1) or match.group(2)
     if not tool or tool == "do":
         return None, ""
-    rest = command[match.end():].lstrip()
+    rest = command[match.end() :].lstrip()
     verb = rest.split()[0] if rest else ""
     if verb.startswith("-"):
         verb = ""
@@ -366,11 +376,13 @@ def _detect_gap(state: dict, tool: str) -> bool:
         return False
     if int(time.time()) - int(last.get("ts", 0)) > GAP_WINDOW_SECONDS:
         return False
-    state.setdefault("gap_events", []).append({
-        "tool": tool,
-        "ts": int(time.time()),
-        "agent_do_verb": last.get("verb", ""),
-    })
+    state.setdefault("gap_events", []).append(
+        {
+            "tool": tool,
+            "ts": int(time.time()),
+            "agent_do_verb": last.get("verb", ""),
+        }
+    )
     return True
 
 
@@ -381,9 +393,18 @@ def _friendly_one_liner(replacement: str, example: str) -> str:
     )
 
 
-def _gated_emit(state: dict, tool: str, *, hard_text: str, friendly_text: str,
-                replacement: str, example: str, base_event: str, command: str,
-                extra_tools: list[str] | None = None) -> None:
+def _gated_emit(
+    state: dict,
+    tool: str,
+    *,
+    hard_text: str,
+    friendly_text: str,
+    replacement: str,
+    example: str,
+    base_event: str,
+    command: str,
+    extra_tools: list[str] | None = None,
+) -> None:
     """Decide and (maybe) emit. Records telemetry for every path."""
     decision = _nudge_decision(state, tool)
     gap = _detect_gap(state, tool)
@@ -392,7 +413,8 @@ def _gated_emit(state: dict, tool: str, *, hard_text: str, friendly_text: str,
     if record_hook_decision is not None:
         try:
             record_hook_decision(
-                "PreToolUse", "pretool",
+                "PreToolUse",
+                "pretool",
                 "emit" if decision in ("hard", "friendly") else "suppress",
                 tools=extra_tools or [tool],
                 commands=[replacement, example],
@@ -403,7 +425,8 @@ def _gated_emit(state: dict, tool: str, *, hard_text: str, friendly_text: str,
     if record_nudge_event is not None:
         try:
             record_nudge_event(
-                event, "pretool",
+                event,
+                "pretool",
                 tool=tool,
                 tools=extra_tools or [tool],
                 commands=[replacement, example],
@@ -426,9 +449,165 @@ def context_fetch_command_for_raw_docs(command: str) -> str:
 
     url = match.group(0)
     parsed = urlparse(url)
-    if re.search(r"/llms(?:-full)?\.txt$", parsed.path, re.IGNORECASE) and parsed.netloc:
+    if (
+        re.search(r"/llms(?:-full)?\.txt$", parsed.path, re.IGNORECASE)
+        and parsed.netloc
+    ):
         return f"agent-do context fetch-llms {parsed.netloc}"
     return f"agent-do context fetch {url}"
+
+
+SUBAGENT_TOOLS = frozenset({"invoke_subagent", "Agent", "Task"})
+READ_ONLY_SUBAGENT_TYPES = frozenset({"research", "explore", "plan"})
+NON_WORKER_SUBAGENT_TYPES = frozenset({"image-generator"})
+_MANNA_WORK_ORDER_RE = re.compile(
+    r"\bmn-[0-9a-f]{6}\b|\.handoff/|agent-do\s+manna\s+(?:claim|done|submit)\b",
+    re.IGNORECASE,
+)
+
+
+def _find_project_roots(cwd: Path) -> tuple[Path | None, Path | None]:
+    """Return (manna_board_root, coord_agents_json) when cwd belongs to a Manna project."""
+    cur = cwd.resolve()
+    for candidate in (cur, *cur.parents):
+        git_entry = candidate / ".git"
+        if git_entry.is_dir():
+            board_root = candidate if (candidate / ".manna").is_dir() else None
+            for rel in (
+                "agent-do/coord-canonical/agents.json",
+                "agent-do/coord/agents.json",
+            ):
+                agents_file = git_entry / rel
+                if agents_file.is_file():
+                    return board_root, agents_file
+            return board_root, None
+        if git_entry.is_file():
+            try:
+                raw = git_entry.read_text(encoding="utf-8").strip()
+                if raw.startswith("gitdir:"):
+                    gitdir = (candidate / raw.split(":", 1)[1].strip()).resolve()
+                    commondir = (
+                        (
+                            gitdir
+                            / (gitdir / "commondir").read_text(encoding="utf-8").strip()
+                        ).resolve()
+                        if (gitdir / "commondir").is_file()
+                        else gitdir
+                    )
+                    primary = commondir.parent
+                    board_root = (
+                        primary
+                        if (primary / ".manna").is_dir()
+                        else (candidate if (candidate / ".manna").is_dir() else None)
+                    )
+                    for rel in (
+                        "agent-do/coord-canonical/agents.json",
+                        "agent-do/coord/agents.json",
+                    ):
+                        agents_file = commondir / rel
+                        if agents_file.is_file():
+                            return board_root, agents_file
+                    return board_root, None
+            except OSError:
+                pass
+        if (candidate / ".manna").is_dir():
+            return candidate, None
+    return None, None
+
+
+def _session_is_coord_overseer(agents_file: Path | None, session_id: str) -> bool:
+    env_home = os.environ.get("AGENT_DO_COORD_HOME", "").strip()
+    if env_home and (Path(env_home) / "agents.json").is_file():
+        agents_file = Path(env_home) / "agents.json"
+    if agents_file is None or not session_id or session_id == "default":
+        return False
+    try:
+        raw = json.loads(agents_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    records = (
+        raw.get("agents")
+        if isinstance(raw, dict) and isinstance(raw.get("agents"), dict)
+        else raw
+    )
+    if not isinstance(records, dict):
+        return False
+    compact = re.sub(r"[^A-Za-z0-9]", "", session_id).lower()
+    agent_key = f"session-{compact[:12]}" if compact else ""
+    for key, rec in records.items():
+        if not isinstance(rec, dict):
+            continue
+        if (
+            rec.get("role") != "overseer"
+            or rec.get("dead") is True
+            or rec.get("stopped") is True
+        ):
+            continue
+        manna_session = (
+            (rec.get("manna") or {}).get("session")
+            if isinstance(rec.get("manna"), dict)
+            else ""
+        )
+        if (
+            key == agent_key
+            or rec.get("session") == session_id
+            or rec.get("identity_raw") == session_id
+            or (
+                compact
+                and isinstance(manna_session, str)
+                and manna_session.endswith("-" + compact[:16])
+            )
+        ):
+            return True
+    return False
+
+
+def _subagent_denial_reason(input_data: dict) -> str | None:
+    tool_input = input_data.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    subagent_type = (
+        str(
+            tool_input.get("TypeName")
+            or tool_input.get("subagent_type")
+            or tool_input.get("type")
+            or ""
+        )
+        .strip()
+        .lower()
+    )
+    if subagent_type in NON_WORKER_SUBAGENT_TYPES:
+        return None
+
+    cwd_raw = input_data.get("cwd") or os.getcwd()
+    cwd = Path(cwd_raw) if isinstance(cwd_raw, str) and cwd_raw else Path.cwd()
+    board_root, agents_file = _find_project_roots(cwd)
+    if board_root is None:
+        return None
+
+    combined_text = " ".join(
+        str(tool_input.get(field) or "")
+        for field in ("Prompt", "prompt", "description", "Role", "role")
+    )
+    match = _MANNA_WORK_ORDER_RE.search(combined_text)
+    if match:
+        token = match.group(0)
+        item_hint = token if token.lower().startswith("mn-") else "<mn-id>"
+        return (
+            f"Refusing in-process subagent launch for Manna work ({token}): Manna work orders must never run inside same-model subagents. "
+            f"Seal the handoff and dispatch an isolated cross-lab worker via `agent-do manna dispatch {item_hint}`."
+        )
+
+    session_id = _resolve_session_id(input_data)
+    if subagent_type not in READ_ONLY_SUBAGENT_TYPES and _session_is_coord_overseer(
+        agents_file, session_id
+    ):
+        return (
+            "Refusing builder subagent launch from a Coord `overseer` Lead in a Manna repository: "
+            "overseer Leads orchestrate isolated cross-lab workers via `agent-do manna dispatch <mn-id>` "
+            "(read-only `research` / `Explore` subagents remain permitted for codebase discovery when not executing a Manna ticket)."
+        )
+    return None
 
 
 def main():
@@ -437,7 +616,24 @@ def main():
     except json.JSONDecodeError:
         sys.exit(0)
 
-    if input_data.get("tool_name") != "Bash":
+    tool_name = input_data.get("tool_name")
+    if tool_name in SUBAGENT_TOOLS:
+        denial = _subagent_denial_reason(input_data)
+        if denial:
+            print(
+                json.dumps(
+                    {
+                        "hookSpecificOutput": {
+                            "hookEventName": "PreToolUse",
+                            "permissionDecision": "deny",
+                            "permissionDecisionReason": denial,
+                        }
+                    }
+                )
+            )
+        sys.exit(0)
+
+    if tool_name != "Bash":
         sys.exit(0)
 
     command = input_data.get("tool_input", {}).get("command", "").strip()
@@ -462,9 +658,11 @@ def main():
             if record_hook_decision is not None:
                 try:
                     record_hook_decision(
-                        "PreToolUse", "pretool",
+                        "PreToolUse",
+                        "pretool",
                         "emit" if safety_note else "suppress",
-                        reason="agent_do_safety_headsup" if safety_note
+                        reason="agent_do_safety_headsup"
+                        if safety_note
                         else ("skip_pattern_demonstration" if tool else "skip_pattern"),
                     )
                 except Exception:
@@ -484,7 +682,8 @@ def main():
         )
         friendly = _friendly_one_liner("agent-do context", replacement)
         _gated_emit(
-            state, "context",
+            state,
+            "context",
             hard_text=hard_nudge,
             friendly_text=friendly,
             replacement="agent-do context",
@@ -500,12 +699,17 @@ def main():
         registry = load_registry()
         shared_match = find_raw_cli_equivalent(registry, command)
         if shared_match:
-            readiness = get_tool_readiness(shared_match['info']) if get_tool_readiness else {}
-            replacement = shared_match['replacement']
-            example = shared_match.get('example') or replacement
-            reason = shared_match.get('reason') or "agent-do already exposes this workflow with structured output."
-            fix = readiness.get('fix')
-            note = readiness.get('note')
+            readiness = (
+                get_tool_readiness(shared_match["info"]) if get_tool_readiness else {}
+            )
+            replacement = shared_match["replacement"]
+            example = shared_match.get("example") or replacement
+            reason = (
+                shared_match.get("reason")
+                or "agent-do already exposes this workflow with structured output."
+            )
+            fix = readiness.get("fix")
+            note = readiness.get("note")
 
             hard_nudge = (
                 f"HARD NUDGE: `{replacement}` is the native agent-do path for this command family. "
@@ -520,7 +724,8 @@ def main():
 
             friendly = _friendly_one_liner(replacement, example)
             _gated_emit(
-                state, shared_match["tool"],
+                state,
+                shared_match["tool"],
                 hard_text=hard_nudge,
                 friendly_text=friendly,
                 replacement=replacement,
@@ -542,7 +747,8 @@ def main():
                 f"Proceeding with your command is fine, but next time prefer agent-do."
             )
             _gated_emit(
-                state, tool,
+                state,
+                tool,
                 hard_text=reminder,
                 friendly_text=reminder,
                 replacement=hint,
@@ -555,11 +761,14 @@ def main():
 
     if record_hook_decision is not None:
         try:
-            record_hook_decision("PreToolUse", "pretool", "suppress", reason="no_agent_do_match")
+            record_hook_decision(
+                "PreToolUse", "pretool", "suppress", reason="no_agent_do_match"
+            )
         except Exception:
             pass
     _save_session_state(session_id, state)
     sys.exit(0)
+
 
 if __name__ == "__main__":
     main()

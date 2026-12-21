@@ -118,7 +118,11 @@ INTERRUPTS_NONE: dict = {"interrupts": []}
 
 INTERRUPTS_SOME = {
     "interrupts": [
-        {"kind": "contention", "summary": "hooks/claude overlaps builder-a", "new": True},
+        {
+            "kind": "contention",
+            "summary": "hooks/claude overlaps builder-a",
+            "new": True,
+        },
         {"kind": "notice", "summary": "auditor reading your paths", "new": False},
     ]
 }
@@ -134,7 +138,9 @@ def check(label: str, condition: bool, detail: str = "") -> None:
         print(f"  FAIL: {label}{f' — {detail}' if detail else ''}")
 
 
-def build_stub(root: Path, *, direct_coord: bool, interrupts: dict) -> tuple[Path, Path, Path]:
+def build_stub(
+    root: Path, *, direct_coord: bool, interrupts: dict
+) -> tuple[Path, Path, Path]:
     """A fake dispatcher on PATH, optionally with tools/agent-coord beside it."""
     bindir = root / "bin"
     fixtures = root / "fixtures"
@@ -143,7 +149,9 @@ def build_stub(root: Path, *, direct_coord: bool, interrupts: dict) -> tuple[Pat
 
     (fixtures / "bootstrap.json").write_text(json.dumps(BOOTSTRAP), encoding="utf-8")
     (fixtures / "coord-touch.json").write_text(json.dumps(TOUCH), encoding="utf-8")
-    (fixtures / "coord-interrupts.json").write_text(json.dumps(interrupts), encoding="utf-8")
+    (fixtures / "coord-interrupts.json").write_text(
+        json.dumps(interrupts), encoding="utf-8"
+    )
     (fixtures / "manna.json").write_text(json.dumps(MANNA), encoding="utf-8")
 
     dispatcher = bindir / "agent-do"
@@ -152,7 +160,12 @@ def build_stub(root: Path, *, direct_coord: bool, interrupts: dict) -> tuple[Pat
     # The real hook resolves its identity helper beside the dispatcher.
     # Keep that prerequisite real even when service reads use fixtures.
     (bindir / "lib").mkdir(exist_ok=True)
-    (bindir / "lib/hook_identity.py").write_text((REPO / "lib/hook_identity.py").read_text(), encoding="utf-8")
+    (bindir / "lib/hook_identity.py").write_text(
+        (REPO / "lib/hook_identity.py").read_text(), encoding="utf-8"
+    )
+    (bindir / "lib/runtimes.json").write_text(
+        (REPO / "lib/runtimes.json").read_text(), encoding="utf-8"
+    )
 
     if direct_coord:
         tools = bindir / "tools"
@@ -221,26 +234,34 @@ def test_session_identity_exports_are_complete_and_private() -> None:
     print("session identity exports:")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=INTERRUPTS_NONE)
+        bindir, fixtures, log = build_stub(
+            root, direct_coord=True, interrupts=INTERRUPTS_NONE
+        )
         env_file = root / "session.env"
         env_file.write_text("", encoding="utf-8")
         proc = run_hook(root, bindir, fixtures, log, "valid", env_file)
 
         check("identity hook exits 0", proc.returncode == 0, proc.stderr)
         exports = env_file.read_text(encoding="utf-8")
-        assignments = {parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
-                       for line in exports.splitlines() if (parts := shlex.split(line)) and parts[0] == "export"}
+        assignments = {
+            parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
+            for line in exports.splitlines()
+            if (parts := shlex.split(line)) and parts[0] == "export"
+        }
         check(
             "coord identity is pinned",
             assignments.get("AGENT_DO_COORD_SESSION") == "stub-session",
             exports,
         )
         claude_lines = [
-            line for line in exports.splitlines() if line.startswith("export CLAUDE_SESSION_ID=")
+            line
+            for line in exports.splitlines()
+            if line.startswith("export CLAUDE_SESSION_ID=")
         ]
         check(
             "Manna rides the derived identity, pinned exactly once",
-            len(claude_lines) == 1 and assignments.get("CLAUDE_SESSION_ID") == "stub-session",
+            len(claude_lines) == 1
+            and assignments.get("CLAUDE_SESSION_ID") == "stub-session",
             exports,
         )
         check(
@@ -261,8 +282,11 @@ def test_session_identity_exports_are_complete_and_private() -> None:
             {"MANNA_SESSION_ID": "stale-partial-owner"},
         )
         partial_exports = partial_file.read_text(encoding="utf-8")
-        partial_assignments = {parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
-                               for line in partial_exports.splitlines() if (parts := shlex.split(line)) and parts[0] == "export"}
+        partial_assignments = {
+            parts[1].split("=", 1)[0]: parts[1].split("=", 1)[1]
+            for line in partial_exports.splitlines()
+            if (parts := shlex.split(line)) and parts[0] == "export"
+        }
         check(
             "incomplete inherited identity is neutralized for derivation",
             partial_assignments.get("MANNA_SESSION_ID") == ""
@@ -302,7 +326,9 @@ def test_legacy_board_migration_is_discoverable() -> None:
         project = root / "project"
         board = project / ".manna"
         board.mkdir(parents=True)
-        (project / "CLAUDE.md").write_text("Use `agent-do manna` here.\n", encoding="utf-8")
+        (project / "CLAUDE.md").write_text(
+            "Use `agent-do manna` here.\n", encoding="utf-8"
+        )
         (board / "issues.jsonl").write_text(
             '{"id":"mn-a10001","title":"Legacy row","status":"open",'
             '"created_at":"2026-01-01T00:00:00Z",'
@@ -326,11 +352,17 @@ def test_legacy_board_migration_is_discoverable() -> None:
             check=False,
             env=env,
         )
-        check("legacy bootstrap recommendation exits 0", proc.returncode == 0, proc.stderr)
+        check(
+            "legacy bootstrap recommendation exits 0", proc.returncode == 0, proc.stderr
+        )
         try:
             recommendation = json.loads(proc.stdout)
         except Exception as exc:  # noqa: BLE001
-            check("legacy bootstrap recommendation is JSON", False, f"{exc}: {proc.stdout!r}")
+            check(
+                "legacy bootstrap recommendation is JSON",
+                False,
+                f"{exc}: {proc.stdout!r}",
+            )
             return
         check("legacy bootstrap recommendation is JSON", True)
         check(
@@ -351,7 +383,9 @@ def test_legacy_board_migration_is_discoverable() -> None:
 
         transactions = board / "transactions"
         transactions.mkdir()
-        (transactions / "board-init.yaml").write_text("pending: true\n", encoding="utf-8")
+        (transactions / "board-init.yaml").write_text(
+            "pending: true\n", encoding="utf-8"
+        )
         recovery_proc = subprocess.run(
             [
                 "bash",
@@ -437,7 +471,11 @@ def test_strict_board_missing_federation_is_discoverable() -> None:
 
         missing = recommend()
         missing_payload = json.loads(missing.stdout)
-        check("missing federation recommendation exits 0", missing.returncode == 0, missing.stderr)
+        check(
+            "missing federation recommendation exits 0",
+            missing.returncode == 0,
+            missing.stderr,
+        )
         check(
             "strict board missing federation returns to canonical init",
             missing_payload.get("pending_actions") == ["manna_init"]
@@ -453,7 +491,11 @@ def test_strict_board_missing_federation_is_discoverable() -> None:
         )
         enrolled = recommend()
         enrolled_payload = json.loads(enrolled.stdout)
-        check("enrolled federation recommendation exits 0", enrolled.returncode == 0, enrolled.stderr)
+        check(
+            "enrolled federation recommendation exits 0",
+            enrolled.returncode == 0,
+            enrolled.stderr,
+        )
         check(
             "enrolled strict board has no bootstrap work",
             enrolled_payload.get("needs_bootstrap") is False
@@ -486,6 +528,7 @@ def test_cursor_session_identity_is_restart_durable() -> None:
                 "MANNA_SESSION_ID",
                 "MANNA_SESSION_TOKEN",
                 "CLAUDE_SESSION_ID",
+                "CURSOR_SESSION_ID",
             ):
                 env.pop(variable, None)
             env.update(identity_env or {})
@@ -507,7 +550,11 @@ def test_cursor_session_identity_is_restart_durable() -> None:
                 payload = json.loads(proc.stdout)
                 exports = payload["env"]
             except Exception as exc:  # noqa: BLE001
-                check("Cursor identity hook emits environment", False, f"{exc}: {proc.stdout!r}")
+                check(
+                    "Cursor identity hook emits environment",
+                    False,
+                    f"{exc}: {proc.stdout!r}",
+                )
                 return {}
             check("Cursor identity hook emits environment", True)
             return exports
@@ -520,7 +567,7 @@ def test_cursor_session_identity_is_restart_durable() -> None:
         )
         check(
             "Cursor Manna identity uses the conversation id for derivation",
-            exports.get("CLAUDE_SESSION_ID") == "cursor-conversation-123",
+            exports.get("CURSOR_SESSION_ID") == "cursor-conversation-123",
             repr(exports),
         )
         check(
@@ -538,7 +585,7 @@ def test_cursor_session_identity_is_restart_durable() -> None:
         check(
             "Cursor neutralizes an id-only stale pin",
             stale_id.get("MANNA_SESSION_ID") == ""
-            and stale_id.get("CLAUDE_SESSION_ID") == "cursor-conversation-123"
+            and stale_id.get("CURSOR_SESSION_ID") == "cursor-conversation-123"
             and "MANNA_SESSION_TOKEN" not in stale_id,
             repr(stale_id),
         )
@@ -547,7 +594,7 @@ def test_cursor_session_identity_is_restart_durable() -> None:
         check(
             "Cursor neutralizes a token-only stale pin",
             stale_token.get("MANNA_SESSION_TOKEN") == ""
-            and stale_token.get("CLAUDE_SESSION_ID") == "cursor-conversation-123"
+            and stale_token.get("CURSOR_SESSION_ID") == "cursor-conversation-123"
             and "MANNA_SESSION_ID" not in stale_token,
             repr(stale_token),
         )
@@ -562,6 +609,7 @@ def test_cursor_session_identity_is_restart_durable() -> None:
             "Cursor preserves a complete explicit identity pair",
             complete.get("MANNA_SESSION_ID") == "pinned-lane"
             and complete.get("MANNA_SESSION_TOKEN") == "c" * 64
+            and complete.get("CURSOR_SESSION_ID") == "cursor-conversation-123"
             and "CLAUDE_SESSION_ID" not in complete,
             repr(complete),
         )
@@ -576,7 +624,9 @@ def test_wellformed_reads_render_identically() -> None:
     print("well-formed reads:")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=INTERRUPTS_NONE)
+        bindir, fixtures, log = build_stub(
+            root, direct_coord=True, interrupts=INTERRUPTS_NONE
+        )
         proc = run_hook(root, bindir, fixtures, log, "valid")
 
         check("hook exits 0", proc.returncode == 0, proc.stderr)
@@ -600,16 +650,32 @@ def test_wellformed_reads_render_identically() -> None:
             "- peer-audit (auditor, read-only, phase:watching, 4m ago) goal: reading hooks\n"
             "- (6 dead/stopped/stale sessions on the board, not shown)"
         )
-        check("coord focus reminder rendered", "## Coord Focus Reminder" in context, context)
+        check(
+            "coord focus reminder rendered",
+            "## Coord Focus Reminder" in context,
+            context,
+        )
         check(
             "peers render writers first, with details and the hidden tail",
             expected_peers in context,
             context,
         )
-        check("no interrupts section when there are none", "## Coord Interrupts" not in context, context)
-        check("manna board context rendered", "- mn-000001: stub issue" in context, context)
+        check(
+            "no interrupts section when there are none",
+            "## Coord Interrupts" not in context,
+            context,
+        )
+        check(
+            "manna board context rendered",
+            "- mn-000001: stub issue" in context,
+            context,
+        )
 
-        coord_calls = [line for line in log.read_text(encoding="utf-8").splitlines() if "coord" in line]
+        coord_calls = [
+            line
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if "coord" in line
+        ]
         check(
             "both coord reads go straight at the tool",
             len([line for line in coord_calls if "(agent-coord)" in line]) == 2,
@@ -617,7 +683,8 @@ def test_wellformed_reads_render_identically() -> None:
         )
         check(
             "the two coord reads overlap rather than run in turn",
-            len(coord_calls) >= 2 and all(line.startswith("start ") for line in coord_calls[:2]),
+            len(coord_calls) >= 2
+            and all(line.startswith("start ") for line in coord_calls[:2]),
             "\n".join(coord_calls),
         )
 
@@ -626,7 +693,9 @@ def test_interrupts_take_precedence() -> None:
     print("interrupts:")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        bindir, fixtures, log = build_stub(root, direct_coord=False, interrupts=INTERRUPTS_SOME)
+        bindir, fixtures, log = build_stub(
+            root, direct_coord=False, interrupts=INTERRUPTS_SOME
+        )
         proc = run_hook(root, bindir, fixtures, log, "valid")
 
         check("hook exits 0", proc.returncode == 0, proc.stderr)
@@ -644,7 +713,11 @@ def test_interrupts_take_precedence() -> None:
             context,
         )
 
-        coord_calls = [line for line in log.read_text(encoding="utf-8").splitlines() if "coord" in line]
+        coord_calls = [
+            line
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if "coord" in line
+        ]
         check(
             "no tools/ beside the dispatcher falls back to the dispatched form",
             len([line for line in coord_calls if "(agent-do)" in line]) == 2,
@@ -657,7 +730,9 @@ def test_unreadable_answers_degrade_quietly() -> None:
         print(f"{label}:")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=INTERRUPTS_NONE)
+            bindir, fixtures, log = build_stub(
+                root, direct_coord=True, interrupts=INTERRUPTS_NONE
+            )
             proc = run_hook(root, bindir, fixtures, log, mode)
 
             check(f"{label}: hook exits 0", proc.returncode == 0, proc.stderr)
@@ -666,11 +741,19 @@ def test_unreadable_answers_degrade_quietly() -> None:
             try:
                 context = context_of(proc)
             except Exception as exc:  # noqa: BLE001
-                check(f"{label}: stdout is a valid hook envelope", False, f"{exc}: {proc.stdout!r}")
+                check(
+                    f"{label}: stdout is a valid hook envelope",
+                    False,
+                    f"{exc}: {proc.stdout!r}",
+                )
                 continue
             check(f"{label}: stdout is a valid hook envelope", True)
 
-            check(f"{label}: tooling reminder survives", "TOOLING REMINDER" in context, context)
+            check(
+                f"{label}: tooling reminder survives",
+                "TOOLING REMINDER" in context,
+                context,
+            )
             for section in (
                 "Bootstrap Opportunity",
                 "Coord Interrupts",
@@ -690,24 +773,70 @@ def test_watch_guidance_survives_hook_branches() -> None:
         for interrupts in (INTERRUPTS_NONE, INTERRUPTS_SOME):
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                bindir, fixtures, log = build_stub(root, direct_coord=True, interrupts=interrupts)
-                (fixtures / "coord-touch.json").write_text(json.dumps({**TOUCH, "watch_guidance": guidance}))
+                bindir, fixtures, log = build_stub(
+                    root, direct_coord=True, interrupts=interrupts
+                )
+                (fixtures / "coord-touch.json").write_text(
+                    json.dumps({**TOUCH, "watch_guidance": guidance})
+                )
                 proc = run_hook(root, bindir, fixtures, log, "valid")
-                check("Claude keeps " + mode + " with or without interrupts", guidance.strip() in context_of(proc), proc.stderr)
+                check(
+                    "Claude keeps " + mode + " with or without interrupts",
+                    guidance.strip() in context_of(proc),
+                    proc.stderr,
+                )
         codex = runpy.run_path(str(REPO / "hooks/codex/agent-do-session-start.py"))
-        for touch, interrupts in ((TOUCH, INTERRUPTS_NONE), (TOUCH, INTERRUPTS_SOME), ({}, INTERRUPTS_NONE)):
-            with patch.dict(codex["coord"].__globals__, coord_reads=lambda *a: ({**touch, "watch_guidance": guidance}, interrupts)):
-                check("Codex keeps " + mode + " in every render branch", guidance.strip() in codex["coord"]("agent-do", "/project"))
-    cursor = CURSOR_HOOK.read_text()
+        for touch, interrupts in (
+            (TOUCH, INTERRUPTS_NONE),
+            (TOUCH, INTERRUPTS_SOME),
+            ({}, INTERRUPTS_NONE),
+        ):
+            with patch.dict(
+                codex["coord"].__globals__,
+                coord_reads=lambda *a: (
+                    {**touch, "watch_guidance": guidance},
+                    interrupts,
+                ),
+            ):
+                check(
+                    "Codex keeps " + mode + " in every render branch",
+                    guidance.strip() in codex["coord"]("agent-do", "/project"),
+                )
+    cursor = (
+        CURSOR_HOOK.read_text()
+        + "\n"
+        + (REPO / "hooks/cursor/cursor_compat.py").read_text()
+    )
     runner = (REPO / "lib/hook_runner.py").read_text()
-    antigravity = (REPO / "hooks/antigravity/agent_do_antigravity_lifecycle.py").read_text()
+    antigravity = (
+        REPO / "hooks/antigravity/agent_do_antigravity_lifecycle.py"
+    ).read_text()
     opencode = (REPO / "hooks/opencode/agent-do-opencode-hook.py").read_text()
-    check("Cursor delegates to the shared SessionStart", 'run_canonical_hook(repo, "hooks/claude/agent-do-session-start.sh", payload)' in cursor)
-    check("the shared runner names the shared SessionStart", 'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in runner)
-    check("Antigravity delegates to the shared SessionStart", "    SESSION_START_HOOK,\n" in antigravity)
-    check("OpenCode delegates to the shared SessionStart", '"SessionStart": (hook_runner.SESSION_START_HOOK,)' in opencode)
-    check("host-pushed grammar names questions and returns", "coord work ask" in guidance and "manna submit" in guidance)
-    check("host-pushed requires idle with zero background tasks", "idle with zero background tasks" in guidance)
+    check(
+        "Cursor delegates to the shared SessionStart",
+        '("session-start.sh", 12)' in cursor
+        and '"hooks/claude/agent-do-" + name' in cursor,
+    )
+    check(
+        "the shared runner names the shared SessionStart",
+        'SESSION_START_HOOK = ("agent-do-session-start.sh", 10)' in runner,
+    )
+    check(
+        "Antigravity delegates to the shared SessionStart",
+        "    SESSION_START_HOOK,\n" in antigravity,
+    )
+    check(
+        "OpenCode delegates to the shared SessionStart",
+        '"SessionStart": (hook_runner.SESSION_START_HOOK,)' in opencode,
+    )
+    check(
+        "host-pushed grammar names questions and returns",
+        "coord work ask" in guidance and "manna submit" in guidance,
+    )
+    check(
+        "host-pushed requires idle with zero background tasks",
+        "idle with zero background tasks" in guidance,
+    )
 
 
 def main() -> int:

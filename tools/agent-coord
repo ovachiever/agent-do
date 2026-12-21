@@ -2945,7 +2945,7 @@ class CoordStore:
             return dict(previous, identity_health=unavailable_identity_health("Manna did not resolve this invocation"))
         return None
 
-    def register_self(self, *, bind: bool = False, watch: bool = False) -> dict[str, Any]:
+    def register_self(self, *, bind: bool = False, watch: bool = False, revive_stopped: bool = False) -> dict[str, Any]:
         # The manna read happens outside the lock (manna takes its own board
         # lock and the hooks bound every coord call). First contact binds;
         # `touch` and `whoami` refresh.
@@ -3001,11 +3001,19 @@ class CoordStore:
                 # next call with intact ancestry writes the verified anchor
                 # (mn-dd9be1).
                 anchor_fields = {key: current.get(key) for key in anchor_fields}
-            departed = current.get("stopped") or current.get("dead") or process_liveness(current) is False
+            dead_or_gone = bool(current.get("dead")) or process_liveness(current) is False
+            departed = bool(current.get("stopped")) or dead_or_gone
             same_anchor = all(current.get(key) == anchor_fields.get(key) for key in ("pid", "pid_start"))
-            if departed and (same_anchor or not self.anchor.get("anchor_verified")):
+            can_revive_stopped = (
+                revive_stopped
+                and bool(current.get("stopped"))
+                and not dead_or_gone
+                and bool(self.anchor.get("anchor_verified"))
+            )
+            if departed and not can_revive_stopped and (same_anchor or not self.anchor.get("anchor_verified")):
                 # Polling with a departed lead's environment is observation,
-                # not a resume. Only a verified new execution can revive it.
+                # not a resume. Only a verified new execution, or a live user
+                # turn / explicit touch from the still-running runtime, revives it.
                 return current
             current.update(
                 {
@@ -3162,7 +3170,9 @@ class CoordStore:
         Telemetry, not coordination: no event-journal entry — pulse fires per
         tool call and would drown the journal that peers actually read.
         """
-        self.register_self()
+        self.register_self(
+            revive_stopped=payload.get("hook_event_name") in {"UserPromptSubmit", "PreInvocation"}
+        )
         with self.locked():
             pulse = self._load_pulse()
             updated = reduce_pulse(pulse.get(self.agent_id), payload)
@@ -6906,7 +6916,7 @@ class CoordStore:
         }
 
     def touch(self) -> dict[str, Any]:
-        agent = self.register_self(bind=True)
+        agent = self.register_self(bind=True, revive_stopped=True)
         delivered = self._deliver_pending_item_drops()
         current_focus = self.focus_for()
         peers = self.peers(include_stale=True)

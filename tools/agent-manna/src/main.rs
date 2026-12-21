@@ -1850,6 +1850,78 @@ fn track_unpaired_claim_refusal(id: &str) -> String {
     )
 }
 
+/// The refusal `claim` prints when an active Coord `overseer` Lead tries to claim a worker item.
+fn overseer_claim_refusal(id: &str, session_id: &str) -> String {
+    format!(
+        "session {} holds Coord role 'overseer' (read-only Lead) on this board. Overseer Leads supervise and never claim worker items themselves; dispatch an isolated cross-lab worker with `agent-do manna dispatch {}` (or switch role with `agent-do coord role set builder` only if the operator explicitly asked this session to build directly)",
+        session_id, id
+    )
+}
+
+fn coord_agents_file(root: &Path) -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("AGENT_DO_COORD_HOME") {
+        let candidate = PathBuf::from(home).join("agents.json");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let git = root.join(".git");
+    if git.is_dir() {
+        for rel in ["agent-do/coord-canonical/agents.json", "agent-do/coord/agents.json"] {
+            let candidate = git.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    } else if git.is_file() {
+        if let Ok(out) = std::process::Command::new("git")
+            .args(["rev-parse", "--git-common-dir"])
+            .current_dir(root)
+            .output()
+        {
+            if out.status.success() {
+                let common = root.join(String::from_utf8_lossy(&out.stdout).trim());
+                for rel in ["agent-do/coord-canonical/agents.json", "agent-do/coord/agents.json"] {
+                    let candidate = common.join(rel);
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn caller_holds_coord_overseer_role(root: &Path, session: &SessionIdentity) -> bool {
+    let Some(path) = coord_agents_file(root) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    let Some(map) = parsed
+        .get("agents")
+        .unwrap_or(&parsed)
+        .as_object()
+    else {
+        return false;
+    };
+    map.values().any(|record| {
+        record.get("role").and_then(|v| v.as_str()) == Some("overseer")
+            && record.get("dead").and_then(|v| v.as_bool()) != Some(true)
+            && record.get("stopped").and_then(|v| v.as_bool()) != Some(true)
+            && record
+                .get("manna")
+                .and_then(|m| m.get("session"))
+                .and_then(|s| s.as_str())
+                == Some(session.id())
+    })
+}
+
 fn cmd_claim(id: String) -> ! {
     let store = MannaStore::new(&board_root());
 
@@ -1887,6 +1959,20 @@ fn cmd_claim(id: String) -> ! {
     }
 
     let session = require_session_identity();
+
+    if issue.issue_type == IssueType::Item
+        && issue.dispatch.as_ref().and_then(|d| d.actor)
+            != Some(manna_core::staffing::DispatchActor::Operator)
+        && caller_holds_coord_overseer_role(&board_root(), &session)
+    {
+        output_error(
+            &format!(
+                "Refusing claim: {}.",
+                overseer_claim_refusal(&issue.id, session.id())
+            ),
+            EXIT_NEEDS_AUTHORIZATION,
+        );
+    }
 
     let claimed = match store.claim_issue_checked(&id, &session, |current, current_board| {
         if current.issue_type == IssueType::Dream {

@@ -9,8 +9,6 @@ Permission replies preserve the native policy and never auto-approve commands.
 from __future__ import annotations
 
 import hashlib
-import json
-import os
 import sys
 from pathlib import Path
 
@@ -57,7 +55,9 @@ def hook_budget_seconds(event: str) -> int:
         "PreInvocation": (*PROMPT_HOOKS, ("coord wake context", WAKE_BUDGET_SECONDS)),
         "PreToolUse": COMMAND_HOOKS,
         # An edit and a command run different scripts; the handler waits for the longer of the two.
-        "PostToolUse": max(EDIT_HOOKS, SHELL_POST_HOOKS, key=lambda hooks: sum(s for _n, s in hooks)),
+        "PostToolUse": max(
+            EDIT_HOOKS, SHELL_POST_HOOKS, key=lambda hooks: sum(s for _n, s in hooks)
+        ),
         "Stop": STOP_HOOKS,
     }
     return sum(seconds for _name, seconds in table.get(event, ()))
@@ -98,7 +98,9 @@ def is_new_prompt(
     digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
     try:
         previous = stamp.read_text(encoding="utf-8").strip() if stamp.is_file() else ""
-        if previous.startswith("continue:") and (previous[9:] == digest or "Hygiene gate (agent-do hygiene)" in prompt):
+        if previous.startswith("continue:") and (
+            previous[9:] == digest or "Hygiene gate (agent-do hygiene)" in prompt
+        ):
             stamp.write_text(digest, encoding="utf-8")
             return False
         if previous == digest and invocation != 0:
@@ -203,6 +205,30 @@ def run(
             ]
             reason = "\n\n".join(c for c in contexts if c)
             return {"decision": "allow", "reason": reason} if reason else None
+        if tool_name == "invoke_subagent":
+            claude = dict(
+                base,
+                hook_event_name="PreToolUse",
+                tool_name="invoke_subagent",
+                tool_input=arguments,
+            )
+            answer = run_script(
+                root, "agent-do-pretooluse-check.py", 5, claude, cwd, env
+            )
+            specific = (
+                answer.get("hookSpecificOutput")
+                if isinstance(answer.get("hookSpecificOutput"), dict)
+                else {}
+            )
+            if specific.get("permissionDecision") == "deny":
+                refusal = specific.get("permissionDecisionReason")
+                return {
+                    "decision": "deny",
+                    "reason": refusal
+                    if isinstance(refusal, str) and refusal.strip()
+                    else (context_of(answer) or "Blocked by an agent-do hook"),
+                }
+            return None
         if tool_name != COMMAND_TOOL:
             return None
         command = (
@@ -295,11 +321,12 @@ def run(
         # coord drop. One that ran out of steps, failed or was canceled is never
         # pushed further. Hygiene owns its two-block progress limit even on a
         # continuation; the other hooks retain their single-continuation guard.
-        if (
-            reason in OWN_STOP_REASONS
-            and not failed
-        ):
-            claude = dict(base, hook_event_name="Stop", stop_hook_active=bool(payload.get("continuationActive")))
+        if reason in OWN_STOP_REASONS and not failed:
+            claude = dict(
+                base,
+                hook_event_name="Stop",
+                stop_hook_active=bool(payload.get("continuationActive")),
+            )
             receipts = []
             for (name, seconds), why_continue in zip(STOP_HOOKS, STOP_HOOK_PURPOSES):
                 if payload.get("continuationActive") and why_continue != "hygiene-gate":
@@ -312,7 +339,9 @@ def run(
                     if why_continue == "hygiene-gate":
                         stamp = turn_stamp(home, conversation)
                         try:
-                            previous = stamp.read_text(encoding="utf-8").removeprefix("continue:")
+                            previous = stamp.read_text(encoding="utf-8").removeprefix(
+                                "continue:"
+                            )
                             stamp.write_text("continue:" + previous, encoding="utf-8")
                         except OSError:
                             pass

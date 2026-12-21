@@ -240,7 +240,7 @@ CLAUDE_SETTINGS_SPECS=(
     "Stop||agent-do-design-stop-gate.py|5"
     "Stop||agent-do-prose-stop-gate.py|30"
     "Stop||agent-do-hygiene-stop-gate.py|30"
-    "PreToolUse|Bash|agent-do-pretooluse-check.py|5"
+    "PreToolUse|Bash|Agent|Task|agent-do-pretooluse-check.py|5"
     "UserPromptSubmit||agent-do-zpc-trigger.py|10"
     "PreToolUse|Bash|agent-do-zpc-trigger.py|5"
     "PreToolUse|Read|Edit|Write|MultiEdit|agent-do-zpc-trigger.py|5"
