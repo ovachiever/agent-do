@@ -11,6 +11,9 @@ import sys
 import subprocess
 import tempfile
 import threading
+import struct
+import zlib
+from base64 import b64decode
 from types import SimpleNamespace
 import unittest
 import zipfile
@@ -22,6 +25,8 @@ import glass_core as core
 import glass_harness as harness
 import glass_session as sessions
 import glass_pdf as pdf
+import glass_sprites as sprites
+import build_boss_sprites as sprite_build
 
 
 class SessionTests(unittest.TestCase):
@@ -121,6 +126,50 @@ class SessionTests(unittest.TestCase):
             plan.assert_not_called()
         self.assertEqual(self.path.read_bytes(), b"pdf fixture")
         self.assertFalse(self.session.journal.list_transactions())
+
+    def test_progress_phases_are_empty_and_streamed_status_survives(self):
+        real_thought = "Checking the selected sentence against the source."
+        answer = {
+            "thought": real_thought,
+            "action": "answer",
+            "summary": "",
+            "edits": [],
+            "answer": "The text is selectable.",
+            "citations": [],
+            "suggested_edit": None,
+        }
+
+        def streamed(*args, **kwargs):
+            kwargs["on_progress"]({"phase": "thinking", "thought": real_thought})
+            kwargs["on_progress"]({"phase": "tool", "thought": "Reading source.md"})
+            return answer
+
+        for passive, method in ((False, "plan_or_answer"), (True, "ask_socratic")):
+            events = []
+            with patch.object(self.session.router, method, side_effect=streamed):
+                self.session.interact(
+                    "What does this mean?",
+                    "p20",
+                    passive=passive,
+                    on_progress=events.append,
+                )
+            self.assertEqual(
+                [event["thought"] for event in events],
+                ["", "", real_thought, "Reading source.md", ""],
+            )
+
+        events = []
+        ticker = sessions._TurnProgress(
+            events.append, self.session, "fit", {"quote": "x"}
+        )
+        with ticker as update:
+            update({"phase": "thinking", "thought": real_thought})
+            update({"phase": "verify", "thought": ""})
+            update({"phase": "publish", "thought": ""})
+        self.assertEqual(events[0]["thought"], "")
+        self.assertEqual(events[1]["thought"], real_thought)
+        self.assertTrue(all(event["thought"] == "" for event in events[2:]))
+        self.assertFalse(ticker.thread.is_alive())
 
     def test_source_windows_are_compact_for_answers_and_keep_full_conflict_guard(self):
         lines = [f"<p>Paragraph {n}</p>\n" for n in range(1000)]
@@ -370,6 +419,7 @@ class SessionTests(unittest.TestCase):
                 "text": "Updated text",
             }
         ]
+        progress = []
         with (
             patch.object(
                 self.session,
@@ -383,7 +433,11 @@ class SessionTests(unittest.TestCase):
             ) as apply,
         ):
             with self.assertRaisesRegex(pdf.PdfError, "stop at mutation"):
-                self.session.apply("Rewrite sentence", anchor=anchor)
+                self.session.apply(
+                    "Rewrite sentence", anchor=anchor, on_progress=progress.append
+                )
+        self.assertEqual([e["phase"] for e in progress], ["locate", "think", "verify"])
+        self.assertTrue(all(e["thought"] == "" for e in progress))
         self.index_mock.assert_called_once()
         apply.assert_called_once()
         self.assertEqual(apply.call_args.args, (self.path.resolve(), edits))
@@ -792,6 +846,455 @@ caller "$@"
                     cwd=root,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+
+def rgba_png(width, height, pixels):
+    """Tiny independent test encoder. Fixtures are never production sprite assets."""
+
+    def chunk(kind, data):
+        return (
+            struct.pack(">I", len(data))
+            + kind
+            + data
+            + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    rows = b"".join(
+        b"\0" + bytes(pixels[y * width * 4 : (y + 1) * width * 4])
+        for y in range(height)
+    )
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(rows))
+        + chunk(b"IEND", b"")
+    )
+
+
+def read_rgba_png(path):
+    """Decode and CRC-check noninterlaced 8-bit RGBA PNGs using the stdlib."""
+    data = path.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    position, payload = 8, bytearray()
+    ended = False
+    while position < len(data):
+        length = struct.unpack_from(">I", data, position)[0]
+        kind = data[position + 4 : position + 8]
+        body = data[position + 8 : position + 8 + length]
+        crc = struct.unpack_from(">I", data, position + 8 + length)[0]
+        assert zlib.crc32(kind + body) == crc, (path, kind)
+        if kind == b"IHDR":
+            width, height, depth, color, compression, filtering, interlace = (
+                struct.unpack(">IIBBBBB", body)
+            )
+            assert (depth, color, compression, filtering, interlace) == (8, 6, 0, 0, 0)
+        elif kind == b"IDAT":
+            payload.extend(body)
+        elif kind == b"IEND":
+            ended = True
+        position += length + 12
+    assert ended and position == len(data)
+    raw = zlib.decompress(payload)
+    stride = width * 4
+    assert len(raw) == (stride + 1) * height
+    pixels, previous = bytearray(), bytearray(stride)
+    for y in range(height):
+        offset = y * (stride + 1)
+        filter_type, row = raw[offset], bytearray(raw[offset + 1 : offset + 1 + stride])
+        assert 0 <= filter_type <= 4
+        for x in range(stride):
+            left = row[x - 4] if x >= 4 else 0
+            above = previous[x]
+            upper_left = previous[x - 4] if x >= 4 else 0
+            prediction = left + above - upper_left
+            distances = [abs(prediction - v) for v in (left, above, upper_left)]
+            paeth = (left, above, upper_left)[distances.index(min(distances))]
+            row[x] = (
+                row[x] + (0, left, above, (left + above) // 2, paeth)[filter_type]
+            ) % 256
+        pixels.extend(row)
+        previous = row
+    return width, height, pixels
+
+
+class SpriteAssetTests(unittest.TestCase):
+    def test_all_assets_have_valid_dimensions_alpha_density_and_no_chroma(self):
+        manifest = sprites.load_sprite_manifest()
+        keys = {"arena-bg", *sprite_build.SUBJECTS}
+        self.assertEqual(set(manifest["assets"]), keys)
+        self.assertEqual(manifest["bosses"], sprite_build.BOSSES)
+        for key in keys:
+            with self.subTest(asset=key):
+                asset = manifest["assets"][key]
+                path = sprites.SPRITES_DIR / asset["filename"]
+                width, height, pixels = read_rgba_png(path)
+                self.assertEqual(
+                    (width, height), (560, 112) if key == "arena-bg" else (256, 64)
+                )
+                self.assertEqual((asset["width"], asset["height"]), (width, height))
+                self.assertEqual(
+                    asset["sha256"], hashlib.sha256(path.read_bytes()).hexdigest()
+                )
+                if key == "arena-bg":
+                    self.assertTrue(all(a == 255 for a in pixels[3::4]))
+                    continue
+                self.assertEqual(
+                    (asset["frame_width"], asset["frame_height"], asset["frame_count"]),
+                    (64, 64, 4),
+                )
+                self.assertEqual(set(pixels[3::4]), {0, 255})
+                for i in range(0, len(pixels), 4):
+                    r, g, b, a = pixels[i : i + 4]
+                    self.assertFalse(r > 210 and b > 210 and g < 60 and a > 0)
+                    if a == 0:
+                        self.assertEqual((r, g, b), (0, 0, 0))
+                for frame in range(4):
+                    alpha = [
+                        pixels[(y * width + frame * 64 + x) * 4 + 3]
+                        for y in range(64)
+                        for x in range(64)
+                    ]
+                    density = sum(a == 255 for a in alpha) / 4096
+                    self.assertGreaterEqual(density, 0.04)
+                    self.assertLessEqual(density, 0.85)
+                    self.assertEqual([alpha[i] for i in (0, 63, 4032, 4095)], [0] * 4)
+                    points = [
+                        (x, y)
+                        for y in range(64)
+                        for x in range(64)
+                        if alpha[y * 64 + x]
+                    ]
+                    xs, ys = [x for x, y in points], [y for x, y in points]
+                    self.assertLessEqual(abs((min(xs) + max(xs)) / 2 - 32), 0.5)
+                    if key == "prism-slash":
+                        self.assertLessEqual(abs((min(ys) + max(ys)) / 2 - 32), 0.5)
+                    else:
+                        self.assertEqual(max(ys), 61)
+
+    def test_shared_helpers_and_path_boundaries(self):
+        urls = sprites.sprite_data_urls()
+        self.assertEqual(set(urls), {"arena-bg", *sprite_build.SUBJECTS})
+        for key, url in urls.items():
+            self.assertTrue(url.startswith("data:image/png;base64,"))
+            self.assertEqual(
+                b64decode(url.split(",", 1)[1]),
+                (sprites.SPRITES_DIR / f"{key}.png").read_bytes(),
+            )
+        urls.clear()
+        self.assertEqual(len(sprites.sprite_data_urls()), 8)
+        for name, key in sprite_build.BOSSES.items():
+            self.assertEqual(sprites.boss_key_for_name(name), key)
+        self.assertEqual(sprites.boss_key_for_name("UNKNOWN"), "boss-golem")
+        self.assertEqual(sprites.boss_key_for_name("HYDRA"), "boss-hydra")
+        self.assertEqual(
+            sprites.resolve_sprite_file("boss-golem.png"),
+            sprites.SPRITES_DIR / "boss-golem.png",
+        )
+        for path in (
+            "../boss-golem.png",
+            "sub/boss-golem.png",
+            "sub\\boss.png",
+            "/boss-golem.png",
+            "",
+            "sprites.json",
+            "missing.png",
+            "bad\0.png",
+        ):
+            self.assertIsNone(sprites.resolve_sprite_file(path))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            assets = root / "assets"
+            assets.mkdir()
+            (root / "outside.png").write_bytes(b"outside")
+            (assets / "escape.png").symlink_to(root / "outside.png")
+            (assets / "loop.png").symlink_to(assets / "loop.png")
+            with patch.object(sprites, "SPRITES_DIR", assets):
+                self.assertIsNone(sprites.resolve_sprite_file("escape.png"))
+                self.assertIsNone(sprites.resolve_sprite_file("loop.png"))
+
+
+@unittest.skipUnless(
+    sys.platform == "darwin", "Native packer requires macOS CoreGraphics"
+)
+class SpritePackerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temp.cleanup)
+        cls.root = Path(cls.temp.name)
+        cls.packer = cls.root / "sprite-packer"
+        subprocess.run(
+            [
+                "swiftc",
+                "-O",
+                str(Path(sprites.__file__).with_name("sprite_packer.swift")),
+                "-o",
+                str(cls.packer),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=240,
+        )
+
+    def fixture(self, count=4, *, far_accessory=False):
+        width, height = 512, 288
+        pixels = bytearray([255, 0, 255, 255] * width * height)
+
+        def rect(left, top, w, h, color):
+            for y in range(top, top + h):
+                for x in range(left, left + w):
+                    pixels[(y * width + x) * 4 : (y * width + x + 1) * 4] = bytes(color)
+
+        for n in range(count):
+            x = 10 + n * (490 // count)
+            # Unequal offsets and bounds deliberately cross mathematical grid cells.
+            w, h, top = 52 + n * 3, 60 + n * 5, 80 + n * 7
+            rect(x - 2, top - 2, w + 4, h + 4, (160, 50, 160, 255))
+            rect(x, top, w, h, (35, 110 + n * 10, 180, 255))
+            rect(x + 10, top + 10, 8, 10, (255, 0, 255, 255))
+            rect(x + w + 3, top + 20, 4, 5, (60, 230, 240, 255))
+            if n == 0:
+                # A thin source extremity may vanish under nearest sampling;
+                # registration must use the resulting opaque silhouette.
+                rect(x + 2, top + h, 1, 1, (35, 110, 180, 255))
+        rect(500, 280, 1, 1, (0, 255, 0, 255))  # subthreshold border dust
+        if far_accessory:
+            rect(240, 250, 4, 4, (0, 255, 0, 255))
+        return rgba_png(width, height, pixels)
+
+    def run_packer(self, data, mode="fighter"):
+        source, output = self.root / "input.png", self.root / "output.png"
+        source.write_bytes(data)
+        result = subprocess.run(
+            [str(self.packer), mode, str(source), str(output)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return result, output
+
+    def test_native_extraction_holes_spill_accessories_scale_and_registration(self):
+        result, output = self.run_packer(self.fixture())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        width, height, pixels = read_rgba_png(output)
+        self.assertEqual((width, height), (256, 64))
+        bounds = []
+        for frame in range(4):
+            points = [
+                (x, y)
+                for y in range(64)
+                for x in range(64)
+                if pixels[(y * width + frame * 64 + x) * 4 + 3]
+            ]
+            bounds.append(
+                (
+                    min(x for x, y in points),
+                    min(y for x, y in points),
+                    max(x for x, y in points),
+                    max(y for x, y in points),
+                )
+            )
+            self.assertEqual(bounds[-1][3], 61)
+            self.assertLessEqual(bounds[-1][2] - bounds[-1][0] + 1, 58)
+            self.assertLessEqual(bounds[-1][3] - bounds[-1][1] + 1, 58)
+            colors = [
+                tuple(
+                    pixels[
+                        (y * width + frame * 64 + x) * 4 : (y * width + frame * 64 + x)
+                        * 4
+                        + 3
+                    ]
+                )
+                for x, y in points
+            ]
+            self.assertIn((60, 230, 240), colors)  # detached accessory survives
+            self.assertNotIn((160, 50, 160), colors)  # two-pixel fringe removed
+            left, top, right, bottom = bounds[-1]
+            self.assertTrue(
+                any(
+                    pixels[(y * width + frame * 64 + x) * 4 + 3] == 0
+                    for y in range(top + 6, top + 15)
+                    for x in range(left + 6, left + 15)
+                )
+            )
+        # A common scale preserves the deliberate height differences.
+        heights = [bottom - top + 1 for left, top, right, bottom in bounds]
+        self.assertEqual(heights, sorted(set(heights)))
+        result, output = self.run_packer(self.fixture(), "projectile")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, _, pixels = read_rgba_png(output)
+        for frame in range(4):
+            ys = [
+                y
+                for y in range(64)
+                for x in range(64)
+                if pixels[(y * 256 + frame * 64 + x) * 4 + 3]
+            ]
+            self.assertLessEqual(abs((min(ys) + max(ys)) / 2 - 32), 0.5)
+
+    def test_native_rejects_wrong_count_and_remote_blobs(self):
+        for data in (
+            self.fixture(3),
+            self.fixture(5),
+            self.fixture(far_accessory=True),
+        ):
+            result, _ = self.run_packer(data)
+            self.assertNotEqual(result.returncode, 0)
+        result, _ = self.run_packer(b"invalid PNG")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_native_arena_is_opaque_and_center_cropped_without_vertical_flip(self):
+        pixels = bytearray([6, 14, 28, 255] * 560 * 200)
+        for y in range(136, 156):  # last 20 rows of central 112px crop
+            for x in range(560):
+                pixels[(y * 560 + x) * 4 : (y * 560 + x + 1) * 4] = bytes(
+                    (50, 80, 90, 255)
+                )
+        result, output = self.run_packer(rgba_png(560, 200, pixels), "arena")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        width, height, packed = read_rgba_png(output)
+        self.assertEqual((width, height), (560, 112))
+        self.assertEqual(set(packed[3::4]), {255})
+        self.assertEqual(tuple(packed[:4]), (6, 14, 28, 255))
+        self.assertEqual(tuple(packed[-4:]), (50, 80, 90, 255))
+
+    def test_generator_retries_extraction_and_publishes_only_a_complete_set(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "assets"
+            image = self.fixture()
+            calls, failures = [], []
+
+            def media(*args, **kwargs):
+                calls.append(kwargs)
+                return {
+                    "model": "gemini-nano-banana-3",
+                    "images": [{"mime_type": "image/png", "data": image}],
+                    "usage": {},
+                }
+
+            def run(command, **kwargs):
+                if command[0] == "swiftc":
+                    path = Path(command[-1])
+                    path.write_bytes(self.packer.read_bytes())
+                    path.chmod(0o755)
+                    return subprocess.CompletedProcess(command, 0)
+                if command[1] == "fighter" and not failures:
+                    failures.append(True)
+                    return subprocess.CompletedProcess(
+                        command, 1, "", "Expected 4 primary pose clusters; found 5"
+                    )
+                return subprocess.run(command, **kwargs)
+
+            with (
+                patch.object(sprite_build, "ROOT", root),
+                patch.object(sprite_build, "SPRITES_DIR", output),
+            ):
+                evidence = sprite_build.build(media_call=media, run=run)
+            self.assertEqual(len(calls), 9)
+            self.assertTrue(all(call["model"] == sprite_build.MODEL for call in calls))
+            self.assertEqual(len(list(output.glob("*.png"))), 8)
+            self.assertEqual(
+                len(json.loads((output / "sprites.json").read_text())["assets"]), 8
+            )
+
+            # Repacking all saved images never spends another model request.
+            forbidden = Mock(side_effect=AssertionError("Unexpected model call"))
+            with (
+                patch.object(sprite_build, "ROOT", root),
+                patch.object(sprite_build, "SPRITES_DIR", output),
+            ):
+                sprite_build.build(resume=evidence, media_call=forbidden, run=run)
+            forbidden.assert_not_called()
+            self.assertTrue((evidence / "previous" / "sprites.json").is_file())
+
+            before = {p.name: p.read_bytes() for p in output.iterdir()}
+
+            def rejected(command, **kwargs):
+                if command[0] == "swiftc":
+                    return run(command, **kwargs)
+                return subprocess.CompletedProcess(
+                    command, 1, "", "Expected 4 primary pose clusters; found 3"
+                )
+
+            calls.clear()
+            with (
+                patch.object(sprite_build, "ROOT", root),
+                patch.object(sprite_build, "SPRITES_DIR", output),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                    sprite_build.build(media_call=media, run=rejected)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, before)
+
+            (evidence / "arena-bg-1.source").write_bytes(b"changed generation")
+            with (
+                patch.object(sprite_build, "ROOT", root),
+                patch.object(sprite_build, "SPRITES_DIR", output),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "evidence changed"):
+                    sprite_build.build(resume=evidence, media_call=forbidden, run=run)
+            self.assertEqual({p.name: p.read_bytes() for p in output.iterdir()}, before)
+
+    def test_generator_refuses_other_models(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(sprite_build, "ROOT", Path(folder)):
+                with self.assertRaisesRegex(RuntimeError, "different model"):
+                    sprite_build.build(
+                        media_call=Mock(return_value={"model": "another-image-model"}),
+                        run=Mock(),
+                    )
+
+    def test_visual_review_archives_rejected_assets_and_keeps_original_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            output = root / "assets"
+            media = Mock(
+                return_value={
+                    "model": "gemini-nano-banana-3",
+                    "images": [{"mime_type": "image/png", "data": self.fixture()}],
+                }
+            )
+
+            def run(command, **kwargs):
+                if command[0] == "swiftc":
+                    Path(command[-1]).write_bytes(self.packer.read_bytes())
+                    Path(command[-1]).chmod(0o755)
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.run(command, **kwargs)
+
+            with (
+                patch.object(sprite_build, "ROOT", root),
+                patch.object(sprite_build, "SPRITES_DIR", output),
+            ):
+                evidence = sprite_build.build(media_call=media, run=run)
+                self.assertEqual(media.call_count, 8)
+                for attempt in (2, 3):
+                    sprite_build.build(
+                        resume=evidence,
+                        reject="prism-slash",
+                        reason="Only energy projectiles",
+                        media_call=media,
+                        run=run,
+                    )
+                    self.assertEqual(media.call_count, 7 + attempt)
+                    manifest = json.loads((output / "sprites.json").read_text())
+                    self.assertEqual(
+                        manifest["assets"]["prism-slash"]["generation_attempt"], attempt
+                    )
+                with self.assertRaisesRegex(RuntimeError, "all 3 generation attempts"):
+                    sprite_build.build(
+                        resume=evidence,
+                        reject="prism-slash",
+                        reason="Still wrong",
+                        media_call=media,
+                        run=run,
+                    )
+                self.assertEqual(media.call_count, 10)
+                self.assertFalse(output.exists())
+                self.assertEqual(
+                    len(list(evidence.glob("rejected-assets-*/sprites.json"))), 3
+                )
 
 
 if __name__ == "__main__":

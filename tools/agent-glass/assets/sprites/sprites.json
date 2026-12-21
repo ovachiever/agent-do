@@ -1,0 +1,104 @@
+{
+  "version": 1,
+  "model": "google/gemini-nano-banana-3",
+  "frame_width": 64,
+  "frame_height": 64,
+  "frame_count": 4,
+  "bosses": {
+    "Layout Golem": "boss-golem",
+    "Line-Wrap Hydra": "boss-hydra",
+    "Slop Wyrm": "boss-wyrm",
+    "Formula Lich": "boss-lich",
+    "Drift Specter": "boss-specter"
+  },
+  "assets": {
+    "arena-bg": {
+      "filename": "arena-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "4b801d6eb0c49d3078ae12b20679b42186c96f3eddb201aed9a25ef065b96173",
+      "source_sha256": "ec018d0d8e2fc36afa2cb4cf0e9e83e3ebb807450ddd7ddb476c918ef767e451",
+      "generation_attempt": 1
+    },
+    "prism-hero": {
+      "filename": "prism-hero.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "54dfc5e7764d6d6f4878e95ac5ccff6d7fb7e9286cf94684d06caf9ee5e6adbb",
+      "source_sha256": "f86df7472afd9b7f46caa02488fb71961fd171ad79f2d789929345abbdb607cf",
+      "generation_attempt": 1
+    },
+    "prism-slash": {
+      "filename": "prism-slash.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "0874cedaceb262250d621fa656944f6d4268d79e2ac15a73216e73d9f672c562",
+      "source_sha256": "e2031dc8a6312c03e2944e5df75116459f642668e76d328adeb5038d67d25346",
+      "generation_attempt": 3
+    },
+    "boss-hydra": {
+      "filename": "boss-hydra.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "e44a56c6f132c59dbf6b46758ca3eed36a265ee71e29622b86840624bbc6d166",
+      "source_sha256": "374676573f81642ca679fd7983bb8956ace803f6b499b84c325e4317bb702c24",
+      "generation_attempt": 1
+    },
+    "boss-wyrm": {
+      "filename": "boss-wyrm.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "11d3f757eb1630c264b4a1139e46a97b5de87c53ed3c78c79ee4a33ea24fedaa",
+      "source_sha256": "a7d26a383d602e1a40c3d0c33d1afb562f0dc1b359baeddbb52fe2010a0384f8",
+      "generation_attempt": 1
+    },
+    "boss-golem": {
+      "filename": "boss-golem.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "1fb87e0c0ba2e937012aada85e296fd5f46f1dbe26997f4b03db49ceebb080d6",
+      "source_sha256": "71a3ee399409b162d67179d8908eadaea2c19506b72b39a3e8b12403d793353d",
+      "generation_attempt": 1
+    },
+    "boss-lich": {
+      "filename": "boss-lich.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "8931f3d2d352cc6cfbf0ade4b9f932d0f07c4b4d349c3caa363d288297ab132f",
+      "source_sha256": "ed97fc6c656b013ed417b83fbd2769d0b67160a0e3faf8a2067b4d82df2deccf",
+      "generation_attempt": 1
+    },
+    "boss-specter": {
+      "filename": "boss-specter.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "c63ac24d3ad8f85691a553f3ab327e1780d0563d0a6f5352fa4c76bf58b0e8d9",
+      "source_sha256": "315980b8801db20a9ec316e67c445f69071dc556d1fb5fd5c6060c3da0e514d7",
+      "generation_attempt": 1
+    }
+  }
+}

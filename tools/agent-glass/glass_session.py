@@ -717,10 +717,10 @@ class GlassSession:
         anchor, history = self._answer_anchor(select, anchor, thread_id)
         if implicit_anchor and self.target.kind == "pdf":
             anchor.locator.pop("page", None)
-        self._progress(on_progress, "locate", "Locating the selected target")
+        self._progress(on_progress, "locate", "")
         context, pictures, schema_key, grammar = self._edit_context(anchor, prompt)
         context["history"] = history
-        self._progress(on_progress, "think", "Preparing a response")
+        self._progress(on_progress, "think", "")
         result = self.router.plan_or_answer(
             prompt,
             context=self._model_context(context),
@@ -730,7 +730,7 @@ class GlassSession:
             on_progress=on_progress,
         )
         if result["action"] == "answer":
-            self._progress(on_progress, "publish", "Saving the answer")
+            self._progress(on_progress, "publish", "")
             return {
                 **self._record_answer(prompt, anchor, thread_id, result),
                 "intent": "ask",
@@ -1187,14 +1187,14 @@ class GlassSession:
         if not question.strip():
             raise GlassError("A question is required")
         anchor, history = self._answer_anchor(select, anchor, thread_id)
-        self._progress(on_progress, "locate", "Locating the selected target")
+        self._progress(on_progress, "locate", "")
         context, pictures = self.context(
             anchor,
             question,
             images=self._needs_visual_evidence(anchor, question, editing=False),
         )
         self.router.briefing = self.target_briefing()
-        self._progress(on_progress, "think", "Preparing an answer")
+        self._progress(on_progress, "think", "")
         response = self.router.ask_socratic(
             question,
             target=self.target,
@@ -1204,7 +1204,7 @@ class GlassSession:
             images=pictures,
             on_progress=on_progress,
         )
-        self._progress(on_progress, "publish", "Saving the answer")
+        self._progress(on_progress, "publish", "")
         return self._record_answer(question, anchor, thread_id, response)
 
     def _record_answer(self, question, anchor, thread_id, response):
@@ -1271,9 +1271,9 @@ class GlassSession:
             )
         if not instruction.strip():
             raise GlassError("An edit instruction or --from-thread is required")
-        self._progress(on_progress, "locate", "Locating the selected target")
+        self._progress(on_progress, "locate", "")
         context, pictures, schema_key, grammar = self._edit_context(anchor, instruction)
-        self._progress(on_progress, "think", "Preparing the edit")
+        self._progress(on_progress, "think", "")
         plan = self._plan(
             instruction, context, pictures, grammar, schema_key, on_progress
         )
@@ -1321,7 +1321,7 @@ class GlassSession:
         allow_rewrite=True,
     ):
         kind = self.target.kind
-        self._progress(on_progress, "verify", "Verifying and typesetting")
+        self._progress(on_progress, "verify", "")
         if self.path is not None and context.get("artifact_sha256"):
             if (
                 hashlib.sha256(self.path.read_bytes()).hexdigest()
@@ -1409,7 +1409,7 @@ class GlassSession:
                 ]
             # Publish the verified candidate itself. Rebuilding here would
             # record one PDF snapshot but publish a different compilation.
-            self._progress(on_progress, "publish", "Saving checkpoint")
+            self._progress(on_progress, "publish", "")
             rebuild = self.journal.rebuild_callback
             try:
                 self.journal.rebuild_callback = None
@@ -1472,7 +1472,7 @@ class GlassSession:
                 )
                 for p, data, _ in writes
             ]
-            self._progress(on_progress, "publish", "Saving checkpoint")
+            self._progress(on_progress, "publish", "")
             tx = self.journal.apply(
                 plan["summary"],
                 anchor.label,
@@ -1530,7 +1530,7 @@ class GlassSession:
             if self.path.read_bytes() != before:
                 raise GlassConflictError("Workbook changed during planning")
             try:
-                self._progress(on_progress, "publish", "Saving checkpoint")
+                self._progress(on_progress, "publish", "")
                 return self.journal.apply(
                     summary,
                     label,
@@ -1602,7 +1602,7 @@ class _TurnProgress:
         self.stop = threading.Event()
         self.started = time.monotonic()
         self.step = "locate"
-        self.thought = "Locating the selected target"
+        self.thought = ""
         self.was_boss = False
         self.effort = session.router.effective_effort(prompt, anchor)
         self.localized = session.router.localized_request(prompt, anchor)
@@ -1663,7 +1663,7 @@ class _TurnProgress:
         with self.lock:
             if exc is None:
                 self.step = None
-            self.thought = "Ready" if exc is None else "Stopped before completion"
+            self.thought = "" if exc is None else "Stopped before completion"
             self._emit(failed=exc is not None)
 
 
