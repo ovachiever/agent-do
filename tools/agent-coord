@@ -161,10 +161,10 @@ def project_manifest(layout: GitLayout, *, authority_locked: bool = False) -> di
     current = local_authority(layout)
     recorded = record.get("local_authority")
     if recorded != current:
-        # APFS may renumber st_dev at boot. The host, user, canonical store
-        # path and inode must still agree; device alone is not durable identity.
+        # APFS may renumber st_dev at boot and a POSIX rename preserves inode.
+        # Neither event permits adopting a copied store or another host/user.
         if not isinstance(recorded, dict) or set(recorded) != set(current) or any(
-            recorded.get(key) != current[key] for key in ("host", "uid", "common_dir", "inode")
+            recorded.get(key) != current[key] for key in ("host", "uid", "inode")
         ):
             raise CoordinationRefused("authority_unavailable", "This is a replica or moved authority. Route mutations to the recorded authority; no local fallback.", authority=recorded)
     if record.get("board_id") != board_identity(layout.canonical_root):
@@ -176,32 +176,64 @@ def project_manifest(layout: GitLayout, *, authority_locked: bool = False) -> di
     migration_id = record.get("migration_id")
     if not isinstance(migration_id, str) or not re.fullmatch(r"[0-9a-f]{32}", migration_id) or not isinstance(record.get("sources"), list):
         raise CoordinationRefused("unsupported_schema", "Malformed migration identity or source inventory")
-    archive = layout.common_dir / "agent-do/coord-migrations" / migration_id
+    renamed = recorded["common_dir"] != current["common_dir"]
+    expected_common = layout.common_dir
+    if renamed:
+        old_common = recorded["common_dir"]
+        if not isinstance(old_common, str) or not Path(old_common).is_absolute():
+            raise CoordinationRefused("authority_unavailable", "Recorded authority path is not absolute")
+        expected_common = Path(old_common)
+        try:
+            same_store = (not expected_common.exists() and not expected_common.is_symlink()) or os.path.samefile(expected_common, layout.common_dir)
+        except OSError:
+            same_store = False
+        if not same_store:
+            raise CoordinationRefused("authority_unavailable", "Recorded authority still names a distinct store")
+    archive = expected_common / "agent-do/coord-migrations" / migration_id
+    path_refusal = "authority_unavailable" if renamed else "invalid_state"
     if record.get("snapshot") != str(archive / "snapshot.json"):
-        raise CoordinationRefused("invalid_state", "Migration snapshot escaped its project archive")
+        raise CoordinationRefused(path_refusal, "Migration snapshot escaped its project archive")
     for index, source in enumerate(record["sources"]):
         if not isinstance(source, dict):
             raise CoordinationRefused("invalid_state", "Malformed migration source")
-        path = Path(source.get("path", ""))
+        if not isinstance(source.get("path"), str):
+            raise CoordinationRefused(path_refusal, "Malformed migration source path")
+        path = Path(source["path"])
         root = path.parent.parent
-        valid_root = root == layout.common_dir or (root.parent == layout.common_dir / "worktrees")
+        valid_root = root == expected_common or (root.parent == expected_common / "worktrees")
         if not valid_root or path != root / "agent-do/coord" or source.get("backup") != str(archive / f"original-{index}") or not isinstance(source.get("files"), dict):
-            raise CoordinationRefused("invalid_state", "Migration source escaped the canonical project")
+            raise CoordinationRefused(path_refusal, "Migration source escaped the canonical project")
+    new_archive = layout.common_dir / "agent-do/coord-migrations" / migration_id
+    if renamed:
+        snapshot = new_archive / "snapshot.json"
+        try:
+            valid_snapshot = not snapshot.is_symlink() and hashlib.sha256(snapshot.read_bytes()).hexdigest() == record.get("snapshot_sha256")
+        except OSError:
+            valid_snapshot = False
+        if not valid_snapshot:
+            raise CoordinationRefused("invalid_state", "Migration snapshot is missing or corrupted")
     if recorded != current:
         # Share the existing migration/write lock and re-read before replacing:
-        # a reboot repair must never overwrite a concurrent suspension/cutover.
+        # a rename/reboot repair must not overwrite concurrent suspension/cutover.
         try:
             if not authority_locked:
                 with file_lock(layout.common_dir / "agent-do/coord-project.lock", wait=False):
                     return project_manifest(layout, authority_locked=True)
-            record["local_authority"] = current
-            durable_json(layout.common_dir / "agent-do/coord-project.json", record)
         except OSError as exc:
             if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS, errno.EAGAIN}:
                 raise
-            # Read-only or currently locked authority is still the same store.
-            # A later writable observation persists the device-only refresh.
-            record["local_authority"] = current
+        # Read-only or locked authorities still return coherent current paths.
+        record["local_authority"] = current
+        record["snapshot"] = str(new_archive / "snapshot.json")
+        for index, source in enumerate(record["sources"]):
+            source["path"] = str(layout.common_dir / Path(source["path"]).relative_to(expected_common))
+            source["backup"] = str(new_archive / f"original-{index}")
+        if authority_locked:
+            try:
+                durable_json(layout.common_dir / "agent-do/coord-project.json", record)
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EPERM, errno.EROFS, errno.EAGAIN}:
+                    raise
     return record
 
 

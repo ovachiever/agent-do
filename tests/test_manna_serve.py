@@ -699,6 +699,55 @@ class RegistryAndHttpTests(unittest.TestCase):
             "mb-11111111111111111111111111111111",
         )
 
+    def test_rename_prunes_dead_slugs_and_migrates_digest_cache(self) -> None:
+        board_id = "mb-" + "1" * 32
+        federation = f"version: 1\nboard_id: {board_id}\nrelations: []\n"
+        (self.root / ".manna/federation.yaml").write_text(federation)
+        old_slug, _ = serve_lib.register_board(self.root)
+        sibling = make_board(Path(self.tmp.name) / "live-clone")
+        (sibling / ".manna/federation.yaml").write_text(federation)
+        sibling_slug, _ = serve_lib.register_board(sibling)
+        boards = serve_lib.load_registry()
+        boards[old_slug]["registered_at"] = "2025-01-02T03:04:05Z"
+        dangling = Path(self.tmp.name) / "dangling"
+        dangling.symlink_to(Path(self.tmp.name) / "absent")
+        boards["dangling"] = {"path": str(dangling), "board_id": board_id}
+        boards["unrelated-dead"] = {"path": str(Path(self.tmp.name) / "gone"), "board_id": "mb-" + "2" * 32}
+        serve_lib.save_registry(boards)
+        old_cache = digest_lib.cache_path(old_slug)
+        old_cache.write_bytes(b'{"version":1,"digests":{}}\n')
+        cache_bytes, cache_inode = old_cache.read_bytes(), old_cache.stat().st_ino
+        renamed = Path(self.tmp.name) / "renamed"
+        self.root.rename(renamed)
+        slug, fresh = serve_lib.register_board(renamed)
+        self.assertEqual((slug, fresh), ("renamed", True))
+        actual = serve_lib.load_registry()
+        self.assertEqual(set(actual), {slug, sibling_slug, "dangling", "unrelated-dead"})
+        self.assertEqual(actual[slug], {"path": str(renamed.resolve()), "board_id": board_id,
+                                      "registered_at": boards[old_slug]["registered_at"]})
+        self.assertEqual(actual[sibling_slug], boards[sibling_slug])
+        self.assertFalse(old_cache.exists())
+        self.assertEqual(digest_lib.cache_path(slug).read_bytes(), cache_bytes)
+        self.assertEqual(digest_lib.cache_path(slug).stat().st_ino, cache_inode)
+        self.assertEqual(serve_lib.register_board(renamed), (slug, False))
+
+        # Canonical reads also suppress old registry ghosts without rewriting
+        # registry bytes or hiding live clones, dangling links or unrelated loss.
+        actual[old_slug] = boards[old_slug]
+        serve_lib.save_registry(actual)
+        registry_bytes = serve_lib.registry_path().read_bytes()
+        self.assertEqual(set(serve_lib.load_registry(canonical=True)),
+                         {slug, sibling_slug, "dangling", "unrelated-dead"})
+        self.assertEqual(serve_lib.registry_path().read_bytes(), registry_bytes)
+
+        # An already registered destination keeps its timestamp and cache.
+        old_cache.write_bytes(b"older cache")
+        serve_lib.register_board(renamed)
+        self.assertEqual(digest_lib.cache_path(slug).read_bytes(), cache_bytes)
+        self.assertEqual(old_cache.read_bytes(), b"older cache")
+        self.assertEqual(serve_lib.load_registry()[slug]["registered_at"], actual[slug]["registered_at"])
+        self.assertNotIn(old_slug, serve_lib.load_registry())
+
     def test_machine_added_marker_is_honored_and_never_in_code(self) -> None:
         self.assertNotIn("[ADA]", board_lib.DECISION_MARKERS)
         with (self.root / ".manna" / "issues.jsonl").open("a", encoding="utf-8") as stream:

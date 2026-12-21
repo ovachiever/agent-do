@@ -12,6 +12,7 @@ import pty
 import re
 import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -4281,6 +4282,132 @@ def test_authority_device_renumber(tmp: Path, base: dict[str, str]) -> None:
     print("  ok: device-only renumber heals; host, uid, common_dir and inode mismatch refuse", flush=True)
 
 
+def test_authority_same_inode_rename(tmp: Path, base: dict[str, str]) -> None:
+    import errno
+
+    project, left, right, a, b, _, _ = canonical_fixture(tmp, base, "inode-rename")
+    coord_json(["project", "migrate", "--operation", "inode-rename"], cwd=project, env=a)
+    actor = coord_json(["touch"], cwd=project, env=a)["agent_id"]
+    coord_json(["touch"], cwd=project, env=b)
+    coord_json(["pulse", "record", "--session", b["CODEX_THREAD_ID"], "--status", "working",
+                "--updated-at", iso_ago(0)], cwd=project, env=b)
+    old_common = project / ".git"
+    original = (old_common / "agent-do/coord-project.json").read_bytes()
+    pristine = json.loads(original)
+    copied = tmp / "copied-authority"
+    shutil.copytree(project, copied)
+    copied_manifest = copied / ".git/agent-do/coord-project.json"
+    result = coord(["project", "inspect", "--json"], cwd=copied, env=a)
+    require(result.returncode == 2 and json.loads(result.stdout)["reason"] == "authority_unavailable", "copied inode must refuse")
+    require(copied_manifest.read_bytes() == original, "copy refusal preserves exact manifest bytes")
+
+    renamed = tmp / "renamed-authority"
+    project.rename(renamed)
+    repaired = run(["git", "worktree", "repair"], cwd=renamed, env=a)
+    require(repaired.returncode == 0, repaired.stderr)
+    module = runpy.run_path(str(ROOT / "tools/agent-coord"))
+    manifest = module["project_manifest"]
+    layout = module["project_layout"](renamed)
+    path = renamed / ".git/agent-do/coord-project.json"
+    new_archive = layout.common_dir / "agent-do/coord-migrations" / pristine["migration_id"]
+
+    def assert_rehomed(record):
+        require(record["local_authority"] == module["local_authority"](layout), "current store identity")
+        require(record["snapshot"] == str(new_archive / "snapshot.json"), "snapshot rehomed")
+        for index, source in enumerate(record["sources"]):
+            relative = Path(pristine["sources"][index]["path"]).relative_to(old_common)
+            require(source["path"] == str(layout.common_dir / relative), "source rehomed")
+            require(source["backup"] == str(new_archive / f"original-{index}"), "backup rehomed")
+        require(record["authority_id"] == pristine["authority_id"], "authority identity preserved")
+
+    def assert_refused(reason):
+        before = path.read_bytes()
+        try:
+            manifest(layout)
+        except module["CoordinationRefused"] as exc:
+            require(exc.reason == reason, f"expected {reason}, got {exc.reason}")
+        else:
+            raise AssertionError(f"expected {reason}")
+        require(path.read_bytes() == before, "refusal must preserve exact manifest bytes")
+
+    # A new directory, dangling symlink or foreign symlink at the old name
+    # cannot prove that the original store moved here.
+    old_common.mkdir(parents=True)
+    assert_refused("authority_unavailable")
+    old_common.rmdir()
+    for target in (tmp / "missing-store", copied / ".git"):
+        old_common.symlink_to(target, target_is_directory=True)
+        assert_refused("authority_unavailable")
+        old_common.unlink()
+    project.rmdir()
+
+    for field in ("snapshot", "source_path", "backup", "common_dir"):
+        changed = json.loads(original)
+        if field == "source_path":
+            changed["sources"][0]["path"] = str(layout.common_dir / "agent-do/coord")
+        elif field == "backup":
+            changed["sources"][0]["backup"] = str(new_archive / "original-0")
+        elif field == "common_dir":
+            changed["local_authority"]["common_dir"] = "relative-store"
+        else:
+            changed[field] = str(new_archive / "snapshot.json")
+        path.write_text(json.dumps(changed))
+        assert_refused("authority_unavailable")
+    path.write_bytes(original)
+    snapshot = new_archive / "snapshot.json"
+    snapshot_bytes = snapshot.read_bytes()
+    snapshot.write_bytes(b"corrupt")
+    assert_refused("invalid_state")
+    snapshot.unlink()
+    assert_refused("invalid_state")
+    snapshot.write_bytes(snapshot_bytes)
+    changed = json.loads(original)
+    changed["board_id"] = "mb-" + "0" * 32
+    path.write_text(json.dumps(changed))
+    assert_refused("project_changed")
+    path.write_bytes(original)
+
+    # Both lock acquisition and persistence can be unavailable on a read.
+    for unavailable in (errno.EROFS, errno.EACCES, errno.EPERM, errno.EAGAIN):
+        for operation in ("file_lock", "durable_json"):
+            with patch.dict(manifest.__globals__, {operation: Mock(side_effect=OSError(unavailable, "fixture"))}):
+                assert_rehomed(manifest(layout))
+            require(path.read_bytes() == original, "read-only/locked recovery preserves disk bytes")
+
+    # A samefile alias is safe; keep the archive bytes immutable.
+    project.symlink_to(renamed, target_is_directory=True)
+    assert_rehomed(manifest(layout))
+    project.unlink()
+    require(snapshot.read_bytes() == snapshot_bytes, "snapshot evidence stays immutable")
+
+    for command, cwd in ((["project", "inspect"], left), (["status"], right),
+                         (["role", "set", "builder", "--territory", "src"], renamed),
+                         (["touch"], renamed), (["peers"], left)):
+        path.write_bytes(original)
+        coord_json(command, cwd=cwd, env=a)
+        assert_rehomed(json.loads(path.read_text()))
+    coord_json(["touch"], cwd=renamed, env=a)
+    agents = json.loads((layout.common_dir / "agent-do/coord-canonical/agents.json").read_text())["agents"]
+    require(agents[actor]["project_root"] == str(renamed), "touch refreshes project root")
+    require(agents[actor]["checkout"] == {"id": str(layout.common_dir), "root": str(renamed)}, "touch refreshes checkout")
+    require(any(row.get("project_root") == str(project) for row in agents.values()), "historical peer paths remain readable")
+
+    # Rename plus device renumber must re-read concurrent lifecycle changes.
+    shifted = json.loads(original)
+    shifted["local_authority"]["device"] += 1
+    path.write_text(json.dumps(shifted))
+    real_lock = manifest.__globals__["file_lock"]
+    def concurrent_suspension(lock_path, **kwargs):
+        changed = json.loads(path.read_text())
+        changed.update(phase="suspended", resume_phase="active")
+        path.write_text(json.dumps(changed))
+        return real_lock(lock_path, **kwargs)
+    with patch.dict(manifest.__globals__, file_lock=concurrent_suspension):
+        assert_rehomed(manifest(layout))
+    require(json.loads(path.read_text())["phase"] == "suspended", "rename preserves concurrent suspension")
+    print("  ok: same-inode rename heals across linked worktrees; replicas, incoherent paths and damaged snapshots refuse", flush=True)
+
+
 def main() -> int:
     test_watch()
     test_pulse_notifications()
@@ -4292,6 +4419,7 @@ def main() -> int:
         env_base["AGENT_DO_HOME"] = str(fake_home)
 
         test_authority_device_renumber(tmp_path, env_base)
+        test_authority_same_inode_rename(tmp_path, env_base)
         test_legacy_watch_cache_migration(tmp_path, env_base)
         test_automatic_shared_storage(tmp_path, env_base)
         test_completed_worker_claim_lifecycle(tmp_path, env_base)

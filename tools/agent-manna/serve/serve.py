@@ -289,8 +289,13 @@ def load_registry(*, canonical: bool = False) -> dict[str, dict[str, Any]]:
             )
         )
     result, seen = {}, set()
+    live_ids = {entry.get("board_id") for _, _, entry in candidates
+                if entry.get("board_id") and "canonical_error" not in entry}
     for _, slug, entry in sorted(candidates):
         key = entry["path"]
+        if (entry.get("board_id") in live_ids
+                and not Path(key).exists() and not Path(key).is_symlink()):
+            continue
         if key not in seen:
             seen.add(key)
             result[slug] = entry
@@ -375,6 +380,17 @@ def register_board(root: Path) -> tuple[str, bool]:
     board_id = board_lib.read_federation(root / ".manna").get("board_id")
     if board_id:
         entry["board_id"] = board_id
+        for old_slug, old_entry in list(boards.items()):
+            old_root = Path(old_entry.get("path", ""))
+            if (old_slug == slug or old_entry.get("board_id") != board_id
+                    or old_root.exists() or old_root.is_symlink()):
+                continue
+            if fresh and old_entry.get("registered_at"):
+                entry["registered_at"] = old_entry["registered_at"]
+            old_cache, new_cache = digest_lib.cache_path(old_slug), digest_lib.cache_path(slug)
+            if old_cache.is_file() and not new_cache.exists():
+                os.replace(old_cache, new_cache)
+            del boards[old_slug]
     boards[slug] = entry
     save_registry(boards)
     return slug, fresh
