@@ -317,9 +317,10 @@ class PdfBinaryCacheTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             binaries = []
-            with patch.object(Path, "home", return_value=root / "home"), patch.object(
-                pdf, "_run", return_value=""
-            ) as compile_swift:
+            with (
+                patch.object(Path, "home", return_value=root / "home"),
+                patch.object(pdf, "_run", return_value="") as compile_swift,
+            ):
                 for checkout in ("primary", "worktree"):
                     tool = root / checkout / "agent-glass"
                     tool.mkdir(parents=True)
@@ -327,7 +328,9 @@ class PdfBinaryCacheTests(unittest.TestCase):
                     source.write_text("print(#filePath)\n")
                     with patch.object(pdf, "TOOL", tool):
                         binary = pdf.ensure_pdf_glass_binary()
-                        self.assertEqual(compile_swift.call_args.args[0][3], str(source))
+                        self.assertEqual(
+                            compile_swift.call_args.args[0][3], str(source)
+                        )
                         self.assertTrue(os.access(binary, os.X_OK))
                         calls = compile_swift.call_count
                         self.assertEqual(pdf.ensure_pdf_glass_binary(), binary)
@@ -349,9 +352,10 @@ class PdfBinaryCacheTests(unittest.TestCase):
             source.write_text("print(#filePath)\n")
             alias = root / "alias"
             alias.symlink_to(tool, target_is_directory=True)
-            with patch.object(Path, "home", return_value=root / "home"), patch.object(
-                pdf, "_run", return_value=""
-            ) as compile_swift:
+            with (
+                patch.object(Path, "home", return_value=root / "home"),
+                patch.object(pdf, "_run", return_value="") as compile_swift,
+            ):
                 with patch.object(pdf, "TOOL", alias):
                     binary = pdf.ensure_pdf_glass_binary()
                 self.assertEqual(compile_swift.call_args.args[0][3], str(source))
@@ -675,7 +679,7 @@ class PdfIntegration(unittest.TestCase):
                 "edits": [{"path": str(first), "search": old, "replacement": new}],
                 "answer": "",
                 "citations": [],
-                "suggested_edit": None,
+                "process": "fit_line",
             }
 
         session = GlassSession(
@@ -724,7 +728,7 @@ class PdfIntegration(unittest.TestCase):
                 self.assertEqual(session._pdf_state()[0].page_count, 41)
                 self.assertEqual(
                     [p["phase"] for p in progress],
-                    ["locate", "think", "verify", "publish"],
+                    ["locate", "think", "thinking", "verify", "publish"],
                 )
             self.assertTrue(
                 all(c.kwargs.get("pages") == [1] for c in indexer.call_args_list)
@@ -874,6 +878,39 @@ class PdfIntegration(unittest.TestCase):
                 for name, asset in assets["assets"].items()
             },
         )
+        self.assertEqual(report["distinct_scene_renders"], 13)
+        self.assertEqual(set(report["scenes"]), set(assets["processes"]))
+        self.assertEqual(
+            report["optimistic_labels"],
+            ["Reading selection and context", "Analyzing request"],
+        )
+        for key, expected in assets["processes"].items():
+            with self.subTest(scene=key):
+                actual = report["scenes"][key]
+                for field in (
+                    "family",
+                    "completion",
+                    "backdrop",
+                    "actor",
+                    "mote",
+                    "prop",
+                    "gauge_mode",
+                ):
+                    self.assertEqual(actual[field], expected[field])
+                fill = expected["gauge_mode"] == "fill"
+                self.assertEqual(actual["gauge"], 1 if fill else 0)
+                self.assertEqual(actual["prop_opacity"], 1 if fill else 0.28)
+                self.assertEqual((actual["actor_frame"], actual["prop_frame"]), (3, 3))
+                active = preview.with_name(
+                    f"boss-preview-{key}-active.png"
+                ).read_bytes()
+                complete = preview.with_name(
+                    f"boss-preview-{key}-complete.png"
+                ).read_bytes()
+                self.assertNotEqual(active, complete)
+                self.assertEqual(
+                    list(struct.unpack(">II", complete[16:24])), [544, 136]
+                )
         self.assertGreater(report["arena_colors"], 100)
         png = preview.read_bytes()
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
@@ -897,20 +934,25 @@ class PdfIntegration(unittest.TestCase):
             return sum(c * w for c, w in zip(linear, (0.2126, 0.7152, 0.0722)))
 
         self.assertEqual(report["backing"], [255, 255, 255])
-        panel = [0.89 * c / 255 + 0.11 for c in (8, 17, 31)]
+        panel = [0.50 * c / 255 + 0.50 for c in (8, 19, 36)]
         for actual, expected, pixel in zip(
             report["panel"], panel, report["panel_pixel"]
         ):
             self.assertAlmostEqual(actual, expected, places=6)
             self.assertAlmostEqual(pixel, expected, delta=0.015)
-        self.assertLess(report["panel_luminance"], 0.025)
+        self.assertGreaterEqual(report["delta_luminance"], 0.06)
+        self.assertAlmostEqual(
+            report["delta_luminance"],
+            luminance(panel) - luminance(report["dark_panel"]),
+        )
         self.assertAlmostEqual(report["panel_luminance"], luminance(panel))
         minimums = {
             "quick_start": 7,
+            "quick_start_accent": 7,
             "prompt": 7,
             "answer": 7,
-            "receipt": 9,
-            "undone": 5.5,
+            "receipt": 7,
+            "undone": 7,
             "whole_pdf_hint": 5.5,
             "saved": 5.5,
             "composer": 7,
@@ -919,28 +961,32 @@ class PdfIntegration(unittest.TestCase):
         }
         self.assertTrue(minimums.keys() <= report["samples"].keys())
         self.assertTrue(any(k.startswith("history_") for k in report["samples"]))
-        # The dark cores are part of the optical contract even where the scrim alone
-        # would pass contrast. Removing a card/composer fill must fail this regression.
+        # Rebuild the actual two-layer hierarchy independently of the native contrast report.
         surfaces = {
-            "quick_start": ((9, 23, 42), 0.90),
-            "prompt": ((15, 34, 61), 0.90),
-            "receipt": ((10, 41, 34), 0.90),
-            "undone": ((12, 26, 43), 0.82),
-            "composer": ((6, 13, 24), 0.88),
-            "placeholder": ((6, 13, 24), 0.88),
-            "target": ((12, 37, 66), 0.90),
+            "quick_start": [((9, 23, 42), 0.78)],
+            "quick_start_accent": [((9, 23, 42), 0.78)],
+            "prompt": [((15, 36, 66), 0.78)],
+            "answer": [((9, 22, 40), 0.78)],
+            "receipt": [((10, 41, 34), 0.80)],
+            "undone": [((12, 26, 43), 0.76)],
+            "whole_pdf_hint": [((8, 20, 38), 0.76)],
+            "saved": [((8, 20, 38), 0.76)],
+            "composer": [((8, 20, 38), 0.76), ((5, 12, 23), 0.72)],
+            "placeholder": [((8, 20, 38), 0.76), ((5, 12, 23), 0.72)],
+            "target": [((8, 20, 38), 0.76), ((12, 37, 66), 0.90)],
         }
         for name, sample in report["samples"].items():
             with self.subTest(surface=name):
                 fg, bg = sample["foreground"], sample["background"]
-                surface = surfaces.get(name)
+                layers = surfaces.get(name, [])
                 if name.startswith("history_"):
-                    surface = ((12, 26, 43), 0.82)
+                    layers = [((12, 26, 43), 0.76)]
+                if name.startswith("progress_"):
+                    layers = [((11, 25, 46), 0.82)]
                 expected = panel
-                if surface:
-                    rgb, alpha = surface
+                for rgb, alpha in layers:
                     expected = [
-                        c / 255 * alpha + p * (1 - alpha) for c, p in zip(rgb, panel)
+                        c / 255 * alpha + p * (1 - alpha) for c, p in zip(rgb, expected)
                     ]
                 for actual, wanted in zip(bg, expected):
                     self.assertAlmostEqual(actual, wanted)
@@ -948,7 +994,10 @@ class PdfIntegration(unittest.TestCase):
                 a, b = luminance(rendered), luminance(bg)
                 ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
                 self.assertAlmostEqual(ratio, sample["contrast"])
-                self.assertGreaterEqual(ratio, minimums.get(name, 5.5))
+                self.assertGreaterEqual(
+                    ratio,
+                    minimums.get(name, 4.5 if name.startswith("progress_") else 5.5),
+                )
         png = preview.read_bytes()
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(list(struct.unpack(">II", png[16:24])), [640, 1700])
@@ -958,11 +1007,11 @@ class PdfIntegration(unittest.TestCase):
         sprites = self.work / "sprites"
         sprites.mkdir()
         originals = MODULE.parent / "assets/sprites"
-        for source in originals.glob("*.png"):
+        for source in originals.iterdir():
             (sprites / source.name).write_bytes(source.read_bytes())
         with patch.dict(os.environ, {"AGENT_DO_GLASS_SPRITES_DIR": str(sprites)}):
             self.assertEqual(
-                len(self.native("--self-test")["progress_visual"]["assets"]), 8
+                len(self.native("--self-test")["progress_visual"]["assets"]), 21
             )
             # A broken override must fail the asset self-test, not silently use bundled art.
             (sprites / "boss-lich.png").write_bytes(b"not a PNG")
@@ -1055,7 +1104,8 @@ class PdfIntegration(unittest.TestCase):
                 "✎ Set balance to $6,000 · p. 1 · Undone",
             ],
         )
-        for action in ("Apply Edit →", "Reply", "Undo"):
+        self.assertNotIn("Apply Edit →", shown["chat_actions"])
+        for action in ("Reply", "Undo"):
             self.assertEqual(shown["chat_actions"].count(action), 1, action)
         self.assertRegex(shown["history"][0], r"^Checkpoint 1 · “Reviewed” · ")
         self.assertEqual(
@@ -1334,13 +1384,9 @@ class PdfIntegration(unittest.TestCase):
 
         # 2. GlassSession.apply automatically runs its 1-pass whole-sentence rewrite when
         # the planner's first replacement introduces a new deai prose tell.
-        class StubRouter:
-            model = "opus"
-            harness = "auto"
-            effort = "high"
-            context_dirs = ()
-
+        class StubRouter(core.GlassModelRouter):
             def __init__(self):
+                super().__init__(model="opus", harness="auto", effort="high")
                 self.calls = 0
 
             def plan_structured_edit(self, instruction, **kwargs):

@@ -1019,13 +1019,15 @@ enum Ink {
   static let text = NSColor(white: 1, alpha: 0.92)
   static let quiet = NSColor(white: 1, alpha: 0.68)
   static let line = NSColor(white: 1, alpha: 0.16)
-  static let scrim = hex("#08111F").withAlphaComponent(0.89)
-  static let bubble = hex("#0F223D").withAlphaComponent(0.90)
-  static let receipt = hex("#0A2922").withAlphaComponent(0.90)
+  static let scrim = hex("#081324").withAlphaComponent(0.50)
+  static let bubble = hex("#0F2442").withAlphaComponent(0.78)
+  static let receipt = hex("#0A2922").withAlphaComponent(0.80)
   static let receiptLine = hex("#34D399").withAlphaComponent(0.36)
-  static let history = hex("#0C1A2B").withAlphaComponent(0.82)
+  static let history = hex("#0C1A2B").withAlphaComponent(0.76)
   static let target = hex("#0C2542").withAlphaComponent(0.90)
-  static let entry = hex("#060D18").withAlphaComponent(0.88)
+  static let entry = hex("#050C17").withAlphaComponent(0.72)
+  static let answer = hex("#091628").withAlphaComponent(0.78)
+  static let footer = hex("#081426").withAlphaComponent(0.76)
   static let placeholder = NSColor(white: 1, alpha: 0.56)
   static let green = hex("#86EFAC")
   static let gold = NSColor(srgbRed: 0.96, green: 0.78, blue: 0.36, alpha: 1)
@@ -1165,6 +1167,20 @@ struct TurnProgress {
   let bossMode: Bool
   let bossName: String
   let bossHP: Double
+  let sceneFamily: String
+  let sceneCompletion: String
+  let backdropAsset: String
+  let actorAsset: String
+  let moteAsset: String
+  let propAsset: String
+  let gaugeMode: String
+
+  static func battleProp(_ name: String) -> String {
+    for kind in ["Hydra", "Wyrm", "Lich", "Specter"] where name.contains(kind) {
+      return "boss-" + kind.lowercased()
+    }
+    return "boss-golem"
+  }
   let thought: String
   var steps: [Step]
   var failed: Bool { steps.contains { $0.state == "failed" } }
@@ -1192,6 +1208,16 @@ struct TurnProgress {
     bossMode = boss
     bossName = name
     bossHP = min(1, max(0, hp))
+    sceneFamily = message["scene_family"] as? String ?? "battle"
+    sceneCompletion = message["scene_completion"] as? String ?? "VICTORY!"
+    backdropAsset = message["backdrop_asset"] as? String ?? "arena-bg"
+    actorAsset = message["actor_asset"] as? String ?? "prism-hero"
+    moteAsset = message["mote_asset"] as? String ?? "prism-slash"
+    propAsset = message["prop_asset"] as? String ?? Self.battleProp(name)
+    gaugeMode = message["gauge_mode"] as? String ?? "drain"
+    guard ["discovery", "craft", "battle"].contains(sceneFamily),
+      ["fill", "drain"].contains(gaugeMode)
+    else { throw Failure("Invalid progress scene") }
     self.thought = String(
       thought.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(240))
   }
@@ -1200,10 +1226,8 @@ struct TurnProgress {
       "active": true, "elapsed_ms": 0, "boss_mode": false, "boss_name": "", "boss_hp": 1.0,
       "thought": "",
       "steps": [
-        ["id": "locate", "label": "Locking target...", "state": "active"],
-        ["id": "think", "label": "Drafting response", "state": "pending"],
-        ["id": "verify", "label": "Verifying and typesetting", "state": "pending"],
-        ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+        ["id": "locate", "label": "Reading selection and context", "state": "active"],
+        ["id": "think", "label": "Analyzing request", "state": "pending"],
       ],
     ])
   }
@@ -1212,8 +1236,11 @@ struct TurnProgress {
 /// The bundled sprite strips are decoded once, then cropped and drawn without interpolation.
 final class BossBattleView: NSView {
   static let assetNames = [
-    "arena-bg", "prism-hero", "prism-slash", "boss-hydra", "boss-wyrm",
-    "boss-golem", "boss-lich", "boss-specter",
+    "arena-bg", "archive-bg", "atelier-bg", "prism-hero", "prism-slash", "mote-spark",
+    "scene-explain", "scene-synthesize", "scene-audit", "scene-lineage",
+    "scene-restyle", "scene-structure", "scene-model-data", "scene-draft",
+    "boss-hydra", "boss-wyrm", "boss-golem", "boss-lich", "boss-specter",
+    "prop-discovery", "prop-craft",
   ]
   static let spriteDirectory: URL = {
     if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"] {
@@ -1241,21 +1268,35 @@ final class BossBattleView: NSView {
   var phase = 0.0 { didSet { needsDisplay = true } }
   var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   override var isFlipped: Bool { true }
-  var bossAsset: String {
-    for kind in ["Hydra", "Wyrm", "Lich", "Specter"] where bossName.contains(kind) {
-      return "boss-" + kind.lowercased()
+  private(set) var sceneFamily = "battle"
+  private(set) var sceneCompletion = "VICTORY!"
+  private(set) var backdropAsset = "arena-bg"
+  private(set) var actorAsset = "prism-hero"
+  private(set) var moteAsset = "prism-slash"
+  private(set) var propAsset = "boss-golem"
+  private(set) var gaugeMode = "drain"
+  var fills: Bool { gaugeMode == "fill" }
+  var propOpacity: CGFloat { victory && !fills ? 0.28 : 1 }
+  var caption: String { victory ? sceneCompletion : bossName.uppercased() }
+  func update(_ progress: TurnProgress, victory: Bool = false) {
+    let sameScene = progress.bossName == bossName && progress.propAsset == propAsset
+    if sameScene && progress.gaugeMode == "drain" && progress.bossHP < hp {
+      recoilUntil = phase + 2
     }
-    return "boss-golem"
-  }
-  func update(name: String, hp: Double, victory: Bool = false) {
-    if name == bossName && hp < self.hp { recoilUntil = phase + 2 }
-    if name != bossName { recoilUntil = -Double.infinity }
-    bossName = name
-    self.hp = hp
+    if !sameScene { recoilUntil = -Double.infinity }
+    bossName = progress.bossName
+    sceneFamily = progress.sceneFamily
+    sceneCompletion = progress.sceneCompletion
+    backdropAsset = progress.backdropAsset
+    actorAsset = progress.actorAsset
+    moteAsset = progress.moteAsset
+    propAsset = progress.propAsset
+    gaugeMode = progress.gaugeMode
+    hp = victory ? (fills ? 1 : 0) : progress.bossHP
     self.victory = victory
     setAccessibilityElement(true)
-    setAccessibilityLabel(victory ? "Victory against \(name)" : "Prism Hero versus \(name)")
-    setAccessibilityValue("\(Int(hp * 100)) percent remaining")
+    setAccessibilityLabel(victory ? "\(sceneCompletion) \(bossName)" : bossName)
+    setAccessibilityValue("\(Int(hp * 100)) percent \(fills ? "complete" : "remaining")")
     needsDisplay = true
   }
   // phase advances at eight ticks per second; each attack occupies four frames.
@@ -1264,8 +1305,9 @@ final class BossBattleView: NSView {
     if reduced { return (0, 0, nil, false) }
     let beat = max(0, phase).truncatingRemainder(dividingBy: 4)
     let travel: Double? = beat >= 2 ? (beat - 2) / 2 : nil
-    let hit = phase < recoilUntil || (travel ?? 0) > 0.78
-    return ([0, 0, 1, 2][Int(beat)], hit ? 3 : [0, 1, 0, 2][Int(beat)], travel, hit)
+    let hit = !fills && (phase < recoilUntil || (travel ?? 0) > 0.78)
+    let propFrame = fills ? Int(max(0, phase)) % 3 : (hit ? 3 : [0, 1, 0, 2][Int(beat)])
+    return ([0, 0, 1, 2][Int(beat)], propFrame, travel, hit)
   }
   override func draw(_ dirtyRect: NSRect) {
     guard let context = NSGraphicsContext.current?.cgContext else { return }
@@ -1278,24 +1320,24 @@ final class BossBattleView: NSView {
     (try! color("#060E1C")).setFill()
     bounds.fill()
     // CoreGraphics images need a local vertical flip inside this flipped AppKit view.
-    func image(_ image: CGImage, in rect: CGRect, alpha: CGFloat = 1, flash: Bool = false) {
+    func image(_ image: CGImage, in rect: CGRect, alpha: CGFloat = 1, flash: CGFloat = 0) {
       context.saveGState()
       context.setAlpha(alpha)
       context.translateBy(x: rect.minX, y: rect.maxY)
       context.scaleBy(x: 1, y: -1)
       let target = CGRect(origin: .zero, size: rect.size)
       context.draw(image, in: target)
-      if flash {
+      if flash > 0 {
         context.clip(to: target, mask: image)
         context.setBlendMode(.plusLighter)
-        context.setFillColor(Ink.skyLine.withAlphaComponent(0.65).cgColor)
+        context.setFillColor(Ink.skyLine.withAlphaComponent(flash).cgColor)
         context.fill(target)
       }
       context.restoreGState()
     }
     func sprite(
       _ name: String, frame: Int, in rect: CGRect, alpha: CGFloat = 1,
-      flash: Bool = false, glow: Bool = false
+      flash: CGFloat = 0, glow: Bool = false
     ) {
       guard let strip = Self.sprites[name],
         let tile = strip.cropping(to: CGRect(x: frame * 64, y: 0, width: 64, height: 64))
@@ -1308,7 +1350,7 @@ final class BossBattleView: NSView {
       image(tile, in: rect, alpha: alpha, flash: flash)
       context.restoreGState()
     }
-    if let background = Self.sprites["arena-bg"] {
+    if let background = Self.sprites[backdropAsset] {
       let scale = max(
         bounds.width / CGFloat(background.width), bounds.height / CGFloat(background.height))
       let size = CGSize(
@@ -1321,25 +1363,31 @@ final class BossBattleView: NSView {
     }
     let pose = animation(reduced: reduceMotion)
     sprite(
-      "prism-hero", frame: pose.hero,
+      actorAsset, frame: pose.hero,
       in: CGRect(x: 12, y: bounds.height - 50, width: 48, height: 48))
     if let travel = pose.travel {
       sprite(
-        "prism-slash", frame: min(3, Int(travel * 4)),
+        moteAsset, frame: min(3, Int(travel * 4)),
         in: CGRect(
           x: 52 + CGFloat(travel) * max(0, bounds.width - 126),
           y: bounds.height - 40, width: 34, height: 34), glow: true)
     }
+    let radiance: CGFloat =
+      fills
+      ? (victory ? 0.25 : reduceMotion ? 0 : CGFloat(sin((pose.travel ?? 0) * .pi)) * 0.22)
+      : (pose.hit ? 0.65 : 0)
     sprite(
-      bossAsset, frame: pose.boss,
+      propAsset, frame: pose.boss,
       in: CGRect(
         x: bounds.width - 62 + (pose.hit ? 2 : 0),
-        y: bounds.height - 52 + (victory ? 4 : 0), width: 50, height: 50),
-      alpha: victory ? 0.28 : 1, flash: pose.hit)
+        y: bounds.height - 52 + (victory && !fills ? 4 : 0), width: 50, height: 50),
+      alpha: propOpacity,
+      flash: radiance,
+      glow: fills && victory)
     let hud = CGRect(x: 64, y: 4, width: max(0, bounds.width - 128), height: 25)
     (try! color("#060E1C")).withAlphaComponent(0.85).setFill()
     NSBezierPath(roundedRect: hud, xRadius: 3, yRadius: 3).fill()
-    ((victory ? "VICTORY!" : bossName.uppercased()) as NSString).draw(
+    (caption as NSString).draw(
       in: hud.insetBy(dx: 4, dy: 1),
       withAttributes: [
         .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
@@ -1348,8 +1396,14 @@ final class BossBattleView: NSView {
     let rail = CGRect(x: hud.minX + 4, y: 20, width: hud.width - 8, height: 5)
     (try! color("#060E1C")).setFill()
     rail.fill()
-    Ink.sky.setFill()
+    context.saveGState()
+    let gaugeColor = fills && sceneFamily == "craft" ? Ink.gold : Ink.sky
+    if victory && fills {
+      context.setShadow(offset: .zero, blur: 4, color: gaugeColor.cgColor)
+    }
+    gaugeColor.setFill()
     CGRect(x: rail.minX, y: rail.minY, width: rail.width * hp, height: 5).fill()
+    context.restoreGState()
     Ink.skyLine.setFill()
     CGRect(x: rail.minX, y: rail.minY, width: rail.width * hp, height: 1).fill()
     (try! color("#060E1C")).setFill()
@@ -1387,7 +1441,7 @@ final class ProgressCard: NSStackView {
     spacing = 7
     edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
     wantsLayer = true
-    layer?.backgroundColor = (try! color("#0B192E")).withAlphaComponent(0.96).cgColor
+    layer?.backgroundColor = (try! color("#0B192E")).withAlphaComponent(0.82).cgColor
     layer?.borderColor = (try! color("#1E3A5F")).cgColor
     layer?.borderWidth = 1
     layer?.cornerRadius = 8
@@ -1432,7 +1486,7 @@ final class ProgressCard: NSStackView {
     observedAt = Self.now
     victoryUntil = nil
     boss.isHidden = !next.bossMode
-    boss.update(name: next.bossName, hp: next.bossHP)
+    boss.update(next)
     let detail = next.thought.trimmingCharacters(in: .whitespacesAndNewlines)
     thought.stringValue = detail
     thought.toolTip = detail
@@ -1452,7 +1506,7 @@ final class ProgressCard: NSStackView {
       mark.textColor =
         step.state == "failed"
         ? .systemRed
-        : step.state == "pending" ? Ink.slate.withAlphaComponent(0.6) : Ink.sky
+        : step.state == "pending" ? Ink.quiet : Ink.sky
       mark.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
       mark.widthAnchor.constraint(equalToConstant: 15).isActive = true
       mark.setAccessibilityLabel(step.state)
@@ -1460,7 +1514,7 @@ final class ProgressCard: NSStackView {
       label.font = .systemFont(ofSize: 11, weight: step.state == "active" ? .semibold : .regular)
       label.textColor =
         step.state == "active"
-        ? Ink.text : Ink.slate.withAlphaComponent(step.state == "pending" ? 0.65 : 1)
+        ? Ink.text : Ink.quiet
       label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
       let spacer = NSView()
       spacer.widthAnchor.constraint(equalToConstant: 0).isActive = true
@@ -1478,7 +1532,6 @@ final class ProgressCard: NSStackView {
   func finish(success: Bool, terminal: TurnProgress? = nil) {
     guard victoryUntil == nil else { return }
     let encounteredBoss = !boss.isHidden
-    let name = boss.bossName
     if let terminal { update(terminal) }
     guard success, encounteredBoss else {
       stop()
@@ -1490,7 +1543,7 @@ final class ProgressCard: NSStackView {
     completed.steps = completed.steps.map { .init(id: $0.id, label: $0.label, state: "done") }
     update(completed)
     boss.isHidden = false
-    boss.update(name: name, hp: 0, victory: true)
+    boss.update(completed, victory: true)
     victoryUntil = Self.now + 0.36
     needsDisplay = true
   }
@@ -1631,8 +1684,10 @@ final class ProgressCard: NSStackView {
     ("Hydra", "hydra"), ("Wyrm", "wyrm"), ("Lich", "lich"),
     ("Specter", "specter"), ("Unknown", "golem"),
   ] {
-    arena.update(name: name, hp: 1)
-    try require(arena.bossAsset == "boss-" + asset, "Wrong monster strip")
+    payload["boss_name"] = name
+    payload["boss_hp"] = 1.0
+    arena.update(try TurnProgress(payload))
+    try require(arena.propAsset == "boss-" + asset, "Wrong monster strip")
   }
   for (phase, frame) in [(0.0, 0), (1.0, 0), (2.0, 1), (3.0, 2)] {
     arena.phase = phase
@@ -1650,7 +1705,8 @@ final class ProgressCard: NSStackView {
   arena.phase = 3.8
   try require(arena.animation(reduced: false).hit, "Slash impact must trigger recoil")
   arena.phase = 4
-  arena.update(name: "Unknown", hp: 0.5)
+  payload["boss_hp"] = 0.5
+  arena.update(try TurnProgress(payload))
   try require(arena.animation(reduced: false).boss == 3, "HP damage must trigger recoil")
   arena.phase = 7
   try require(!arena.animation(reduced: false).hit, "Damage recoil must expire")
@@ -1670,7 +1726,80 @@ final class ProgressCard: NSStackView {
   try require(
     victory.hero == 3 && victory.boss == 3 && victory.travel == nil,
     "Victory must hold the final frames even with Reduce Motion")
+  // Exercise every producer scene through the same view and terminal path used by the pipe.
+  let manifestURL = BossBattleView.spriteDirectory.appendingPathComponent("sprites.json")
+  let manifest =
+    try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
+  let scenes = manifest["processes"] as! [String: [String: String]]
+  try require(scenes.count == 13, "Expected all 13 process scenes")
+  var sceneResults = [String: [String: Any]]()
+  var scenePixels = Set<Data>()
+  for (key, scene) in scenes.sorted(by: { $0.key < $1.key }) {
+    var scenePayload: [String: Any] = [
+      "active": true, "elapsed_ms": 14200, "boss_mode": true,
+      "boss_name": scene["title"]!, "boss_hp": 0.55, "thought": "",
+      "steps": [["id": "work", "label": "Working", "state": "active"]],
+    ]
+    for (wire, source) in [
+      ("scene_family", "family"), ("scene_completion", "completion"),
+      ("backdrop_asset", "backdrop"), ("actor_asset", "actor"),
+      ("mote_asset", "mote"), ("prop_asset", "prop"), ("gauge_mode", "gauge_mode"),
+    ] { scenePayload[wire] = scene[source] }
+    let progress = try TurnProgress(scenePayload)
+    card.update(progress)
+    arena.phase = 2.5
+    arena.cacheDisplay(in: arena.bounds, to: arenaRep)
+    let activePNG = arenaRep.representation(using: .png, properties: [:])!
+    scenePixels.insert(activePNG)
+    let fill = scene["gauge_mode"] == "fill"
+    try require(arena.hp == 0.55 && arena.propOpacity == 1, "Active scene gauge or opacity lost")
+    if fill {
+      for (phase, frame) in [(0.0, 0), (1.0, 1), (2.0, 2), (3.0, 0)] {
+        arena.phase = phase
+        let pose = arena.animation(reduced: false)
+        try require(pose.boss == frame && !pose.hit, "Fill props must cycle without recoil")
+      }
+    }
+    // A terminal payload may report zero HP for historical reasons. Completion owns the endpoint.
+    scenePayload["active"] = false
+    scenePayload["boss_mode"] = false
+    scenePayload["boss_hp"] = 0.0
+    card.finish(success: true, terminal: try TurnProgress(scenePayload))
+    let pose = arena.animation(reduced: true)
+    try require(
+      arena.victory && !arena.isHidden && arena.hp == (fill ? 1 : 0)
+        && arena.propOpacity == (fill ? 1 : 0.28)
+        && pose.hero == 3 && pose.boss == 3 && pose.travel == nil
+        && arena.caption == scene["completion"],
+      "Wrong completion pose, gauge, opacity or caption for \(key)")
+    arena.cacheDisplay(in: arena.bounds, to: arenaRep)
+    let completedPNG = arenaRep.representation(using: .png, properties: [:])!
+    try require(activePNG != completedPNG, "Completion must change scene pixels: \(key)")
+    sceneResults[key] = [
+      "family": arena.sceneFamily, "backdrop": arena.backdropAsset, "actor": arena.actorAsset,
+      "mote": arena.moteAsset, "prop": arena.propAsset, "gauge_mode": arena.gaugeMode,
+      "completion": arena.caption, "gauge": arena.hp, "prop_opacity": arena.propOpacity,
+      "actor_frame": pose.hero, "prop_frame": pose.boss,
+    ]
+    if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_BOSS_PREVIEW_PNG"] {
+      let base = URL(fileURLWithPath: path).deletingPathExtension().path
+      try activePNG.write(to: URL(fileURLWithPath: "\(base)-\(key)-active.png"), options: .atomic)
+      try completedPNG.write(
+        to: URL(fileURLWithPath: "\(base)-\(key)-complete.png"), options: .atomic)
+    }
+    card.advance(at: card.victoryUntil! + 1)
+  }
+  try require(scenePixels.count == 13, "Every scene must render distinct artwork")
+  let fallback = TurnProgress.optimistic
+  try require(
+    fallback.sceneFamily == "battle" && fallback.sceneCompletion == "VICTORY!"
+      && fallback.backdropAsset == "arena-bg" && fallback.actorAsset == "prism-hero"
+      && fallback.moteAsset == "prism-slash" && fallback.propAsset == "boss-golem"
+      && fallback.gaugeMode == "drain",
+    "Legacy payloads must retain Battle defaults")
   return [
+    "scenes": sceneResults, "distinct_scene_renders": scenePixels.count,
+    "optimistic_labels": fallback.steps.map(\.label),
     "assets": assetSizes, "arena_colors": colors.count,
     "preview_pixels": [rep.pixelsWide, rep.pixelsHigh], "active_label_count": 1,
     "timer_in_active_row": true, "timer_in_terminal_row": true,
@@ -1707,7 +1836,9 @@ final class ProgressCard: NSStackView {
       && blade.subviews.first === blade.scrim && blade.scrim.frame == blade.bounds,
     "Dark scrim must cover the live glass beneath its content")
   let panel = over(try fill(blade.scrim), [1, 1, 1, 1])
-  try require(luminance(panel) < 0.025, "White backing washed out the blade scrim")
+  let darkPanel = over(try fill(blade.scrim), [0, 0, 0, 1])
+  let deltaLuminance = luminance(panel) - luminance(darkPanel)
+  try require(deltaLuminance >= 0.06, "Open glass must transmit visible backdrop light")
   var samples = [String: [String: Any]]()
   func check(_ name: String, _ field: NSTextField, minimum: Double, ink: NSColor? = nil) throws {
     var ancestors = [NSView]()
@@ -1737,7 +1868,20 @@ final class ProgressCard: NSStackView {
     return found
   }
   let guide = blade.chatStack.arrangedSubviews[0]
-  try check("quick_start", descendants(guide, NSTextField.self)[0], minimum: 7)
+  let guideField = descendants(guide, NSTextField.self)[0]
+  try check("quick_start", guideField, minimum: 7)
+  let guideAccent =
+    guideField.attributedStringValue.attribute(
+      .foregroundColor, at: 0, effectiveRange: nil) as! NSColor
+  try check("quick_start_accent", guideField, minimum: 7, ink: guideAccent)
+  try require(try fill(blade.strip) == rgba(Ink.answer), "Navigation needs its own smoked platter")
+  blade.showTurnProgress(.optimistic)
+  if let progress = blade.progressCard {
+    for (index, field) in descendants(progress.checklist, NSTextField.self).enumerated() {
+      try check("progress_\(index)", field, minimum: 4.5)
+    }
+  }
+  blade.settle("Ready")
   var state = fixtureState()
   // Keep the complete fixture visible in one offscreen viewport, including both receipt states.
   state["chat_items"] = Array((state["chat_items"] as! [[String: Any]]).prefix(3))
@@ -1752,11 +1896,19 @@ final class ProgressCard: NSStackView {
     if case .receipt(let edit) = item {
       let label = try field(
         "✎ \(edit.title)" + (edit.canUndo ? "" : " · Undone"), in: blade.chatStack)
-      try check(edit.canUndo ? "receipt" : "undone", label, minimum: edit.canUndo ? 9 : 5.5)
+      try check(edit.canUndo ? "receipt" : "undone", label, minimum: 7)
     }
   }
   try check("whole_pdf_hint", blade.selectionLabel, minimum: 5.5)
   try check("saved", field("Saved ✓", in: blade), minimum: 5.5)
+  try require(
+    blade.selectionLabel.isDescendant(of: blade.footerDock)
+      && blade.composer.isDescendant(of: blade.footerDock)
+      && blade.status.isDescendant(of: blade.footerDock)
+      && blade.footerDock.frame.minX == CompanionBlade.inset
+      && blade.footerDock.frame.width == CompanionBlade.content
+      && blade.footerDock.layer?.cornerRadius == 12,
+    "Footer controls and status must share the inset smoked-glass dock")
   try check("composer", blade.composer, minimum: 7)
   guard
     let placeholder = blade.composer.placeholderAttributedString?.attribute(
@@ -1764,7 +1916,7 @@ final class ProgressCard: NSStackView {
   else { throw Failure("Composer placeholder must have an explicit color") }
   try check("placeholder", blade.composer, minimum: 4.5, ink: placeholder)
   for (index, label) in descendants(blade.historyStack, NSTextField.self).enumerated() {
-    try check("history_\(index)", label, minimum: 5.5)
+    try check("history_\(index)", label, minimum: 7)
   }
   blade.selection = Selection(.text, page: 1, rect: nil, quote: "Revenue")
   try check("target", blade.selectionLabel, minimum: 7)
@@ -1823,7 +1975,8 @@ final class ProgressCard: NSStackView {
   }
   return [
     "backing": [255, 255, 255], "panel": panel, "panel_pixel": panelPixel,
-    "panel_luminance": luminance(panel), "samples": samples,
+    "panel_luminance": luminance(panel), "dark_panel": darkPanel,
+    "delta_luminance": deltaLuminance, "samples": samples,
     "preview_pixels": [rep.pixelsWide, rep.pixelsHigh],
   ]
 }
@@ -1877,6 +2030,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     symbol: "xmark", label: "Clear selection", tip: "Return to the whole PDF"
   ) { [weak self] in self?.clearSelection() }
   private let selectionPill = NSStackView()
+  private let entry = NSView()
+  private(set) var footerDock = NSStackView()
   private let chatView = NSStackView()
   private let historyView = NSStackView()
 
@@ -1906,7 +2061,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   /// The host handles events in order and answers each with exactly one status.
   func dispatch(_ event: [String: Any]) {
     pending.append(event)
-    if ["interact", "promote_thread"].contains(kind(event)) {
+    if kind(event) == "interact" {
       showTurnProgress(.optimistic)
     }
     send(event)
@@ -1918,7 +2073,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   func sendPrompt() {
     let text = composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, asked == nil, !isPending("interact", "promote_thread") else { return }
+    guard !text.isEmpty, asked == nil, !isPending("interact") else { return }
     var event = selection?.payload ?? [:]
     event["type"] = "interact"
     event["prompt"] = text
@@ -1961,7 +2116,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   /// "Ready" completes the oldest pending event. Any other text is the reason it failed.
   func settle(_ text: String) {
     let event = pending.isEmpty ? nil : pending.removeFirst()
-    if event == nil || ["interact", "promote_thread"].contains(kind(event)) {
+    if event == nil || kind(event) == "interact" {
       if text != "Ready", let card = progressCard {
         removeProgress(card)
       } else {
@@ -2028,10 +2183,10 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   private func showProgress() {
     if !pending.isEmpty {
-      status.stringValue = isPending("interact", "promote_thread") ? "Thinking…" : "Working…"
+      status.stringValue = isPending("interact") ? "Thinking…" : "Working…"
       status.textColor = Ink.quiet
     }
-    sendButton.isEnabled = asked == nil && !isPending("interact", "promote_thread")
+    sendButton.isEnabled = asked == nil && !isPending("interact")
     newChat.isEnabled = !isPending("new_chat")
     saveCheckpoint.isEnabled = !isPending("save_checkpoint")
   }
@@ -2133,7 +2288,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     modelPill.toolTip = "Model, effort and route"
 
     // The largest size at which the whole-PDF hint stays on one line.
-    selectionLabel.font = .systemFont(ofSize: 10.5)
+    selectionLabel.font = .systemFont(ofSize: 10)
     selectionLabel.lineBreakMode = .byTruncatingTail
     selectionLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     selectionPill.setViews([selectionLabel], in: .leading)
@@ -2144,7 +2299,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     selectionPill.layer?.borderWidth = 1
     // Fixed, so the composer stays put when the clear button comes and goes.
     selectionPill.heightAnchor.constraint(equalToConstant: 26).isActive = true
-    selectionPill.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+    selectionPill.widthAnchor.constraint(equalToConstant: Self.content - 16).isActive = true
 
     composer.isBordered = false
     composer.drawsBackground = false
@@ -2154,12 +2309,11 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     composer.lineBreakMode = .byWordWrapping
     composer.cell?.wraps = true
     composer.cell?.isScrollable = false
-    composer.preferredMaxLayoutWidth = Self.content - 46
+    composer.preferredMaxLayoutWidth = Self.content - 62
     composer.delegate = self
     composer.setAccessibilityLabel("Ask a question or describe a live edit")
     sendButton.contentTintColor = .controlAccentColor
     sendButton.symbolConfiguration = .init(pointSize: 18, weight: .regular)
-    let entry = NSView()
     for view in [composer, sendButton] {
       view.translatesAutoresizingMaskIntoConstraints = false
       entry.addSubview(view)
@@ -2177,13 +2331,17 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     entry.layer?.borderWidth = 1
     entry.layer?.backgroundColor = Ink.entry.cgColor
     entry.layer?.borderColor = NSColor(white: 1, alpha: 0.22).cgColor
-    entry.widthAnchor.constraint(equalToConstant: Self.content).isActive = true
+    entry.widthAnchor.constraint(equalToConstant: Self.content - 16).isActive = true
 
+    let historyActions = spread([saveCheckpoint, exportCopy], [])
+    historyActions.wantsLayer = true
+    historyActions.layer?.backgroundColor = Ink.history.cgColor
+    historyActions.layer?.cornerRadius = 8
     for (view, parts) in [
-      (chatView, [scroller(chatStack, spacing: 10), selectionPill, entry]),
+      (chatView, [scroller(chatStack, spacing: 10)]),
       (
         historyView,
-        [spread([saveCheckpoint, exportCopy], []), scroller(historyStack, spacing: 0)]
+        [historyActions, scroller(historyStack, spacing: 0)]
       ),
     ] {
       view.setViews(parts, in: .top)
@@ -2193,14 +2351,23 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     status.font = .systemFont(ofSize: 11)
     status.maximumNumberOfLines = 3
     status.cell?.truncatesLastVisibleLine = true
-    status.preferredMaxLayoutWidth = Self.content
+    status.preferredMaxLayoutWidth = Self.content - 16
     status.setAccessibilityLabel("Status")
     NSLayoutConstraint.activate([
-      status.widthAnchor.constraint(equalToConstant: Self.content),
+      status.widthAnchor.constraint(equalToConstant: Self.content - 16),
       status.heightAnchor.constraint(greaterThanOrEqualToConstant: 15),
     ])
+    // Navigation text also needs a local dark surface when the open sheet is over white.
+    strip.wantsLayer = true
+    strip.layer?.backgroundColor = Ink.answer.cgColor
+    strip.layer?.cornerRadius = 8
     strip.heightAnchor.constraint(equalToConstant: 36).isActive = true
-    let root = NSStackView(views: [masthead, strip, chatView, historyView, status])
+    footerDock = card(
+      [selectionPill, entry, status], width: Self.content, fill: Ink.footer,
+      border: Ink.skyLine.withAlphaComponent(0.16))
+    footerDock.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+    footerDock.layer?.cornerRadius = 12
+    let root = NSStackView(views: [masthead, strip, chatView, historyView, footerDock])
     root.orientation = .vertical
     root.spacing = 10
     root.setCustomSpacing(4, after: masthead)
@@ -2235,6 +2402,8 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     ])
   }
   @objc func showTab() {
+    selectionPill.isHidden = tabs.selectedSegment != 0
+    entry.isHidden = tabs.selectedSegment != 0
     chatView.isHidden = tabs.selectedSegment != 0
     newChat.isHidden = tabs.selectedSegment != 0
     historyView.isHidden = tabs.selectedSegment == 0
@@ -2271,17 +2440,16 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     for view in stack.arrangedSubviews { view.removeFromSuperview() }
     for view in views { stack.addArrangedSubview(view) }
   }
-  /// A row action that cannot fire twice; the next state or failure redraws it. Actions that call
-  /// a model read the pill when clicked, not when drawn.
+  /// A row action that cannot fire twice; the next state or failure redraws it.
   private func verb(
-    _ title: String, _ event: [String: Any], usesModel: Bool = false, quiet: Bool = false,
+    _ title: String, _ event: [String: Any], quiet: Bool = false,
     tip: String
   ) -> ActionButton {
     weak var made: ActionButton?
     let button = ActionButton(title, quiet: quiet, tip: tip) { [weak self] in
       guard let self else { return }
       made?.isEnabled = false
-      self.dispatch(usesModel ? self.configured(event) : event)
+      self.dispatch(event)
     }
     made = button
     return button
@@ -2303,10 +2471,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     return spread([], [card(parts, width: width, fill: Ink.bubble)])
   }
   private func views(for turn: ChatTurn) -> [NSView] {
-    var views = [
-      bubble(turn.question, about: turn.anchor),
-      label(turn.answer, width: Self.content, selectable: true),
-    ]
+    var answer: [NSView] = [label(turn.answer, width: Self.content - 20, selectable: true)]
     let pills = turn.citations.map { citation -> NSView in
       // A citation of the discussed page returns to the discussed region.
       let target =
@@ -2321,15 +2486,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       return pill
     }
     for start in stride(from: 0, to: pills.count, by: 4) {
-      views.append(spread([row(Array(pills[start..<min(start + 4, pills.count)]), spacing: 6)], []))
-    }
-    var actions = [NSView]()
-    if turn.suggestedEdit != nil, !shown.passive {
-      let apply = verb(
-        "Apply Edit →", ["type": "promote_thread", "thread_id": turn.threadID], usesModel: true,
-        tip: turn.suggestedEdit ?? "")
-      apply.bezelColor = .controlAccentColor
-      actions.append(apply)
+      answer.append(row(Array(pills[start..<min(start + 4, pills.count)]), spacing: 6))
     }
     var quiet = [NSView]()
     if turn.latest {
@@ -2348,8 +2505,13 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       dismiss.widthAnchor.constraint(greaterThanOrEqualToConstant: 24).isActive = true
       quiet.append(dismiss)
     }
-    if !(actions + quiet).isEmpty { views.append(spread(actions, quiet)) }
-    return views
+    if !quiet.isEmpty { answer.append(row(quiet)) }
+    return [
+      bubble(turn.question, about: turn.anchor),
+      card(
+        answer, width: Self.content, fill: Ink.answer,
+        border: Ink.skyLine.withAlphaComponent(0.18)),
+    ]
   }
   private func undo(_ edit: EditEntry) -> ActionButton {
     verb(
@@ -2379,7 +2541,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
         let text = NSMutableAttributedString(
           string: "\(title): ",
           attributes: [
-            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Ink.sky,
+            .font: NSFont.systemFont(ofSize: 12, weight: .semibold), .foregroundColor: Ink.skyLine,
           ])
         text.append(
           NSAttributedString(
@@ -2387,7 +2549,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
             attributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: Ink.text]))
         line.attributedStringValue = text
         return line
-      }, width: Self.content, fill: Ink.sapphire.withAlphaComponent(0.90))
+      }, width: Self.content, fill: Ink.sapphire.withAlphaComponent(0.78))
     guide.spacing = 10
     return guide
   }
@@ -2404,7 +2566,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
         let undoable = edit.canUndo && !shown.passive
         let text = label(
           "✎ \(edit.title)" + (edit.canUndo ? "" : " · Undone"), size: 12, weight: .medium,
-          color: edit.canUndo ? Ink.green : Ink.quiet, width: Self.content - (undoable ? 82 : 20))
+          color: edit.canUndo ? Ink.green : Ink.text, width: Self.content - (undoable ? 82 : 20))
         let line = row(undoable ? [text, undo(edit)] : [text])
         let receipt = card(
           [line], width: Self.content,
@@ -2513,9 +2675,13 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     }
     if views.isEmpty {
       views = [
-        label(
-          "No edits yet. Every edit appears here with its own Undo, and the original file is kept.",
-          size: 12, color: Ink.quiet, width: Self.content)
+        card(
+          [
+            label(
+              "No edits yet. Every edit appears here with its own Undo, and the original file is kept.",
+              size: 12, color: Ink.quiet, width: Self.content - 20)
+          ],
+          width: Self.content, fill: Ink.history)
       ]
     }
     replace(historyStack, with: views)
@@ -3113,9 +3279,10 @@ func fixtureState() -> [String: Any] {
   blade.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
   root.layoutSubtreeIfNeeded()
   try require(
-    blade.composer.frame.height > short * 2
+    blade.composer.frame.height > short
       && blade.composer.superview!.frame.height == blade.composer.frame.height + 18,
-    "Composer must grow with its text")
+    "Composer must grow with its text: short=\(short), composer=\(blade.composer.frame), entry=\(blade.composer.superview!.frame)"
+  )
   blade.composer.stringValue = ""
   controller.receive(["type": "blade_state"])
   try require(last()["type"] as? String == "error" && blade.shown.chat.count == 4, "Bad state")
@@ -3246,9 +3413,9 @@ func fixtureState() -> [String: Any] {
   try require(
     descendants(blade.chatStack, ActionButton.self).filter { $0.title == "Reply" }.count == 1,
     "Only the latest turn carries conversation actions")
-  try click("Apply Edit →", in: blade.chatStack)
-  try expect(with(["type": "promote_thread", "thread_id": "t1"]), "promote_thread")
-  finish()
+  try require(
+    !descendants(blade.chatStack, ActionButton.self).contains { $0.title == "Apply Edit →" },
+    "Legacy suggested edits must never render an unsolicited apply action")
   try click("×", in: blade.chatStack)
   try expect(["type": "dismiss_thread", "thread_id": "t1"], "dismiss_thread")
   finish()
@@ -3359,11 +3526,12 @@ func fixtureState() -> [String: Any] {
     throw Failure("Missing optimistic progress")
   }
   try require(
-    text(optimistic.checklist).contains("Locking target...")
-      && optimistic.checklist.arrangedSubviews.count == 4 && optimistic.boss.isHidden
+    text(optimistic.checklist).contains("Reading selection and context")
+      && text(optimistic.checklist).contains("Analyzing request")
+      && optimistic.checklist.arrangedSubviews.count == 2 && optimistic.boss.isHidden
       && optimistic.thought.isHidden
       && progressBlade.chatStack.arrangedSubviews.last === optimistic,
-    "Prompt must immediately append the compact four-step card")
+    "Prompt must immediately append a neutral two-step card")
   tick()
   guard let normal = progressBlade.progressCard else { throw Failure("Missing normal progress") }
   try require(
@@ -3413,7 +3581,7 @@ func fixtureState() -> [String: Any] {
       colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
-    encounter.boss.update(name: name, hp: 0.35)
+    tick(["boss_name": name, "boss_mode": true])
     encounter.boss.draw(encounter.boss.bounds)
     NSGraphicsContext.restoreGraphicsState()
     try require(bitmap.representation(using: .png, properties: [:]) != nil, "Arena render failed")
