@@ -451,7 +451,15 @@ let iceSlate = NSColor(srgbRed: 0x94 / 255, green: 0xA3 / 255, blue: 0xB8 / 255,
 let deepNavy = NSColor(srgbRed: 0x09 / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 1)
 let sapphire = NSColor(srgbRed: 0x10 / 255, green: 0x2A / 255, blue: 0x4C / 255, alpha: 1)
 let iceHairline = NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.18)
-let receiptGreen = NSColor(srgbRed: 0.36, green: 0.84, blue: 0.53, alpha: 1)
+let receiptGreen = NSColor(srgbRed: 134 / 255, green: 239 / 255, blue: 172 / 255, alpha: 1)
+let panelScrim = NSColor(srgbRed: 8 / 255, green: 17 / 255, blue: 31 / 255, alpha: 0.89)
+let promptFill = NSColor(srgbRed: 15 / 255, green: 34 / 255, blue: 61 / 255, alpha: 0.90)
+let receiptFill = NSColor(srgbRed: 10 / 255, green: 41 / 255, blue: 34 / 255, alpha: 0.90)
+let receiptBorder = NSColor(srgbRed: 52 / 255, green: 211 / 255, blue: 153 / 255, alpha: 0.36)
+let checkpointFill = NSColor(srgbRed: 36 / 255, green: 27 / 255, blue: 11 / 255, alpha: 0.90)
+let checkpointBorder = NSColor(srgbRed: 251 / 255, green: 191 / 255, blue: 36 / 255, alpha: 0.35)
+let selectionFill = NSColor(srgbRed: 12 / 255, green: 37 / 255, blue: 66 / 255, alpha: 0.90)
+let composerFill = NSColor(srgbRed: 6 / 255, green: 13 / 255, blue: 24 / 255, alpha: 0.88)
 
 class CanvasPanel: NSPanel {
   override var canBecomeKey: Bool { true }
@@ -901,6 +909,23 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     glass.layer?.masksToBounds = true
     glass.appearance = NSAppearance(named: .darkAqua)
 
+    // Material alone follows the host window. This scrim holds contrast over white.
+    let scrim = NSView()
+    scrim.identifier = NSUserInterfaceItemIdentifier("glass-scrim")
+    scrim.wantsLayer = true
+    scrim.layer?.backgroundColor = panelScrim.cgColor
+    scrim.layer?.borderColor = iceHairline.withAlphaComponent(0.20).cgColor
+    scrim.layer?.borderWidth = 1
+    scrim.layer?.cornerRadius = 14
+    scrim.translatesAutoresizingMaskIntoConstraints = false
+    glass.addSubview(scrim)
+    NSLayoutConstraint.activate([
+      scrim.topAnchor.constraint(equalTo: glass.topAnchor),
+      scrim.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
+      scrim.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+      scrim.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+    ])
+
     handle = ActionButton("‹") { [weak self] in self?.toggleCollapsed() }
       .labeled("Expand Glass (⌘\\)")
     handle.isBordered = false
@@ -953,10 +978,14 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     chipRow.wantsLayer = true
     chipRow.layer?.cornerRadius = 7
 
-    composer.placeholderString = Blade.placeholder
     composer.setAccessibilityLabel(Blade.placeholder)
     composer.delegate = self
     composer.font = .systemFont(ofSize: 13)
+    composer.drawsBackground = true
+    composer.backgroundColor = composerFill
+    composer.textColor = .white
+    composer.placeholderAttributedString = NSAttributedString(
+      string: Blade.placeholder, attributes: [.foregroundColor: mutedText])
     composer.cell?.wraps = true
     composer.cell?.isScrollable = false
     composer.bezelStyle = .squareBezel
@@ -1042,7 +1071,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
   // MARK: Rendering
 
-  func text(_ value: String, size: CGFloat = 12, color: NSColor = .labelColor) -> NSTextField {
+  func text(_ value: String, size: CGFloat = 12, color: NSColor = .white) -> NSTextField {
     let label = NSTextField(wrappingLabelWithString: value)
     label.font = .systemFont(ofSize: size)
     label.textColor = color
@@ -1060,7 +1089,15 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     if let tint {
       block.wantsLayer = true
       block.layer?.cornerRadius = 8
-      block.layer?.backgroundColor = tint.withAlphaComponent(0.14).cgColor
+      let fill =
+        tint == receiptGreen ? receiptFill : tint == checkpointGold ? checkpointFill : promptFill
+      let border =
+        tint == receiptGreen
+        ? receiptBorder
+        : tint == checkpointGold ? checkpointBorder : iceHairline.withAlphaComponent(0.22)
+      block.layer?.backgroundColor = fill.cgColor
+      block.layer?.borderColor = border.cgColor
+      block.layer?.borderWidth = 1
       block.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 8, right: 10)
     }
     stream.addArrangedSubview(block)
@@ -1100,7 +1137,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       ? "Replying to this thread" : selection.map { "Selection: " + $0.label }
     chipRow.isHidden = showsHistory
     chipRow.layer?.backgroundColor =
-      label == nil ? nil : glassBlue.withAlphaComponent(0.18).cgColor
+      label == nil ? nil : selectionFill.cgColor
+    chipRow.layer?.borderColor = glassBlue.withAlphaComponent(0.48).cgColor
+    chipRow.layer?.borderWidth = label == nil ? 0 : 1
     chipLabel.stringValue = label ?? Blade.targetHint
     chipLabel.textColor = label == nil ? mutedText : glassBlue
     chipLabel.toolTip = label
@@ -1227,8 +1266,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
     // At this inset "⌥-drag" wraps whole instead of splitting after its hyphen.
     card.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 12, right: 14)
-    card.layer?.backgroundColor = deepNavy.withAlphaComponent(0.72).cgColor
-    card.layer?.borderColor = iceHairline.cgColor
+    card.layer?.backgroundColor = deepNavy.withAlphaComponent(0.90).cgColor
+    card.layer?.borderColor = iceHairline.withAlphaComponent(0.22).cgColor
     card.layer?.borderWidth = 1
   }
   func renderReceipt(_ item: [String: Any]) {
@@ -1804,6 +1843,63 @@ func selfTest() throws {
     surface.layoutSubtreeIfNeeded()
   }
   draw()
+  let scrim = surface.subviews.first!
+  try check(
+    scrim.identifier?.rawValue == "glass-scrim" && scrim.frame == surface.bounds
+      && surface.subviews.last === hud.handle, "full-frame scrim behind page and handle")
+  // WCAG 2.1 relative luminance, after source-over compositing actual view fills.
+  // White is the brightest possible backing, independent of the system material.
+  func over(_ foreground: NSColor, _ background: NSColor) -> NSColor {
+    let f = foreground.usingColorSpace(.sRGB)!
+    let b = background.usingColorSpace(.sRGB)!
+    let a = f.alphaComponent
+    return NSColor(
+      srgbRed: f.redComponent * a + b.redComponent * (1 - a),
+      green: f.greenComponent * a + b.greenComponent * (1 - a),
+      blue: f.blueComponent * a + b.blueComponent * (1 - a), alpha: 1)
+  }
+  func luminance(_ color: NSColor) -> CGFloat {
+    let c = color.usingColorSpace(.sRGB)!
+    func linear(_ v: CGFloat) -> CGFloat {
+      v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
+    }
+    return 0.2126 * linear(c.redComponent) + 0.7152 * linear(c.greenComponent)
+      + 0.0722 * linear(c.blueComponent)
+  }
+  var contrast: [String: CGFloat] = [:]
+  func measure(
+    _ name: String, _ field: NSTextField, minimum: CGFloat,
+    foreground: NSColor? = nil
+  ) throws {
+    var layers: [NSColor] = []
+    if field.drawsBackground { layers.append(field.backgroundColor!) }
+    var current: NSView? = field
+    while let view = current, view !== surface {
+      if let color = view.layer?.backgroundColor, let fill = NSColor(cgColor: color) {
+        layers.append(fill)
+      }
+      current = view.superview
+    }
+    let backing = over(NSColor(cgColor: scrim.layer!.backgroundColor!)!, .white)
+    let background = layers.reversed().reduce(backing) { over($1, $0) }
+    let ink = over(foreground ?? field.textColor!, background)
+    let a = luminance(ink)
+    let b = luminance(background)
+    let ratio = (max(a, b) + 0.05) / (min(a, b) + 0.05)
+    contrast[name] = ratio
+    try check(ratio >= minimum, "over-white contrast \(name): \(ratio) < \(minimum)")
+  }
+  try measure("panel_muted", hud.status, minimum: 4.5)
+  try measure(
+    "guide_muted",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.textColor == mutedText
+    }!, minimum: 4.5)
+  try measure("composer", hud.composer, minimum: 7)
+  try measure(
+    "placeholder", hud.composer, minimum: 4.5,
+    foreground: hud.composer.placeholderAttributedString!.attribute(
+      .foregroundColor, at: 0, effectiveRange: nil) as? NSColor)
   let mastheads = all(Masthead.self, in: surface)
   try check(
     mastheads.count == 1 && mastheads[0].frame.height == 46
@@ -1834,9 +1930,11 @@ func selfTest() throws {
     visible(["Whole view · Hold ⌥ to click or ⌥-drag an area"]) && hud.chipClear.isHidden,
     "unselected target hint")
   try check(
-    hud.composer.placeholderString == "Ask a question or describe a live edit…", "placeholder")
+    hud.composer.placeholderAttributedString?.string == "Ask a question or describe a live edit…",
+    "placeholder")
   hud.selection = region
   draw()
+  try measure("selection", hud.chipLabel, minimum: 4.5)
   try check(
     visible(["Selection: Region 30×40"]) && !visible([Blade.targetHint])
       && !hud.chipClear.isHidden, "selected target chip")
@@ -1851,6 +1949,17 @@ func selfTest() throws {
   hud.pendingPrompt = nil
   hud.state = blade
   draw()
+  try measure(
+    "panel_primary",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.textColor == .white && $0.superview?.layer?.backgroundColor == nil
+    }!, minimum: 7)
+  try measure("prompt", all(NSTextField.self, in: hud.stream).first!, minimum: 7)
+  try measure(
+    "receipt",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.textColor == receiptGreen
+    }!, minimum: 9)
   try check(!visible(["Edit live"]), "a conversation replaces the quick start")
   try check(
     ModelControls.efforts.first?.0 == "auto"
@@ -1956,7 +2065,12 @@ func selfTest() throws {
     hud.tabs.label(forSegment: 1) == "History (1)" && visible(["+ Save"])
       && !visible(["+ New"]) && !visible(["⊕"]) && !visible([Blade.targetHint]),
     "History actions")
-  emit(["ok": true])
+  try measure(
+    "checkpoint",
+    all(NSTextField.self, in: hud.stream).first {
+      $0.textColor == checkpointGold
+    }!, minimum: 7)
+  emit(["ok": true, "over_white_contrast": contrast])
 }
 do {
   if arguments.contains("--self-test") {

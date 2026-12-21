@@ -1465,6 +1465,30 @@ class ServerTests(FixtureCase):
             def evaluate(script):
                 return act("evaluate", script=script)["result"]
 
+            def assert_over_white_contrast(selector, minimum, pseudo=None):
+                ratio = evaluate("""(() => {
+                  const node = document.querySelector(""" + json.dumps(selector) + """);
+                  const rgba = value => {
+                    const p = value.match(/[\\d.]+/g).map(Number);
+                    return [...p.slice(0,3), p.length > 3 ? p[3] : 1];
+                  };
+                  const over = (f,b) => f.slice(0,3).map((c,i) => c*f[3]+b[i]*(1-f[3]));
+                  const lum = c => c.map(v => v/255).map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4)
+                    .reduce((n,v,i) => n+v*[.2126,.7152,.0722][i],0);
+                  const layers = [];
+                  for (let el=node; el; el=el.parentElement) {
+                    layers.unshift(rgba(getComputedStyle(el).backgroundColor));
+                    if (el.matches('aside')) break;
+                  }
+                  const bg = layers.reduce((b,f) => over(f,b), [255,255,255]);
+                  const style = getComputedStyle(node,""" + json.dumps(pseudo) + """);
+                  const ink = rgba(style.color);
+                  ink[3] *= Number(style.opacity);
+                  const a = lum(over(ink,bg)), b = lum(bg);
+                  return (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+                })()""")
+                self.assertGreaterEqual(ratio, minimum, (selector, pseudo, ratio))
+
             def wait(expression):
                 # Observe real DOM changes without eval, which the UI CSP rejects.
                 evaluate(
@@ -1480,6 +1504,11 @@ class ServerTests(FixtureCase):
             act("viewport", width=1280, height=900)
             act("navigate", url=server.url, waitUntil="load")
             self.assertTrue(evaluate("window.__GLASS_READY__"))
+            evaluate("document.body.style.background = '#fff'")
+            assert_over_white_contrast('.quick-start dd', 7)
+            assert_over_white_contrast('#question', 7)
+            assert_over_white_contrast('#question', 4.5, '::placeholder')
+            assert_over_white_contrast('#anchorLabel', 4.5)
             self.assertEqual(
                 evaluate("document.querySelector('.blade-brand').textContent"),
                 "agent-doglass",
@@ -1610,6 +1639,7 @@ class ServerTests(FixtureCase):
             act("click", selector="#chat .thread button:text-is('Apply Edit →')")
             wait("document.getElementById('historyTab').textContent==='History (2)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 300)
+            assert_over_white_contrast('#chat .receipt p', 9)
             act("click", selector="#chat .receipt >> nth=-1 >> button")
             wait("document.getElementById('historyTab').textContent==='History (1)'")
             self.assertEqual(self.model().sheets["Assumptions"].cells["B4"].value, 200)

@@ -2423,5 +2423,72 @@ class WarmCanvasTests(unittest.TestCase):
         self.assertEqual(self.log, ["browser"])
 
 
+class WhiteBackdropContrastTests(unittest.TestCase):
+    def test_rendered_overlay_contrast_over_white(self):
+        client = BrowseDaemonClient("glass-contrast-" + uuid.uuid4().hex[:12])
+        self.addCleanup(lambda: client.request({"action": "close"}) if client.ping() else None)
+        client.ensure_started(headed=False, cdp_port=None)
+        client.request({"action": "navigate", "url": "about:blank"})
+        overlay = (TOOL / "inspect-overlay.js").read_text().rstrip().rstrip(";")
+        script = r"""(() => {
+          document.documentElement.style.background = '#fff';
+          document.body.style.background = '#fff';
+          let root;
+          const attach = Element.prototype.attachShadow;
+          Element.prototype.attachShadow = function (options) {
+            const created = attach.call(this, options);
+            if (this.localName === 'agent-do-canvas') root = created;
+            return created;
+          };
+          let api;
+          try { api = """ + overlay + r"""; }
+          finally { Element.prototype.attachShadow = attach; }
+          api.setCollapsed(false);
+          const rgb = value => {
+            const parts = value.match(/[\d.]+/g).map(Number);
+            return [...parts.slice(0,3), parts.length > 3 ? parts[3] : 1];
+          };
+          const over = (f,b) => f.slice(0,3).map((c,i) => c*f[3]+b[i]*(1-f[3]));
+          const lum = c => c.map(v => v/255).map(v => v <= .04045 ? v/12.92 : ((v+.055)/1.055)**2.4)
+            .reduce((n,v,i) => n+v*[.2126,.7152,.0722][i],0);
+          const ratios = {};
+          function measure(name, selector, pseudo) {
+            const node = root.querySelector(selector);
+            const layers = [];
+            for (let el=node; el; el=el.parentElement) {
+              layers.unshift(rgb(getComputedStyle(el).backgroundColor));
+            }
+            const bg = layers.reduce((b,f) => over(f,b), [255,255,255]);
+            const style = getComputedStyle(node, pseudo);
+            const ink = rgb(style.color);
+            ink[3] *= Number(style.opacity);
+            const a = lum(over(ink,bg)), b = lum(bg);
+            ratios[name] = (Math.max(a,b)+.05)/(Math.min(a,b)+.05);
+          }
+          measure('guide', '.guide span');
+          measure('composer', 'textarea');
+          measure('placeholder', 'textarea', '::placeholder');
+          api.setBladeState({
+            chat_items:[
+              {kind:'thread',thread_id:'t1',turns:[{question:'Prompt',answer:'Answer',citations:[]}]},
+              {kind:'edit_receipt',tx_id:'tx1',summary:'Edited',anchor_label:'Requested edit',can_undo:true}
+            ], transactions:[], checkpoints:[{checkpoint_id:'cp1',number:1,label:'Saved'}],
+            active_edit_count:1, original:{available:true}, capabilities:{}
+          });
+          measure('prompt', '.card:not(.receipt)');
+          measure('receipt', '.receipt .summary');
+          measure('muted', '.receipt .muted');
+          root.querySelector('[data-hud="history"]').click();
+          measure('checkpoint', '.checkpoint .summary');
+          return ratios;
+        })()"""
+        ratios = client.request({"action": "evaluate", "script": script})["result"]
+        for surface, minimum in {"guide": 7, "composer": 7, "placeholder": 4.5,
+                                 "prompt": 7, "receipt": 9, "muted": 4.5,
+                                 "checkpoint": 7}.items():
+            with self.subTest(surface=surface):
+                self.assertGreaterEqual(ratios[surface], minimum)
+
+
 if __name__ == "__main__":
     unittest.main()

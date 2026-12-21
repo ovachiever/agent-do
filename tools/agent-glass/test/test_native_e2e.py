@@ -722,14 +722,24 @@ class NativeIntegrationTests(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
     def test_native_blade_self_test(self):
-        """The binary executes windowless layout, sprite loading, frame and progress assertions."""
+        """Execute windowless layout, sprites, progress and rendered-fill contrast assertions."""
         binary = design_native_bridge.ensure_canvas_glass_binary()
         done = subprocess.run(
             [str(binary), "--self-test"], capture_output=True, text=True,
             env={**os.environ, "AGENT_DO_GLASS_SPRITES_DIR": str(TOOL / "assets/sprites")},
         )
         self.assertEqual((done.returncode, done.stderr), (0, ""))
-        self.assertEqual(json.loads(done.stdout), {"ok": True})
+        receipt = json.loads(done.stdout)
+        self.assertTrue(receipt["ok"])
+        thresholds = {
+            "panel_primary": 7, "panel_muted": 4.5, "guide_muted": 4.5,
+            "composer": 7, "placeholder": 4.5, "selection": 4.5,
+            "prompt": 7, "receipt": 9, "checkpoint": 7,
+        }
+        self.assertEqual(set(receipt["over_white_contrast"]), set(thresholds))
+        for surface, minimum in thresholds.items():
+            with self.subTest(surface=surface):
+                self.assertGreaterEqual(receipt["over_white_contrast"][surface], minimum)
 
     def test_prompts_reuse_the_warm_streams_and_closing_the_hud_ends_them(self):
         self.write("App.tsx", "export const App = () => <h1>Before</h1>;")
