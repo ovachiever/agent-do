@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# Atomically tag, wait for multi-arch GitHub Release assets (macos-universal,
+# linux-x86_64, linux-arm64), verify live download URLs + SHA256SUMS, and update
+# Formula/agent-do.rb in ovachiever/homebrew-tap.
+#
+# Usage:
+#   ./bin/publish-release <vX.Y.Z|X.Y.Z> [--ref origin/main] [--sync-homebrew] [--skip-homebrew] [--dry-run]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="${AGENT_DO_PUBLISH_REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+
+fail() {
+    printf 'agent-do publish-release: %s\n' "$*" >&2
+    exit 1
+}
+
+RAW_VERSION=""
+REF="origin/main"
+SYNC_HOMEBREW=0
+SKIP_HOMEBREW=0
+DRY_RUN=0
+TAP_DIR=""
+EXPECTED_REPO="ovachiever/agent-do"
+TAP_REPO="${AGENT_DO_HOMEBREW_TAP_REPO:-ovachiever/homebrew-tap}"
+REMOTE_NAME="${AGENT_DO_RELEASE_REMOTE:-origin}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --ref) shift; REF="${1:-}" ;;
+        --ref=*) REF="${1#--ref=}" ;;
+        --sync-homebrew) SYNC_HOMEBREW=1 ;;
+        --skip-homebrew) SKIP_HOMEBREW=1 ;;
+        --dry-run) DRY_RUN=1 ;;
+        --tap-dir) shift; TAP_DIR="${1:-}" ;;
+        --tap-dir=*) TAP_DIR="${1#--tap-dir=}" ;;
+        -h|--help)
+            sed -n '2,7p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        -*)
+            fail "unknown argument: $1"
+            ;;
+        *)
+            [[ -z "$RAW_VERSION" ]] || fail "unexpected extra argument: $1"
+            RAW_VERSION="$1"
+            ;;
+    esac
+    shift
+done
+
+[[ -n "$RAW_VERSION" ]] || fail "version argument required (e.g. v2.1.2)"
+VER_CLEAN="${RAW_VERSION#v}"
+[[ "$VER_CLEAN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "version must be SemVer X.Y.Z or vX.Y.Z (got '$RAW_VERSION')"
+TAG="v$VER_CLEAN"
+
+GIT="${AGENT_DO_PUBLISH_GIT:-git}"
+GH="${AGENT_DO_PUBLISH_GH:-gh}"
+CURL="${AGENT_DO_PUBLISH_CURL:-curl}"
+RUBY="${AGENT_DO_PUBLISH_RUBY:-ruby}"
+
+REMOTE_URL="$("$GIT" -C "$REPO_DIR" remote get-url "$REMOTE_NAME" 2>/dev/null || true)"
+case "$REMOTE_URL" in
+    *"github.com/ovachiever/agent-do"*|*"github.com:ovachiever/agent-do"*|*"/ovachiever/agent-do.git") ;;
+    *) fail "remote '$REMOTE_NAME' ($REMOTE_URL) is not $EXPECTED_REPO; refusing to publish" ;;
+esac
+
+"$GIT" -C "$REPO_DIR" fetch --quiet "$REMOTE_NAME" main --tags
+TARGET_COMMIT="$("$GIT" -C "$REPO_DIR" rev-parse "${REF}^{commit}" 2>/dev/null || true)"
+[[ "$TARGET_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail "cannot resolve target ref '$REF' to a commit"
+
+if [[ "$SYNC_HOMEBREW" == 0 ]]; then
+    "$GIT" -C "$REPO_DIR" merge-base --is-ancestor "$TARGET_COMMIT" "$REMOTE_NAME/main" \
+        || fail "target commit $TARGET_COMMIT ($REF) is not pushed to $REMOTE_NAME/main; push main first"
+fi
+
+if [[ "$DRY_RUN" == 1 ]]; then
+    printf 'Dry run OK: %s commit=%s sync_homebrew=%s -> %s + %s\n' \
+        "$TAG" "$TARGET_COMMIT" "$SYNC_HOMEBREW" "$EXPECTED_REPO" "$TAP_REPO"
+    exit 0
+fi
+
+if [[ "$SYNC_HOMEBREW" == 0 ]]; then
+    # 1. Create or verify annotated tag vX.Y.Z and push to origin.
+    if "$GIT" -C "$REPO_DIR" rev-parse -q --verify "refs/tags/$TAG" >/dev/null 2>&1; then
+        EXISTING_COMMIT="$("$GIT" -C "$REPO_DIR" rev-list -n 1 "$TAG")"
+        [[ "$EXISTING_COMMIT" == "$TARGET_COMMIT" ]] \
+            || fail "existing tag $TAG points to $EXISTING_COMMIT instead of $TARGET_COMMIT"
+    else
+        "$GIT" -C "$REPO_DIR" tag -a "$TAG" "$TARGET_COMMIT" -m "agent-do $TAG"
+    fi
+    "$GIT" -C "$REPO_DIR" push "$REMOTE_NAME" "refs/tags/$TAG"
+
+    # 2. Wait for the triggered Release workflow run on ovachiever/agent-do to finish green.
+    RUN_ID=""
+    for _ in $(seq 1 30); do
+        RUN_ID="$("$GH" run list --repo "$EXPECTED_REPO" --workflow release.yml --limit 10 \
+            --json databaseId,headBranch,event \
+            --jq ".[] | select(.headBranch == \"$TAG\") | .databaseId" 2>/dev/null | head -n 1 || true)"
+        [[ -n "$RUN_ID" ]] && break
+        sleep 2
+    done
+    [[ -n "$RUN_ID" ]] || fail "timed out waiting for release.yml workflow run for $TAG on $EXPECTED_REPO"
+    printf 'Watching GitHub Actions Release run %s for %s...\n' "$RUN_ID" "$TAG"
+    "$GH" run watch "$RUN_ID" --repo "$EXPECTED_REPO" --exit-status \
+        || fail "release.yml run $RUN_ID failed for $TAG"
+fi
+
+# 3. Download SHA256SUMS from the published GitHub Release and verify all 3 tarballs.
+WORK_TMP="$(mktemp -d "${TMPDIR:-/tmp}/agent-do-publish.XXXXXX")"
+cleanup() {
+    rm -rf "$WORK_TMP"
+}
+trap cleanup EXIT
+
+"$GH" release download "$TAG" --repo "$EXPECTED_REPO" --pattern "SHA256SUMS" --dir "$WORK_TMP" --clobber \
+    || fail "failed to download SHA256SUMS from GitHub Release $TAG"
+
+MAC_TAR="agent-do-${TAG}-macos-universal.tar.gz"
+LX64_TAR="agent-do-${TAG}-linux-x86_64.tar.gz"
+LARM_TAR="agent-do-${TAG}-linux-arm64.tar.gz"
+
+PARSED_SHAS="$(python3 - "$WORK_TMP/SHA256SUMS" "$MAC_TAR" "$LX64_TAR" "$LARM_TAR" <<'PY'
+import pathlib, re, sys
+
+sums_path = pathlib.Path(sys.argv[1])
+wanted = sys.argv[2:5]
+found = {}
+for raw in sums_path.read_text(encoding="utf-8").splitlines():
+    parts = raw.strip().split()
+    if len(parts) == 2:
+        sha, name = parts[0].lower(), parts[1].lstrip("*")
+        if re.fullmatch(r"[0-9a-f]{64}", sha):
+            found[name] = sha
+
+missing = [w for w in wanted if w not in found]
+if missing:
+    sys.exit(f"missing entries in SHA256SUMS: {missing}")
+
+for w in wanted:
+    print(found[w])
+PY
+)" || fail "SHA256SUMS validation failed for $TAG"
+
+MAC_SHA="$(printf '%s\n' "$PARSED_SHAS" | sed -n '1p')"
+LX64_SHA="$(printf '%s\n' "$PARSED_SHAS" | sed -n '2p')"
+LARM_SHA="$(printf '%s\n' "$PARSED_SHAS" | sed -n '3p')"
+
+for tar_name in "$MAC_TAR" "$LX64_TAR" "$LARM_TAR"; do
+    asset_url="https://github.com/${EXPECTED_REPO}/releases/download/${TAG}/${tar_name}"
+    "$CURL" -fsSLI "$asset_url" >/dev/null \
+        || fail "GitHub Release asset URL did not resolve: $asset_url"
+done
+
+# 4. Atomically update Formula/agent-do.rb in ovachiever/homebrew-tap.
+if [[ "$SKIP_HOMEBREW" == 0 ]]; then
+    if [[ -z "$TAP_DIR" ]]; then
+        "$GH" repo clone "$TAP_REPO" "$WORK_TMP/tap" -- --depth 1 \
+            || fail "failed to clone $TAP_REPO"
+        TAP_DIR="$WORK_TMP/tap"
+    fi
+    FORMULA_PATH="$TAP_DIR/Formula/agent-do.rb"
+    [[ -f "$FORMULA_PATH" ]] || fail "missing $FORMULA_PATH"
+
+    python3 - "$FORMULA_PATH" "$TAG" "$VER_CLEAN" "$MAC_SHA" "$LX64_SHA" "$LARM_SHA" <<'PY'
+import pathlib, re, sys
+
+formula_path = pathlib.Path(sys.argv[1])
+tag, ver, mac_sha, lx64_sha, larm_sha = sys.argv[2:7]
+text = formula_path.read_text(encoding="utf-8")
+
+text, n_ver = re.subn(r'version "[^"]+"', f'version "{ver}"', text, count=1)
+text, n_mac = re.subn(
+    r'(releases/download/)[^/]+(/agent-do-)[^/]+(-macos-universal\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+    rf'\g<1>{tag}\g<2>{tag}\g<3>{mac_sha}"',
+    text,
+    count=1,
+)
+text, n_arm = re.subn(
+    r'(releases/download/)[^/]+(/agent-do-)[^/]+(-linux-arm64\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+    rf'\g<1>{tag}\g<2>{tag}\g<3>{larm_sha}"',
+    text,
+    count=1,
+)
+text, n_x64 = re.subn(
+    r'(releases/download/)[^/]+(/agent-do-)[^/]+(-linux-x86_64\.tar\.gz"\s+sha256 ")[0-9a-f]{64}"',
+    rf'\g<1>{tag}\g<2>{tag}\g<3>{lx64_sha}"',
+    text,
+    count=1,
+)
+if (n_ver, n_mac, n_arm, n_x64) != (1, 1, 1, 1):
+    sys.exit(f"Formula replacement count mismatch: {(n_ver, n_mac, n_arm, n_x64)}")
+
+formula_path.write_text(text, encoding="utf-8")
+PY
+
+    if command -v "$RUBY" >/dev/null 2>&1; then
+        "$RUBY" -c "$FORMULA_PATH" >/dev/null || fail "Ruby syntax check failed on $FORMULA_PATH"
+    fi
+
+    if ! "$GIT" -C "$TAP_DIR" diff --quiet -- Formula/agent-do.rb; then
+        "$GIT" -C "$TAP_DIR" add -- Formula/agent-do.rb
+        "$GIT" -C "$TAP_DIR" commit -m "agent-do ${VER_CLEAN}"
+        "$GIT" -C "$TAP_DIR" push origin HEAD:main
+        printf 'Pushed Formula/agent-do.rb (%s) to %s\n' "$VER_CLEAN" "$TAP_REPO"
+    else
+        printf 'Formula/agent-do.rb in %s already at %s\n' "$TAP_REPO" "$VER_CLEAN"
+    fi
+fi
+
+printf 'Published agent-do %s (macos=%s linux-arm64=%s linux-x64=%s)\n' \
+    "$TAG" "$MAC_SHA" "$LARM_SHA" "$LX64_SHA"
