@@ -742,7 +742,8 @@ struct ModelControls {
     ("Astra", "astra", "codex"), ("Sol", "sol", "codex"),
   ]
   static let efforts: [Choice] = [
-    ("Auto", "auto"), ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"), ("Max", "max"),
+    ("Auto", "auto"), ("Low", "low"), ("Med", "medium"), ("High", "high"), ("XHigh", "xhigh"),
+    ("Max", "max"),
   ]
   static let routes: [Choice] = [
     ("Auto (OAuth)", "auto"), ("Claude", "claude"), ("Antigravity", "agy"), ("Codex", "codex"),
@@ -1142,6 +1143,348 @@ final class RailNode: NSView {
   }
 }
 
+/// Public progress from the pipe. The thought field is a short user-facing status caption.
+struct TurnProgress {
+  struct Step {
+    let id: String
+    let label: String
+    let state: String
+  }
+  let active: Bool
+  let elapsed: TimeInterval
+  let bossMode: Bool
+  let bossName: String
+  let bossHP: Double
+  let thought: String
+  let steps: [Step]
+  var failed: Bool { steps.contains { $0.state == "failed" } }
+
+  init(_ message: [String: Any]) throws {
+    guard let active = message["active"] as? Bool,
+      let milliseconds = message["elapsed_ms"] as? Int, milliseconds >= 0,
+      let boss = message["boss_mode"] as? Bool,
+      let name = message["boss_name"] as? String,
+      let hp = message["boss_hp"] as? Double, hp.isFinite,
+      let thought = message["thought"] as? String,
+      let rows = message["steps"] as? [[String: Any]], !rows.isEmpty
+    else { throw Failure("Invalid progress payload") }
+    var ids = Set<String>()
+    steps = try rows.map { row in
+      guard let id = row["id"] as? String, !id.isEmpty, ids.insert(id).inserted,
+        let label = row["label"] as? String, !label.isEmpty,
+        let state = row["state"] as? String,
+        ["done", "active", "pending", "failed"].contains(state)
+      else { throw Failure("Invalid progress step") }
+      return Step(id: id, label: label, state: state)
+    }
+    self.active = active
+    elapsed = Double(milliseconds) / 1000
+    bossMode = boss
+    bossName = name
+    bossHP = min(1, max(0, hp))
+    self.thought = String(
+      thought.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(240))
+  }
+  static var optimistic: TurnProgress {
+    try! TurnProgress([
+      "active": true, "elapsed_ms": 0, "boss_mode": false, "boss_name": "", "boss_hp": 1.0,
+      "thought": "",
+      "steps": [
+        ["id": "locate", "label": "Locking target...", "state": "active"],
+        ["id": "think", "label": "Drafting response", "state": "pending"],
+        ["id": "verify", "label": "Verifying and typesetting", "state": "pending"],
+        ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+      ],
+    ])
+  }
+}
+
+/// One compact arena, drawn as vectors so it stays crisp at either backing scale.
+final class BossBattleView: NSView {
+  private(set) var bossName = ""
+  private(set) var hp = 1.0
+  private(set) var victory = false
+  var phase = 0.0 { didSet { needsDisplay = true } }
+  override var isFlipped: Bool { true }
+  func update(name: String, hp: Double, victory: Bool = false) {
+    bossName = name
+    self.hp = hp
+    self.victory = victory
+    setAccessibilityElement(true)
+    setAccessibilityLabel(victory ? "Victory against \(name)" : "Prism Hero versus \(name)")
+    setAccessibilityValue("\(Int(hp * 100)) percent remaining")
+    needsDisplay = true
+  }
+  override func draw(_ dirtyRect: NSRect) {
+    NSGradient(starting: try! color("#071120"), ending: try! color("#0F2744"))?
+      .draw(in: bounds, angle: 0)
+    func polygon(_ points: [NSPoint], _ fill: NSColor) {
+      let path = NSBezierPath()
+      path.move(to: points[0])
+      for point in points.dropFirst() { path.line(to: point) }
+      path.close()
+      fill.setFill()
+      path.fill()
+    }
+    func line(_ a: NSPoint, _ b: NSPoint, _ ink: NSColor, _ width: CGFloat = 1) {
+      let path = NSBezierPath()
+      path.move(to: a)
+      path.line(to: b)
+      path.lineWidth = width
+      ink.setStroke()
+      path.stroke()
+    }
+    for x in stride(from: CGFloat(8), to: bounds.width, by: 18) {
+      line(NSPoint(x: x, y: 0), NSPoint(x: x, y: 56), Ink.sky.withAlphaComponent(0.05))
+    }
+    for i in 0..<9 {
+      Ink.skyLine.withAlphaComponent(0.25).setFill()
+      NSRect(x: CGFloat(i * 31 + 7), y: CGFloat((i * 13) % 39 + 4), width: 1, height: 1).fill()
+    }
+    let bob = CGFloat(sin(phase)) * 1.5
+    let hero = NSPoint(x: 28, y: 29 + bob)
+    polygon(
+      [
+        NSPoint(x: hero.x, y: hero.y - 17), NSPoint(x: hero.x + 14, y: hero.y),
+        NSPoint(x: hero.x, y: hero.y + 19), NSPoint(x: hero.x - 12, y: hero.y),
+      ], Ink.sky)
+    polygon(
+      [
+        NSPoint(x: hero.x, y: hero.y - 13), NSPoint(x: hero.x, y: hero.y + 15),
+        NSPoint(x: hero.x - 9, y: hero.y),
+      ], Ink.sapphireLight)
+    polygon(
+      [
+        NSPoint(x: hero.x + 1, y: hero.y - 10), NSPoint(x: hero.x + 9, y: hero.y),
+        NSPoint(x: hero.x + 1, y: hero.y + 5),
+      ], Ink.skyLine)
+    // Prism blade and travelling combo slashes.
+    let bladeEnd = NSPoint(x: 62, y: 13 + bob)
+    line(NSPoint(x: 38, y: 35 + bob), bladeEnd, Ink.sky.withAlphaComponent(0.2), 7)
+    line(NSPoint(x: 38, y: 35 + bob), bladeEnd, Ink.skyLine, 2)
+    if !victory {
+      for i in 0..<3 {
+        let travel = (phase / 6 + Double(i) / 3).truncatingRemainder(dividingBy: 1)
+        let x = 62 + CGFloat(travel) * max(0, bounds.width - 113)
+        line(
+          NSPoint(x: x, y: 30), NSPoint(x: x + 8, y: 20),
+          Ink.sky.withAlphaComponent(0.7 * (1 - travel)), 2)
+      }
+    }
+    // Distinct silhouettes share the same small stage and HP rail.
+    let x = bounds.width - 26
+    let y: CGFloat = 25 + (victory ? 3 : -bob)
+    let monster = Ink.skyLine.withAlphaComponent(victory ? 0.22 : 0.65)
+    if bossName.contains("Hydra") {
+      for offset: CGFloat in [-9, 0, 9] {
+        line(NSPoint(x: x, y: y + 13), NSPoint(x: x + offset, y: y - 4), monster, 4)
+        polygon(
+          [
+            NSPoint(x: x + offset - 5, y: y - 4), NSPoint(x: x + offset, y: y - 12),
+            NSPoint(x: x + offset + 5, y: y - 4),
+          ], monster)
+      }
+    } else if bossName.contains("Wyrm") {
+      let curve = NSBezierPath()
+      curve.move(to: NSPoint(x: x - 14, y: y + 12))
+      curve.curve(
+        to: NSPoint(x: x + 10, y: y - 8),
+        controlPoint1: NSPoint(x: x + 22, y: y + 15),
+        controlPoint2: NSPoint(x: x - 20, y: y - 14))
+      curve.lineWidth = 6
+      monster.setStroke()
+      curve.stroke()
+    } else if bossName.contains("Golem") {
+      monster.setFill()
+      NSRect(x: x - 10, y: y - 12, width: 20, height: 23).fill()
+      NSRect(x: x - 16, y: y - 3, width: 32, height: 10).fill()
+    } else {
+      polygon(
+        [
+          NSPoint(x: x, y: y - 16), NSPoint(x: x + 13, y: y + 13),
+          NSPoint(x: x + 5, y: y + 8), NSPoint(x: x, y: y + 15),
+          NSPoint(x: x - 6, y: y + 8), NSPoint(x: x - 13, y: y + 13),
+        ], monster)
+      if bossName.contains("Lich") {
+        line(NSPoint(x: x + 17, y: y - 14), NSPoint(x: x + 17, y: y + 15), Ink.sky, 2)
+      }
+    }
+    Ink.sky.setFill()
+    NSRect(x: x - 5, y: y - 3, width: 3, height: 2).fill()
+    NSRect(x: x + 3, y: y - 3, width: 3, height: 2).fill()
+    let caption = victory ? "VICTORY!" : bossName
+    (caption as NSString).draw(
+      in: NSRect(x: 72, y: 5, width: bounds.width - 119, height: 15),
+      withAttributes: [
+        .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
+        .foregroundColor: victory ? Ink.skyLine : Ink.slate,
+      ])
+    let rail = NSRect(x: 72, y: 43, width: bounds.width - 84, height: 3)
+    Ink.sky.withAlphaComponent(0.15).setFill()
+    NSBezierPath(roundedRect: rail, xRadius: 1.5, yRadius: 1.5).fill()
+    Ink.sky.setFill()
+    NSBezierPath(
+      roundedRect: NSRect(
+        x: rail.minX, y: rail.minY, width: rail.width * hp,
+        height: rail.height), xRadius: 1.5, yRadius: 1.5
+    ).fill()
+  }
+}
+
+/// A stable card updated in place, with one window-scoped clock for spinner, time and arena.
+final class ProgressCard: NSStackView {
+  let boss = BossBattleView()
+  let title = NSTextField(labelWithString: "")
+  let elapsed = NSTextField(labelWithString: "0.0s")
+  let indicator = NSTextField(labelWithString: "⠋")
+  let checklist = NSStackView()
+  let thought = NSTextField(wrappingLabelWithString: "")
+  private(set) var progress: TurnProgress
+  private(set) var victoryUntil: TimeInterval?
+  var onFinish: () -> Void = {}
+  private var observedAt: TimeInterval
+  private var timer: Timer?
+  private var stepIndicators = [NSTextField]()
+  private let frames = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+  private static var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+
+  init(_ progress: TurnProgress) {
+    self.progress = progress
+    observedAt = Self.now
+    super.init(frame: .zero)
+    orientation = .vertical
+    alignment = .leading
+    spacing = 7
+    edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+    wantsLayer = true
+    layer?.backgroundColor = (try! color("#0B192E")).withAlphaComponent(0.96).cgColor
+    layer?.borderColor = (try! color("#1E3A5F")).cgColor
+    layer?.borderWidth = 1
+    layer?.cornerRadius = 8
+    let width = CompanionBlade.content - 20
+    widthAnchor.constraint(equalToConstant: CompanionBlade.content).isActive = true
+    boss.widthAnchor.constraint(equalToConstant: width).isActive = true
+    boss.heightAnchor.constraint(equalToConstant: 56).isActive = true
+    addArrangedSubview(boss)
+    indicator.font = .monospacedSystemFont(ofSize: 13, weight: .semibold)
+    indicator.textColor = Ink.sky
+    indicator.widthAnchor.constraint(equalToConstant: 15).isActive = true
+    indicator.setAccessibilityLabel("Working")
+    title.font = .systemFont(ofSize: 11, weight: .semibold)
+    title.textColor = Ink.text
+    title.lineBreakMode = .byTruncatingTail
+    title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    elapsed.font = .monospacedDigitSystemFont(ofSize: 10, weight: .medium)
+    elapsed.textColor = Ink.slate
+    elapsed.setContentCompressionResistancePriority(.required, for: .horizontal)
+    let header = NSStackView(views: [indicator, title, elapsed])
+    header.spacing = 5
+    header.widthAnchor.constraint(equalToConstant: width).isActive = true
+    addArrangedSubview(header)
+    checklist.orientation = .vertical
+    checklist.alignment = .leading
+    checklist.spacing = 4
+    addArrangedSubview(checklist)
+    thought.font = .systemFont(ofSize: 11)
+    thought.textColor = Ink.slate
+    thought.maximumNumberOfLines = 2
+    thought.cell?.truncatesLastVisibleLine = true
+    thought.preferredMaxLayoutWidth = width
+    thought.widthAnchor.constraint(equalToConstant: width).isActive = true
+    addArrangedSubview(thought)
+    update(progress)
+  }
+  required init?(coder: NSCoder) { nil }
+  deinit { timer?.invalidate() }
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    timer?.invalidate()
+    timer = nil
+    guard window != nil else { return }
+    let clock = Timer(timeInterval: 0.12, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated { self?.advance(at: Self.now) }
+    }
+    timer = clock
+    RunLoop.main.add(clock, forMode: .common)
+  }
+  func update(_ next: TurnProgress) {
+    progress = next
+    observedAt = Self.now
+    victoryUntil = nil
+    boss.isHidden = !next.bossMode
+    boss.update(name: next.bossName, hp: next.bossHP)
+    title.stringValue = next.steps.first { $0.state == "active" }?.label ?? "Finishing…"
+    title.toolTip = title.stringValue
+    thought.stringValue = next.thought
+    thought.toolTip = next.thought
+    thought.isHidden = next.thought.isEmpty
+    for view in checklist.arrangedSubviews { view.removeFromSuperview() }
+    stepIndicators = []
+    for step in next.steps {
+      let mark = NSTextField(
+        labelWithString: step.state == "done" ? "✓" : step.state == "active" ? "⠋" : "○")
+      mark.textColor = step.state == "pending" ? Ink.slate.withAlphaComponent(0.6) : Ink.sky
+      mark.font = .monospacedSystemFont(ofSize: 11, weight: .medium)
+      mark.widthAnchor.constraint(equalToConstant: 15).isActive = true
+      mark.setAccessibilityLabel(step.state)
+      let label = NSTextField(wrappingLabelWithString: step.label)
+      label.font = .systemFont(ofSize: 11, weight: step.state == "active" ? .semibold : .regular)
+      label.textColor =
+        step.state == "active"
+        ? Ink.text : Ink.slate.withAlphaComponent(step.state == "pending" ? 0.65 : 1)
+      label.preferredMaxLayoutWidth = CompanionBlade.content - 40
+      label.widthAnchor.constraint(equalToConstant: CompanionBlade.content - 40).isActive = true
+      let row = NSStackView(views: [mark, label])
+      row.spacing = 5
+      row.alignment = .top
+      checklist.addArrangedSubview(row)
+      if step.state == "active" { stepIndicators.append(mark) }
+    }
+    advance(at: observedAt)
+  }
+  func finish(success: Bool, terminal: TurnProgress? = nil) {
+    guard victoryUntil == nil else { return }
+    let encounteredBoss = !boss.isHidden
+    let name = boss.bossName
+    if let terminal { update(terminal) }
+    guard success, encounteredBoss else {
+      stop()
+      onFinish()
+      return
+    }
+    boss.isHidden = false
+    boss.update(name: name, hp: 0, victory: true)
+    title.stringValue = "Complete"
+    indicator.stringValue = "✓"
+    for case let row as NSStackView in checklist.arrangedSubviews {
+      (row.arrangedSubviews.first as? NSTextField)?.stringValue = "✓"
+      (row.arrangedSubviews.last as? NSTextField)?.textColor = Ink.slate
+    }
+    victoryUntil = Self.now + 0.36
+    needsDisplay = true
+  }
+  func stop() {
+    timer?.invalidate()
+    timer = nil
+  }
+  func advance(at now: TimeInterval) {
+    if let deadline = victoryUntil {
+      if now >= deadline {
+        stop()
+        onFinish()
+      }
+      return
+    }
+    let seconds = progress.elapsed + max(0, now - observedAt)
+    elapsed.stringValue = String(format: "%.1fs", seconds)
+    let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    let frame = reduced ? "•" : String(frames[Int(seconds / 0.12) % frames.count])
+    indicator.stringValue = frame
+    for mark in stepIndicators { mark.stringValue = frame }
+    boss.phase = reduced ? 0 : seconds * 8
+  }
+}
+
 /// Ask & Edit and History beside the page. It renders blade_state and sends events, and
 /// reaches the PDF only through the closures its controller supplies.
 final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
@@ -1161,6 +1504,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   private var pending: [[String: Any]] = []
   private var asked: String?
   private var reloaded = false
+  private(set) var progressCard: ProgressCard?
   var selection: Selection? { didSet { showSelection() } }
 
   let tabs = NSSegmentedControl(
@@ -1218,6 +1562,9 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   /// The host handles events in order and answers each with exactly one status.
   func dispatch(_ event: [String: Any]) {
     pending.append(event)
+    if ["interact", "promote_thread"].contains(kind(event)) {
+      showTurnProgress(.optimistic)
+    }
     send(event)
     showProgress()
   }
@@ -1227,7 +1574,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   func sendPrompt() {
     let text = composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !text.isEmpty, asked == nil else { return }
+    guard !text.isEmpty, asked == nil, !isPending("interact", "promote_thread") else { return }
     var event = selection?.payload ?? [:]
     event["type"] = "interact"
     event["prompt"] = text
@@ -1270,6 +1617,13 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   /// "Ready" completes the oldest pending event. Any other text is the reason it failed.
   func settle(_ text: String) {
     let event = pending.isEmpty ? nil : pending.removeFirst()
+    if event == nil || ["interact", "promote_thread"].contains(kind(event)) {
+      if text != "Ready", let card = progressCard {
+        removeProgress(card)
+      } else {
+        progressCard?.finish(success: true)
+      }
+    }
     let changed = reloaded
     reloaded = false
     if text == "Ready" {
@@ -1296,12 +1650,44 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     }
     status.toolTip = status.stringValue
   }
+  func showTurnProgress(_ progress: TurnProgress) {
+    if !progress.active {
+      // The producer also emits a terminal payload for failed turns.
+      if let card = progressCard {
+        if progress.failed {
+          removeProgress(card)
+        } else {
+          card.finish(success: true, terminal: progress)
+        }
+      }
+      return
+    }
+    if let card = progressCard, card.victoryUntil == nil {
+      card.update(progress)
+      reveal(card)
+    } else {
+      if let old = progressCard { removeProgress(old) }
+      let card = ProgressCard(progress)
+      card.onFinish = { [weak self, weak card] in
+        guard let self, let card else { return }
+        self.removeProgress(card)
+      }
+      progressCard = card
+      renderChat(scrollToLatest: true)
+    }
+  }
+  private func removeProgress(_ card: ProgressCard) {
+    card.stop()
+    guard progressCard === card else { return }
+    progressCard = nil
+    renderChat(scrollToLatest: true)
+  }
   private func showProgress() {
     if !pending.isEmpty {
       status.stringValue = isPending("interact", "promote_thread") ? "Thinking…" : "Working…"
       status.textColor = Ink.quiet
     }
-    sendButton.isEnabled = asked == nil
+    sendButton.isEnabled = asked == nil && !isPending("interact", "promote_thread")
     newChat.isEnabled = !isPending("new_chat")
     saveCheckpoint.isEnabled = !isPending("save_checkpoint")
   }
@@ -1665,6 +2051,10 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       let waiting = bubble(asked, about: selection)
       latest = waiting
       views.append(waiting)
+    }
+    if let progressCard {
+      views.append(progressCard)
+      latest = progressCard
     }
     if views.isEmpty { views = [quickStart()] }
     replace(chatStack, with: views)
@@ -2120,6 +2510,7 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func receive(_ message: [String: Any]) {
     do {
       switch message["type"] as? String {
+      case "progress": try blade.showTurnProgress(TurnProgress(message))
       case "config": try blade.configure(message)
       case "reload_pdf":
         guard let path = message["path"] as? String else { throw Failure("reload path required") }
@@ -2371,7 +2762,9 @@ func fixtureState() -> [String: Any] {
     menu.items.map(\.title) == [
       "Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol", "", "Effort", "Route",
     ] && menu.items.filter { $0.state == .on }.map(\.title) == ["Sonnet 5.5"]
-      && menu.items[7].submenu?.items.map(\.title) == ["Auto", "Low", "Med", "High", "XHigh", "Max"]
+      && menu.items[7].submenu?.items.map(\.title) == [
+        "Auto", "Low", "Med", "High", "XHigh", "Max",
+      ]
       && menu.items[8].submenu?.items.map(\.title) == [
         "Auto (OAuth)", "Claude", "Antigravity", "Codex", "Direct API",
       ], "Model menu failed")
@@ -2563,6 +2956,182 @@ func fixtureState() -> [String: Any] {
   try require(
     descendants(blade.historyStack, ActionButton.self).first { $0.title == "Current" }?.isEnabled
       == false, "Current original must not offer a revert")
+
+  // Progress is exercised without a window or an application run loop.
+  let progressController = GlassController(path: path, page: 1)
+  let progressBlade = progressController.blade
+  let progressRoot = try progressController.buildContent()
+  progressRoot.frame = NSRect(x: 0, y: 0, width: 1280, height: 850)
+  var progressEvents = [[String: Any]]()
+  progressController.send = { progressEvents.append($0) }
+  func tick(_ extra: [String: Any] = [:]) {
+    var payload: [String: Any] = [
+      "type": "progress", "active": true, "elapsed_ms": 4200, "boss_mode": false,
+      "boss_name": "Line-Wrap Hydra", "boss_hp": 0.35,
+      "thought": "Neon: Tightening Brief 00 hero heading to fit 457pt...",
+      "steps": [
+        ["id": "locate", "label": "Locking target and layout", "state": "done"],
+        ["id": "think", "label": "Neon drafting response", "state": "active"],
+        ["id": "verify", "label": "Verifying and typesetting", "state": "pending"],
+        ["id": "publish", "label": "Saving checkpoint", "state": "pending"],
+      ],
+    ]
+    payload.merge(extra) { _, next in next }
+    progressController.receive(payload)
+  }
+  func submitProgress() {
+    progressBlade.composer.stringValue = "Fit this heading"
+    progressBlade.sendPrompt()
+  }
+  func settleProgress(_ status: String = "Ready") {
+    progressController.receive(["type": "status", "text": status])
+  }
+  submitProgress()
+  guard let optimistic = progressBlade.progressCard else {
+    throw Failure("Missing optimistic progress")
+  }
+  try require(
+    optimistic.title.stringValue == "Locking target..."
+      && optimistic.checklist.arrangedSubviews.count == 4 && optimistic.boss.isHidden
+      && optimistic.thought.isHidden
+      && progressBlade.chatStack.arrangedSubviews.last === optimistic,
+    "Prompt must immediately append the compact four-step card")
+  tick()
+  guard let normal = progressBlade.progressCard else { throw Failure("Missing normal progress") }
+  try require(
+    normal === optimistic && normal.boss.isHidden
+      && normal.title.stringValue == "Neon drafting response"
+      && normal.elapsed.stringValue == "4.2s" && normal.checklist.arrangedSubviews.count == 4
+      && text(normal.checklist).contains("✓") && text(normal.checklist).contains("○")
+      && !normal.thought.isHidden && normal.thought.stringValue.contains("457pt"),
+    "Normal progress did not update the stable checklist and public caption")
+  progressRoot.layoutSubtreeIfNeeded()
+  let compactHeight = normal.frame.height
+  try require(
+    normal.frame.width == CompanionBlade.content && compactHeight > 0,
+    "Progress card did not lay out within the blade")
+  let timeBefore = normal.elapsed.stringValue
+  normal.advance(at: ProcessInfo.processInfo.systemUptime + 1)
+  try require(
+    normal.elapsed.stringValue != timeBefore, "Elapsed badge must advance between pipe ticks")
+  tick(["thought": ""])
+  try require(normal.thought.isHidden, "Empty caption must collapse")
+  tick(["active": false])
+  try require(
+    progressBlade.progressCard == nil && normal.superview == nil,
+    "Fast completion must remove progress immediately")
+  progressController.receive(fixtureState())
+  settleProgress()
+  try require(
+    progressBlade.progressCard == nil, "State/status must not recreate completed progress")
+
+  submitProgress()
+  tick(["boss_mode": true, "elapsed_ms": 12000])
+  guard let encounter = progressBlade.progressCard else { throw Failure("Missing boss progress") }
+  try require(
+    !encounter.boss.isHidden && encounter.boss.bossName == "Line-Wrap Hydra"
+      && encounter.boss.hp == 0.35 && !encounter.boss.victory,
+    "Boss encounter did not expose the contextual monster and HP")
+  progressRoot.layoutSubtreeIfNeeded()
+  try require(
+    encounter.boss.frame.height == 56 && encounter.frame.height >= compactHeight + 56,
+    "The boss arena must add 56pt only during an encounter")
+  // Exercise drawing of each contextual silhouette without opening a desktop surface.
+  for name in ["Line-Wrap Hydra", "Slop Wyrm", "Formula Lich", "Drift Specter", "Layout Golem"] {
+    encounter.boss.frame = NSRect(x: 0, y: 0, width: CompanionBlade.content - 20, height: 56)
+    let bitmap = NSBitmapImageRep(
+      bitmapDataPlanes: nil, pixelsWide: 272, pixelsHigh: 56,
+      bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+      colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    NSGraphicsContext.saveGraphicsState()
+    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+    encounter.boss.update(name: name, hp: 0.35)
+    encounter.boss.draw(encounter.boss.bounds)
+    NSGraphicsContext.restoreGraphicsState()
+    try require(bitmap.representation(using: .png, properties: [:]) != nil, "Arena render failed")
+  }
+  tick(["boss_mode": true])
+  tick(["active": false, "boss_mode": true, "boss_hp": 0.0, "elapsed_ms": 16000])
+  guard let deadline = encounter.victoryUntil else {
+    throw Failure("Victory frame was not scheduled")
+  }
+  try require(
+    encounter.boss.victory && encounter.boss.hp == 0 && encounter.elapsed.stringValue == "16.0s"
+      && !text(encounter.checklist).contains("○"),
+    "Successful boss completion must show its victory frame")
+  tick(["active": false, "boss_mode": true])
+  progressController.receive(fixtureState())
+  // A refreshed state must not admit another prompt before the final status arrives.
+  let sentBefore = progressEvents.count
+  progressBlade.composer.stringValue = "Too soon"
+  progressBlade.sendPrompt()
+  try require(progressEvents.count == sentBefore, "State refresh admitted an overlapping prompt")
+  settleProgress()
+  try require(
+    progressBlade.progressCard === encounter && encounter.victoryUntil == deadline,
+    "Duplicate completion or state/status reset the victory grace period")
+  encounter.advance(at: deadline + 0.01)
+  try require(
+    progressBlade.progressCard == nil && encounter.superview == nil,
+    "Boss completion failed to clear the progress card")
+
+  submitProgress()
+  tick(["boss_mode": true])
+  let failedCard = progressBlade.progressCard!
+  tick([
+    "active": false, "boss_mode": true,
+    "steps": [
+      ["id": "think", "label": "Neon drafting response", "state": "failed"]
+    ],
+  ])
+  try require(
+    progressBlade.progressCard == nil && !failedCard.boss.victory,
+    "Failed producer progress must never celebrate victory")
+  settleProgress("Model unavailable")
+  try require(
+    progressBlade.composer.stringValue == "Fit this heading",
+    "Progress failure lost the retry prompt")
+
+  submitProgress()
+  tick(["boss_mode": true])
+  let statusFailure = progressBlade.progressCard!
+  settleProgress("Connection lost")
+  try require(
+    progressBlade.progressCard == nil && !statusFailure.boss.victory,
+    "Status-only failure left progress or claimed victory")
+  submitProgress()
+  progressController.receive(fixtureState())
+  settleProgress()
+  try require(
+    progressBlade.progressCard == nil, "State/status-only completion left optimistic progress")
+
+  submitProgress()
+  tick(["boss_mode": true])
+  let old = progressBlade.progressCard!
+  tick(["active": false, "boss_mode": true])
+  progressController.receive(fixtureState())
+  settleProgress()
+  submitProgress()
+  let replacement = progressBlade.progressCard
+  old.advance(at: ProcessInfo.processInfo.systemUptime + 1)
+  try require(
+    replacement != nil && replacement !== old && progressBlade.progressCard === replacement,
+    "An old victory callback removed a newer turn")
+  let errorsBefore = progressEvents.count
+  tick(["steps": [["id": "bad", "label": "Bad", "state": "unknown"]]])
+  try require(
+    progressEvents.count == errorsBefore + 1
+      && progressEvents.last?["type"] as? String == "error"
+      && progressBlade.progressCard === replacement,
+    "Malformed progress mutated the card instead of reporting an error")
+  settleProgress("Stopped")
+  try progressBlade.configure(["effort": "high"])
+  var adaptive = fixtureState()
+  adaptive["model_controls"] = ["model": "neon", "effort": "auto", "harness": "auto"]
+  progressController.receive(adaptive)
+  try require(
+    progressBlade.controls.payload["effort"] as? String == "auto"
+      && ModelControls.efforts.first?.id == "auto", "Adaptive effort did not sync from blade state")
 }
 let args = Array(CommandLine.arguments.dropFirst())
 func option(_ name: String) -> String? {
