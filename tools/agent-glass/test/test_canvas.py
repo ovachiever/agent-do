@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -13,7 +15,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import uuid
 
 TOOL = Path(__file__).resolve().parents[1]
@@ -22,6 +26,9 @@ sys.path.insert(0, str(TOOL))
 sys.path.insert(0, str(ROOT / "tools/agent-design"))
 sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 
+import glass_core
+import glass_harness
+import glass_web_app
 from glass_web_app import BrowseDaemonClient, DesignError, load_design_context
 
 VLQ_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -1978,10 +1985,18 @@ primitives:
 
     def test_21_model_pill_and_react19_rsc_stack_paths(self) -> None:
         self._ensure_page_fixture()
-        self.assertEqual(self._blade()["pill"], "Opus 5.5 \u2304")
+        blade = self._blade()
+        self.assertEqual(blade["pill"], "Neon \u2304")
+        self.assertEqual(
+            blade["controls"],
+            {"model": "neon", "harness": "auto", "effort": "high", "effort_explicit": False},
+        )
         self._click_hud("model")
-        for name in ("opus", "sonnet", "neon", "carbon", "astra", "sol"):
-            self.assertIsNotNone(self._hud_rect("model:" + name), name)
+        rows = [
+            self._hud_rect("model:" + name)["y"]
+            for name in ("neon", "carbon", "opus", "sonnet", "astra", "sol")
+        ]
+        self.assertEqual(rows, sorted(rows), "Gemini leads the menu")
         self.assertIsNone(self._hud_rect("effort:max"), "effort stays nested")
         chosen = self._press_and_read("model:sonnet")
         self.assertEqual(
@@ -2082,6 +2097,154 @@ primitives:
         self.assertEqual(self._hud_rect("composer")["y"], composer)
         self._click_hud("selection-clear")
         self.assertIsNone(self._hud_rect("tokens"))
+
+    def test_24_brand_masthead_quick_start_and_target_line(self) -> None:
+        self._ensure_page_fixture(live_edit=True)
+        self._set_blade(chat_items=[], active_edit_count=0)
+        blade = self._blade()
+        self.assertEqual(blade["brand"], "agent-do glass")
+        self.assertEqual(blade["tabs"], ["Ask & Edit", "History"])
+        self.assertEqual(blade["placeholder"], "Ask a question or describe a live edit\u2026")
+        self.assertEqual(len(blade["stream"]), 1)
+        for line in (
+            "TargetHold \u2325 to click any element or \u2325-drag an area (leave empty for the whole page).",
+            "AskInspect layout, audit UX, or question copy in context.",
+            "Edit liveRewrite copy, restyle tokens, or restructure layout live in source code. Undo any edit in History.",
+        ):
+            self.assertIn(line, blade["stream"][0])
+
+        # Row one is the 46px brand bar; row two holds the tabs and the tab's own action.
+        edge = self._eval("innerWidth") - 320
+        pill, collapse, chat, new = map(self._hud_rect, ("model", "collapse", "chat", "new-chat"))
+        self.assertLess(pill["y"] + pill["height"], 46)
+        self.assertLess(pill["x"] + pill["width"], collapse["x"])
+        self.assertGreaterEqual(chat["y"], 46)
+        self.assertLess(new["y"] + new["height"], 46 + 8 + 36)
+        self.assertGreaterEqual(chat["x"], edge)
+        self.assertLessEqual(new["x"] + new["width"], edge + 320 - 12)
+
+        # The target line never leaves; it only changes from a hint to a clearable chip.
+        hint = "Whole page \u00b7 Hold \u2325 to click or \u2325-drag an area"
+        self.assertEqual(blade["target"], hint)
+        self.assertIsNone(self._hud_rect("selection-clear"))
+        composer = self._hud_rect("composer")["y"]
+        self._point_at("#probe-email")
+        self.assertEqual(self._blade()["target"], "Selection: input#probe-email")
+        self.assertEqual(self._hud_rect("composer")["y"], composer, "the chip takes the hint's place")
+        self._click_hud("selection-clear")
+        self.assertEqual(self._blade()["target"], hint)
+
+        self._set_blade(active_edit_count=12)
+        self.assertNotIn("Edit live", "".join(self._blade()["stream"]))
+        self._click_hud("reply:t1")
+        self.assertEqual(self._blade()["target"], "Replying to this thread")
+        self.assertIsNotNone(self._hud_rect("selection-clear"))
+        self._click_hud("history")
+        self.assertEqual(self._blade()["tabs"], ["Ask & Edit", "History (12)"])
+        self.assertEqual(self._blade()["target"], "")
+        self.assertIsNone(self._hud_rect("new-chat"))
+        tab, save = self._hud_rect("history"), self._hud_rect("checkpoint")
+        self.assertLess(tab["x"] + tab["width"], save["x"])
+        self.assertLessEqual(save["x"] + save["width"], edge + 320 - 12)
+
+
+class WarmCanvasTests(unittest.TestCase):
+    """run_canvas owns the warm agy streams from launch to exit. No CLI or browser runs."""
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.object(Path, "cwd", return_value=self.root))
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "AGENT_DO_HOME": str(self.root / "home"),
+                    "AGENT_DO_CANVAS_SINK": str(self.root / "events.jsonl"),
+                    "AGENT_DO_CANVAS_HISTORY": str(self.root / "history.json"),
+                    "AGENT_DO_CANVAS_TEST_PATCHER": "",
+                    "AGENT_DO_GLASS_TEST_MODEL": "",
+                    "AGENT_DO_GLASS_NO_PREWARM": "",
+                },
+            )
+        )
+        self.enterContext(
+            patch.object(glass_core, "select_harness", side_effect=lambda _h, m: glass_harness.MODELS[m].harness)
+        )
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.log: list = []
+        self.closed: list = []
+        log, closed = self.log, self.closed
+        real_close = glass_harness.WarmHarnessPool.close
+
+        def warm(pool, model, effort, context_dirs=()):
+            log.append((model, effort, tuple(context_dirs)))
+
+        def close(pool):
+            closed.append(pool)
+            real_close(pool)
+
+        self.enterContext(patch.object(glass_harness.WarmHarnessPool, "prewarm_async", warm))
+        self.enterContext(patch.object(glass_harness.WarmHarnessPool, "close", close))
+
+    def _open(self, *events: dict, start_error: Exception | None = None, **options) -> int:
+        args = SimpleNamespace(
+            **{"url": "https://warm.test", "design": None, "watch": True, "passive": False,
+               "session": "warm", "json": True, **options}
+        )
+        batch = [*events, {"kind": "proto_action", "proto_action": "lock"}]
+        drained = [{"seq": n, "payload": p} for n, p in enumerate(batch, 1)]
+
+        def start(**_kw):
+            self.log.append("browser")
+            if start_error:
+                raise start_error
+
+        with patch.object(glass_web_app, "BrowseDaemonClient") as client:
+            client.return_value.socket_path = self.root / "fake.sock"
+            client.return_value.ensure_started.side_effect = start
+            client.return_value.request.side_effect = lambda command, **_kw: (
+                {"events": drained} if command.get("mode") == "drain" else {"result": {"mounted": True}}
+            )
+            return glass_web_app.run_canvas(args)
+
+    def test_warms_both_scopes_before_the_browser_and_closes_on_exit(self) -> None:
+        self.assertEqual(self._open(), 0)
+        self.assertEqual(
+            self.log, [("neon", "high", ()), ("neon", "high", (self.root,)), "browser"]
+        )
+        self.assertTrue(self.closed)
+
+    def test_model_switch_rewarms_only_agy_models(self) -> None:
+        choose = lambda model: {"kind": "model_controls", "model": model, "harness": "auto", "effort": None}
+        self._open(choose("sonnet"), choose("carbon"))
+        self.assertEqual(
+            self.log[3:], [("carbon", "high", ()), ("carbon", "high", (self.root,))]
+        )
+
+    def test_passive_warms_only_the_question_scope(self) -> None:
+        self._open(passive=True)
+        self.assertEqual(self.log, [("neon", "high", ()), "browser"])
+
+    def test_failed_browser_start_still_closes_the_pool(self) -> None:
+        with self.assertRaises(DesignError):
+            self._open(start_error=DesignError("no browser"))
+        self.assertTrue(self.closed)
+
+    def test_fixtures_opt_out_and_one_shot_opens_never_warm(self) -> None:
+        plan = self.root / "plan.json"
+        plan.write_text("{}")
+        for name, value in (
+            ("AGENT_DO_CANVAS_TEST_PATCHER", str(plan)),
+            ("AGENT_DO_GLASS_TEST_MODEL", str(plan)),
+            ("AGENT_DO_GLASS_NO_PREWARM", "1"),
+        ):
+            with self.subTest(name), patch.dict(os.environ, {name: value}):
+                self.log.clear()
+                self._open()
+                self.assertEqual(self.log, ["browser"])
+        self.log.clear()
+        self._open(watch=False)
+        self.assertEqual(self.log, ["browser"])
 
 
 if __name__ == "__main__":

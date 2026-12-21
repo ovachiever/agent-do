@@ -211,6 +211,21 @@ enum Blade {
   static let handleWidth: CGFloat = 24
   static let inset: CGFloat = 12
   static let dragThreshold: CGFloat = 6
+  static let mastheadHeight: CGFloat = 46
+  static let navHeight: CGFloat = 36
+  static let targetHint = "Whole view · Hold ⌥ to click or ⌥-drag an area"
+  static let placeholder = "Ask a question or describe a live edit…"
+  static let quickStart = [
+    (
+      "Target",
+      "Hold ⌥ (or toggle ⊕) to click any element or ⌥-drag an area (leave empty for the whole view)."
+    ),
+    ("Ask", "Inspect layout, audit UX, or question copy in context."),
+    (
+      "Edit live",
+      "Rewrite copy, restyle tokens, or restructure layout live in source code. Undo any edit in History."
+    ),
+  ]
 }
 /// The visible display area holding most of the target. All rects are top-left based.
 func hostScreen(_ target: CGRect, _ screens: [CGRect]) -> CGRect {
@@ -235,8 +250,8 @@ func bladeFrame(target: CGRect, screen: CGRect, collapsed: Bool) -> CGRect {
 
 struct ModelControls: Equatable {
   static let models = [
-    ("opus", "Opus 5.5"), ("sonnet", "Sonnet 5.5"), ("neon", "Neon"),
-    ("carbon", "Carbon"), ("astra", "Astra"), ("sol", "Sol"),
+    ("neon", "Neon"), ("carbon", "Carbon"), ("opus", "Opus 5.5"),
+    ("sonnet", "Sonnet 5.5"), ("astra", "Astra"), ("sol", "Sol"),
   ]
   static let efforts = [
     ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "XHigh"), ("max", "Max"),
@@ -244,7 +259,7 @@ struct ModelControls: Equatable {
   static let routes = [
     ("auto", "Auto"), ("claude", "Claude"), ("agy", "Agy"), ("codex", "Codex"), ("api", "API"),
   ]
-  var model = "opus"
+  var model = "neon"
   var harness = "auto"
   var effort = "high"
   var effortExplicit = false
@@ -425,11 +440,28 @@ let selectionCyan = NSColor(srgbRed: 0.13, green: 0.83, blue: 0.93, alpha: 1)
 let checkpointGold = NSColor(srgbRed: 0.98, green: 0.80, blue: 0.36, alpha: 1)
 /// secondaryLabelColor nearly vanishes on the HUD material.
 let mutedText = NSColor(srgbRed: 0.74, green: 0.78, blue: 0.84, alpha: 1)
+/// The agent-do glass brand: cool cyan-blue on frosted sapphire navy.
+let glassBlue = NSColor(srgbRed: 0x38 / 255, green: 0xBD / 255, blue: 0xF8 / 255, alpha: 1)
+let iceSlate = NSColor(srgbRed: 0x94 / 255, green: 0xA3 / 255, blue: 0xB8 / 255, alpha: 1)
+let deepNavy = NSColor(srgbRed: 0x09 / 255, green: 0x17 / 255, blue: 0x2A / 255, alpha: 1)
+let sapphire = NSColor(srgbRed: 0x10 / 255, green: 0x2A / 255, blue: 0x4C / 255, alpha: 1)
+let iceHairline = NSColor(srgbRed: 125 / 255, green: 211 / 255, blue: 252 / 255, alpha: 0.18)
 let receiptGreen = NSColor(srgbRed: 0.36, green: 0.84, blue: 0.53, alpha: 1)
 
 class CanvasPanel: NSPanel {
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
+}
+/// The brand bar: a sapphire gradient under a refractive highlight, closed by a hairline.
+class Masthead: NSView {
+  override var isFlipped: Bool { true }
+  override func draw(_ dirtyRect: NSRect) {
+    NSGradient(starting: deepNavy, ending: sapphire)?.draw(in: bounds, angle: 90)
+    glassBlue.withAlphaComponent(0.45).setFill()
+    CGRect(x: 0, y: 0, width: bounds.width, height: 1).fill(using: .sourceOver)
+    iceHairline.setFill()
+    CGRect(x: 0, y: bounds.maxY - 1, width: bounds.width, height: 1).fill(using: .sourceOver)
+  }
 }
 /// Keeps short content at the top of a scroll view.
 class FlippedClipView: NSClipView {
@@ -554,7 +586,7 @@ class ActionButton: NSButton {
 
 /// AppKit reports one line for an editable field; the composer grows with what is typed.
 class ComposerField: NSTextField {
-  static let width = Blade.width - 2 * Blade.inset - 76
+  static let width = Blade.width - 2 * Blade.inset - 38
   override var intrinsicContentSize: NSSize {
     // Reading stringValue moves the field editor's live text into the cell first.
     _ = stringValue
@@ -582,17 +614,18 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var pointingLatched = false
   var pointingActive = false
 
-  let overlay = CanvasPanel(
+  // Lazy: the self-test builds and reads the blade without ever creating a window.
+  lazy var overlay = CanvasPanel(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   // Nonactivating: the target app stays frontmost while the composer takes keystrokes.
-  let blade = CanvasPanel(
+  lazy var blade = CanvasPanel(
     contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered,
     defer: false)
   let viewport = CanvasView()
   let page = NSView()
   let tabs = NSSegmentedControl(
-    labels: ["Chat", "History"], trackingMode: .selectOne, target: nil, action: nil)
+    labels: ["Ask & Edit", "History"], trackingMode: .selectOne, target: nil, action: nil)
   let composer = ComposerField()
   let status = NSTextField(labelWithString: "Ready")
   let stream = NSStackView()
@@ -600,6 +633,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   let footer = NSStackView()
   let chipRow = NSStackView()
   let chipLabel = NSTextField(labelWithString: "")
+  var chipClear: ActionButton!
   var handle: ActionButton!
   var pill: ActionButton!
   var pointer: ActionButton!
@@ -644,7 +678,23 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     view.setContentHuggingPriority(.init(1), for: .horizontal)
     return view
   }
-  func buildBlade() {
+  func brand() -> NSTextField {
+    let lockup = NSMutableAttributedString(
+      string: "agent-do ",
+      attributes: [
+        .font: NSFont.systemFont(ofSize: 11.5, weight: .medium), .foregroundColor: iceSlate,
+      ])
+    lockup.append(
+      NSAttributedString(
+        string: "glass",
+        attributes: [
+          .font: NSFont.systemFont(ofSize: 13, weight: .bold), .foregroundColor: glassBlue,
+        ]))
+    let label = NSTextField(labelWithAttributedString: lockup)
+    label.setContentCompressionResistancePriority(.required, for: .horizontal)
+    return label
+  }
+  func buildBlade() -> NSView {
     let glass = NSVisualEffectView()
     glass.material = .hudWindow
     glass.blendingMode = .behindWindow
@@ -652,28 +702,31 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     glass.wantsLayer = true
     glass.layer?.cornerRadius = 14
     glass.layer?.masksToBounds = true
-    blade.appearance = NSAppearance(named: .darkAqua)
-    blade.hasShadow = true
-    blade.contentView = glass
+    glass.appearance = NSAppearance(named: .darkAqua)
 
     handle = ActionButton("‹") { [weak self] in self?.toggleCollapsed() }
       .labeled("Expand Glass (⌘\\)")
     handle.isBordered = false
     tabs.selectedSegment = 0
+    tabs.controlSize = .small
+    tabs.font = .systemFont(ofSize: 11, weight: .medium)
+    tabs.selectedSegmentBezelColor = sapphire
     tabs.target = self
     tabs.action = #selector(render)
     pill = ActionButton(controls.pillTitle) { [weak self] in self?.openModelMenu() }
       .labeled("Model, effort and route")
-    newChat = ActionButton("+ New Chat") { [weak self] in
+    pill.bezelColor = sapphire
+    newChat = ActionButton("+ New") { [weak self] in
       self?.replyThread = nil
       self?.pendingPrompt = nil
       emit(BladeEvent.newChat)
-    }
+    }.labeled("Clear this conversation. Edits and checkpoints stay.")
     let collapse = ActionButton("›") { [weak self] in self?.toggleCollapsed() }
       .labeled("Collapse Glass (⌘\\)")
     let close = ActionButton("×") { [weak self] in self?.closeHUD() }.labeled("Close Glass")
 
-    checkpointButton = ActionButton("+ Save Checkpoint") { emit(BladeEvent.saveCheckpoint) }
+    checkpointButton = ActionButton("+ Save") { emit(BladeEvent.saveCheckpoint) }
+      .labeled("Save Checkpoint")
     stream.orientation = .vertical
     stream.alignment = .leading
     stream.spacing = 10
@@ -687,20 +740,24 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     scroll.setContentHuggingPriority(.init(1), for: .vertical)
 
     chipLabel.font = .systemFont(ofSize: 11, weight: .medium)
-    chipLabel.textColor = selectionCyan
     chipLabel.lineBreakMode = .byTruncatingTail
+    chipLabel.setContentHuggingPriority(.init(1), for: .horizontal)
     chipLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     chipRow.orientation = .horizontal
     chipRow.spacing = 4
     chipRow.addArrangedSubview(chipLabel)
-    chipRow.addArrangedSubview(
-      ActionButton("×") { [weak self] in
-        self?.replyThread = nil
-        self?.select(nil)
-      }.labeled("Clear selection"))
+    chipClear = ActionButton("×") { [weak self] in
+      self?.replyThread = nil
+      self?.select(nil)
+    }.labeled("Clear selection")
+    chipClear.isBordered = false
+    chipRow.addArrangedSubview(chipClear)
+    chipRow.edgeInsets = NSEdgeInsets(top: 0, left: 8, bottom: 0, right: 8)
+    chipRow.wantsLayer = true
+    chipRow.layer?.cornerRadius = 7
 
-    composer.placeholderString = "Ask a question or describe an edit…"
-    composer.setAccessibilityLabel("Ask a question or describe an edit")
+    composer.placeholderString = Blade.placeholder
+    composer.setAccessibilityLabel(Blade.placeholder)
     composer.delegate = self
     composer.font = .systemFont(ofSize: 13)
     composer.cell?.wraps = true
@@ -721,7 +778,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     composerRow.orientation = .horizontal
     composerRow.alignment = .bottom
     composerRow.spacing = 4
-    for view in [pointer!, composer, send!] as [NSView] { composerRow.addArrangedSubview(view) }
+    for view in [composer, send!] as [NSView] { composerRow.addArrangedSubview(view) }
 
     originalRow.orientation = .horizontal
     status.font = .systemFont(ofSize: 11)
@@ -729,16 +786,28 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     status.lineBreakMode = .byTruncatingTail
     status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
+    let mark = NSImageView()
+    mark.image = NSImage(
+      systemSymbolName: "square.stack.3d.up.fill", accessibilityDescription: nil)
+    mark.contentTintColor = glassBlue
+    for button in [collapse, close] { button.isBordered = false }
+    let masthead = Masthead()
+    let lockup = row([mark, brand(), spacer(), pill, collapse, close])
+    lockup.setCustomSpacing(10, after: pill)
+    lockup.setCustomSpacing(10, after: collapse)
+    masthead.addSubview(lockup)
+    let nav = row([tabs, spacer(), pointer, newChat, checkpointButton])
+
     let column = NSStackView(views: [
-      row([tabs, spacer(), collapse, close], spacing: 2), row([pill, spacer(), newChat]),
-      checkpointButton, scroll, originalRow, chipRow, composerRow, status,
+      nav, scroll, originalRow, chipRow, composerRow, status,
     ])
     column.orientation = .vertical
     column.alignment = .leading
     column.spacing = 8
-    for view in [page, column, handle!] as [NSView] {
+    for view in [page, masthead, lockup, column, handle!] as [NSView] {
       view.translatesAutoresizingMaskIntoConstraints = false
     }
+    page.addSubview(masthead)
     page.addSubview(column)
     glass.addSubview(page)
     glass.addSubview(handle)
@@ -748,7 +817,16 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       page.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
       // Fixed width: collapsing clips the page instead of squeezing it.
       page.widthAnchor.constraint(equalToConstant: Blade.width),
-      column.topAnchor.constraint(equalTo: page.topAnchor, constant: Blade.inset),
+      masthead.topAnchor.constraint(equalTo: page.topAnchor),
+      masthead.leadingAnchor.constraint(equalTo: page.leadingAnchor),
+      masthead.trailingAnchor.constraint(equalTo: page.trailingAnchor),
+      masthead.heightAnchor.constraint(equalToConstant: Blade.mastheadHeight),
+      lockup.leadingAnchor.constraint(equalTo: masthead.leadingAnchor, constant: Blade.inset),
+      lockup.trailingAnchor.constraint(equalTo: masthead.trailingAnchor, constant: -Blade.inset),
+      lockup.centerYAnchor.constraint(equalTo: masthead.centerYAnchor),
+      nav.heightAnchor.constraint(equalToConstant: Blade.navHeight),
+      chipRow.heightAnchor.constraint(equalToConstant: 26),
+      column.topAnchor.constraint(equalTo: masthead.bottomAnchor),
       column.bottomAnchor.constraint(equalTo: page.bottomAnchor, constant: -Blade.inset),
       column.leadingAnchor.constraint(equalTo: page.leadingAnchor, constant: Blade.inset),
       column.trailingAnchor.constraint(equalTo: page.trailingAnchor, constant: -Blade.inset),
@@ -758,10 +836,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       stream.leadingAnchor.constraint(equalTo: scroll.contentView.leadingAnchor),
       stream.trailingAnchor.constraint(equalTo: scroll.contentView.trailingAnchor),
     ]
-    for view in column.arrangedSubviews where view !== checkpointButton {
+    for view in column.arrangedSubviews {
       rules.append(view.widthAnchor.constraint(equalTo: column.widthAnchor))
     }
     NSLayoutConstraint.activate(rules)
+    return glass
   }
 
   // MARK: Rendering
@@ -775,7 +854,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     return label
   }
   /// A full-width block in the stream; a tint turns it into a card.
-  func add(_ views: [NSView], tint: NSColor? = nil) {
+  @discardableResult
+  func add(_ views: [NSView], tint: NSColor? = nil) -> NSStackView {
     let block = NSStackView(views: views)
     block.orientation = .vertical
     block.alignment = .leading
@@ -793,6 +873,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         lessThanOrEqualTo: block.trailingAnchor, constant: -block.edgeInsets.right
       ).isActive = true
     }
+    return block
   }
   @objc func render() {
     let clip = scroll.contentView
@@ -803,6 +884,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     tabs.setLabel(state.historyTitle, forSegment: 1)
     pill.title = controls.pillTitle
     newChat.isEnabled = !working
+    newChat.isHidden = showsHistory
+    pointer.isHidden = showsHistory
     checkpointButton.isHidden = !showsHistory
     checkpointButton.isEnabled = !working
     originalRow.isHidden = !showsHistory
@@ -818,9 +901,13 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     let label =
       replyThread != nil && selection == nil
       ? "Replying to this thread" : selection.map { "Selection: " + $0.label }
-    chipRow.isHidden = showsHistory || label == nil
-    chipLabel.stringValue = label ?? ""
+    chipRow.isHidden = showsHistory
+    chipRow.layer?.backgroundColor =
+      label == nil ? nil : glassBlue.withAlphaComponent(0.18).cgColor
+    chipLabel.stringValue = label ?? Blade.targetHint
+    chipLabel.textColor = label == nil ? mutedText : glassBlue
     chipLabel.toolTip = label
+    chipClear.isHidden = label == nil
     send.isEnabled =
       !working && !composer.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
@@ -865,12 +952,24 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
           color: pendingError == nil ? mutedText : .systemRed)
       ])
     } else if state.chat.isEmpty {
-      add([
-        text(
-          "Ask about this screen, or say what to change. Hold Option to point at something.",
-          color: mutedText)
-      ])
+      renderQuickStart()
     }
+  }
+  func renderQuickStart() {
+    let card = add(
+      Blade.quickStart.flatMap { title, detail in
+        let heading = text(title, color: glassBlue)
+        heading.font = .systemFont(ofSize: 12, weight: .semibold)
+        return [heading, text(detail, color: mutedText)]
+      }, tint: glassBlue)
+    for detail in card.arrangedSubviews.enumerated() where detail.offset % 2 == 1 {
+      card.setCustomSpacing(10, after: detail.element)
+    }
+    // At this inset "⌥-drag" wraps whole instead of splitting after its hyphen.
+    card.edgeInsets = NSEdgeInsets(top: 10, left: 14, bottom: 12, right: 14)
+    card.layer?.backgroundColor = deepNavy.withAlphaComponent(0.72).cgColor
+    card.layer?.borderColor = iceHairline.cgColor
+    card.layer?.borderWidth = 1
   }
   func renderReceipt(_ item: [String: Any]) {
     let id = item["tx_id"] as? String ?? ""
@@ -1054,7 +1153,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     viewport.hud = self
     // Buttons work without taking the keyboard from the app; only the composer needs it.
     blade.becomesKeyOnlyIfNeeded = true
-    buildBlade()
+    blade.hasShadow = true
+    blade.contentView = buildBlade()
     handle.isHidden = true
     render()
     refreshGeometry(force: true)
@@ -1339,6 +1439,10 @@ func selfTest() throws {
 
   // One pill holds all three controls.
   var controls = blade.controls
+  try check(
+    ModelControls().pillTitle == "Neon ⌄" && ModelControls().harness == "auto"
+      && ModelControls().effort == "high" && ModelControls().fields["effort"] is NSNull,
+    "default is Neon, High, Auto")
   try check(controls.pillTitle == "Sonnet 5.5 ⌄", "pill names the model")
   try check(controls.fields["effort"] is NSNull, "default effort stays with the model")
   controls = controls.choosing("model:opus").choosing("route:claude")
@@ -1346,7 +1450,7 @@ func selfTest() throws {
   controls = controls.choosing("effort:max")
   let menu = controls.menu(target: nil, action: nil)
   try check(
-    menu.items.prefix(6).map(\.title) == ["Opus 5.5", "Sonnet 5.5", "Neon", "Carbon", "Astra", "Sol"]
+    menu.items.prefix(6).map(\.title) == ["Neon", "Carbon", "Opus 5.5", "Sonnet 5.5", "Astra", "Sol"]
       && menu.items.suffix(2).map(\.title) == ["Effort", "Route"], "pill menu")
   func ticked(_ menu: NSMenu?) -> [String] { menu?.items.filter { $0.state == .on }.map(\.title) ?? [] }
   try check(
@@ -1388,6 +1492,77 @@ func selfTest() throws {
   let screenWide = BladeEvent.interact("Hi", controls: controls, selection: nil, thread: nil)
   try check(
     screenWide["capture_mode"] == nil && screenWide["threadId"] == nil, "whole-screen prompt")
+
+  // The real blade, built and laid out without a window.
+  let hud = HUD([:])
+  let surface = hud.buildBlade()
+  surface.frame = CGRect(x: 0, y: 0, width: Blade.width, height: Blade.minHeight)
+  hud.handle.isHidden = true
+  func all<T: NSView>(_ type: T.Type, in view: NSView) -> [T] {
+    ((view as? T).map { [$0] } ?? []) + view.subviews.flatMap { all(type, in: $0) }
+  }
+  func shown(in view: NSView) -> [String] {
+    all(NSTextField.self, in: view).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.stringValue)
+      + all(ActionButton.self, in: view).filter { !$0.isHiddenOrHasHiddenAncestor }.map(\.title)
+  }
+  func draw() {
+    hud.render()
+    surface.layoutSubtreeIfNeeded()
+  }
+  draw()
+  let mastheads = all(Masthead.self, in: surface)
+  try check(
+    mastheads.count == 1 && mastheads[0].frame.height == 46
+      && mastheads[0].frame.width == Blade.width, "one full-width brand bar")
+  let brandBar = shown(in: mastheads[0])
+  try check(
+    ["agent-do glass", "Neon ⌄", "›"].allSatisfy(brandBar.contains), "agent-do glass brand bar")
+  try check(!all(NSImageView.self, in: mastheads[0]).compactMap(\.image).isEmpty, "brand mark")
+  for bar in [mastheads[0], hud.tabs.superview!] {
+    try check(
+      all(NSControl.self, in: bar).filter { !$0.isHiddenOrHasHiddenAncestor }.allSatisfy {
+        bar.bounds.contains($0.convert($0.bounds, to: bar))
+          && $0.frame.width >= $0.fittingSize.width - 1
+      }, "both header rows fit the blade")
+  }
+  try check(
+    hud.tabs.label(forSegment: 0) == "Ask & Edit" && hud.tabs.label(forSegment: 1) == "History",
+    "tab labels")
+  func visible(_ titles: [String]) -> Bool { titles.allSatisfy(shown(in: surface).contains) }
+  try check(visible(["⊕", "+ New"]) && !visible(["+ Save"]), "Ask & Edit actions")
+  try check(
+    visible(Blade.quickStart.flatMap { [$0.0, $0.1] })
+      && visible(["Target", "Ask", "Edit live"])
+      && Blade.quickStart[0].1.contains("⌥-drag") && Blade.quickStart[2].1.contains("live in source"),
+    "empty state teaches ⌥-drag and live edits")
+  try check(
+    visible(["Whole view · Hold ⌥ to click or ⌥-drag an area"]) && hud.chipClear.isHidden,
+    "unselected target hint")
+  try check(
+    hud.composer.placeholderString == "Ask a question or describe a live edit…", "placeholder")
+  hud.selection = region
+  draw()
+  try check(
+    visible(["Selection: Region 30×40"]) && !visible([Blade.targetHint])
+      && !hud.chipClear.isHidden, "selected target chip")
+  hud.selection = nil
+  hud.replyThread = "t1"
+  draw()
+  try check(visible(["Replying to this thread"]) && !hud.chipClear.isHidden, "reply target chip")
+  hud.replyThread = nil
+  hud.pendingPrompt = "Why?"
+  draw()
+  try check(!visible(["Edit live"]), "a pending turn replaces the quick start")
+  hud.pendingPrompt = nil
+  hud.state = blade
+  draw()
+  try check(!visible(["Edit live"]), "a conversation replaces the quick start")
+  hud.tabs.selectedSegment = 1
+  draw()
+  try check(
+    hud.tabs.label(forSegment: 1) == "History (1)" && visible(["+ Save"])
+      && !visible(["+ New"]) && !visible(["⊕"]) && !visible([Blade.targetHint]),
+    "History actions")
   emit(["ok": true])
 }
 do {

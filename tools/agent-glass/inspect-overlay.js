@@ -57,7 +57,7 @@
     returnFocus: null,
     pending: null,
     controls: {
-      model: "opus",
+      model: "neon",
       harness: "auto",
       effort: "high",
       effort_explicit: false,
@@ -84,17 +84,23 @@
     saved: "Saved \u2713",
     error: "Error",
   };
-  const COMPOSER_PLACEHOLDER = "Ask a question or describe an edit\u2026";
+  const COMPOSER_PLACEHOLDER = "Ask a question or describe a live edit\u2026";
+  const TARGET_HINT = "Whole page \u00b7 Hold \u2325 to click or \u2325-drag an area";
+  const QUICK_START = [
+    ["Target", "Hold \u2325 to click any element or \u2325-drag an area (leave empty for the whole page)."],
+    ["Ask", "Inspect layout, audit UX, or question copy in context."],
+    ["Edit live", "Rewrite copy, restyle tokens, or restructure layout live in source code. Undo any edit in History."],
+  ];
   const SHORTCUT_PREFIX =
     typeof navigator !== "undefined" &&
     /mac|iphone|ipad/i.test(navigator.platform || "")
       ? "\u2318"
       : "Ctrl ";
   const MODELS = {
-    opus: "Opus 5.5",
-    sonnet: "Sonnet 5.5",
     neon: "Neon",
     carbon: "Carbon",
+    opus: "Opus 5.5",
+    sonnet: "Sonnet 5.5",
     astra: "Astra",
     sol: "Sol",
   };
@@ -2978,7 +2984,12 @@
     ".hover-tag .tok { color: #fcd34d; }",
     ".proto-bar { position: fixed; bottom: 14px; transform: translateX(-50%); display: flex; align-items: center; gap: 4px; pointer-events: auto; background: rgba(12, 15, 22, 0.94); border: 1px solid rgba(148, 163, 184, 0.24); border-radius: 8px; padding: 4px 6px; }",
     ".sep { width: 1px; height: 15px; background: rgba(148, 163, 184, 0.22); margin: 0 2px; }",
-    ".blade { position: fixed; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 12px; pointer-events: auto; background: rgba(15, 18, 26, 0.86); -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4); border-left: 1px solid rgba(148, 163, 184, 0.24); font-size: 13px; line-height: 1.45; }",
+    ".blade { position: fixed; top: 0; right: 0; bottom: 0; display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; pointer-events: auto; background: rgba(15, 18, 26, 0.86); -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4); border-left: 1px solid rgba(148, 163, 184, 0.24); font-size: 13px; line-height: 1.45; }",
+    ".masthead { flex: none; display: flex; align-items: center; gap: 7px; height: 46px; margin: 0 -12px; padding: 0 8px 0 12px; background: linear-gradient(180deg, #09172a, #102a4c); border-top: 1px solid rgba(56, 189, 248, 0.45); border-bottom: 1px solid rgba(125, 211, 252, 0.18); }",
+    ".mark { flex: none; width: 17px; height: 17px; fill: #38bdf8; }",
+    ".brand { white-space: nowrap; font-size: 11.5px; font-weight: 500; color: #94a3b8; } .brand b { font-size: 13px; font-weight: 700; color: #38bdf8; }",
+    ".masthead .pill { border-radius: 999px; color: #e0f2fe; background: rgba(56, 189, 248, 0.14); border-color: rgba(125, 211, 252, 0.32); }",
+    ".nav { flex: none; height: 36px; }",
     ".handle { position: fixed; top: 50%; right: 0; transform: translateY(-50%); height: 72px; padding: 0; pointer-events: auto; border-radius: 10px 0 0 10px; border-right: 0; background: rgba(15, 18, 26, 0.92); }",
     ".row { display: flex; align-items: center; gap: 6px; }",
     ".grow { flex: 1; min-width: 0; }",
@@ -2991,7 +3002,7 @@
     'button[aria-pressed="true"], button[data-active="true"] { background: rgba(34, 211, 238, 0.18); }',
     ".tabs { display: flex; padding: 2px; gap: 2px; border-radius: 8px; background: rgba(148, 163, 184, 0.14); }",
     '.tabs button { border-color: transparent; background: transparent; } .tabs button[aria-selected="true"] { background: rgba(148, 163, 184, 0.34); color: #fff; }',
-    ".menu { position: absolute; top: 84px; left: 12px; right: 12px; z-index: 1; max-height: calc(100% - 96px); overflow-y: auto; display: flex; flex-direction: column; padding: 5px; border-radius: 9px; background: #171b26; border: 1px solid rgba(148, 163, 184, 0.3); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5); }",
+    ".menu { position: absolute; top: 50px; left: 12px; right: 12px; z-index: 1; max-height: calc(100% - 62px); overflow-y: auto; display: flex; flex-direction: column; padding: 5px; border-radius: 9px; background: #171b26; border: 1px solid rgba(148, 163, 184, 0.3); box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5); }",
     ".menu button { display: flex; justify-content: space-between; text-align: left; border-color: transparent; background: transparent; padding: 6px 8px; }",
     ".menu .nested { display: flex; flex-direction: column; padding-left: 14px; } .menu hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid rgba(148, 163, 184, 0.2); }",
     ".stream { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; }",
@@ -3002,7 +3013,11 @@
     ".checkpoint { background: rgba(250, 204, 92, 0.12); } .checkpoint .summary { color: #fcd34d; }",
     ".muted { color: #94a3b8; font-size: 11px; } .error { color: #fda4af; }",
     ".original { padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.24); }",
-    ".chip { color: #67e8f9; font-size: 12px; } .chip .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
+    ".guide { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 10px; background: rgba(9, 23, 42, 0.72); border: 1px solid rgba(125, 211, 252, 0.18); }",
+    ".guide p { font-size: 12px; color: #cbd5e1; } .guide b { display: block; font-weight: 600; color: #38bdf8; }",
+    ".chip { min-height: 26px; color: #94a3b8; font-size: 11.5px; }",
+    ".chip.active { padding: 0 2px 0 9px; border-radius: 7px; font-weight: 500; color: #7dd3fc; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.45); }",
+    ".chip .grow { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }",
     ".tokens { display: grid; grid-template-columns: 96px 1fr; gap: 4px 6px; align-items: center; max-height: 34vh; overflow-y: auto; font-size: 11px; color: #94a3b8; }",
     ".tokens select { width: 100%; min-width: 0; background: #171b26; color: #e2e8f0; border: 1px solid rgba(148, 163, 184, 0.28); border-radius: 4px; padding: 3px 5px; font: inherit; }",
     ".composer { align-items: flex-end; }",
@@ -3724,12 +3739,13 @@
         }),
       );
     } else if (items.length === 0) {
-      els.stream.appendChild(
-        h("p", {
-          class: "muted",
-          text: "Ask about this page, or say what to change. Hold Option to point at something.",
-        }),
-      );
+      const guide = h("div", { class: "guide" });
+      QUICK_START.forEach(function (row) {
+        guide.appendChild(
+          h("p", {}, h("b", { text: row[0] }), h("span", { text: row[1] })),
+        );
+      });
+      els.stream.appendChild(guide);
     }
   }
 
@@ -3788,10 +3804,15 @@
 
   function renderComposer() {
     const label = selectionLabel();
-    els.chip.hidden = state.tab !== "chat" || (!label && !state.replyThread);
+    const active = Boolean(label || state.replyThread);
+    els.chip.hidden = state.tab !== "chat";
+    els.chip.classList.toggle("active", active);
+    els.chipClear.hidden = !active;
     els.chipLabel.textContent = label
       ? "Selection: " + label
-      : "Replying to this thread";
+      : active
+        ? "Replying to this thread"
+        : TARGET_HINT;
     els.chipLabel.title = els.chipLabel.textContent;
     els.composerRow.hidden = state.tab !== "chat";
     els.pointer.setAttribute("aria-pressed", String(state.mode === "click"));
@@ -3807,6 +3828,7 @@
     els.chatTab.setAttribute("aria-selected", String(chat));
     els.historyTab.setAttribute("aria-selected", String(!chat));
     els.historyTab.textContent = historyTitle();
+    els.newChat.hidden = !chat;
     els.newChat.disabled = busy();
     els.checkpoint.hidden = chat;
     els.checkpoint.disabled = busy();
@@ -4146,11 +4168,15 @@
     return {
       collapsed: state.collapsed,
       reserved: reservedWidth(),
+      brand: els ? els.brand.textContent : "",
       tab: state.tab,
+      tabs: els ? [els.chatTab.textContent, els.historyTab.textContent] : [],
       historyTitle: historyTitle(),
       focused: bladeHasFocus(),
       draft: els ? els.composer.value : "",
       sendDisabled: els ? sendDisabled() : true,
+      placeholder: els ? els.composer.placeholder : "",
+      target: els && !els.chip.hidden ? els.chipLabel.textContent : "",
       selection: selectionLabel(),
       selected: attachedElements().map(buildElementPath),
       replyThread: state.replyThread,
@@ -4371,8 +4397,24 @@
     window.addEventListener("hashchange", renderHud);
   }
 
+  /* Three stacked sheets of glass, the front one brightest. */
+  function prismMark() {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("class", "mark");
+    svg.setAttribute("viewBox", "0 0 18 18");
+    svg.setAttribute("aria-hidden", "true");
+    [[8, 0.4], [4.5, 0.7], [1, 1]].forEach(function (sheet) {
+      const path = document.createElementNS(ns, "path");
+      path.setAttribute("d", "M9 " + sheet[0] + "l8 4.5-8 4.5-8-4.5z");
+      path.setAttribute("opacity", String(sheet[1]));
+      svg.appendChild(path);
+    });
+    return svg;
+  }
+
   function buildBlade() {
-    const chatTab = button("chat", "Chat", function () {
+    const chatTab = button("chat", "Ask & Edit", function () {
       setTab("chat");
     }, { role: "tab" });
     const historyTab = button("history", "History", function () {
@@ -4381,16 +4423,16 @@
     const pill = button("model", "", function () {
       state.menu = state.menu ? null : "model";
       renderMenu();
-    }, { "aria-haspopup": "menu", title: "Model, effort and route" });
-    const newChat = button("new-chat", "+ New Chat", function () {
+    }, { class: "pill", "aria-haspopup": "menu", title: "Model, effort and route" });
+    const newChat = button("new-chat", "+ New", function () {
       clearSelection();
       state.pending = null;
       control("new_chat");
-    });
+    }, { title: "Clear this conversation. Edits and checkpoints stay." });
     const menu = h("div", { class: "menu", role: "menu", hidden: true });
-    const checkpoint = button("checkpoint", "+ Save Checkpoint", function () {
+    const checkpoint = button("checkpoint", "+ Save", function () {
       control("save_checkpoint");
-    });
+    }, { "aria-label": "Save Checkpoint", title: "Save Checkpoint" });
     const stream = h("div", { class: "stream" });
     const original = h("div", { class: "row original" });
     const chipLabel = h("span", { class: "grow" });
@@ -4398,16 +4440,11 @@
       state.tokensOpen = !state.tokensOpen;
       renderTokens();
     });
-    const chip = h(
-      "div",
-      { class: "row chip" },
-      chipLabel,
-      tokensBtn,
-      button("selection-clear", "\u00d7", function () {
-        clearSelection();
-        renderBlade();
-      }, { class: "bare", "aria-label": "Clear selection" }),
-    );
+    const chipClear = button("selection-clear", "\u00d7", function () {
+      clearSelection();
+      renderBlade();
+    }, { class: "bare", "aria-label": "Clear selection" });
+    const chip = h("div", { class: "row chip" }, chipLabel, tokensBtn, chipClear);
     const tokens = h("div", { class: "tokens", hidden: true });
     const pointer = button("pointer", "\u2295", function () {
       setCanvasMode(state.mode === "click" ? "interact" : "click");
@@ -4418,7 +4455,7 @@
     const composer = h("textarea", {
       rows: 1,
       placeholder: COMPOSER_PLACEHOLDER,
-      "aria-label": "Ask a question or describe an edit",
+      "aria-label": "Ask a question or describe a live edit",
       "data-hud": "composer",
     });
     composer.addEventListener("input", function () {
@@ -4428,21 +4465,30 @@
     const send = button("send", "\u2191", sendDraft, { "aria-label": "Send" });
     const composerRow = h("div", { class: "row composer" }, pointer, composer, send);
     const status = h("div", { class: "muted status", role: "status" });
+    const brand = h("span", { class: "brand", text: "agent-do " }, h("b", { text: "glass" }));
     const blade = h(
       "aside",
       { class: "blade", "aria-label": "Glass", style: "width: " + BLADE_WIDTH + "px" },
       h(
         "div",
-        { class: "row" },
-        h("div", { class: "tabs", role: "tablist" }, chatTab, historyTab),
+        { class: "masthead" },
+        prismMark(),
+        brand,
         h("span", { class: "grow" }),
+        pill,
         button("collapse", "\u203a", function () {
           setCollapsed(true);
         }, { class: "bare", "aria-label": "Collapse Glass", title: "Collapse (" + SHORTCUT_PREFIX + "\\)" }),
       ),
-      h("div", { class: "row" }, pill, h("span", { class: "grow" }), newChat),
+      h(
+        "div",
+        { class: "row nav" },
+        h("div", { class: "tabs", role: "tablist" }, chatTab, historyTab),
+        h("span", { class: "grow" }),
+        newChat,
+        checkpoint,
+      ),
       menu,
-      checkpoint,
       stream,
       original,
       chip,
@@ -4459,8 +4505,8 @@
       title: "Expand (" + SHORTCUT_PREFIX + "\\)",
     });
     return {
-      blade, handle, chatTab, historyTab, pill, newChat, menu, checkpoint, stream,
-      original, chip, chipLabel, tokensBtn, tokens, pointer, composer, composerRow,
+      blade, brand, handle, chatTab, historyTab, pill, newChat, menu, checkpoint, stream,
+      original, chip, chipLabel, chipClear, tokensBtn, tokens, pointer, composer, composerRow,
       send, status,
     };
   }
