@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "model": "google/gemini-nano-banana-3",
   "frame_width": 64,
   "frame_height": 64,
@@ -11,6 +11,138 @@
     "Formula Lich": "boss-lich",
     "Drift Specter": "boss-specter"
   },
+  "processes": {
+    "explain": {
+      "family": "discovery",
+      "title": "The Arcane Archive",
+      "completion": "ILLUMINATED!",
+      "backdrop": "archive-bg",
+      "actor": "scene-explain",
+      "mote": "mote-spark",
+      "prop": "prop-discovery",
+      "gauge_mode": "fill"
+    },
+    "synthesize": {
+      "family": "discovery",
+      "title": "The Star Cartographer",
+      "completion": "MAPPED!",
+      "backdrop": "archive-bg",
+      "actor": "scene-synthesize",
+      "mote": "mote-spark",
+      "prop": "prop-discovery",
+      "gauge_mode": "fill"
+    },
+    "audit": {
+      "family": "discovery",
+      "title": "The Truth Lantern",
+      "completion": "VERIFIED!",
+      "backdrop": "archive-bg",
+      "actor": "scene-audit",
+      "mote": "mote-spark",
+      "prop": "prop-discovery",
+      "gauge_mode": "fill"
+    },
+    "lineage": {
+      "family": "discovery",
+      "title": "The Crystal Still",
+      "completion": "PROVEN!",
+      "backdrop": "archive-bg",
+      "actor": "scene-lineage",
+      "mote": "mote-spark",
+      "prop": "prop-discovery",
+      "gauge_mode": "fill"
+    },
+    "restyle": {
+      "family": "craft",
+      "title": "The Prism Atelier",
+      "completion": "MASTERWORK!",
+      "backdrop": "atelier-bg",
+      "actor": "scene-restyle",
+      "mote": "mote-spark",
+      "prop": "prop-craft",
+      "gauge_mode": "fill"
+    },
+    "structure": {
+      "family": "craft",
+      "title": "The Arcane Architect",
+      "completion": "CONSTRUCTED!",
+      "backdrop": "atelier-bg",
+      "actor": "scene-structure",
+      "mote": "mote-spark",
+      "prop": "prop-craft",
+      "gauge_mode": "fill"
+    },
+    "model_data": {
+      "family": "craft",
+      "title": "The Clockwork Ledger",
+      "completion": "BALANCED!",
+      "backdrop": "atelier-bg",
+      "actor": "scene-model-data",
+      "mote": "mote-spark",
+      "prop": "prop-craft",
+      "gauge_mode": "fill"
+    },
+    "draft": {
+      "family": "craft",
+      "title": "The Rune Scribe",
+      "completion": "INSCRIBED!",
+      "backdrop": "atelier-bg",
+      "actor": "scene-draft",
+      "mote": "mote-spark",
+      "prop": "prop-craft",
+      "gauge_mode": "fill"
+    },
+    "fit_line": {
+      "family": "battle",
+      "title": "Line-Wrap Hydra",
+      "completion": "VICTORY!",
+      "backdrop": "arena-bg",
+      "actor": "prism-hero",
+      "mote": "prism-slash",
+      "prop": "boss-hydra",
+      "gauge_mode": "drain"
+    },
+    "cut_slop": {
+      "family": "battle",
+      "title": "Slop Wyrm",
+      "completion": "VICTORY!",
+      "backdrop": "arena-bg",
+      "actor": "prism-hero",
+      "mote": "prism-slash",
+      "prop": "boss-wyrm",
+      "gauge_mode": "drain"
+    },
+    "fix_layout": {
+      "family": "battle",
+      "title": "Layout Golem",
+      "completion": "VICTORY!",
+      "backdrop": "arena-bg",
+      "actor": "prism-hero",
+      "mote": "prism-slash",
+      "prop": "boss-golem",
+      "gauge_mode": "drain"
+    },
+    "fix_formula": {
+      "family": "battle",
+      "title": "Formula Lich",
+      "completion": "VICTORY!",
+      "backdrop": "arena-bg",
+      "actor": "prism-hero",
+      "mote": "prism-slash",
+      "prop": "boss-lich",
+      "gauge_mode": "drain"
+    },
+    "reconcile_drift": {
+      "family": "battle",
+      "title": "Drift Specter",
+      "completion": "VICTORY!",
+      "backdrop": "arena-bg",
+      "actor": "prism-hero",
+      "mote": "prism-slash",
+      "prop": "boss-specter",
+      "gauge_mode": "drain"
+    }
+  },
   "assets": {
     "arena-bg": {
       "filename": "arena-bg.png",
@@ -21,6 +153,149 @@
       "frame_count": 1,
       "sha256": "4b801d6eb0c49d3078ae12b20679b42186c96f3eddb201aed9a25ef065b96173",
       "source_sha256": "ec018d0d8e2fc36afa2cb4cf0e9e83e3ebb807450ddd7ddb476c918ef767e451",
+      "generation_attempt": 1
+    },
+    "archive-bg": {
+      "filename": "archive-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "3f22270dbb59df3981540036c3e0db6b37c9fea8261b635d7fc8a7bf1ba9ac6a",
+      "source_sha256": "d26706bc384a3a352026aaeb1c90b08a4730bf34703f3735d2b00fb5917e5853",
+      "generation_attempt": 1
+    },
+    "atelier-bg": {
+      "filename": "atelier-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "ad09b70d7d92c90a440ce628417686abb04dd308f05e9d653049320be333181b",
+      "source_sha256": "db84a8d7c8de7633900db54d0aa5fe72cdd988f1ed8b8fef73a69a4514660e48",
+      "generation_attempt": 1
+    },
+    "scene-explain": {
+      "filename": "scene-explain.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "5a072dd5ae2365732caf1d93231f9a9b90c03e7d4637dcc78058a7bcd276fc2f",
+      "source_sha256": "c64b334f5ce89d5e8335bfca87a9f64fa6031e4d54860ee39b4e4f75c2e25fca",
+      "generation_attempt": 1
+    },
+    "scene-synthesize": {
+      "filename": "scene-synthesize.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "605dd5f392aeb020b5cc4670b747a6a6bcd3d8fb620569bbb7b1bc992a6bebfc",
+      "source_sha256": "2721f77b58794bf8e04efb23c8866dc2afd7b109ae28636aca683d308d109b90",
+      "generation_attempt": 2
+    },
+    "scene-audit": {
+      "filename": "scene-audit.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "521c8dc895e27dc3ee4f68d44f47fd89331f330d628ccc91fb18715a8a94e1cd",
+      "source_sha256": "9d5e31d06ff75ac1d296800e8f305ce2372b179234cf794c09223cbc4b754ffe",
+      "generation_attempt": 1
+    },
+    "scene-lineage": {
+      "filename": "scene-lineage.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "1d9bd0d46c108968ea35aa9fc368cdf42200e7f448d6862800116366a1fa25d4",
+      "source_sha256": "352f6dcf3bdf73fae6358aa991d753ee1919dd65915370411197e18aea3ea5bc",
+      "generation_attempt": 1
+    },
+    "scene-restyle": {
+      "filename": "scene-restyle.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "f496c9c3903ffc13eec94f4d8c9501b9dbe6edac9600e70cd79c9fec44c33de6",
+      "source_sha256": "6e01c97c284e2ded6113558fbbd39a0b8d5c2a01c40a49151970b63fea0e2cb5",
+      "generation_attempt": 1
+    },
+    "scene-structure": {
+      "filename": "scene-structure.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "65c215040e656695c33c22b3430d1fa5cffb2f8353398bf2bb15895233bf1dd0",
+      "source_sha256": "f377a4fd8ad92bdcda7c7a3c7a5f401393ddab591cc04142e4392312789f202e",
+      "generation_attempt": 1
+    },
+    "scene-model-data": {
+      "filename": "scene-model-data.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "ba2dd06b7fe3e9e288b296aebf99850000f7a60d9f0350d614e9d39a6a04e901",
+      "source_sha256": "9f1c120be35d3b9dd845198985c1318034a9fe263544965362b84718a2ac944b",
+      "generation_attempt": 1
+    },
+    "scene-draft": {
+      "filename": "scene-draft.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "311014975ecfb2d9b91939d90353c019c48b45c51723b6271129fe0826d25882",
+      "source_sha256": "269c93d579314482b6d3f059b47844616661bd9771de6c1e90588406ee8de213",
+      "generation_attempt": 1
+    },
+    "prop-discovery": {
+      "filename": "prop-discovery.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "6ae57ecbd5274868a9d3bebb92485bce9197bc52bb83bb329a4133f9249881b6",
+      "source_sha256": "5e68242d8cd3d9a94a7d56a0b0e7ec7463567efbda0391f4bd34e01919347560",
+      "generation_attempt": 1
+    },
+    "prop-craft": {
+      "filename": "prop-craft.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "d88ff013e7b13f1e62b2d12a847f02db634ce4d2ce5b38eaca39b7237f07cbc7",
+      "source_sha256": "e1cdb7ddafef44a32586b8f187aa3b8ffc68c699bf5d1c895a670adc3ea7aee0",
+      "generation_attempt": 1
+    },
+    "mote-spark": {
+      "filename": "mote-spark.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "644c3f8d88d89b22bbeb08c32a038eedfbd99eeab87f8d3c7261a9eaca49cccf",
+      "source_sha256": "b5c87f8f021653342d51657100d9f5ba40029f82fdde5b27bbb8a8acc526d9f4",
       "generation_attempt": 1
     },
     "prism-hero": {

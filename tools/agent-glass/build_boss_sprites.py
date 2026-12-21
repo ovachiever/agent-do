@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Glass's eight boss assets with Nano Banana 3 and the native packer.
+"""Generate Glass's scene assets with Nano Banana 3 and the native packer.
 
 Raw generations, prompts and receipts stay under .dev/glass-sprites; only a
 complete, validated asset set is published. No third-party image libraries.
@@ -10,10 +10,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
-from glass_sprites import SPRITES_DIR
+from glass_sprites import PROCESS_SCENES, SPRITES_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "google/gemini-nano-banana-3"
@@ -25,6 +26,17 @@ BOSSES = {
     "Drift Specter": "boss-specter",
 }
 SUBJECTS = {
+    "scene-explain": "Prism Scholar facing RIGHT: sapphire-and-silver robed scholar with glowing cyan tome. Poses: reading open book; turning luminous page with cyan spark; raising hand channeling rune light; holding radiant codex high.",
+    "scene-synthesize": "Star Cartographer facing RIGHT: sapphire navigator in starry cloak with brass sextant and glowing scroll. Poses: sighting through sextant; unrolling star map; projecting cyan astrolabe arc rightward; raising completed constellation chart.",
+    "scene-audit": "Truth Investigator facing RIGHT: cloaked sapphire detective with cyan lantern and brass magnifying lens. Poses: sweeping lantern low; raising lantern beam forward; peering through lens with gold glint; holding blazing truth lantern aloft.",
+    "scene-lineage": "Formula Chemist facing RIGHT: sapphire-robed apothecary with emerald-and-cyan glass flasks. Poses: inspecting emerald vial; pouring cyan reagent between flasks; swirling bright distillation reaction; holding pure crystallized cyan prism high.",
+    "scene-restyle": "Prism Painter facing RIGHT: sapphire artist with cyan-and-gold paintbrush and palette. Poses: mixing luminous color; sweeping upward cyan brush arc; flourishing gold-and-violet stroke rightward; proud finished pose holding radiant brush.",
+    "scene-structure": "Arcane Architect facing RIGHT: sapphire master builder with cyan T-square and rune mallet. Poses: studying cyan architectural plan; gesturing upward levitation lift; locking stone keystone with cyan spark; confident finished master-builder stance.",
+    "scene-model-data": "Clockwork Gearwright facing RIGHT: sapphire machinist with golden cogwheel wrench and cyan abacus. Poses: adjusting brass gear; turning interlocking golden cogwheel; sliding cyan abacus beads; raising spinning golden gear in triumph.",
+    "scene-draft": "Rune Scribe facing RIGHT: sapphire calligrapher with radiant cyan feather quill and scroll. Poses: dipping glowing quill; sweeping luminous ink stroke rightward; flourishing golden-cyan abstract ink marks (no letters); presenting finished glowing scroll.",
+    "prop-discovery": "Astral Orrery: brass-and-sapphire celestial orrery stand with orbiting glowing cyan rune scrolls. Four successive poses: gentle spin; wider orbital glow; aligning luminous constellation; bright locked constellation glow. Keep each stand and its orbiting objects one connected primary silhouette.",
+    "prop-craft": "Arcane Easel and Prism Pedestal: carved sapphire pedestal assembling golden gears and cyan crystal shards. Four successive poses: loose arrangement; assembling gears; aligning crystal; gleaming finished jewel-prism. Connect floating pieces to the pedestal with visible cyan energy ribbons, forming one primary silhouette per pose.",
+    "mote-spark": "Four successive clusters of warm gold-and-cyan pixel rune sparks travelling RIGHT: gathering glow; drifting stream; bright drifting cluster; radiant spark bloom. Each cluster occupies roughly 48x48 in a 64x64 cell. Within each pose connect sparks with visible cyan and gold energy trails, forming one primary silhouette.",
     "prism-hero": (
         "Prism Hero facing RIGHT: armored sapphire-and-silver knight with a radiant "
         "cyan crystal broadsword (#38BDF8 / #BAE6FD) and navy cape. Poses: "
@@ -83,11 +95,35 @@ ARENA_PROMPT = STYLE + (
     "the bottom 20/112 of that band. Continue dark scenery outside the band "
     "without borders. Fully opaque background."
 )
+BACKDROP_COMPOSITION = (
+    "No characters. Compose inside the CENTRAL 5:1 horizontal band of the 16:9 "
+    "canvas, cropped to 560x112. A flat dark stone floor occupies the bottom "
+    "20px of that band. Continue dark scenery outside the band without borders. "
+    "Fully opaque background."
+)
+BACKDROPS = {
+    "arena-bg": ARENA_PROMPT,
+    "archive-bg": STYLE
+    + "Wide midnight-sapphire arcane crystal observatory and starlit candlelit library (#060E1C to #142F54), glowing cyan bookcases and arched star windows. "
+    + BACKDROP_COMPOSITION,
+    "atelier-bg": STYLE
+    + "Wide sapphire-and-amber stained-glass artisan guildhall and studio (#081326 to #163258), glowing cyan drafting runes and warm amber lamps. "
+    + BACKDROP_COMPOSITION,
+}
+ASSET_KEYS = (*BACKDROPS, *SUBJECTS)
+
+
+def mode_for(key: str) -> str:
+    return (
+        "arena"
+        if key in BACKDROPS
+        else "projectile" if key in {"prism-slash", "mote-spark"} else "fighter"
+    )
 
 
 def prompt_for(key: str) -> str:
-    if key == "arena-bg":
-        return ARENA_PROMPT
+    if key in BACKDROPS:
+        return BACKDROPS[key]
     return (
         STYLE
         + SUBJECTS[key]
@@ -109,18 +145,21 @@ def build(
     resume: Path | None = None,
     reject: str | None = None,
     reason: str | None = None,
+    only: str | None = None,
+    force: bool = False,
     media_call=None,
     run=subprocess.run,
 ) -> Path:
-    if reject and (
-        resume is None or reject not in {"arena-bg", *SUBJECTS} or not reason
-    ):
+    if reject and (resume is None or reject not in ASSET_KEYS or not reason):
         raise ValueError(
             "Visual rejection requires --resume, a known asset and --reason"
         )
-    if media_call is None:
-        sys.path.insert(0, str(ROOT / "lib"))
-        from ai_router import media_call
+    if only is not None and only not in ASSET_KEYS:
+        raise ValueError(f"Unknown asset: {only}")
+    if only and force:
+        raise ValueError("Choose --only or --force, not both")
+    if reject and only and reject != only:
+        raise ValueError("--only must match the rejected asset")
 
     work = resume or ROOT / ".dev" / "glass-sprites" / datetime.now(
         timezone.utc
@@ -153,13 +192,16 @@ def build(
                     rejected_hashes.add(
                         json.loads(receipt_path.read_text())["source_sha256"]
                     )
-            if current["assets"][key]["source_sha256"] in rejected_hashes:
+            if current["assets"].get(key, {}).get("source_sha256") in rejected_hashes:
                 archive = work / (
                     "rejected-assets-"
                     + datetime.now(timezone.utc).strftime("%H%M%S.%f")
                 )
-                SPRITES_DIR.rename(archive)
-                break
+                archive.mkdir()
+                rejected_file = SPRITES_DIR / f"{key}.png"
+                if rejected_file.exists():
+                    rejected_file.rename(archive / rejected_file.name)
+                shutil.copy2(current_manifest, archive / "sprites.json")
     staged = work / "packed"
     staged.mkdir(exist_ok=True)
     packer = work / "sprite-packer"
@@ -175,14 +217,57 @@ def build(
         timeout=240,
     )
     assets = {}
-    for key in ["arena-bg", *SUBJECTS]:
-        mode = (
-            "arena"
-            if key == "arena-bg"
-            else "projectile"
-            if key == "prism-slash"
-            else "fighter"
+    current = (
+        json.loads(current_manifest.read_text())
+        if current_manifest.exists()
+        else {"assets": {}}
+    )
+    # Verify every preserved asset before any paid generation begins.
+    for key in ASSET_KEYS:
+        path = SPRITES_DIR / f"{key}.png"
+        if force or key == only or key == reject:
+            continue
+        asset = current["assets"].get(key)
+        if not path.exists():
+            if only:
+                raise ValueError(f"--only requires all other assets to exist: {key}")
+            continue
+        if (
+            path.is_symlink()
+            or not asset
+            or asset.get("sha256") != hashlib.sha256(path.read_bytes()).hexdigest()
+        ):
+            raise ValueError(
+                f"Existing asset is unverified: {key}; use --only {key} to replace it explicitly"
+            )
+        result = run(
+            [str(packer), "verify-" + mode_for(key), str(path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
         )
+        if result.returncode:
+            raise ValueError(
+                f"Existing asset failed validation: {key}: {result.stderr.strip()}"
+            )
+        dimensions = json.loads(result.stdout)
+        expected = {
+            "filename": f"{key}.png",
+            "width": dimensions["width"],
+            "height": dimensions["height"],
+            "frame_width": 560 if key in BACKDROPS else 64,
+            "frame_height": 112 if key in BACKDROPS else 64,
+            "frame_count": 1 if key in BACKDROPS else 4,
+        }
+        if any(asset.get(field) != value for field, value in expected.items()):
+            raise ValueError(f"Existing asset metadata is invalid: {key}")
+        shutil.copy2(path, staged / path.name)
+        assets[key] = asset
+        print(f"Preserving verified {key}", flush=True)
+    for key in ASSET_KEYS:
+        if key in assets:
+            continue
+        mode = mode_for(key)
         prompt = prompt_for(key)
         for attempt in range(1, 4):
             review = reviews.get(key)
@@ -223,6 +308,9 @@ def build(
                     )
                 print(f"Generating {key}, attempt {attempt}/3", flush=True)
                 prompt_path.write_text(prompt)
+                if media_call is None:
+                    sys.path.insert(0, str(ROOT / "lib"))
+                    from ai_router import media_call
                 response = media_call(
                     "media",
                     prompt=prompt,
@@ -300,12 +388,13 @@ def build(
         else:
             raise RuntimeError(f"{key}: all 3 generation attempts have been rejected")
     manifest = {
-        "version": 1,
+        "version": 2,
         "model": MODEL,
         "frame_width": 64,
         "frame_height": 64,
         "frame_count": 4,
         "bosses": BOSSES,
+        "processes": PROCESS_SCENES,
         "assets": assets,
     }
     (staged / "sprites.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -328,7 +417,8 @@ def build(
             previous.rename(SPRITES_DIR)
         raise
     print(
-        f"Saved 8 sprites and manifest to {SPRITES_DIR}; receipts: {work}", flush=True
+        f"Saved {len(assets)} sprites and manifest to {SPRITES_DIR}; receipts: {work}",
+        flush=True,
     )
     return work
 
@@ -342,15 +432,29 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--reject",
-        choices=["arena-bg", *SUBJECTS],
+        choices=ASSET_KEYS,
         help="Reject a generated asset after visual review; consumes only remaining attempts",
     )
     parser.add_argument(
         "--reason", help="Visual defect and correction for the next generation"
     )
+    parser.add_argument(
+        "--only",
+        choices=ASSET_KEYS,
+        help="Explicitly regenerate one asset; preserve all others",
+    )
+    parser.add_argument(
+        "--force", action="store_true", help="Explicitly regenerate all assets"
+    )
     args = parser.parse_args()
     try:
-        build(resume=args.resume, reject=args.reject, reason=args.reason)
+        build(
+            resume=args.resume,
+            reject=args.reject,
+            reason=args.reason,
+            only=args.only,
+            force=args.force,
+        )
     except (RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(f"Sprite build stopped: {exc}", file=sys.stderr)
         sys.exit(1)

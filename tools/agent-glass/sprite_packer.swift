@@ -275,8 +275,48 @@ func arena(_ image: Raster) -> Raster {
     return output
 }
 
+func validate(_ image: Raster, mode: String) throws {
+    let backdrop = mode == "arena"
+    guard image.width == (backdrop ? 560 : 256), image.height == (backdrop ? 112 : 64) else {
+        throw PackError.invalid("Incorrect packed dimensions")
+    }
+    if backdrop {
+        guard stride(from: 3, to: image.pixels.count, by: 4).allSatisfy({ image.pixels[$0] == 255 }) else {
+            throw PackError.invalid("Backdrop must be fully opaque")
+        }
+        return
+    }
+    for frame in 0..<4 {
+        var xs = [Int](), ys = [Int]()
+        for y in 0..<64 {
+            for x in 0..<64 {
+                let i = (y * 256 + frame * 64 + x) * 4
+                let r = image.pixels[i], g = image.pixels[i + 1], b = image.pixels[i + 2], a = image.pixels[i + 3]
+                guard a == 0 || a == 255 else { throw PackError.invalid("Partial strip alpha") }
+                if a == 0 { continue }
+                guard !(r > 210 && b > 210 && g < 60) else { throw PackError.invalid("Magenta fringe") }
+                xs.append(x); ys.append(y)
+            }
+        }
+        guard (0.04...0.85).contains(Double(xs.count) / 4096),
+              let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max(),
+              right - left + 1 <= 58, bottom - top + 1 <= 58,
+              left > 0, right < 63, top > 0, bottom < 63,
+              abs(Double(left + right) / 2 - 32) <= 0.5,
+              mode == "projectile" ? abs(Double(top + bottom) / 2 - 32) <= 0.5 : bottom == 61 else {
+            throw PackError.invalid("Invalid pose density, safe area or registration in frame \(frame)")
+        }
+    }
+}
+
 do {
     let args = CommandLine.arguments
+    if args.count == 3 && ["verify-fighter", "verify-projectile", "verify-arena"].contains(args[1]) {
+        let input = try Raster(path: args[2])
+        try validate(input, mode: String(args[1].dropFirst(7)))
+        print("{\"width\":\(input.width),\"height\":\(input.height),\"verified\":true}")
+        exit(0)
+    }
     guard args.count == 4 && ["fighter", "projectile", "arena"].contains(args[1]) else {
         throw PackError.invalid("Usage: sprite-packer fighter|projectile|arena INPUT OUTPUT.png")
     }
@@ -288,6 +328,7 @@ do {
         try input.removeBackground()
         output = try pack(input, projectile: args[1] == "projectile")
     }
+    try validate(output, mode: args[1])
     try output.write(args[3])
     print("{\"width\":\(output.width),\"height\":\(output.height),\"mode\":\"\(args[1])\"}")
 } catch {
