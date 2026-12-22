@@ -731,10 +731,7 @@ func replacementString(_ plan: TextPlan, size: CGFloat, kern: CGFloat = 0) throw
   paragraph.lineBreakMode = plan.fit == "single_line" ? .byClipping : .byWordWrapping
   paragraph.firstLineHeadIndent = (plan.op["first_line_indent_pt"] as? Double ?? 0) * ratio
   paragraph.headIndent = (plan.op["hanging_indent_pt"] as? Double ?? 0) * ratio
-  if let step = plan.op["line_step_pt"] as? Double, step > 0 {
-    paragraph.minimumLineHeight = step * ratio
-    paragraph.maximumLineHeight = step * ratio
-  }
+  var lineFonts = [font]
   let (plain, boldRanges) = plainAndBold(plan.text)
   let result = NSMutableAttributedString(
     string: plain,
@@ -749,6 +746,7 @@ func replacementString(_ plan: TextPlan, size: CGFloat, kern: CGFloat = 0) throw
     let prefixFont = try resolveFont(
       prefix["font_family"] as? String, original: font,
       size: ((prefix["font_size"] as? NSNumber)?.doubleValue ?? originalSize) * ratio)
+    lineFonts.append(prefixFont)
     result.addAttributes(
       [.font: prefixFont, .foregroundColor: try color(prefix["color"] as? String ?? rgbHex(ink))],
       range: NSRange(location: 0, length: (token as NSString).length))
@@ -773,6 +771,19 @@ func replacementString(_ plan: TextPlan, size: CGFloat, kern: CGFloat = 0) throw
       [.font: boldFont, .foregroundColor: try color(boldStyle["color"] as? String ?? rgbHex(ink))],
       range: range)
   }
+  if !boldRanges.isEmpty { lineFonts.append(boldFont) }
+  if let step = plan.op["line_step_pt"] as? Double, step > 0 {
+    let singleLineHeight =
+      lineFonts.map {
+        measuredText(
+          NSAttributedString(string: "Ag", attributes: [.font: $0]), width: 0, single: true
+        )
+        .height
+      }.max() ?? 0
+    paragraph.lineSpacing = max(0, step * ratio - singleLineHeight)
+    result.addAttribute(
+      .paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))
+  }
   return result
 }
 let textDrawingOptions: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
@@ -781,6 +792,37 @@ func measuredText(_ text: NSAttributedString, width: CGFloat, single: Bool) -> C
     with: CGSize(
       width: single ? .greatestFiniteMagnitude : width,
       height: .greatestFiniteMagnitude), options: textDrawingOptions)
+}
+// PDFKit indexes typographic glyph boxes; AppKit draws line-fragment boxes.
+// Keep block fitting, flow and drawing in the former coordinate system, using
+// the actual laid-out runs to convert to the latter only when drawing.
+func blockTextBounds(_ text: NSAttributedString, width: CGFloat, single: Bool) -> CGRect {
+  let measured = measuredText(text, width: width, single: single)
+  guard text.length > 0 else { return measured }
+  let storage = NSTextStorage(attributedString: text)
+  let layout = NSLayoutManager()
+  let container = NSTextContainer(
+    containerSize: CGSize(
+      width: single ? .greatestFiniteMagnitude : width, height: .greatestFiniteMagnitude))
+  container.lineFragmentPadding = 0
+  layout.usesFontLeading = true
+  layout.addTextContainer(container)
+  storage.addLayoutManager(layout)
+  layout.ensureLayout(for: container)
+  var top = CGFloat.greatestFiniteMagnitude
+  var bottom: CGFloat = 0
+  layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) {
+    fragment, _, _, glyphs, _ in
+    let characters = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    text.enumerateAttribute(.font, in: characters) { value, range, _ in
+      guard let font = value as? NSFont else { return }
+      let glyph = layout.glyphIndexForCharacter(at: range.location)
+      let baseline = fragment.minY + layout.location(forGlyphAt: glyph).y
+      top = min(top, baseline - font.ascender)
+      bottom = max(bottom, baseline - font.descender)
+    }
+  }
+  return CGRect(x: measured.minX, y: top, width: measured.width, height: bottom - top)
 }
 func textPlan(_ page: PDFPage, op: [String: Any], bitmap: NSBitmapImageRep) throws -> TextPlan {
   let raw = try parsedRect(op, page: page)
@@ -808,10 +850,12 @@ func textPlan(_ page: PDFPage, op: [String: Any], bitmap: NSBitmapImageRep) thro
   if op["erase_rect_pt"] != nil {
     rect.size.width = clampedHorizontalSpan(
       page, erase: erase, target: raw, fill: fill, bitmap: bitmap)
-    let font = try resolveFont(
-      op["font_family"] as? String ?? style["font_family"] as? String, original: nil, size: size)
-    rect.size.height = max(
-      rect.height, ceil(font.ascender - font.descender + max(0, font.leading)) + 1)
+    if op["block_id"] == nil {
+      let font = try resolveFont(
+        op["font_family"] as? String ?? style["font_family"] as? String, original: nil, size: size)
+      rect.size.height = max(
+        rect.height, ceil(font.ascender - font.descender + max(0, font.leading)) + 1)
+    }
   }
   return TextPlan(
     op: op, erase: erase, rect: rect, style: style, size: size, fill: fill, fit: fit, text: text)
@@ -825,8 +869,9 @@ func fitText(_ plan: inout TextPlan) throws {
   while true {
     for kern: CGFloat in (plan.fit == "single_line" ? [0, -0.1, -0.2, -0.3] : [0]) {
       let candidate = try replacementString(plan, size: size, kern: kern)
-      let measured = measuredText(
-        candidate, width: plan.rect.width, single: plan.fit == "single_line")
+      let measure = plan.op["block_id"] == nil ? measuredText : blockTextBounds
+      let measured = measure(
+        candidate, plan.rect.width, plan.fit == "single_line")
       let ns = candidate.string as NSString
       var widest: CGFloat = 0
       for match in try NSRegularExpression(pattern: #"\S+"#).matches(
@@ -901,10 +946,11 @@ func replacePageText(_ page: PDFPage, ops: [[String: Any]]) throws -> PDFPage {
     var growth = [CGFloat]()
     for plan in flow {
       let candidate = try replacementString(plan, size: plan.size)
-      let measured = measuredText(
+      let measured = blockTextBounds(
         candidate, width: plan.rect.width, single: plan.fit == "single_line")
       let extra =
-        plan.fit == "single_line" ? 0 : max(0, ceil(measured.height - plan.rect.height - 0.01))
+        plan.fit == "single_line" || measured.height <= plan.rect.height + 0.01
+        ? 0 : measured.height - plan.rect.height
       growth.append(extra)
       delta += extra
     }
@@ -959,6 +1005,14 @@ func replacePageText(_ page: PDFPage, ops: [[String: Any]]) throws -> PDFPage {
   NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
   for plan in plans {
     var r = plan.rect
+    if plan.op["block_id"] != nil {
+      let bounds = blockTextBounds(
+        plan.string!, width: r.width, single: plan.fit == "single_line")
+      r.origin.y -= bounds.minY
+      r.size.height = max(
+        r.height,
+        measuredText(plan.string!, width: r.width, single: plan.fit == "single_line").height)
+    }
     if plan.op["block_id"] == nil && plan.op["erase_rect_pt"] != nil
       && plan.erase.height <= plan.size * 1.4
     {

@@ -6,6 +6,7 @@ No --ui, NSApplication launch, desktop installation, or model API call occurs.
 
 from __future__ import annotations
 
+from collections import Counter
 import json
 import base64
 import hashlib
@@ -388,7 +389,7 @@ if args[1] == "probe" {
     rows.append(["text": plain.substring(with: NSRange(location: i, length: 1)), "font": font.fontName, "size": font.pointSize,
                  "color": String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
                                  Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded())),
-                 "x": rect.minX, "y": 792 - rect.maxY])
+                 "x": rect.minX, "y": 792 - rect.maxY, "width": rect.width, "height": rect.height])
   }
   print(String(data: try! JSONSerialization.data(withJSONObject: rows), encoding: .utf8)!)
 } else {
@@ -403,7 +404,10 @@ if args[1] == "probe" {
     for (copy, font, size, color) in parts {
       text.append(NSAttributedString(string: copy, attributes: [.font: NSFont(name: font, size: size)!, .foregroundColor: ink(color)]))
     }
-    text.draw(at: CGPoint(x: x, y: 792 - y - text.size().height))
+    let precision = args.count > 3 && args[3] == "precision"
+    let left = precision && x == 48 ? 46.8 : x
+    let top = precision && [238, 274, 340].contains(y) ? y + 1.4 : y
+    text.draw(at: CGPoint(x: left, y: 792 - top - text.size().height))
   }
   func body(_ text: String, _ size: CGFloat = 10.2) -> (String, String, CGFloat, Int) { (text, "Helvetica", size, 0x26262A) }
   func bold(_ text: String) -> (String, String, CGFloat, Int) { (text, "Helvetica-Bold", 10.8, 0x18181A) }
@@ -436,7 +440,7 @@ if args[1] == "probe" {
   line(48, 752, [body("FAMILY RECIPE COLLECTION                                      SERVE COLD AND SHARE WITH FRIENDS", 9)])
   if args.count > 3 && args[3] == "rule" {
     cg.setStrokeColor(NSColor.black.cgColor)
-    cg.move(to: CGPoint(x: 48, y: 792 - 350)); cg.addLine(to: CGPoint(x: 290, y: 792 - 350)); cg.strokePath()
+    cg.move(to: CGPoint(x: 48, y: 792 - 340)); cg.addLine(to: CGPoint(x: 290, y: 792 - 340)); cg.strokePath()
   }
   cg.endPDFPage(); cg.closePDF()
   try! (data as Data).write(to: URL(fileURLWithPath: args[2]))
@@ -554,6 +558,23 @@ class RecipeLayoutTests(unittest.TestCase):
                     )
                     for block in column:
                         block.column_free_bottom_pt = bottom
+                original = self.path.read_bytes()
+                # The tight original box must reject copy that only fitted by
+                # consuming paragraph whitespace, even at the font-size floor.
+                with self.assertRaisesRegex(pdf.PdfError, "overflows"):
+                    pdf.apply_orphan_pdf_edit(
+                        self.path,
+                        [
+                            dict(
+                                type="replace_rect_text",
+                                page=1,
+                                block_id=apple.block_id,
+                                text="• 8 Granny Smith apples, chopped into small bite-sized pieces for serving in a generous chilled bowl alongside fresh berries and crunchy candy pieces with a little extra sauce to coat every piece evenly",
+                            )
+                        ],
+                        index=index,
+                    )
+                self.assertEqual(self.path.read_bytes(), original)
                 pdf.apply_orphan_pdf_edit(
                     self.path,
                     [
@@ -561,7 +582,7 @@ class RecipeLayoutTests(unittest.TestCase):
                             type="replace_rect_text",
                             page=1,
                             block_id=apple.block_id,
-                            text="• 8 Granny Smith apples, chopped into small bite-sized pieces for serving in a generous chilled bowl alongside fresh berries and crunchy candy pieces with a little extra sauce to coat every piece evenly",
+                            text="• 8 Granny Smith apples, chopped into small bite-sized pieces for serving in a chilled bowl alongside berries and candy pieces",
                         )
                     ],
                     index=index,
@@ -577,6 +598,97 @@ class RecipeLayoutTests(unittest.TestCase):
                     follower.rect_pt["y"],
                 )
                 self.assertEqual(len(after.page(1).replacements), 1)
+
+    def assert_numbered_step_geometry(self, extra_line):
+        subprocess.run(
+            [str(self.helper), "fixture", str(self.path), "precision"], check=True
+        )
+        before = pdf.index_pdf_document(self.path)
+        original_rows = self.probe()
+        originals = [self.block(before, token) for token in ("01", "02", "05", "06")]
+        changes = [
+            "01 Chop the pears into small pieces and keep them chilled until needed."
+            + (
+                " Set aside in a bowl and refrigerate until guests arrive."
+                if extra_line
+                else ""
+            ),
+            "02 Whisk **2 cups cold milk** with the pudding mix for **4 minutes** until thick.",
+        ]
+        pdf.apply_orphan_pdf_edit(
+            self.path,
+            [
+                dict(
+                    type="replace_rect_text", page=1, block_id=block.block_id, text=text
+                )
+                for block, text in zip(originals, changes)
+            ],
+            index=before,
+        )
+        after = pdf.index_pdf_document(self.path)
+        rows = self.probe()
+        updated = [self.block(after, token) for token in ("01", "02", "05", "06")]
+
+        # Cover-and-redraw retains original streams. Subtract their unchanged
+        # glyphs so PDFKit's geometric reading order cannot interleave old copy.
+        def glyph_key(row):
+            return tuple(
+                round(value, 3) if isinstance(value, float) else value
+                for _, value in sorted(row.items())
+            )
+
+        covered = Counter(glyph_key(row) for row in original_rows)
+        rendered = []
+        for row in rows:
+            key = glyph_key(row)
+            if covered[key]:
+                covered[key] -= 1
+            else:
+                rendered.append(row)
+        rows = original_rows + rendered
+
+        def geometry(glyphs, text):
+            # PDFKit may extract the marker rail before the body column.
+            chars = self.characters(
+                [r for r in glyphs if "Helvetica" in r["font"]],
+                text.split(maxsplit=1)[1].replace("**", ""),
+            )
+            body = [r for r in chars if "Helvetica" in r["font"]]
+            return (
+                min(r["y"] for r in body),
+                max(r["y"] + r["height"] for r in body),
+                len({round(r["y"], 1) for r in body}),
+                max(r["x"] + r["width"] for r in chars),
+            )
+
+        old_geometry = [geometry(original_rows, b.text) for b in originals]
+        new_geometry = [geometry(rows, b.text) for b in updated]
+        self.assertAlmostEqual(new_geometry[0][0], old_geometry[0][0], delta=1.5)
+        self.assertEqual(new_geometry[0][2], old_geometry[0][2] + int(extra_line))
+        for block, bounds in zip(updated, new_geometry):
+            self.assertLessEqual(bounds[3], 565.2 + 1.5)
+            self.assertAlmostEqual(block.style["font_size"], 10.8, delta=0.01)
+        for i in range(len(originals) - 1):
+            old_gap = old_geometry[i + 1][0] - old_geometry[i][1]
+            new_gap = new_geometry[i + 1][0] - new_geometry[i][1]
+            self.assertAlmostEqual(new_gap, old_gap, delta=2.5)
+            old_rect, old_next = originals[i].rect_pt, originals[i + 1].rect_pt
+            new_rect, new_next = updated[i].rect_pt, updated[i + 1].rect_pt
+            self.assertAlmostEqual(
+                new_next["y"] - new_rect["y"] - new_rect["height"],
+                old_next["y"] - old_rect["y"] - old_rect["height"],
+                delta=2.5,
+            )
+        expected_shift = originals[0].line_step_pt if extra_line else 0
+        self.assertAlmostEqual(
+            new_geometry[1][0] - old_geometry[1][0], expected_shift, delta=1.5
+        )
+
+    def test_numbered_steps_preserve_margins_baselines_and_gaps(self):
+        self.assert_numbered_step_geometry(extra_line=False)
+
+    def test_numbered_steps_shift_followers_by_one_exact_line(self):
+        self.assert_numbered_step_geometry(extra_line=True)
 
     def test_direct_rectangle_uses_body_and_prefix_runs_and_whole_apply_has_blocks(
         self,
@@ -660,6 +772,29 @@ class RecipeLayoutTests(unittest.TestCase):
             )
             self.assertEqual(row.blocks[0].column_id, row.blocks[1].column_id)
             self.assertNotEqual(row.blocks[1].column_id, row.blocks[2].column_id)
+
+    def test_page_bounds_preserve_symmetric_and_observed_margins(self):
+        for left, observed_right, expected_right in (
+            (46.8, 500, 565.2),
+            (54, 500, 558),
+            (72, 500, 540),
+            (72, 580, 580),
+            (12, 500, 594),
+        ):
+            with self.subTest(left=left, observed_right=observed_right):
+                lines = [
+                    dict(text=text, x=x, y=775, width=width, height=10, font_size=10)
+                    for text, x, width in (
+                        ("Left column", left, 120),
+                        ("Right column", 320, observed_right - 320),
+                    )
+                ]
+                page = pdf.PdfPage(1, "", 612, 792, lines=lines)
+                right = page.blocks[-1].layout_rect_pt
+                self.assertAlmostEqual(right["x"] + right["width"], expected_right)
+                for block in page.blocks:
+                    self.assertEqual(block.column_free_bottom_pt, 785)
+                    self.assertEqual(block.layout_rect_pt["height"], 10)
 
     def test_whole_page_two_turn_typesetting_reflow_and_exact_undo(self):
         original = self.path.read_bytes()
