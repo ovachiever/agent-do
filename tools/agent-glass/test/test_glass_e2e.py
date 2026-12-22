@@ -915,10 +915,25 @@ class Wave3Integration(unittest.TestCase):
                     800,
                     lines=[
                         {
-                            "text": char,
-                            "box_2d": [1.23456789, 2.3456789, 3.456789, 4.56789],
+                            "text": text,
+                            "x": 40.0,
+                            "y": 50.0,
+                            "width": 360.0,
+                            "height": 12.0,
+                            # Keep a rich native payload to exercise context
+                            # compaction, but use one real physical line.
+                            "runs": [
+                                {
+                                    "text": char,
+                                    "font_family": "Helvetica",
+                                    "font_size": 12.0,
+                                    "color": "#26262A",
+                                    "italic": False,
+                                    "bold": False,
+                                }
+                                for char in text
+                            ],
                         }
-                        for char in text
                     ],
                     headings=[f"Section {number}"],
                 )

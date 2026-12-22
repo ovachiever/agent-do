@@ -109,7 +109,8 @@ class SessionTests(unittest.TestCase):
                     800,
                     lines=[
                         {
-                            "text": "Selectable text",
+                            "text": "Selectable text"
+                            + (" crossreference" if n == 32 else ""),
                             "x": 1,
                             "y": 2,
                             "width": 50,
@@ -306,10 +307,69 @@ class SessionTests(unittest.TestCase):
         )
         self.assertIn("text", answer_context["pages"][31])
         whole = self.session.anchor()
-        whole.locator.pop("page")
+        whole.locator.pop("page", None)
         whole_context, _ = self.session.context(whole, "crossreference", editing=True)
         self.assertIn("text", whole_context["pages"][31])
         self.assertIn(str(self.source), whole_context["sources"])
+
+    def test_whole_pdf_visible_page_and_small_document_block_context(self):
+        self.source_mock.return_value = pdf.PdfSources([], {})
+        anchor = self.session.anchor()
+        self.assertNotIn("page", anchor.locator)
+        self.assertEqual(anchor.label, "Whole PDF")
+        anchor.locator["visible_page"] = 20
+        context, _ = self.session.context(anchor, "translate this", editing=True)
+        self.assertIn("blocks", context["pages"][19])
+        self.assertEqual(context["pages"][19]["blocks"][0]["block_id"], "p20:b1")
+        self.assertNotIn("text", context["pages"][0])
+        self.index.pages = self.index.pages[:6]
+        anchor.locator.clear()
+        context, _ = self.session.context(
+            anchor, "please double this recipe", editing=True
+        )
+        self.assertTrue(
+            all("text" in row and row["blocks"] for row in context["pages"])
+        )
+        selected = self.session.anchor("p1:'Selectable text'")
+        context, _ = self.session.context(selected, editing=True)
+        self.assertEqual(context["selection_geometry"]["selected_block_ids"], ["p1:b1"])
+        self.assertIn(
+            "block_id", sessions.EDIT_ITEM_SCHEMAS["pdf_orphan"]["properties"]
+        )
+
+    def test_native_prompt_event_preserves_viewport_without_selecting_page(self):
+        events = [
+            {"type": "interact", "prompt": "Translate this page", "visible_page": 20},
+            {
+                "type": "interact",
+                "prompt": "Translate selection",
+                "page": 3,
+                "quote": "Selected",
+            },
+            {"type": "closed"},
+        ]
+        args = SimpleNamespace(reset=False, fresh=False, passive=False, page=1)
+        with (
+            patch.object(sessions.subprocess, "Popen") as popen,
+            patch.object(
+                pdf, "ensure_pdf_glass_binary", return_value=Path("fixture-helper")
+            ),
+            patch.object(
+                self.session, "interact", return_value={"intent": "ask"}
+            ) as interact,
+        ):
+            process = popen.return_value.__enter__.return_value
+            process.stdout = io.StringIO(
+                "".join(json.dumps(event) + "\n" for event in events)
+            )
+            process.stdin = io.StringIO()
+            process.poll.return_value = 0
+            self.assertEqual(sessions.open_document(self.session, args), 0)
+        self.assertEqual(interact.call_count, 2)
+        whole, selected = [call.kwargs["anchor"] for call in interact.call_args_list]
+        self.assertEqual(whole.locator, {"visible_page": 20})
+        self.assertEqual(whole.label, "Whole PDF")
+        self.assertEqual(selected.locator, {"page": 3, "quote": "Selected"})
 
     def test_pdf_cache_reuses_then_invalidates_all_stat_and_option_inputs(self):
         self.session._pdf_state()

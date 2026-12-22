@@ -364,6 +364,421 @@ class PdfBinaryCacheTests(unittest.TestCase):
                 self.assertEqual(compile_swift.call_count, 1)
 
 
+# Native fixture writer and independent character probe. It never creates an
+# NSApplication or a window and never reads Glass editorial annotations.
+RECIPE_SWIFT = r"""
+import AppKit
+import PDFKit
+let args = CommandLine.arguments
+func ink(_ hex: Int) -> NSColor {
+  NSColor(srgbRed: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
+          blue: Double(hex & 255) / 255, alpha: 1)
+}
+if args[1] == "probe" {
+  let page = PDFDocument(url: URL(fileURLWithPath: args[2]))!.page(at: 0)!
+  var rows = [[String: Any]]()
+  let plain = (page.string ?? "") as NSString
+  for i in 0..<min(page.numberOfCharacters, plain.length) {
+    guard let selection = page.selection(for: NSRange(location: i, length: 1)),
+          let a = selection.attributedString, a.length > 0 else { continue }
+    let attrs = a.attributes(at: 0, effectiveRange: nil)
+    let font = attrs[.font] as! NSFont
+    let color = (attrs[.foregroundColor] as! NSColor).usingColorSpace(.sRGB)!
+    let rect = selection.bounds(for: page)
+    rows.append(["text": plain.substring(with: NSRange(location: i, length: 1)), "font": font.fontName, "size": font.pointSize,
+                 "color": String(format: "#%02X%02X%02X", Int((color.redComponent * 255).rounded()),
+                                 Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded())),
+                 "x": rect.minX, "y": 792 - rect.maxY])
+  }
+  print(String(data: try! JSONSerialization.data(withJSONObject: rows), encoding: .utf8)!)
+} else {
+  let data = NSMutableData()
+  var media = CGRect(x: 0, y: 0, width: 612, height: 792)
+  let cg = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &media, nil)!
+  cg.beginPDFPage(nil)
+  cg.setFillColor(NSColor.white.cgColor); cg.fill(media)
+  NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
+  func line(_ x: CGFloat, _ y: CGFloat, _ parts: [(String, String, CGFloat, Int)]) {
+    let text = NSMutableAttributedString(string: "")
+    for (copy, font, size, color) in parts {
+      text.append(NSAttributedString(string: copy, attributes: [.font: NSFont(name: font, size: size)!, .foregroundColor: ink(color)]))
+    }
+    text.draw(at: CGPoint(x: x, y: 792 - y - text.size().height))
+  }
+  func body(_ text: String, _ size: CGFloat = 10.2) -> (String, String, CGFloat, Int) { (text, "Helvetica", size, 0x26262A) }
+  func bold(_ text: String) -> (String, String, CGFloat, Int) { (text, "Helvetica-Bold", 10.8, 0x18181A) }
+  func bullet(_ text: String, _ y: CGFloat) { line(48, y, [("• ", "Helvetica", 10.2, 0xB35208), body(text)]) }
+  func step(_ number: String, _ text: String, _ y: CGFloat) { line(320, y, [(number + "  ", "Courier-Bold", 10, 0xB35208), body(text, 10.8)]) }
+  line(48, 40, [("SNICKERS SALAD FOR FAMILY GATHERINGS", "Helvetica-Bold", 20, 0x18181A)])
+  line(48, 80, [body("A chilled apple dessert with a crisp finish and a creamy dressing.", 12)])
+  for (x, title, value) in [(48.0, "PREP", "15 minutes"), (220.0, "CHILL TIME", "2 hours"), (408.0, "SERVING", "8 people")] {
+    line(x, 130, [(title, "Helvetica-Bold", 10, 0xB35208)])
+    line(x, 146, [body(value)])
+  }
+  cg.setStrokeColor(ink(0xD8D1C8).cgColor); cg.setLineWidth(1)
+  cg.move(to: CGPoint(x: 300, y: 792 - 190)); cg.addLine(to: CGPoint(x: 300, y: 792 - 390)); cg.strokePath()
+  line(48, 194, [("INGREDIENTS", "Helvetica-Bold", 12, 0x18181A)])
+  line(320, 194, [("DIRECTIONS", "Helvetica-Bold", 12, 0x18181A)])
+  bullet("4 Granny Smith apples, chopped", 224)
+  line(59, 238, [body("into small bite-sized pieces")])
+  bullet("1 cup cold milk", 260)
+  bullet("1/2 cup caramel sauce", 284)
+  bullet("2 cups whipped topping, thawed", 308)
+  line(59, 322, [body("and folded until smooth.")])
+  step("01", "Chop the apples into small pieces", 224)
+  line(342, 238, [body("and keep them chilled until needed.", 10.8)])
+  line(320, 260, [("02  ", "Courier-Bold", 10, 0xB35208), body("Whisk ", 10.8), bold("1 cup cold milk"), body(" with", 10.8)])
+  line(342, 274, [body("the pudding mix for ", 10.8), bold("2 minutes"), body(" until thick.", 10.8)])
+  step("05", "Fold in the apples and topping.", 300)
+  line(320, 326, [("06  ", "Courier-Bold", 10, 0xB35208), body("Just before serving, add ", 10.8), bold("1/2 cup")])
+  line(342, 340, [bold("caramel sauce."), body(" Stir gently to combine.", 10.8)])
+  line(342, 366, [("Day-of note: keep the bowl chilled.", "Helvetica-Oblique", 10.8, 0x26262A)])
+  line(48, 752, [body("FAMILY RECIPE COLLECTION                                      SERVE COLD AND SHARE WITH FRIENDS", 9)])
+  if args.count > 3 && args[3] == "rule" {
+    cg.setStrokeColor(NSColor.black.cgColor)
+    cg.move(to: CGPoint(x: 48, y: 792 - 350)); cg.addLine(to: CGPoint(x: 290, y: 792 - 350)); cg.strokePath()
+  }
+  cg.endPDFPage(); cg.closePDF()
+  try! (data as Data).write(to: URL(fileURLWithPath: args[2]))
+}
+"""
+
+
+class RecipeLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = MODULE.parents[2] / ".dev/mn-a9210f/recipe-tests"
+        cls.root.mkdir(parents=True, exist_ok=True)
+        source = cls.root / "fixture.swift"
+        source.write_text(RECIPE_SWIFT)
+        cls.helper = cls.root / "recipe-fixture"
+        subprocess.run(
+            ["xcrun", "swiftc", str(source), "-o", str(cls.helper)],
+            check=True,
+            capture_output=True,
+        )
+        pdf.ensure_pdf_glass_binary()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=self.root)
+        self.addCleanup(self.temp.cleanup)
+        self.work = Path(self.temp.name)
+        self.path = self.work / "recipe.pdf"
+        self.environment = patch.dict(
+            os.environ,
+            {
+                "AGENT_DO_GLASS_HOME": str(self.work / "vault"),
+                "AGENT_DO_GLASS_NO_PREWARM": "1",
+            },
+        )
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        subprocess.run([str(self.helper), "fixture", str(self.path)], check=True)
+
+    def probe(self):
+        rows = json.loads(
+            subprocess.check_output(
+                [str(self.helper), "probe", str(self.path)],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        )
+        return [dict(row, text=char) for row in rows for char in row["text"]]
+
+    def characters(self, rows, text):
+        # Covered source streams remain extractable by design. The new vector
+        # stream is last, so inspect its actual character attributes directly.
+        glyphs = [r for r in rows if not r["text"].isspace()]
+        copy = "".join(r["text"] for r in glyphs)
+        target = "".join(text.split())
+        start = copy.rfind(target)
+        self.assertGreaterEqual(start, 0, repr(copy))
+        return glyphs[start : start + len(target)]
+
+    def block(self, index, text):
+        return next(b for b in index.page(1).blocks if text in b.text)
+
+    def test_reading_order_typography_and_quote_locations(self):
+        index = pdf.index_pdf_document(self.path)
+        row = index.page(1)
+        self.assertLess(
+            row.text.index("and folded until smooth."), row.text.index("DIRECTIONS")
+        )
+        self.assertLess(row.text.index("15 minutes"), row.text.index("CHILL TIME"))
+        self.assertLess(row.text.index("2 hours"), row.text.index("SERVING"))
+        milk = self.block(index, "• 1 cup cold milk")
+        step = self.block(index, "02")
+        self.assertEqual(milk.style["color"], "#26262A")
+        self.assertEqual(milk.style["prefix"]["color"], "#B35208")
+        self.assertAlmostEqual(milk.hanging_indent_pt, 11, delta=0.5)
+        self.assertAlmostEqual(step.hanging_indent_pt, 22, delta=0.5)
+        self.assertIn("**1 cup cold milk**", step.styled_text)
+        self.assertIn("Helvetica-Bold", step.style["inline_bold"]["font_family"])
+        self.assertEqual(step.style["prefix"]["font_family"], "Courier-Bold")
+        self.assertNotEqual(milk.column_id, step.column_id)
+        rect = index.selection_rect(1, "1/2 cup caramel sauce. Stir gently")
+        self.assertGreater(rect["height"], 20)
+        with self.assertRaisesRegex(pdf.PdfError, "ambiguous"):
+            index.selection_rect(1, "1 cup cold milk")
+        with self.assertRaisesRegex(pdf.PdfError, "Unknown block_id"):
+            pdf.apply_orphan_pdf_edit(
+                self.path,
+                [
+                    {
+                        "type": "replace_rect_text",
+                        "page": 1,
+                        "block_id": "p1:b999",
+                        "text": "No",
+                    }
+                ],
+                index=index,
+            )
+
+    def test_column_flow_does_not_cross_graphics_or_bottom_boundary(self):
+        for obstacle in ("rule", "bottom"):
+            with self.subTest(obstacle=obstacle):
+                subprocess.run(
+                    [str(self.helper), "fixture", str(self.path), obstacle], check=True
+                )
+                index = pdf.index_pdf_document(self.path)
+                apple = self.block(index, "• 4 Granny")
+                follower = self.block(index, "• 1 cup cold milk")
+                if obstacle == "bottom":
+                    column = [
+                        b
+                        for b in index.page(1).blocks
+                        if b.column_id == apple.column_id
+                    ]
+                    bottom = (
+                        max(b.rect_pt["y"] + b.rect_pt["height"] for b in column) + 1
+                    )
+                    for block in column:
+                        block.column_free_bottom_pt = bottom
+                pdf.apply_orphan_pdf_edit(
+                    self.path,
+                    [
+                        dict(
+                            type="replace_rect_text",
+                            page=1,
+                            block_id=apple.block_id,
+                            text="• 8 Granny Smith apples, chopped into small bite-sized pieces for serving in a generous chilled bowl alongside fresh berries and crunchy candy pieces with a little extra sauce to coat every piece evenly",
+                        )
+                    ],
+                    index=index,
+                )
+                after = pdf.index_pdf_document(self.path)
+                changed = self.block(after, "• 8 Granny")
+                self.assertLess(changed.style["font_size"], apple.style["font_size"])
+                self.assertGreaterEqual(
+                    changed.style["font_size"], apple.style["font_size"] * 0.65
+                )
+                self.assertAlmostEqual(
+                    self.block(after, "• 1 cup cold milk").rect_pt["y"],
+                    follower.rect_pt["y"],
+                )
+                self.assertEqual(len(after.page(1).replacements), 1)
+
+    def test_direct_rectangle_uses_body_and_prefix_runs_and_whole_apply_has_blocks(
+        self,
+    ):
+        index = pdf.index_pdf_document(self.path)
+        milk = self.block(index, "• 1 cup cold milk")
+        pdf.apply_orphan_pdf_edit(
+            self.path,
+            [
+                dict(
+                    type="replace_rect_text",
+                    page=1,
+                    rect_pt=dict(milk.rect_pt, width=220, height=18),
+                    text="• 2 cups cold milk",
+                )
+            ],
+            index=index,
+        )
+        rows = self.probe()
+        self.assertEqual(
+            self.characters(rows, "• 2 cups cold milk")[0]["color"], "#B35208"
+        )
+        self.assertTrue(
+            all(
+                r["color"] == "#26262A"
+                for r in self.characters(rows, "2 cups cold milk")
+            )
+        )
+        session = GlassSession(core.classify_target(str(self.path)))
+        self.addCleanup(session.close)
+
+        def plan(instruction, context, pictures, grammar, schema_key, on_progress):
+            self.assertEqual(schema_key, "pdf_orphan")
+            self.assertNotIn("page", context["selection"])
+            block = next(
+                b
+                for b in context["pages"][0]["blocks"]
+                if "• 2 cups cold milk" in b["text"]
+            )
+            return dict(
+                summary="Update milk",
+                edits=[
+                    dict(
+                        type="replace_rect_text",
+                        page=1,
+                        block_id=block["block_id"],
+                        text="• 3 cups cold milk",
+                    )
+                ],
+            )
+
+        with patch.object(session, "_plan", side_effect=plan):
+            result = session.apply("update the milk quantity")
+        self.assertEqual(result["transaction"]["anchor_label"], "Whole PDF")
+        self.assertIn(
+            "• 3 cups cold milk", pdf.index_pdf_document(self.path).page(1).text
+        )
+
+    def test_shared_paragraph_gaps_do_not_interleave_columns(self):
+        for offset in (0, 19):
+            lines = [
+                dict(
+                    text=text,
+                    x=x + offset,
+                    y=y,
+                    width=100,
+                    height=10,
+                    font_size=10,
+                    font_family="Helvetica",
+                )
+                for x, y, text in [
+                    (40, 40, "Left first"),
+                    (300, 40, "Right first"),
+                    (40, 100, "Left second"),
+                    (300, 100, "Right second"),
+                ]
+            ]
+            row = pdf.PdfPage(1, "", 600, 800, lines=lines)
+            self.assertEqual(
+                row.text, "Left first\n\nLeft second\n\nRight first\n\nRight second"
+            )
+            self.assertEqual(row.blocks[0].column_id, row.blocks[1].column_id)
+            self.assertNotEqual(row.blocks[1].column_id, row.blocks[2].column_id)
+
+    def test_whole_page_two_turn_typesetting_reflow_and_exact_undo(self):
+        original = self.path.read_bytes()
+        session = GlassSession(core.classify_target(str(self.path)))
+        self.addCleanup(session.close)
+        before = pdf.index_pdf_document(self.path)
+        edits = []
+        changes = {
+            "• 4 Granny": "• 8 Granny Smith apples, chopped into small bite-sized pieces for serving in a generous chilled bowl alongside fresh berries and crunchy candy pieces",
+            "• 1 cup cold milk": "• 2 cups cold milk, chilled well before slowly adding to the mixture",
+            "• 1/2 cup caramel": "• 1 cup caramel sauce",
+            "02": "02 Whisk **2 cups cold milk** with the pudding mix for **4 minutes** until thick.",
+            "06": "06 Just before serving, add **1 cup caramel sauce.** Stir gently to combine.",
+        }
+        for match, text in changes.items():
+            edits.append(
+                dict(
+                    type="replace_rect_text",
+                    page=1,
+                    block_id=self.block(before, match).block_id,
+                    text=text,
+                )
+            )
+        contexts = []
+
+        def answer(*args, **kwargs):
+            contexts.append(json.loads(args[1][-1]["content"])["context"])
+            return dict(
+                action="edit",
+                process="draft",
+                thought="Updating quantities.",
+                summary="Double recipe",
+                edits=edits,
+                answer="",
+                mechanics="",
+                citations=[],
+            )
+
+        session.router = core.GlassModelRouter(model_callable=answer)
+        result = session.interact("please double this recipe")
+        self.assertEqual(result["intent"], "apply")
+        self.assertEqual(
+            len(contexts[0]["pages"][0]["blocks"]), len(before.page(1).blocks)
+        )
+        self.assertEqual(session.anchor().label, "Whole PDF")
+        (self.root / "original.pdf").write_bytes(original)
+        (self.root / "edited.pdf").write_bytes(self.path.read_bytes())
+        after = pdf.index_pdf_document(self.path)
+        self.assertEqual(
+            len(after.page(1).replacements),
+            len({r["rect_pt"]["y"] for r in after.page(1).replacements}),
+        )
+        for record in after.page(1).replacements:
+            self.assertEqual(record["composition_passes"], 1)
+        apple = self.block(after, "• 8 Granny")
+        self.assertAlmostEqual(apple.style["font_size"], 10.2, delta=0.01)
+        milk = self.block(after, "• 2 cups cold milk")
+        self.assertGreater(
+            milk.rect_pt["y"], self.block(before, "• 1 cup cold milk").rect_pt["y"]
+        )
+        rows = self.probe()
+        apple_chars = self.characters(rows, "8 Granny Smith apples,")
+        self.assertTrue(all(r["color"] == "#26262A" for r in apple_chars))
+        self.assertTrue(all("Helvetica" in r["font"] for r in apple_chars))
+        step = self.block(after, "02 Whisk")
+        step_prefix = [
+            r
+            for r in rows
+            if r["text"] in "02"
+            and 320 <= r["x"] < 333
+            and step.rect_pt["y"] - 0.1 <= r["y"] <= step.rect_pt["y"] + 14
+        ]
+        self.assertGreaterEqual(len(step_prefix), 4)
+        self.assertTrue(
+            all(
+                r["color"] == "#B35208" and "Courier-Bold" in r["font"]
+                for r in step_prefix
+            ),
+            step_prefix,
+        )
+        for phrase in ("2 cups cold milk", "1 cup caramel sauce."):
+            bold = self.characters(rows, phrase)
+            self.assertTrue(all("Helvetica-Bold" in r["font"] for r in bold), bold)
+            self.assertTrue(all(r["color"] == "#18181A" for r in bold))
+        self.assertNotIn("**", "".join(r["text"] for r in rows))
+        milk_lines = [
+            r
+            for r in rows
+            if r["y"] >= milk.rect_pt["y"] - 1
+            and r["y"] < milk.rect_pt["y"] + milk.rect_pt["height"]
+            and 48 <= r["x"] < 295
+        ]
+        self.assertTrue(any(abs(r["x"] - 59) < 0.6 for r in milk_lines))
+        # A second turn uses restored rich editorial styles, not PDFKit index 0.
+        second = self.block(after, "02 Whisk")
+        edits[:] = [
+            dict(
+                type="replace_rect_text",
+                page=1,
+                block_id=second.block_id,
+                text="02 Whisk **3 cups cold milk** with the pudding mix for **4 minutes** until thick.",
+            )
+        ]
+        session.interact("increase only the milk in the second step")
+        final = pdf.index_pdf_document(self.path)
+        self.assertEqual(
+            self.block(final, "02 Whisk").style["prefix"]["color"], "#B35208"
+        )
+        self.assertTrue(
+            all(
+                "Helvetica-Bold" in r["font"]
+                for r in self.characters(self.probe(), "3 cups cold milk")
+            )
+        )
+        session.undo()
+        session.undo()
+        self.assertEqual(self.path.read_bytes(), original)
+
+
 class PdfIntegration(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

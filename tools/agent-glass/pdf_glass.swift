@@ -259,6 +259,120 @@ func bodyWordCount(_ page: PDFPage) -> Int {
   return cleanLineText(page.selection(for: body)?.string ?? "")
     .split(whereSeparator: \.isWhitespace).count
 }
+func rgbHex(_ ink: NSColor) -> String {
+  let c = ink.usingColorSpace(.sRGB) ?? ink.usingColorSpace(.deviceRGB) ?? ink
+  return String(
+    format: "#%02X%02X%02X", Int((c.redComponent * 255).rounded()),
+    Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
+}
+func fontIsBold(_ font: NSFont) -> Bool {
+  NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+    || ["bold", "semibold", "black", "heavy"].contains { font.fontName.lowercased().contains($0) }
+}
+func markerToken(_ text: String) -> String? {
+  guard let first = text.split(whereSeparator: \.isWhitespace).first, first.count <= 6 else {
+    return nil
+  }
+  let token = String(first)
+  if ["•", "-", "–", "*", "◦", "▪"].contains(token)
+    || token.range(
+      of: #"^(?:\d{1,3}[.)]?|\([a-zA-Z0-9]{1,3}\)|[a-zA-Z][.)])$"#,
+      options: .regularExpression) != nil
+  {
+    return token
+  }
+  return nil
+}
+func typography(_ input: NSAttributedString?) -> [String: Any] {
+  guard let input, input.length > 0 else { return [:] }
+  let raw = input.string as NSString
+  let trim = raw.rangeOfCharacter(from: .whitespacesAndNewlines.inverted)
+  guard trim.location != NSNotFound else { return [:] }
+  let end = raw.rangeOfCharacter(from: .whitespacesAndNewlines.inverted, options: .backwards)
+  let attributed = input.attributedSubstring(
+    from: NSRange(location: trim.location, length: NSMaxRange(end) - trim.location))
+  let text = attributed.string as NSString
+  let prefix = markerToken(text as String)
+  let prefixLength = (prefix as NSString?)?.length ?? 0
+  var runs = [(NSRange, NSFont, NSColor)]()
+  attributed.enumerateAttributes(in: NSRange(location: 0, length: attributed.length)) {
+    attrs, range, _ in
+    if let font = attrs[.font] as? NSFont {
+      runs.append((range, font, attrs[.foregroundColor] as? NSColor ?? .black))
+    }
+  }
+  guard !runs.isEmpty else { return ["styled_text": text as String] }
+  func key(_ font: NSFont, _ ink: NSColor) -> String {
+    "\(font.fontName)|\(font.pointSize)|\(rgbHex(ink))"
+  }
+  var weights = [String: Int]()
+  for (range, font, ink) in runs {
+    let start = max(range.location, prefixLength)
+    guard NSMaxRange(range) > start else { continue }
+    let fragment = text.substring(with: NSRange(location: start, length: NSMaxRange(range) - start))
+    weights[key(font, ink), default: 0] += fragment.filter { !$0.isWhitespace }.count
+  }
+  let dominant = weights.keys.sorted().max { weights[$0, default: 0] < weights[$1, default: 0] }
+  let body = runs.first { key($0.1, $0.2) == dominant } ?? runs[0]
+  var result: [String: Any] = [
+    "font_family": body.1.fontName, "font_size": body.1.pointSize, "color": rgbHex(body.2),
+    "bold": fontIsBold(body.1),
+    "italic": NSFontManager.shared.traits(of: body.1).contains(.italicFontMask),
+    "whole_line_bold": runs.allSatisfy { fontIsBold($0.1) },
+    "runs": runs.map { range, font, ink in
+      [
+        "text": text.substring(with: range), "font_family": font.fontName,
+        "font_size": font.pointSize, "color": rgbHex(ink), "bold": fontIsBold(font),
+        "italic": NSFontManager.shared.traits(of: font).contains(.italicFontMask),
+      ] as [String: Any]
+    },
+  ]
+  if let prefix, text.length > prefixLength + 1 {
+    let lead = runs[0]
+    let advanceRange = NSRange(location: 0, length: min(text.length, prefixLength + 1))
+    result["prefix_advance_pt"] = attributed.attributedSubstring(from: advanceRange).size().width
+    if key(lead.1, lead.2) != key(body.1, body.2) {
+      result["prefix_text"] = prefix
+      result["prefix_font"] = lead.1.fontName
+      result["prefix_size"] = lead.1.pointSize
+      result["prefix_color"] = rgbHex(lead.2)
+    }
+  }
+  let styled = NSMutableString(string: text as String)
+  if !fontIsBold(body.1) {
+    let bold = runs.filter { fontIsBold($0.1) && $0.0.location >= prefixLength && $0.0.length > 0 }
+    if let first = bold.first {
+      result["bold_font"] = first.1.fontName
+      result["bold_color"] = rgbHex(first.2)
+    }
+    for (range, _, _) in bold.reversed() {
+      let fragment = text.substring(with: range)
+      let trimmed = fragment.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !trimmed.isEmpty else { continue }
+      let local = (fragment as NSString).range(of: trimmed)
+      styled.insert("**", at: range.location + NSMaxRange(local))
+      styled.insert("**", at: range.location + local.location)
+    }
+  }
+  result["styled_text"] = styled as String
+  return result
+}
+func bodyStyle(_ metadata: [String: Any]) -> [String: Any] {
+  var style = metadata.filter {
+    ["font_family", "font_size", "color", "bold", "italic"].contains($0.key)
+  }
+  if let prefix = metadata["prefix_text"] {
+    style["prefix"] = [
+      "text": prefix, "font_family": metadata["prefix_font"] ?? "Helvetica",
+      "font_size": metadata["prefix_size"] ?? 10, "color": metadata["prefix_color"] ?? "#000000",
+      "advance_pt": metadata["prefix_advance_pt"] ?? 0,
+    ]
+  }
+  if let font = metadata["bold_font"] {
+    style["inline_bold"] = ["font_family": font, "color": metadata["bold_color"] ?? "#000000"]
+  }
+  return style
+}
 func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
   var rows = [[String: Any]]()
   for number in pages {
@@ -279,9 +393,47 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
       if seen.insert(key).inserted {
         var line = rectData(r, page)
         line["text"] = text
+        line.merge(typography(selection.attributedString)) { _, new in new }
+        line["native_attributed"] = selection.attributedString
         lines.append(line)
       }
     }
+    // PDFKit may return a separately typeset marker as its own physical line.
+    // Join only a marker-only fragment with its adjacent same-baseline body.
+    lines.sort {
+      let a = ($0["y"] as! CGFloat)
+      let b = ($1["y"] as! CGFloat)
+      return abs(a - b) > 1 ? a < b : ($0["x"] as! CGFloat) < ($1["x"] as! CGFloat)
+    }
+    var joined = [[String: Any]]()
+    var cursor = 0
+    while cursor < lines.count {
+      var line = lines[cursor]
+      cursor += 1
+      if cursor < lines.count, let token = line["text"] as? String, markerToken(token) == token,
+        let lead = line["native_attributed"] as? NSAttributedString,
+        let body = lines[cursor]["native_attributed"] as? NSAttributedString
+      {
+        let r = try parsedRect(line, page: page)
+        let next = try parsedRect(lines[cursor], page: page)
+        let gap = next.minX - r.maxX
+        if abs(r.midY - next.midY) < max(r.height, next.height) * 0.3 && gap >= 0 && gap <= 36 {
+          let copy = NSMutableAttributedString(attributedString: lead)
+          copy.append(
+            NSAttributedString(
+              string: " ", attributes: lead.attributes(at: lead.length - 1, effectiveRange: nil)))
+          copy.append(body)
+          line = rectData(r.union(next), page)
+          line["text"] = token + " " + cleanLineText(body.string)
+          line.merge(typography(copy)) { _, new in new }
+          line["prefix_advance_pt"] = next.minX - r.minX
+          cursor += 1
+        }
+      }
+      line.removeValue(forKey: "native_attributed")
+      joined.append(line)
+    }
+    lines = joined
     let margin = bodyMargin(page)
     let bodyWords = lines.reduce(0) { acc, line in
       let y = (line["y"] as? CGFloat) ?? 0
@@ -304,14 +456,35 @@ func inspect(_ doc: PDFDocument, pages: [Int]) throws -> [String: Any] {
       }
     }
     let replacements = editorialRecords(page)
+    let masks = replacements.flatMap { record -> [CGRect] in
+      let boxes = (record["covered_rects"] as? [[String: Any]] ?? []) + [record]
+      return boxes.compactMap { try? parsedRect($0, page: page) }
+    }
+    lines.removeAll { line in
+      guard let rect = try? parsedRect(line, page: page) else { return false }
+      return masks.contains { $0.contains(CGPoint(x: rect.midX, y: rect.midY)) }
+    }
     for replacement in replacements {
       guard let r = try? parsedRect(replacement, page: page) else { continue }
-      lines.removeAll { line in
-        guard let rect = try? parsedRect(line, page: page) else { return false }
-        return r.contains(CGPoint(x: rect.midX, y: rect.midY))
-      }
       var line = rectData(r, page)
+      line.merge(replacement) { _, new in new }
       line["text"] = replacement["text"] ?? ""
+      line["styled_text"] = replacement["styled_text"] ?? replacement["text"] ?? ""
+      line["editorial_block"] = true
+      if let style = replacement["style"] as? [String: Any] {
+        line.merge(style.filter { !["prefix", "inline_bold"].contains($0.key) }) { _, new in new }
+        if let prefix = style["prefix"] as? [String: Any] {
+          line["prefix_text"] = prefix["text"]
+          line["prefix_font"] = prefix["font_family"]
+          line["prefix_size"] = prefix["font_size"]
+          line["prefix_color"] = prefix["color"]
+          line["prefix_advance_pt"] = prefix["advance_pt"]
+        }
+        if let bold = style["inline_bold"] as? [String: Any] {
+          line["bold_font"] = bold["font_family"]
+          line["bold_color"] = bold["color"]
+        }
+      }
       lines.append(line)
     }
     lines.sort { ($0["y"] as! CGFloat) < ($1["y"] as! CGFloat) }
@@ -374,10 +547,11 @@ func color(_ value: String) throws -> NSColor {
     srgbRed: CGFloat((n >> 16) & 255) / 255, green: CGFloat((n >> 8) & 255) / 255,
     blue: CGFloat(n & 255) / 255, alpha: 1)
 }
-func background(_ op: [String: Any], page: PDFPage, rect: CGRect) throws -> NSColor {
+func background(_ op: [String: Any], page: PDFPage, rect: CGRect, bitmap: NSBitmapImageRep) throws
+  -> NSColor
+{
   let value = op["background"] as? String ?? "auto"
   if value != "auto" { return try color(value) }
-  let bitmap = try raster(page, scale: 1, crop: nil)
   // Sample just outside the selected region, avoiding its covered text.
   let points = [
     (rect.minX - 1, rect.minY - 1), (rect.maxX + 1, rect.minY - 1), (rect.minX - 1, rect.maxY + 1),
@@ -400,13 +574,14 @@ func luminance(_ color: NSColor) -> CGFloat {
   return 0.2126 * linear(rgb.redComponent) + 0.7152 * linear(rgb.greenComponent) + 0.0722
     * linear(rgb.blueComponent)
 }
-func foregroundInk(_ page: PDFPage, rect: CGRect, fill: NSColor) throws -> NSColor {
-  let bitmap = try raster(page, scale: 2, crop: rect)
+func foregroundInk(_ page: PDFPage, rect: CGRect, fill: NSColor, bitmap: NSBitmapImageRep) throws
+  -> NSColor
+{
   let base = luminance(fill)
   var samples = [(CGFloat, NSColor)]()
-  // Keep thin glyph strokes at 2x; reject the surrounding fill by luminance.
-  for y in 1..<max(1, bitmap.pixelsHigh - 1) {
-    for x in 1..<max(1, bitmap.pixelsWide - 1) {
+  // Reject the surrounding fill by luminance.
+  for y in max(0, Int(rect.minY))..<min(bitmap.pixelsHigh, Int(ceil(rect.maxY))) {
+    for x in max(0, Int(rect.minX))..<min(bitmap.pixelsWide, Int(ceil(rect.maxX))) {
       guard let pixel = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { continue }
       let distance = abs(luminance(pixel) - base)
       if distance > 0.12 { samples.append((distance, pixel)) }
@@ -457,9 +632,10 @@ func resolveFont(_ requested: String?, original: NSFont?, size: CGFloat) throws 
   }
   return NSFont(name: "Helvetica", size: size) ?? NSFont.systemFont(ofSize: size)
 }
-func clampedHorizontalSpan(_ page: PDFPage, erase: CGRect, target: CGRect, fill: NSColor) -> CGFloat
-{
-  guard target.maxX > erase.maxX + 1, let bitmap = try? raster(page, scale: 1, crop: nil) else {
+func clampedHorizontalSpan(
+  _ page: PDFPage, erase: CGRect, target: CGRect, fill: NSColor, bitmap: NSBitmapImageRep
+) -> CGFloat {
+  guard target.maxX > erase.maxX + 1 else {
     return target.width
   }
   let base = luminance(fill)
@@ -470,7 +646,7 @@ func clampedHorizontalSpan(_ page: PDFPage, erase: CGRect, target: CGRect, fill:
   let startX = max(0, Int(ceil(erase.maxX)) + 2)
   let endX = min(bitmap.pixelsWide - 1, Int(floor(target.maxX)))
   if startX <= endX {
-    for x in stride(from: startX, through: endX, by: 2) {
+    for x in startX...endX {
       let samples = [topY, midY, botY].compactMap {
         bitmap.colorAt(x: x, y: $0)?.usingColorSpace(.deviceRGB)
       }
@@ -482,134 +658,329 @@ func clampedHorizontalSpan(_ page: PDFPage, erase: CGRect, target: CGRect, fill:
   }
   return max(erase.width, limitMaxX - target.minX)
 }
-func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
-  try require(page.rotation == 0, "Rotated-page replacement requires source reflow")
-  let rawRect = try parsedRect(op, page: page)
-  let erase =
-    (op["erase_rect_pt"] as? [String: Any]).flatMap { try? parsedRect($0, page: page) } ?? rawRect
-  let b = page.bounds(for: .cropBox)
-  guard let text = op["text"] as? String else { throw Failure("Replacement text required") }
-  let selection = page.selection(for: pdfRect(erase, page))
-  let attributed = selection?.attributedString
-  let attrs =
-    (attributed?.length ?? 0) > 0 ? attributed?.attributes(at: 0, effectiveRange: nil) : nil
-  let original = attrs?[.font] as? NSFont
-  let size =
-    op["font_size"] as? Double
-    ?? Double(original?.pointSize ?? inferredSize(page, rect: erase, selection: selection))
-  try require(size.isFinite && size > 0 && size <= 200, "Invalid font size")
-  let baseFont = try resolveFont(op["font_family"] as? String, original: original, size: size)
-  let fit =
-    op["single_line"] as? Bool == true ? "single_line" : (op["fit_mode"] as? String ?? "auto")
-  try require(["auto", "single_line", "wrap"].contains(fit), "Invalid fit_mode")
-  try require(
-    fit != "single_line" || text.rangeOfCharacter(from: .newlines) == nil,
-    "Single-line replacement contains a newline")
+// Each plan is measured against the pristine page. No composition occurs until
+// all edits and column moves have passed geometry and background checks.
+struct TextPlan {
+  var op: [String: Any]
+  var erase: CGRect
+  var rect: CGRect
+  var style: [String: Any]
+  var size: CGFloat
+  var fill: NSColor
+  var fit: String
+  var text: String
+  var string: NSAttributedString?
+  var fittedSize: CGFloat = 0
+  var kern: CGFloat = 0
+}
+func plainAndBold(_ text: String) -> (String, [NSRange]) {
+  let source = text as NSString
+  var plain = ""
+  var ranges = [NSRange]()
+  var cursor = 0
+  while cursor < source.length {
+    let start = source.range(
+      of: "**", range: NSRange(location: cursor, length: source.length - cursor))
+    if start.location == NSNotFound {
+      plain += source.substring(from: cursor)
+      break
+    }
+    let content = NSMaxRange(start)
+    let end = source.range(
+      of: "**", range: NSRange(location: content, length: source.length - content))
+    if end.location == NSNotFound {
+      plain += source.substring(from: cursor)
+      break
+    }
+    plain += source.substring(with: NSRange(location: cursor, length: start.location - cursor))
+    let fragment = source.substring(
+      with: NSRange(location: content, length: end.location - content))
+    ranges.append(
+      NSRange(location: (plain as NSString).length, length: (fragment as NSString).length))
+    plain += fragment
+    cursor = NSMaxRange(end)
+  }
+  return (plain, ranges)
+}
+func replacementString(_ plan: TextPlan, size: CGFloat, kern: CGFloat = 0) throws
+  -> NSAttributedString
+{
+  let style = plan.style
+  let originalSize = (style["font_size"] as? NSNumber)?.doubleValue ?? plan.size
+  let ratio = size / max(1, originalSize)
+  var font = try resolveFont(
+    plan.op["font_family"] as? String ?? style["font_family"] as? String,
+    original: nil, size: size)
+  for (key, trait) in [("bold", NSFontTraitMask.boldFontMask), ("italic", .italicFontMask)] {
+    if (plan.op[key] as? Bool ?? style[key] as? Bool) == true {
+      font = NSFontManager.shared.convert(font, toHaveTrait: trait)
+    }
+  }
+  let ink = try color(
+    plan.op["color"] as? String == "auto"
+      ? (style["color"] as? String ?? "#111827")
+      : (plan.op["color"] as? String ?? style["color"] as? String ?? "#111827"))
   let paragraph = NSMutableParagraphStyle()
-  switch op["alignment"] as? String ?? "left" {
+  switch plan.op["alignment"] as? String ?? "left" {
   case "left": paragraph.alignment = .left
   case "right": paragraph.alignment = .right
   case "center": paragraph.alignment = .center
   case "justified": paragraph.alignment = .justified
   default: throw Failure("Invalid alignment")
   }
-  paragraph.lineBreakMode = fit == "single_line" ? .byClipping : .byWordWrapping
-  let fill = try background(op, page: page, rect: erase)
-  let hasQuoteErase = op["erase_rect_pt"] != nil
-  let spanWidth =
-    hasQuoteErase
-    ? clampedHorizontalSpan(page, erase: erase, target: rawRect, fill: fill)
-    : rawRect.width
-  let singleLineOrigin =
-    hasQuoteErase && (selection?.selectionsByLine().count ?? 0) <= 1 && erase.height <= size * 1.4
-  let minLineHeight = ceil(baseFont.ascender - baseFont.descender + max(0, baseFont.leading)) + 1.0
-  let fitHeight = singleLineOrigin ? max(rawRect.height, minLineHeight) : rawRect.height
-  let r = CGRect(x: rawRect.minX, y: rawRect.minY, width: spanWidth, height: fitHeight)
-  let inkValue = op["color"] as? String ?? "auto"
-  let ink =
-    try inkValue == "auto"
-    ? (attrs?[.foregroundColor] as? NSColor ?? foregroundInk(page, rect: erase, fill: fill))
-    : color(inkValue)
-  let options: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
-  let floor =
-    fit == "single_line" ? min(size, 5.5) : (fit == "auto" ? min(size, max(6, size * 0.7)) : size)
-  var fitted: NSAttributedString?
-  var fittedSize = size
-  var fittedKern = 0.0
-  while true {
-    var font = NSFontManager.shared.convert(baseFont, toSize: fittedSize)
-    if op["bold"] as? Bool == true {
-      font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+  paragraph.lineBreakMode = plan.fit == "single_line" ? .byClipping : .byWordWrapping
+  paragraph.firstLineHeadIndent = (plan.op["first_line_indent_pt"] as? Double ?? 0) * ratio
+  paragraph.headIndent = (plan.op["hanging_indent_pt"] as? Double ?? 0) * ratio
+  if let step = plan.op["line_step_pt"] as? Double, step > 0 {
+    paragraph.minimumLineHeight = step * ratio
+    paragraph.maximumLineHeight = step * ratio
+  }
+  let (plain, boldRanges) = plainAndBold(plan.text)
+  let result = NSMutableAttributedString(
+    string: plain,
+    attributes: [
+      .font: font, .foregroundColor: ink, .paragraphStyle: paragraph, .kern: kern,
+    ])
+  if let prefix = style["prefix"] as? [String: Any], let token = markerToken(plain),
+    token == prefix["text"] as? String
+      || (markerToken(prefix["text"] as? String ?? "") != nil
+        && token.first?.isNumber == true)
+  {
+    let prefixFont = try resolveFont(
+      prefix["font_family"] as? String, original: font,
+      size: ((prefix["font_size"] as? NSNumber)?.doubleValue ?? originalSize) * ratio)
+    result.addAttributes(
+      [.font: prefixFont, .foregroundColor: try color(prefix["color"] as? String ?? rgbHex(ink))],
+      range: NSRange(location: 0, length: (token as NSString).length))
+    let end = (token as NSString).length
+    if let advance = (prefix["advance_pt"] as? NSNumber)?.doubleValue, advance > 0,
+      end < result.length,
+      (plain as NSString).substring(with: NSRange(location: end, length: 1)) == " "
+    {
+      let width = result.attributedSubstring(from: NSRange(location: 0, length: end + 1)).size()
+        .width
+      result.addAttribute(
+        .kern, value: kern + advance * ratio - width, range: NSRange(location: end, length: 1))
     }
-    for kern in (fit == "single_line" ? [0.0, -0.1, -0.2, -0.3] : [0.0]) {
-      let candidate = NSAttributedString(
-        string: text,
-        attributes: [
-          .font: font, .foregroundColor: ink, .paragraphStyle: paragraph, .kern: kern,
-        ])
-      let measured = candidate.boundingRect(
-        with: CGSize(
-          width: fit == "single_line" ? .greatestFiniteMagnitude : r.width,
-          height: .greatestFiniteMagnitude), options: options)
-      // A long unbreakable token must also fit; boundingRect can report the container width.
-      let widestToken =
-        text.split(whereSeparator: \.isWhitespace).map {
-          NSAttributedString(string: String($0), attributes: [.font: font, .kern: kern]).size()
-            .width
-        }.max() ?? 0
-      if measured.height <= r.height && measured.width <= r.width && widestToken <= r.width {
-        fitted = candidate
-        fittedKern = kern
-        break
+  }
+  let boldStyle = style["inline_bold"] as? [String: Any] ?? [:]
+  let boldFont =
+    try (boldStyle["font_family"] as? String).map {
+      try resolveFont($0, original: nil, size: size)
+    } ?? NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask)
+  for range in boldRanges {
+    result.addAttributes(
+      [.font: boldFont, .foregroundColor: try color(boldStyle["color"] as? String ?? rgbHex(ink))],
+      range: range)
+  }
+  return result
+}
+let textDrawingOptions: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+func measuredText(_ text: NSAttributedString, width: CGFloat, single: Bool) -> CGRect {
+  text.boundingRect(
+    with: CGSize(
+      width: single ? .greatestFiniteMagnitude : width,
+      height: .greatestFiniteMagnitude), options: textDrawingOptions)
+}
+func textPlan(_ page: PDFPage, op: [String: Any], bitmap: NSBitmapImageRep) throws -> TextPlan {
+  let raw = try parsedRect(op, page: page)
+  let erase =
+    try (op["erase_rect_pt"] as? [String: Any]).map { try parsedRect($0, page: page) } ?? raw
+  guard var text = op["text"] as? String else { throw Failure("Replacement text required") }
+  if op["block_id"] != nil { text = text.replacingOccurrences(of: "\n", with: " ") }
+  let selection = page.selection(for: pdfRect(erase, page))
+  var style = op["style"] as? [String: Any] ?? bodyStyle(typography(selection?.attributedString))
+  let size =
+    op["font_size"] as? Double ?? (style["font_size"] as? NSNumber)?.doubleValue
+    ?? Double(inferredSize(page, rect: erase, selection: selection))
+  try require(size.isFinite && size > 0 && size <= 200, "Invalid font size")
+  let fill = try background(op, page: page, rect: erase, bitmap: bitmap)
+  if style["color"] == nil {
+    style["color"] = rgbHex(try foregroundInk(page, rect: erase, fill: fill, bitmap: bitmap))
+  }
+  if style["font_size"] == nil { style["font_size"] = size }
+  let fit = op["single_line"] as? Bool == true ? "single_line" : op["fit_mode"] as? String ?? "auto"
+  try require(["auto", "single_line", "wrap"].contains(fit), "Invalid fit_mode")
+  try require(
+    fit != "single_line" || text.rangeOfCharacter(from: .newlines) == nil,
+    "Single-line replacement contains a newline")
+  var rect = raw
+  if op["erase_rect_pt"] != nil {
+    rect.size.width = clampedHorizontalSpan(
+      page, erase: erase, target: raw, fill: fill, bitmap: bitmap)
+    let font = try resolveFont(
+      op["font_family"] as? String ?? style["font_family"] as? String, original: nil, size: size)
+    rect.size.height = max(
+      rect.height, ceil(font.ascender - font.descender + max(0, font.leading)) + 1)
+  }
+  return TextPlan(
+    op: op, erase: erase, rect: rect, style: style, size: size, fill: fill, fit: fit, text: text)
+}
+func fitText(_ plan: inout TextPlan) throws {
+  let floor =
+    plan.fit == "single_line"
+    ? min(plan.size, 5.5)
+    : (plan.fit == "auto" ? min(plan.size, max(6, plan.size * 0.65)) : plan.size)
+  var size = plan.size
+  while true {
+    for kern: CGFloat in (plan.fit == "single_line" ? [0, -0.1, -0.2, -0.3] : [0]) {
+      let candidate = try replacementString(plan, size: size, kern: kern)
+      let measured = measuredText(
+        candidate, width: plan.rect.width, single: plan.fit == "single_line")
+      let ns = candidate.string as NSString
+      var widest: CGFloat = 0
+      for match in try NSRegularExpression(pattern: #"\S+"#).matches(
+        in: candidate.string, range: NSRange(location: 0, length: ns.length))
+      {
+        widest = max(widest, candidate.attributedSubstring(from: match.range).size().width)
+      }
+      if measured.height <= plan.rect.height + 0.01 && measured.width <= plan.rect.width + 0.01
+        && widest <= plan.rect.width
+      {
+        plan.string = candidate
+        plan.fittedSize = size
+        plan.kern = kern
+        return
       }
     }
-    if fitted != nil || fittedSize <= floor { break }
-    fittedSize = max(floor, fittedSize - 0.25)
+    if size <= floor { break }
+    size = max(floor, size - 0.25)
   }
-  guard let string = fitted else {
-    throw Failure("Replacement overflows rectangle; use source reflow or enlarge selection")
+  throw Failure("Replacement overflows rectangle; use source reflow or enlarge selection")
+}
+func uniformColumn(_ plans: [TextPlan], bottom: CGFloat, bitmap: NSBitmapImageRep) -> Bool {
+  guard let first = plans.first else { return false }
+  let left = plans.map { $0.rect.minX }.min()!
+  let right = plans.map { $0.rect.maxX }.max()!
+  let excluded = plans.map { $0.erase.insetBy(dx: -1.5, dy: -1.5) }
+  let reference = first.fill.usingColorSpace(.deviceRGB)!
+  for y in max(0, Int(first.erase.minY))..<min(bitmap.pixelsHigh, Int(ceil(bottom))) {
+    for x in max(0, Int(left))..<min(bitmap.pixelsWide, Int(ceil(right))) {
+      if excluded.contains(where: { $0.contains(CGPoint(x: x, y: y)) }) { continue }
+      guard let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return false }
+      if max(
+        abs(c.redComponent - reference.redComponent),
+        abs(c.greenComponent - reference.greenComponent),
+        abs(c.blueComponent - reference.blueComponent)) > 0.12
+      {
+        return false
+      }
+    }
   }
+  return true
+}
+func replacePageText(_ page: PDFPage, ops: [[String: Any]]) throws -> PDFPage {
+  try require(page.rotation == 0, "Rotated-page replacement requires source reflow")
+  let bitmap = try raster(page, scale: 1, crop: nil)
+  var plans = try ops.map { try textPlan(page, op: $0, bitmap: bitmap) }
+  let identifiers = ops.compactMap { $0["block_id"] as? String }
+  try require(
+    Set(identifiers).count == identifiers.count, "A block may be replaced only once per page batch")
+  let columns = Set(ops.compactMap { $0["column_id"] as? String })
+  for column in columns.sorted() {
+    let edits = plans.filter { $0.op["column_id"] as? String == column }
+    guard let blocks = edits.first?.op["column_blocks"] as? [[String: Any]], !blocks.isEmpty else {
+      continue
+    }
+    var flow = [TextPlan]()
+    for block in blocks {
+      if let edit = edits.first(where: {
+        $0.op["block_id"] as? String == block["block_id"] as? String
+      }) {
+        flow.append(edit)
+      } else {
+        var op = block
+        op["rect_pt"] = block["layout_rect_pt"]
+        op["text"] = block["styled_text"] ?? block["text"]
+        op["type"] = "replace_rect_text"
+        flow.append(try textPlan(page, op: op, bitmap: bitmap))
+      }
+    }
+    flow.sort { $0.erase.minY < $1.erase.minY }
+    var delta: CGFloat = 0
+    var growth = [CGFloat]()
+    for plan in flow {
+      let candidate = try replacementString(plan, size: plan.size)
+      let measured = measuredText(
+        candidate, width: plan.rect.width, single: plan.fit == "single_line")
+      let extra =
+        plan.fit == "single_line" ? 0 : max(0, ceil(measured.height - plan.rect.height - 0.01))
+      growth.append(extra)
+      delta += extra
+    }
+    guard delta > 0, let last = flow.last,
+      let freeBottom = last.op["column_free_bottom_pt"] as? Double,
+      max(last.erase.maxY, last.rect.maxY) + delta <= freeBottom,
+      let firstGrowth = growth.firstIndex(where: { $0 > 0 }),
+      uniformColumn(
+        Array(flow[firstGrowth...]), bottom: max(last.erase.maxY, last.rect.maxY) + delta,
+        bitmap: bitmap)
+    else { continue }
+    var shift: CGFloat = 0
+    var moved = [TextPlan]()
+    for (index, var plan) in flow.enumerated() {
+      let edited = identifiers.contains(plan.op["block_id"] as? String ?? "")
+      plan.rect.origin.y += shift
+      plan.rect.size.height += growth[index]
+      if edited || shift > 0 || growth[index] > 0 { moved.append(plan) }
+      shift += growth[index]
+    }
+    plans.removeAll { $0.op["column_id"] as? String == column }
+    plans += moved
+  }
+  for index in plans.indices {
+    if plans[index].op["block_id"] != nil && plans[index].fit != "single_line" {
+      plans[index].fit = "auto"
+    }
+    try fitText(&plans[index])
+  }
+  let b = page.bounds(for: .cropBox)
   let data = NSMutableData()
   var media = CGRect(origin: .zero, size: b.size)
   guard let consumer = CGDataConsumer(data: data),
-    let cg = CGContext(consumer: consumer, mediaBox: &media, nil)
-  else { throw Failure("Cannot create PDF context") }
-  guard let pageRef = page.pageRef else { throw Failure("Missing vector page reference") }
+    let cg = CGContext(consumer: consumer, mediaBox: &media, nil),
+    let pageRef = page.pageRef
+  else { throw Failure("Cannot create vector page context") }
   cg.beginPDFPage(nil)
   cg.saveGState()
   cg.translateBy(x: -b.minX, y: -b.minY)
   cg.drawPDFPage(pageRef)
   cg.restoreGState()
-  cg.setFillColor(fill.cgColor)
-  let cover = hasQuoteErase ? erase.insetBy(dx: -0.5, dy: -0.75) : rawRect
-  cg.fill(CGRect(x: cover.minX, y: b.height - cover.maxY, width: cover.width, height: cover.height))
-  let drawRect: CGRect
-  if singleLineOrigin {
-    let measuredDraw = string.boundingRect(
-      with: CGSize(
-        width: fit == "single_line" ? .greatestFiniteMagnitude : r.width,
-        height: .greatestFiniteMagnitude),
-      options: options)
-    let boxH = ceil(measuredDraw.height) + 1.0
-    let topY = max(0, erase.midY - boxH / 2.0)
-    drawRect = CGRect(x: r.minX, y: b.height - topY - boxH, width: r.width, height: boxH)
-  } else {
-    drawRect = CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height)
+  // Erase every old location before drawing any new one: a follower's old
+  // rectangle may overlap the newly expanded paragraph above it.
+  for plan in plans {
+    cg.setFillColor(plan.fill.cgColor)
+    let cover =
+      plan.op["erase_rect_pt"] != nil ? plan.erase.insetBy(dx: -0.5, dy: -0.75) : plan.erase
+    cg.fill(
+      CGRect(x: cover.minX, y: b.height - cover.maxY, width: cover.width, height: cover.height))
   }
   NSGraphicsContext.saveGraphicsState()
   NSGraphicsContext.current = NSGraphicsContext(cgContext: cg, flipped: false)
-  string.draw(with: drawRect, options: [.usesLineFragmentOrigin, .usesFontLeading])
+  for plan in plans {
+    var r = plan.rect
+    if plan.op["block_id"] == nil && plan.op["erase_rect_pt"] != nil
+      && plan.erase.height <= plan.size * 1.4
+    {
+      let height =
+        ceil(measuredText(plan.string!, width: r.width, single: plan.fit == "single_line").height)
+        + 1
+      r.origin.y = max(0, plan.erase.midY - height / 2)
+      r.size.height = height
+    }
+    plan.string!.draw(
+      with: CGRect(x: r.minX, y: b.height - r.maxY, width: r.width, height: r.height),
+      options: textDrawingOptions)
+  }
   NSGraphicsContext.restoreGraphicsState()
   cg.endPDFPage()
   cg.closePDF()
   guard let result = PDFDocument(data: data as Data)?.page(at: 0) else {
     throw Failure("Cannot reopen vector result")
   }
-  // Store active editorial copy explicitly: readers must not mistake underlying
-  // covered text for the active replacement. This annotation is not rendered.
   for annotation in page.annotations {
     if annotation.userName == "Glass editorial replacement"
-      && annotation.bounds.intersects(pdfRect(r, page))
+      && plans.contains(where: { annotation.bounds.intersects(pdfRect($0.erase, page)) })
     {
       continue
     }
@@ -618,22 +989,66 @@ func replaceText(_ page: PDFPage, op: [String: Any]) throws -> PDFPage {
       result.addAnnotation(copy)
     }
   }
-  let rgb = ink.usingColorSpace(.deviceRGB) ?? ink
-  let metadata: [String: Any] = [
-    "text": text, "rect_pt": rectData(r, page), "security_redaction": false,
-    "method": "cover_and_redraw", "fit_mode": fit, "font_size": fittedSize,
-    "font_family": baseFont.fontName, "kerning": fittedKern,
-    "color_rgb": [rgb.redComponent, rgb.greenComponent, rgb.blueComponent],
-  ]
-  try addEditorialRecord(metadata, to: result)
+  for plan in plans {
+    let ratio = plan.fittedSize / ((plan.style["font_size"] as? NSNumber)?.doubleValue ?? plan.size)
+    var style = plan.style
+    let attributes = typography(plan.string)
+    style["font_size"] = plan.fittedSize
+    if let font = plan.op["font_family"] { style["font_family"] = font }
+    for key in ["bold", "italic", "color"] {
+      if let value = plan.op[key], value as? String != "auto" { style[key] = value }
+    }
+    if var prefix = style["prefix"] as? [String: Any] {
+      prefix["font_size"] = ((prefix["font_size"] as? NSNumber)?.doubleValue ?? plan.size) * ratio
+      if let advance = (prefix["advance_pt"] as? NSNumber)?.doubleValue {
+        prefix["advance_pt"] = advance * ratio
+      }
+      if let token = markerToken(plan.string!.string) { prefix["text"] = token }
+      style["prefix"] = prefix
+    }
+    var covered = [rectData(plan.erase, page)]
+    for old in editorialRecords(page) {
+      if let r = try? parsedRect(old, page: page), r.intersects(plan.erase) {
+        covered += old["covered_rects"] as? [[String: Any]] ?? [rectData(r, page)]
+      }
+    }
+    var metadata: [String: Any] = [
+      "text": plan.string!.string, "styled_text": plan.text, "style": style,
+      "rect_pt": rectData(plan.rect, page), "security_redaction": false,
+      "method": "cover_and_redraw",
+      "fit_mode": plan.fit, "font_size": plan.fittedSize,
+      "font_family": attributes["font_family"] ?? "Helvetica", "kerning": plan.kern,
+      "color_rgb": try [
+        color(style["color"] as? String ?? "#000000").redComponent,
+        color(style["color"] as? String ?? "#000000").greenComponent,
+        color(style["color"] as? String ?? "#000000").blueComponent,
+      ],
+      "composition_passes": 1, "covered_rects": covered,
+    ]
+    for key in ["first_line_indent_pt", "hanging_indent_pt", "line_step_pt"] {
+      if let value = plan.op[key] as? Double { metadata[key] = value * ratio }
+    }
+    try addEditorialRecord(metadata, to: result)
+  }
   return result
 }
 func mutate(_ doc: PDFDocument, operations: [[String: Any]]) throws -> PDFDocument {
-  for op in operations {
+  var cursor = 0
+  while cursor < operations.count {
+    let op = operations[cursor]
+    cursor += 1
     switch op["type"] as? String {
     case "replace_rect_text":
       let number = op["page"] as? Int ?? 0
-      let replacement = try replaceText(pageAt(doc, number), op: op)
+      var batch = [op]
+      while cursor < operations.count
+        && operations[cursor]["type"] as? String == "replace_rect_text"
+        && operations[cursor]["page"] as? Int == number
+      {
+        batch.append(operations[cursor])
+        cursor += 1
+      }
+      let replacement = try replacePageText(pageAt(doc, number), ops: batch)
       doc.removePage(at: number - 1)
       doc.insert(replacement, at: number - 1)
     case "add_highlight", "add_callout":
@@ -980,13 +1395,16 @@ struct BladeState {
             ChatTurn(
               threadID: id, turnIndex: row["turn_index"] as? Int ?? 0,
               question: try string(turn, "question"), answer: answer,
-              mechanics: (turn["mechanics"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+              mechanics: (turn["mechanics"] as? String ?? "").trimmingCharacters(
+                in: .whitespacesAndNewlines),
               mechanicsOpen: turn["mechanics_open"] as? Bool ?? false,
               suggestedEdit: suggestion?.isEmpty == false ? suggestion : nil,
               anchor: Selection(
                 .reply, page: anchor["page"] as? Int, rect: rect,
                 quote: anchor["quote"] as? String ?? "", threadID: id),
-              citations: citations(in: ([answer] + cited.map { $0.hasPrefix("[") ? $0 : "[\($0)]" }).joined(separator: " ")),
+              citations: citations(
+                in: ([answer] + cited.map { $0.hasPrefix("[") ? $0 : "[\($0)]" }).joined(
+                  separator: " ")),
               open: row["status"] as? String == "open")))
       case "edit_receipt":
         chat.append(.receipt(try edit(row, canUndo: row["can_undo"] as? Bool ?? false)))
@@ -1998,6 +2416,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   var show: (Selection) -> Void = { _ in }
   var export: (_ sourceID: String, _ suffix: String) -> Void = { _, _ in }
   var releaseHighlight: () -> Void = {}
+  var visiblePage: () -> Int? = { nil }
   var pageCount = 0
 
   private(set) var shown = BladeState()
@@ -2084,6 +2503,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
     var event = selection?.payload ?? [:]
     event["type"] = "interact"
     event["prompt"] = text
+    if selection == nil, let page = visiblePage() { event["visible_page"] = page }
     asked = text
     composer.stringValue = ""
     composer.invalidateIntrinsicContentSize()
@@ -2494,9 +2914,11 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
       toggle.setAccessibilityValue(expanded ? "Expanded" : "Collapsed")
       answer.append(toggle)
       if expanded {
-        answer.append(card([
-          label(turn.mechanics, width: Self.content - 40, selectable: true)
-        ], width: Self.content - 20, fill: Ink.bubble))
+        answer.append(
+          card(
+            [
+              label(turn.mechanics, width: Self.content - 40, selectable: true)
+            ], width: Self.content - 20, fill: Ink.bubble))
       }
     }
     let pills = turn.citations.map { citation -> NSView in
@@ -2873,6 +3295,10 @@ class GlassController: NSObject, NSApplicationDelegate, NSWindowDelegate {
     pdf.document = doc
     try blade.configure(defaults)
     blade.pageCount = doc.pageCount
+    blade.visiblePage = { [weak self] in
+      guard let doc = self?.pdf.document, let page = self?.pdf.currentPage else { return nil }
+      return doc.index(for: page) + 1
+    }
     blade.send = { [weak self] in self?.send($0) }
     blade.show = { [weak self] in self?.jump($0) }
     blade.export = { [weak self] in self?.exportVersion($0, suffix: $1) }
@@ -3275,21 +3701,25 @@ func fixtureState() -> [String: Any] {
   try require(
     first.citations.map(\.title) == ["pp. 1–2", "p. 2", "p. 3", "p. 9"] && !first.latest
       && second.latest && second.suggestedEdit == "Say margin held.", "Turn decoding failed")
-  try require(first.mechanics == "Revenue is quantity multiplied by price."
-    && !first.mechanicsOpen && second.mechanicsOpen && first.turnIndex == 0
-    && second.turnIndex == 1, "Mechanics decoding failed")
+  try require(
+    first.mechanics == "Revenue is quantity multiplied by price."
+      && !first.mechanicsOpen && second.mechanicsOpen && first.turnIndex == 0
+      && second.turnIndex == 1, "Mechanics decoding failed")
   func mechanicsButtons() -> [ActionButton] {
     descendants(blade.chatStack, ActionButton.self).filter { $0.title.contains("How it works") }
   }
-  try require(mechanicsButtons().map(\.title) == ["▸ How it works", "▾ How it works"],
+  try require(
+    mechanicsButtons().map(\.title) == ["▸ How it works", "▾ How it works"],
     "Mechanics initial disclosure states failed")
   mechanicsButtons()[0].performClick(nil)
   controller.receive(fixtureState())
-  try require(mechanicsButtons().map(\.title) == ["▾ How it works", "▾ How it works"],
+  try require(
+    mechanicsButtons().map(\.title) == ["▾ How it works", "▾ How it works"],
     "Mechanics expansion was lost on refresh")
   mechanicsButtons()[1].performClick(nil)
   controller.receive(fixtureState())
-  try require(mechanicsButtons().map(\.title) == ["▾ How it works", "▸ How it works"],
+  try require(
+    mechanicsButtons().map(\.title) == ["▾ How it works", "▸ How it works"],
     "Mechanics toggle state must be independent for each turn")
   var proseOnly = fixtureState()
   proseOnly["chat_items"] = (proseOnly["chat_items"] as! [[String: Any]]).map { item in
@@ -3303,7 +3733,8 @@ func fixtureState() -> [String: Any] {
   controller.receive(proseOnly)
   try require(mechanicsButtons().isEmpty, "Empty mechanics must not create a disclosure")
   controller.receive(fixtureState())
-  try require(citations(in: "[Page 2] [Pages 3-4]").map(\.title) == ["p. 2", "pp. 3–4"],
+  try require(
+    citations(in: "[Page 2] [Pages 3-4]").map(\.title) == ["p. 2", "pp. 3–4"],
     "Exact page locators must remain clickable")
   try require(
     first.anchor.rect?["width"] as? Int == 200 && receipt.page == 3 && receipt.canUndo
@@ -3453,7 +3884,9 @@ func fixtureState() -> [String: Any] {
       && blade.composer.stringValue == "What drives this?", "A failed question must be returned")
   controller.askDocument()
   blade.sendPrompt()
-  try expect(with(["type": "interact", "prompt": "What drives this?"]), "whole-document interact")
+  try expect(
+    with(["type": "interact", "prompt": "What drives this?", "visible_page": blade.visiblePage()!]),
+    "whole-document interact")
   controller.receive(["type": "reload_pdf", "path": path, "preserve_scroll": true])
   controller.receive(fixtureState())
   finish()

@@ -8,7 +8,7 @@ journal. Cover-and-redraw is editorial replacement, not security redaction.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 import hashlib
 import importlib.util
 from functools import lru_cache
@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -463,6 +464,286 @@ def _normal(value: str) -> str:
     )
 
 
+def _union_rect(lines: Sequence[dict[str, Any]]) -> dict[str, float]:
+    left = min(float(r["x"]) for r in lines)
+    top = min(float(r["y"]) for r in lines)
+    return dict(
+        x=left,
+        y=top,
+        width=max(float(r["x"]) + float(r["width"]) for r in lines) - left,
+        height=max(float(r["y"]) + float(r["height"]) for r in lines) - top,
+    )
+
+
+def _intersects(a: dict, b: dict) -> bool:
+    return (
+        a["x"] < b["x"] + b["width"]
+        and b["x"] < a["x"] + a["width"]
+        and a["y"] < b["y"] + b["height"]
+        and b["y"] < a["y"] + a["height"]
+    )
+
+
+def _prefix_kind(text: str) -> str:
+    token = text.split(maxsplit=1)[0] if text.strip() else ""
+    if token in {"•", "-", "–", "*", "◦", "▪"}:
+        return "bullet"
+    if re.fullmatch(
+        r"(?:\d{1,3}[.)]|0\d{1,2}|\([a-zA-Z0-9]{1,3}\)|[a-zA-Z][.)])", token
+    ):
+        return "step"
+    return ""
+
+
+@dataclass
+class PdfBlock:
+    block_id: str
+    page: int
+    column_id: str
+    text: str
+    styled_text: str
+    rect_pt: dict[str, float]
+    erase_rect_pt: dict[str, float]
+    layout_rect_pt: dict[str, float]
+    first_line_indent_pt: float
+    hanging_indent_pt: float
+    line_step_pt: float
+    column_free_bottom_pt: float
+    style: dict[str, Any]
+    lines: list[dict[str, Any]] = field(default_factory=list)
+
+    def payload(self) -> dict[str, Any]:
+        return {k: v for k, v in asdict(self).items() if k != "lines"}
+
+
+def _layout_blocks(page: "PdfPage") -> list[PdfBlock]:
+    """Recursive whitespace cuts, then paragraph segmentation within each leaf.
+
+    Full-width whitespace bands separate layouts before gutter cuts, so a
+    metadata strip cannot constrain the body columns below it. Paragraph gaps
+    inside an already isolated column never split its flow track.
+    """
+    lines = [r for r in page.lines if str(r.get("text", "")).strip()]
+    if not lines:
+        return []
+    line_height = median(float(r.get("font_size") or r["height"]) for r in lines)
+    leaves = []
+
+    def gaps(rows, axis, extent):
+        intervals = sorted(
+            (float(r[axis]), float(r[axis]) + float(r[extent])) for r in rows
+        )
+        end = intervals[0][1]
+        result = []
+        for start, stop in intervals[1:]:
+            if start > end:
+                result.append((start - end, end, start))
+            end = max(end, stop)
+        return result
+
+    def column_starts(rows):
+        return [min(float(r["x"]) for r in rows)] + [
+            hi
+            for gap, _, hi in gaps(rows, "x", "width")
+            if gap >= max(10, line_height * 0.8)
+        ]
+
+    def cut(rows, right, bottom, column=False):
+        vertical = []
+        for gap in gaps(rows, "x", "width"):
+            if gap[0] < max(10, line_height * 0.8):
+                continue
+            left = [r for r in rows if float(r["x"]) < gap[2]]
+            rest = [r for r in rows if float(r["x"]) >= gap[2]]
+            a, b = _union_rect(left), _union_rect(rest)
+            if a["y"] < b["y"] + b["height"] and b["y"] < a["y"] + a["height"]:
+                vertical.append(gap)
+        horizontal = []
+        if not column:
+            for gap in gaps(rows, "y", "height"):
+                if gap[0] < max(18, line_height * 1.6):
+                    continue
+                above = [r for r in rows if float(r["y"]) < gap[2]]
+                below = [r for r in rows if float(r["y"]) >= gap[2]]
+                a, b = column_starts(above), column_starts(below)
+                # A shared paragraph gap is not a new band when both sides
+                # continue the same column tracks. Metadata/header/footer
+                # transitions change those tracks and must cut first.
+                if (
+                    not vertical
+                    or len(a) != len(b)
+                    or any(abs(x - y) > line_height for x, y in zip(a, b))
+                ):
+                    horizontal.append(gap)
+        if horizontal:
+            _, _, hi = max(horizontal)
+            cut([r for r in rows if float(r["y"]) < hi], right, hi - 4)
+            cut([r for r in rows if float(r["y"]) >= hi], right, bottom)
+            return
+        if vertical:
+            _, _, hi = max(vertical)
+            cut([r for r in rows if float(r["x"]) < hi], hi - 6, bottom, True)
+            cut([r for r in rows if float(r["x"]) >= hi], right, bottom, True)
+            return
+        leaves.append(
+            (sorted(rows, key=lambda r: (float(r["y"]), float(r["x"]))), right, bottom)
+        )
+
+    cut(
+        lines,
+        page.width_pt - min(36, min(float(r["x"]) for r in lines)),
+        page.height_pt - 36,
+    )
+    blocks = []
+    for col, (rows, right, bottom) in enumerate(leaves, 1):
+        steps = [
+            float(b["y"]) - float(a["y"])
+            for a, b in zip(rows, rows[1:])
+            if 0 < float(b["y"]) - float(a["y"]) <= 2 * line_height
+        ]
+        step = (
+            median(sorted(steps)[: max(1, (len(steps) + 1) // 2)])
+            if steps
+            else line_height * 1.2
+        )
+        groups = []
+        for line in rows:
+            previous = groups[-1][-1] if groups else None
+            new = previous is None
+            if previous is not None:
+                new = (
+                    bool(_prefix_kind(line["text"]))
+                    or bool(line.get("prefix_text"))
+                    or float(line["y"]) - float(previous["y"]) > 1.35 * step
+                    or abs(
+                        float(line.get("font_size", 0))
+                        - float(previous.get("font_size", 0))
+                    )
+                    > 1
+                    or any(
+                        bool(line.get(k)) != bool(previous.get(k))
+                        for k in ("italic", "whole_line_bold")
+                    )
+                    or bool(line.get("editorial_block"))
+                    or bool(previous.get("editorial_block"))
+                )
+            if new:
+                groups.append([])
+            groups[-1].append(line)
+        column_blocks = []
+        for group in groups:
+            rect = _union_rect(group)
+            first = group[0]
+            # Weight body styles by actual visible copy, not the first glyph.
+            weights = {}
+            for line in group:
+                for run in line.get("runs", [line]):
+                    if (
+                        _prefix_kind(run["text"].strip())
+                        and len(run["text"].split()) == 1
+                    ):
+                        continue
+                    key = tuple(
+                        run.get(k)
+                        for k in ("font_family", "font_size", "color", "italic", "bold")
+                    )
+                    weights[key] = weights.get(key, 0) + len(
+                        "".join(run["text"].split())
+                    )
+            if not weights:
+                weights[
+                    tuple(
+                        first.get(k)
+                        for k in ("font_family", "font_size", "color", "italic", "bold")
+                    )
+                ] = 1
+            chosen = max(weights, key=weights.get)
+            style = dict(
+                zip(("font_family", "font_size", "color", "italic", "bold"), chosen)
+            )
+            style = {k: v for k, v in style.items() if v is not None}
+            if first.get("style"):
+                style = dict(first["style"])
+            if first.get("prefix_text"):
+                style["prefix"] = dict(
+                    text=first["prefix_text"],
+                    font_family=first.get("prefix_font"),
+                    font_size=first.get("prefix_size"),
+                    color=first.get("prefix_color"),
+                    advance_pt=first.get("prefix_advance_pt", 0),
+                )
+            styled_lines = []
+            for line in group:
+                if line.get("runs") and not style.get("bold"):
+                    parts = []
+                    for run in line["runs"]:
+                        text = run["text"]
+                        if (
+                            run.get("bold")
+                            and text.strip()
+                            and not _prefix_kind(text.strip())
+                        ):
+                            style["inline_bold"] = dict(
+                                font_family=run["font_family"], color=run["color"]
+                            )
+                            text = text.replace(
+                                text.strip(), "**" + text.strip() + "**", 1
+                            )
+                        parts.append(text)
+                    styled_lines.append("".join(parts).strip())
+                else:
+                    styled_lines.append(line.get("styled_text", line["text"]))
+            indent = (
+                median(max(0, float(r["x"]) - rect["x"]) for r in group[1:])
+                if len(group) > 1
+                else 0
+            )
+            measured_step = (
+                median(float(b["y"]) - float(a["y"]) for a, b in zip(group, group[1:]))
+                if len(group) > 1
+                else step
+            )
+            layout = dict(
+                rect,
+                width=max(rect["width"], right - rect["x"]),
+                height=max(rect["height"], measured_step * len(group)),
+            )
+            block = PdfBlock(
+                f"p{page.page}:b{len(blocks) + len(column_blocks) + 1}",
+                page.page,
+                f"p{page.page}:c{col}",
+                "\n".join(r["text"] for r in group),
+                "\n".join(styled_lines),
+                rect,
+                dict(rect),
+                layout,
+                max(0, float(first["x"]) - rect["x"]),
+                float(first.get("hanging_indent_pt", indent)),
+                float(first.get("line_step_pt", measured_step)),
+                bottom,
+                style,
+                group,
+            )
+            column_blocks.append(block)
+        for block in column_blocks:
+            kind = _prefix_kind(block.text)
+            if kind and len(block.lines) == 1 and not block.hanging_indent_pt:
+                siblings = [
+                    b
+                    for b in column_blocks
+                    if _prefix_kind(b.text) == kind and b.hanging_indent_pt > 0
+                ]
+                block.hanging_indent_pt = (
+                    median(b.hanging_indent_pt for b in siblings)
+                    if siblings
+                    else float(block.lines[0].get("prefix_advance_pt", 0))
+                )
+                if siblings:
+                    block.line_step_pt = median(b.line_step_pt for b in siblings)
+            blocks.append(block)
+    return blocks
+
+
 @dataclass
 class PdfPage:
     page: int
@@ -473,6 +754,18 @@ class PdfPage:
     headings: list[str] = field(default_factory=list)
     rotation: int = 0
     replacements: list[dict[str, Any]] = field(default_factory=list)
+    blocks: list[PdfBlock] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.blocks = _layout_blocks(self)
+        if self.blocks:
+            self.text = "\n\n".join(b.text for b in self.blocks)
+
+    def block(self, block_id: str) -> PdfBlock:
+        for block in self.blocks:
+            if block.block_id == block_id:
+                return block
+        raise PdfError(f"Unknown block_id {block_id!r} on page {self.page}")
 
     @property
     def word_count(self) -> int:
@@ -540,14 +833,38 @@ class PdfIndex:
         return [r for _, _, r in sorted(scored, key=lambda x: (-x[0], x[1]))[:limit]]
 
     def selection_rect(self, page: int, quote: str) -> dict[str, float]:
-        rows = [
-            r for r in self.page(page).lines if _normal(quote) in _normal(r["text"])
+        target = _normal(quote)
+        if not target:
+            raise PdfError("A nonempty quote, block_id or rect_pt is required")
+        row = self.page(page)
+        exact = [
+            b
+            for b in row.blocks
+            if " ".join(b.text.casefold().split()) == " ".join(quote.casefold().split())
         ]
-        if len(rows) != 1:
+        if len(exact) == 1:
+            return dict(exact[0].rect_pt)
+        matches = []
+        for block in row.blocks:
+            spans = []
+            for start in range(len(block.lines)):
+                for end in range(start + 1, len(block.lines) + 1):
+                    if target in _normal(
+                        " ".join(r["text"] for r in block.lines[start:end])
+                    ):
+                        spans.append((start, end))
+                        break
+            minimal = [
+                (a, b)
+                for a, b in spans
+                if not any(c >= a and d <= b and (c, d) != (a, b) for c, d in spans)
+            ]
+            matches.extend(_union_rect(block.lines[a:b]) for a, b in minimal)
+        if len(matches) != 1:
             raise PdfError(
-                "Quote does not identify one line; supply an explicit rect_pt"
+                "Quote is absent or ambiguous; supply block_id or an explicit rect_pt"
             )
-        return {k: float(rows[0][k]) for k in ("x", "y", "width", "height")}
+        return matches[0]
 
     def context(
         self,
@@ -1605,6 +1922,24 @@ def apply_orphan_pdf_edit(
         if type(number) is not int or not 1 <= number <= len(page_rows):
             raise PdfError(f"Page out of range: {number}")
         row = page_rows[number - 1]
+        block = row.block(op["block_id"]) if op.get("block_id") else None
+        if block:
+            op.update(
+                {
+                    k: v
+                    for k, v in block.payload().items()
+                    if k not in {"page", "text", "styled_text", "block_id"}
+                }
+            )
+            op["rect_pt"] = dict(
+                block.layout_rect_pt if kind == "replace_rect_text" else block.rect_pt
+            )
+            if kind == "replace_rect_text":
+                op["column_blocks"] = [
+                    b.payload() for b in row.blocks if b.column_id == block.column_id
+                ]
+            ops.append(op)
+            continue
         has_explicit_rect = "rect_pt" in op or "x" in op
         if not has_explicit_rect:
             op["rect_pt"] = index.selection_rect(row.page, op.get("quote", ""))
@@ -1802,7 +2137,8 @@ def _verify_pdf_replacements(
     )
     for op in replacements:
         rows = inspected.pages if shifted else [inspected.page(op["page"])]
-        if not any(_normal(op["text"]) in _normal(row.text) for row in rows):
+        plain = re.sub(r"\*\*(.+?)\*\*", r"\1", op["text"], flags=re.S)
+        if not any(_normal(plain) in _normal(row.text) for row in rows):
             raise PdfError("Replacement text is not extractable from result")
     return inspected
 

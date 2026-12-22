@@ -76,6 +76,7 @@ EDIT_ITEM_SCHEMAS = {
                 ],
             },
             "page": {"type": ["integer", "null"]},
+            "block_id": {"type": ["string", "null"]},
             "quote": {"type": ["string", "null"]},
             "text": {"type": ["string", "null"]},
             "fit_mode": {
@@ -1438,7 +1439,7 @@ class GlassSession:
             "native_app": "native_ax",
             "doc": "doc_span",
         }[self.target.kind]
-        if self.target.kind == "pdf":
+        if self.target.kind == "pdf" and select:
             locator.setdefault("page", self.option("page", 1))
         if self.target.kind == "excel":
             model = self._workbook_model()
@@ -1447,7 +1448,8 @@ class GlassSession:
         return GlassAnchor(
             uuid.uuid4().hex,
             kind,
-            select or self.target.raw_target,
+            select
+            or ("Whole PDF" if self.target.kind == "pdf" else self.target.raw_target),
             locator,
             {"target": self.target.raw_target},
         )
@@ -1467,7 +1469,7 @@ class GlassSession:
         pictures = []
         if kind == "pdf":
             index, sources = self._pdf_state()
-            page = int(loc.get("page", 1))
+            page = int(loc.get("page", loc.get("visible_page", 1)))
             index.page(page)
             context = {
                 "toc": index.toc,
@@ -1478,6 +1480,10 @@ class GlassSession:
                 str(n): str(p) for n, p in sources.page_sources.items()
             }
             full_pages = {page - 1, page, page + 1} if "page" in loc else set()
+            if "visible_page" in loc:
+                full_pages.add(int(loc["visible_page"]))
+            if index.page_count <= 6:
+                full_pages.update(range(1, index.page_count + 1))
             if not editing or "page" not in loc:
                 full_pages.update(
                     row.page
@@ -1499,6 +1505,14 @@ class GlassSession:
                 }
                 if row.page in full_pages:
                     entry["text"] = row.text
+                    if editing and row.page not in sources.page_sources:
+                        entry["blocks"] = [
+                            {
+                                k: getattr(block, k)
+                                for k in ("block_id", "text", "styled_text", "rect_pt")
+                            }
+                            for block in row.blocks
+                        ]
                 else:
                     entry["preview"] = row.text[:240]
                 context["pages"].append(entry)
@@ -1564,54 +1578,52 @@ class GlassSession:
                     context["source_windows"] = {
                         str(match.path): {"line_start": start + 1, "line_end": end}
                     }
-            if loc.get("quote"):
+            if loc.get("rect_pt") or loc.get("quote"):
                 row = index.page(page)
-                quote = pdf._normal(str(loc["quote"]))
-                matched = [
-                    line
-                    for line in row.lines
-                    if quote in pdf._normal(line.get("text", ""))
-                    or pdf._normal(line.get("text", ""))
-                    and pdf._normal(line.get("text", "")) in quote
-                ]
-                if matched:
-                    left = min(float(line["x"]) for line in matched)
-                    top = min(float(line["y"]) for line in matched)
-                    rect = {
-                        "x": left,
-                        "y": top,
-                        "width": max(
-                            float(line["x"]) + float(line["width"]) for line in matched
-                        )
-                        - left,
-                        "height": max(
-                            float(line["y"]) + float(line["height"]) for line in matched
-                        )
-                        - top,
-                    }
-                    chars = sum(len(line["text"]) for line in matched)
-                    width = sum(float(line.get("width", 0)) for line in matched)
-                    context["selection_geometry"] = {
-                        "rect_pt": rect,
-                        "width_pt": row.width_pt,
-                        "height_pt": row.height_pt,
-                        "lines": [
-                            {
-                                "text": line["text"],
-                                "characters": len(line["text"]),
-                                "width_pt": line.get("width", 0),
-                            }
-                            for line in matched
-                        ],
-                        "single_line_character_capacity": (
-                            int(rect["width"] * chars / width) if width else None
-                        ),
-                    }
+                rect = loc.get("rect_pt") or index.selection_rect(page, loc["quote"])
+                if isinstance(rect, list):
+                    rect = dict(zip(("x", "y", "width", "height"), rect))
+                matched = [line for line in row.lines if pdf._intersects(line, rect)]
+                chars = sum(len(line["text"]) for line in matched)
+                width = sum(float(line.get("width", 0)) for line in matched)
+                context["selection_geometry"] = {
+                    "rect_pt": rect,
+                    "width_pt": row.width_pt,
+                    "height_pt": row.height_pt,
+                    "lines": [
+                        {
+                            "text": line["text"],
+                            "characters": len(line["text"]),
+                            "width_pt": line.get("width", 0),
+                        }
+                        for line in matched
+                    ],
+                    "single_line_character_capacity": int(rect["width"] * chars / width)
+                    if width
+                    else None,
+                    "selected_block_ids": [
+                        block.block_id
+                        for block in row.blocks
+                        if pdf._intersects(block.rect_pt, rect)
+                    ],
+                }
             if visual_surgery:
                 context["edit_route"] = "visual_region_surgery"
             context["orphan_pages"] = sorted(
                 set(range(1, index.page_count + 1)) - set(sources.page_sources)
             )
+            # Read-only implicit source mirrors do not own the mutation route.
+            # A page routed to native editing still needs its block directory.
+            if editing and not context["sources"]:
+                for entry in context["pages"]:
+                    if entry["page"] in full_pages:
+                        entry["blocks"] = [
+                            {
+                                k: getattr(block, k)
+                                for k in ("block_id", "text", "styled_text", "rect_pt")
+                            }
+                            for block in index.page(entry["page"]).blocks
+                        ]
             if images:
                 crop = loc.get("rect_pt")
                 if isinstance(crop, list):
@@ -1927,7 +1939,7 @@ class GlassSession:
         )
         grammar = {
             "excel": "edits contains workbook operations: {op:'set_cell',sheet,cell,value,formula}, set_range, insert_rows, delete_rows, rename_sheet. Use exact supplied sheet names.",
-            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages use PDFKit operations {type:'replace_rect_text',page,quote,text}, add_highlight, add_callout, delete_pages or reorder_pages; omit font_size unless the user explicitly requested a point size so original typography is preserved. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. Write plain, natural human prose and never introduce em-dashes or AI-slop filler words. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
+            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages prefer {type:'replace_rect_text',page,block_id,text} using pages[].blocks. Preserve leading bullet or step prefixes and inline **bold** phrases from styled_text unless styling changes were requested. Emit one operation per modified block across all affected columns; leave unchanged blocks untouched. Respect selection_geometry.selected_block_ids for localized requests. Also support quote-addressed replacement, add_highlight, add_callout, delete_pages or reorder_pages; omit font_size unless the user explicitly requested a point size so original typography is preserved. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. Write plain, natural human prose and never introduce em-dashes or AI-slop filler words. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
         }.get(
             kind,
             "edits contains {file,search,replace} with exact unique source text. Only supplied editable source files may change. Include matching CSS definitions for new custom classes.",
@@ -2542,10 +2554,16 @@ def open_document(session, args):
                             continue
                         anchor = session.anchor(f"p{event.get('page', args.page)}")
                         anchor.locator.update(
-                            {k: event[k] for k in ("rect_pt", "quote") if k in event}
+                            {
+                                k: event[k]
+                                for k in ("rect_pt", "quote", "visible_page")
+                                if k in event
+                            }
                         )
                         if kind in {"doc_prompt", "interact"} and "page" not in event:
                             anchor.locator.pop("page", None)
+                            if not event.get("quote") and not event.get("rect_pt"):
+                                anchor.label = "Whole PDF"
                         session.router = session.model_router(event)
                         with _TurnProgress(
                             send,
