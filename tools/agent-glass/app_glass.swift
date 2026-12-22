@@ -115,9 +115,11 @@ func cocoa(_ r: CGRect) -> CGRect {
   let top = NSScreen.screens.first?.frame.maxY ?? 0
   return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
 }
-func windows(matchingArguments: Bool = true) -> [[String: Any]] {
+func windows(matchingArguments: Bool = true, includingOffscreen: Bool = false) -> [[String: Any]] {
+  let options: CGWindowListOption =
+    includingOffscreen ? [.excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
   let rows =
-    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+    CGWindowListCopyWindowInfo(options, kCGNullWindowID)
     as? [[String: Any]] ?? []
   let screens = NSScreen.screens.map { cocoa($0.visibleFrame) }
   return rows.compactMap { row in
@@ -138,10 +140,52 @@ func windows(matchingArguments: Bool = true) -> [[String: Any]] {
     }
     if matchingArguments, let filter = argument("--pid"), Int(filter) != pid { return nil }
     if matchingArguments, let filter = argument("--window-id"), Int(filter) != id { return nil }
-    return [
+    var window: [String: Any] = [
       "window_id": id, "pid": pid, "owner_name": owner, "title": title, "bounds": rectJSON(bounds),
       "screen_bounds": rectJSON(hostScreen(bounds, screens)),
     ]
+    if includingOffscreen {
+      window["onscreen"] = (row[kCGWindowIsOnscreen as String] as? Bool) == true
+    }
+    return window
+  }
+}
+
+enum HostApplicationState { case running, hidden, terminated }
+enum HostAdherence: String {
+  case visible, parked, closed
+
+  /// WindowServer supplies front-to-back order. Only foreign windows before the host occlude it.
+  static func occluded(
+    _ target: [String: Any], in stack: [[String: Any]], blade: CGRect,
+    ownPID: Int
+  ) -> Bool {
+    guard
+      let index = stack.firstIndex(where: {
+        ($0["window_id"] as? Int) == (target["window_id"] as? Int)
+      })
+    else { return false }
+    let bounds = jsonRect(target["bounds"])
+    return stack[..<index].contains { window in
+      guard window["onscreen"] as? Bool ?? true,
+        let pid = window["pid"] as? Int, pid != target["pid"] as? Int, pid != ownPID
+      else { return false }
+      let foreign = jsonRect(window["bounds"])
+      let overlap = foreign.intersection(bounds)
+      return foreign.intersects(blade)
+        || (bounds.width * bounds.height > 0
+          && overlap.width * overlap.height >= bounds.width * bounds.height * 0.5)
+    }
+  }
+
+  static func resolve(
+    _ target: [String: Any]?, application: HostApplicationState,
+    stack: [[String: Any]], blade: CGRect, ownPID: Int, interacting: Bool
+  ) -> HostAdherence {
+    guard application != .terminated, let target else { return .closed }
+    guard application != .hidden, target["onscreen"] as? Bool ?? true else { return .parked }
+    return !interacting && occluded(target, in: stack, blade: blade, ownPID: ownPID)
+      ? .parked : .visible
   }
 }
 func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -442,7 +486,17 @@ struct BladeState {
     guard let chat = d["chat_items"] as? [[String: Any]],
       chat.allSatisfy({
         switch $0["kind"] as? String {
-        case "thread": return filled($0, ["thread_id"]) && $0["turns"] is [[String: Any]]
+        case "thread":
+          guard filled($0, ["thread_id"]), let turns = $0["turns"] as? [[String: Any]] else {
+            return false
+          }
+          return turns.allSatisfy { turn in
+            (turn["mechanics"] == nil || turn["mechanics"] is NSNull || turn["mechanics"] is String)
+              && (turn["mechanics_open"] == nil || turn["mechanics_open"] is NSNull
+                || (turn["mechanics_open"] as? NSNumber).map {
+                  CFGetTypeID($0) == CFBooleanGetTypeID()
+                } == true)
+          }
         case "edit_receipt": return filled($0, ["tx_id"]) && $0["summary"] is String
         default: return false
         }
@@ -900,7 +954,20 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var customTargetHint: String?
   var emitEvent: ([String: Any]) -> Void = emit
   // Initial selectors discover the host; subsequent snapshots track the current target ID.
-  var windowSnapshot: () -> [[String: Any]] = { windows(matchingArguments: false) }
+  var windowSnapshot: () -> [[String: Any]] = {
+    windows(matchingArguments: false, includingOffscreen: true)
+  }
+  var hostApplication: (Int) -> HostApplicationState = { pid in
+    guard let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated else {
+      return .terminated
+    }
+    return app.isHidden ? .hidden : .running
+  }
+  var adherence = HostAdherence.parked
+  var mechanicsExpanded: [String: Bool] = [:]
+  var workspaceObservers: [NSObjectProtocol] = []
+  var keyObserver: NSObjectProtocol?
+  var raisingHost = false
   var inspectTarget: ([String: Any]) -> [String: Any] = hierarchy
   var elements: [[String: Any]] = []
   var state = BladeState()
@@ -970,7 +1037,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     panel.backgroundColor = .clear
     panel.level = .floating
     panel.hidesOnDeactivate = false
-    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    panel.collectionBehavior = [.fullScreenAuxiliary]
     panel.isReleasedWhenClosed = false
   }
   func row(_ views: [NSView], spacing: CGFloat = 6) -> NSStackView {
@@ -1295,7 +1362,38 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
       let turn = (item["turns"] as? [[String: Any]])?.first ?? [:]
       let id = item["thread_id"] as? String ?? ""
       add([text(turn["question"] as? String ?? "")], tint: .white)
-      var answer: [NSView] = [text(turn["answer"] as? String ?? "")]
+      let prose = text(turn["answer"] as? String ?? "")
+      prose.isSelectable = true
+      var answer: [NSView] = [prose]
+      let mechanics = (turn["mechanics"] as? String ?? "").trimmingCharacters(
+        in: .whitespacesAndNewlines)
+      if !mechanics.isEmpty {
+        let key = "\(id):\(item["turn_index"] as? Int ?? index)"
+        let expanded = mechanicsExpanded[key] ?? (turn["mechanics_open"] as? Bool ?? false)
+        let toggle = ActionButton(
+          expanded ? "▾ How it works" : "▸ How it works", color: selectionCyan
+        ) { [weak self] in
+          self?.mechanicsExpanded[key] = !expanded
+          self?.render()
+        }.labeled("How it works")
+        toggle.isBordered = false
+        answer.append(toggle)
+        if expanded {
+          let detail = text(mechanics, size: 11, color: iceSlate)
+          detail.isSelectable = true
+          let inset = NSStackView(views: [detail])
+          inset.orientation = .vertical
+          inset.alignment = .leading
+          inset.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+          inset.wantsLayer = true
+          inset.layer?.backgroundColor = deepNavy.withAlphaComponent(0.72).cgColor
+          inset.layer?.cornerRadius = 6
+          inset.layer?.borderWidth = 1
+          inset.layer?.borderColor = iceHairline.withAlphaComponent(0.18).cgColor
+          detail.widthAnchor.constraint(equalTo: inset.widthAnchor, constant: -16).isActive = true
+          answer.append(inset)
+        }
+      }
       // Wrap pills into rows; long citations truncate visually but retain their exact locator.
       let available = Blade.width - 2 * Blade.inset - 20
       var pills: [NSView] = []
@@ -1493,6 +1591,10 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     returnFocus()
   }
   func updatePointing() {
+    guard adherence == .visible else {
+      clearTransientPointing()
+      return
+    }
     let flags = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
     let mouse = NSEvent.mouseLocation
     let optionPoints = flags.subtracting(.capsLock) == .option && overlay.frame.contains(mouse)
@@ -1509,6 +1611,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     }
   }
   var isTyping: Bool { blade.isKeyWindow && composer.currentEditor() != nil }
+  var interactionActive: Bool { NSApp.isActive || isTyping || blade.attachedSheet != nil }
   func returnFocus() {
     guard !isTyping else { return }
     blade.makeFirstResponder(nil)
@@ -1520,6 +1623,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     if collapsed { toggleCollapsed() }
     tabs.selectedSegment = 0
     render()
+    raiseHostIfOccluded()
     blade.makeKeyAndOrderFront(nil)
     blade.makeFirstResponder(composer)
   }
@@ -1641,9 +1745,9 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     blade.contentView = buildBlade()
     handle.isHidden = true
     render()
+    observeWorkspace()
     refreshGeometry(force: true)
-    overlay.orderFrontRegardless()
-    blade.orderFrontRegardless()
+    guard !closed else { return }
     if let local = NSEvent.addLocalMonitorForEvents(
       matching: .keyDown, handler: { [weak self] in self?.shortcut($0) == true ? nil : $0 })
     {
@@ -1777,17 +1881,93 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     composer.invalidateIntrinsicContentSize()
   }
   func refreshGeometry(force: Bool) {
-    guard !trackingPaused else { return }
-    guard
-      let current = windowSnapshot().first(where: {
-        ($0["window_id"] as? Int) == (target["window_id"] as? Int)
-      })
-    else {
+    guard !closed, !trackingPaused else { return }
+    let stack = windowSnapshot()
+    let current = stack.first { ($0["window_id"] as? Int) == (target["window_id"] as? Int) }
+    let bounds = jsonRect(current?["bounds"] ?? target["bounds"])
+    let screen = hostScreen(bounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
+    adherence = HostAdherence.resolve(
+      current,
+      application: hostApplication(target["pid"] as? Int ?? 0), stack: stack,
+      blade: bladeFrame(target: bounds, screen: screen, collapsed: collapsed),
+      ownPID: Int(ProcessInfo.processInfo.processIdentifier),
+      interacting: interactionActive)
+    switch adherence {
+    case .closed:
       closeHUD()
-      return
+    case .parked:
+      if let current { target = current }
+      clearTransientPointing()
+      setPanelsVisible(false)
+    case .visible:
+      if let current { target = current }
+      updateGeometry(force: force)
+      setPanelsVisible(true)
     }
-    target = current
-    updateGeometry(force: force)
+  }
+  func clearTransientPointing() {
+    pointingActive = false
+    overlay.ignoresMouseEvents = true
+    viewport.clear()
+  }
+  func setPanelsVisible(_ visible: Bool) {
+    if visible {
+      if !overlay.isVisible { overlay.orderFrontRegardless() }
+      if !blade.isVisible { blade.orderFrontRegardless() }
+    } else {
+      if blade.isVisible { blade.orderOut(nil) }
+      if overlay.isVisible { overlay.orderOut(nil) }
+    }
+  }
+  func activateHost() {
+    if let pid = target["pid"] as? Int {
+      NSRunningApplication(processIdentifier: pid_t(pid))?.activate(options: [])
+    }
+  }
+  func raiseHostIfOccluded() {
+    guard !closed, !trackingPaused, !raisingHost else { return }
+    let stack = windowSnapshot()
+    guard
+      let current = stack.first(where: {
+        ($0["window_id"] as? Int) == (target["window_id"] as? Int)
+      }),
+      HostAdherence.occluded(
+        current, in: stack, blade: cocoa(blade.frame),
+        ownPID: Int(ProcessInfo.processInfo.processIdentifier))
+    else { return }
+    raisingHost = true
+    let typing = isTyping
+    activateHost()
+    if typing {
+      blade.makeKeyAndOrderFront(nil)
+      blade.makeFirstResponder(composer)
+    }
+    raisingHost = false
+  }
+  func observeWorkspace() {
+    let center = NSWorkspace.shared.notificationCenter
+    for name in [
+      NSWorkspace.didActivateApplicationNotification,
+      NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
+      NSWorkspace.activeSpaceDidChangeNotification,
+    ] {
+      workspaceObservers.append(
+        center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+          self?.refreshGeometry(force: false)
+        })
+    }
+    keyObserver = NotificationCenter.default.addObserver(
+      forName: NSWindow.didBecomeKeyNotification,
+      object: blade, queue: .main
+    ) { [weak self] _ in self?.raiseHostIfOccluded() }
+  }
+  func removeObservers() {
+    for observer in workspaceObservers {
+      NSWorkspace.shared.notificationCenter.removeObserver(observer)
+    }
+    workspaceObservers.removeAll()
+    if let keyObserver { NotificationCenter.default.removeObserver(keyObserver) }
+    keyObserver = nil
   }
   func updateGeometry(force: Bool) {
     let bounds = jsonRect(target["bounds"])
@@ -1812,6 +1992,8 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func closeHUD() {
     guard !closed else { return }
     closed = true
+    adherence = .closed
+    removeObservers()
     timer?.invalidate()
     progressTimer?.invalidate()
     inputSource?.cancel()
@@ -2097,8 +2279,18 @@ func selfTest() throws {
   // Replace only operating-system effects. The command, geometry and UI owners execute unchanged.
   class WindowlessHUD: HUD {
     var placements: [CGRect] = []
+    var panelsVisible = false
+    var interacting = false
+    var activations = 0
+    override var interactionActive: Bool { interacting }
+    override func setPanelsVisible(_ visible: Bool) { panelsVisible = visible }
+    override func activateHost() { activations += 1 }
     override func positionPanels() { placements.append(content) }
-    override func closeHUD() { closed = true }
+    override func closeHUD() {
+      closed = true
+      adherence = .closed
+      removeObservers()
+    }
     override func updatePointing() {}
     override func returnFocus() {}
   }
@@ -2106,6 +2298,7 @@ func selfTest() throws {
     "window_id": 7, "pid": 8, "owner_name": "Simulator", "title": "Old window",
     "bounds": rectJSON(window.offsetBy(dx: 10, dy: 10)),
   ])
+  hud.hostApplication = { _ in .running }
   hud.composer.stringValue = "Draft survives reload"
   hud.replyThread = "retained-thread"
   var hostEvents: [[String: Any]] = []
@@ -2141,6 +2334,118 @@ func selfTest() throws {
   hud.windowSnapshot = { [] }
   hud.refreshGeometry(force: false)
   try check(hud.closed, "unpaused missing target still closes")
+
+  // Exercise the production lifecycle with injected OS snapshots, never ordering a window.
+  let lifecycle = WindowlessHUD(documentTarget)
+  lifecycle.hostApplication = { _ in .running }
+  lifecycle.inspectTarget = { ["content_bounds": $0["bounds"]!] }
+  lifecycle.emitEvent = { _ in }
+  lifecycle.panel(lifecycle.blade)
+  lifecycle.panel(lifecycle.overlay)
+  try check(
+    lifecycle.blade.collectionBehavior == [.fullScreenAuxiliary]
+      && lifecycle.overlay.collectionBehavior == [.fullScreenAuxiliary],
+    "panels do not join all Spaces")
+  var adherenceReceipt: [String: String] = [:]
+  func transition(_ name: String, _ stack: [[String: Any]], _ expected: HostAdherence) throws {
+    lifecycle.windowSnapshot = { stack }
+    lifecycle.refreshGeometry(force: false)
+    try check(lifecycle.adherence == expected, name + " lifecycle state")
+    try check(lifecycle.closed == (expected == .closed), name + " session lifetime")
+    if expected != .closed {
+      try check(lifecycle.panelsVisible == (expected == .visible), name + " panel visibility")
+    }
+    try check(
+      !lifecycle.blade.isVisible && !lifecycle.overlay.isVisible, "test never shows desktop panels")
+    adherenceReceipt[name] = lifecycle.adherence.rawValue
+  }
+  var onscreen = documentTarget
+  onscreen["onscreen"] = true
+  var offscreen = onscreen
+  offscreen["onscreen"] = false
+  try transition("initial", [onscreen], .visible)
+  lifecycle.composer.stringValue = "Preserved draft"
+  lifecycle.replyThread = "thread"
+  lifecycle.pointingActive = true
+  lifecycle.viewport.start = .zero
+  try transition("minimized", [offscreen], .parked)
+  try check(
+    !lifecycle.pointingActive && lifecycle.viewport.start == nil
+      && lifecycle.overlay.ignoresMouseEvents, "parking clears transient pointing")
+  try transition("restored", [onscreen], .visible)
+  try check(
+    lifecycle.composer.stringValue == "Preserved draft" && lifecycle.replyThread == "thread",
+    "parking retains draft and reply")
+  lifecycle.hostApplication = { _ in .hidden }
+  try transition("hidden", [onscreen], .parked)
+  lifecycle.hostApplication = { _ in .running }
+  try transition("unhidden", [onscreen], .visible)
+  try transition("other_space", [offscreen], .parked)
+  try transition("returned_space", [onscreen], .visible)
+  let hostBounds = jsonRect(onscreen["bounds"])
+  let hostMonitor = hostScreen(hostBounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
+  let dock = bladeFrame(target: hostBounds, screen: hostMonitor, collapsed: false)
+  func foreign(_ bounds: CGRect, pid: Int = 123456) -> [String: Any] {
+    ["window_id": 12345, "pid": pid, "onscreen": true, "bounds": rectJSON(bounds)]
+  }
+  let bladeOverlap = foreign(dock)
+  try transition("blade_occluded", [bladeOverlap, onscreen], .parked)
+  let halfHost = foreign(
+    CGRect(
+      x: hostBounds.minX, y: hostBounds.minY,
+      width: hostBounds.width / 2, height: hostBounds.height))
+  try transition("half_host_occluded", [halfHost, onscreen], .parked)
+  let distant = foreign(
+    CGRect(x: hostMonitor.maxX + 100, y: hostMonitor.minY, width: 400, height: 800))
+  try transition("side_by_side", [distant, onscreen], .visible)
+  try transition("foreign_behind", [onscreen, bladeOverlap], .visible)
+  try transition("same_app", [foreign(dock, pid: onscreen["pid"] as! Int), onscreen], .visible)
+  try transition(
+    "own_panel", [foreign(dock, pid: Int(ProcessInfo.processInfo.processIdentifier)), onscreen],
+    .visible)
+  var hiddenForeign = bladeOverlap
+  hiddenForeign["onscreen"] = false
+  try transition("offscreen_foreign", [hiddenForeign, onscreen], .visible)
+  // Fix the geometry independently of this machine's monitors to test the exact area boundary.
+  var areaTarget = onscreen
+  areaTarget["bounds"] = rectJSON(CGRect(x: 100, y: 100, width: 400, height: 600))
+  let areaBlade = CGRect(x: 510, y: 100, width: 320, height: 600)
+  for (name, rect, expected): (String, CGRect, HostAdherence) in [
+    ("partial_overlap", CGRect(x: 100, y: 100, width: 199, height: 600), .visible),
+    ("threshold_overlap", CGRect(x: 100, y: 100, width: 200, height: 600), .parked),
+    ("adjacent_app", CGRect(x: 850, y: 100, width: 400, height: 600), .visible),
+    ("blade_only_overlap", CGRect(x: 700, y: 100, width: 400, height: 600), .parked),
+  ] {
+    let result = HostAdherence.resolve(
+      areaTarget, application: .running,
+      stack: [foreign(rect), areaTarget], blade: areaBlade, ownPID: 1, interacting: false)
+    try check(result == expected, name + " exact occlusion geometry")
+    adherenceReceipt[name] = result.rawValue
+  }
+  lifecycle.interacting = true
+  try transition("interacting", [bladeOverlap, onscreen], .visible)
+  try transition("minimized_while_interacting", [offscreen], .parked)
+  lifecycle.interacting = false
+  lifecycle.windowSnapshot = { [foreign(hostBounds), onscreen] }
+  lifecycle.raiseHostIfOccluded()
+  try check(lifecycle.activations == 1, "focusing Glass raises an occluded host")
+  lifecycle.windowSnapshot = { [distant, onscreen] }
+  lifecycle.raiseHostIfOccluded()
+  try check(lifecycle.activations == 1, "side-by-side app does not activate the host")
+  lifecycle.observeWorkspace()
+  try check(
+    lifecycle.workspaceObservers.count == 4 && lifecycle.keyObserver != nil,
+    "workspace and key transitions are observed")
+  lifecycle.windowSnapshot = { [offscreen] }
+  NSWorkspace.shared.notificationCenter.post(
+    name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+  try check(lifecycle.adherence == .parked, "workspace notification immediately refreshes")
+  try transition("closed", [], .closed)
+  try check(
+    lifecycle.workspaceObservers.isEmpty && lifecycle.keyObserver == nil, "close removes observers")
+  lifecycle.closed = false
+  lifecycle.hostApplication = { _ in .terminated }
+  try transition("terminated", [onscreen], .closed)
   hud.closed = false
   hud.composer.stringValue = ""
   hud.replyThread = nil
@@ -2201,7 +2506,11 @@ func selfTest() throws {
   panel.setFrame(CGRect(x: 0, y: 0, width: Blade.width, height: 600), display: false)
   hud.composer.invalidateIntrinsicContentSize()
   draw()
-  if let path = ProcessInfo.processInfo.environment["AGENT_DO_APP_GLASS_PREVIEW_PNG"] {
+  func savePreview(_ suffix: String = "") throws {
+    guard let base = ProcessInfo.processInfo.environment["AGENT_DO_APP_GLASS_PREVIEW_PNG"] else {
+      return
+    }
+    let path = base + suffix
     guard
       let context = CGContext(
         data: nil, width: Int(surface.bounds.width * 2), height: Int(surface.bounds.height * 2),
@@ -2231,6 +2540,7 @@ func selfTest() throws {
     else { throw NSError(domain: "preview-png", code: 1) }
     try png.write(to: URL(fileURLWithPath: path), options: .atomic)
   }
+  try savePreview()
   let scrim = surface.subviews.first!
   try check(
     scrim.identifier?.rawValue == "glass-scrim" && scrim.frame == surface.bounds
@@ -2430,6 +2740,89 @@ func selfTest() throws {
       button.frame.width <= Blade.width - 2 * Blade.inset - 20,
       "citation pills fit the stream")
   }
+  let savedChat = hud.state.chat
+  let mechanicsText = "The total adds the selected rows, then compares the result with the budget."
+  var mechanicsItem = citationItem
+  mechanicsItem["turn_index"] = 7
+  func mechanicsCommand(_ detail: Any?, _ open: Any?) -> [String: Any] {
+    var turn: [String: Any] = [
+      "question": "Why?", "answer": "The total is within budget.", "citations": ["[Budget!A1]"],
+    ]
+    turn["mechanics"] = detail
+    turn["mechanics_open"] = open
+    var item = mechanicsItem
+    item["turns"] = [turn]
+    var command = wire
+    command["chat_items"] = [item]
+    return command
+  }
+  for (detail, open): (Any?, Any?) in [
+    (nil, nil), (NSNull(), NSNull()), (mechanicsText, false), (mechanicsText, true),
+  ] {
+    try check(
+      BladeState(try decode(commandJSON(mechanicsCommand(detail, open)))) != nil,
+      "legacy, null and typed mechanics fields are accepted")
+  }
+  for (detail, open): (Any?, Any?) in [(12, false), (mechanicsText, "true"), (mechanicsText, 1)] {
+    try check(
+      (try? decode(commandJSON(mechanicsCommand(detail, open)))) == nil,
+      "malformed mechanics fields are rejected")
+  }
+  func drawers() -> [ActionButton] {
+    all(ActionButton.self, in: hud.stream).filter { $0.toolTip == "How it works" }
+  }
+  func mechanicsFields() -> [NSTextField] {
+    all(NSTextField.self, in: hud.stream).filter { $0.stringValue == mechanicsText }
+  }
+  var mechanicsReceipt: [String: Any] = [:]
+  hud.apply(try decode(commandJSON(mechanicsCommand(mechanicsText, false))))
+  draw()
+  try check(
+    drawers().map(\.title) == ["▸ How it works"] && mechanicsFields().isEmpty,
+    "mechanics starts collapsed")
+  mechanicsReceipt["collapsed_title"] = drawers().first!.title
+  try savePreview(".mechanics-collapsed.png")
+  drawers().first!.performClick(nil)
+  draw()
+  try check(
+    drawers().map(\.title) == ["▾ How it works"] && mechanicsFields().count == 1,
+    "toggle expands the mechanics drawer")
+  let detail = mechanicsFields().first!
+  let prose = all(NSTextField.self, in: hud.stream).first {
+    $0.stringValue == "The total is within budget."
+  }!
+  try check(detail.isSelectable && prose.isSelectable, "answer and mechanics support copying")
+  try check(
+    detail.frame.width > 100 && detail.frame.height > 0
+      && detail.superview!.frame.width <= hud.stream.frame.width - 20,
+    "mechanics inset fits the answer card")
+  mechanicsReceipt["expanded_title"] = drawers().first!.title
+  mechanicsReceipt["answer_selectable"] = prose.isSelectable
+  mechanicsReceipt["mechanics_selectable"] = detail.isSelectable
+  mechanicsReceipt["detail_frame"] = rectJSON(detail.frame)
+  try savePreview(".mechanics-expanded.png")
+  hud.apply(try decode(commandJSON(mechanicsCommand(mechanicsText, false))))
+  draw()
+  try check(mechanicsFields().count == 1, "local expansion survives blade state refresh")
+  mechanicsReceipt["retained_after_update"] = mechanicsFields().count == 1
+  drawers().first!.performClick(nil)
+  hud.apply(try decode(commandJSON(mechanicsCommand(mechanicsText, true))))
+  draw()
+  try check(mechanicsFields().isEmpty, "local collapse overrides subsequent wire default")
+  mechanicsReceipt["collapse_overrides_default"] = mechanicsFields().isEmpty
+  mechanicsItem["turn_index"] = 8
+  hud.apply(try decode(commandJSON(mechanicsCommand(mechanicsText, true))))
+  draw()
+  try check(mechanicsFields().count == 1, "new turn honors expanded default independently")
+  mechanicsReceipt["default_expanded"] = mechanicsFields().count == 1
+  for empty: Any? in [nil, "", " \n\t", NSNull()] {
+    hud.apply(try decode(commandJSON(mechanicsCommand(empty, true))))
+    draw()
+    try check(drawers().isEmpty && mechanicsFields().isEmpty, "empty mechanics has no drawer")
+  }
+  mechanicsReceipt["empty_drawer_count"] = drawers().count
+  hud.state.chat = savedChat
+  draw()
   try measure(
     "panel_primary",
     all(NSTextField.self, in: hud.stream).first {
@@ -2636,6 +3029,7 @@ func selfTest() throws {
   emit([
     "ok": true, "over_white_contrast": contrast, "host_protocol_events": hostEvents,
     "composer_layout": composerLayout,
+    "adherence": adherenceReceipt, "mechanics": mechanicsReceipt,
     "host_protocol": ["tracking", "retarget", "host_selection", "hints", "citations", "export"],
   ])
 }

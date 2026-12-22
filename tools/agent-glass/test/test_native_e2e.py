@@ -737,6 +737,26 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertEqual((done.returncode, done.stderr), (0, ""))
         receipt = json.loads(done.stdout)
         self.assertTrue(receipt["ok"])
+        self.assertEqual(receipt["adherence"], {
+            "initial": "visible", "minimized": "parked", "restored": "visible",
+            "hidden": "parked", "unhidden": "visible", "other_space": "parked",
+            "returned_space": "visible", "blade_occluded": "parked",
+            "half_host_occluded": "parked", "side_by_side": "visible",
+            "foreign_behind": "visible", "same_app": "visible", "own_panel": "visible",
+            "offscreen_foreign": "visible", "interacting": "visible",
+            "minimized_while_interacting": "parked", "closed": "closed", "terminated": "closed",
+            "partial_overlap": "visible", "threshold_overlap": "parked",
+            "adjacent_app": "visible", "blade_only_overlap": "parked",
+        })
+        mechanics = receipt["mechanics"]
+        self.assertEqual(mechanics["collapsed_title"], "▸ How it works")
+        self.assertEqual(mechanics["expanded_title"], "▾ How it works")
+        for invariant in ("answer_selectable", "mechanics_selectable", "retained_after_update",
+                          "collapse_overrides_default", "default_expanded"):
+            self.assertTrue(mechanics[invariant], invariant)
+        self.assertEqual(mechanics["empty_drawer_count"], 0)
+        self.assertGreater(mechanics["detail_frame"]["width"], 100)
+        self.assertGreater(mechanics["detail_frame"]["height"], 0)
         self.assertEqual(
             receipt["host_protocol"],
             ["tracking", "retarget", "host_selection", "hints", "citations", "export"],
@@ -792,6 +812,15 @@ class NativeIntegrationTests(unittest.TestCase):
         self.assertEqual((snapshot.width, snapshot.height), (640, 1200))
         self.assertEqual(snapshot.opaque_pixels, 640 * 1200)
         self.assertGreater(len(set(snapshot.rgba_bytes)), 32)
+        collapsed, expanded = [
+            decode_png(Path(str(preview) + suffix).read_bytes())
+            for suffix in (".mechanics-collapsed.png", ".mechanics-expanded.png")
+        ]
+        for rendered in (collapsed, expanded):
+            self.assertEqual((rendered.width, rendered.height), (640, 1200))
+            self.assertEqual(rendered.opaque_pixels, 640 * 1200)
+        self.assertNotEqual(collapsed.rgba_bytes, expanded.rgba_bytes,
+                            "expanding mechanics changes the production @2x render")
 
     def test_prompts_reuse_the_warm_streams_and_closing_the_hud_ends_them(self):
         self.write("App.tsx", "export const App = () => <h1>Before</h1>;")
