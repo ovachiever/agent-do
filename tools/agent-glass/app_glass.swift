@@ -115,11 +115,9 @@ func cocoa(_ r: CGRect) -> CGRect {
   let top = NSScreen.screens.first?.frame.maxY ?? 0
   return CGRect(x: r.minX, y: top - r.maxY, width: r.width, height: r.height)
 }
-func windows(matchingArguments: Bool = true, includingOffscreen: Bool = false) -> [[String: Any]] {
-  let options: CGWindowListOption =
-    includingOffscreen ? [.excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements]
+func windows(matchingArguments: Bool = true) -> [[String: Any]] {
   let rows =
-    CGWindowListCopyWindowInfo(options, kCGNullWindowID)
+    CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]] ?? []
   let screens = NSScreen.screens.map { cocoa($0.visibleFrame) }
   return rows.compactMap { row in
@@ -140,15 +138,27 @@ func windows(matchingArguments: Bool = true, includingOffscreen: Bool = false) -
     }
     if matchingArguments, let filter = argument("--pid"), Int(filter) != pid { return nil }
     if matchingArguments, let filter = argument("--window-id"), Int(filter) != id { return nil }
-    var window: [String: Any] = [
+    return [
       "window_id": id, "pid": pid, "owner_name": owner, "title": title, "bounds": rectJSON(bounds),
       "screen_bounds": rectJSON(hostScreen(bounds, screens)),
     ]
-    if includingOffscreen {
-      window["onscreen"] = (row[kCGWindowIsOnscreen as String] as? Bool) == true
-    }
-    return window
   }
+}
+
+/// The all-Spaces table establishes existence, never compositing order.
+func allLayerZeroWindowIDs() -> Set<Int> {
+  let rows =
+    CGWindowListCopyWindowInfo([.excludeDesktopElements], kCGNullWindowID)
+    as? [[String: Any]] ?? []
+  return Set(
+    rows.compactMap { row in
+      guard (row[kCGWindowLayer as String] as? Int) == 0,
+        let raw = row[kCGWindowBounds as String] as? [String: Any],
+        let bounds = CGRect(dictionaryRepresentation: raw as CFDictionary), bounds.width >= 120,
+        bounds.height >= 120
+      else { return nil }
+      return row[kCGWindowNumber as String] as? Int
+    })
 }
 
 enum HostApplicationState { case running, hidden, terminated }
@@ -167,8 +177,7 @@ enum HostAdherence: String {
     else { return false }
     let bounds = jsonRect(target["bounds"])
     return stack[..<index].contains { window in
-      guard window["onscreen"] as? Bool ?? true,
-        let pid = window["pid"] as? Int, pid != target["pid"] as? Int, pid != ownPID
+      guard let pid = window["pid"] as? Int, pid != target["pid"] as? Int, pid != ownPID
       else { return false }
       let foreign = jsonRect(window["bounds"])
       let overlap = foreign.intersection(bounds)
@@ -179,12 +188,15 @@ enum HostAdherence: String {
   }
 
   static func resolve(
-    _ target: [String: Any]?, application: HostApplicationState,
-    stack: [[String: Any]], blade: CGRect, ownPID: Int, interacting: Bool
+    onscreenTarget: [String: Any]?, isAliveOffscreen: Bool, application: HostApplicationState,
+    onscreenStack: [[String: Any]], blade: CGRect, ownPID: Int, interacting: Bool,
+    hostIsFrontmost: Bool = false
   ) -> HostAdherence {
-    guard application != .terminated, let target else { return .closed }
-    guard application != .hidden, target["onscreen"] as? Bool ?? true else { return .parked }
-    return !interacting && occluded(target, in: stack, blade: blade, ownPID: ownPID)
+    guard application != .terminated else { return .closed }
+    guard let onscreenTarget else { return isAliveOffscreen ? .parked : .closed }
+    guard application != .hidden else { return .parked }
+    if interacting || hostIsFrontmost { return .visible }
+    return occluded(onscreenTarget, in: onscreenStack, blade: blade, ownPID: ownPID)
       ? .parked : .visible
   }
 }
@@ -955,7 +967,11 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var emitEvent: ([String: Any]) -> Void = emit
   // Initial selectors discover the host; subsequent snapshots track the current target ID.
   var windowSnapshot: () -> [[String: Any]] = {
-    windows(matchingArguments: false, includingOffscreen: true)
+    windows(matchingArguments: false)
+  }
+  var aliveWindowIDs: () -> Set<Int> = { allLayerZeroWindowIDs() }
+  var frontmostPID: () -> Int? = {
+    NSWorkspace.shared.frontmostApplication.map { Int($0.processIdentifier) }
   }
   var hostApplication: (Int) -> HostApplicationState = { pid in
     guard let app = NSRunningApplication(processIdentifier: pid_t(pid)), !app.isTerminated else {
@@ -1746,6 +1762,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     handle.isHidden = true
     render()
     observeWorkspace()
+    activateHost()
     refreshGeometry(force: true)
     guard !closed else { return }
     if let local = NSEvent.addLocalMonitorForEvents(
@@ -1882,16 +1899,18 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   }
   func refreshGeometry(force: Bool) {
     guard !closed, !trackingPaused else { return }
-    let stack = windowSnapshot()
-    let current = stack.first { ($0["window_id"] as? Int) == (target["window_id"] as? Int) }
+    let onscreenStack = windowSnapshot()
+    let current = onscreenStack.first { ($0["window_id"] as? Int) == (target["window_id"] as? Int) }
+    let isAliveOffscreen =
+      current == nil && aliveWindowIDs().contains(target["window_id"] as? Int ?? 0)
     let bounds = jsonRect(current?["bounds"] ?? target["bounds"])
     let screen = hostScreen(bounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
     adherence = HostAdherence.resolve(
-      current,
-      application: hostApplication(target["pid"] as? Int ?? 0), stack: stack,
+      onscreenTarget: current, isAliveOffscreen: isAliveOffscreen,
+      application: hostApplication(target["pid"] as? Int ?? 0), onscreenStack: onscreenStack,
       blade: bladeFrame(target: bounds, screen: screen, collapsed: collapsed),
       ownPID: Int(ProcessInfo.processInfo.processIdentifier),
-      interacting: interactionActive)
+      interacting: interactionActive, hostIsFrontmost: frontmostPID() == (target["pid"] as? Int))
     switch adherence {
     case .closed:
       closeHUD()
@@ -2282,6 +2301,11 @@ func selfTest() throws {
     var panelsVisible = false
     var interacting = false
     var activations = 0
+    override init(_ target: [String: Any]) {
+      super.init(target)
+      aliveWindowIDs = { [] }
+      frontmostPID = { nil }
+    }
     override var interactionActive: Bool { interacting }
     override func setPanelsVisible(_ visible: Bool) { panelsVisible = visible }
     override func activateHost() { activations += 1 }
@@ -2347,9 +2371,23 @@ func selfTest() throws {
       && lifecycle.overlay.collectionBehavior == [.fullScreenAuxiliary],
     "panels do not join all Spaces")
   var adherenceReceipt: [String: String] = [:]
+  var liveIDs: Set<Int> = [documentTarget["window_id"] as! Int, 12345]
+  var livenessQueries = 0
+  lifecycle.aliveWindowIDs = {
+    livenessQueries += 1
+    return liveIDs
+  }
+  lifecycle.frontmostPID = { 123456 }
   func transition(_ name: String, _ stack: [[String: Any]], _ expected: HostAdherence) throws {
     lifecycle.windowSnapshot = { stack }
+    let queriesBefore = livenessQueries
     lifecycle.refreshGeometry(force: false)
+    let targetIsPresent = stack.contains {
+      ($0["window_id"] as? Int) == (lifecycle.target["window_id"] as? Int)
+    }
+    try check(
+      livenessQueries - queriesBefore == (targetIsPresent ? 0 : 1),
+      name + " queries offscreen liveness only when target is absent")
     try check(lifecycle.adherence == expected, name + " lifecycle state")
     try check(lifecycle.closed == (expected == .closed), name + " session lifetime")
     if expected != .closed {
@@ -2359,16 +2397,13 @@ func selfTest() throws {
       !lifecycle.blade.isVisible && !lifecycle.overlay.isVisible, "test never shows desktop panels")
     adherenceReceipt[name] = lifecycle.adherence.rawValue
   }
-  var onscreen = documentTarget
-  onscreen["onscreen"] = true
-  var offscreen = onscreen
-  offscreen["onscreen"] = false
+  let onscreen = documentTarget
   try transition("initial", [onscreen], .visible)
   lifecycle.composer.stringValue = "Preserved draft"
   lifecycle.replyThread = "thread"
   lifecycle.pointingActive = true
   lifecycle.viewport.start = .zero
-  try transition("minimized", [offscreen], .parked)
+  try transition("minimized", [], .parked)
   try check(
     !lifecycle.pointingActive && lifecycle.viewport.start == nil
       && lifecycle.overlay.ignoresMouseEvents, "parking clears transient pointing")
@@ -2380,16 +2415,28 @@ func selfTest() throws {
   try transition("hidden", [onscreen], .parked)
   lifecycle.hostApplication = { _ in .running }
   try transition("unhidden", [onscreen], .visible)
-  try transition("other_space", [offscreen], .parked)
+  try transition("other_space", [], .parked)
   try transition("returned_space", [onscreen], .visible)
   let hostBounds = jsonRect(onscreen["bounds"])
   let hostMonitor = hostScreen(hostBounds, NSScreen.screens.map { cocoa($0.visibleFrame) })
   let dock = bladeFrame(target: hostBounds, screen: hostMonitor, collapsed: false)
   func foreign(_ bounds: CGRect, pid: Int = 123456) -> [String: Any] {
-    ["window_id": 12345, "pid": pid, "onscreen": true, "bounds": rectJSON(bounds)]
+    ["window_id": 12345, "pid": pid, "bounds": rectJSON(bounds)]
   }
   let bladeOverlap = foreign(dock)
+  try check(
+    (bladeOverlap["window_id"] as! Int) > (onscreen["window_id"] as! Int)
+      && liveIDs.contains(bladeOverlap["window_id"] as! Int),
+    "newer foreign window is alive independently of compositing order")
   try transition("blade_occluded", [bladeOverlap, onscreen], .parked)
+  lifecycle.frontmostPID = { onscreen["pid"] as? Int }
+  try transition("host_frontmost", [bladeOverlap, onscreen], .visible)
+  try transition("minimized_host_frontmost", [], .parked)
+  lifecycle.hostApplication = { _ in .hidden }
+  try transition("hidden_host_frontmost", [onscreen], .parked)
+  lifecycle.hostApplication = { _ in .running }
+  lifecycle.frontmostPID = { 123456 }
+  try transition("foreign_frontmost", [bladeOverlap, onscreen], .parked)
   let halfHost = foreign(
     CGRect(
       x: hostBounds.minX, y: hostBounds.minY,
@@ -2403,9 +2450,7 @@ func selfTest() throws {
   try transition(
     "own_panel", [foreign(dock, pid: Int(ProcessInfo.processInfo.processIdentifier)), onscreen],
     .visible)
-  var hiddenForeign = bladeOverlap
-  hiddenForeign["onscreen"] = false
-  try transition("offscreen_foreign", [hiddenForeign, onscreen], .visible)
+  try transition("offscreen_foreign", [onscreen], .visible)
   // Fix the geometry independently of this machine's monitors to test the exact area boundary.
   var areaTarget = onscreen
   areaTarget["bounds"] = rectJSON(CGRect(x: 100, y: 100, width: 400, height: 600))
@@ -2417,14 +2462,14 @@ func selfTest() throws {
     ("blade_only_overlap", CGRect(x: 700, y: 100, width: 400, height: 600), .parked),
   ] {
     let result = HostAdherence.resolve(
-      areaTarget, application: .running,
-      stack: [foreign(rect), areaTarget], blade: areaBlade, ownPID: 1, interacting: false)
+      onscreenTarget: areaTarget, isAliveOffscreen: false, application: .running,
+      onscreenStack: [foreign(rect), areaTarget], blade: areaBlade, ownPID: 1, interacting: false)
     try check(result == expected, name + " exact occlusion geometry")
     adherenceReceipt[name] = result.rawValue
   }
   lifecycle.interacting = true
   try transition("interacting", [bladeOverlap, onscreen], .visible)
-  try transition("minimized_while_interacting", [offscreen], .parked)
+  try transition("minimized_while_interacting", [], .parked)
   lifecycle.interacting = false
   lifecycle.windowSnapshot = { [foreign(hostBounds), onscreen] }
   lifecycle.raiseHostIfOccluded()
@@ -2436,16 +2481,20 @@ func selfTest() throws {
   try check(
     lifecycle.workspaceObservers.count == 4 && lifecycle.keyObserver != nil,
     "workspace and key transitions are observed")
-  lifecycle.windowSnapshot = { [offscreen] }
+  lifecycle.windowSnapshot = { [] }
   NSWorkspace.shared.notificationCenter.post(
     name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
   try check(lifecycle.adherence == .parked, "workspace notification immediately refreshes")
+  liveIDs.remove(onscreen["window_id"] as! Int)
   try transition("closed", [], .closed)
   try check(
     lifecycle.workspaceObservers.isEmpty && lifecycle.keyObserver == nil, "close removes observers")
   lifecycle.closed = false
   lifecycle.hostApplication = { _ in .terminated }
   try transition("terminated", [onscreen], .closed)
+  lifecycle.closed = false
+  liveIDs.insert(onscreen["window_id"] as! Int)
+  try transition("terminated_offscreen", [], .closed)
   hud.closed = false
   hud.composer.stringValue = ""
   hud.replyThread = nil
@@ -2963,6 +3012,7 @@ func selfTest() throws {
           && hud.bossBattle.name.stringValue == scene["completion"], "completion: " + process)
     }
   }
+  hud.bossBattle.reset()
   hud.bossBattle.update(TurnProgress(bossCommand)!)
   for (phase, hero, foe) in [(0, 0, 0), (1, 0, 1), (2, 1, 0), (3, 2, 2)] {
     hud.bossBattle.tick(now: Double(phase) * 0.12 + 0.01, reducedMotion: false)

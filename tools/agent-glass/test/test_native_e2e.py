@@ -741,10 +741,13 @@ class NativeIntegrationTests(unittest.TestCase):
             "initial": "visible", "minimized": "parked", "restored": "visible",
             "hidden": "parked", "unhidden": "visible", "other_space": "parked",
             "returned_space": "visible", "blade_occluded": "parked",
+            "host_frontmost": "visible", "foreign_frontmost": "parked",
+            "minimized_host_frontmost": "parked", "hidden_host_frontmost": "parked",
             "half_host_occluded": "parked", "side_by_side": "visible",
             "foreign_behind": "visible", "same_app": "visible", "own_panel": "visible",
             "offscreen_foreign": "visible", "interacting": "visible",
             "minimized_while_interacting": "parked", "closed": "closed", "terminated": "closed",
+            "terminated_offscreen": "closed",
             "partial_overlap": "visible", "threshold_overlap": "parked",
             "adjacent_app": "visible", "blade_only_overlap": "parked",
         })
