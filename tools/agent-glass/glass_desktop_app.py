@@ -81,36 +81,44 @@ on describeWorkbook(wb)
         set targetEntry to entry_index of win
         set onscreenRank to 0
         set onscreenCount to 0
+        set paneDescriptions to ""
         repeat with idx from 1 to (count of windows)
             set candidateWin to window idx
             if visible of candidateWin is true and collapsed of candidateWin is false then
                 set onscreenCount to onscreenCount + 1
-                if caption of candidateWin is winCaption and entry_index of candidateWin is targetEntry then set onscreenRank to onscreenCount
+                set isTarget to 0
+                if caption of candidateWin is winCaption and entry_index of candidateWin is targetEntry then
+                    set onscreenRank to onscreenCount
+                    set isTarget to 1
+                end if
+                set paneDescriptions to paneDescriptions & linefeed & "pane:" & isTarget & ":" & (left position of candidateWin) & ":" & (top of candidateWin) & ":" & (width of candidateWin) & ":" & (height of candidateWin)
             end if
         end repeat
         set winLeft to left position of win
         set winTop to top of win
         set winWidth to width of win
         set winHeight to height of win
-        return (name of wb) & linefeed & winCaption & linefeed & onscreenRank & linefeed & onscreenCount & linefeed & winLeft & linefeed & winTop & linefeed & winWidth & linefeed & winHeight
+        return (name of wb) & linefeed & winCaption & linefeed & onscreenRank & linefeed & onscreenCount & linefeed & winLeft & linefeed & winTop & linefeed & winWidth & linefeed & winHeight & paneDescriptions
     end tell
 end describeWorkbook
 """
 
-OPEN_SCRIPT = (
+PROBE_WORKBOOK_SCRIPT = (
     _FIND_WORKBOOK
     + _DESCRIBE_WINDOW
     + """
 on run argv
     set filePath to item 1 of argv
     set sheetName to item 2 of argv
+    if application id "com.microsoft.Excel" is not running then return "missing"
     set wb to my findWorkbookOrMissing(filePath)
+    if wb is missing value then return "missing"
     tell application id "com.microsoft.Excel"
+        if (count of windows of wb) < 1 then return "missing"
         activate
-        if wb is missing value then
-            open workbook workbook file name filePath
-            set wb to my findWorkbook(filePath)
-        end if
+        set visible of window 1 of wb to true
+        set collapsed of window 1 of wb to false
+        activate object window 1 of wb
         if sheetName is not "" then activate object worksheet sheetName of wb
     end tell
     return my describeWorkbook(wb)
@@ -230,14 +238,29 @@ end run
 )
 
 
-def _find_excel() -> bool:
-    return any(
-        path.is_dir()
-        for path in (
-            Path("/Applications/Microsoft Excel.app"),
-            Path.home() / "Applications/Microsoft Excel.app",
+def _find_excel() -> Path | None:
+    for path in (
+        Path("/Applications/Microsoft Excel.app"),
+        Path.home() / "Applications/Microsoft Excel.app",
+    ):
+        if path.is_dir():
+            return path
+    return None
+
+
+def _launch_excel(excel_app_path: Path, path: Path) -> None:
+    try:
+        subprocess.run(
+            ["/usr/bin/open", "-a", str(excel_app_path), str(path)],
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=30,
         )
-    )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GlassError(
+            f"Cannot open workbook in Microsoft Excel: {getattr(exc, 'stderr', None) or exc}"
+        ) from exc
 
 
 def _osascript(script: str, argv: list[str]) -> str:
@@ -285,10 +308,20 @@ class ExcelDesktopAdapter:
         ],
     ]
 
-    def __init__(self, *, app_finder=None, osascript_runner=None, window_lister=None):
+    def __init__(
+        self,
+        *,
+        app_finder=None,
+        osascript_runner=None,
+        window_lister=None,
+        app_launcher=None,
+        open_timeout: float = 60.0,
+    ):
         self.app_finder = app_finder or _find_excel
         self.run = osascript_runner or _osascript
         self.windows = window_lister or _windows
+        self.launch_app = app_launcher or _launch_excel
+        self.open_timeout = open_timeout
 
     def is_available(self) -> bool:
         return sys.platform == "darwin" and bool(self.app_finder())
@@ -300,10 +333,20 @@ class ExcelDesktopAdapter:
         titles = {path.name, path.stem, *lines[:2]} - {""}
         rank = onscreen_count = 0
         pane = None
-        if len(lines) == 8:
+        panes = []
+        if len(lines) >= 8:
             try:
                 rank, onscreen_count = map(int, lines[2:4])
-                pane = tuple(map(float, lines[4:]))
+                pane = tuple(map(float, lines[4:8]))
+                for line in lines[8:]:
+                    label, is_target, *geometry = line.split(":")
+                    if (
+                        label != "pane"
+                        or is_target not in {"0", "1"}
+                        or len(geometry) != 4
+                    ):
+                        raise ValueError("Invalid workbook pane")
+                    panes.append((is_target == "1", tuple(map(float, geometry))))
             except ValueError as exc:
                 raise GlassError("Invalid Excel window geometry") from exc
         deadline = time.monotonic() + 5
@@ -318,31 +361,58 @@ class ExcelDesktopAdapter:
             if len(titled) == 1:
                 return self._make_target(titled[0])
             if pane:
-                left, top, width, height = pane
-                geom = []
-                for w in titled or windows:
-                    b = w["bounds"]
-                    if (
-                        abs(b["x"] - left) <= 32
-                        and abs(b["width"] - width) <= 48
-                        and b["y"] <= top + 12
-                        and b["y"] + b["height"] >= top + height - 12
-                    ):
-                        geom.append(w)
+                enclosed = [w for w in titled or windows if self._encloses(w, pane)]
+                tight = [
+                    w for w in enclosed if abs(w["bounds"]["width"] - pane[2]) <= 64
+                ]
+                geom = tight or enclosed
                 if len(geom) == 1:
                     return self._make_target(geom[0])
                 if len(geom) > 1:
-                    if 1 <= rank <= len(windows) and windows[rank - 1] in geom:
-                        return self._make_target(windows[rank - 1])
+                    overlapping = [
+                        is_target
+                        for is_target, other in panes
+                        if any(self._encloses(w, other) for w in geom)
+                    ]
+                    if overlapping.count(True) == 1 and len(overlapping) == len(geom):
+                        same_geom_rank = overlapping.index(True) + 1
+                        return self._make_target(geom[same_geom_rank - 1])
+                    workbook_windows = (
+                        [
+                            w
+                            for w in windows
+                            if any(self._encloses(w, other) for _, other in panes)
+                        ]
+                        if panes
+                        else windows
+                    )
+                    if (
+                        len(workbook_windows) == onscreen_count
+                        and 1 <= rank <= len(workbook_windows)
+                        and workbook_windows[rank - 1] in geom
+                    ):
+                        return self._make_target(workbook_windows[rank - 1])
                     if rank == 1:
                         return self._make_target(geom[0])
-                if len(windows) == onscreen_count and 1 <= rank <= len(windows):
-                    return self._make_target(windows[rank - 1])
-            if len(windows) == 1:
+            if pane is None and len(windows) == 1:
                 return self._make_target(windows[0])
             if time.monotonic() >= deadline:
                 raise GlassError(f"No unambiguous Excel window for {path.name}")
             time.sleep(0.1)
+
+    @staticmethod
+    def _encloses(window, pane) -> bool:
+        left, top, width, height = pane
+        b = window["bounds"]
+        return (
+            b["x"] <= left + 24
+            and abs(b["x"] - left) <= 64
+            and b["y"] <= top + 16
+            and top - b["y"] <= 280
+            and b["width"] >= width - 24
+            and b["x"] + b["width"] >= left + width - 24
+            and b["y"] + b["height"] >= top + height - 24
+        )
 
     @staticmethod
     def _make_target(window) -> NativeTarget:
@@ -365,10 +435,35 @@ class ExcelDesktopAdapter:
         if not self.is_available():
             raise GlassError("Native Excel requires Microsoft Excel.app on macOS")
         path = path.expanduser().resolve()
-        description = self.run(OPEN_SCRIPT, [str(path), sheet or ""])
+        argv = [str(path), sheet or ""]
+        description = self.run(PROBE_WORKBOOK_SCRIPT, argv)
+        if description.strip() == "missing":
+            excel_app_path = self.app_finder()
+            if not isinstance(excel_app_path, (str, Path)):
+                raise GlassError(
+                    "Cannot resolve Microsoft Excel.app for LaunchServices"
+                )
+            self.launch_app(Path(excel_app_path), path)
+            started = time.monotonic()
+            notified = False
+            while description.strip() == "missing":
+                elapsed = time.monotonic() - started
+                if elapsed >= self.open_timeout:
+                    raise GlassError(
+                        f"Timed out waiting for Microsoft Excel to open {path.name}; approve any prompt in Excel and retry"
+                    )
+                if elapsed >= 2.5 and not notified:
+                    print(
+                        f"Waiting for Microsoft Excel to open {path.name} (approve any prompt in Excel if shown)...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    notified = True
+                time.sleep(min(0.25, self.open_timeout - elapsed))
+                description = self.run(PROBE_WORKBOOK_SCRIPT, argv)
         target = self._target(path, description)
         lines = description.strip().splitlines()
-        if target.screen_bounds and len(lines) == 8:
+        if target.screen_bounds and len(lines) >= 8:
             sb, tb = target.screen_bounds, target.bounds
             reach = 332.0
             excess = tb["x"] + tb["width"] + reach - sb["x"] - sb["width"]
@@ -377,7 +472,26 @@ class ExcelDesktopAdapter:
                 description = self.run(
                     FIT_WINDOW_SCRIPT, [str(path), str(round(new_width, 1))]
                 )
-                target = self._target(path, description)
+                deadline = time.monotonic() + 1.5
+                expected_width = tb["width"] - excess
+                while True:
+                    known = next(
+                        (
+                            w
+                            for w in self.windows()
+                            if w["window_id"] == target.window_id
+                        ),
+                        None,
+                    )
+                    if known is not None:
+                        target = self._make_target(known)
+                        if abs(target.bounds["width"] - expected_width) <= 4:
+                            break
+                    if time.monotonic() >= deadline:
+                        if known is None:
+                            target = self._target(path, description)
+                        break
+                    time.sleep(0.1)
         return target
 
     def flush_unsaved_changes(self, target: NativeTarget, path: Path) -> bool:
@@ -439,6 +553,9 @@ def open_native_document(
 ):
     """Run one serial document owner; only progress writes run off its thread."""
     from glass_session import _TurnProgress
+
+    if hud_factory is GlassHudProcess:
+        ensure_canvas_glass_binary()
 
     # Opening is read-only; preserve pre-save bytes without creating history.
     initial_bytes = session.path.read_bytes()

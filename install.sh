@@ -15,6 +15,7 @@
 #   6. Installs Python dependencies
 #   7. Optional: npm install for browse/unbrowse
 #   8. Optional: cargo build for manna
+#   8b. With --yes on macOS: prebuild native Glass companions
 #   9. Runs agent-do --health
 #  10. Registers the hooks in Claude settings.json (or prints the snippet)
 #  11. Registers Codex and Cursor hooks (or prints their snippets)
@@ -1909,6 +1910,28 @@ elif command -v cargo &>/dev/null; then
     fi
 else
     warn "cargo not found and no prebuilt manna-core binary present"
+fi
+
+# 7b. Native Glass companions (compile only; never launch desktop apps)
+if [[ "$AUTO_BUILD_DEPS" == "yes" && "$(uname -s)" == "Darwin" && -n "$PYTHON_BIN" ]] && xcrun --find swiftc &>/dev/null; then
+    step "Native Glass companions"
+    if "$PYTHON_BIN" - "$REPO_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+sys.path[:0] = [str(root / "tools/agent-design"), str(root / "tools/agent-glass")]
+from design_native_bridge import ensure_canvas_glass_binary
+from glass_pdf import ensure_pdf_glass_binary
+
+ensure_canvas_glass_binary()
+ensure_pdf_glass_binary()
+PY
+    then
+        info "agent-glass native companions ready"
+    else
+        warn "agent-glass native companion prebuild failed"
+    fi
 fi
 
 # 8. Health check
