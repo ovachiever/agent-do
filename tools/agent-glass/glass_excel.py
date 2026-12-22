@@ -3,9 +3,9 @@
 
 Untouched package parts are retained byte-for-byte. Unsupported formula syntax
 is reported, never evaluated as Python or replaced with guessed results. The
-mutation gate requires a fully evaluable workbook. Structural edits refuse
-features whose references cannot yet be safely rewritten. Wave-2 owns the
-shared Glass journal, model routing and CLI; this module exposes cell diffs and
+mutation gate rejects new or changed errors, touched errors, and all cycles.
+Structural edits refuse features whose references cannot yet be safely rewritten.
+Wave-2 owns the shared Glass journal, model routing and CLI; this module exposes cell diffs and
 an injected ask_handler(question, context) for that integration.
 """
 
@@ -26,9 +26,12 @@ import tempfile
 import threading
 import time
 import zipfile
+from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
+from collections.abc import Set
 from dataclasses import dataclass, field
-from decimal import Decimal, ROUND_HALF_UP
+from datetime import date, timedelta
+from decimal import Decimal, DecimalException, ROUND_HALF_UP, ROUND_DOWN, ROUND_UP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -45,7 +48,9 @@ MAX_RANGE = 100_000
 ADDRESS = r"\$?[A-Za-z]{1,3}\$?[1-9][0-9]*"
 REF = re.compile(
     rf"(?:(?P<sheet>'(?:[^']|'')+'|[A-Za-z_][\w.]*)!)?"
-    rf"(?P<start>{ADDRESS})(?::(?P<end>{ADDRESS}))?(?![\w.(])"
+    rf"(?:(?P<columns>\$?[A-Za-z]{{1,3}}:\$?[A-Za-z]{{1,3}})|"
+    rf"(?P<rows>\$?[1-9][0-9]*:\$?[1-9][0-9]*)|"
+    rf"(?P<start>{ADDRESS})(?::(?P<end>{ADDRESS}))?)(?![\w.(])"
 )
 TOKEN = re.compile(
     rf'\s*(?:(?P<string>"(?:[^"]|"")*")|'
@@ -106,8 +111,39 @@ def split_reference(value: str, default_sheet: str) -> tuple[str, str]:
     if not match:
         raise ValueError(f"Invalid reference: {value}")
     sheet = unquote_sheet(match["sheet"]) if match["sheet"] else default_sheet
-    region = match["start"] + (":" + match["end"] if match["end"] else "")
+    region = reference_region(match)
     return sheet, region.replace("$", "").upper()
+
+
+def reference_region(match):
+    return (
+        match["columns"]
+        or match["rows"]
+        or (match["start"] + (":" + match["end"] if match["end"] else ""))
+    )
+
+
+def bounds_in_sheet_range(sheet, region):
+    ends = region.replace("$", "").upper().split(":")
+    if len(ends) == 2 and all(e.isalpha() for e in ends):
+        r1, c1 = address(ends[0] + "1")
+        r2, c2 = max(1, sheet.max_row), address(ends[1] + "1")[1]
+    elif len(ends) == 2 and all(e.isdigit() for e in ends):
+        r1, c1 = address("A" + ends[0])
+        r2, c2 = address("A" + ends[1])[0], max(1, sheet.max_column)
+    elif len(ends) <= 2:
+        r1, c1 = address(ends[0])
+        r2, c2 = address(ends[-1])
+    else:
+        raise ValueError("Invalid range")
+    if r2 < r1 or c2 < c1 or (r2 - r1 + 1) * (c2 - c1 + 1) > MAX_RANGE:
+        raise ValueError("Reversed or oversized range")
+    return r1, c1, r2, c2
+
+
+def cells_in_sheet_range(sheet, region):
+    r1, c1, r2, c2 = bounds_in_sheet_range(sheet, region)
+    return [coordinate(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)]
 
 
 class FormulaError(Exception):
@@ -402,6 +438,21 @@ def rewrite_refs(formula: str, transform: Callable) -> str:
 def translate_formula(formula: str, dr: int, dc: int) -> str:
     def translate(match):
         coords = []
+        if match["columns"] or match["rows"]:
+            columns = bool(match["columns"])
+            for end in reference_region(match).split(":"):
+                fixed = end.startswith("$")
+                try:
+                    if columns:
+                        col = address(end + "1")[1] + (0 if fixed else dc)
+                        value = coordinate(1, col)[:-1]
+                    else:
+                        row = int(end.lstrip("$")) + (0 if fixed else dr)
+                        value = coordinate(row, 1)[1:]
+                except ValueError:
+                    return "#REF!"
+                coords.append(("$" if fixed else "") + value)
+            return (match["sheet"] + "!" if match["sheet"] else "") + ":".join(coords)
         for key in ("start", "end"):
             if not match[key]:
                 continue
@@ -509,9 +560,117 @@ class Parser:
 @dataclass
 class Matrix:
     rows: list[list[Any]]
+    _flat: list | None = field(default=None, init=False, repr=False)
+    _index: dict | None = field(default=None, init=False, repr=False)
+    _matches: dict = field(default_factory=dict, init=False, repr=False)
+    _numbers: list | None = field(default=None, init=False, repr=False)
 
     def flat(self):
-        return [value for row in self.rows for value in row]
+        if self._flat is None:
+            self._flat = [value for row in self.rows for value in row]
+        return self._flat
+
+    def matching(self, criterion):
+        op, operand, wildcard = criterion_parts(criterion)
+        key = op, operand, wildcard
+        if key not in self._matches:
+            if op == "=" and not wildcard:
+                if self._index is None:
+                    self._index = {}
+                    for i, value in enumerate(self.flat()):
+                        self._index.setdefault(criteria_value(value), set()).add(i)
+                found = self._index.get(criteria_value(operand), set())
+            else:
+                match = criteria_matcher(op, operand, wildcard)
+                found = {i for i, v in enumerate(self.flat()) if match(v)}
+            self._matches[key] = frozenset(found)
+        return self._matches[key]
+
+    def sorted_numbers(self):
+        if self._numbers is None:
+            self._numbers = sorted(
+                v
+                for v in self.flat()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            )
+        return self._numbers
+
+
+def criteria_value(value):
+    if value is None:
+        return ("text", "")
+    if isinstance(value, bool):
+        return ("bool", value)
+    try:
+        return ("number", float(value))
+    except (ValueError, TypeError):
+        return ("text", str(value).casefold())
+
+
+def criterion_parts(value):
+    if not isinstance(value, str):
+        return "=", value, False
+    match = re.match(r"^(<=|>=|<>|=|<|>)(.*)$", value, re.S)
+    op, operand = match.groups() if match else ("=", value)
+    return op, operand, any(c in operand for c in "*?~")
+
+
+def criteria_matcher(op, operand, wildcard):
+    if wildcard and op in ("=", "<>"):
+        parts, i = [], 0
+        while i < len(operand):
+            char = operand[i]
+            if char == "~" and i + 1 < len(operand) and operand[i + 1] in "*?~":
+                i += 1
+                parts.append(re.escape(operand[i]))
+            else:
+                parts.append(
+                    ".*" if char == "*" else "." if char == "?" else re.escape(char)
+                )
+            i += 1
+        pattern = re.compile("".join(parts), re.I | re.S)
+        return lambda v: (isinstance(v, str) and pattern.fullmatch(v) is not None) == (
+            op == "="
+        )
+    target = criteria_value(operand)
+
+    def match(value):
+        candidate = criteria_value(value)
+        if op == "=":
+            return candidate == target
+        if op == "<>":
+            return candidate != target
+        if candidate[0] != target[0]:
+            return False
+        a, b = candidate[1], target[1]
+        return {"<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[op]
+
+    return match
+
+
+class Dependencies(Set):
+    """A union of immutable, shared ranges, expanded only for inspection."""
+
+    def __init__(self, parts=()):
+        self.parts = tuple(parts)
+
+    @classmethod
+    def _from_iterable(cls, values):
+        return cls((frozenset(values),))
+
+    def __contains__(self, key):
+        return any(key in part for part in self.parts)
+
+    def __iter__(self):
+        seen = set()
+        for part in self.parts:
+            for key in part:
+                if key not in seen:
+                    seen.add(key)
+                    yield key
+
+    def __len__(self):
+        return sum(1 for _ in self)
 
 
 def number(value: Any) -> float:
@@ -528,32 +687,76 @@ def number(value: Any) -> float:
         raise FormulaError("#VALUE!") from None
 
 
+def logical(value):
+    if isinstance(value, str):
+        if value.upper() not in ("TRUE", "FALSE"):
+            raise FormulaError("#VALUE!")
+        return value.upper() == "TRUE"
+    return bool(number(value))
+
+
 class FormulaGraph:
     def __init__(self, model: WorkbookModel):
         self.model = model
-        self.edges: dict[tuple[str, str], set[tuple[str, str]]] = {}
-        self.reverse: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        self.edges: dict[tuple[str, str], Dependencies] = {}
+        self._reverse = None
         self.ast, self.parse_errors, self.cache = {}, {}, {}
+        self.range_cache = {}
+        self._range_edges = {}
+        self._range_users = {}
+        points = {
+            n: [(c, *address(c)) for c in sh.cells] for n, sh in model.sheets.items()
+        }
         for name, sheet in model.sheets.items():
             for coord, cell in sheet.cells.items():
-                key = name, coord
-                self.edges[key] = set()
+                key, parts = (name, coord), []
                 if cell.formula:
                     try:
                         self.ast[key] = Parser(cell.formula).parse()
                         for kind, token in formula_tokens(cell.formula):
-                            if kind == "ref":
-                                target, region = split_reference(token, name)
-                                target = model.resolve_sheet(target)
-                                self.edges[key].update(
-                                    (target, c) for c in cells_in_range(region)
+                            if kind != "ref":
+                                continue
+                            target, region = split_reference(token, name)
+                            target = model.resolve_sheet(target)
+                            if target not in model.sheets:
+                                raise FormulaError("#REF!")
+                            range_key = target, region
+                            if range_key not in self._range_edges:
+                                r1, c1, r2, c2 = bounds_in_sheet_range(
+                                    model.sheets[target], region
                                 )
+                                coords = (
+                                    [
+                                        c
+                                        for c, r, col in points[target]
+                                        if r1 <= r <= r2 and c1 <= col <= c2
+                                    ]
+                                    if (r2 - r1 + 1) * (c2 - c1 + 1) > 512
+                                    else cells_in_sheet_range(
+                                        model.sheets[target], region
+                                    )
+                                )
+                                self._range_edges[range_key] = frozenset(
+                                    (target, c) for c in coords
+                                )
+                            parts.append(self._range_edges[range_key])
+                            self._range_users.setdefault(range_key, set()).add(key)
                     except (FormulaError, ValueError) as error:
                         self.parse_errors[key] = (
                             error.code if isinstance(error, FormulaError) else "#REF!"
                         )
-                for precedent in self.edges[key]:
-                    self.reverse.setdefault(precedent, set()).add(key)
+                self.edges[key] = Dependencies(parts)
+
+    @property
+    def reverse(self):
+        if self._reverse is None:
+            parts = {}
+            for region, users in self._range_users.items():
+                users = frozenset(users)
+                for key in self._range_edges[region]:
+                    parts.setdefault(key, []).append(users)
+            self._reverse = {key: Dependencies(groups) for key, groups in parts.items()}
+        return self._reverse
 
     def evaluate(self, sheet: str, cell: str, active=None) -> Any:
         sheet = self.model.resolve_sheet(sheet)
@@ -595,6 +798,7 @@ class FormulaGraph:
             ValueError,
             TypeError,
             IndexError,
+            DecimalException,
         ) as error:
             failure = FormulaError(
                 "#DIV/0!" if isinstance(error, ZeroDivisionError) else "#VALUE!"
@@ -623,14 +827,28 @@ class FormulaGraph:
             raise FormulaError(node[1])
         if kind == "ref":
             name, region = split_reference(node[1], sheet)
-            coords = cells_in_range(region)
+            name = self.model.resolve_sheet(name)
+            if name not in self.model.sheets:
+                raise FormulaError("#REF!")
             if ":" not in region:
-                return self.evaluate(name, coords[0], active)
-            width = (
-                address(region.split(":")[1])[1] - address(region.split(":")[0])[1] + 1
-            )
-            values = [self.evaluate(name, c, active) for c in coords]
-            return Matrix([values[i : i + width] for i in range(0, len(values), width)])
+                return self.evaluate(name, region, active)
+            cache_key = name, region
+            if cache_key not in self.range_cache:
+                target = self.model.sheets[name]
+                r1, c1, r2, c2 = bounds_in_sheet_range(target, region)
+                rows = []
+                for r in range(r1, r2 + 1):
+                    row = []
+                    for c in range(c1, c2 + 1):
+                        coord = coordinate(r, c)
+                        row.append(
+                            self.evaluate(name, coord, active)
+                            if coord in target.cells
+                            else None
+                        )
+                    rows.append(row)
+                self.range_cache[cache_key] = Matrix(rows)
+            return self.range_cache[cache_key]
         if kind == "unary":
             value = number(self._eval(node[2], sheet, active))
             return value if node[1] == "+" else -value
@@ -677,22 +895,18 @@ class FormulaGraph:
                 "^": lambda: a**b,
             }[op]()
         name, args = node[1:]
+        while name.startswith(("_XLFN.", "_XLWS.")):
+            name = name.split(".", 1)[1]
         if name == "IF":
             if len(args) not in (2, 3):
                 raise FormulaError("#VALUE!")
-            condition = self._eval(args[0], sheet, active)
-            if isinstance(condition, str):
-                if condition.upper() not in ("TRUE", "FALSE"):
-                    raise FormulaError("#VALUE!")
-                condition = condition.upper() == "TRUE"
+            condition = logical(self._eval(args[0], sheet, active))
             return (
                 self._eval(args[1], sheet, active)
                 if condition
-                else self._eval(args[2], sheet, active)
-                if len(args) == 3
-                else False
+                else self._eval(args[2], sheet, active) if len(args) == 3 else False
             )
-        if name == "IFERROR":
+        if name in ("IFERROR", "IFNA"):
             if len(args) != 2:
                 raise FormulaError("#VALUE!")
             try:
@@ -703,14 +917,198 @@ class FormulaGraph:
                 ValueError,
                 TypeError,
                 OverflowError,
-            ):
+            ) as error:
+                if name == "IFNA" and not (
+                    isinstance(error, FormulaError) and error.code == "#N/A"
+                ):
+                    raise
                 return self._eval(args[1], sheet, active)
+        if name == "IFS":
+            if not args or len(args) % 2:
+                raise FormulaError("#VALUE!")
+            for condition, value in zip(args[::2], args[1::2]):
+                if logical(self._eval(condition, sheet, active)):
+                    return self._eval(value, sheet, active)
+            raise FormulaError("#N/A")
+        if name in ("ISERROR", "ISNA", "ISBLANK", "ISNUMBER", "ISTEXT"):
+            if len(args) != 1:
+                raise FormulaError("#VALUE!")
+            try:
+                value = self._eval(args[0], sheet, active)
+            except (FormulaError, ZeroDivisionError) as error:
+                return name == "ISERROR" or (
+                    name == "ISNA"
+                    and isinstance(error, FormulaError)
+                    and error.code == "#N/A"
+                )
+            return {
+                "ISERROR": False,
+                "ISNA": False,
+                "ISBLANK": value is None,
+                "ISNUMBER": isinstance(value, (int, float))
+                and not isinstance(value, bool),
+                "ISTEXT": isinstance(value, str),
+            }[name]
         values = [self._eval(arg, sheet, active) for arg in args]
+        if name in (
+            "COUNTIF",
+            "COUNTIFS",
+            "SUMIF",
+            "SUMIFS",
+            "AVERAGEIF",
+            "AVERAGEIFS",
+        ):
+            single = name.endswith("IF")
+            counting = name.startswith("COUNT")
+            range_indices = (
+                ([0] if counting else [0, 2])
+                if single
+                else (
+                    range(0, len(values), 2)
+                    if counting
+                    else [0, *range(1, len(values), 2)]
+                )
+            )
+            for i in range_indices:
+                if (
+                    i < len(values)
+                    and args[i][0] == "ref"
+                    and not isinstance(values[i], Matrix)
+                ):
+                    values[i] = Matrix([[values[i]]])
+            if single:
+                if len(values) not in ((2,) if counting else (2, 3)):
+                    raise FormulaError("#VALUE!")
+                pairs = values[:2]
+                amounts = values[2] if len(values) == 3 else values[0]
+            else:
+                pairs = values if counting else values[1:]
+                amounts = None if counting else (values[0] if values else None)
+                if not pairs or len(pairs) % 2:
+                    raise FormulaError("#VALUE!")
+            ranges = pairs[::2]
+            if any(not isinstance(r, Matrix) for r in ranges):
+                raise FormulaError("#VALUE!")
+
+            def shape(m):
+                return len(m.rows), len(m.rows[0])
+
+            if any(shape(r) != shape(ranges[0]) for r in ranges):
+                raise FormulaError("#VALUE!")
+            matches = sorted(
+                (r.matching(c) for r, c in zip(ranges, pairs[1::2])), key=len
+            )
+            found = matches[0]
+            for match in matches[1:]:
+                found = found & match
+            if counting:
+                return len(found)
+            if not isinstance(amounts, Matrix) or shape(amounts) != shape(ranges[0]):
+                raise FormulaError("#VALUE!")
+            data = amounts.flat()
+            nums = [
+                data[i]
+                for i in found
+                if isinstance(data[i], (int, float)) and not isinstance(data[i], bool)
+            ]
+            return sum(nums) / len(nums) if name.startswith("AVERAGE") else sum(nums)
+        if name == "DATE" and len(values) == 3:
+            year, month, day = (int(number(v)) for v in values)
+            if 0 <= year < 1900:
+                year += 1900
+            year, month = year + (month - 1) // 12, (month - 1) % 12 + 1
+            value = date(year, month, 1)
+            epoch = date(1904, 1, 1) if self.model.date1904 else date(1899, 12, 31)
+            serial = (value - epoch).days
+            return (
+                serial
+                + (not self.model.date1904 and value >= date(1900, 3, 1))
+                + day
+                - 1
+            )
+        if name in ("YEAR", "MONTH", "DAY") and len(values) == 1:
+            serial = math.floor(number(values[0]))
+            if not self.model.date1904 and serial == 60:
+                return {"YEAR": 1900, "MONTH": 2, "DAY": 29}[name]
+            epoch = date(1904, 1, 1) if self.model.date1904 else date(1899, 12, 31)
+            value = epoch + timedelta(
+                days=serial - (not self.model.date1904 and serial > 60)
+            )
+            return {"YEAR": value.year, "MONTH": value.month, "DAY": value.day}[name]
+        if name in ("ROUNDDOWN", "ROUNDUP") and len(values) == 2:
+            rounding = ROUND_DOWN if name == "ROUNDDOWN" else ROUND_UP
+            return float(
+                Decimal(str(number(values[0]))).quantize(
+                    Decimal(1).scaleb(-int(number(values[1]))), rounding=rounding
+                )
+            )
+        if name == "INT" and len(values) == 1:
+            return math.floor(number(values[0]))
+        if name == "MOD" and len(values) == 2:
+            return number(values[0]) % number(values[1])
+        if name in ("RANK", "RANK.EQ") and len(values) in (2, 3):
+            value = number(values[0])
+            matrix = (
+                values[1] if isinstance(values[1], Matrix) else Matrix([[values[1]]])
+            )
+            nums = matrix.sorted_numbers()
+            index = bisect_left(nums, value)
+            if index == len(nums) or nums[index] != value:
+                raise FormulaError("#N/A")
+            ascending = len(values) == 3 and number(values[2]) != 0
+            return 1 + (index if ascending else len(nums) - bisect_right(nums, value))
+        if name == "HYPERLINK" and len(values) in (1, 2):
+            return values[-1]
+        if name == "NOT" and len(values) == 1:
+            return not logical(values[0])
+        if name in ("LEN", "TRIM", "LOWER", "UPPER", "LEFT", "RIGHT", "MID"):
+            valid = len(values) in (
+                (1, 2) if name in ("LEFT", "RIGHT") else (3,) if name == "MID" else (1,)
+            )
+            if not valid:
+                raise FormulaError("#VALUE!")
+            value = values[0]
+            text = "" if value is None else str(value)
+            if name == "LEN":
+                return len(text)
+            if name == "TRIM":
+                return " ".join(part for part in text.split(" ") if part)
+            if name == "LOWER":
+                return text.lower()
+            if name == "UPPER":
+                return text.upper()
+            count = int(number(values[-1])) if len(values) > 1 else 1
+            if count < 0:
+                raise FormulaError("#VALUE!")
+            if name == "LEFT":
+                return text[:count]
+            if name == "RIGHT":
+                return text[-count:] if count else ""
+            start = int(number(values[1]))
+            if start < 1:
+                raise FormulaError("#VALUE!")
+            return text[start - 1 : start - 1 + count]
         flat = [
             v
             for item in values
             for v in (item.flat() if isinstance(item, Matrix) else [item])
         ]
+        if name in ("AND", "OR"):
+            booleans = []
+            for arg, value in zip(args, values):
+                if isinstance(value, Matrix):
+                    booleans.extend(
+                        logical(v)
+                        for v in value.flat()
+                        if isinstance(v, (int, float, bool))
+                    )
+                elif arg[0] != "ref" or (
+                    value is not None and not isinstance(value, str)
+                ):
+                    booleans.append(logical(value))
+            if not booleans:
+                raise FormulaError("#VALUE!")
+            return all(booleans) if name == "AND" else any(booleans)
         nums = []
         for index, value in enumerate(
             values
@@ -812,7 +1210,26 @@ class FormulaGraph:
             if found is not None:
                 return found
             raise FormulaError("#N/A")
-        if name in ("SUMPRODUCT", "NPV", "INDEX", "MATCH", "ABS", "ROUND"):
+        if name in (
+            "SUMPRODUCT",
+            "NPV",
+            "INDEX",
+            "MATCH",
+            "ABS",
+            "ROUND",
+            "DATE",
+            "YEAR",
+            "MONTH",
+            "DAY",
+            "ROUNDDOWN",
+            "ROUNDUP",
+            "INT",
+            "MOD",
+            "RANK",
+            "RANK.EQ",
+            "HYPERLINK",
+            "NOT",
+        ):
             raise FormulaError("#VALUE!")
         raise FormulaError("#NAME?")
 
@@ -836,19 +1253,37 @@ class FormulaGraph:
             "value": self.value(sheet, coord),
         }
 
-    def _trace(self, selection: str, table: dict, transitive: bool, sheet: str | None):
+    def trace_keys(self, selection, table, transitive=False, sheet=None):
         name, region = split_reference(selection, sheet or self.model.sheet_names[0])
         name = self.model.resolve_sheet(name)
-        roots = {(name, c) for c in cells_in_range(region)}
-        found, pending = set(), list(roots)
+        roots = {
+            (name, c) for c in cells_in_sheet_range(self.model.sheets[name], region)
+        }
+        found, pending, visited_parts = set(), list(roots), set()
         while pending:
             key = pending.pop()
-            for target in table.get(key, set()):
-                if target not in found and target not in roots:
-                    found.add(target)
-                    if transitive:
-                        pending.append(target)
-        return [self.describe(key) for key in sorted(found)]
+            dependencies = table.get(key, ())
+            parts = (
+                dependencies.parts
+                if isinstance(dependencies, Dependencies)
+                else (dependencies,)
+            )
+            for part in parts:
+                if id(part) in visited_parts:
+                    continue
+                visited_parts.add(id(part))
+                for target in part:
+                    if target not in found and target not in roots:
+                        found.add(target)
+                        if transitive:
+                            pending.append(target)
+        return found
+
+    def _trace(self, selection: str, table: dict, transitive: bool, sheet: str | None):
+        return [
+            self.describe(key)
+            for key in sorted(self.trace_keys(selection, table, transitive, sheet))
+        ]
 
     def precedents(self, selection: str, transitive=False, sheet=None):
         return self._trace(selection, self.edges, transitive, sheet)
@@ -859,11 +1294,21 @@ class FormulaGraph:
     def cycles(self):
         # Iterative DFS keeps graph cycle detection independent of Python's stack.
         colors, cycles = {}, set()
-        for root in self.edges:
+        formula_keys = set(self.ast) | set(self.parse_errors)
+        formula_ranges = {
+            id(part): part & formula_keys for part in self._range_edges.values()
+        }
+        adjacency = {
+            key: set().union(
+                *(formula_ranges[id(part)] for part in self.edges[key].parts)
+            )
+            for key in formula_keys
+        }
+        for root in adjacency:
             if colors.get(root):
                 continue
             path, positions = [root], {root: 0}
-            stack = [(root, iter(sorted(self.edges.get(root, set()))))]
+            stack = [(root, iter(sorted(adjacency.get(root, set()))))]
             colors[root] = 1
             while stack:
                 node, children = stack[-1]
@@ -879,13 +1324,13 @@ class FormulaGraph:
                     colors[child] = 1
                     positions[child] = len(path)
                     path.append(child)
-                    stack.append((child, iter(sorted(self.edges.get(child, set())))))
+                    stack.append((child, iter(sorted(adjacency.get(child, set())))))
         return sorted(cycles)
 
 
-def verify_workbook_integrity(model: WorkbookModel | Path) -> dict:
+def verify_workbook_integrity(model: WorkbookModel | Path, *, graph=None) -> dict:
     model = load_workbook_model(model) if isinstance(model, (Path, str)) else model
-    graph = FormulaGraph(model)
+    graph = graph or FormulaGraph(model)
     errors = {(sheet, cell): "#CYCLE!" for sheet, cell in graph.cycles()}
     for name, sheet in model.sheets.items():
         for coord, cell in sheet.cells.items():
@@ -900,6 +1345,21 @@ def verify_workbook_integrity(model: WorkbookModel | Path) -> dict:
         {"sheet": s, "cell": c, "error": e} for (s, c), e in sorted(errors.items())
     ]
     return {"ok": not diagnostics, "errors": diagnostics}
+
+
+def verify_workbook_delta(model, baseline_errors, mutated=()):
+    """Audit truth stays full; admission permits only untouched, unchanged errors."""
+    integrity = verify_workbook_integrity(model)
+    baseline = {(e["sheet"], e["cell"]): e["error"] for e in baseline_errors}
+    mutated = set(mutated)
+    errors = [
+        e
+        for e in integrity["errors"]
+        if e["error"] == "#CYCLE!"
+        or (e["sheet"], e["cell"]) in mutated
+        or baseline.get((e["sheet"], e["cell"])) != e["error"]
+    ]
+    return {"ok": not errors, "errors": errors, "audit": integrity}
 
 
 def _sheet_name(model, name, *, existing=False):
@@ -1011,6 +1471,14 @@ def _structural_guard(model):
 
 def _transform_rows(region, start, count, delete):
     ends = region.split(":")
+    if all(end.lstrip("$").isalpha() for end in ends):
+        return region
+    whole_rows = all(end.lstrip("$").isdigit() for end in ends)
+    if whole_rows:
+        shifted = _transform_rows(
+            ":".join("A" + end for end in ends), start, count, delete
+        )
+        return shifted.replace("A", "") if shifted != "#REF!" else shifted
     transformed = []
     if len(ends) == 2 and delete:
         first, last = address(ends[0])[0], address(ends[1])[0]
@@ -1028,9 +1496,7 @@ def _transform_rows(region, start, count, delete):
         shifted = (
             row - count
             if delete and row >= start + count
-            else row + count
-            if not delete and row >= start
-            else row
+            else row + count if not delete and row >= start else row
         )
         if shifted > 1048576:
             raise ValueError("Row insertion exceeds Excel bounds")
@@ -1192,7 +1658,7 @@ def _structural(model, op):
                 target = unquote_sheet(match["sheet"]) if match["sheet"] else owner
                 if target.casefold() != name.casefold():
                     return match[0]
-                region = match["start"] + (":" + match["end"] if match["end"] else "")
+                region = reference_region(match)
                 if kind == "rename_sheet":
                     return (
                         sheet_prefix(op["new_name"]) + region
@@ -1373,15 +1839,18 @@ def _render(model, before):
     for name, sheet in model.sheets.items():
         for coord, cell in sheet.cells.items():
             if cell.formula:
-                calculated = graph.evaluate(name, coord)
+                try:
+                    calculated = graph.evaluate(name, coord)
+                except FormulaError:
+                    # The delta gate already admitted this unchanged legacy error.
+                    # Preserve its original cached value and XML representation.
+                    continue
                 cell.dirty = cell.dirty or calculated != cell.value
                 cell.value = calculated
                 cell.kind = (
                     "b"
                     if isinstance(cell.value, bool)
-                    else "str"
-                    if isinstance(cell.value, str)
-                    else "n"
+                    else "str" if isinstance(cell.value, str) else "n"
                 )
     if not model.entries:
         stream = io.StringIO(newline="")
@@ -1398,11 +1867,11 @@ def _render(model, before):
                 values.append(
                     cell.raw_text
                     if cell.raw_text is not None
-                    else cell.formula
-                    if cell.formula is not None
-                    else cell.value
-                    if cell.value is not None
-                    else ""
+                    else (
+                        cell.formula
+                        if cell.formula is not None
+                        else cell.value if cell.value is not None else ""
+                    )
                 )
             writer.writerow(values)
         return (b"\xef\xbb\xbf" if model.csv_bom else b"") + stream.getvalue().encode(
@@ -1537,8 +2006,10 @@ def _diff(before, after):
 _WRITE_LOCK = threading.RLock()
 
 
-def _commit_model(before, model):
-    integrity = verify_workbook_integrity(model)
+def _commit_model(before, model, mutated=()):
+    baseline_errors = verify_workbook_integrity(before)["errors"]
+    mutated = set(mutated) | {(d["sheet"], d["cell"]) for d in _diff(before, model)}
+    integrity = verify_workbook_delta(model, baseline_errors, mutated)
     if not integrity["ok"]:
         raise IntegrityError(integrity["errors"])
     content = _render(model, before)
@@ -1557,7 +2028,7 @@ def _commit_model(before, model):
         saved = load_workbook_model(Path(temporary))
         if not model.entries:
             saved.sheets = {model.sheet_names[0]: next(iter(saved.sheets.values()))}
-        check = verify_workbook_integrity(saved)
+        check = verify_workbook_delta(saved, baseline_errors, mutated)
         if not check["ok"]:
             raise IntegrityError(check["errors"])
         if hashlib.sha256(path.read_bytes()).hexdigest() != before.source_digest:
@@ -1607,7 +2078,7 @@ def write_workbook_mutations(path: Path, ops: list[dict[str, Any]]) -> dict[str,
             for op in ops
         )
         snapshot = Path(path).read_bytes() if structural else None
-        result = _commit_model(before, model)
+        result = _commit_model(before, model, mutation_cells(before, ops))
         if snapshot is not None:
             import base64
 
@@ -1615,6 +2086,20 @@ def write_workbook_mutations(path: Path, ops: list[dict[str, Any]]) -> dict[str,
                 snapshot
             ).decode("ascii")
         return result
+
+
+def mutation_cells(model, ops):
+    result = set()
+    for op in ops:
+        if op["op"] in ("set_cell", "set_range"):
+            name = model.resolve_sheet(op["sheet"])
+            coords = (
+                [op["cell"].replace("$", "").upper()]
+                if op["op"] == "set_cell"
+                else cells_in_range(op["range"])
+            )
+            result.update((name, c) for c in coords)
+    return result
 
 
 def inspect_range(model: WorkbookModel, sheet: str, region: str) -> dict:

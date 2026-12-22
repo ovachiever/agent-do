@@ -19,7 +19,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS_CHOICES = ("auto", "claude", "agy", "codex", "api")
@@ -109,6 +109,19 @@ _ALIASES.update(
 _FLAGSHIPS = {"claude": "opus", "agy": "neon", "codex": "astra"}
 
 
+def _format_harness_error(harness: str, raw: Any) -> str:
+    if isinstance(raw, dict):
+        raw = raw.get("message") or raw.get("error") or (json.dumps(raw) if raw else "")
+    if isinstance(raw, dict):
+        raw = raw.get("message") or json.dumps(raw)
+    detail = " ".join(str(raw or "").split())
+    detail = re.sub(r"(?i)\bBearer\s+[^\s\"',}]+", "Bearer [REDACTED]", detail)
+    detail = re.sub(r"\b(?:sk-[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+)", "[REDACTED]", detail)
+    detail = detail[:180]
+    base = f"{harness} reported an error response"
+    return f"{base}: {detail}" if detail else base
+
+
 def normalize_harness(harness: str) -> str:
     value = harness.strip().casefold() if isinstance(harness, str) else ""
     value = {"antigravity": "agy", "auto (oauth)": "auto", "direct api": "api"}.get(
@@ -125,7 +138,7 @@ def normalize_model(model: str) -> str:
     return _ALIASES[model.strip().casefold()]
 
 
-def normalize_effort(effort: str, harness: str) -> str:
+def normalize_effort(effort: str, harness: str, model: str | None = None) -> str:
     value = effort.strip().lower() if isinstance(effort, str) else ""
     value = "medium" if value == "med" else value
     if value not in EFFORT_CHOICES:
@@ -134,6 +147,11 @@ def normalize_effort(effort: str, harness: str) -> str:
         return "max"
     if harness == "codex" and value == "max":
         return "xhigh"
+    if harness == "agy":
+        if value == "max":
+            value = "xhigh"
+        if model == "carbon" and value == "xhigh":
+            value = "high"
     return value
 
 
@@ -243,7 +261,7 @@ def run_harness(
     if harness not in _FLAGSHIPS:
         raise HarnessError("An OAuth CLI harness is required")
     spec = MODELS[key]
-    effort = normalize_effort(effort, harness)
+    effort = normalize_effort(effort, harness, key)
     if harness == "agy" and runner is None and warm_pool is not None:
         return warm_pool.run(
             key,
@@ -399,7 +417,7 @@ def run_harness(
                 ) from None
         envelope = parse_object(result.stdout)
         if envelope.get("is_error") is True or envelope.get("type") == "error":
-            raise HarnessError(f"{harness} reported an error response")
+            raise HarnessError(_format_harness_error(harness, envelope.get("error")))
         # A domain body may itself have a result field; only unwrap CLI envelopes.
         if isinstance(envelope.get("structured_output"), dict):
             return envelope["structured_output"]
@@ -657,7 +675,7 @@ class WarmHarnessPool:
     ):
         model = select_model(model, "agy")
         spec = MODELS[model]
-        effort = normalize_effort(effort, "agy")
+        effort = normalize_effort(effort, "agy", model)
         contexts = tuple(
             dict.fromkeys(Path(p).expanduser().resolve() for p in context_dirs or ())
         )
@@ -786,7 +804,9 @@ class WarmHarnessPool:
                                 raise HarnessUnauthenticated(
                                     "agy is unauthenticated; sign in to that CLI"
                                 )
-                            raise HarnessError("agy reported an error response")
+                            raise HarnessError(
+                                _format_harness_error("agy", res.get("error"))
+                            )
                         parsed = parse_object(res.get("response", ""))
                         if isinstance(schema.get("required"), list) and not set(
                             schema["required"]

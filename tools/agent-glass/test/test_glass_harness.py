@@ -103,7 +103,7 @@ class SelectionTests(unittest.TestCase):
     def test_effort_matrix(self):
         for backend, expected in {
             "claude": ("low", "medium", "high", "max", "max"),
-            "agy": ("low", "medium", "high", "xhigh", "max"),
+            "agy": ("low", "medium", "high", "xhigh", "xhigh"),
             "codex": ("low", "medium", "high", "xhigh", "xhigh"),
             "api": ("low", "medium", "high", "max", "max"),
         }.items():
@@ -252,7 +252,14 @@ class TransportTests(unittest.TestCase):
                         self.assertEqual(
                             argv[argv.index("--model") + 1], spec.cli_model
                         )
-                        self.assertEqual(argv[argv.index("--effort") + 1], "max")
+                        self.assertEqual(
+                            argv[argv.index("--effort") + 1],
+                            (
+                                "max"
+                                if spec.harness == "claude"
+                                else "high" if key == "carbon" else "xhigh"
+                            ),
+                        )
                         self.assertEqual(argv.count("--add-dir"), 2)
                         if spec.harness == "claude":
                             for flag in (
@@ -460,7 +467,7 @@ for line in sys.stdin:
         print("Authentication required", file=sys.stderr, flush=True)
         result = {"status":"ERROR"}
     elif "TEST:failure" in prompt:
-        result = {"status":"ERROR", "error":"private child output"}
+        result = {"status":"ERROR", "error":"Context limit exceeded sk-fixture-only Bearer fixture-token AIzaFixtureOnly"}
     elif "TEST:malformed" in prompt:
         print("private bad json", flush=True)
         continue
@@ -665,7 +672,17 @@ class WarmPoolTests(unittest.TestCase):
                     isinstance(caught.exception, harness.HarnessUnauthenticated),
                     "auth" in tag,
                 )
-                self.assertNotIn("private", str(caught.exception))
+                detail = str(caught.exception)
+                self.assertNotIn("private", detail)
+                if tag == "failure":
+                    self.assertIn("Context limit exceeded", detail)
+                    self.assertIn("[REDACTED]", detail)
+                    for secret in (
+                        "sk-fixture-only",
+                        "fixture-token",
+                        "AIzaFixtureOnly",
+                    ):
+                        self.assertNotIn(secret, detail)
                 self.assert_reaped()
 
     def test_idle_broken_pipe_restarts_once(self):

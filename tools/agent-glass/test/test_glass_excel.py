@@ -2392,5 +2392,236 @@ class ServerTests(FixtureCase):
             self.assertEqual(self.request(server, "/api/apply", {"ops": "bad"})[0], 400)
 
 
+def enterprise_model(path, rows=3500, formula_rows=1682):
+    """Large deterministic enterprise workload, without external spreadsheet tools."""
+    evidence = excel.Sheet(
+        "Evidence",
+        {"A1": excel.Cell(value="Identifier"), "Q1": excel.Cell(value="Due date")},
+    )
+    for row in range(2, rows + 1):
+        evidence.cells[f"A{row}"] = excel.Cell(value=f"ID{row}")
+        evidence.cells[f"Q{row}"] = excel.Cell(value=46569)
+    evidence.bounds()
+    dashboard = excel.Sheet(
+        "Dashboard",
+        {
+            "A1": excel.Cell(value="Delivery overview"),
+            "E15": excel.Cell(value="Due July"),
+        },
+    )
+    for row in range(2, formula_rows + 2):
+        dashboard.cells[f"A{row}"] = excel.Cell(value=f"ID{row}")
+        dashboard.cells[f"E{row}"] = excel.Cell(
+            formula=f"COUNTIFS(Evidence!$A:$A,$A{row},Evidence!$Q:$Q,DATE(2027,7,1))"
+        )
+    dashboard.cells["F16"] = excel.Cell(formula="RANK(E16,E16:E26)+COUNTIF(E16:E26,1)")
+    dashboard.cells["G16"] = excel.Cell(formula="ROUNDDOWN(12.345,2)")
+    dashboard.cells["H16"] = excel.Cell(
+        formula='HYPERLINK("https://example.test","Evidence")'
+    )
+    dashboard.cells["I16"] = excel.Cell(formula='COUNTIF(Evidence!A:A,"*"&A16&" (*")')
+    dashboard.bounds()
+    return excel.WorkbookModel(
+        Path(path), {"Evidence": evidence, "Dashboard": dashboard}
+    )
+
+
+def legacy_error_fixture(path, formula="UNKNOWN_ADDIN(1)"):
+    fixture(path)
+    with zipfile.ZipFile(path) as archive:
+        entries = {n: archive.read(n) for n in archive.namelist()}
+    entries["xl/worksheets/sheet3.xml"] = entries["xl/worksheets/sheet3.xml"].replace(
+        b"Assumptions!B8+C7", formula.encode()
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+    return path
+
+
+class EnterpriseFormulaTests(FixtureCase):
+    def test_enterprise_range_graph_and_audit_performance(self):
+        import time
+
+        model = enterprise_model(self.path, rows=3319)
+        started = time.perf_counter()
+        graph = excel.FormulaGraph(model)
+        for row in range(2, 1684):
+            self.assertEqual(graph.value("Dashboard", f"E{row}"), 1)
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.5, f"graph plus range evaluation: {elapsed:.3f}s")
+        self.assertEqual(len(graph.range_cache), 2)
+        dependencies = graph.edges[("Dashboard", "E2")]
+        self.assertEqual(
+            dependencies | {("Dashboard", "Z1")},
+            set(dependencies) | {("Dashboard", "Z1")},
+        )
+        self.assertIs(
+            graph.edges[("Dashboard", "E2")].parts[0],
+            graph.edges[("Dashboard", "E3")].parts[0],
+        )
+        started = time.perf_counter()
+        self.assertEqual(
+            excel.verify_workbook_integrity(model), {"ok": True, "errors": []}
+        )
+        audit = time.perf_counter() - started
+        self.assertLess(audit, 1.0, f"full audit: {audit:.3f}s")
+        print(
+            f"Enterprise 1682-formula receipt: graph+evaluate={elapsed:.4f}s, full audit={audit:.4f}s"
+        )
+
+    def test_enterprise_function_values(self):
+        cases = {
+            "DATE(2027,7,1)": 46569,
+            "DATE(2026,19,1)": 46569,
+            "DATE(1900,1,1)": 1,
+            "DATE(1900,2,28)": 59,
+            "DATE(1900,2,29)": 60,
+            "DATE(1900,3,0)": 60,
+            "DATE(1900,3,1)": 61,
+            "YEAR(46569)": 2027,
+            "MONTH(46569)": 7,
+            "DAY(46569)": 1,
+            "DAY(60)": 29,
+            "ROUNDDOWN(-12.345,2)": -12.34,
+            "ROUNDUP(-12.341,2)": -12.35,
+            "ROUNDDOWN(125,-1)": 120,
+            "INT(-2.1)": -3,
+            "MOD(-3,2)": 1,
+            "MOD(3,0)": "#DIV/0!",
+            'HYPERLINK("https://example.test","Open")': "Open",
+            'HYPERLINK("https://example.test")': "https://example.test",
+            "IFNA(#N/A,7)": 7,
+            "IFNA(1,1/0)": 1,
+            "IFNA(1/0,7)": "#DIV/0!",
+            "_xlfn._xlws.IFS(FALSE,1/0,TRUE,3)": 3,
+            "IFS(FALSE,1)": "#N/A",
+            "AND(TRUE,1,NOT(FALSE))": True,
+            "OR(FALSE,0)": False,
+            "ISBLANK(Z9)": True,
+            "ISNUMBER(2)": True,
+            "ISNUMBER(TRUE)": False,
+            'ISTEXT("a")': True,
+            "ISERROR(1/0)": True,
+            "ISNA(#N/A)": True,
+            "ISNA(1/0)": False,
+            'LEN("ABC")': 3,
+            'TRIM(" a  b ")': "a b",
+            'LOWER("AbC")': "abc",
+            'UPPER("AbC")': "ABC",
+            'LEFT("abcd",2)': "ab",
+            'RIGHT("abcd",0)': "",
+            'MID("abcd",2,2)': "bc",
+            'LEFT("abcd",-1)': "#VALUE!",
+            'MID("abcd",0,2)': "#VALUE!",
+            "COUNTIF(B4,100)": 1,
+            "SUMIF(B4,100)": 100,
+            'NOT("TRUE")': False,
+            'IFS("FALSE",1,TRUE,2)': 2,
+            'AND("bad",TRUE)': "#VALUE!",
+            'COUNTIF(B4:B8,">0")': 3,
+            'COUNTIFS(B4:B8,">0",B4:B8,"<1000")': 2,
+            'SUMIF(B4:B8,">99")': 10100,
+            'SUMIFS(B4:B8,B4:B8,">99")': 10100,
+            'AVERAGEIF(B4:B8,">99")': 5050,
+            'AVERAGEIFS(B4:B8,B4:B8,">99")': 5050,
+            'AVERAGEIF(B4:B8,">100000")': "#DIV/0!",
+            "SUMIFS(B4:B8,A1:A2,1)": "#VALUE!",
+            "RANK(100,B4:B8)": 2,
+            "_xlfn.RANK.EQ(100,B4:B8,1)": 2,
+            "RANK(5,B4:B8)": "#N/A",
+            "SUM(4:4)": 100,
+        }
+        for formula, expected in cases.items():
+            with self.subTest(formula=formula):
+                self.assertEqual(self.evaluate(formula), expected)
+        model = self.model()
+        model.date1904 = True
+        model.sheets["Assumptions"].cells["Z1"] = excel.Cell(formula="DATE(1904,1,1)")
+        self.assertEqual(excel.FormulaGraph(model).value("Assumptions", "Z1"), 0)
+
+    def test_criteria_index_wildcards_numeric_and_escaping(self):
+        matrix = excel.Matrix(
+            [
+                ["Alpha (x)"],
+                ["alpha (*)"],
+                ["literal*"],
+                ["literal?"],
+                ["12"],
+                [12],
+                [None],
+                ["BETA"],
+            ]
+        )
+        cases = {
+            "*ALPHA (*": {0, 1},
+            "literal~*": {2},
+            "literal~?": {3},
+            "?ETA": {7},
+            "=12": {4, 5},
+            ">=12": {4, 5},
+            "<>12": {0, 1, 2, 3, 6, 7},
+            "": {6},
+        }
+        for criterion, expected in cases.items():
+            with self.subTest(criterion=criterion):
+                self.assertEqual(matrix.matching(criterion), expected)
+                self.assertIs(matrix.matching(criterion), matrix.matching(criterion))
+
+    def test_whole_reference_translation_structural_and_cycles(self):
+        self.assertEqual(
+            excel.split_reference("'Revenue & Pipeline'!$A:$Q", "Other"),
+            ("Revenue & Pipeline", "A:Q"),
+        )
+        self.assertEqual(
+            excel.translate_formula("SUM(A:C,$A:$Q,1:5,$1:$5)", 2, 1),
+            "SUM(B:D,$A:$Q,3:7,$1:$5)",
+        )
+        self.assertEqual(excel._transform_rows("$A:$Q", 2, 2, False), "$A:$Q")
+        self.assertEqual(excel._transform_rows("$1:$5", 2, 2, False), "$1:$7")
+        self.assertEqual(excel._transform_rows("$1:$5", 2, 2, True), "$1:$3")
+        self.set("F1", formula="=SUM(B:B)")
+        self.write(
+            {"op": "insert_rows", "sheet": "Assumptions", "start": 2, "count": 1}
+        )
+        self.assertEqual(
+            self.model().sheets["Assumptions"].cells["F1"].formula, "=SUM(B:B)"
+        )
+        model = self.model()
+        model.sheets["Assumptions"].cells["B20"] = excel.Cell(formula="SUM(B:B)")
+        model.sheets["Assumptions"].bounds()
+        self.assertIn(
+            {"sheet": "Assumptions", "cell": "B20", "error": "#CYCLE!"},
+            excel.verify_workbook_integrity(model)["errors"],
+        )
+
+    def test_delta_gate_preserves_legacy_errors_and_rejects_new_changed_and_touched(
+        self,
+    ):
+        for legacy in ("UNKNOWN_ADDIN(1)", "#N/A"):
+            with self.subTest(legacy=legacy):
+                legacy_error_fixture(self.path, legacy)
+                audit = excel.verify_workbook_integrity(self.path)
+                self.assertFalse(audit["ok"])
+                self.assertTrue(self.set("B4", value=200)["ok"])
+                self.assertEqual(
+                    excel.verify_workbook_integrity(self.path)["errors"],
+                    audit["errors"],
+                )
+                before = self.path.read_bytes()
+                for sheet, cell, formula in (
+                    ("Assumptions", "B4", "1/0"),
+                    ("Assumptions", "B4", "UNKNOWN_ADDIN(2)"),
+                    ("36-Month P&L", "C8", legacy),
+                    ("36-Month P&L", "C8", "#REF!"),
+                ):
+                    with self.assertRaises(excel.IntegrityError):
+                        self.set(cell, formula="=" + formula, sheet=sheet)
+                    self.assertEqual(self.path.read_bytes(), before)
+        legacy_error_fixture(self.path, "C8")
+        with self.assertRaises(excel.IntegrityError):
+            self.set("B4", value=200)
+
+
 if __name__ == "__main__":
     unittest.main()

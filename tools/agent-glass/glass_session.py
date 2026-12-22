@@ -522,10 +522,12 @@ def apply_cells(path, cells):
     """Compare the staged workbook's source cells before a forward/inverse edit."""
     model = excel.load_workbook_model(path)
     candidate = copy.deepcopy(model)
+    mutated = set()
     for cell in cells:
         sheet = cell["sheet"]
         if not model.entries and sheet not in model.sheets:
             sheet = model.sheet_names[0]
+        mutated.add((sheet, cell["cell"]))
         current = model.sheets[sheet].cells.get(cell["cell"])
         formula = current.formula if current else None
         value = current.value if current else None
@@ -556,7 +558,9 @@ def apply_cells(path, cells):
                     "formula": cell["after_formula"],
                 },
             )
-    excel._commit_model(model, candidate)
+    for sheet in candidate.sheets.values():
+        sheet.bounds()
+    excel._commit_model(model, candidate, mutated)
 
 
 def resolve_pdf_source_edit_paths(edits, context_sources, pdf_dir):
@@ -1031,7 +1035,187 @@ class GlassSession:
 
     @staticmethod
     def _model_context(context):
-        return {k: v for k, v in context.items() if k != "raw_sources"}
+        result = {k: v for k, v in context.items() if k != "raw_sources"}
+        if "workbook" not in result:
+            return result
+        integrity = result.get("integrity", {})
+        errors = integrity.get("errors", [])
+        if len(errors) > 20 or any("cell_count" in s for s in result.get("sheets", [])):
+            result["integrity"] = {
+                **integrity,
+                "errors": errors[:20],
+                "error_count": len(errors),
+            }
+
+        def size():
+            return len(json.dumps(result).encode("utf-8"))
+
+        if size() < 56000:
+            return result
+
+        # Bound even unusually long cell strings; describe omissions explicitly.
+        def clip(value, limit):
+            if isinstance(value, str) and len(value) > limit:
+                return value[:limit] + f"… [{len(value)-limit} characters omitted]"
+            if isinstance(value, list):
+                return [clip(v, limit) for v in value]
+            if isinstance(value, dict):
+                return {k: clip(v, limit) for k, v in value.items()}
+            return value
+
+        result = clip(result, 512)
+        result["context_truncated"] = True
+        # Remove lower-priority samples before selection and local landmarks.
+        lists = [(group, None) for group in result["workbook"].values()]
+        lists += [(s["headers"], None) for s in result.get("sheets", [])]
+        lists += [
+            (result.get(k, []), k)
+            for k in (
+                "transitive_dependents",
+                "dependents",
+                "transitive_precedents",
+                "precedents",
+            )
+        ]
+        for group, key in lists:
+            if group and key and size() >= 56000:
+                result.setdefault(key + "_total_count", len(group))
+            while group and size() >= 56000:
+                group.pop()
+        for key in ("cells", "surrounding_headers"):
+            group = result.get(key, [])
+            if group:
+                result.setdefault(key + "_total_count", len(group))
+            while len(group) > 1 and size() >= 56000:
+                group.pop(len(group) // 2)
+        if size() >= 56000:
+            result = clip(result, 96)
+        if size() >= 56000:
+            raise GlassError(
+                "Workbook tab directory exceeds the 56 KB model context budget"
+            )
+        return result
+
+    @staticmethod
+    def _workbook_context(model, loc, question, graph):
+        context = {
+            "sheet": loc["sheet"],
+            "workbook": {n: [] for n in model.sheets},
+            "sheets": [],
+        }
+        sheet = model.sheets[loc["sheet"]]
+        region = loc.get("range")
+
+        def representative(keys, limit):
+            ordered = sorted(
+                keys,
+                key=lambda k: (
+                    not bool(model.sheets[k[0]].cells.get(k[1], excel.Cell()).formula),
+                    k,
+                ),
+            )
+            seen, preferred, rest = set(), [], []
+            for key in ordered:
+                pair = key[0], excel.address(key[1])[1]
+                if pair in seen:
+                    rest.append(key)
+                else:
+                    seen.add(pair)
+                    preferred.append(key)
+            return [graph.describe(k) for k in (preferred + rest)[:limit]]
+
+        if region:
+            context["range"] = region
+            coords = excel.cells_in_sheet_range(sheet, region)
+            selected = set(coords)
+            context["cells"] = [
+                graph.describe((sheet.name, c))
+                for c in (coords if len(coords) <= 250 else coords[:200] + coords[-50:])
+            ]
+            if len(coords) > 250:
+                context["cells_total_count"] = len(coords)
+            selection = excel.sheet_prefix(sheet.name) + region
+            for key, table, transitive in (
+                ("precedents", graph.edges, False),
+                ("dependents", graph.reverse, False),
+                ("transitive_precedents", graph.edges, True),
+                ("transitive_dependents", graph.reverse, True),
+            ):
+                keys = graph.trace_keys(selection, table, transitive)
+                context[key] = representative(keys, 40)
+                if len(keys) > 40:
+                    context[key + "_total_count"] = len(keys)
+            r1, c1, r2, c2 = excel.bounds_in_sheet_range(sheet, region)
+            populated = [
+                (c, *excel.address(c))
+                for c, v in sheet.cells.items()
+                if v.value not in (None, "") or v.formula
+            ]
+            above = sorted(
+                {r for c, r, col in populated if r < r1 and c1 <= col <= c2},
+                reverse=True,
+            )[:3]
+            landmarks = [
+                (sheet.name, c)
+                for c, r, col in sorted(populated, key=lambda p: (p[1], p[2]))
+                if c not in selected
+                and (
+                    r <= 5
+                    or (r in above and c1 <= col <= c2)
+                    or (c1 > 1 and col <= 4 and r1 <= r <= r2)
+                )
+            ]
+            context["surrounding_headers"] = [graph.describe(k) for k in landmarks[:40]]
+        else:
+            context["scope"] = "whole_workbook"
+            context["surrounding_headers"] = []
+        keywords = set(re.findall(r"\w{3,}", question.casefold()))
+        candidates = {}
+        for name, sh in model.sheets.items():
+            populated = [
+                (c, *excel.address(c))
+                for c, v in sh.cells.items()
+                if v.value not in (None, "") or v.formula
+            ]
+            rows = sorted({r for _, r, _ in populated})[:3]
+            headers = [
+                c
+                for c, r, col in sorted(populated, key=lambda p: (p[1], p[2]))
+                if r in rows
+            ][:20]
+            context["sheets"].append(
+                {
+                    "name": name,
+                    "max_row": sh.max_row,
+                    "max_column": sh.max_column,
+                    "cell_count": len(sh.cells),
+                    "headers": [graph.describe((name, c)) for c in headers],
+                }
+            )
+
+            def priority(point):
+                c, r, col = point
+                cell = sh.cells[c]
+                hit = any(word in str(cell.value).casefold() for word in keywords)
+                return (
+                    0 if r in rows else 1 if hit else 2 if cell.formula else 3,
+                    r,
+                    col,
+                )
+
+            candidates[name] = iter(c for c, _, _ in sorted(populated, key=priority))
+        budget = 240 if loc.get("scope") == "workbook" or not region else 60
+        while budget and candidates:
+            for name in list(candidates):
+                c = next(candidates[name], None)
+                if c is None:
+                    del candidates[name]
+                    continue
+                context["workbook"][name].append(graph.describe((name, c)))
+                budget -= 1
+                if not budget:
+                    break
+        return context
 
     def new_chat(self):
         return self.clear_threads()
@@ -1138,7 +1322,9 @@ class GlassSession:
         client.request({"action": "navigate", "url": self.target.raw_target})
         return client
 
-    def context(self, anchor, question="", *, images=False, editing=False):
+    def context(
+        self, anchor, question="", *, images=False, editing=False, lossless=False
+    ):
         kind, loc = self.target.kind, anchor.locator
         pictures = []
         if kind == "pdf":
@@ -1279,11 +1465,9 @@ class GlassSession:
                             }
                             for line in matched
                         ],
-                        "single_line_character_capacity": int(
-                            rect["width"] * chars / width
-                        )
-                        if width
-                        else None,
+                        "single_line_character_capacity": (
+                            int(rect["width"] * chars / width) if width else None
+                        ),
                     }
             if visual_surgery:
                 context["edit_route"] = "visual_region_surgery"
@@ -1305,31 +1489,35 @@ class GlassSession:
                 pictures.append(Path(visual["image_path"]).read_bytes())
         elif kind == "excel":
             model = self._workbook_model()
-            context = (
-                excel.inspect_range(model, loc["sheet"], loc["range"])
-                if loc.get("range")
-                else {"sheet": loc["sheet"], "scope": "whole_workbook"}
-            )
+            graph = excel.FormulaGraph(model)
+            large = sum(len(s.cells) for s in model.sheets.values()) > 400
+            if large and not lossless:
+                context = self._workbook_context(model, loc, question, graph)
+            else:
+                context = (
+                    excel.inspect_range(model, loc["sheet"], loc["range"])
+                    if loc.get("range")
+                    else {"sheet": loc["sheet"], "scope": "whole_workbook"}
+                )
+                context["workbook"] = {
+                    name: [graph.describe((name, c)) for c in sheet.cells]
+                    for name, sheet in model.sheets.items()
+                }
+                context["sheets"] = [
+                    {
+                        "name": n,
+                        "headers": [
+                            graph.describe((n, c))
+                            for c in s.cells
+                            if excel.address(c)[0] == 1
+                        ],
+                    }
+                    for n, s in model.sheets.items()
+                ]
             if loc.get("visual_context"):
                 context["visual_context"] = loc["visual_context"]
-            graph = excel.FormulaGraph(model)
-            context["workbook"] = {
-                name: [graph.describe((name, c)) for c in sheet.cells]
-                for name, sheet in model.sheets.items()
-            }
-            context["sheets"] = [
-                {
-                    "name": n,
-                    "headers": [
-                        graph.describe((n, coord))
-                        for coord in s.cells
-                        if excel.address(coord)[0] == 1
-                    ],
-                }
-                for n, s in model.sheets.items()
-            ]
             context["artifact_sha256"] = model.source_digest
-            context["integrity"] = excel.verify_workbook_integrity(model)
+            context["integrity"] = excel.verify_workbook_integrity(model, graph=graph)
             if images:
                 if loc.get("visual_context") and anchor.provenance.get("image_path"):
                     pictures.append(Path(anchor.provenance["image_path"]).read_bytes())
@@ -1437,7 +1625,7 @@ class GlassSession:
 
     def inspect(self, select=None):
         anchor = self.anchor(select)
-        context, _ = self.context(anchor)
+        context, _ = self.context(anchor, lossless=True)
         return {
             "target": asdict(self.target),
             "anchor": asdict(anchor),
@@ -1787,6 +1975,8 @@ class GlassSession:
             before = self.path.read_bytes()
             candidate.write_bytes(before)
             original_model = excel.load_workbook_model(candidate)
+            baseline_errors = excel.verify_workbook_integrity(original_model)["errors"]
+            mutated = excel.mutation_cells(original_model, ops)
             result = excel.write_workbook_mutations(candidate, ops)
             unit = result["patch_unit"]
             unit["cells"] = [
@@ -1833,8 +2023,8 @@ class GlassSession:
                     label,
                     [unit],
                     verifications=result["integrity"],
-                    verifier=lambda paths: excel.verify_workbook_integrity(
-                        next(iter(paths.values()))
+                    verifier=lambda paths: excel.verify_workbook_delta(
+                        next(iter(paths.values())), baseline_errors, mutated
                     ),
                 )
             finally:

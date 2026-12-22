@@ -1743,5 +1743,255 @@ class SpritePackerTests(unittest.TestCase):
                 )
 
 
+class EnterpriseContextTests(unittest.TestCase):
+    def setUp(self):
+        from test_glass_excel import enterprise_model
+
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / "book.csv"
+        self.path.write_text("a,b\n1,2\n")
+        env = patch.dict(
+            os.environ,
+            {
+                "AGENT_DO_GLASS_HOME": str(self.root / "vault"),
+                "AGENT_DO_GLASS_NO_PREWARM": "1",
+            },
+        )
+        env.start()
+        self.addCleanup(env.stop)
+        self.session = sessions.GlassSession(core.classify_target(str(self.path)))
+        self.addCleanup(self.session.close)
+        self.model = enterprise_model(self.path)
+        for i in range(10):
+            sh = sessions.excel.Sheet(
+                f"Tab {i}", {"A1": sessions.excel.Cell(value=f"Title {i}")}
+            )
+            sh.bounds()
+            self.model.sheets[sh.name] = sh
+
+    def test_large_range_and_whole_workbook_are_bounded_with_semantic_landmarks(self):
+        excel = sessions.excel
+        original = excel.FormulaGraph.describe
+        for loc in (
+            {"sheet": "Dashboard", "range": "E16:L26"},
+            {"sheet": "Dashboard", "scope": "workbook"},
+            {"sheet": "Dashboard", "range": "A1:L1000"},
+        ):
+            with self.subTest(loc=loc):
+                calls = []
+
+                def describe(graph, key):
+                    calls.append(key)
+                    return original(graph, key)
+
+                with (
+                    patch.object(
+                        self.session, "_workbook_model", return_value=self.model
+                    ),
+                    patch.object(excel.FormulaGraph, "describe", describe),
+                ):
+                    context, _ = self.session.context(
+                        SimpleNamespace(locator=loc), "explain due dates"
+                    )
+                self.assertLess(len(calls), 700)
+                wire = self.session._model_context(context)
+                size = len(json.dumps(wire).encode())
+                self.assertLess(size, 56000)
+                self.assertEqual(set(wire["workbook"]), set(self.model.sheets))
+                self.assertLessEqual(
+                    sum(map(len, context["workbook"].values())),
+                    60 if loc.get("range") else 240,
+                )
+                self.assertEqual(len(wire["sheets"]), 12)
+                self.assertIn("surrounding_headers", wire)
+                self.assertTrue(wire["integrity"]["ok"])
+                self.assertLessEqual(len(wire.get("cells", [])), 250)
+                for key in (
+                    "precedents",
+                    "dependents",
+                    "transitive_precedents",
+                    "transitive_dependents",
+                ):
+                    self.assertLessEqual(len(wire.get(key, [])), 40)
+                if loc.get("range") == "E16:L26":
+                    self.assertIn(
+                        "Delivery overview",
+                        [c["value"] for c in wire["surrounding_headers"]],
+                    )
+                    self.assertIn(
+                        ("Evidence", "Q"),
+                        {
+                            (
+                                c["sheet"],
+                                "".join(ch for ch in c["cell"] if ch.isalpha()),
+                            )
+                            for c in wire["precedents"]
+                        },
+                    )
+                    self.assertGreater(wire["precedents_total_count"], 40)
+                if loc.get("range") == "A1:L1000":
+                    self.assertEqual(context["cells_total_count"], 12000)
+                    self.assertEqual(context["cells"][199]["cell"], "H17")
+                    self.assertEqual(context["cells"][-1]["cell"], "L1000")
+                print(
+                    f"Enterprise context {loc}: {size} bytes, {len(calls)} described cells"
+                )
+
+    def test_context_caps_error_payload_and_extreme_values_without_mutating_inspection(
+        self,
+    ):
+        error = {"sheet": "Evidence", "cell": "A2", "error": "#NAME?"}
+        context = {
+            "workbook": {"Evidence": [{"cell": "A1", "value": "漢" * 100000}]},
+            "sheets": [{"name": "Evidence", "headers": []}],
+            "integrity": {"ok": False, "errors": [error] * 2400},
+        }
+        shaped = self.session._model_context(context)
+        self.assertLess(len(json.dumps(shaped).encode()), 56000)
+        self.assertEqual(shaped["integrity"]["error_count"], 2400)
+        self.assertEqual(len(shaped["integrity"]["errors"]), 20)
+        self.assertEqual(len(context["workbook"]["Evidence"][0]["value"]), 100000)
+        self.assertTrue(shaped["context_truncated"])
+        with self.assertRaisesRegex(core.GlassError, "directory"):
+            self.session._model_context(
+                {"workbook": {str(i) + "x" * 31: [] for i in range(2000)}}
+            )
+
+    def test_small_context_preserves_all_cells_and_lossless_inspect(self):
+        snapshot = self.session.inspect()["snapshot"]
+        self.assertEqual(len(snapshot["workbook"]["book"]), 4)
+        for key in ("workbook", "cells", "sheets"):
+            if key in snapshot:
+                self.assertEqual(
+                    self.session._model_context(snapshot)[key], snapshot[key]
+                )
+        with (
+            patch.object(self.session, "_workbook_model", return_value=self.model),
+            patch.object(
+                self.session,
+                "anchor",
+                return_value=SimpleNamespace(
+                    locator={"sheet": "Dashboard", "scope": "workbook"}
+                ),
+            ),
+        ):
+            # inspect serializes the real anchor dataclass; exercise the same lossless path here.
+            full, _ = self.session.context(
+                SimpleNamespace(locator={"sheet": "Dashboard", "scope": "workbook"}),
+                lossless=True,
+            )
+        self.assertEqual(
+            sum(map(len, full["workbook"].values())),
+            sum(len(s.cells) for s in self.model.sheets.values()),
+        )
+
+    def test_session_delta_gate_publication_undo_and_new_errors(self):
+        from test_glass_excel import legacy_error_fixture
+
+        path = legacy_error_fixture(self.root / "legacy.xlsx")
+        session = sessions.GlassSession(core.classify_target(str(path)))
+        self.addCleanup(session.close)
+        tx = session.apply_workbook(
+            [{"op": "set_cell", "sheet": "Assumptions", "cell": "B4", "value": 200}],
+            "Change price",
+        )
+        self.assertEqual(
+            sessions.excel.load_workbook_model(path)
+            .sheets["Assumptions"]
+            .cells["B4"]
+            .value,
+            200,
+        )
+        self.assertFalse(sessions.excel.verify_workbook_integrity(path)["ok"])
+        session.undo(tx["tx_id"])
+        self.assertEqual(
+            sessions.excel.load_workbook_model(path)
+            .sheets["Assumptions"]
+            .cells["B4"]
+            .value,
+            100,
+        )
+        before = path.read_bytes()
+        with self.assertRaises(sessions.excel.IntegrityError):
+            session.apply_workbook(
+                [
+                    {
+                        "op": "set_cell",
+                        "sheet": "Assumptions",
+                        "cell": "B4",
+                        "formula": "=1/0",
+                    }
+                ],
+                "Bad price",
+            )
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_harness_unary_error_reason_and_warm_effort_at_transport_boundary(self):
+        for raw, expected in (
+            ({}, "agy reported an error response"),
+            ("", "agy reported an error response"),
+            (
+                {"message": "Context limit exceeded"},
+                "agy reported an error response: Context limit exceeded",
+            ),
+        ):
+            run = Mock(
+                return_value=subprocess.CompletedProcess(
+                    [], 0, json.dumps({"is_error": True, "error": raw}), ""
+                )
+            )
+            with self.assertRaises(harness.HarnessError) as caught:
+                harness.run_harness("agy", "neon", "max", [], {}, runner=run)
+            self.assertEqual(str(caught.exception), expected)
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[argv.index("--effort") + 1], "xhigh")
+        pool = harness.WarmHarnessPool()
+        self.addCleanup(pool.close)
+        for model, expected in (("neon", "xhigh"), ("carbon", "high")):
+            with patch.object(
+                pool,
+                "_worker",
+                side_effect=harness.HarnessError("test transport boundary"),
+            ) as worker:
+                with self.assertRaisesRegex(
+                    harness.HarnessError, "test transport boundary"
+                ):
+                    pool.run(model, "max", [], {})
+            self.assertEqual(worker.call_args.args[2], expected)
+
+    def test_harness_error_details_and_agy_effort_limits(self):
+        for raw in ({}, "", None):
+            self.assertEqual(
+                harness._format_harness_error("agy", raw),
+                "agy reported an error response",
+            )
+        self.assertEqual(
+            harness._format_harness_error(
+                "agy", {"message": "context\n limit\t exceeded"}
+            ),
+            "agy reported an error response: context limit exceeded",
+        )
+        for raw in (
+            "Bearer abc123 sk-example-key AIzaexample-key",
+            {"error": {"message": "Bearer abc123 sk-example-key"}},
+        ):
+            text = harness._format_harness_error("agy", raw)
+            self.assertIn("[REDACTED]", text)
+            self.assertNotIn("abc123", text)
+            self.assertNotIn("sk-example-key", text)
+        self.assertEqual(
+            len(harness._format_harness_error("agy", "a" * 1000).split(": ", 1)[1]), 180
+        )
+        for effort, model, expected in (
+            ("max", "neon", "xhigh"),
+            ("max", "carbon", "high"),
+            ("xhigh", "carbon", "high"),
+            ("high", "carbon", "high"),
+        ):
+            self.assertEqual(harness.normalize_effort(effort, "agy", model), expected)
+
+
 if __name__ == "__main__":
     unittest.main()
