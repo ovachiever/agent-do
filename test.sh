@@ -535,6 +535,7 @@ run_suite "antigravity lifecycle tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_an
 run_suite "obsidian tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_obsidian.py"
 run_suite "browser import tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_browser_import.py"
 run_suite "tool regression tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tool_regressions.py"
+run_suite "release publisher contract tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_publish_release.py"
 if [[ -f "$SCRIPT_DIR/tests/test_tools_first_principles.py" ]]; then
     run_suite "first-principles tool hardening tests" "$PYTHON_BIN" "$SCRIPT_DIR/tests/test_tools_first_principles.py"
 fi

@@ -104,6 +104,9 @@ jobs:
     needs: [build-macos, build-linux-x64, build-linux-arm64]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      REL_TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -130,9 +133,6 @@ jobs:
           fi
       - name: Update ovachiever/homebrew-tap Formula (when HOMEBREW_TAP_TOKEN is configured)
         if: env.TAP_TOKEN != ''
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          REL_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           MAC_TAR="agent-do-${REL_TAG}-macos-universal.tar.gz"
           LINUX_X64_TAR="agent-do-${REL_TAG}-linux-x86_64.tar.gz"
