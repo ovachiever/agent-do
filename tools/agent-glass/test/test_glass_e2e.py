@@ -35,6 +35,7 @@ from glass_core import GlassModelRouter, classify_target  # noqa: E402
 from glass_session import GlassSession, PROCESS_CATALOG, _TurnProgress  # noqa: E402
 
 ANSWER = {
+    "mechanics": "",
     "answer": "Check the stated assumption against the inputs.",
     "citations": [],
     "contradictions": [],
@@ -95,6 +96,7 @@ class GlassCLI(unittest.TestCase):
                                 "value": 200 + number,
                             }
                         ],
+                        "mechanics": "",
                         "answer": "The growth assumption drives the forecast [Assumptions!B4]."
                         if inquiry
                         else "",
@@ -345,7 +347,7 @@ class GlassCLI(unittest.TestCase):
         with subprocess.Popen(
             [sys.executable, str(TOOL / "glass.py"), "open", str(path), *flags],
             cwd=self.root,
-            env=self.env,
+            env={**self.env, "AGENT_DO_GLASS_EXCEL_BACKEND": "web"},
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -838,7 +840,9 @@ class GlassCLI(unittest.TestCase):
         os.chdir(self.root)
         self.addCleanup(os.chdir, original)
 
-        def context(session, anchor, question="", *, images=False, editing=False):
+        def context(
+            session, anchor, question="", *, images=False, editing=False, lossless=False
+        ):
             return {
                 "snapshot": {
                     "elements": [{"role": "heading", "source_file": str(source)}]

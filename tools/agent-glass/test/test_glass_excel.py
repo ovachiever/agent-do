@@ -763,6 +763,7 @@ class ServerTests(FixtureCase):
                         "action": scene["action"],
                         "process": process,
                         "thought": "",
+                        "mechanics": "",
                         "answer": "Price is an input.",
                         "citations": ["Assumptions!B4"],
                         "summary": "Updated price",
@@ -837,7 +838,7 @@ class ServerTests(FixtureCase):
 
         def answer(*args, **kwargs):
             snapshots.append(server.progress())
-            return {"answer": "An input.", "citations": []}
+            return {"mechanics": "", "answer": "An input.", "citations": []}
 
         with excel.ExcelGlassServer(self.path, ask_handler=answer) as server:
             original_update = server._update_progress
@@ -881,6 +882,7 @@ class ServerTests(FixtureCase):
         from glass_core import GlassModelRouter
 
         answer = {
+            "mechanics": "",
             "answer": "Price is an input.",
             "citations": [],
             "thought": "Checking price",
@@ -1086,6 +1088,7 @@ class ServerTests(FixtureCase):
             return {
                 "action": "answer",
                 "thought": "Checked price",
+                "mechanics": "",
                 "answer": "Price is an input.",
                 "citations": [],
                 "summary": "",
@@ -1442,6 +1445,7 @@ class ServerTests(FixtureCase):
         from glass_core import GlassModelRouter
 
         answer = {
+            "mechanics": "",
             "answer": "Price comes from Assumptions!B4.",
             "citations": ["Assumptions!B4"],
             "thought": "Checking price.",
@@ -1453,6 +1457,7 @@ class ServerTests(FixtureCase):
         plan = {
             "action": "edit",
             "thought": "Updating price.",
+            "mechanics": "",
             "answer": "",
             "citations": [],
             "suggested_edit": None,
@@ -1693,6 +1698,7 @@ class ServerTests(FixtureCase):
             lambda: client.request({"action": "close"}) if client.ping() else None
         )
         answer = {
+            "mechanics": "Assumptions!B4 supplies the unit price. <b>Literal evidence</b>",
             "answer": "Price is an input. Compare the forecast.",
             "citations": ["Assumptions!B4"],
             "thought": "Checking price.",
@@ -1923,6 +1929,34 @@ class ServerTests(FixtureCase):
             )
             assert_over_white_contrast("#chat .thread .answer", 7)
             assert_over_white_contrast("#chat .thread .pill", 4.5)
+            self.assertFalse(
+                evaluate("document.querySelector('.glass-mechanics').open")
+            )
+            self.assertEqual(
+                evaluate("document.querySelector('.glass-mechanics b')"), None
+            )
+            act("click", selector=".glass-mechanics summary")
+            evaluate("refresh().then(() => true)")
+            self.assertTrue(evaluate("document.querySelector('.glass-mechanics').open"))
+            assert_over_white_contrast(".glass-mechanics p", 4.5)
+            answer["process"] = "audit"
+            act("fill", selector="#question", value="Audit that price")
+            act("press", selector="#question", key="Enter")
+            wait("document.querySelectorAll('.glass-mechanics').length===2")
+            self.assertEqual(
+                evaluate(
+                    "Array.from(document.querySelectorAll('.glass-mechanics'),d=>d.open)"
+                ),
+                [True, True],
+            )
+            act("click", selector=".glass-mechanics >> nth=1 >> summary")
+            evaluate("refresh().then(() => true)")
+            self.assertEqual(
+                evaluate(
+                    "Array.from(document.querySelectorAll('.glass-mechanics'),d=>d.open)"
+                ),
+                [True, False],
+            )
             answer.update(action="edit", process="model_data", **plan)
             act("fill", selector="#question", value="Set price to 300")
             act("press", selector="#question", key="Enter")
@@ -2087,6 +2121,7 @@ class ServerTests(FixtureCase):
         def ask(question, context, model_choice="neon"):
             observed.append((question, context, model_choice))
             return {
+                "mechanics": "",
                 "answer": "Price is an input.",
                 "citations": [{"sheet": "Assumptions", "cell": "B4"}],
                 "contradictions": [],
@@ -2440,6 +2475,63 @@ def legacy_error_fixture(path, formula="UNKNOWN_ADDIN(1)"):
 
 
 class EnterpriseFormulaTests(FixtureCase):
+    def test_saved_display_cache_is_inspection_only_and_integrity_stays_strict(self):
+        # Excel stores an add-in result that the local evaluator cannot reproduce.
+        path = legacy_error_fixture(self.path)
+        with zipfile.ZipFile(path) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        xml = ET.fromstring(entries["xl/worksheets/sheet3.xml"])
+        cell = next(c for c in xml.iter(excel.q("c")) if c.get("r") == "C8")
+        cell.set("t", "str")
+        cell.find(excel.q("v")).text = "Visible evidence score"
+        entries["xl/worksheets/sheet3.xml"] = ET.tostring(xml)
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, value in entries.items():
+                archive.writestr(name, value)
+        model = self.model()
+        graph = excel.FormulaGraph(model)
+        loaded = model.sheets["36-Month P&L"].cells["C8"]
+        self.assertEqual(loaded.cached_value, "Visible evidence score")
+        self.assertEqual(graph.value("36-Month P&L", "C8"), "#NAME?")
+        described = graph.describe(("36-Month P&L", "C8"))
+        self.assertEqual(described["value"], "Visible evidence score")
+        self.assertEqual(described["evaluator_note"], "#NAME?")
+        self.assertFalse(excel.verify_workbook_integrity(model)["ok"])
+        for cached, expected in (
+            (None, "#NAME?"),
+            ("", "#NAME?"),
+            ("#N/A", "#NAME?"),
+            (0, 0),
+            (False, False),
+            ("# records", "# records"),
+        ):
+            loaded.cached_value = cached
+            self.assertEqual(graph.describe(("36-Month P&L", "C8"))["value"], expected)
+        loaded.formula = "=1/0"
+        loaded.cached_value = 500
+        self.assertEqual(
+            excel.FormulaGraph(model).describe(("36-Month P&L", "C8"))["value"],
+            "#DIV/0!",
+        )
+        before = path.read_bytes()
+        with self.assertRaises(excel.IntegrityError):
+            self.set("B4", formula="=NEW_UNKNOWN_FUNCTION(1)")
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_formula_templates_preserve_absolute_refs_strings_and_offsets(self):
+        self.assertEqual(
+            excel.formula_template(
+                '=INDEX(Data!$B$2:$B$59,MATCH($E17,Data!$A$2:$A$59,0))+A16+SUM(1:16)+N("A17")',
+                "F17",
+                "row",
+            ),
+            '=INDEX(Data!$B$2:$B$59,MATCH($E{row},Data!$A$2:$A$59,0))+A{row-1}+SUM({row-16}:{row-1})+N("A17")',
+        )
+        self.assertEqual(
+            excel.formula_template("=B$2+$A$1+A3+SUM(A:B)", "C3", "column"),
+            "={column-1}$2+$A$1+{column-2}3+SUM({column-2}:{column-1})",
+        )
+
     def test_enterprise_range_graph_and_audit_performance(self):
         import time
 

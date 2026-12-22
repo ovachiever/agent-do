@@ -737,6 +737,7 @@ class RouterTests(TempCase):
         self.addCleanup(self.env.stop)
         self.response = {
             "process": "explain",
+            "mechanics": "",
             "answer": "Reconcile revenue [p. 29]",
             "citations": ["[p. 29]"],
             "contradictions": ["Totals differ"],
@@ -1680,6 +1681,7 @@ class VaultAndCheckpointTests(TempCase):
                     {
                         "action": "answer",
                         "thought": "Checking.",
+                        "mechanics": "",
                         "answer": "Because.",
                         "citations": [],
                         "suggested_edit": None,

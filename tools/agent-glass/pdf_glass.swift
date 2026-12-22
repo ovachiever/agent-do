@@ -859,7 +859,7 @@ struct Citation: Equatable {
 }
 /// Page references in reading order of the PDF, written as [p. 3] or [pp. 3-5].
 func citations(in text: String) -> [Citation] {
-  let pattern = #"\[pp?\.\s*([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?\]"#
+  let pattern = #"\[(?:pp?\.|[Pp]ages?)\s*([1-9]\d*)(?:\s*[-–]\s*([1-9]\d*))?\]"#
   guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
   let source = text as NSString
   var found = [Citation]()
@@ -889,8 +889,11 @@ func displayTime(_ value: String) -> String {
 
 struct ChatTurn {
   let threadID: String
+  let turnIndex: Int
   let question: String
   let answer: String
+  let mechanics: String
+  let mechanicsOpen: Bool
   let suggestedEdit: String?
   let anchor: Selection
   let citations: [Citation]
@@ -975,12 +978,15 @@ struct BladeState {
         chat.append(
           .turn(
             ChatTurn(
-              threadID: id, question: try string(turn, "question"), answer: answer,
+              threadID: id, turnIndex: row["turn_index"] as? Int ?? 0,
+              question: try string(turn, "question"), answer: answer,
+              mechanics: (turn["mechanics"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+              mechanicsOpen: turn["mechanics_open"] as? Bool ?? false,
               suggestedEdit: suggestion?.isEmpty == false ? suggestion : nil,
               anchor: Selection(
                 .reply, page: anchor["page"] as? Int, rect: rect,
                 quote: anchor["quote"] as? String ?? "", threadID: id),
-              citations: citations(in: ([answer] + cited).joined(separator: " ")),
+              citations: citations(in: ([answer] + cited.map { $0.hasPrefix("[") ? $0 : "[\($0)]" }).joined(separator: " ")),
               open: row["status"] as? String == "open")))
       case "edit_receipt":
         chat.append(.receipt(try edit(row, canUndo: row["can_undo"] as? Bool ?? false)))
@@ -1995,6 +2001,7 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   var pageCount = 0
 
   private(set) var shown = BladeState()
+  private var mechanicsToggles: [String: Bool] = [:]
   private(set) var controls = ModelControls()
   private var controlsPicked = false
   private var pending: [[String: Any]] = []
@@ -2472,6 +2479,26 @@ final class CompanionBlade: NSVisualEffectView, NSTextFieldDelegate {
   }
   private func views(for turn: ChatTurn) -> [NSView] {
     var answer: [NSView] = [label(turn.answer, width: Self.content - 20, selectable: true)]
+    if !turn.mechanics.isEmpty {
+      let key = "\(turn.threadID):\(turn.turnIndex)"
+      let expanded = mechanicsToggles[key] ?? turn.mechanicsOpen
+      let toggle = ActionButton(
+        expanded ? "▾ How it works" : "▸ How it works", quiet: true,
+        tip: expanded ? "Hide mechanics" : "Show mechanics"
+      ) { [weak self] in
+        guard let self else { return }
+        self.mechanicsToggles[key] = !expanded
+        self.renderChat(scrollToLatest: false)
+      }
+      toggle.setAccessibilityLabel("How it works")
+      toggle.setAccessibilityValue(expanded ? "Expanded" : "Collapsed")
+      answer.append(toggle)
+      if expanded {
+        answer.append(card([
+          label(turn.mechanics, width: Self.content - 40, selectable: true)
+        ], width: Self.content - 20, fill: Ink.bubble))
+      }
+    }
     let pills = turn.citations.map { citation -> NSView in
       // A citation of the discussed page returns to the discussed region.
       let target =
@@ -3118,6 +3145,7 @@ func fixtureState() -> [String: Any] {
         "t1", 0,
         [
           "question": "Why?", "answer": "Growth [p. 3], [pp. 1-2] and [p. 9].",
+          "mechanics": "Revenue is quantity multiplied by price.", "mechanics_open": false,
           "citations": ["[p. 3]", ["label": "[p. 2]"]], "suggested_edit": NSNull(),
         ], region),
       ["kind": "edit_receipt", "can_undo": true].merging(edit("tx1", [:])) { $1 },
@@ -3126,6 +3154,7 @@ func fixtureState() -> [String: Any] {
         "t1", 1,
         [
           "question": "And margin?", "answer": "Held.", "citations": [String](),
+          "mechanics": "Costs are subtracted from revenue.", "mechanics_open": true,
           "suggested_edit": "Say margin held.",
         ], region),
     ],
@@ -3246,6 +3275,36 @@ func fixtureState() -> [String: Any] {
   try require(
     first.citations.map(\.title) == ["pp. 1–2", "p. 2", "p. 3", "p. 9"] && !first.latest
       && second.latest && second.suggestedEdit == "Say margin held.", "Turn decoding failed")
+  try require(first.mechanics == "Revenue is quantity multiplied by price."
+    && !first.mechanicsOpen && second.mechanicsOpen && first.turnIndex == 0
+    && second.turnIndex == 1, "Mechanics decoding failed")
+  func mechanicsButtons() -> [ActionButton] {
+    descendants(blade.chatStack, ActionButton.self).filter { $0.title.contains("How it works") }
+  }
+  try require(mechanicsButtons().map(\.title) == ["▸ How it works", "▾ How it works"],
+    "Mechanics initial disclosure states failed")
+  mechanicsButtons()[0].performClick(nil)
+  controller.receive(fixtureState())
+  try require(mechanicsButtons().map(\.title) == ["▾ How it works", "▾ How it works"],
+    "Mechanics expansion was lost on refresh")
+  mechanicsButtons()[1].performClick(nil)
+  controller.receive(fixtureState())
+  try require(mechanicsButtons().map(\.title) == ["▾ How it works", "▸ How it works"],
+    "Mechanics toggle state must be independent for each turn")
+  var proseOnly = fixtureState()
+  proseOnly["chat_items"] = (proseOnly["chat_items"] as! [[String: Any]]).map { item in
+    var item = item
+    if var turns = item["turns"] as? [[String: Any]] {
+      turns[0]["mechanics"] = "  "
+      item["turns"] = turns
+    }
+    return item
+  }
+  controller.receive(proseOnly)
+  try require(mechanicsButtons().isEmpty, "Empty mechanics must not create a disclosure")
+  controller.receive(fixtureState())
+  try require(citations(in: "[Page 2] [Pages 3-4]").map(\.title) == ["p. 2", "pp. 3–4"],
+    "Exact page locators must remain clickable")
   try require(
     first.anchor.rect?["width"] as? Int == 200 && receipt.page == 3 && receipt.canUndo
       && state.edits.map(\.id) == ["tx1"] && state.checkpoints.map(\.id) == ["cp-1"]

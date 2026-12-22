@@ -30,6 +30,52 @@ import build_boss_sprites as sprite_build
 
 
 class SessionTests(unittest.TestCase):
+    def test_dual_layer_turns_persist_defaults_and_process_expansion(self):
+        session = sessions.GlassSession(core.classify_target(str(self.path)))
+        self.addCleanup(session.close)
+        anchor = session.anchor("p2")
+        for process, mechanics, expanded in (
+            ("explain", "Inputs are added together.", False),
+            ("synthesize", "Inputs are added together.", False),
+            ("lineage", "Inputs are added together.", True),
+            ("audit", "Inputs are added together.", True),
+            ("audit", "   ", False),
+        ):
+            response = {
+                "answer": "Revenue grew.",
+                "mechanics": mechanics,
+                "process": process,
+                "citations": ["Page 2"],
+            }
+            first = session._record_answer("Why?", anchor, None, response)
+            session._record_answer(
+                "Explain again", anchor, first["thread"]["thread_id"], response
+            )
+            turns = session.store.list_threads()[-1]["turns"]
+            self.assertEqual([t["mechanics"] for t in turns], [mechanics] * 2)
+            self.assertEqual([t["mechanics_open"] for t in turns], [expanded] * 2)
+            self.assertEqual(first["citation_pills"][0]["locator"], {"page": 2})
+        saved = json.loads(session.store.path.read_text())
+        for turn in saved["threads"][0]["turns"]:
+            turn.pop("mechanics")
+            turn.pop("mechanics_open")
+        session.store.path.write_text(json.dumps(saved))
+        before = session.store.path.read_bytes()
+        items = session.blade_state()["chat_items"]
+        self.assertEqual(len(items), 10)
+        self.assertEqual(items[0]["turns"][0]["mechanics"], "")
+        self.assertIs(items[0]["turns"][0]["mechanics_open"], False)
+        for item in items:
+            self.assertTrue(
+                {"answer", "mechanics", "mechanics_open", "citations"}
+                <= item["turns"][0].keys()
+            )
+        self.assertEqual(
+            before,
+            session.store.path.read_bytes(),
+            "Reading defaults must not rewrite old history",
+        )
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -97,6 +143,7 @@ class SessionTests(unittest.TestCase):
             "process": "explain",
             "summary": "",
             "edits": [],
+            "mechanics": "",
             "answer": "The text is selectable [p. 20].",
             "citations": ["[p. 20]"],
         }
@@ -113,9 +160,19 @@ class SessionTests(unittest.TestCase):
         schema = model.call_args.kwargs["json_schema"]
         self.assertEqual(
             list(schema["properties"]),
-            ["action", "process", "thought", "summary", "edits", "answer", "citations"],
+            [
+                "action",
+                "process",
+                "thought",
+                "summary",
+                "edits",
+                "answer",
+                "mechanics",
+                "citations",
+            ],
         )
         model.return_value = {
+            "mechanics": "",
             "answer": "An explanation.",
             "citations": [],
             "contradictions": [],
@@ -138,6 +195,7 @@ class SessionTests(unittest.TestCase):
             "process": "explain",
             "summary": "",
             "edits": [],
+            "mechanics": "",
             "answer": "The text is selectable.",
             "citations": [],
         }
@@ -478,7 +536,12 @@ class SessionTests(unittest.TestCase):
 
     def test_ask_and_apply_use_gate_not_unconditional_images(self):
         anchor = self.session.anchor("p20:'Selectable text'")
-        response = {"answer": "Answer", "citations": [], "suggested_edit": None}
+        response = {
+            "mechanics": "",
+            "answer": "Answer",
+            "citations": [],
+            "suggested_edit": None,
+        }
         self.session.router.ask_socratic = Mock(return_value=response)
         with patch.object(
             self.session, "context", wraps=self.session.context
@@ -822,6 +885,7 @@ class OneTurnContracts(unittest.TestCase):
             self.assertEqual(router.effort, "auto")
         calls = Mock(
             return_value={
+                "mechanics": "",
                 "answer": "OK",
                 "citations": [],
                 "contradictions": [],
@@ -931,6 +995,7 @@ class ProcessStateMachineTests(unittest.TestCase):
             "edits": [{"file": "x", "search": "a", "replace": "b"}]
             if action == "edit"
             else [],
+            "mechanics": "",
             "answer": "This follows from the supplied evidence."
             if action == "answer"
             else "",
@@ -1029,6 +1094,7 @@ class ProcessStateMachineTests(unittest.TestCase):
                     "summary",
                     "edits",
                     "answer",
+                    "mechanics",
                     "citations",
                 ],
             )
@@ -1064,6 +1130,50 @@ class ProcessStateMachineTests(unittest.TestCase):
             model.return_value = {**answer, "suggested_edit": "Unrequested change"}
             with self.assertRaises(core.GlassError):
                 router.plan_or_answer("Inspect target", **kwargs)
+
+    def test_mechanics_validation_and_shared_voice(self):
+        for prompt in (sessions.INTERACT_PROMPT, core.SOCRATIC_PROMPT):
+            self.assertIn(core.ANSWER_VOICE, prompt)
+        kwargs = dict(
+            context={},
+            json_schema=sessions.INTERACT_SCHEMA["code"],
+            system_prompt=sessions.INTERACT_PROMPT,
+        )
+        for process in ("explain", "fix_formula"):
+            response = self.response(process)
+            model = Mock(return_value=response)
+            router = core.GlassModelRouter(model_callable=model)
+            for invalid in (None, 1, [], {}):
+                model.return_value = {**response, "mechanics": invalid}
+                with self.assertRaises(core.GlassError):
+                    router.plan_or_answer("Explain", **kwargs)
+            model.return_value = {k: v for k, v in response.items() if k != "mechanics"}
+            with self.assertRaises(core.GlassError):
+                router.plan_or_answer("Explain", **kwargs)
+            model.return_value = {**response, "mechanics": "The inputs are multiplied."}
+            if process == "explain":
+                self.assertEqual(
+                    router.plan_or_answer("Explain", **kwargs)["mechanics"],
+                    model.return_value["mechanics"],
+                )
+            else:
+                with self.assertRaises(core.GlassError):
+                    router.plan_or_answer("Change", **kwargs)
+        response = {
+            "process": "lineage",
+            "answer": "Evidence drives the ranking.",
+            "mechanics": "Scores add weighted evidence.",
+            "citations": [],
+            "contradictions": [],
+            "suggested_edit": None,
+        }
+        model = Mock(return_value=response)
+        router = core.GlassModelRouter(model_callable=model)
+        self.assertEqual(router.ask_socratic("Why?"), response)
+        for invalid in (None, 1, [], {}):
+            model.return_value = {**response, "mechanics": invalid}
+            with self.assertRaises(core.GlassError):
+                router.ask_socratic("Why?")
 
     def test_nonstreaming_backends_emit_final_route(self):
         response = self.response("synthesize")
@@ -1210,6 +1320,7 @@ class ProcessStateMachineTests(unittest.TestCase):
         self.assertEqual(next(iter(core.SOCRATIC_SCHEMA["properties"])), "process")
         model = Mock(
             return_value={
+                "mechanics": "",
                 "answer": "OK",
                 "citations": [],
                 "contradictions": [],
@@ -1744,6 +1855,72 @@ class SpritePackerTests(unittest.TestCase):
 
 
 class EnterpriseContextTests(unittest.TestCase):
+    def test_table_preview_and_patterns_keep_values_and_nonuniform_formulas(self):
+        excel = sessions.excel
+        cells = {"A1": excel.Cell(value="Item"), "B1": excel.Cell(value="Score")}
+        for row in range(2, 42):
+            cells[f"A{row}"] = excel.Cell(value=row)
+            cells[f"B{row}"] = excel.Cell(formula=f"=A{row}*2")
+        cells["B22"].formula = "=A22*3"
+        sheet = excel.Sheet("Scores", cells)
+        sheet.bounds()
+        model = excel.WorkbookModel(self.path, {sheet.name: sheet})
+        graph = excel.FormulaGraph(model)
+        context = self.session._workbook_context(
+            model, {"sheet": "Scores", "range": "A2:B41"}, "Explain scores", graph
+        )
+        preview = context["table_preview"]
+        self.assertEqual(preview["header_row"], 1)
+        self.assertEqual(
+            [column["header"] for column in preview["columns"]], ["Item", "Score"]
+        )
+        self.assertEqual(preview["rows"][0], {"row": 2, "values": [2, 4]})
+        self.assertEqual(len(preview["rows"]), 30)
+        self.assertTrue(preview["truncated"])
+        patterns = context["formula_patterns"]
+        self.assertEqual(
+            [(p["range"], p["count"]) for p in patterns],
+            [("B2:B21", 20), ("B23:B41", 19)],
+        )
+        self.assertTrue(all(p["formula_template"] == "=A{row}*2" for p in patterns))
+        values = {c["cell"]: c for c in context["cells"]}
+        self.assertEqual(values["B22"]["formula"], "=A22*3")
+        self.assertEqual(values["B22"]["value"], 66)
+        self.assertNotIn("formula", values["B21"])
+        self.assertEqual(values["B21"]["formula_pattern"], patterns[0]["id"])
+        self.assertEqual(values["B41"]["value"], 82)
+        self.assertLess(
+            len(json.dumps(self.session._model_context(context)).encode()), 56000
+        )
+        active = self.session._workbook_context(
+            model, {"sheet": "Scores"}, "Explain", graph
+        )
+        self.assertEqual(active["table_preview"]["header_row"], 1)
+        self.assertEqual(active["table_preview"]["rows"][0]["values"], [2, 4])
+
+    def test_column_formula_patterns_and_unbounded_preview_are_bounded(self):
+        excel = sessions.excel
+        sheet = excel.Sheet("Wide")
+        for col in range(1, 21):
+            sheet.cells[excel.coordinate(1, col)] = excel.Cell(value=f"Month {col}")
+            sheet.cells[excel.coordinate(2, col)] = excel.Cell(value=col)
+            sheet.cells[excel.coordinate(3, col)] = excel.Cell(
+                formula=f"={excel.coordinate(2, col)}*2"
+            )
+        sheet.bounds()
+        model = excel.WorkbookModel(self.path, {sheet.name: sheet})
+        context = self.session._workbook_context(
+            model,
+            {"sheet": "Wide", "range": "A1:T3"},
+            "Explain",
+            excel.FormulaGraph(model),
+        )
+        self.assertEqual(len(context["table_preview"]["columns"]), 12)
+        self.assertEqual(context["formula_patterns"][0]["range"], "A3:T3")
+        self.assertEqual(
+            context["formula_patterns"][0]["formula_template"], "={column}2*2"
+        )
+
     def setUp(self):
         from test_glass_excel import enterprise_model
 

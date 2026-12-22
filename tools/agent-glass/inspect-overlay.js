@@ -3026,6 +3026,7 @@
     ".receipt { background: rgba(8, 34, 28, 0.82); border: 1px solid rgba(52, 211, 153, 0.36); } .receipt .summary { color: #86efac; }",
     ".checkpoint { background: rgba(36, 27, 11, 0.82); border: 1px solid rgba(251, 191, 36, 0.35); } .checkpoint .summary { color: #fcd34d; }",
     ".muted { color: #a8b8cc; font-size: 11px; } .error { color: #fda4af; }",
+    ".glass-mechanics { align-self: stretch; color: #b8c7da; font-size: 12px; background: rgba(125,211,252,.05); border-radius: 6px; padding: 6px 8px; } .glass-mechanics summary { cursor: pointer; } .glass-mechanics p { white-space: pre-wrap; margin: 6px 0 0; }",
     ".original { padding-top: 8px; border-top: 1px solid rgba(148, 163, 184, 0.24); }",
     ".guide { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 10px; background: rgba(9, 23, 42, 0.90); border: 1px solid rgba(125, 211, 252, 0.22); }",
     ".guide p { font-size: 12px; color: #cbd5e1; } .guide b { display: block; font-weight: 600; color: #38bdf8; }",
@@ -3676,6 +3677,21 @@
     }, { disabled: busy() || !editable() || !available });
   }
 
+  const mechanicsToggles = new Map();
+
+  function renderMechanics(item, turn) {
+    if (!turn.mechanics || !turn.mechanics.trim()) return null;
+    const key = JSON.stringify([item.thread_id, item.turn_index]);
+    const details = h("details", { class: "glass-mechanics" },
+      h("summary", { text: "How it works" }), h("p", { text: turn.mechanics }));
+    details.dataset.turnKey = key;
+    details.open = mechanicsToggles.has(key) ? mechanicsToggles.get(key) : Boolean(turn.mechanics_open);
+    details.addEventListener("toggle", function () {
+      if (details.isConnected) mechanicsToggles.set(key, details.open);
+    });
+    return details;
+  }
+
   function renderThread(item, last) {
     const turn = item.turns[0];
     const id = item.thread_id;
@@ -3683,6 +3699,7 @@
       "div",
       { class: "answer" },
       h("p", { text: turn.answer }),
+      renderMechanics(item, turn),
       turn.citations && turn.citations.length
         ? h("p", { class: "muted", text: turn.citations.join(" \u00b7 ") })
         : null,
@@ -4070,6 +4087,9 @@
     const atEnd =
       stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 1;
     const offset = stream.scrollTop;
+    stream.querySelectorAll(".glass-mechanics").forEach(function (details) {
+      mechanicsToggles.set(details.dataset.turnKey, details.open);
+    });
     stream.textContent = "";
     if (chat) {
       renderChat();

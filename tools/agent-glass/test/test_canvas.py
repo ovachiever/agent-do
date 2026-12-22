@@ -1786,13 +1786,13 @@ primitives:
     BLADE = {
         "chat_items": [
             {"kind": "thread", "thread_id": "t1", "turn_index": 0, "created_at": "2026-12-20T10:00:00+00:00",
-             "turns": [{"question": "Why so tight?", "answer": "It uses 8px.", "citations": ["app/page.tsx:3"], "suggested_edit": "Use 16px"}]},
+             "turns": [{"question": "Why so tight?", "mechanics": "", "answer": "It uses 8px.", "citations": ["app/page.tsx:3"], "suggested_edit": "Use 16px"}]},
             {"kind": "edit_receipt", "tx_id": "tx-1", "summary": "Tightened header", "anchor_label": "tighten it",
              "created_at": "2026-12-20T10:01:00+00:00", "can_undo": True},
             {"kind": "edit_receipt", "tx_id": "tx-0", "summary": "Old try", "anchor_label": "Old try",
              "created_at": "2026-12-20T10:01:30+00:00", "can_undo": False},
             {"kind": "thread", "thread_id": "t1", "turn_index": 1, "created_at": "2026-12-20T10:02:00+00:00",
-             "turns": [{"question": "Which token?", "answer": "--space-md.", "citations": [], "suggested_edit": "Use --space-md"}]},
+             "turns": [{"question": "Which token?", "mechanics": "", "answer": "--space-md.", "citations": [], "suggested_edit": "Use --space-md"}]},
         ],
         "active_edit_count": 1,
         "transactions": [
@@ -2041,6 +2041,38 @@ primitives:
         self.assertFalse(result["loaded"], "The host's image-blocking policy remains enforced")
         self.assertTrue(result["blade"]["bossVisible"])
         self.assertIn("Preparing response", " ".join(result["blade"]["stream"]))
+
+    def test_mechanics_disclosure_defaults_refresh_and_literal_text(self) -> None:
+        overlay = (TOOL / "inspect-overlay.js").read_text().rstrip().rstrip(";")
+        script = """(async () => {
+          document.querySelector('agent-do-canvas').remove();
+          delete window.__AGENT_DO_CANVAS__;
+          let root;
+          const attach = Element.prototype.attachShadow;
+          Element.prototype.attachShadow = function (options) {
+            const created = attach.call(this, options);
+            if (this.localName === 'agent-do-canvas') root = created;
+            return created;
+          };
+          let api;
+          try { api = """ + overlay + """; }
+          finally { Element.prototype.attachShadow = attach; }
+          api.updateConfig({watch:false});
+          const turn=(index,mechanics,open)=>({kind:'thread',thread_id:'same',turn_index:index,
+            turns:[{question:'Why?',answer:'Evidence drives the ranking.',mechanics,
+              mechanics_open:open,citations:['src/rank.ts:42']}]});
+          const state={chat_items:[turn(0,'<b>Literal formula</b>',false),turn(1,'Weights are added.',true),turn(2,'  ',true)],active_edit_count:0,transactions:[],checkpoints:[],original:{}};
+          api.setBladeState(state);
+          const nodes=()=>Array.from(root.querySelectorAll('.glass-mechanics'));
+          const initial=nodes().map(n=>n.open);
+          const literal=nodes()[0].querySelector('b')===null;
+          nodes()[0].open=true;nodes()[1].open=false;
+          api.setBladeState(state);
+          return {initial,literal,refreshed:nodes().map(n=>n.open),
+            beforeCitations:nodes().every(n=>n.nextElementSibling.textContent==='src/rank.ts:42')};
+        })()"""
+        result = self._eval(script)
+        self.assertEqual(result, {"initial": [False, True], "literal": True, "refreshed": [True, False], "beforeCitations": True})
 
     def test_progress_sprite_dom_and_stable_timer(self) -> None:
         # Capture the real closed root only while this test mounts a fresh overlay.

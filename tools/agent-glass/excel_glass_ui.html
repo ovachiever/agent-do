@@ -80,6 +80,9 @@
     .thread h3,.change h3 { font-size:14px; font-weight:600; margin:8px 0; }
     .answer { white-space:pre-wrap; line-height:1.6; }
     .thread button { font-size:12px; margin:3px 3px 0 0; }
+    .glass-mechanics { color:#b8c7da; font-size:12px; margin:8px 0; padding:7px 9px; border-radius:6px; background:rgba(125,211,252,.05); }
+    .glass-mechanics summary { cursor:pointer; }
+    .glass-mechanics p { white-space:pre-wrap; margin:7px 0 0; }
     aside .pill { color:#bddbff; border-color:#597085; background:transparent; }
     .receipt { padding:10px; margin-bottom:16px; border-left:3px solid #34d399; color:#86efac; }
     .receipt button { float:right; font-size:12px; padding:2px 7px; }
@@ -337,8 +340,11 @@
     }
     async function replyTo(item) { const loc=item.anchor.locator;if(loc.scope==='workbook')state.scope='workbook';else if(loc.sheet&&loc.range)await jump(loc.sheet,loc.range);selectionLabel();state.threadId=item.thread_id;$('replyContext').hidden=false;blade(true);drawer('chat');$('question').focus(); }
     function clearReply() { state.threadId=null;$('replyContext').hidden=true; }
+    const mechanicsToggles=new Map();
     function chat() {
-      const stream=$('chat');stream.replaceChildren();
+      const stream=$('chat');
+      stream.querySelectorAll('.glass-mechanics').forEach(details=>mechanicsToggles.set(details.dataset.turnKey,details.open));
+      stream.replaceChildren();
       if(!state.book.chat_items.length){
         const guide=text('dl','','quick-start');
         for(const [label,description] of [
@@ -356,6 +362,14 @@
         const turn=item.turns[0],loc=item.anchor.locator,article=text('article','','thread');
         if(loc.sheet&&loc.range&&loc.scope!=='workbook')article.append(pill(loc.sheet,loc.range));else article.append(text('span','Whole workbook','subtle'));
         article.append(text('h3',turn.question),text('p',turn.answer,'answer'));
+        if(turn.mechanics&&turn.mechanics.trim()){
+          const key=JSON.stringify([item.thread_id,item.turn_index]),details=text('details','','glass-mechanics');
+          details.dataset.turnKey=key;
+          details.append(text('summary','How it works'),text('p',turn.mechanics));
+          details.open=mechanicsToggles.has(key)?mechanicsToggles.get(key):Boolean(turn.mechanics_open);
+          details.addEventListener('toggle',()=>{if(details.isConnected)mechanicsToggles.set(key,details.open);});
+          article.append(details);
+        }
         for(const cite of turn.citations||[])article.append(citation(cite));
         for(const contradiction of turn.contradictions||[])article.append(text('p',contradiction,'answer'));
         article.append(action('Reply',()=>replyTo(item)));

@@ -678,6 +678,7 @@ class PdfIntegration(unittest.TestCase):
                 "summary": "Shortened the line.",
                 "edits": [{"path": str(first), "search": old, "replacement": new}],
                 "answer": "",
+                "mechanics": "",
                 "citations": [],
                 "process": "fit_line",
             }

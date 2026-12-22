@@ -415,6 +415,7 @@ class NativeLoopTests(unittest.TestCase):
             "thought": "",
             "summary": "",
             "edits": [],
+            "mechanics": "",
             "answer": "Monthly price is 100 [Assumptions!B4].",
             "citations": ["[Assumptions!B4]"],
         }
@@ -429,6 +430,7 @@ class NativeLoopTests(unittest.TestCase):
             "edits": [
                 {"op": "set_cell", "sheet": "Assumptions", "cell": cell, "value": value}
             ],
+            "mechanics": "",
             "answer": "",
             "citations": [],
         }
@@ -719,6 +721,7 @@ class NativeLoopTests(unittest.TestCase):
     def test_passive_answer_and_thread_continuation_do_not_edit(self):
         self.args.passive = True
         self.model.return_value = {
+            "mechanics": "",
             "answer": "Monthly price is 100.",
             "citations": [],
             "contradictions": [],

@@ -169,6 +169,7 @@ class Cell:
     element: ET.Element | None = field(default=None, repr=False)
     raw_text: str | None = field(default=None, repr=False)
     dirty: bool = field(default=False, repr=False)
+    cached_value: Any = None
 
 
 @dataclass
@@ -390,7 +391,14 @@ def load_workbook_model(path: Path) -> WorkbookModel:
             if f is not None and f.get("t") == "shared" and f.text:
                 shared[f.get("si")] = (coord, formula)
             sheet.cells[coord] = Cell(
-                value, formula, style, fmt, format_hint(fmt), kind, element
+                value,
+                formula,
+                style,
+                fmt,
+                format_hint(fmt),
+                kind,
+                element,
+                cached_value=value,
             )
         for coord, cell in sheet.cells.items():
             f = cell.element.find(q("f"))
@@ -476,6 +484,43 @@ def translate_formula(formula: str, dr: int, dc: int) -> str:
         return (match["sheet"] + "!" if match["sheet"] else "") + ":".join(coords)
 
     return rewrite_refs(formula, translate)
+
+
+def formula_template(formula: str, origin: str, axis: str) -> str:
+    """Normalize copy-relative references, preserving absolute refs and literals."""
+    row, col = address(origin)
+
+    def relative(value, base, name):
+        offset = value - base
+        return "{" + name + (f"{offset:+d}" if offset else "") + "}"
+
+    def transform(match):
+        region = reference_region(match)
+        parts = []
+        for end in region.split(":"):
+            if match["columns"]:
+                value = (
+                    end
+                    if axis != "column" or end.startswith("$")
+                    else relative(address(end + "1")[1], col, "column")
+                )
+            elif match["rows"]:
+                value = (
+                    end
+                    if axis != "row" or end.startswith("$")
+                    else relative(int(end), row, "row")
+                )
+            else:
+                letters, digits = re.fullmatch(r"(\$?[A-Za-z]+)(\$?\d+)", end).groups()
+                if axis == "row" and not digits.startswith("$"):
+                    digits = relative(int(digits), row, "row")
+                elif axis == "column" and not letters.startswith("$"):
+                    letters = relative(address(end)[1], col, "column")
+                value = letters + digits
+            parts.append(value)
+        return (match["sheet"] + "!" if match["sheet"] else "") + ":".join(parts)
+
+    return rewrite_refs(formula, transform)
 
 
 class Parser:
@@ -904,7 +949,9 @@ class FormulaGraph:
             return (
                 self._eval(args[1], sheet, active)
                 if condition
-                else self._eval(args[2], sheet, active) if len(args) == 3 else False
+                else self._eval(args[2], sheet, active)
+                if len(args) == 3
+                else False
             )
         if name in ("IFERROR", "IFNA"):
             if len(args) != 2:
@@ -1245,13 +1292,30 @@ class FormulaGraph:
             if sheet in self.model.sheets
             else None
         )
-        return {
+        description = {
             "sheet": sheet,
             "cell": coord,
             "label": label,
             "formula": cell.formula,
             "value": self.value(sheet, coord),
         }
+        # Presentation only: evaluation and mutation integrity remain authoritative.
+        if (
+            cell.formula
+            and description["value"] == "#NAME?"
+            and cell.cached_value not in (None, "")
+            and cell.kind != "e"
+            and not (
+                isinstance(cell.cached_value, str)
+                and re.fullmatch(
+                    r"#(?:REF!|DIV/0!|VALUE!|NAME\?|CYCLE!|N/A|NUM!|NULL!|SPILL!|CALC!|GETTING_DATA|BUSY!|FIELD!|BLOCKED!|UNKNOWN!|CONNECT!)",
+                    cell.cached_value,
+                )
+            )
+        ):
+            description["value"] = cell.cached_value
+            description["evaluator_note"] = "#NAME?"
+        return description
 
     def trace_keys(self, selection, table, transitive=False, sheet=None):
         name, region = split_reference(selection, sheet or self.model.sheet_names[0])
@@ -1496,7 +1560,9 @@ def _transform_rows(region, start, count, delete):
         shifted = (
             row - count
             if delete and row >= start + count
-            else row + count if not delete and row >= start else row
+            else row + count
+            if not delete and row >= start
+            else row
         )
         if shifted > 1048576:
             raise ValueError("Row insertion exceeds Excel bounds")
@@ -1850,7 +1916,9 @@ def _render(model, before):
                 cell.kind = (
                     "b"
                     if isinstance(cell.value, bool)
-                    else "str" if isinstance(cell.value, str) else "n"
+                    else "str"
+                    if isinstance(cell.value, str)
+                    else "n"
                 )
     if not model.entries:
         stream = io.StringIO(newline="")
@@ -1870,7 +1938,9 @@ def _render(model, before):
                     else (
                         cell.formula
                         if cell.formula is not None
-                        else cell.value if cell.value is not None else ""
+                        else cell.value
+                        if cell.value is not None
+                        else ""
                     )
                 )
             writer.writerow(values)
@@ -2307,7 +2377,7 @@ class ExcelGlassServer:
                     "merged_ranges": sheet.merged_ranges,
                     "cells": {
                         coord: {
-                            "value": graph.value(name, coord),
+                            "value": graph.describe((name, coord))["value"],
                             "raw_value": cell.value,
                             "formula": cell.formula,
                             "number_format": cell.number_format,
@@ -2337,13 +2407,7 @@ class ExcelGlassServer:
                     "citations": [
                         {"label": c["label"], **c["locator"]}
                         for c in extract_citations(
-                            t["turns"][-1]["answer"]
-                            + " "
-                            + " ".join(
-                                x
-                                for x in t["turns"][-1]["citations"]
-                                if isinstance(x, str)
-                            )
+                            t["turns"][-1]["answer"], t["turns"][-1]["citations"]
                         )
                         if c["kind"] == "sheet_range"
                     ],
@@ -2458,14 +2522,13 @@ class ExcelGlassServer:
                     question, context, model_choice=self.glass.router.model
                 )
                 on_progress({"phase": "publish", "thought": ""})
-                thread = self.glass.store.create_thread(
-                    self.glass.anchor(select),
+                result = self.glass._record_answer(
                     question,
-                    response["answer"],
-                    citations=response["citations"],
-                    suggested_edit=response.get("suggested_edit"),
+                    self.glass.anchor(select),
+                    body.get("thread_id"),
+                    response,
                 )
-                return {"id": thread["thread_id"], **response}
+                return {"id": result["thread"]["thread_id"], **result}
             result = self.glass.ask(
                 question,
                 select,
