@@ -1,6 +1,7 @@
 """Hermetic native host tests; AppleScript is compiled, never executed."""
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -54,6 +55,76 @@ class AdapterTests(unittest.TestCase):
                 self.adapter.app_finder = Mock(return_value=installed)
                 self.assertEqual(self.adapter.is_available(), expected)
 
+    def test_launchservices_waits_for_ready_and_notifies_once(self):
+        app = Path("/Users/test/Applications/Microsoft Excel.app")
+        self.adapter.app_finder = Mock(return_value=app)
+        self.adapter.launch_app = Mock()
+        ready = self.path.name + "\nBook\n1\n1\n11\n74\n898\n600"
+        self.runner.side_effect = ["missing", "missing", "missing", ready]
+        with (
+            patch.object(self.adapter, "is_available", return_value=True),
+            patch.object(desktop.time, "monotonic", side_effect=[0, 0, 2.5, 3, 3]),
+            patch.object(desktop.time, "sleep") as sleep,
+            patch.object(desktop.sys, "stderr", new_callable=io.StringIO) as stderr,
+        ):
+            target = self.adapter.open_and_target(self.path, sheet="Summary")
+        self.assertEqual(target.window_id, 1)
+        self.adapter.launch_app.assert_called_once_with(app, self.path)
+        self.assertEqual(self.runner.call_count, 4)
+        self.assertTrue(
+            all(
+                c.args == (desktop.PROBE_WORKBOOK_SCRIPT, [str(self.path), "Summary"])
+                for c in self.runner.call_args_list
+            )
+        )
+        self.assertEqual([c.args for c in sleep.call_args_list], [(0.25,)] * 3)
+        self.assertEqual(
+            stderr.getvalue(),
+            f"Waiting for Microsoft Excel to open {self.path.name} (approve any prompt in Excel if shown)...\n",
+        )
+
+    def test_already_open_skips_launcher_and_extra_probe(self):
+        self.adapter.launch_app = Mock()
+        with patch.object(self.adapter, "is_available", return_value=True):
+            self.adapter.open_and_target(self.path)
+        self.adapter.launch_app.assert_not_called()
+        self.runner.assert_called_once()
+
+    def test_open_timeout_and_launcher_failure_do_not_discover_windows(self):
+        self.adapter.app_finder = Mock(
+            return_value=Path("/Applications/Microsoft Excel.app")
+        )
+        self.adapter.launch_app = Mock()
+        self.adapter.open_timeout = 1
+        self.runner.return_value = "missing"
+        with (
+            patch.object(self.adapter, "is_available", return_value=True),
+            patch.object(desktop.time, "monotonic", side_effect=[0, 0, 1]),
+            patch.object(desktop.time, "sleep"),
+        ):
+            with self.assertRaisesRegex(
+                core.GlassError, "Timed out.*approve any prompt"
+            ):
+                self.adapter.open_and_target(self.path)
+        self.lister.assert_not_called()
+        self.adapter.launch_app.side_effect = core.GlassError("LaunchServices failed")
+        with patch.object(self.adapter, "is_available", return_value=True):
+            with self.assertRaisesRegex(core.GlassError, "LaunchServices failed"):
+                self.adapter.open_and_target(self.path)
+        self.lister.assert_not_called()
+
+    def test_launchservices_transport_uses_argv_and_reports_errors(self):
+        app = Path("/Applications/Microsoft Excel.app")
+        with patch.object(desktop.subprocess, "run") as run:
+            desktop._launch_excel(app, self.path)
+            self.assertEqual(
+                run.call_args.args[0], ["/usr/bin/open", "-a", str(app), str(self.path)]
+            )
+            self.assertNotIn("shell", run.call_args.kwargs)
+            run.side_effect = subprocess.CalledProcessError(1, "open", stderr="denied")
+            with self.assertRaisesRegex(core.GlassError, "denied"):
+                desktop._launch_excel(app, self.path)
+
     def test_open_passes_strings_as_arguments_and_targets_only_excel(self):
         self.lister.return_value = [window(owner="Other"), window(number=3)]
         with patch.object(self.adapter, "is_available", return_value=True):
@@ -93,14 +164,72 @@ class AdapterTests(unittest.TestCase):
             2942,
         )
 
-    def test_rank_requires_matching_count_without_geometry(self):
+    def test_rank_cannot_select_windows_that_do_not_enclose_the_pane(self):
         self.lister.return_value = [window(3, ""), window(4, "")]
         description = "Book\nBook\n2\n2\n999\n999\n2000\n500"
-        self.assertEqual(self.adapter._target(self.path, description).window_id, 4)
         with patch.object(desktop.time, "monotonic", side_effect=[0, 6]):
             with self.assertRaisesRegex(core.GlassError, "unambiguous"):
-                self.adapter._target(
-                    self.path, description.replace("\n2\n2\n", "\n2\n3\n")
+                self.adapter._target(self.path, description)
+
+    def test_stacked_workbooks_with_task_panes_exclude_dialogs(self):
+        front = dict(window(11, ""), bounds=dict(x=0, y=38, width=1176, height=892))
+        back = dict(front, window_id=12)
+        dialog = dict(window(99, ""), bounds=dict(x=813, y=255, width=934, height=440))
+        other = dict(window(13, ""), bounds=dict(x=1400, y=38, width=1000, height=892))
+        self.lister.return_value = [dialog, other, front, back]
+        # Global rank is 2, but target is first among the overlapping panes.
+        description = "Book\nBook\n2\n3\n1\n92\n850\n700\npane:0:1401:92:998:700\npane:1:1:92:850:700\npane:0:1:92:850:700"
+        self.assertEqual(self.adapter._target(self.path, description).window_id, 11)
+        # The pane list also disambiguates a target behind its overlapping peer.
+        description = description.replace(
+            "pane:1:1:92:850:700\npane:0:1:92:850:700",
+            "pane:0:1:92:850:700\npane:1:1:92:850:700",
+        )
+        self.assertEqual(self.adapter._target(self.path, description).window_id, 12)
+        self.lister.return_value = [dialog]
+        with patch.object(desktop.time, "monotonic", side_effect=[0, 6]):
+            with self.assertRaisesRegex(core.GlassError, "unambiguous"):
+                self.adapter._target(self.path, description)
+
+    def test_tight_width_preferred_to_larger_enclosing_window(self):
+        wide = dict(window(11, ""), bounds=dict(x=0, y=38, width=1400, height=892))
+        tight = dict(window(12, ""), bounds=dict(x=0, y=38, width=1000, height=892))
+        self.lister.return_value = [wide, tight]
+        self.assertEqual(
+            self.adapter._target(
+                self.path, "Book\nBook\n1\n2\n1\n92\n998\n700"
+            ).window_id,
+            12,
+        )
+
+    def test_resize_retains_identity_through_delayed_clamped_or_replaced_window(self):
+        before = dict(
+            window(11, ""),
+            bounds=dict(x=0, y=38, width=1512, height=892),
+            screen_bounds=dict(x=0, y=0, width=1512, height=982),
+        )
+        resized = dict(before, bounds=dict(x=0, y=38, width=1180, height=892))
+        clamped = dict(before, bounds=dict(x=0, y=38, width=1250, height=892))
+        other = dict(resized, window_id=12)
+        description = "Book\nBook\n1\n2\n1\n92\n1510\n700"
+        fit = "Book\nBook\n1\n2\n1\n92\n1178\n700\npane:1:1:92:1178:700"
+        for snapshots, clock, expected in (
+            ([[before], [other, before], [other, resized]], [0, 0, 0.1], resized),
+            ([[before], [other, clamped]], [0, 0, 2], clamped),
+            ([[before], [other], [other]], [0, 0, 2, 2], other),
+        ):
+            with self.subTest(expected=expected):
+                self.runner.side_effect = [description, fit]
+                self.lister.side_effect = snapshots
+                with (
+                    patch.object(self.adapter, "is_available", return_value=True),
+                    patch.object(desktop.time, "monotonic", side_effect=clock),
+                    patch.object(desktop.time, "sleep"),
+                ):
+                    target = self.adapter.open_and_target(self.path)
+                self.assertEqual(
+                    (target.window_id, target.bounds),
+                    (expected["window_id"], expected["bounds"]),
                 )
 
     def test_monitor_fit_uses_local_screen_and_refreshes_target(self):
@@ -241,7 +370,7 @@ class AdapterTests(unittest.TestCase):
         for name in (
             "_FIND_WORKBOOK",
             "_DESCRIBE_WINDOW",
-            "OPEN_SCRIPT",
+            "PROBE_WORKBOOK_SCRIPT",
             "FIT_WINDOW_SCRIPT",
             "FLUSH_SCRIPT",
             "SELECTION_SCRIPT",
@@ -278,27 +407,20 @@ class AdapterTests(unittest.TestCase):
         self.assertIn("set candidateWin to window idx", script)
         self.assertIn("entry_index of candidateWin is targetEntry", script)
 
-    def test_open_reuses_workbook_and_resolves_void_open_before_sheet_activation(self):
-        script = desktop.OPEN_SCRIPT
+    def test_probe_does_not_launch_excel_or_open_workbooks(self):
+        script = desktop.PROBE_WORKBOOK_SCRIPT
         self.assertTrue(script.startswith(desktop._FIND_WORKBOOK))
         run = script.split("on run argv", 1)[1]
         self.assertLess(
+            run.index('if application id "com.microsoft.Excel" is not running'),
             run.index("set wb to my findWorkbookOrMissing(filePath)"),
-            run.index("if wb is missing value then"),
         )
-        self.assertIn(
-            "if wb is missing value then\n"
-            "            open workbook workbook file name filePath\n"
-            "            set wb to my findWorkbook(filePath)\n"
-            "        end if",
-            run,
-        )
-        self.assertEqual(run.count("open workbook workbook file name filePath"), 1)
+        self.assertIn('if wb is missing value then return "missing"', run)
+        self.assertIn('if (count of windows of wb) < 1 then return "missing"', run)
+        self.assertNotIn("open workbook", run)
         self.assertLess(
-            run.index("set wb to my findWorkbook(filePath)"),
-            run.index(
-                'if sheetName is not "" then activate object worksheet sheetName of wb'
-            ),
+            run.index("activate object window 1 of wb"),
+            run.index("activate object worksheet"),
         )
         self.assertIn("return my describeWorkbook(wb)", run)
 
@@ -307,12 +429,15 @@ class AdapterTests(unittest.TestCase):
             desktop.subprocess, "run", return_value=SimpleNamespace(stdout="ok")
         ) as run:
             self.assertEqual(
-                desktop._osascript(desktop.OPEN_SCRIPT, [str(self.path), 'a"b']), "ok"
+                desktop._osascript(
+                    desktop.PROBE_WORKBOOK_SCRIPT, [str(self.path), 'a"b']
+                ),
+                "ok",
             )
         self.assertEqual(
             run.call_args.args[0], ["osascript", "-", str(self.path), 'a"b']
         )
-        self.assertEqual(run.call_args.kwargs["input"], desktop.OPEN_SCRIPT)
+        self.assertEqual(run.call_args.kwargs["input"], desktop.PROBE_WORKBOOK_SCRIPT)
         self.assertNotIn("shell", run.call_args.kwargs)
 
     @unittest.skipUnless(
@@ -322,7 +447,7 @@ class AdapterTests(unittest.TestCase):
     def test_applescript_compiles_without_executing_excel(self):
         with tempfile.TemporaryDirectory() as directory:
             for name in (
-                "OPEN",
+                "PROBE_WORKBOOK",
                 "FLUSH",
                 "SELECTION",
                 "NAVIGATE",
@@ -338,6 +463,116 @@ class AdapterTests(unittest.TestCase):
                         timeout=30,
                     )
                     self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class NativePrebuildTests(unittest.TestCase):
+    def test_compile_status_precedes_build_only_on_tty_cache_miss(self):
+        import design_native_bridge as bridge
+        import glass_pdf as pdf
+
+        for module, ensure in (
+            (bridge, bridge.ensure_canvas_glass_binary),
+            (pdf, pdf.ensure_pdf_glass_binary),
+        ):
+            for tty in (True, False):
+                with (
+                    self.subTest(module=module.__name__, tty=tty),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    stderr = io.StringIO()
+                    stderr.isatty = lambda: tty
+                    expected = "Compiling native Glass companion...\n" if tty else ""
+
+                    def compile_binary(argv, **kwargs):
+                        self.assertEqual(stderr.getvalue(), expected)
+                        self.assertEqual(argv[:3], ["xcrun", "swiftc", "-O"])
+                        Path(argv[-1]).write_bytes(b"compiled fixture")
+
+                    with (
+                        patch.object(module.Path, "home", return_value=Path(directory)),
+                        patch.object(module.sys, "stderr", stderr),
+                        patch.object(module, "_run", side_effect=compile_binary) as run,
+                    ):
+                        binary = ensure()
+                        self.assertTrue(os.access(binary, os.X_OK))
+                        stderr.seek(0)
+                        stderr.truncate()
+                        self.assertEqual(ensure(), binary)
+                        self.assertEqual(stderr.getvalue(), "")
+                        run.assert_called_once()
+
+    def test_install_prebuild_guards_and_nonfatal_failure(self):
+        root = Path(__file__).resolve().parents[3]
+        installer = (root / "install.sh").read_text()
+        section = installer.split("# 7b. Native Glass companions", 1)[1].split(
+            "# 8. Health check", 1
+        )[0]
+        section = "# 7b. Native Glass companions" + section
+        harness = """
+set -eu
+uname() { echo "$TEST_PLATFORM"; }
+xcrun() { return "$TEST_COMPILER_STATUS"; }
+step() { :; }
+info() { echo "info: $*"; }
+warn() { echo "warn: $*"; }
+python_fixture() {
+    test "$1" = "-"
+    test "$2" = "$REPO_DIR"
+    cat >/dev/null
+    echo prebuild-invoked
+    return "$TEST_BUILD_STATUS"
+}
+"""
+        for auto, platform, python, compiler, build, expected in (
+            (
+                "yes",
+                "Darwin",
+                "python_fixture",
+                "0",
+                "0",
+                "info: agent-glass native companions ready",
+            ),
+            (
+                "yes",
+                "Darwin",
+                "python_fixture",
+                "0",
+                "1",
+                "warn: agent-glass native companion prebuild failed",
+            ),
+            ("no", "Darwin", "python_fixture", "0", "0", ""),
+            ("yes", "Linux", "python_fixture", "0", "0", ""),
+            ("yes", "Darwin", "", "0", "0", ""),
+            ("yes", "Darwin", "python_fixture", "1", "0", ""),
+        ):
+            with self.subTest(
+                auto=auto,
+                platform=platform,
+                python=python,
+                compiler=compiler,
+                build=build,
+            ):
+                result = subprocess.run(
+                    ["bash", "-c", harness + section + "\nexit 0\n"],
+                    env={
+                        **os.environ,
+                        "AUTO_BUILD_DEPS": auto,
+                        "TEST_PLATFORM": platform,
+                        "PYTHON_BIN": python,
+                        "REPO_DIR": str(root),
+                        "TEST_COMPILER_STATUS": compiler,
+                        "TEST_BUILD_STATUS": build,
+                    },
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                if expected:
+                    self.assertEqual(
+                        result.stdout, "prebuild-invoked\n" + expected + "\n"
+                    )
+                else:
+                    self.assertEqual(result.stdout, "")
 
 
 class FakeHud:
@@ -483,6 +718,45 @@ class NativeLoopTests(unittest.TestCase):
         self.run_loop([{"kind": "interact", "prompt": "Explain price"}])
         self.assertNotIn("origin", self.session.journal.read())
         self.assertEqual(self.session.journal.read().get("checkpoints", []), [])
+
+    def test_default_hud_warms_binary_before_open_and_fails_before_activation(self):
+        events = []
+        hud = FakeHud([{"kind": "closed"}])
+        factory = Mock(side_effect=lambda target: events.append("hud") or hud)
+        self.adapter.open_and_target.side_effect = (
+            lambda *a, **k: events.append("open") or self.target
+        )
+        with (
+            patch.object(desktop, "GlassHudProcess", factory),
+            patch.object(
+                desktop,
+                "ensure_canvas_glass_binary",
+                side_effect=lambda: events.append("compile"),
+            ),
+        ):
+            desktop.open_native_document(
+                self.session, self.args, self.adapter, hud_factory=factory
+            )
+        self.assertEqual(events, ["compile", "open", "hud"])
+        self.adapter.open_and_target.reset_mock()
+        with (
+            patch.object(desktop, "GlassHudProcess", factory),
+            patch.object(
+                desktop,
+                "ensure_canvas_glass_binary",
+                side_effect=desktop.NativeBridgeError("compile failed"),
+            ),
+        ):
+            with self.assertRaisesRegex(desktop.NativeBridgeError, "compile failed"):
+                desktop.open_native_document(
+                    self.session, self.args, self.adapter, hud_factory=factory
+                )
+        self.adapter.open_and_target.assert_not_called()
+
+    def test_injected_hud_skips_binary_warmup(self):
+        with patch.object(desktop, "ensure_canvas_glass_binary") as compile_binary:
+            self.run_loop([{"kind": "closed"}])
+        compile_binary.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
     def test_real_swift_decodes_exact_document_commands_without_windows(self):

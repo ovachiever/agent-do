@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from typing import Any, Callable, Sequence
 import uuid
@@ -423,6 +424,8 @@ def ensure_pdf_glass_binary() -> Path:
     os.close(fd)
     temporary = Path(name)
     try:
+        if sys.stderr.isatty():
+            print("Compiling native Glass companion...", file=sys.stderr, flush=True)
         _run(["xcrun", "swiftc", "-O", str(source), "-o", str(temporary)], timeout=240)
         temporary.chmod(0o755)
         temporary.replace(binary)
