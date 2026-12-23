@@ -729,6 +729,11 @@ class GlassSession:
             sidecar,
             target_path=self.path,
             cell_applier=apply_cells,
+            snapshot_backend=(
+                self._surface.snapshot_backend_factory(self)
+                if self._surface and self._surface.snapshot_backend_factory
+                else None
+            ),
             rebuild_callback=(
                 (
                     lambda prepared, output: self._surface.rebuild_callback(
@@ -736,7 +741,9 @@ class GlassSession:
                     )
                 )
                 if self._surface and self._surface.rebuild_callback
-                else self._rebuild_pdf if target.kind == "pdf" else None
+                else self._rebuild_pdf
+                if target.kind == "pdf"
+                else None
             ),
         )
         self._cache_lock = threading.RLock()
@@ -1569,6 +1576,8 @@ class GlassSession:
         return self.clear_threads()
 
     def save_checkpoint(self, label=None):
+        if self._surface and self._surface.save_checkpoint:
+            return self._surface.save_checkpoint(self, label)
         cp = self.journal.save_checkpoint(
             label,
             tracked_paths=[self.path] if self.path and self.path.is_file() else [],
@@ -1579,6 +1588,8 @@ class GlassSession:
         if self.option("passive", False):
             raise GlassError("Passive mode does not permit edits")
         try:
+            if self._surface and self._surface.revert_to:
+                return self._surface.revert_to(self, target_id)
             return {**self.journal.revert_to(target_id), **self.history()}
         finally:
             self._invalidate_cache()
@@ -1609,6 +1620,15 @@ class GlassSession:
     def revert_all(
         self, *, clear_threads: bool = False, lock_baseline: bool = False
     ) -> dict:
+        if self._surface and self._surface.revert_all:
+            if self.option("passive", False):
+                raise GlassError("Passive mode does not permit edits")
+            try:
+                return self._surface.revert_all(
+                    self, clear_threads=clear_threads, lock_baseline=lock_baseline
+                )
+            finally:
+                self._invalidate_cache()
         # Reverse-order undo can restore artifact snapshots byte for byte.
         # Selective PDF undo still uses the source rebuild callback below.
         rebuild = self.journal.rebuild_callback
@@ -2689,7 +2709,9 @@ class _TurnProgress:
         self.action = (
             "answer"
             if mode in {"ask", "passive"} or passive
-            else "edit" if mode == "apply" else None
+            else "edit"
+            if mode == "apply"
+            else None
         )
         self.process = (
             "explain"

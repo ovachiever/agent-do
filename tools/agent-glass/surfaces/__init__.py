@@ -76,6 +76,10 @@ class GlassSurfaceAdapter:
     rebuild_callback: Callable[[Any, dict[str, str], Path], None] | None = None
     undo: Callable[[Any, str | None], dict[str, Any]] | None = None
     export_copy: Callable[..., dict[str, Any]] | None = None
+    snapshot_backend_factory: Callable[[Any], Any] | None = None
+    save_checkpoint: Callable[..., dict[str, Any]] | None = None
+    revert_to: Callable[..., dict[str, Any]] | None = None
+    revert_all: Callable[..., dict[str, Any]] | None = None
     desktop_adapter_factory: Callable[[Any, Any], Any] | None = None
     studio_state: Callable[[Any], dict[str, Any]] | None = None
     studio_media: (

@@ -473,7 +473,9 @@ def classify_target(
             else (
                 "web"
                 if file_url
-                else "doc" if suffix in {".md", ".html", ".htm"} else None
+                else "doc"
+                if suffix in {".md", ".html", ".htm"}
+                else None
             )
         )
     )
@@ -693,7 +695,7 @@ def extract_citations(text: str, locators=()) -> list[dict[str, Any]]:
             if page[2]:
                 locator["end_page"] = int(page[2])
             pill = CitationPill(label, "pdf_region", locator)
-        elif "!" in token:
+        elif "!" in token and "::" not in token:
             try:
                 pill = CitationPill(
                     label,
@@ -1019,12 +1021,23 @@ def _merge_text(current: str, base: str, desired: str) -> str:
         return proc.stdout.decode("utf-8")
 
 
+class GlassPublicationUncertain(GlassError):
+    """A remote commit may have succeeded; preserve its recovery record."""
+
+
 class TransactionJournal(_Sidecar):
     """Persistent ordered edits. record() registers an already applied adapter edit.
 
     apply() stages and publishes units itself. undo() stages all inverse units,
     then publishes only after every conflict and callback has passed. One unit
     per target path per transaction avoids ambiguous intra-transaction order.
+
+    A snapshot_backend supplies owns(path), snapshot(path) -> bytes, and a
+    transaction(changes, originals) context manager. It checks originals under
+    its native write lock, stages the desired state, yields before commit, and
+    rolls back on ordinary exceptions. Uncertain remote commits raise
+    GlassPublicationUncertain so the pending record cannot be discarded.
+    Snapshots must be deterministic logical images, independent of WAL layout.
     """
 
     def __init__(
@@ -1035,12 +1048,106 @@ class TransactionJournal(_Sidecar):
         rebuild_callback: Callable | None = None,
         max_blob_bytes: int = MAX_BLOB_BYTES,
         target_path: str | Path | None = None,
+        snapshot_backend=None,
     ):
         super().__init__(path, target_path=target_path)
         self.cell_applier = cell_applier
         self.rebuild_callback = rebuild_callback
         self.max_blob_bytes = max_blob_bytes
         self.blob_dir = self.path.parent / "blobs"
+        self.snapshot_backend = snapshot_backend
+        self.pending_path = self.path.with_suffix(self.path.suffix + ".pending")
+        self._recovering = True
+        try:
+            if snapshot_backend is not None:
+                self._recover_publication()
+        finally:
+            self._recovering = False
+
+    def read(self):
+        if self.pending_path.exists() and not self._recovering:
+            raise GlassConflictError(
+                "An interrupted database publication requires recovery"
+            )
+        return super().read()
+
+    def current_bytes(self, path):
+        """Read an artifact through its domain's consistent snapshot boundary."""
+        path = Path(path).resolve()
+        if self.snapshot_backend and self.snapshot_backend.owns(path):
+            return self.snapshot_backend.snapshot(path)
+        return path.read_bytes() if path.exists() else None
+
+    def _recover_publication(self):
+        if not self.pending_path.exists():
+            return
+        with self.locked():
+            if not self.pending_path.exists():
+                return
+            pending = json.loads(self.pending_path.read_text())
+            if not getattr(self.snapshot_backend, "recoverable_snapshot", True):
+                raise GlassConflictError(
+                    "Remote commit outcome is unknown; reconcile the pending transaction before continuing"
+                )
+            observed = {
+                name: hashlib.sha256(self.current_bytes(name)).hexdigest()
+                for name in pending["before"]
+            }
+            if observed == pending["after"]:
+                self.save(pending["data"])
+            elif observed == pending["before"]:
+                before = pending["sidecar_before"]
+                if before is None:
+                    self.path.unlink(missing_ok=True)
+                else:
+                    _atomic_bytes(self.path, base64.b64decode(before, validate=True))
+            else:
+                raise GlassConflictError(
+                    "Database changed during interrupted publication; recovery requires review"
+                )
+            self.pending_path.unlink()
+
+    def _publish_domain(self, changes, data, originals):
+        backend = self.snapshot_backend
+        if not all(backend.owns(path) and value is not None for path, value in changes):
+            raise GlassError(
+                "A domain transaction cannot mix database and ordinary file targets"
+            )
+        if self.pending_path.exists():
+            raise GlassConflictError(
+                "An interrupted database publication requires recovery"
+            )
+        sidecar_before = self.path.read_bytes() if self.path.exists() else None
+        pending = {
+            "before": {
+                str(p): hashlib.sha256(v).hexdigest() for p, v in originals.items()
+            },
+            "after": {str(p): hashlib.sha256(v).hexdigest() for p, v in changes},
+            "sidecar_before": base64.b64encode(sidecar_before).decode()
+            if sidecar_before is not None
+            else None,
+            "data": data,
+        }
+        try:
+            # Backend checks originals while holding its native write transaction.
+            # The recovery record precedes both history and database commit.
+            with backend.transaction(changes, originals):
+                _atomic_bytes(self.pending_path, (json.dumps(pending) + "\n").encode())
+                self.save(data)
+        except GlassPublicationUncertain:
+            # Neither a local ledger nor an exception establishes remote commit
+            # state. Keep the durable intent and stop until explicitly reconciled.
+            raise
+        except Exception:
+            if sidecar_before is None:
+                self.path.unlink(missing_ok=True)
+            else:
+                _atomic_bytes(self.path, sidecar_before)
+            # Backend guarantees rollback on an ordinary exception. A process crash
+            # leaves the durable record for _recover_publication on the next open.
+            self.pending_path.unlink(missing_ok=True)
+            raise
+        self.pending_path.unlink()
 
     def store_blob(self, value: bytes | str | Path) -> str:
         if not isinstance(value, bytes):
@@ -1094,6 +1201,7 @@ class TransactionJournal(_Sidecar):
             if (
                 path in paths
                 or path == self.path
+                or path == self.pending_path
                 or path == self.path.with_suffix(self.path.suffix + ".lock")
                 or self.blob_dir in path.parents
             ):
@@ -1197,9 +1305,7 @@ class TransactionJournal(_Sidecar):
             raise GlassError("Checkpoint label must be text")
         with self.locked() as data:
             paths = self._tracked_paths(data, tracked_paths or ())
-            current = {
-                p: Path(p).read_bytes() if Path(p).exists() else None for p in paths
-            }
+            current = {p: self.current_bytes(p) for p in paths}
             self._capture_origin(data, current)
             active = [
                 t for t in data.get("transactions", []) if t["status"] == "active"
@@ -1215,10 +1321,7 @@ class TransactionJournal(_Sidecar):
                 "files": {p: self._snapshot(value) for p, value in current.items()},
                 "transaction_states": copy.deepcopy(data.get("transactions", [])),
             }
-            if any(
-                (Path(p).read_bytes() if Path(p).exists() else None) != v
-                for p, v in current.items()
-            ):
+            if any(self.current_bytes(p) != v for p, v in current.items()):
                 raise GlassConflictError("Target changed while saving checkpoint")
             checkpoints.append(cp)
             data["current_baseline"] = cp["checkpoint_id"]
@@ -1272,7 +1375,7 @@ class TransactionJournal(_Sidecar):
                     if state is None:
                         raise GlassError("Snapshot is missing a tracked file")
                     path = Path(name)
-                    originals[path] = path.read_bytes() if path.exists() else None
+                    originals[path] = self.current_bytes(path)
                     staged = Path(directory) / str(i)
                     if state["exists"]:
                         staged.write_bytes(
@@ -1298,7 +1401,7 @@ class TransactionJournal(_Sidecar):
             if str(dest) in self._tracked_paths(data):
                 raise GlassError("Export Copy cannot overwrite a tracked source")
             if source_id == "current":
-                value = source.read_bytes()
+                value = self.current_bytes(source)
             else:
                 snapshot = (
                     data.get("origin")
@@ -1314,7 +1417,7 @@ class TransactionJournal(_Sidecar):
                 )
                 state = (snapshot or {}).get("files", {}).get(str(source))
                 if source_id == "original" and state is None:
-                    value = source.read_bytes()
+                    value = self.current_bytes(source)
                 elif not state or not state["exists"]:
                     raise GlassError("Export snapshot does not contain the target file")
                 else:
@@ -1359,7 +1462,7 @@ class TransactionJournal(_Sidecar):
             entry["recorded_after_sha256"] = {}
             for unit in units:
                 path = self._path(unit)
-                current = path.read_bytes() if path.exists() else None
+                current = self.current_bytes(path)
                 if unit["kind"] == "text_file" and current != (
                     unit["after_text"].encode("utf-8")
                     if unit.get("after_exists", True)
@@ -1510,6 +1613,10 @@ class TransactionJournal(_Sidecar):
         active = [t for t in self.list_transactions() if t.get("status") == "active"]
         if not active:
             return []
+        if self.snapshot_backend:
+            self.revert_to("original")
+            ids = {t["tx_id"] for t in active}
+            return [t for t in self.list_transactions() if t["tx_id"] in ids]
         sidecar_backup = self.path.read_bytes()
         file_backups: dict[Path, bytes | None] = {}
         for tx in active:
@@ -1561,7 +1668,7 @@ class TransactionJournal(_Sidecar):
             rebuilds = []
             for i, unit in enumerate(units):
                 path = self._path(unit)
-                current = path.read_bytes() if path.exists() else None
+                current = self.current_bytes(path)
                 originals[path] = current
                 staged = Path(directory) / f"{i}{path.suffix}"
                 staged.write_bytes(current or b"")
@@ -1726,8 +1833,12 @@ class TransactionJournal(_Sidecar):
             (Path(path), staged.read_bytes() if staged.exists() else None)
             for path, staged in prepared.items()
         ]
+        if self.snapshot_backend and any(
+            self.snapshot_backend.owns(path) for path, _ in changes
+        ):
+            return self._publish_domain(changes, data, originals)
         if any(
-            (path.read_bytes() if path.exists() else None) != original
+            (self.current_bytes(path)) != original
             for path, original in originals.items()
         ):
             raise GlassConflictError("Target changed while preparing the transaction")

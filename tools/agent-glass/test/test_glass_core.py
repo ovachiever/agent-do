@@ -165,6 +165,30 @@ class TargetTests(TempCase):
         with self.assertRaises(core.GlassError):
             self.anchor("pdf")
 
+    def test_table_qualified_citation_delegates_past_excel(self):
+        from surfaces import GlassSurfaceAdapter, temporary_surfaces
+
+        def citation(label, token):
+            if token == "Overview::Revenue!B4":
+                return core.CitationPill(
+                    label,
+                    "test_numbers_cell",
+                    {"sheet": "Overview", "table": "Revenue", "cell": "B4"},
+                )
+            return None
+
+        adapter = GlassSurfaceAdapter(
+            kind="test_numbers",
+            anchor_kind="test_numbers_cell",
+            extract_citation=citation,
+        )
+        with temporary_surfaces(adapter):
+            pills = core.extract_citations("[Overview::Revenue!B4] [Overview!B4]")
+        self.assertEqual(
+            [pill["kind"] for pill in pills], ["test_numbers_cell", "sheet_range"]
+        )
+        self.assertEqual(pills[0]["locator"]["table"], "Revenue")
+
 
 class MarginaliaTests(TempCase):
     def setUp(self):
