@@ -672,7 +672,10 @@ def parse_anchor_spec(kind: str, spec: str | None) -> dict[str, Any]:
 def extract_citations(text: str, locators=()) -> list[dict[str, Any]]:
     result = []
     seen = set()
-    tokens = [(match[0], match[1]) for match in re.finditer(r"\[([^\[\]\n]+)\]", text)]
+    tokens = [
+        (match[0], match[0][1:-1])
+        for match in re.finditer(r"\[\[[^\[\]\n]+\]\]|\[[^\[\]\n]+\]", text)
+    ]
     tokens.extend(
         (value, value.strip().removeprefix("[").removesuffix("]"))
         for value in locators
@@ -1429,7 +1432,13 @@ class TransactionJournal(_Sidecar):
                 self._publish(prepared, data, originals)
         return copy.deepcopy(entry)
 
-    def undo(self, tx_id: str, *, cells: set[tuple[str, str]] | None = None):
+    def undo(
+        self,
+        tx_id: str,
+        *,
+        cells: set[tuple[str, str]] | None = None,
+        verifier: Callable | None = None,
+    ):
         with self.locked() as data:
             transactions = data.get("transactions", [])
             index = next(
@@ -1476,6 +1485,11 @@ class TransactionJournal(_Sidecar):
                             "Structural workbook changed since recording", ids
                         )
             with self._stage(units, inverse=True, later=later) as (prepared, originals):
+                if verifier is not None:
+                    evidence = verifier(prepared)
+                    if not isinstance(evidence, dict) or evidence.get("ok") is not True:
+                        raise GlassError("Domain undo verification failed")
+                    entry.setdefault("undo_verifications", {}).update(evidence)
                 if remaining:
                     entry.setdefault("original_units", copy.deepcopy(entry["units"]))
                     entry["units"][0]["cells"] = remaining
