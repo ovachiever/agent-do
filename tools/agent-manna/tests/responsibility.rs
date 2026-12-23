@@ -287,6 +287,37 @@ impl Fixture {
     fn show(&self, id: &str) -> Value {
         self.run("builder", &["lead", "show", id, "--json"])["responsibility"].clone()
     }
+    fn linked_worktree(&self) -> PathBuf {
+        let path = self.temp.path().join("worker");
+        let out = self
+            .command(Path::new("git"), "builder")
+            .args(["worktree", "add", "-q", "-b", "worker"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(path.join(".git").is_file());
+        path
+    }
+    fn assert_completion_drop(&self, item: &str, action: &str) {
+        let drops = self.coord("lead-a", &["drops", "--json"]);
+        let matching: Vec<_> = drops["drops"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|drop| drop["for_work"]["item"] == item && drop["for_work"]["action"] == action)
+            .collect();
+        assert_eq!(matching.len(), 1, "{drops}");
+        let drop = matching[0];
+        assert_eq!(drop["for_work"]["role"], "lead");
+        assert_eq!(drop["for_work"]["principal"]["session"], "lead-a");
+        assert!(drop["for_agent_id"].is_string(), "{drop}");
+        assert_eq!(drop["delivery"]["recipient"]["state"], "resolved");
+    }
     fn deny(&self, actor: &str, args: &[&str], message: &str) {
         let out = self.cmd(actor, args).output().unwrap();
         assert!(
@@ -731,7 +762,7 @@ fn partial_board_transaction_recovers_once_and_catchup_is_replayable() {
     );
     f.run("allocator", &["managed", "recover", "board", "--json"]);
     let events = f.coord("allocator", &["work", "sync", "--json"])["events"].clone();
-    assert!(events.as_array().unwrap().len() > 0);
+    assert!(!events.as_array().unwrap().is_empty());
     assert_eq!(
         f.coord("allocator", &["work", "sync", "--json"])["events"],
         events
@@ -1096,9 +1127,77 @@ fn failure_after_commit_recovers_notification_without_repeating_appointment() {
 }
 
 #[test]
+fn linked_worktree_submit_reads_relative_report_and_emits_lead_completion() {
+    let f = Fixture::new();
+    f.apply(&f.request("first", "appoint", "project", 0, Some("lead-a"), "lead"));
+    let worktree = f.linked_worktree();
+    parse(
+        f.cmd("builder", &["claim", &f.item])
+            .current_dir(&worktree)
+            .output()
+            .unwrap(),
+    );
+    fs::write(f.root.join("report.md"), "Wrong primary checkout report").unwrap();
+    let report = "Verified result from the linked worker checkout";
+    fs::write(worktree.join("report.md"), report).unwrap();
+    let submitted = parse(
+        f.cmd(
+            "builder",
+            &["submit", &f.item, "--report", "report.md", "--json"],
+        )
+        .current_dir(&worktree)
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(submitted["success"], true);
+    let events = ManagedStore::new(&f.root).events_for(&f.item).unwrap();
+    let reports: Vec<_> = events
+        .iter()
+        .filter(|event| event.action == "report")
+        .collect();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].detail.as_ref().unwrap()["report"]["report"],
+        report
+    );
+    assert!(!worktree.join(".manna/lifecycle.jsonl").exists());
+    f.assert_completion_drop(&f.item, "report");
+}
+
+#[test]
+fn linked_worktree_unmanaged_done_emits_lead_completion_without_pending_outbox() {
+    let f = Fixture::new();
+    f.apply(&f.request("first", "appoint", "project", 0, Some("lead-a"), "lead"));
+    let worktree = f.linked_worktree();
+    parse(
+        f.cmd("builder", &["claim", &f.other])
+            .current_dir(&worktree)
+            .output()
+            .unwrap(),
+    );
+    let out = f
+        .cmd("builder", &["done", &f.other])
+        .current_dir(&worktree)
+        .output()
+        .unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("Completion outbox pending"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Completion outbox pending"));
+    let done = parse(out);
+    assert_eq!(done["issue"]["status"], "done");
+    let events = ManagedStore::new(&f.root).events_for(&f.other).unwrap();
+    assert_eq!(
+        events.iter().filter(|event| event.action == "done").count(),
+        1
+    );
+    assert!(!worktree.join(".manna/lifecycle.jsonl").exists());
+    f.assert_completion_drop(&f.other, "done");
+}
+
+#[test]
 fn copied_board_cannot_rebind_responsibility_to_a_replica_authority() {
     let f = Fixture::new();
     f.apply(&f.request("first", "appoint", "project", 0, Some("lead-a"), "lead"));
+    f.run("builder", &["claim", &f.item]);
     assert!(f
         .command(Path::new("git"), "builder")
         .args(["add", ".manna"])
@@ -1138,6 +1237,24 @@ fn copied_board_cannot_rebind_responsibility_to_a_replica_authority() {
             .output()
             .unwrap(),
     );
+    assert_ne!(project["project"]["authority_id"], f.authority);
+    assert!(replica.join(".git").is_dir());
+    fs::write(replica.join("report.md"), "Detached replica report").unwrap();
+    let out = f
+        .cmd(
+            "builder",
+            &["submit", &f.item, "--report", "report.md", "--json"],
+        )
+        .current_dir(&replica)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("authority_unavailable"));
+    assert!(!ManagedStore::new(&replica)
+        .events_for(&f.item)
+        .unwrap()
+        .iter()
+        .any(|event| event.action == "report"));
     let mut request = f.request(
         "replica-transfer",
         "transfer",

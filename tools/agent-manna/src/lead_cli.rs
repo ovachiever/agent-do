@@ -112,7 +112,7 @@ fn coord_read(args: &[&str]) -> Result<Value, String> {
 
 pub(super) fn project_authority(board_id: &str, authority_id: &str) -> Result<PathBuf, String> {
     let view = coord_read(&["project", "inspect", "--json"])?;
-    let root = std::fs::canonicalize(".").map_err(|e| e.to_string())?;
+    let root = std::fs::canonicalize(crate::board_root()).map_err(|e| e.to_string())?;
     if view["contract"] != "coord-project/1"
         || view["migration"]["phase"] != "active"
         || view["project"]["board_id"] != board_id
