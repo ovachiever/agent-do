@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- `agent-do glass` provides an Ask & Edit visual companion across PDFKit documents, native Microsoft Excel, Web pages, and iOS Simulator/macOS apps:
+  - Native Excel hosting uses `ExcelDesktopAdapter`, LaunchServices, and indexed AppleEvents to open or reuse workbooks, track active-space window geometry, adhere the companion panel, read selections, flush unsaved edits, and navigate citations. Plain-English answers remain separate from an expandable Formula Mechanics drawer labeled How it works.
+  - Enterprise formula graph evaluation and delta integrity gating verify workbook edits before publication. Untouched, unchanged legacy errors remain auditable; introduced errors, errors in mutated cells, and cycles block edits.
+  - An airy smoked-glass masthead and contrast-safe platters frame a 13-scene pixel-art progress arena: four Discovery scenes, four Craft scenes, and five Boss Encounters, with fill/drain gauges and elapsed stage timers.
+  - PDF/workbook open prewarms eligible `agy` workers in a persistent NDJSON/OAuth stream pool. Model controls select Gemini Neon/Carbon, Claude Opus/Sonnet, GPT Astra/Sol, or protected API routes.
+  - Source-backed PDF reflow uses a prose delta gate and lossless page splicing with compaction. Orphan PDF edits preserve vector content through region surgery. Original seals, deterministic selective Undo, named checkpoints, and clean exports share the xattr + SHA-256 document vault across moves and renames.
+
+- `coord`, `manna`, and `hygiene` orchestration:
+  - `coord work continue <item> [--note <text>]` resumes the claimed worker. Codex `server_overloaded` capacity recovery retries twice, after 15s and 45s, then escalates the third consecutive failure to the Lead (`mn-1aedf2`).
+  - Dispatch inherits the caller's `$TMUX` socket unless explicitly overridden; causal dispatch ownership takes precedence over a generic Lead appointment for worker routing (`mn-d20c39`).
+  - Antigravity dispatch pins session-only alt-screen and copy-on-select settings. Holy-socket dispatch enables tmux mouse, clipboard, and passthrough options (`mn-11d767`).
+  - Verified repository rename healing atomically rehomes Coord authority and migration paths under the project lock, preserves replica/tamper refusals, and retires stale same-board Serve aliases (`0e3c6f46`).
+  - Hygiene Stop receipts bound waiver summaries and skip unchanged touches while preserving checks on changed content (`mn-56ca5b`).
+
 - `agent-do hygiene` now enforces timeless present-tense evergreen documentation and live registry inventory synchronization under `doc_rot` (`mn-113ad9`):
   - `changelog-voice-in-evergreen-doc` flags temporal release-delta phrasing (`now supports/uses/...`, `as of vX.Y`, `new in X.Y`, `newly supported`, `previously only`, `(formerly ...)`) across evergreen canonical docs while exempting `CHANGELOG.md`, release notes, migration guides, dated ADR/history paths, code blocks, inline code, HTML comments, and blockquotes.
   - `stale-doc-inventory` checks runtime counts and member coverage against `lib/runtimes.json`, enumerated `hooks/<runtime>/` directories against tracked hook directories, bundled tool counts against `registry.yaml`, model-role counts against `models.yaml`, and optional `.hygiene.yaml` `doc_facts` (`must_contain` / `forbid`), automatically triggering `--check-docs` across `Stop` (`agent-do-hygiene-stop-gate.py`), `--staged` (`pre-commit`), and `--turn-manifest` whenever inventory files change.

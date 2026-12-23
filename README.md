@@ -6,6 +6,8 @@
     ·
     <a href="#five-core-subsystems">Five Subsystems</a>
     ·
+    <a href="#2-design-and-interactive-glass-agent-do-design--agent-do-glass">Glass: Ask &amp; Edit</a>
+    ·
     <a href="#all-105-bundled-tools-by-domain">105 Tools</a>
     ·
     <a href="#native-hooks-across-seven-agent-runtimes">7 Runtimes</a>
@@ -50,9 +52,15 @@ agent-do manna dispatch --ready
 agent-do coord peers --active-only
 agent-do manna serve --open
 
-# Live-editing frontend design system (Cmd+K Ask Page + element HUD) and 3-viewport UI audit
-agent-do design init --explore 3
+# Ask & Edit beside live PDFs, Excel workbooks, Web pages, and Simulator/macOS apps
+agent-do glass binder.pdf
+agent-do glass model.xlsx
+agent-do glass --ios --metro
+agent-do glass --app MyApp
 agent-do glass http://localhost:3000 --watch --harness auto --model opus --effort high
+
+# Frontend design specification and 3-viewport UI audit
+agent-do design init --explore 3
 agent-do design audit http://localhost:3000 --json
 
 # Offline anti-slop prose linter (PDF/Office/Markdown, whole-manuscript --pool) & repo hygiene
@@ -74,7 +82,8 @@ agent-do find playwright
 | **Brittle one-off scripts:** Every session reinvents `curl` calls, throwaway Playwright scripts, and custom database connectors. | **105 verified tools (`agent-do <tool> <command>`):** Structured `--json` outputs, addressable `@e1` DOM snapshots, provider read-back verification, and CI-enforced `--help` drift checks. |
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
-| **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, live `Ask Page` (`Cmd+K`) browser chat with viewport screenshot eyes + Opus 5.5 / Gemini 4 Neon hands editing `.tsx`/`.css` on disk with `Undo`, and a 63-rule DOM + spatial vision gate. |
+| **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, and a 63-rule DOM + spatial vision gate. |
+| **Detached document and UI edits:** Copying screenshots, formulas, and page text into chat loses the live target and its change history. | **Ask & Edit companion (`glass`):** A smoked-glass blade beside native PDFKit, Microsoft Excel, Web, and iOS Simulator/macOS surfaces. Target a region, cell, or element; ask questions, apply verified edits, and selectively Undo. A 13-scene pixel-art arena streams turn progress. |
 | **AI filler in docs & repo mess:** Agents ship em-dash chains and buzzwords in docs/PDFs, or leave behind scratch files, broken doc links, and hardcoded local paths. | **Turn-end prose & repository hygiene gates (`deai` + `hygiene`):** `352` human-calibrated prose rules (with `--pool` manuscript pooling and 3-sentence rewrite context) across `.md`/`.pdf`/`.docx`/`.pptx`, plus sub-100ms leak, scratch-sprawl, code-safety, doc-link, and Git `pre-commit`/`pre-push` guards. |
 | **Context bloat from memory dumps:** Injecting thousands of tokens of old lessons at session start wastes context and gets ignored mid-turn. | **Zero-dump sensor tripwires (`zpc`):** Zero bytes injected at startup; leased, code-anchored warnings fire right before a matching command, file path, or prompt. |
 
@@ -90,13 +99,18 @@ Running five or ten agents against one repository requires separating *what work
 - **Automatic private vs. public repo mode:** On private repositories (`git_tracked: true`), `.manna/` and `.handoff/` travel with git history. On public repositories (`git_tracked: false`, auto-detected by `agent-do bootstrap` and `manna init --git-tracked auto`), both directories stay local on disk and gitignored so internal ticket history never leaks into public commits.
 - **Cryptographic session ownership & native dispatch:** Claims bind to an HMAC proof of the host runtime's verified session identity rather than a spoofable display name. `manna plan` computes parallel execution waves from dependency edges and file footprints; `manna dispatch` launches isolated `tmux` workers (recording Lead-to-worker spawn parentage so worker questions route straight back to the spawning Lead); `manna done` verifies landed `Manna: mn-xxxxxx` commit receipts and unblocks dependents atomically; and `manna reap` cleans up finished worktrees.
 - **Kernel-verified live coordination (`coord`):** Stored in common-Git `.git/coord` across linked worktrees. `coord` verifies session liveness against the OS kernel (`kill -0` plus exact process start time, defeating recycled PIDs and reused `tmux` panes). Agents declare roles (`builder`, `auditor`, `researcher`, `overseer`) and owned paths; overlapping builders receive immediate contention interrupts, and review artifacts or approvals move via durable file-pointer drops (`drp-*`) with host wakeup support (`coord-wake/1`).
+- **Bounded worker continuation:** `coord work continue <item> [--note <text>]` resumes the claimed worker. Codex capacity failures (`server_overloaded`) receive at most two automatic retries, after 15s and 45s; a third consecutive failure escalates to the Lead. Causal dispatch ownership takes precedence over a generic Lead appointment when routing questions and completion reports. Dispatch inherits the caller's `$TMUX` socket unless an explicit socket overrides it.
 - **Loopback web cockpit (`manna serve`):** Local HTTP + Server-Sent Events console rendering every board on the machine, live wave progress, reconciliation actions, and real-time `coord` session health.
 
 ---
 
 ### 2. Design and Interactive Glass (`agent-do design` + `agent-do glass`)
 
-`agent-do design` provides three commands (`init`, `asset`, `audit`) backed by a root `DESIGN.md` specification. `agent-do glass` opens the interactive workspace for Web, Simulator/macOS apps, PDF binders and Excel models:
+`agent-do glass` puts one **Ask & Edit** companion blade beside four live surfaces: PDF documents, Microsoft Excel workbooks, Web pages, and iOS Simulator/macOS apps. Ask a non-mutating question about the selection or request an edit that passes the target's verification gate. `agent-do design` supplies the frontend specification, assets, and audit through `init`, `asset`, and `audit`.
+
+![Glass Ask & Edit beside the Snickers Salad PDF, with Neon reading the target in the pixel-art progress arena](assets/agent-do-glass.jpg)
+
+*The airy smoked-glass blade beside `08 - Snickers Salad.pdf`: Gemini 4 Neon, the `READING TARGET` arena, and whole-PDF targeting. Highlight text or Option-drag an area to narrow the target.*
 
 ```bash
 # 1. Deal 3 orthogonal material archetypes across /proto-1..3, or compile locked DESIGN.md tokens
@@ -117,7 +131,22 @@ agent-do design audit http://localhost:3000 --json
 
 - **`design init`:** Compiles and lints CSS Color 4 OKLCH palettes, WCAG contrast ratios, fluid typography, and DTCG `{token.path}` references into `.design/tokens.css` and Tailwind v4 `@theme` blocks. During exploration (`--explore 3`), it inspects monorepo manifests and route topology to deal orthogonal directions from 50 human material archetypes paired with 21 layout macrostructures; `--lock` promotes the winner and prunes unselected prototype routes cleanly.
 - **`design asset`:** Produces editable `<svg>` vector groups bound to `var(--color-*)` and `var(--font-*)` tokens, pixel-registered RGBA foreground/midground/background depth plates (verifying `>= 99.9%` opaque Layer-0 background inpainting for zero-JS CSS scroll/pointer parallax), and `>= 1600px` Wikimedia Commons CC0/CC-BY photography with generated attribution components.
-- **`glass`:** Opens a Shadow-DOM Web HUD, native app overlay, PDFKit binder, or workbook studio. `inspect` shows landmarks and history; `ask` starts a non-mutating Challenge thread; `apply` verifies an explicit edit; `undo` reverts a selected transaction while preserving independent changes. Web source maps and native AX inspection connect selections to source. PDF edits reflow backing Markdown/HTML with a prose gate or use vector operations. Workbook edits recalculate formulas and refuse integrity failures. Threads and changes persist across CLI and HUD sessions. Conflicting undo requests name the later transactions and leave files untouched. Harness, model and effort selectors cover all four surfaces; PDF edits support source-manifest reflow and lossless orphan-region surgery.
+- **Native PDFKit binder (`agent-do glass binder.pdf`):** Highlight text or Option-drag a rectangular region to ask or edit. Source-backed binders (`.glass-sources.json` or `--source`) reflow Markdown/HTML through Print CSS under the 352-rule `deai` prose delta gate. Untouched pages splice losslessly, with PDF splice compaction. Standalone orphan PDFs use lossless vector region surgery with `auto`, `single_line`, or `wrap` fitting, preserving custom vector graphics. Reloads retain the page and scroll position.
+- **Native Microsoft Excel companion (`agent-do glass model.xlsx`):** On macOS, `AGENT_DO_GLASS_EXCEL_BACKEND=auto` opens or reuses the workbook in **Microsoft Excel.app** through LaunchServices. Indexed AppleEvents resolve the workbook, read live cell selections, navigate formula citations, and flush unsaved edits. The magnetic native blade tracks active-space window geometry and keeps plain-English answers separate from an expandable **Formula Mechanics** drawer labeled **How it works**. If Excel is absent, or the backend is `web`, Glass serves a loopback workbook studio. The enterprise formula dependency graph and delta integrity gate admit safe edits with untouched, unchanged legacy sheet errors while refusing introduced `#REF!`, `#VALUE!`, and `#NAME?` errors; cycles always block admission.
+- **Shadow-DOM Web HUD (`agent-do glass http://localhost:3000 --watch`):** Source maps connect element selections to source; `Cmd+K` opens whole-page chat. Scrub live design tokens or apply multi-file CSS/TSX patches with source verification and live reload.
+- **iOS Simulator / macOS Accessibility HUD (`agent-do glass --ios --metro`, `agent-do glass --app MyApp`):** AX-tree selection connects the live app to its sources. CSS/TSX/Swift edits use the application's existing Fast Refresh, Metro, or Swift Inject setup for reload verification.
+
+**13-scene pixel-art progress arena.** Live turn telemetry animates an airy smoked-glass workspace with contrast-safe text platters, fill/drain gauges, and elapsed stage timers:
+
+| Family | Scenes |
+| :--- | :--- |
+| Discovery | The Arcane Archive, The Star Cartographer, The Truth Lantern, The Crystal Still |
+| Craft | The Prism Atelier, The Arcane Architect, The Clockwork Ledger, The Rune Scribe |
+| Boss Encounters | Line-Wrap Hydra, Slop Wyrm, Layout Golem, Formula Lich, Drift Specter |
+
+**Cross-lab model selector and warm OAuth streams.** Switch between Gemini 4 Neon / Carbon (`agy`), Claude Opus / Sonnet (`claude`), GPT-6 Astra / Sol (`codex`), or direct API credentials. `--harness auto|claude|agy|codex|api`, `--model`, and `--effort` select the route. Opening PDF/workbook documents prewarms eligible `agy` workers in a persistent NDJSON/OAuth stream pool for multi-turn use; other harnesses retain their own transports. Provider caching and measured latency determine the speed benefit.
+
+**Deterministic Undo, Original, checkpoints, and export.** Before the first mutation, Glass seals **Original (Before Glass)**. Transactions live in `.dev/glass/` for repository targets or `~/.agent-do/glass/vault/<doc_id>/` for standalone documents. Extended attributes plus a locked SHA-256 index preserve vault identity across file moves and renames. Selective Undo merges source edits, recalculates cell inverses, and rebuilds source-backed PDFs without asking a model to reinterpret edits. Conflicts name the later transactions and leave files untouched. Named checkpoints (`--checkpoint`, `--revert`) and clean standalone exports (`--export PATH --from current|original|cp-ID`) use saved bytes.
 
 ```bash
 agent-do glass --ios --metro
