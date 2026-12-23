@@ -678,8 +678,14 @@ def open_native_document(
                         refresh()
                         selection()
                     elif kind == "request_elements":
-                        hierarchy = inspect_native_hierarchy(target, metro_url=None)
-                        send({"type": "elements", "items": hierarchy["elements"]})
+                        elements = (
+                            adapter.inspect_elements(target, session.path)
+                            if hasattr(adapter, "inspect_elements")
+                            else inspect_native_hierarchy(target, metro_url=None)[
+                                "elements"
+                            ]
+                        )
+                        send({"type": "elements", "items": elements})
                     elif kind == "clear_host_selection":
                         selected = adapter.read_selection(target, session.path)
                         suppressed_locator = (

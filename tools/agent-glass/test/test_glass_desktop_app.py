@@ -968,6 +968,23 @@ class NativeLoopTests(unittest.TestCase):
             {"type": "elements", "items": [{"id": "cell", "label": "B4"}]}, sent
         )
 
+    def test_surface_hierarchy_hook_owns_native_hud_elements(self):
+        elements = [
+            {"id": "android:1", "frame": {"x": 10, "y": 80, "width": 200, "height": 50}}
+        ]
+        self.adapter.inspect_elements = Mock(return_value=elements)
+        sent = self.run_loop([{"kind": "request_elements"}])
+        self.adapter.inspect_elements.assert_called_once_with(self.target, self.path)
+        self.assertIn({"type": "elements", "items": elements}, sent)
+
+    def test_surface_hierarchy_failure_does_not_substitute_host_chrome(self):
+        self.adapter.inspect_elements = Mock(
+            side_effect=core.GlassError("Device viewport unavailable")
+        )
+        sent = self.run_loop([{"kind": "request_elements"}])
+        self.assertFalse([m for m in sent if m.get("type") == "elements"])
+        self.assertTrue([m for m in sent if m.get("state") == "error"])
+
     def test_reload_error_unpauses_and_blocks_further_data_operations(self):
         self.model.return_value = self.edit("B4", 150)
         self.adapter.reload_from_disk.side_effect = OSError("reload failed")
