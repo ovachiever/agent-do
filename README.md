@@ -118,7 +118,7 @@ Running five or ten agents against one repository requires separating *what work
     <td><a href="assets/agent-do-glass-2-redesign.jpg"><img src="assets/agent-do-glass-2-redesign.jpg" alt="08 - Snickers Salad.pdf redesigned on disk into an orchard-green editorial hero banner, warm parchment canvas, pantry checkboxes, and numbered step cards with an inline Undo receipt" width="100%"></a></td>
   </tr>
   <tr>
-    <th colspan="2">3. Chained content edit on the redesigned PDF (8 -&gt; 16 apples, updated Step 02 prose math) + stacked selective Undo receipts</th>
+    <th colspan="2">3. Chained edit on the redesigned PDF (8 -&gt; 16 apples) + stacked Undo</th>
   </tr>
   <tr>
     <td colspan="2"><a href="assets/agent-do-glass-3-chained.jpg"><img src="assets/agent-do-glass-3-chained.jpg" alt="Chained recipe-doubling edit applied directly on top of the redesigned Snickers Salad PDF, updating 8 to 16 apples and Step 02 prose measurements with two independent Undo receipts in History (3)" width="100%"></a></td>
