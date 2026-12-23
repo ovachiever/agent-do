@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT / "tools/agent-glass"))
 sys.path.insert(0, str(ROOT / "lib"))
 
 import glass as design  # noqa: E402
-import glass_core
+import glass_core  # noqa: E402
 import glass_web_app as dc  # noqa: E402
 
 HERO_TSX = """import React from "react";
@@ -531,7 +531,11 @@ class LiveEditTests(unittest.TestCase):
         self.assertEqual(result["ok"], True, result)
         self.assertEqual(captured["role"], "code")
         self.assertIs(captured["json_schema"], dc.LIVE_EDIT_SCHEMA)
-        self.assertEqual(captured["timeout_seconds"], 180)
+        expected_model = glass_core.select_model(rec.session.model, rec.session.harness)
+        self.assertEqual(
+            captured["timeout_seconds"],
+            glass_core.effective_timeout(glass_core.MODELS[expected_model]),
+        )
         self.assertIn('className="gap-6 flex"', self.project.hero.read_text(encoding="utf-8"))
 
     def test_creds_hydration_skips_present_keys_and_never_openai(self) -> None:
@@ -915,7 +919,11 @@ class PageEditTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(captured["role"], "code")
         self.assertIs(captured["json_schema"], dc.PAGE_EDIT_SCHEMA)
-        self.assertEqual(captured["timeout_seconds"], 180)
+        expected_model = glass_core.select_model(rec.session.model, rec.session.harness)
+        self.assertEqual(
+            captured["timeout_seconds"],
+            glass_core.effective_timeout(glass_core.MODELS[expected_model]),
+        )
         self.assertEqual(result.get("model"), "anthropic/test")
 
     def test_page_prompt_passes_live_viewport_screenshot_and_hud_model_override(self) -> None:

@@ -25,7 +25,7 @@ import sys
 import tempfile
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -404,19 +404,78 @@ def classify_target(
     file_url = parsed.scheme == "file"
     if file_url and parsed.netloc not in {"", "localhost"}:
         raise GlassError("file URLs must refer to the local host")
-    if parsed.scheme and not (remote or file_url):
-        raise GlassError(f"Unsupported target scheme: {parsed.scheme}")
     suffix = Path(unquote(parsed.path) if remote or file_url else raw).suffix.lower()
+    from surfaces import registered_surfaces
+
+    local_path = (
+        None
+        if parsed.scheme and not file_url
+        else str(Path(unquote(parsed.path) if file_url else raw).expanduser().resolve())
+    )
+    # HTTP and the built-in file formats retain ownership of their targets.
+    if remote:
+        return GlassTarget(
+            "pdf" if suffix == ".pdf" else "web",
+            raw,
+            metro=metro,
+            session=normalized_session,
+        )
+    builtin_suffixes = {".pdf", ".xlsx", ".xlsm", ".csv", ".tsv", ".html", ".htm"}
+    if (parsed.scheme and not file_url) or suffix not in builtin_suffixes:
+        adapters = registered_surfaces()
+        for adapter in adapters:
+            matched = (
+                adapter.match_target(raw, parsed) if adapter.match_target else None
+            )
+            if matched is not None:
+                if isinstance(matched, GlassTarget):
+                    if matched.kind != adapter.kind:
+                        raise GlassError(
+                            "Surface classifier returned a different registered kind"
+                        )
+                    return replace(matched, metro=metro, session=normalized_session)
+                if matched != adapter.kind:
+                    raise GlassError(
+                        "Surface classifier must return its registered kind"
+                    )
+                return GlassTarget(
+                    matched,
+                    raw,
+                    path=local_path,
+                    metro=metro,
+                    session=normalized_session,
+                )
+        for adapter in adapters:
+            if (
+                parsed.scheme
+                and not file_url
+                and parsed.scheme.lower() in adapter.schemes
+            ) or (
+                local_path is not None
+                and suffix != ".md"
+                and suffix in adapter.suffixes
+            ):
+                return GlassTarget(
+                    adapter.kind,
+                    raw,
+                    path=local_path,
+                    metro=metro,
+                    session=normalized_session,
+                )
+    if parsed.scheme and not file_url:
+        raise GlassError(f"Unsupported target scheme: {parsed.scheme}")
     kind = (
         "pdf"
         if suffix == ".pdf"
-        else "excel"
-        if suffix in {".xlsx", ".xlsm", ".csv", ".tsv"}
-        else "web"
-        if remote or file_url
-        else "doc"
-        if suffix in {".md", ".html", ".htm"}
-        else None
+        else (
+            "excel"
+            if suffix in {".xlsx", ".xlsm", ".csv", ".tsv"}
+            else (
+                "web"
+                if file_url
+                else "doc" if suffix in {".md", ".html", ".htm"} else None
+            )
+        )
     )
     if kind is None:
         raise GlassError(f"Unsupported target: {raw}")
@@ -502,7 +561,12 @@ class GlassAnchor:
     excerpt: str | None = None
 
     def __post_init__(self):
-        if self.kind not in ANCHOR_KINDS or not self.anchor_id:
+        from surfaces import registered_anchor_kinds
+
+        if (
+            self.kind not in (ANCHOR_KINDS | registered_anchor_kinds())
+            or not self.anchor_id
+        ):
             raise GlassError("Invalid anchor kind or empty anchor_id")
         if not isinstance(self.locator, dict) or not isinstance(self.provenance, dict):
             raise GlassError("Anchor locator and provenance must be objects")
@@ -591,6 +655,17 @@ def parse_anchor_spec(kind: str, spec: str | None) -> dict[str, Any]:
                 result["column"] = int(match[3])
             return result
         return {"selector": spec}
+    from surfaces import surface_for_kind, surface_for_anchor_kind
+
+    adapter = surface_for_kind(kind) or surface_for_anchor_kind(kind)
+    if adapter:
+        locator = (
+            adapter.parse_anchor(spec) if adapter.parse_anchor else {"selector": spec}
+        )
+        if not isinstance(locator, dict):
+            raise GlassError("Surface anchor parser must return an object")
+        json.dumps(locator, allow_nan=False)
+        return locator
     raise GlassError(f"Unsupported anchor medium: {kind}")
 
 
@@ -626,6 +701,19 @@ def extract_citations(text: str, locators=()) -> list[dict[str, Any]]:
                 pass
         elif re.fullmatch(r".+\.[\w]+:[1-9]\d*(?::[1-9]\d*)?", token):
             pill = CitationPill(label, "doc_span", parse_anchor_spec("doc", token))
+        if pill is None:
+            from surfaces import registered_surfaces
+
+            for adapter in registered_surfaces():
+                if adapter.extract_citation:
+                    candidate = adapter.extract_citation(label, token)
+                    if candidate is not None:
+                        pill = (
+                            candidate
+                            if isinstance(candidate, CitationPill)
+                            else CitationPill(**candidate)
+                        )
+                        break
         if pill:
             key = json.dumps(pill.to_dict(), sort_keys=True)
             if key not in seen:
@@ -666,9 +754,11 @@ class MarginaliaStore(_Sidecar):
             "answer": answer,
             "mechanics": mechanics,
             "mechanics_open": mechanics_open,
-            "citations": copy.deepcopy(citations)
-            if citations is not None
-            else extract_citations(answer),
+            "citations": (
+                copy.deepcopy(citations)
+                if citations is not None
+                else extract_citations(answer)
+            ),
             "suggested_edit": suggested_edit,
             "model": model,
             "created_at": _now(),

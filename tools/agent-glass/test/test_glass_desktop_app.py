@@ -116,14 +116,14 @@ class AdapterTests(unittest.TestCase):
     def test_launchservices_transport_uses_argv_and_reports_errors(self):
         app = Path("/Applications/Microsoft Excel.app")
         with patch.object(desktop.subprocess, "run") as run:
-            desktop._launch_excel(app, self.path)
+            desktop.launch_mac_app(app, self.path)
             self.assertEqual(
                 run.call_args.args[0], ["/usr/bin/open", "-a", str(app), str(self.path)]
             )
             self.assertNotIn("shell", run.call_args.kwargs)
             run.side_effect = subprocess.CalledProcessError(1, "open", stderr="denied")
             with self.assertRaisesRegex(core.GlassError, "denied"):
-                desktop._launch_excel(app, self.path)
+                desktop.launch_mac_app(app, self.path)
 
     def test_open_passes_strings_as_arguments_and_targets_only_excel(self):
         self.lister.return_value = [window(owner="Other"), window(number=3)]
@@ -429,7 +429,7 @@ class AdapterTests(unittest.TestCase):
             desktop.subprocess, "run", return_value=SimpleNamespace(stdout="ok")
         ) as run:
             self.assertEqual(
-                desktop._osascript(
+                desktop.run_osascript(
                     desktop.PROBE_WORKBOOK_SCRIPT, [str(self.path), 'a"b']
                 ),
                 "ok",
@@ -622,6 +622,7 @@ class NativeLoopTests(unittest.TestCase):
         self.session.model_router = Mock(return_value=self.router)
         self.target = desktop.NativeTarget(**window(title=self.path.name))
         self.adapter = Mock(
+            spec=desktop.ExcelDesktopAdapter,
             target_hint=desktop.ExcelDesktopAdapter.target_hint,
             quick_start=desktop.ExcelDesktopAdapter.quick_start,
         )
@@ -686,12 +687,12 @@ class NativeLoopTests(unittest.TestCase):
         with (
             patch.object(
                 desktop,
-                "_osascript",
+                "run_osascript",
                 side_effect=AssertionError("Real AppleEvents prohibited"),
             ),
             patch.object(
                 desktop,
-                "_windows",
+                "list_cg_windows",
                 side_effect=AssertionError("Real discovery prohibited"),
             ),
             patch.object(desktop, "capture_target_screenshot", side_effect=screenshot),

@@ -37,6 +37,7 @@ from glass_core import (
 from glass_harness import DEFAULT_MODEL, WarmHarnessPool
 import glass_excel as excel
 import glass_pdf as pdf
+from surfaces import surface_for_kind, registered_edit_schemas
 
 
 EDIT_ITEM_SCHEMAS = {
@@ -140,6 +141,19 @@ EDIT_ITEM_SCHEMAS = {
 }
 
 
+def get_edit_item_schema(schema_key: str) -> dict:
+    if schema_key in EDIT_ITEM_SCHEMAS:
+        return EDIT_ITEM_SCHEMAS[schema_key]
+    schemas = registered_edit_schemas()
+    if schema_key not in schemas:
+        raise GlassError(f"Unknown edit schema: {schema_key}")
+    return schemas[schema_key]
+
+
+def get_interact_schema(schema_key: str) -> dict:
+    return interact_schema(schema_key)
+
+
 def edit_plan_schema(schema_key: str) -> dict:
     return {
         "type": "object",
@@ -149,7 +163,7 @@ def edit_plan_schema(schema_key: str) -> dict:
             "summary": {"type": "string"},
             "edits": {
                 "type": "array",
-                "items": EDIT_ITEM_SCHEMAS[schema_key],
+                "items": get_edit_item_schema(schema_key),
             },
         },
     }
@@ -312,7 +326,7 @@ def interact_schema(schema_key):
             "description": "One public status sentence. No private reasoning.",
         },
         "summary": {"type": "string"},
-        "edits": {"type": "array", "items": EDIT_ITEM_SCHEMAS[schema_key]},
+        "edits": {"type": "array", "items": get_edit_item_schema(schema_key)},
         "answer": {"type": "string"},
         "mechanics": {"type": "string"},
         "citations": {"type": "array", "items": {"type": "string"}},
@@ -357,25 +371,36 @@ def steps_for_process(process, *, target_kind, model_title, localized):
             else ("selected component" if localized else "application sources")
         )
     )
+    adapter = surface_for_kind(target_kind)
+    if adapter:
+        subject = adapter.subject_singular if localized else adapter.subject_plural
     if scene["action"] == "answer":
         locate, thinking, publish = {
             "explain": (
                 f"Reading {subject}",
                 "unpacking meaning & context",
-                "Verifying page citations"
-                if pdf_target
-                else "Verifying cell references"
-                if workbook
-                else "Verifying source references",
+                (
+                    "Verifying page citations"
+                    if pdf_target
+                    else (
+                        "Verifying cell references"
+                        if workbook
+                        else "Verifying source references"
+                    )
+                ),
             ),
             "synthesize": (
                 f"Scanning {subject}",
                 "connecting cross-section threads",
-                "Anchoring page citations"
-                if pdf_target
-                else "Anchoring sheet references"
-                if workbook
-                else "Anchoring source references",
+                (
+                    "Anchoring page citations"
+                    if pdf_target
+                    else (
+                        "Anchoring sheet references"
+                        if workbook
+                        else "Anchoring source references"
+                    )
+                ),
             ),
             "audit": (
                 f"Gathering claims & figures from {subject}",
@@ -383,19 +408,29 @@ def steps_for_process(process, *, target_kind, model_title, localized):
                 "Pinpointing discrepancies",
             ),
             "lineage": (
-                "Inspecting cells & upstream inputs"
-                if workbook
-                else f"Inspecting {subject} & source references",
-                "tracing formula chain"
-                if workbook
-                else "tracing evidence to its source",
-                "Confirming calculated values"
-                if workbook
-                else "Confirming page provenance"
-                if pdf_target
-                else "Confirming source dependencies",
+                (
+                    "Inspecting cells & upstream inputs"
+                    if workbook
+                    else f"Inspecting {subject} & source references"
+                ),
+                (
+                    "tracing formula chain"
+                    if workbook
+                    else "tracing evidence to its source"
+                ),
+                (
+                    "Confirming calculated values"
+                    if workbook
+                    else (
+                        "Confirming page provenance"
+                        if pdf_target
+                        else "Confirming source dependencies"
+                    )
+                ),
             ),
         }[process]
+        if adapter:
+            publish = adapter.citation_step_label
         return [
             {"id": "locate", "label": locate},
             {"id": "think", "label": f"{model_title} {thinking}"},
@@ -418,10 +453,14 @@ def steps_for_process(process, *, target_kind, model_title, localized):
     verify = (
         "Verifying and typesetting"
         if pdf_target
-        else "Recalculating dependent formulas"
-        if workbook
-        else "Applying live source patch"
+        else (
+            "Recalculating dependent formulas"
+            if workbook
+            else "Applying live source patch"
+        )
     )
+    if adapter:
+        verify = adapter.verify_step_label
     return [
         {"id": "locate", "label": f"{operation[0]} {subject}"},
         {"id": "think", "label": f"{model_title} {operation[1]}"},
@@ -467,11 +506,9 @@ def compute_progress_state(
     rows = [
         {
             **step,
-            "state": "done"
-            if i < position
-            else "active"
-            if i == position
-            else "pending",
+            "state": (
+                "done" if i < position else "active" if i == position else "pending"
+            ),
         }
         for i, step in enumerate(steps)
     ]
@@ -510,6 +547,9 @@ def compute_progress_state(
 
 
 def _strip_null_edit_fields(edits, schema_key):
+    if schema_key not in EDIT_ITEM_SCHEMAS:
+        # Plugin schemas own their null semantics (for example SQL NULL).
+        return edits
     cleaned = []
     for item in edits if isinstance(edits, list) else []:
         if not isinstance(item, dict):
@@ -664,6 +704,21 @@ class GlassSession:
     def __init__(self, target, options=None, *, router=None):
         self.target, self.options = target, options
         self.path = Path(target.path) if target.path else None
+        self._surface = surface_for_kind(target.kind)
+        if (
+            self._surface
+            and self._surface.requires_local_file
+            and not (
+                self.path is not None
+                and (
+                    self.path.is_file()
+                    or (self._surface.allows_package_dir and self.path.is_dir())
+                )
+            )
+        ):
+            raise GlassError(
+                f"{self._surface.kind} target must be an existing local file"
+            )
         if target.kind in {"pdf", "excel"} and (
             self.path is None or not self.path.is_file()
         ):
@@ -674,7 +729,15 @@ class GlassSession:
             sidecar,
             target_path=self.path,
             cell_applier=apply_cells,
-            rebuild_callback=self._rebuild_pdf if target.kind == "pdf" else None,
+            rebuild_callback=(
+                (
+                    lambda prepared, output: self._surface.rebuild_callback(
+                        self, prepared, output
+                    )
+                )
+                if self._surface and self._surface.rebuild_callback
+                else self._rebuild_pdf if target.kind == "pdf" else None
+            ),
         )
         self._cache_lock = threading.RLock()
         self._pdf_cache = None
@@ -914,6 +977,8 @@ class GlassSession:
             briefing["stylesheets"] = styles
         elif self.target.kind == "excel":
             briefing["sheets"] = list(self._workbook_model().sheets)
+        if self._surface and self._surface.target_briefing:
+            briefing.update(self._surface.target_briefing(self))
         return json.dumps(briefing)
 
     def _printer(self):
@@ -954,6 +1019,8 @@ class GlassSession:
 
     def _needs_visual_evidence(self, anchor, prompt, *, editing):
         kind, loc = self.target.kind, anchor.locator
+        if self._surface and self._surface.needs_visual_evidence:
+            return self._surface.needs_visual_evidence(self, anchor, prompt, editing)
         if kind == "excel":
             if loc.get("visual_context"):
                 return True
@@ -1002,6 +1069,18 @@ class GlassSession:
             return visual or any(
                 not row.lines or any(line.get("ocr") for line in row.lines)
                 for row in pages
+            )
+        if self._surface:
+            return visual or any(
+                loc.get(key)
+                for key in (
+                    "rect",
+                    "rect_pt",
+                    "bounds",
+                    "region",
+                    "marquee",
+                    "visual_context",
+                )
             )
         if kind in {"web", "native_app"}:
             region = any(
@@ -1088,7 +1167,11 @@ class GlassSession:
             "checkpoints": history["checkpoints"],
             "original": history["original"],
             "capabilities": {
-                "can_export": self.target.kind in {"pdf", "excel", "doc"},
+                "can_export": (
+                    self._surface.can_export
+                    if self._surface
+                    else self.target.kind in {"pdf", "excel", "doc"}
+                ),
                 "passive": bool(self.option("passive", False)),
             },
             "model_controls": {
@@ -1133,7 +1216,7 @@ class GlassSession:
             prompt,
             context=self._model_context(context),
             images=pictures,
-            json_schema=INTERACT_SCHEMA[schema_key],
+            json_schema=get_interact_schema(schema_key),
             system_prompt=INTERACT_PROMPT + "\n" + grammar,
             on_progress=on_progress,
         )
@@ -1396,11 +1479,11 @@ class GlassSession:
             "columns": [
                 {
                     "column": excel.coordinate(1, col)[:-1],
-                    "header": describe((sheet.name, excel.coordinate(header, col)))[
-                        "value"
-                    ]
-                    if header
-                    else None,
+                    "header": (
+                        describe((sheet.name, excel.coordinate(header, col)))["value"]
+                        if header
+                        else None
+                    ),
                 }
                 for col in range(c1, c2 + 1)
             ],
@@ -1487,7 +1570,8 @@ class GlassSession:
 
     def save_checkpoint(self, label=None):
         cp = self.journal.save_checkpoint(
-            label, tracked_paths=[self.path] if self.path else []
+            label,
+            tracked_paths=[self.path] if self.path and self.path.is_file() else [],
         )
         return {"checkpoint": cp, **self.history()}
 
@@ -1500,6 +1584,16 @@ class GlassSession:
             self._invalidate_cache()
 
     def export_copy(self, dest_path, *, source_id="current"):
+        if self._surface:
+            if not self._surface.can_export:
+                raise GlassError("Export Copy is not supported for this surface")
+            if self._surface.export_copy:
+                return self._surface.export_copy(self, dest_path, source_id=source_id)
+            if self.path and self.path.is_file():
+                return self.journal.export_snapshot(
+                    self.path, dest_path, source_id=source_id
+                )
+            raise GlassError("This surface requires an export hook")
         if self.target.kind not in {"pdf", "excel", "doc"} or self.path is None:
             raise GlassError("Export Copy is only supported for file targets")
         return self.journal.export_snapshot(self.path, dest_path, source_id=source_id)
@@ -1572,6 +1666,16 @@ class GlassSession:
         return {"cleared_transactions": count, **self.history()}
 
     def anchor(self, select=None):
+        if self._surface:
+            if self._surface.default_anchor:
+                return self._surface.default_anchor(self, select)
+            return GlassAnchor(
+                uuid.uuid4().hex,
+                self._surface.anchor_kind,
+                select or self._surface.whole_label,
+                parse_anchor_spec(self.target.kind, select),
+                {"target": self.target.raw_target},
+            )
         locator = parse_anchor_spec(self.target.kind, select)
         kind = {
             "pdf": "pdf_region",
@@ -1606,6 +1710,17 @@ class GlassSession:
     def context(
         self, anchor, question="", *, images=False, editing=False, lossless=False
     ):
+        if self._surface:
+            if self._surface.build_context is None:
+                raise GlassError(f"{self._surface.kind} does not provide context")
+            return self._surface.build_context(
+                self,
+                anchor,
+                question,
+                images=images,
+                editing=editing,
+                lossless=lossless,
+            )
         kind, loc = self.target.kind, anchor.locator
         pictures = []
         if kind == "pdf":
@@ -2063,9 +2178,11 @@ class GlassSession:
             "locate",
             "",
             action="edit",
-            process="fix_layout"
-            if self.router.localized_request(instruction, anchor)
-            else "draft",
+            process=(
+                "fix_layout"
+                if self.router.localized_request(instruction, anchor)
+                else "draft"
+            ),
         )
         context, pictures, schema_key, grammar = self._edit_context(anchor, instruction)
         self._progress(on_progress, "think", "")
@@ -2077,6 +2194,28 @@ class GlassSession:
         )
 
     def _edit_context(self, anchor, instruction):
+        if self._surface:
+            if self._surface.edit_context:
+                context, pictures, schema_key, grammar = self._surface.edit_context(
+                    self, anchor, instruction
+                )
+            else:
+                context, pictures = self.context(
+                    anchor,
+                    instruction,
+                    editing=True,
+                    images=self._needs_visual_evidence(
+                        anchor, instruction, editing=True
+                    ),
+                )
+                schema_key, grammar = (
+                    self._surface.default_schema_key,
+                    self._surface.grammar,
+                )
+            get_edit_item_schema(schema_key)
+            context["selection"] = anchor.locator
+            self.router.briefing = self.target_briefing()
+            return context, pictures, schema_key, grammar
         context, pictures = self.context(
             anchor,
             instruction,
@@ -2138,12 +2277,51 @@ class GlassSession:
     ):
         kind = self.target.kind
         self._progress(on_progress, "verify", "")
-        if self.path is not None and context.get("artifact_sha256"):
+        if (
+            self.path is not None
+            and self.path.is_file()
+            and context.get("artifact_sha256")
+        ):
             if (
                 hashlib.sha256(self.path.read_bytes()).hexdigest()
                 != context["artifact_sha256"]
             ):
                 raise GlassConflictError("Target changed while the edit was planned")
+        if self._surface:
+            if self.option("passive", False):
+                raise GlassError("Passive mode does not permit edits")
+            if (
+                not isinstance(plan.get("summary"), str)
+                or not isinstance(plan.get("edits"), list)
+                or not plan["edits"]
+            ):
+                raise GlassError("Edit plan requires a summary and nonempty edits")
+            if self._surface.apply_edits is None:
+                raise GlassError(f"{self._surface.kind} does not support edits")
+            try:
+                outcome = self._surface.apply_edits(
+                    self,
+                    instruction,
+                    anchor,
+                    context,
+                    schema_key,
+                    plan,
+                    on_progress=on_progress,
+                    allow_rewrite=allow_rewrite,
+                )
+                if "transaction" in outcome:
+                    return {"transaction": outcome["transaction"]}
+                self._progress(on_progress, "publish", "")
+                tx = self.journal.apply(
+                    plan["summary"],
+                    anchor.label,
+                    outcome["units"],
+                    verifications=outcome.get("verifications", {}),
+                    verifier=outcome.get("verifier"),
+                )
+                return {"transaction": tx}
+            finally:
+                self._invalidate_cache()
         if schema_key == "pdf_source":
             resolve_pdf_source_edit_paths(
                 plan.get("edits", []), context["sources"], self.path.parent
@@ -2439,6 +2617,13 @@ class GlassSession:
         )
 
     def undo(self, tx_id=None):
+        if self._surface and self._surface.undo:
+            if self.option("passive", False):
+                raise GlassError("Passive mode does not permit edits")
+            try:
+                return self._surface.undo(self, tx_id)
+            finally:
+                self._invalidate_cache()
         active = [
             t for t in self.journal.list_transactions() if t["status"] == "active"
         ]
@@ -2504,16 +2689,16 @@ class _TurnProgress:
         self.action = (
             "answer"
             if mode in {"ask", "passive"} or passive
-            else "edit"
-            if mode == "apply"
-            else None
+            else "edit" if mode == "apply" else None
         )
         self.process = (
             "explain"
             if self.action == "answer"
-            else ("fix_layout" if self.localized else "draft")
-            if self.action == "edit"
-            else None
+            else (
+                ("fix_layout" if self.localized else "draft")
+                if self.action == "edit"
+                else None
+            )
         )
         self.steps = self._steps()
         self.thread = threading.Thread(target=self._tick, daemon=True)
@@ -2523,6 +2708,13 @@ class _TurnProgress:
             subject = {"pdf": "document", "excel": "workbook"}.get(
                 self.target_kind, "application"
             )
+            adapter = surface_for_kind(self.target_kind)
+            if adapter:
+                subject = (
+                    adapter.subject_singular
+                    if self.localized
+                    else adapter.subject_plural
+                )
             return [
                 {"id": "locate", "label": f"Reading {subject} target"},
                 {
@@ -2611,7 +2803,8 @@ class _TurnProgress:
 def open_document(session, args):
     try:
         session.prewarm_async()
-        if session.target.kind not in {"pdf", "excel"}:
+        surface = surface_for_kind(session.target.kind)
+        if session.target.kind not in {"pdf", "excel"} and surface is None:
             raise GlassError("Open expects a Web, native, PDF or workbook target")
         if getattr(args, "reset", False):
             if args.passive:
@@ -2619,6 +2812,10 @@ def open_document(session, args):
             session.revert_all(clear_threads=True, lock_baseline=True)
         elif getattr(args, "fresh", False):
             session.clear_threads()
+        if surface:
+            from surfaces import open_surface_document
+
+            return open_surface_document(session, args, surface)
         if session.target.kind == "excel":
             from glass_desktop_app import ExcelDesktopAdapter, open_native_document
 
@@ -2821,11 +3018,15 @@ def open_document(session, args):
                             session,
                             event.get("prompt", ""),
                             anchor,
-                            mode="interact"
-                            if kind == "interact"
-                            else "ask"
-                            if kind in {"ask_selection", "doc_prompt"}
-                            else "apply",
+                            mode=(
+                                "interact"
+                                if kind == "interact"
+                                else (
+                                    "ask"
+                                    if kind in {"ask_selection", "doc_prompt"}
+                                    else "apply"
+                                )
+                            ),
                             passive=args.passive,
                         ) as on_progress:
                             if kind == "interact":

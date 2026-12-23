@@ -1,0 +1,465 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="glass-token" content="__GLASS_TOKEN__">
+  <title>Glass · Surface studio</title>
+  <style>
+    /* Document stage with the established frosted Glass companion. */
+    :root { --paper:#fff; --stock:#f3f6f8; --ink:#192b39; --muted:#566875; --rule:#d6dfe5; --blue:#195fb5; --select:#e6f0ff; --error:#a32626; }
+    * { box-sizing:border-box; }
+    body { margin:0; color:var(--ink); background:var(--stock); font:14px/1.45 "Helvetica Neue", Helvetica, Arial, sans-serif; font-variant-numeric:tabular-nums; }
+    button,input,textarea,select { font:inherit; }
+    button { cursor:pointer; color:inherit; border:1px solid var(--rule); background:var(--paper); padding:7px 11px; border-radius:3px; }
+    button:hover { background:var(--select); }
+    button:disabled { opacity:.5; cursor:not-allowed; }
+    :focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+    header { min-height:68px; display:flex; align-items:center; gap:24px; padding:12px 24px; background:var(--paper); border-bottom:1px solid var(--rule); }
+    .brand { font-size:25px; letter-spacing:-1.2px; font-weight:600; }
+    #filename { font-size:28px; line-height:1.2; font-weight:500; flex:1; min-width:0; margin:0; overflow-wrap:anywhere; }
+    .subtle { color:var(--muted); font-size:12px; }
+    #health { font-size:12px; }
+    .layout { display:grid; grid-template-columns:minmax(0,1fr) 320px; height:calc(100dvh - 68px); position:relative; }
+    main { min-height:0; min-width:0; display:flex; flex-direction:column; background:var(--paper); }
+    .pill { color:var(--blue); font-size:12px; padding:3px 7px; border-radius:14px; }
+    #surfaceStage { position:relative; overflow:auto; flex:1; min-height:0; padding:24px; text-wrap:pretty; }
+    [data-glass-select] { cursor:pointer; }
+    [data-glass-select].glass-selected { outline:2px solid var(--blue); outline-offset:3px; }
+    #regionToggle[aria-pressed=true] { background:var(--select); border-color:var(--blue); }
+    .glass-marquee { position:absolute; pointer-events:none; border:2px solid #38bdf8; background:#38bdf822; z-index:20; }
+    aside { --paper:#263845; --stock:#20313e; --ink:#f8fafc; --muted:#a8b8cc; --rule:#50606d; --blue:#a6ceff; --select:#354c5c; color:var(--ink); border-left:1px solid var(--rule); display:flex; flex-direction:column; min-height:0; background:rgba(8,19,36,.72); -webkit-backdrop-filter:blur(28px) saturate(1.4); backdrop-filter:blur(28px) saturate(1.4); }
+    aside :focus-visible { outline-color:#b6d7ff; }
+    .blade-header { position:relative; flex-shrink:0; border-bottom:1px solid rgba(125,211,252,.18); }
+    .blade-masthead { min-height:46px; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:8px 12px; background:linear-gradient(135deg, #09172a 0%, #102a4c 100%); border-top:1px solid rgba(56,189,248,.45); border-bottom:1px solid rgba(125,211,252,.18); }
+    .blade-brand { display:flex; align-items:center; gap:7px; white-space:nowrap; font-size:15px; letter-spacing:-.3px; }
+    .blade-brand svg { width:22px; height:22px; flex-shrink:0; color:#38bdf8; }
+    .brand-agent { color:#94a3b8; font-weight:500; }
+    .brand-glass { color:#38bdf8; font-weight:700; }
+    .blade-nav { min-height:36px; display:flex; align-items:center; justify-content:space-between; gap:6px; padding:4px 12px; background:#09172a80; }
+    .drawer-tabs { display:flex; padding:2px; border:1px solid rgba(125,211,252,.18); border-radius:6px; background:#09172a80; }
+    .drawer-tabs button { padding:3px 8px; font-size:12px; white-space:nowrap; border:0; background:transparent; border-radius:4px; }
+    .drawer-tabs button[aria-selected=true] { background:#173e60; color:#bae6fd; font-weight:600; }
+    #newChat { flex-shrink:0; padding:4px 6px; font-size:12px; border-color:transparent; background:transparent; color:#bae6fd; }
+    #modelPill { flex-shrink:0; border-radius:16px; padding:4px 10px; font-size:12px; color:#bae6fd; background:#102a4c; border-color:#38bdf866; }
+    #modelPill:hover,#newChat:hover,.drawer-tabs button:hover { background:#173e60; }
+    #modelMenu { position:absolute; top:100%; left:12px; right:12px; z-index:10; padding:10px; background:#20313e; border:1px solid var(--rule); border-radius:8px; }
+    .model-options { display:grid; grid-template-columns:1fr 1fr; gap:4px; }
+    .model-options button[aria-pressed=true] { background:#526b7c; }
+    #modelMenu details { margin-top:8px; }
+    #modelMenu summary { cursor:pointer; padding:4px; }
+    #modelMenu select { width:100%; margin:4px 0; color:var(--ink); background:var(--stock); border:1px solid var(--rule); padding:5px; }
+    .drawer-body { padding:16px; overflow:auto; flex:1; min-height:0; overflow-wrap:anywhere; }
+    .empty { color:var(--muted); padding:16px 0; line-height:1.6; }
+    .thread,.receipt,.quick-start,.composer-dock { background:rgba(9,22,40,.82); border:1px solid rgba(125,211,252,.18); border-radius:8px; }
+    .quick-start { margin:0; padding:14px; }
+    .quick-start div + div { margin-top:16px; }
+    .quick-start dt { color:#38bdf8; font-size:12px; font-weight:600; margin-bottom:4px; }
+    .quick-start dd { margin:0; color:#cbd5e1; font-size:12px; line-height:1.6; text-wrap:pretty; }
+    .thread { padding:12px; margin-bottom:18px; }
+    .thread h3,.change h3 { font-size:14px; font-weight:600; margin:8px 0; }
+    .answer { white-space:pre-wrap; line-height:1.6; }
+    .thread button { font-size:12px; margin:3px 3px 0 0; }
+    .glass-mechanics { color:#b8c7da; font-size:12px; margin:8px 0; padding:7px 9px; border-radius:6px; background:rgba(125,211,252,.05); }
+    .glass-mechanics summary { cursor:pointer; }
+    .glass-mechanics p { white-space:pre-wrap; margin:7px 0 0; }
+    aside .pill { color:#bddbff; border-color:#597085; background:transparent; }
+    .receipt { padding:10px; margin-bottom:16px; border-left:3px solid #34d399; color:#86efac; }
+    .receipt button { float:right; font-size:12px; padding:2px 7px; }
+    .receipt p { margin:0; }
+    .progress-card { margin-top:12px; padding:12px; border:1px solid #38bdf84d; border-radius:8px; background:linear-gradient(145deg,#102a4cdd,#09172aeb); backdrop-filter:blur(16px); }
+    .step-elapsed { margin-left:auto; flex-shrink:0; color:#7dd3fc; font-variant-numeric:tabular-nums; }
+    #progressSteps { list-style:none; margin:0; padding:0; display:grid; gap:7px; font-size:12px; }
+    #progressSteps li { display:flex; align-items:center; gap:8px; color:#94a3b8; }
+    #progressSteps li[data-state=active] { color:#eef4f8; }
+    #progressSteps li[data-state=done] { color:#7dd3fc; }
+    #progressSteps li[data-state=failed] { color:#ffc2bb; }
+    .step-mark { display:inline-block; width:12px; height:12px; line-height:12px; flex-shrink:0; text-align:center; }
+    [data-state=active] .step-mark { border:1.5px solid #38bdf84d; border-top-color:#7dd3fc; border-radius:50%; animation:progress-spin .9s linear infinite; }
+    #progressThought { margin:8px 0 0; color:#b1c2ce; font-size:12px; line-height:1.5; min-height:0; }
+    #progressConnection { margin:6px 0 0; color:#ffc2bb; font-size:11px; }
+    .boss-arena { width:100%; height:68px; margin-bottom:12px; border-radius:7px; border:1px solid rgba(56,189,248,.35); image-rendering:pixelated; position:relative; overflow:hidden; background:url('/assets/sprites/arena-bg.png') center bottom / cover; }
+    .prism-hero-sprite,.prism-slash-sprite,.boss-foe-sprite { position:absolute; bottom:0; background-size:400% 100%; background-repeat:no-repeat; image-rendering:pixelated; }
+    .prism-hero-sprite { left:8px; width:48px; height:48px; background-image:url('/assets/sprites/prism-hero.png'); animation:battle-frames .9s steps(1) infinite; }
+    .prism-slash-sprite { left:42px; width:34px; height:34px; bottom:6px; background-image:url('/assets/sprites/prism-slash.png'); animation:slash-flight 1.2s linear infinite,slash-frames .4s steps(1) infinite; }
+    .boss-foe-sprite { right:8px; width:50px; height:50px; background-image:url('/assets/sprites/boss-golem.png'); animation:battle-frames 1.2s steps(1) infinite; }
+    .boss-hud { position:absolute; z-index:1; top:4px; left:7px; right:7px; display:flex; align-items:center; gap:8px; }
+    #bossName { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#e0f2fe; font:700 10px ui-monospace,monospace; text-transform:uppercase; text-shadow:0 1px 2px #09172a; }
+    .boss-health { margin-left:auto; width:38%; flex-shrink:0; height:5px; background:#09172acc; overflow:hidden; border-radius:2px; box-shadow:0 0 5px #38bdf866; }
+    #bossHp { height:100%; width:100%; background:repeating-linear-gradient(to right,#38bdf8 0 6px,transparent 6px 8px); transition:width .35s linear; }
+    .boss-arena[data-gauge=drain].hit .boss-foe-sprite { background-position:100% 0; animation:boss-recoil .24s steps(1) both; }
+    .boss-arena.complete .prism-hero-sprite { animation:none; background-position:100% 0; }
+    .boss-arena.complete .prism-slash-sprite,.progress-card.failed .prism-slash-sprite { display:none; }
+    .boss-arena.victory .boss-foe-sprite { background-position:100% 0; animation:boss-defeat .65s ease-out both; }
+    .boss-arena[data-gauge=fill].complete .boss-foe-sprite { animation:none; background-position:100% 0; opacity:1; }
+    .progress-card.failed .boss-arena * { animation:none; }
+    @keyframes progress-spin { to { transform:rotate(360deg); } }
+    @keyframes battle-frames { 0%,100% { background-position:0 0; } 33.333% { background-position:33.333333% 0; } 66.667% { background-position:66.666667% 0; } }
+    @keyframes slash-frames { 0% { background-position:0 0; } 25% { background-position:33.333333% 0; } 50% { background-position:66.666667% 0; } 75%,100% { background-position:100% 0; } }
+    @keyframes slash-flight { 0% { left:42px; opacity:0; } 15%,75% { opacity:1; } 100% { left:calc(100% - 64px); opacity:0; } }
+    @keyframes boss-recoil { 0% { filter:brightness(1.8); } 50%,100% { filter:brightness(1); } }
+    @keyframes boss-defeat { to { opacity:0; } }
+    @media(prefers-reduced-motion:reduce) { .progress-card * { animation:none !important; transition:none !important; } .prism-slash-sprite { display:none; } .boss-arena.victory .boss-foe-sprite { opacity:.3; } }
+    .history-actions { display:flex; align-items:center; gap:8px; padding:12px; flex-wrap:wrap; border-bottom:1px solid var(--rule); }
+    .history-actions button { font-size:12px; padding:6px 8px; }
+    .version-node { position:relative; border-left:1px solid #69818d; margin-left:5px; padding:0 0 22px 17px; }
+    .version-node::before { content:''; position:absolute; left:-4px; top:8px; width:7px; height:7px; border-radius:50%; background:#b8cad6; }
+    .version-node.checkpoint::before { background:#e5c276; }
+    .checkpoint h3 { color:#f2d492; }
+    .version-node.original { border-left-color:transparent; }
+    .version-node button { font-size:12px; padding:3px 7px; margin:4px 4px 0 0; }
+    .cell-change { display:flex; align-items:center; gap:5px; flex-wrap:wrap; font-size:12px; margin:8px 0; }
+    .cell-change span { flex:1; min-width:65px; white-space:pre-wrap; }
+    .change details summary { margin:8px 0; cursor:pointer; color:var(--muted); font-size:12px; }
+    .composer-dock { margin:0 12px 12px; flex-shrink:0; }
+    form.composer { padding:12px; }
+    textarea { width:100%; resize:vertical; min-height:88px; border:1px solid var(--rule); color:#f8fafc; background:#060d18e6; padding:10px; border-radius:5px; }
+    textarea::placeholder { color:#a8b8cc; opacity:1; }
+    .composer-actions { display:flex; align-items:center; justify-content:space-between; gap:10px; margin-top:8px; }
+    .selection-chip { display:flex; gap:5px; align-items:center; margin-bottom:8px; padding:6px 8px; border:1px solid rgba(125,211,252,.18); border-radius:6px; background:#09172a80; color:var(--muted); font-size:12px; }
+    .selection-chip.selected { color:#7dd3fc; border-color:#38bdf866; }
+    #anchorLabel { min-width:0; overflow-wrap:anywhere; }
+    #clearSelection { flex-shrink:0; margin-left:auto; border:0; background:transparent; padding:0 5px; }
+    #replyContext { font-size:12px; margin-bottom:8px; color:#f2d492; }
+    .primary { background:#195fb5; color:white; border-color:#195fb5; }
+    .primary:hover { background:#114b92; }
+    .status-line { padding:6px 12px 10px; }
+    #status { font-size:11px; color:var(--muted); }
+    #status.bad { color:#ffc2bb; }
+    .layout.blade-collapsed { grid-template-columns:minmax(0,1fr); }
+    .layout.blade-collapsed aside { display:none; }
+    dialog { width:min(620px,90vw); border:1px solid var(--rule); border-radius:6px; padding:24px; color:var(--ink); }
+    dialog::backdrop { background:#192b3970; }
+    dialog h2 { margin:0 0 12px; font-size:22px; }
+    dialog textarea { min-height:160px; font-family:monospace; }
+    dialog footer { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+    [hidden] { display:none !important; }
+    @media(max-width:1024px) {
+      button,select,input { min-height:44px; min-width:44px; }
+    }
+    @media(max-width:900px) {
+      header { display:grid; grid-template-columns:minmax(0,1fr) auto auto; grid-template-areas:"brand region companion" "title title health"; padding:12px; gap:12px; }
+      .brand { grid-area:brand; }
+      #filename { grid-area:title; font-size:22px; }
+      #health { grid-area:health; }
+      #regionToggle { grid-area:region; }
+      #toggleBlade { grid-area:companion; }
+      .header-note { display:none; }
+      .layout { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(260px,40dvh) auto; height:auto; }
+      .layout.blade-collapsed { grid-template-rows:minmax(360px,calc(100dvh - 140px)); }
+      aside { position:static; width:auto; min-height:550px; border-left:0; border-top:1px solid var(--rule); }
+      .drawer-body { overflow:visible; flex:1 0 auto; }
+      #surfaceStage { padding:16px; }
+    }
+  </style>
+</head>
+<body>
+  <header><div class="brand">Glass</div><h1 id="filename">Surface studio</h1><span id="subtitle" class="header-note subtle"></span><span id="health" role="status"></span><button id="regionToggle" aria-pressed="false">Region</button><button id="toggleBlade" aria-expanded="true" aria-controls="blade" title="Toggle companion">Companion</button></header>
+  <div class="layout">
+    <main id="surfaceMain" aria-label="Document surface"><div id="surfaceStage"></div></main>
+    <aside id="blade" aria-label="Surface companion">
+      <div class="blade-header">
+        <div class="blade-masthead">
+          <div class="blade-brand" aria-label="agent-do glass"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="m12 2 9 5-9 5-9-5Z" fill="currentColor" fill-opacity=".15"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></svg><span class="brand-agent">agent-do</span><span class="brand-glass">glass</span></div>
+          <button id="modelPill" aria-expanded="false" aria-controls="modelMenu">Neon ⌄</button>
+        </div>
+        <div class="blade-nav">
+          <div class="drawer-tabs" role="tablist" aria-label="Companion views"><button id="chatTab" role="tab" aria-selected="true" aria-controls="chat">Ask &amp; Edit</button><button id="historyTab" role="tab" aria-selected="false" aria-controls="history">History</button></div>
+          <button id="newChat" title="Start a fresh thread. Edits and checkpoints stay in History.">+ New</button>
+        </div>
+        <div id="modelMenu" hidden>
+          <div class="model-options" aria-label="Model"><button data-model="neon">Neon</button><button data-model="carbon">Carbon</button><button data-model="opus">Opus 5.5</button><button data-model="sonnet">Sonnet 5.5</button><button data-model="astra">Astra</button><button data-model="sol">Sol</button></div>
+          <details><summary>Effort</summary><select id="effort" aria-label="Effort"><option value="auto" selected>Auto</option><option value="low">Low</option><option value="medium">Med</option><option value="high">High</option><option value="xhigh">XHigh</option><option value="max">Max</option></select></details>
+          <details><summary>Route</summary><select id="harness" aria-label="Route"><option value="auto">Auto (OAuth)</option><option value="claude">Claude</option><option value="agy">Agy</option><option value="codex">Codex</option><option value="api">API</option></select></details>
+        </div>
+      </div>
+      <div id="historyActions" class="history-actions" hidden><button id="saveCheckpoint">+ Save Checkpoint</button><button id="exportCopy" title="Export Copy (⌘⇧S)">Export Copy…</button></div>
+      <div id="chat" class="drawer-body" role="tabpanel" aria-labelledby="chatTab"></div><div id="history" class="drawer-body" role="tabpanel" aria-labelledby="historyTab" hidden></div>
+      <footer class="composer-dock">
+      <form class="composer" id="askForm">
+        <div class="selection-chip"><span id="anchorLabel"></span><button id="clearSelection" type="button" aria-label="Use whole target">×</button></div>
+        <div id="replyContext" hidden>Replying to a thread <button id="cancelReply" type="button">×</button></div>
+        <textarea id="question" aria-label="Ask a question or describe a live edit…" placeholder="Ask a question or describe a live edit…" required></textarea>
+        <div class="composer-actions"><button class="primary" id="send" type="submit">Send</button></div>
+      </form>
+      <div class="status-line"><span id="status" role="status" aria-live="polite">Loading surface</span></div>
+      </footer>
+    </aside>
+  </div>
+  <dialog id="checkpointDialog"><form id="checkpointForm"><h2>Save Checkpoint</h2><label for="checkpointLabel">Label (optional)</label><input id="checkpointLabel" maxlength="200" autocomplete="off"><footer><button type="button" id="cancelCheckpoint">Cancel</button><button type="submit" class="primary">Save Checkpoint</button></footer></form></dialog>
+  <template id="progressTemplate">
+    <article class="progress-card" aria-label="Surface progress" hidden>
+      <div id="bossEncounter" class="boss-arena" aria-label="Prism Hero encounter" hidden>
+        <div id="sceneActor" class="prism-hero-sprite" aria-hidden="true"></div>
+        <div id="sceneMote" class="prism-slash-sprite" aria-hidden="true"></div>
+        <div id="bossFoe" class="boss-foe-sprite" aria-hidden="true"></div>
+        <div class="boss-hud"><strong id="bossName"></strong><div class="boss-health" role="progressbar" aria-label="Encounter health" aria-valuemin="0" aria-valuemax="100"><div id="bossHp"></div></div></div>
+      </div>
+      <ul id="progressSteps" aria-label="Turn stages"></ul>
+      <p id="progressThought" role="status" aria-live="polite" hidden></p>
+      <p id="progressConnection" role="status" hidden></p>
+    </article>
+  </template>
+  <script>
+    'use strict';
+    const $ = id => document.getElementById(id);
+    const state = { book:null, selection:null, model:'neon', busy:false, region:false };
+    const token = document.querySelector('meta[name="glass-token"]').content;
+    const progressCard = $('progressTemplate').content.firstElementChild.cloneNode(true);
+    let progressTurn=null, progressHideTimer=null, bossHitTimer=null;
+    const text = (tag, value, cls) => { const el=document.createElement(tag); el.textContent=value ?? ''; if(cls) el.className=cls; return el; };
+    const status = (message, bad=false) => { $('status').textContent=message; $('status').classList.toggle('bad',bad); };
+    async function api(path, body, options={}) {
+      const response = await fetch(path, {...options,...(body === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json','X-Glass-Token':token},body:JSON.stringify(body)})});
+      const value=await response.json(); if(!response.ok) throw new Error(value.error || 'Surface request failed'); return value;
+    }
+    const modelNames={neon:'Neon',carbon:'Carbon',opus:'Opus 5.5',sonnet:'Sonnet 5.5',astra:'Astra',sol:'Sol'};
+    function renderProgress(snapshot) {
+      const feed=$('chat'), atBottom=feed.scrollHeight-feed.scrollTop-feed.clientHeight<48;
+      if(!progressCard.isConnected)feed.append(progressCard);
+      progressCard.hidden=false;
+      progressCard.classList.toggle('finished',!snapshot.active);
+      progressCard.classList.toggle('failed',!!snapshot.failed);
+      const list=$('progressSteps');
+      if(list.children.length!==snapshot.steps.length){list.replaceChildren();for(const step of snapshot.steps){const row=text('li','');row.append(text('span','','step-mark'),text('span','','step-label'));row.firstChild.setAttribute('aria-hidden','true');list.append(row);}}
+      snapshot.steps.forEach((step,i)=>{const row=list.children[i];row.dataset.state=step.state;row.setAttribute('aria-label',step.label+': '+step.state);row.firstChild.textContent=({done:'✓',pending:'○',failed:'!'})[step.state]||'';row.querySelector('.step-label').textContent=step.label;});
+      const elapsed=list.querySelector('.step-elapsed') || text('span','','step-elapsed');
+      const activeIndex=snapshot.steps.findIndex(step=>step.state==='active');
+      const elapsedRow=list.children[activeIndex<0?list.children.length-1:activeIndex];
+      if(elapsedRow)elapsedRow.append(elapsed);
+      updateProgressElapsed(snapshot.elapsed_ms);
+      const thought=(snapshot.thought || '').trim();
+      $('progressThought').hidden=!thought || snapshot.steps.some(step=>step.label.trim()===thought);
+      $('progressThought').textContent=$('progressThought').hidden?'':thought;
+      const arena=$('bossEncounter'), complete=snapshot.boss_mode===true&&!snapshot.active&&!snapshot.failed;
+      const gauge=snapshot.gauge_mode || 'drain', victory=complete&&gauge==='drain';
+      const hp=Math.max(0,Math.min(1,snapshot.boss_hp));
+      const bossName=snapshot.boss_name || '';
+      const bossKey=['hydra','wyrm','lich','specter'].find(name=>bossName.toLowerCase().includes(name)) || 'golem';
+      const prop=snapshot.prop_asset || 'boss-'+bossKey;
+      const hit=gauge==='drain'&&snapshot.boss_mode===true&&snapshot.active&&arena.dataset.prop===prop&&hp<Number(arena.dataset.hp);
+      arena.hidden=snapshot.boss_mode!==true;
+      arena.dataset.gauge=gauge;
+      arena.dataset.family=snapshot.scene_family || 'battle';
+      arena.setAttribute('aria-label',bossName || 'Work in progress');
+      arena.classList.toggle('complete',complete);
+      arena.classList.toggle('victory',victory);
+      if(hit){clearTimeout(bossHitTimer);arena.classList.remove('hit');void arena.offsetWidth;arena.classList.add('hit');bossHitTimer=setTimeout(()=>arena.classList.remove('hit'),240);}
+      else if(gauge!=='drain' || !snapshot.active || arena.dataset.prop!==prop){clearTimeout(bossHitTimer);arena.classList.remove('hit');}
+      arena.dataset.prop=prop;arena.dataset.hp=String(hp);
+      const sprite=asset=>'url("/assets/sprites/'+encodeURIComponent(asset)+'.png")';
+      arena.style.backgroundImage=sprite(snapshot.backdrop_asset || 'arena-bg');
+      $('sceneActor').style.backgroundImage=sprite(snapshot.actor_asset || 'prism-hero');
+      $('sceneMote').style.backgroundImage=sprite(snapshot.mote_asset || 'prism-slash');
+      $('bossFoe').style.backgroundImage=sprite(prop);
+      $('bossName').textContent=complete?(snapshot.scene_completion || (victory?'VICTORY!':'Complete')):bossName+(snapshot.failed?' · Stopped':'');
+      $('bossHp').style.width=(hp*100)+'%';
+      $('bossHp').parentElement.setAttribute('aria-label',gauge==='fill'?'Scene completion':'Encounter health');
+      $('bossHp').parentElement.setAttribute('aria-valuenow',String(Math.round(hp*100)));
+      if(atBottom)feed.scrollTop=feed.scrollHeight;
+    }
+    function updateProgressElapsed(milliseconds) {
+      const elapsed=progressCard.querySelector('.step-elapsed');
+      const value=(Math.max(0,milliseconds)/1000).toFixed(1)+'s';
+      if(elapsed && elapsed.textContent!==value)elapsed.textContent=value;
+    }
+    function beginProgress() {
+      clearTimeout(progressHideTimer);
+      const turn={id:crypto.randomUUID(),controller:new AbortController(),polling:false,timer:null,frame:null,observedAt:performance.now(),snapshot:{active:true,elapsed_ms:0,boss_mode:false,boss_name:'',boss_hp:1,thought:'',steps:[
+        {id:'locate',label:'Inspecting selection',state:'active'},
+        {id:'think',label:'Analyzing request',state:'pending'},
+      ]}};
+      progressTurn=turn;renderProgress(turn.snapshot);$('progressConnection').hidden=true;
+      $('chat').scrollTop=$('chat').scrollHeight;
+      const poll=async()=>{
+        if(turn.polling||progressTurn!==turn)return;
+        turn.polling=true;
+        try{const snapshot=await api('/api/progress',undefined,{signal:turn.controller.signal});if(progressTurn!==turn)return;if(snapshot.request_id===turn.id&&snapshot.active){turn.snapshot=snapshot;turn.observedAt=performance.now();renderProgress(snapshot);}$('progressConnection').hidden=true;}
+        catch(error){if(progressTurn===turn&&error.name!=='AbortError'){$('progressConnection').textContent='Progress unavailable. Waiting for the surface response.';$('progressConnection').hidden=false;}}
+        finally{turn.polling=false;}
+      };
+      const tick=()=>{if(progressTurn!==turn)return;updateProgressElapsed(turn.snapshot.elapsed_ms+performance.now()-turn.observedAt);turn.frame=requestAnimationFrame(tick);};
+      turn.frame=requestAnimationFrame(tick);
+      turn.timer=setInterval(poll,350);poll();return turn;
+    }
+    function endProgress(turn,completed) {
+      if(progressTurn!==turn)return;
+      clearInterval(turn.timer);cancelAnimationFrame(turn.frame);turn.controller.abort();progressTurn=null;
+      const snapshot=completed || {...turn.snapshot,active:false,failed:true,thought:'Stopped before completion',steps:turn.snapshot.steps.map(step=>({...step,state:step.state==='active'?'failed':step.state}))};
+      renderProgress(snapshot);$('progressConnection').hidden=true;
+      progressHideTimer=setTimeout(()=>{if(!progressTurn)progressCard.hidden=true;},snapshot.failed?2400:800);
+    }
+    function modelMenu(open) { $('modelMenu').hidden=!open;$('modelPill').setAttribute('aria-expanded',String(open)); }
+    function modelLabel() { $('modelPill').textContent=modelNames[state.model]+' ⌄';for(const button of document.querySelectorAll('[data-model]'))button.setAttribute('aria-pressed',String(button.dataset.model===state.model)); }
+    $('modelPill').onclick=()=>modelMenu($('modelMenu').hidden);
+    for(const button of document.querySelectorAll('[data-model]'))button.onclick=()=>{state.model=button.dataset.model;if(!state.effortChosen)$('effort').value='auto';modelLabel();modelMenu(false);};
+    $('effort').addEventListener('change',()=>{state.effortChosen=true;});
+    function context() {
+      return {...(state.selection||{}),model:state.model,harness:$('harness').value,...(state.effortChosen?{effort:$('effort').value}:{})};
+    }
+    function selectionLabel() {
+      $('anchorLabel').textContent=state.selection?.label || state.book?.whole_label || 'Whole target';
+      $('anchorLabel').title=state.book?.target_hint || '';
+      $('clearSelection').hidden=!state.selection;
+      $('anchorLabel').parentElement.classList.toggle('selected',Boolean(state.selection));
+      for(const element of $('surfaceStage').querySelectorAll('[data-glass-select]'))
+        element.classList.toggle('glass-selected',Boolean(state.selection?.select && element.dataset.glassSelect===state.selection.select));
+    }
+    function setSelection(spec,label,locator={}) {
+      clearReply(); state.selection={select:spec||null,label:label||spec||'Selected region',locator}; selectionLabel();
+    }
+    function clearSelection() { clearReply();state.selection=null;selectionLabel(); }
+    function navigateCitation(cite) {
+      const event=new CustomEvent('glass:navigate-citation',{detail:cite,cancelable:true});
+      if(!window.dispatchEvent(event))return;
+      const loc=cite.locator||{};
+      const spec=loc.spec||loc.selector||(typeof cite==='string'?cite:null);
+      const element=[...$('surfaceStage').querySelectorAll('[data-glass-select]')].find(el=>el.dataset.glassSelect===spec);
+      if(element){setSelection(spec,cite.label||element.dataset.glassLabel||spec,loc);element.scrollIntoView({block:'nearest'});}
+    }
+    function citation(cite) { const b=text('button',cite.label||String(cite),'pill');b.type='button';b.onclick=()=>navigateCitation(cite);return b; }
+    function blade(open) { document.querySelector('.layout').classList.toggle('blade-collapsed',!open);$('toggleBlade').setAttribute('aria-expanded',String(open)); }
+    function drawer(which) { $('historyActions').hidden=which!=='history';$('askForm').hidden=which!=='chat';for(const name of ['chat','history']){$(name).hidden=name!==which;$(name+'Tab').setAttribute('aria-selected',String(name===which));} }
+    function action(label,handler) { const button=text('button',label);button.type='button';button.onclick=handler;return button; }
+    function replyTo(item) { setSelection(null,item.anchor.label,item.anchor.locator);state.threadId=item.thread_id;$('replyContext').hidden=false;blade(true);drawer('chat');$('question').focus(); }
+    function clearReply() { state.threadId=null;$('replyContext').hidden=true; }
+    const mechanicsToggles=new Map();
+    function chat() {
+      const stream=$('chat');
+      stream.querySelectorAll('.glass-mechanics').forEach(details=>mechanicsToggles.set(details.dataset.turnKey,details.open));
+      stream.replaceChildren();
+      if(!state.book.chat_items.length){
+        const guide=text('dl','','quick-start');
+        for(const [label,description] of state.book.quick_start){const item=text('div','');item.append(text('dt',label),text('dd',description));guide.append(item);}
+        stream.append(guide);
+      }
+      for(const item of state.book.chat_items){
+        if(item.kind==='edit_receipt'){
+          const card=text('article','','receipt');const undo=action(item.can_undo?'Undo':'Undone',()=>mutate('/api/undo',{transaction_id:item.tx_id}));undo.disabled=!item.can_undo||state.book.capabilities.passive;card.append(undo,text('p','✎ '+item.summary));stream.append(card);continue;
+        }
+        if(item.status!=='open')continue;
+        const turn=item.turns[0],loc=item.anchor.locator,article=text('article','','thread');
+        article.append(text('span',item.anchor.label||state.book.whole_label,'subtle'));
+        article.append(text('h3',turn.question),text('p',turn.answer,'answer'));
+        if(turn.mechanics&&turn.mechanics.trim()){
+          const key=JSON.stringify([item.thread_id,item.turn_index]),details=text('details','','glass-mechanics');
+          details.dataset.turnKey=key;
+          details.append(text('summary','How it works'),text('p',turn.mechanics));
+          details.open=mechanicsToggles.has(key)?mechanicsToggles.get(key):Boolean(turn.mechanics_open);
+          details.addEventListener('toggle',()=>{if(details.isConnected)mechanicsToggles.set(key,details.open);});
+          article.append(details);
+        }
+        for(const cite of turn.citation_pills||turn.citations||[])article.append(citation(cite));
+        for(const contradiction of turn.contradictions||[])article.append(text('p',contradiction,'answer'));
+        article.append(action('Reply',()=>replyTo(item)));
+        const dismiss=action('×',()=>mutate('/api/delete_thread',{thread_id:item.thread_id}));dismiss.setAttribute('aria-label','Dismiss thread');article.append(dismiss);
+        stream.append(article);
+      }
+      stream.append(progressCard);
+    }
+    function history() {
+      const tree=$('history');tree.replaceChildren();
+      const count=state.book.active_edit_count;$('historyTab').textContent=count?'History ('+count+')':'History';
+      const nodes=[...state.book.transactions.map(tx=>({kind:'edit',...tx})),...state.book.checkpoints.map(cp=>({kind:'checkpoint',...cp}))].sort((a,b)=>b.created_at.localeCompare(a.created_at));
+      for(const node of nodes){
+        const article=text('article','','version-node change '+node.kind);
+        if(node.kind==='edit'){
+          article.append(text('h3',node.summary),text('p',node.anchor_label,'subtle'));
+          const undo=action(node.status==='active'?'Undo':node.status,()=>mutate('/api/undo',{transaction_id:node.tx_id}));
+          undo.disabled=node.status!=='active'||state.book.capabilities.passive;article.append(undo);
+        }else{
+          article.append(text('h3','★ Checkpoint '+node.number+(node.label?' · '+node.label:'')));
+          versionActions(article,node.checkpoint_id);
+        }
+        tree.append(article);
+      }
+      const original=text('article','','version-node change original');original.append(text('h3','◎ Original (Before Glass)'));versionActions(original,'original',!state.book.original.available);tree.append(original);
+    }
+    function versionActions(node,id,unavailable=false) { const revert=action('Revert',()=>mutate('/api/revert_to',{target_id:id}));revert.disabled=unavailable||state.book.capabilities.passive;const exp=action('Export…',()=>exportCopy(id));exp.disabled=!state.book.capabilities.can_export;node.append(revert,exp); }
+    async function exportCopy(source_id='current') {
+      if(state.busy)return;state.busy=true;status('Preparing copy…');
+      try{const response=await fetch('/api/export_download?'+new URLSearchParams({source_id}));if(!response.ok){const value=await response.json();throw new Error(value.error||'Export failed');}const blob=await response.blob(),url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download=state.book.name.replace(/(\.[^.]+)$/,'-copy$1');document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);status('Copy downloaded');}catch(error){status(error.message,true);}finally{state.busy=false;}
+    }
+    async function refresh() {
+      const firstLoad=!state.book;state.book=await api('/api/state');
+      if(state.threadId&&!state.book.chat_items.some(t=>t.thread_id===state.threadId))clearReply();
+      if(firstLoad){state.effortChosen=state.book.model_controls.effort_explicit;state.model=state.book.model_controls.model;for(const key of ['harness','effort'])$(key).value=state.book.model_controls[key];modelLabel();}
+      const surface=state.book.surface;
+      $('filename').textContent=surface.title||state.book.name;
+      $('subtitle').textContent=surface.subtitle||'';
+      $('health').textContent=typeof surface.health==='string'?surface.health:(surface.health?.label||'');
+      // Adapter HTML is trusted code; document content must be escaped by its owner.
+      if($('surfaceStage').dataset.html!==surface.view_html){$('surfaceStage').innerHTML=surface.view_html||'';$('surfaceStage').dataset.html=surface.view_html||'';}
+      selectionLabel();chat();history();
+      $('exportCopy').disabled=!state.book.capabilities.can_export;
+      if(surface.script && state.surfaceScript!==surface.script){
+        state.surfaceScript=surface.script;
+        const script=document.createElement('script');script.textContent=surface.script;
+        document.body.append(script);script.remove();
+      }
+      window.dispatchEvent(new CustomEvent('glass:surface-render',{detail:state.book}));
+      return state.book;
+    }
+    async function mutate(path,body) {
+      if(state.busy)return false;state.busy=true;status('Working…');
+      try{await api(path,body);await refresh();status('Saved');return true;}
+      catch(error){status(error.message,true);return false;}finally{state.busy=false;}
+    }
+    $('surfaceStage').addEventListener('click',event=>{
+      if(state.suppressClick){state.suppressClick=false;return;}
+      const element=event.target.closest('[data-glass-select]');
+      if(element)setSelection(element.dataset.glassSelect,element.dataset.glassLabel||element.dataset.glassSelect);
+    });
+    $('regionToggle').onclick=()=>{state.region=!state.region;$('regionToggle').setAttribute('aria-pressed',String(state.region));};
+    let marquee=null;
+    $('surfaceStage').addEventListener('pointerdown',event=>{
+      const stage=event.target.closest('[data-glass-marquee]');
+      if(!stage||event.button!==0||!(state.region||event.altKey))return;
+      event.preventDefault();const bounds=stage.getBoundingClientRect();
+      if(!bounds.width||!bounds.height)return;
+      const box=text('div','','glass-marquee');$('surfaceStage').append(box);
+      marquee={stage,bounds,start:[event.clientX,event.clientY],end:[event.clientX,event.clientY],box,id:event.pointerId};
+      $('surfaceStage').setPointerCapture(event.pointerId);
+    });
+    $('surfaceStage').addEventListener('pointermove',event=>{
+      if(!marquee||event.pointerId!==marquee.id)return;
+      const m=marquee,b=m.bounds;
+      m.end=[Math.max(b.left,Math.min(b.right,event.clientX)),Math.max(b.top,Math.min(b.bottom,event.clientY))];
+      const root=$('surfaceStage'),r=root.getBoundingClientRect();
+      Object.assign(m.box.style,{left:(Math.min(m.start[0],m.end[0])-r.left+root.scrollLeft)+'px',top:(Math.min(m.start[1],m.end[1])-r.top+root.scrollTop)+'px',width:Math.abs(m.end[0]-m.start[0])+'px',height:Math.abs(m.end[1]-m.start[1])+'px'});
+    });
+    $('surfaceStage').addEventListener('pointerup',event=>{
+      if(!marquee||event.pointerId!==marquee.id)return;
+      const m=marquee,b=m.bounds;marquee=null;m.box.remove();
+      $('surfaceStage').releasePointerCapture(event.pointerId);
+      const rect=[(Math.min(m.start[0],m.end[0])-b.left)/b.width,(Math.min(m.start[1],m.end[1])-b.top)/b.height,Math.abs(m.end[0]-m.start[0])/b.width,Math.abs(m.end[1]-m.start[1])/b.height].map(v=>Number(Math.max(0,Math.min(1,v)).toFixed(4)));
+      if(rect[2]>0&&rect[3]>0){state.suppressClick=true;setSelection(m.stage.dataset.glassSelect||null,m.stage.dataset.glassLabel||'Selected region',{rect});}
+    });
+    $('surfaceStage').addEventListener('pointercancel',()=>{if(marquee){marquee.box.remove();marquee=null;}});
+    $('chatTab').onclick=()=>drawer('chat');$('historyTab').onclick=()=>drawer('history');
+    $('toggleBlade').onclick=()=>blade($('toggleBlade').getAttribute('aria-expanded')!=='true');
+    $('newChat').onclick=async()=>{if(await mutate('/api/new_chat',{})){clearReply();$('question').value='';drawer('chat');}};
+    $('cancelReply').onclick=clearReply;
+    $('clearSelection').onclick=clearSelection;
+    $('saveCheckpoint').onclick=()=>{if(!state.busy){$('checkpointLabel').value='';$('checkpointDialog').showModal();$('checkpointLabel').focus();}};
+    $('cancelCheckpoint').onclick=()=>$('checkpointDialog').close();
+    $('checkpointForm').onsubmit=async event=>{event.preventDefault();if(await mutate('/api/save_checkpoint',{label:$('checkpointLabel').value||null}))$('checkpointDialog').close();};
+    $('exportCopy').onclick=()=>exportCopy();
+    document.addEventListener('keydown',event=>{
+      if(event.key==='Escape')modelMenu(false);
+      if(!(event.metaKey||event.ctrlKey))return;
+      if(event.key.toLowerCase()==='k'){event.preventDefault();clearSelection();$('question').focus();}
+      if(event.shiftKey&&event.key.toLowerCase()==='s'){event.preventDefault();exportCopy();}
+    });
+    $('question').addEventListener('keydown',event=>{if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();$('askForm').requestSubmit();}});
+    $('askForm').onsubmit=async event=>{
+      event.preventDefault();if(state.busy||!$('question').value.trim())return;
+      state.busy=true;$('send').disabled=true;const turn=beginProgress();let completed=null;status('Reading surface…');
+      try{const result=await api('/api/interact',{...context(),prompt:$('question').value,thread_id:state.threadId,progress_id:turn.id});completed=result.progress;$('question').value='';await refresh();status(result.intent==='apply'?'Saved':'Ready');$('chat').scrollTop=$('chat').scrollHeight;}
+      catch(error){status(error.message,true);}finally{endProgress(turn,completed);state.busy=false;$('send').disabled=false;}
+    };
+    window.GlassStudio={setSelection,clearSelection,refresh,api};
+    window.__GLASS_READY__=refresh().then(()=>{status('Ready');return true;}).catch(error=>{status(error.message,true);throw error;});
+  </script>
+</body>
+</html>

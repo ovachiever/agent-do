@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from functools import partial
 import re
 import subprocess
 import sys
@@ -31,16 +32,20 @@ class DesktopDocumentAdapter(Protocol):
 
     def is_available(self) -> bool: ...
     def open_and_target(
-        self, path: Path, *, sheet: str | None = None
+        self, path: Path | None, *, sheet: str | None = None
     ) -> NativeTarget: ...
-    def flush_unsaved_changes(self, target: NativeTarget, path: Path) -> bool: ...
+    def flush_unsaved_changes(
+        self, target: NativeTarget, path: Path | None
+    ) -> bool: ...
     def read_selection(
-        self, target: NativeTarget, path: Path
+        self, target: NativeTarget, path: Path | None
     ) -> dict[str, Any] | None: ...
     def navigate_citation(
-        self, target: NativeTarget, path: Path, citation: str
+        self, target: NativeTarget, path: Path | None, citation: str
     ) -> bool: ...
-    def reload_from_disk(self, target: NativeTarget, path: Path) -> NativeTarget: ...
+    def reload_from_disk(
+        self, target: NativeTarget, path: Path | None
+    ) -> NativeTarget: ...
 
 
 # Every user-controlled string travels in argv. Workbook lookup uses the full
@@ -238,32 +243,35 @@ end run
 )
 
 
-def _find_excel() -> Path | None:
-    for path in (
-        Path("/Applications/Microsoft Excel.app"),
-        Path.home() / "Applications/Microsoft Excel.app",
-    ):
-        if path.is_dir():
-            return path
+def find_mac_app(*app_names: str) -> Path | None:
+    for name in app_names:
+        filename = name if name.endswith(".app") else name + ".app"
+        for root in (
+            Path("/Applications"),
+            Path.home() / "Applications",
+            Path("/System/Applications"),
+        ):
+            path = root / filename
+            if path.is_dir():
+                return path
     return None
 
 
-def _launch_excel(excel_app_path: Path, path: Path) -> None:
+def launch_mac_app(
+    app_path: Path, target_path: Path | None = None, *, label: str = "application"
+) -> None:
+    command = ["/usr/bin/open", "-a", str(app_path)]
+    if target_path is not None:
+        command.append(str(target_path))
     try:
-        subprocess.run(
-            ["/usr/bin/open", "-a", str(excel_app_path), str(path)],
-            text=True,
-            capture_output=True,
-            check=True,
-            timeout=30,
-        )
+        subprocess.run(command, text=True, capture_output=True, check=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         raise GlassError(
-            f"Cannot open workbook in Microsoft Excel: {getattr(exc, 'stderr', None) or exc}"
+            f"Cannot open {label}: {getattr(exc, 'stderr', None) or exc}"
         ) from exc
 
 
-def _osascript(script: str, argv: list[str]) -> str:
+def run_osascript(script: str, argv: list[str], *, label: str = "AppleEvent") -> str:
     try:
         return subprocess.run(
             ["osascript", "-", *argv],
@@ -275,11 +283,11 @@ def _osascript(script: str, argv: list[str]) -> str:
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise GlassError(
-            f"Excel AppleEvent failed: {getattr(exc, 'stderr', None) or exc}"
+            f"{label} failed: {getattr(exc, 'stderr', None) or exc}"
         ) from exc
 
 
-def _windows() -> list[dict[str, Any]]:
+def list_cg_windows(*, label: str = "application") -> list[dict[str, Any]]:
     try:
         result = subprocess.run(
             [str(ensure_canvas_glass_binary()), "--list-windows"],
@@ -290,7 +298,7 @@ def _windows() -> list[dict[str, Any]]:
         )
         return json.loads(result.stdout)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise GlassError(f"Cannot discover Excel windows: {exc}") from exc
+        raise GlassError(f"Cannot discover {label} windows: {exc}") from exc
 
 
 class ExcelDesktopAdapter:
@@ -317,10 +325,12 @@ class ExcelDesktopAdapter:
         app_launcher=None,
         open_timeout: float = 60.0,
     ):
-        self.app_finder = app_finder or _find_excel
-        self.run = osascript_runner or _osascript
-        self.windows = window_lister or _windows
-        self.launch_app = app_launcher or _launch_excel
+        self.app_finder = app_finder or partial(find_mac_app, "Microsoft Excel")
+        self.run = osascript_runner or partial(run_osascript, label="Excel AppleEvent")
+        self.windows = window_lister or partial(list_cg_windows, label="Excel")
+        self.launch_app = app_launcher or partial(
+            launch_mac_app, label="workbook in Microsoft Excel"
+        )
         self.open_timeout = open_timeout
 
     def is_available(self) -> bool:
@@ -558,7 +568,11 @@ def open_native_document(
         ensure_canvas_glass_binary()
 
     # Opening is read-only; preserve pre-save bytes without creating history.
-    initial_bytes = session.path.read_bytes()
+    initial_bytes = (
+        session.path.read_bytes()
+        if getattr(session, "path", None) is not None and session.path.is_file()
+        else None
+    )
     target = adapter.open_and_target(session.path, sheet=getattr(args, "sheet", None))
     passive = bool(getattr(args, "passive", False))
     last_locator = suppressed_locator = None
@@ -586,7 +600,8 @@ def open_native_document(
             selected = adapter.read_selection(target, session.path)
             locator = selected["locator"] if selected else None
             if locator:
-                current_sheet = locator["sheet"]
+                if "sheet" in locator:
+                    current_sheet = locator["sheet"]
                 if suppressed_locator is not None and locator != suppressed_locator:
                     suppressed_locator = None
             visible = selected if locator != suppressed_locator else None
@@ -606,11 +621,15 @@ def open_native_document(
         def flush():
             if not synchronized:
                 raise GlassError(
-                    "Excel refresh failed; reopen Glass before further workbook operations"
+                    getattr(
+                        adapter,
+                        "refresh_failed_error",
+                        "Excel refresh failed; reopen Glass before further workbook operations",
+                    )
                 )
             if adapter.flush_unsaved_changes(target, session.path):
                 with session.journal.locked() as data:
-                    if not data.get("origin"):
+                    if initial_bytes is not None and not data.get("origin"):
                         session.journal._capture_origin(
                             data, {str(session.path): initial_bytes}
                         )
@@ -680,7 +699,11 @@ def open_native_document(
                             target, session.path, event.get("citation", "")
                         ):
                             raise GlassError(
-                                "Citation is not a worksheet cell reference"
+                                getattr(
+                                    adapter,
+                                    "citation_error",
+                                    "Citation is not a worksheet cell reference",
+                                )
                             )
                         selection()
                     elif kind == "model_controls":
@@ -717,48 +740,90 @@ def open_native_document(
                                     / "context"
                                     / f"{anchor_id}.png",
                                 )
-                                anchor = GlassAnchor(
-                                    anchor_id,
-                                    "sheet_range",
-                                    "Workbook region",
-                                    {
-                                        "sheet": current_sheet
-                                        or session.anchor().locator["sheet"],
-                                        "visual_context": {
-                                            "image": {
-                                                k: v
-                                                for k, v in shot.items()
-                                                if k != "path"
-                                            },
-                                            **{
-                                                k: event[k]
-                                                for k in (
-                                                    "capture_mode",
-                                                    "rect",
-                                                    "element",
-                                                )
-                                                if k in event
+                                if hasattr(adapter, "visual_anchor"):
+                                    anchor = adapter.visual_anchor(
+                                        session,
+                                        anchor_id,
+                                        shot,
+                                        event,
+                                        current_sheet=current_sheet,
+                                    )
+                                elif getattr(session, "_surface", None) is not None:
+                                    anchor = session.anchor(None)
+                                    anchor.anchor_id = anchor_id
+                                    anchor.label = "Selected region"
+                                    anchor.locator.update(
+                                        {
+                                            k: event[k]
+                                            for k in ("capture_mode", "rect", "element")
+                                            if k in event
+                                        }
+                                    )
+                                    anchor.locator["visual_context"] = {
+                                        "image": {
+                                            k: v for k, v in shot.items() if k != "path"
+                                        }
+                                    }
+                                    anchor.provenance["image_path"] = shot["path"]
+                                else:
+                                    anchor = GlassAnchor(
+                                        anchor_id,
+                                        "sheet_range",
+                                        "Workbook region",
+                                        {
+                                            "sheet": current_sheet
+                                            or session.anchor().locator["sheet"],
+                                            "visual_context": {
+                                                "image": {
+                                                    k: v
+                                                    for k, v in shot.items()
+                                                    if k != "path"
+                                                },
+                                                **{
+                                                    k: event[k]
+                                                    for k in (
+                                                        "capture_mode",
+                                                        "rect",
+                                                        "element",
+                                                    )
+                                                    if k in event
+                                                },
                                             },
                                         },
-                                    },
-                                    {
-                                        "target": str(session.path),
-                                        "image_path": shot["path"],
-                                    },
+                                        {
+                                            "target": str(session.path),
+                                            "image_path": shot["path"],
+                                        },
+                                    )
+                            elif locator or selected:
+                                if hasattr(adapter, "selection_anchor"):
+                                    anchor = adapter.selection_anchor(
+                                        session, locator, selected
+                                    )
+                                else:
+                                    loc = locator or selected["locator"]
+                                    if "spec" in loc:
+                                        anchor = session.anchor(loc["spec"])
+                                    elif getattr(session, "_surface", None) is not None:
+                                        anchor = GlassAnchor(
+                                            uuid.uuid4().hex,
+                                            session._surface.anchor_kind,
+                                            (selected or {}).get(
+                                                "label", "Selected region"
+                                            ),
+                                            loc,
+                                            {"target": session.target.raw_target},
+                                        )
+                                    else:
+                                        anchor = session.anchor(
+                                            f"{loc['sheet']}!{loc['range']}"
+                                        )
+                            elif hasattr(adapter, "whole_anchor"):
+                                anchor = adapter.whole_anchor(
+                                    session, current_sheet=current_sheet
                                 )
-                            elif (
-                                isinstance(locator, dict)
-                                and locator.get("sheet")
-                                and locator.get("range")
-                            ):
-                                anchor = session.anchor(
-                                    f"{locator['sheet']}!{locator['range']}"
-                                )
-                            elif selected:
-                                locator = selected["locator"]
-                                anchor = session.anchor(
-                                    f"{locator['sheet']}!{locator['range']}"
-                                )
+                            elif getattr(session, "_surface", None) is not None:
+                                anchor = session.anchor(None)
                             else:
                                 anchor = GlassAnchor(
                                     uuid.uuid4().hex,
