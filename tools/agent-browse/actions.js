@@ -991,7 +991,12 @@ async function handlePdf(command, browser) {
 	const page = browser.getPage();
 	await page.pdf({
 		path: command.path,
-		format: command.format ?? "Letter",
+		...(command.preferCSSPageSize === true && command.format === undefined
+			? {}
+			: { format: command.format ?? "Letter" }),
+		printBackground: command.printBackground ?? true,
+		preferCSSPageSize: command.preferCSSPageSize ?? false,
+		...(command.scale === undefined ? {} : { scale: command.scale }),
 	});
 	return successResponse(command.id, { path: command.path });
 }

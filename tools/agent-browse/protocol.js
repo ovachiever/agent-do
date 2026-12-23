@@ -162,6 +162,9 @@ const dialogSchema = baseCommandSchema.extend({
 const pdfSchema = baseCommandSchema.extend({
 	action: z.literal("pdf"),
 	path: z.string().min(1),
+	printBackground: z.boolean().optional(),
+	preferCSSPageSize: z.boolean().optional(),
+	scale: z.number().min(0.1).max(2).optional(),
 	format: z
 		.enum([
 			"Letter",

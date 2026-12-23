@@ -299,8 +299,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(pages[32]["preview"], self.index.page(32).text[:240])
         self.assertEqual(context["sources"][str(self.source)], self.source.read_text())
         encoded = json.dumps(context)
-        for forbidden in ('"lines"', '"replacements"', '"coordinates"', '"width_pt"'):
+        for forbidden in ('"lines"', '"replacements"', '"coordinates"'):
             self.assertNotIn(forbidden, encoded)
+        self.assertEqual(
+            (pages[20]["width_pt"], pages[20]["height_pt"]),
+            (self.index.page(20).width_pt, self.index.page(20).height_pt),
+        )
+        self.assertNotIn("width_pt", pages[32])
         self.assertEqual(pictures, [])
         answer_context, _ = self.session.context(
             self.session.anchor("p20"), "crossreference"
@@ -336,6 +341,55 @@ class SessionTests(unittest.TestCase):
         self.assertIn(
             "block_id", sessions.EDIT_ITEM_SCHEMAS["pdf_orphan"]["properties"]
         )
+
+    def test_orphan_redesign_context_carries_dimensions_images_and_two_gear_schema(
+        self,
+    ):
+        self.sources.paths = []
+        self.sources.page_sources = {}
+        self.sources.stylesheets = []
+        image = {
+            "page": 1,
+            "src": "assets/page-1-image-1.png",
+            "width": 80,
+            "height": 60,
+        }
+        anchor = self.session.anchor()
+        anchor.locator.clear()
+        with patch.object(
+            pdf, "extract_pdf_embedded_images", return_value=[image]
+        ) as extract:
+            context, _ = self.session.context(
+                anchor, "redesign the palette and grid", editing=True
+            )
+        self.assertEqual(
+            len([p for p in context["pages"] if "text" in p]), len(self.index.pages)
+        )
+        self.assertEqual(context["embedded_images"], [image])
+        self.assertEqual(
+            extract.call_args.args[1], self.session._vault_twin_dir() / "assets"
+        )
+        properties = sessions.EDIT_ITEM_SCHEMAS["pdf_orphan"]["properties"]
+        self.assertIn("redesign_pages", properties["type"]["enum"])
+        for name in ("html", "css", "expected_page_count"):
+            self.assertIn(name, properties)
+        selected = self.session.anchor("p20:'Selectable text'")
+        for prompt in (
+            "redesign",
+            "retheme",
+            "palette",
+            "theme",
+            "makeover",
+            "modernize",
+            "columns",
+            "cards",
+            "grid",
+            "header",
+        ):
+            self.assertTrue(
+                self.session._needs_visual_evidence(selected, prompt, editing=True),
+                prompt,
+            )
 
     def test_native_prompt_event_preserves_viewport_without_selecting_page(self):
         events = [

@@ -718,6 +718,55 @@ class GlassCLI(unittest.TestCase):
         self.assertIn("twelve analysts", text)
         self.assertEqual(self.cli("undo", path, "--list")["transactions"], [])
 
+    def test_standalone_redesign_cli_reopens_twin_and_restores_exact_original(self):
+        directory = self.root / "documents"
+        directory.mkdir()
+        path = directory / "recipe.pdf"
+        pdf_fixture(path, [["Recipe", "2 cups milk", "Chill for 2 hours."]])
+        original = path.read_bytes()
+        response = {
+            "summary": "Redesign recipe",
+            "edits": [
+                {
+                    "type": "redesign_pages",
+                    "html": "<h1>Recipe</h1><p>2 cups milk</p><p>Chill for 2 hours.</p>",
+                    "css": "@page {size:612pt 792pt;margin:0} body {background:#eef3e9} h1 {background:#15354f;color:white}",
+                    "expected_page_count": 1,
+                }
+            ],
+        }
+        first = self.cli("apply", path, "redesign the recipe", response=response)[
+            "transaction"
+        ]
+        redesigned = path.read_bytes()
+        twin = Path(first["verifications"]["source_paths"][0]).parent
+        self.assertEqual(list(directory.iterdir()), [path])
+        self.assertTrue((twin / "glass-sources.json").exists())
+        self.cli(
+            "apply",
+            path,
+            "change the header palette to forest green",
+            response={
+                "summary": "Green header",
+                "edits": [
+                    {
+                        "path": str(twin / "print.css"),
+                        "search": "#15354f",
+                        "replacement": "#16442e",
+                    }
+                ],
+            },
+        )
+        self.assertNotEqual(path.read_bytes(), redesigned)
+        self.cli("undo", path)
+        self.assertEqual(path.read_bytes(), redesigned)
+        self.cli("undo", path)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((twin / "glass-sources.json").exists())
+        self.assertFalse((twin / "document.html").exists())
+        self.assertFalse((twin / "print.css").exists())
+        self.assertEqual(list(directory.iterdir()), [path])
+
     def test_orphan_pdf_fit_mode_survives_cli_apply_and_undo(self):
         path = self.root / "orphan.pdf"
         pdf_fixture(

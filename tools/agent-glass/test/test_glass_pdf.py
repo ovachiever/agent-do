@@ -10,6 +10,7 @@ from collections import Counter
 import json
 import base64
 import hashlib
+import html
 import os
 from pathlib import Path
 import re
@@ -796,6 +797,119 @@ class RecipeLayoutTests(unittest.TestCase):
                     self.assertEqual(block.column_free_bottom_pt, 785)
                     self.assertEqual(block.layout_rect_pt["height"], 10)
 
+    def test_two_gear_redesign_vault_followup_and_exact_recovery(self):
+        documents = self.work / "documents"
+        documents.mkdir()
+        self.path = self.path.rename(documents / "recipe.pdf")
+        original = self.path.read_bytes()
+        session = GlassSession(core.classify_target(str(self.path)))
+        self.addCleanup(session.close)
+        edits, contexts = [], []
+
+        def answer(*args, **kwargs):
+            contexts.append(json.loads(args[1][-1]["content"])["context"])
+            return dict(
+                action="edit",
+                process="restyle",
+                thought="Updating recipe.",
+                summary="Update recipe",
+                edits=list(edits),
+                answer="",
+                mechanics="",
+                citations=[],
+            )
+
+        session.router = core.GlassModelRouter(model_callable=answer)
+        index = pdf.index_pdf_document(self.path)
+        for block in index.page(1).blocks:
+            text = (
+                block.styled_text.replace("4 Granny", "8 Granny")
+                .replace("1 cup cold milk", "2 cups cold milk")
+                .replace("1/2 cup caramel", "1 cup caramel")
+            )
+            if text != block.styled_text:
+                edits.append(
+                    dict(
+                        type="replace_rect_text",
+                        page=1,
+                        block_id=block.block_id,
+                        text=text,
+                    )
+                )
+        session.interact("double the apples, milk and caramel in this recipe")
+        doubled = self.path.read_bytes()
+        row = pdf.index_pdf_document(self.path).page(1)
+        markup = (
+            "<header><h1>" + html.escape(row.blocks[0].text) + "</h1></header><main>"
+        )
+        markup += (
+            "".join(
+                "<section class='card'><p>" + html.escape(b.text) + "</p></section>"
+                for b in row.blocks[1:]
+            )
+            + "</main>"
+        )
+        css = """@page { size: 612pt 792pt; margin: 0; }
+body { background: #f4eddf; font: 10pt Helvetica; color: #17212b; }
+header { background: #17324d; color: white; padding: 20pt; }
+h1 { font: bold 22pt Georgia; margin: 0; }
+main { display: grid; grid-template-columns: 1fr 1fr; gap: 5pt; padding: 16pt; }
+.card { background: white; border-top: 2pt solid #bd712d; padding: 5pt; }
+p { margin: 0; line-height: 1.15; }"""
+        edits[:] = [
+            dict(type="redesign_pages", html=markup, css=css, expected_page_count=1)
+        ]
+        session.interact(
+            "give this recipe a complete visual redesign; new layout, new colors, etc."
+        )
+        redesigned = self.path.read_bytes()
+        self.assertNotEqual(redesigned, doubled)
+        self.assertEqual(list(documents.iterdir()), [self.path])
+        twin = session._vault_twin_dir()
+        for name in ("document.html", "print.css", "glass-sources.json"):
+            self.assertTrue((twin / name).is_file())
+        page = pdf.index_pdf_document(self.path).page(1)
+        self.assertEqual((page.width_pt, page.height_pt), (612, 792))
+        self.assertEqual(pdf.index_pdf_document(self.path).page_count, 1)
+        self.assertIn("2 cups cold milk", page.text)
+        self.assertIn("8 Granny", page.text)
+        self.assertEqual(contexts[-1]["pages"][0]["width_pt"], 612)
+        for scale in (1, 2):
+            rendered = pdf.render_pdf_page(
+                self.path, 1, self.work / f"redesign-{scale}.png", scale=scale
+            )
+            from test_glass_sprites import read_rgba_png
+
+            width, height, rgba = read_rgba_png(rendered)
+            self.assertEqual((width, height), (612 * scale, 792 * scale))
+            self.assertIn(bytes([23, 50, 77, 255]), rgba)
+        evidence = MODULE.parents[2] / ".dev/mn-442cd1"
+        evidence.mkdir(parents=True, exist_ok=True)
+        (evidence / "recipe-redesigned.pdf").write_bytes(redesigned)
+        pdf.render_pdf_page(self.path, 1, evidence / "recipe-redesigned.png", scale=1)
+        edits[:] = [
+            dict(path=str(twin / "print.css"), search="#17324d", replacement="#143d2b")
+        ]
+        session.interact("change the header palette to deep forest green")
+        self.assertIn(str(twin / "print.css"), contexts[-1]["sources"])
+        self.assertNotEqual(self.path.read_bytes(), redesigned)
+        active = session.journal.list_transactions()
+        with self.assertRaisesRegex(
+            core.GlassConflictError, "Cannot remove a file with later changes"
+        ):
+            session.undo(active[-2]["tx_id"])
+        session.undo()
+        self.assertEqual(self.path.read_bytes(), redesigned)
+        self.assertEqual(session._active_vault_manifest(), twin / "glass-sources.json")
+        session.undo()
+        self.assertEqual(self.path.read_bytes(), doubled)
+        self.assertFalse((twin / "glass-sources.json").exists())
+        self.assertFalse((twin / "document.html").exists())
+        self.assertFalse((twin / "print.css").exists())
+        session.revert_to("original")
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(documents.iterdir()), [self.path])
+
     def test_whole_page_two_turn_typesetting_reflow_and_exact_undo(self):
         original = self.path.read_bytes()
         session = GlassSession(core.classify_target(str(self.path)))
@@ -1407,6 +1521,244 @@ class PdfIntegration(unittest.TestCase):
                 ],
             )
         self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_redesign_autofit_preserves_text_geometry_and_full_bleed(self):
+        text = "Account statement Balance $4,200 Payment due in July."
+        result = pdf.apply_orphan_pdf_edit(
+            self.orphan,
+            [
+                {
+                    "type": "redesign_pages",
+                    "html": "<div class='page'><p>" + text + "</p></div>",
+                    "css": "body {color:white} .page {background:#123456; height:830pt; padding-top:790pt} p {margin:0;font:12pt Helvetica}",
+                    "expected_page_count": 1,
+                }
+            ],
+        )
+        attempts = result["verifications"]["fit_attempts"]
+        self.assertGreater(attempts[0]["page_count"], 1)
+        self.assertEqual(attempts[-1]["page_count"], 1)
+        self.assertGreater(len(attempts), 1)
+        row = pdf.index_pdf_document(self.orphan).page(1)
+        self.assertEqual((row.width_pt, row.height_pt), (612, 792))
+        self.assertIn("Payment due in July.", row.text)
+        pixels = self.pixels(self.orphan)
+        self.assertEqual(pixels[-3:], bytes([18, 52, 86]))
+        self.assertEqual(pixels[:3], bytes([18, 52, 86]))
+
+    def test_redesign_rejects_overflow_empty_text_and_invalid_plans_without_publication(
+        self,
+    ):
+        original = self.orphan.read_bytes()
+        twin = self.work / "twin"
+        invalid = [
+            {"html": ""},
+            {"html": "<p>Fine</p>", "css": 4},
+            {"html": "<p>Fine</p>", "pages": []},
+            {"html": "<p>Fine</p>", "pages": [1, 1]},
+            {"html": "<p>Fine</p>", "pages": [2]},
+            {"html": "<p>Fine</p>", "expected_page_count": 0},
+            {"html": "<p>Fine</p>", "expected_page_count": True},
+            {"html": "<div style='height:2000pt'>Fine</div>", "expected_page_count": 1},
+            {"html": "<div style='width:40pt;height:40pt;background:red'></div>"},
+        ]
+        for op in invalid:
+            with self.subTest(op=op), self.assertRaises(pdf.PdfError):
+                pdf.apply_orphan_pdf_edit(
+                    self.orphan, [{"type": "redesign_pages", **op}], vault_twin_dir=twin
+                )
+            self.assertEqual(self.orphan.read_bytes(), original)
+            self.assertFalse((twin / "glass-sources.json").exists())
+        with self.assertRaisesRegex(pdf.PdfError, "only PDF operation"):
+            pdf.apply_orphan_pdf_edit(
+                self.orphan,
+                [{"type": "redesign_pages"}, {"type": "delete_pages", "pages": [1]}],
+            )
+
+    def test_redesign_refuses_network_and_active_assets_before_print(self):
+        cases = [
+            ('<img src="https://example.com/image.png">', ""),
+            ('<img src="//example.com/image.png">', ""),
+            ('<link href="https://example.com/style.css">', ""),
+            ('<script src="https://example.com/script.js"></script>', ""),
+            ('<img src="assets/../outside.png">', ""),
+            ('<p style="background:url(https://example.com/a)">Text</p>', ""),
+            ("<p>Text</p>", '@import "https://example.com/fonts.css";'),
+            ("<p>Text</p>", r"p {background:u\72l(https://example.com/a)}"),
+            ("<p>Text</p>", "p {background:url(//example.com/a)}"),
+        ]
+        with patch.object(pdf, "_compile_sources") as compile_sources:
+            for markup, css in cases:
+                with (
+                    self.subTest(markup=markup, css=css),
+                    self.assertRaises(pdf.PdfError),
+                ):
+                    pdf.apply_orphan_pdf_edit(
+                        self.orphan,
+                        [{"type": "redesign_pages", "html": markup, "css": css}],
+                    )
+            compile_sources.assert_not_called()
+
+    def test_redesign_deai_delta_rewrite_and_original_prose(self):
+        bad = "<p>It is important to note that we delve into a rich tapestry of innovation.</p>"
+        original = self.orphan.read_bytes()
+        with self.assertRaisesRegex(pdf.PdfError, "deai"):
+            pdf.apply_orphan_pdf_edit(
+                self.orphan, [{"type": "redesign_pages", "html": bad}]
+            )
+        self.assertEqual(original, self.orphan.read_bytes())
+        calls = []
+
+        def rewrite(text, report):
+            calls.append(report)
+            return "<p>Account statement. Balance $4,200. Payment due in July.</p>"
+
+        result = pdf.apply_orphan_pdf_edit(
+            self.orphan, [{"type": "redesign_pages", "html": bad}], rewrite=rewrite
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(result["verifications"]["deai"]["clean"])
+
+    def test_redesign_embedded_images_and_lossless_partial_splice(self):
+        assets = self.work / "twin" / "assets"
+        images = pdf.extract_pdf_embedded_images(self.orphan, assets)
+        self.assertEqual(len(images), 1)
+        self.assertEqual(images[0]["page"], 1)
+        self.assertTrue((assets.parent / images[0]["src"]).exists())
+        self.assertEqual(images, pdf.extract_pdf_embedded_images(self.orphan, assets))
+        with patch.object(pdf.shutil, "which", return_value=None):
+            self.assertEqual(pdf.extract_pdf_embedded_images(self.orphan, assets), [])
+        rendered = pdf.apply_orphan_pdf_edit(
+            self.orphan,
+            [
+                {
+                    "type": "redesign_pages",
+                    "html": '<p>Account statement Balance $4,200 Payment due in July.</p><img src="'
+                    + images[0]["src"]
+                    + '">',
+                    "css": "img {width:80pt;height:60pt}",
+                }
+            ],
+            vault_twin_dir=assets.parent,
+        )
+        self.assertEqual(rendered["verifications"]["method"], "vault_print_redesign")
+        self.assertIn(bytes([30, 100, 180]), self.pixels(self.orphan))
+        before_first, before_last = self.pixels(self.binder, 1), self.pixels(
+            self.binder, 3
+        )
+        result = pdf.apply_orphan_pdf_edit(
+            self.binder,
+            [
+                {
+                    "type": "redesign_pages",
+                    "html": "<h1>Staffing plan</h1><p>The team has twelve analysts. Hiring starts in April.</p>",
+                    "css": "body{background:#ddeeff}",
+                    "expected_page_count": 1,
+                }
+            ],
+            anchor_page=2,
+            vault_twin_dir=self.work / "partial-twin",
+        )
+        self.assertEqual(result["verifications"]["method"], "partial_print_redesign")
+        self.assertEqual(len(result["units"]), 1)
+        self.assertEqual(pdf.index_pdf_document(self.binder).page_count, 3)
+        self.assertEqual(before_first, self.pixels(self.binder, 1))
+        self.assertEqual(before_last, self.pixels(self.binder, 3))
+        self.assertFalse((self.work / "partial-twin").exists())
+
+    def test_redesign_selective_undo_restart_checkpoint_and_external_overwrite(self):
+        with patch.dict(
+            os.environ,
+            {
+                "AGENT_DO_GLASS_HOME": str(self.work / "vault"),
+                "AGENT_DO_GLASS_NO_PREWARM": "1",
+            },
+        ):
+            original = self.orphan.read_bytes()
+            session = GlassSession(core.classify_target(str(self.orphan)))
+            self.addCleanup(session.close)
+            edits = [
+                {
+                    "type": "redesign_pages",
+                    "html": "<h1>Account statement</h1><p>Balance $4,200</p><p>Payment due in July.</p>",
+                    "css": "h1 {color:#123456}\np {font-size:12pt}",
+                }
+            ]
+
+            def answer(*args, **kwargs):
+                return dict(
+                    action="edit",
+                    process="restyle",
+                    thought="Updating design.",
+                    summary="Revise design",
+                    edits=list(edits),
+                    answer="",
+                    mechanics="",
+                    citations=[],
+                )
+
+            session.router = core.GlassModelRouter(model_callable=answer)
+            session.interact("redesign the statement")
+            redesigned = self.orphan.read_bytes()
+            twin = session._vault_twin_dir()
+            first = session.journal.list_transactions()[-1]["tx_id"]
+            checkpoint = session.save_checkpoint("Redesigned")["checkpoint"][
+                "checkpoint_id"
+            ]
+            edits[:] = [
+                dict(
+                    path=str(twin / "print.css"),
+                    search="#123456",
+                    replacement="#456789",
+                )
+            ]
+            session.interact("change the palette")
+            second = session.journal.list_transactions()[-1]["tx_id"]
+            edits[:] = [
+                dict(
+                    path=str(twin / "document.html"),
+                    search="July",
+                    replacement="August",
+                )
+            ]
+            session.interact("change the payment month")
+            third = session.journal.list_transactions()[-1]["tx_id"]
+            session.undo(second)
+            session.close()
+            session = GlassSession(core.classify_target(str(self.orphan)))
+            self.addCleanup(session.close)
+            self.assertEqual(
+                session._active_vault_manifest(), twin / "glass-sources.json"
+            )
+            self.assertIn("August", session._pdf_state()[0].page(1).text)
+            self.assertIn("#123456", (twin / "print.css").read_text())
+            with self.assertRaisesRegex(
+                core.GlassConflictError, "Cannot remove a file with later changes"
+            ):
+                session.undo(first)
+            session.undo(third)
+            self.assertEqual(self.orphan.read_bytes(), redesigned)
+            session.undo(first)
+            self.assertEqual(self.orphan.read_bytes(), original)
+            session.revert_to(checkpoint)
+            self.assertEqual(self.orphan.read_bytes(), redesigned)
+            self.assertEqual(
+                session._active_vault_manifest(), twin / "glass-sources.json"
+            )
+            fixture(self.orphan, [["Unrelated replacement document"]])
+            with self.assertRaisesRegex(core.GlassConflictError, "outside Glass"):
+                session._pdf_state()
+            session.revert_to(checkpoint)
+            (twin / "print.css").write_text("body { color: red }")
+            with self.assertRaisesRegex(
+                core.GlassConflictError, "source changed outside"
+            ):
+                session.revert_all()
+            session.revert_to(checkpoint)
+            session.revert_all()
+            self.assertEqual(self.orphan.read_bytes(), original)
+            self.assertFalse((twin / "glass-sources.json").exists())
+            self.assertEqual(list(self.orphan_dir.iterdir()), [self.orphan])
 
     def test_binary_cache_and_native_self_test(self):
         before = self.binary.stat().st_mtime_ns

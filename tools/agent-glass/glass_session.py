@@ -69,12 +69,16 @@ EDIT_ITEM_SCHEMAS = {
                 "type": "string",
                 "enum": [
                     "replace_rect_text",
+                    "redesign_pages",
                     "add_highlight",
                     "add_callout",
                     "delete_pages",
                     "reorder_pages",
                 ],
             },
+            "html": {"type": ["string", "null"]},
+            "css": {"type": ["string", "null"]},
+            "expected_page_count": {"type": ["integer", "null"]},
             "page": {"type": ["integer", "null"]},
             "block_id": {"type": ["string", "null"]},
             "quote": {"type": ["string", "null"]},
@@ -706,6 +710,102 @@ class GlassSession:
         except FileNotFoundError:
             return str(path), None, None
 
+    def _vault_twin_dir(self) -> Path:
+        return self.target.sidecar_path.parent / (
+            self.target.sidecar_path.stem + ".twin"
+        )
+
+    def _active_vault_manifest(self) -> Path | None:
+        twin = self._vault_twin_dir()
+        manifest = twin / "glass-sources.json"
+        if (
+            not manifest.is_file()
+            or self.option("source") is not None
+            or self.path.with_suffix(".glass-sources.json").exists()
+            or (self.path.parent / ".glass-sources.json").exists()
+        ):
+            return None
+        data = self.journal.read()
+        active = [t for t in data.get("transactions", []) if t["status"] == "active"]
+        if not any(
+            u.get("path") in {str(manifest), str(twin / "document.html")}
+            for t in active
+            for u in t["units"]
+        ):
+            return None
+        expected = None
+        for tx in active:
+            for unit in tx["units"]:
+                if unit["kind"] == "binary_artifact" and unit["path"] == str(self.path):
+                    expected = unit["after_sha256"]
+        sync = data.get("pdf_source_sync", {})
+        if sync.get("active_tx_ids") == [t["tx_id"] for t in active]:
+            expected = sync.get("sha256", expected)
+        checkpoint = next(
+            (
+                c
+                for c in data.get("checkpoints", [])
+                if c["checkpoint_id"] == data.get("current_baseline")
+            ),
+            None,
+        )
+        if checkpoint:
+            expected = (
+                checkpoint.get("files", {})
+                .get(str(self.path), {})
+                .get("sha256", expected)
+            )
+        if expected is None or pdf._sha(self.path) != expected:
+            raise GlassConflictError(
+                "PDF changed outside Glass; vault sources are not in sync"
+            )
+        for name in ("document.html", "print.css"):
+            if not (twin / name).is_file():
+                raise GlassConflictError("Active vault source is missing")
+        expected_sources = {}
+        for tx in active:
+            for unit in tx["units"]:
+                if unit["kind"] == "text_file" and Path(unit["path"]).parent == twin:
+                    expected_sources[unit["path"]] = hashlib.sha256(
+                        unit["after_text"].encode()
+                    ).hexdigest()
+        if sync.get("active_tx_ids") == [t["tx_id"] for t in active]:
+            expected_sources.update(sync.get("source_sha256", {}))
+        if checkpoint:
+            expected_sources.update(
+                {
+                    p: state["sha256"]
+                    for p, state in checkpoint["files"].items()
+                    if Path(p).parent == twin and state["exists"]
+                }
+            )
+        if any(
+            not Path(p).is_file() or pdf._sha(Path(p)) != digest
+            for p, digest in expected_sources.items()
+        ):
+            raise GlassConflictError("Vault source changed outside Glass")
+        return manifest
+
+    def _record_pdf_source_sync(self):
+        if self.target.kind == "pdf":
+            with self.journal.locked() as data:
+                data["pdf_source_sync"] = {
+                    "sha256": pdf._sha(self.path),
+                    "source_sha256": {
+                        str(self._vault_twin_dir() / name): pdf._sha(
+                            self._vault_twin_dir() / name
+                        )
+                        for name in ("document.html", "print.css", "glass-sources.json")
+                        if (self._vault_twin_dir() / name).is_file()
+                    },
+                    "active_tx_ids": [
+                        t["tx_id"]
+                        for t in data.get("transactions", [])
+                        if t["status"] == "active"
+                    ],
+                }
+                self.journal.save(data)
+
     def _pdf_signature(self, sources=None):
         # Include both manifest candidates, including absence, so adding a binding
         # invalidates an already-open orphan document's discovery result.
@@ -713,6 +813,10 @@ class GlassSession:
             self.path,
             self.path.with_suffix(".glass-sources.json"),
             self.path.parent / ".glass-sources.json",
+            *(
+                self._vault_twin_dir() / n
+                for n in ("glass-sources.json", "document.html", "print.css")
+            ),
         ]
         source = self.option("source")
         if source:
@@ -736,7 +840,10 @@ class GlassSession:
             before = self._pdf_signature()
             index = pdf.index_pdf_document(self.path)
             sources = pdf.discover_pdf_sources(
-                self.path, self.option("source"), index=index
+                self.path,
+                self.option("source"),
+                index=index,
+                vault_manifest=self._active_vault_manifest(),
             )
             if before != self._pdf_signature():
                 raise GlassConflictError(
@@ -859,7 +966,7 @@ class GlassSession:
             )
         visual = bool(
             re.search(
-                r"\b(?:fit|single[ -]line|one line|wrap|overflow|clip|overlap|colou?r|contrast|font|size|align|alignment|chart|diagram|image|figure|background|style|styling|layout|spacing|margin|callout|highlight|look|visual|screenshot|typography|animation)\b",
+                r"\b(?:fit|single[ -]line|one line|wrap|overflow|clip|overlap|colou?r|contrast|font|size|align|alignment|chart|diagram|image|figure|background|style|styling|layout|spacing|margin|callout|highlight|look|visual|screenshot|typography|animation|redesign|retheme|palette|theme|makeover|modernize|columns|cards|grid|header)\b",
                 prompt,
                 re.I,
             )
@@ -875,7 +982,14 @@ class GlassSession:
                     re.I,
                 )
             )
-            if not media and loc.get("quote") and loc.get("page"):
+            redesign = bool(
+                re.search(
+                    r"\b(?:redesign|retheme|palette|theme|makeover|modernize|columns|cards|grid|header|layout)\b",
+                    prompt,
+                    re.I,
+                )
+            )
+            if not redesign and not media and loc.get("quote") and loc.get("page"):
                 matched = [
                     line
                     for line in index.page(int(loc["page"])).lines
@@ -897,6 +1011,16 @@ class GlassSession:
             selected_text = any(loc.get(key) for key in ("quote", "selector", "path"))
             return visual or (editing and (region or not selected_text))
         return False
+
+    @staticmethod
+    def _pdf_design_request(prompt):
+        return bool(
+            re.search(
+                r"\b(?:visual|layout|colou?rs?|redesign|retheme|palette|theme|makeover|modernize|columns|cards|grid|header|restyle)\b",
+                prompt,
+                re.I,
+            )
+        )
 
     def history(self):
         data = self.journal.read()
@@ -1395,8 +1519,23 @@ class GlassSession:
         # Selective PDF undo still uses the source rebuild callback below.
         rebuild = self.journal.rebuild_callback
         try:
-            self.journal.rebuild_callback = None
-            reverted = self.journal.revert_all()
+            if self.target.kind == "pdf" and self._active_vault_manifest():
+                # Original includes the absent twin files and the exact orphan
+                # bytes. This also works after selective source recompilation.
+                active_ids = {
+                    t["tx_id"]
+                    for t in self.journal.list_transactions()
+                    if t["status"] == "active"
+                }
+                self.journal.revert_to("original")
+                reverted = [
+                    t
+                    for t in self.journal.list_transactions()
+                    if t["tx_id"] in active_ids
+                ]
+            else:
+                self.journal.rebuild_callback = None
+                reverted = self.journal.revert_all()
         except GlassConflictError as exc:
             transactions = self.journal.list_transactions()
             source_history = any(
@@ -1486,6 +1625,8 @@ class GlassSession:
                 full_pages.add(int(loc["visible_page"]))
             if index.page_count <= 6:
                 full_pages.update(range(1, index.page_count + 1))
+            if editing and "page" not in loc and self._pdf_design_request(question):
+                full_pages.update(range(1, index.page_count + 1))
             if not editing or "page" not in loc:
                 full_pages.update(
                     row.page
@@ -1507,6 +1648,8 @@ class GlassSession:
                 }
                 if row.page in full_pages:
                     entry["text"] = row.text
+                    if editing:
+                        entry.update(width_pt=row.width_pt, height_pt=row.height_pt)
                     if editing and row.page not in sources.page_sources:
                         entry["blocks"] = [
                             {
@@ -1562,6 +1705,17 @@ class GlassSession:
                 and (paths or not editing)
                 else {}
             )
+            if (
+                editing
+                and not context["sources"]
+                and self._pdf_design_request(question)
+            ):
+                target_pages = (
+                    {page} if "page" in loc else set(range(1, index.page_count + 1))
+                )
+                context["embedded_images"] = pdf.extract_pdf_embedded_images(
+                    self.path, self._vault_twin_dir() / "assets", pages=target_pages
+                )
             context["raw_sources"] = dict(context["sources"])
             if "page" in loc and sources.page_sources.get(page) and context["sources"]:
                 try:
@@ -1600,9 +1754,9 @@ class GlassSession:
                         }
                         for line in matched
                     ],
-                    "single_line_character_capacity": int(rect["width"] * chars / width)
-                    if width
-                    else None,
+                    "single_line_character_capacity": (
+                        int(rect["width"] * chars / width) if width else None
+                    ),
                     "selected_block_ids": [
                         block.block_id
                         for block in row.blocks
@@ -1941,7 +2095,28 @@ class GlassSession:
         )
         grammar = {
             "excel": "edits contains workbook operations: {op:'set_cell',sheet,cell,value,formula}, set_range, insert_rows, delete_rows, rename_sheet. Use exact supplied sheet names.",
-            "pdf": "For a source-backed binder edits contains {path,search,replacement} with exact unique source text. For orphan pages prefer {type:'replace_rect_text',page,block_id,text} using pages[].blocks. Preserve leading bullet or step prefixes and inline **bold** phrases from styled_text unless styling changes were requested. Emit one operation per modified block across all affected columns; leave unchanged blocks untouched. Respect selection_geometry.selected_block_ids for localized requests. Also support quote-addressed replacement, add_highlight, add_callout, delete_pages or reorder_pages; omit font_size unless the user explicitly requested a point size so original typography is preserved. For layout fitting use fit_mode: single_line (fit on one line), wrap, or auto and the supplied rect_pt as x/y/width/height; preserve ink and styling. Write plain, natural human prose and never introduce em-dashes or AI-slop filler words. On styled binders edit supplied CSS/HTML instead. Raw Markdown notes with OCR/raster artwork and an explicit visual region fitting request use visual_region_surgery. Only supplied source paths may change. Never mix source and PDFKit operations.",
+            "pdf": (
+                "For source-backed PDFs (sources nonempty), emit {path,search,replacement} against supplied HTML/Markdown/CSS only. "
+                "document.html and print.css may both change in one plan. Never mix source and orphan operations. "
+                "Standalone PDFs (sources empty) have two gears. Gear 1, in-place vector block surgery: "
+                "use {type:'replace_rect_text',page,block_id,text} for wording, numeric, translation, or localized text updates "
+                "that keep the existing graphic template. Preserve bullet/step prefixes and inline **bold** from styled_text. "
+                "Use one operation per modified block across affected columns; respect selection_geometry.selected_block_ids. "
+                "Omit font_size unless requested. For local fitting use fit_mode: single_line, wrap, or auto and rect_pt as x/y/width/height. "
+                "Also support quote-addressed replacement, add_highlight, add_callout, delete_pages, reorder_pages. "
+                "Gear 2, full visual/layout redesign: whenever asked for a visual redesign, layout, palette/theme, cards/tables/grids, "
+                "or graphic restyling, emit exactly one {type:'redesign_pages',pages,html,css,expected_page_count}. "
+                "Never refuse a redesign because external HTML/CSS is absent. Omit pages or list 1..N for the whole PDF; "
+                "use a sorted contiguous subset for selected pages, preserving untouched pages. An explicit page selection defaults to that page. "
+                "html is semantic HTML5 body markup or a full HTML5 document. No external http/https assets, fonts, scripts, or imports. "
+                "Preserve embedded_images via their exact relative assets/... src. Preserve 100% of factual content, headings, numbers, "
+                "ingredients/metrics, steps, notes and metadata unless text changes were requested. "
+                "css supplies a complete print design: @page {size:<width_pt>pt <height_pt>pt;margin:0}, cohesive palette custom properties, "
+                "strong WCAG foreground/background contrast, clear type hierarchy with Avenir Next, Helvetica Neue, Georgia, Baskerville, "
+                "Charter, Palatino or Menlo, and Grid/Flexbox cards, rules, badges and callouts as useful. "
+                "Set expected_page_count to the replaced page count unless adding/removing pages was requested. Fit padding and spacing "
+                "within the page height without overflow. Never introduce em-dashes or AI-slop filler words."
+            ),
         }.get(
             kind,
             "edits contains {file,search,replace} with exact unique source text. Only supplied editable source files may change. Include matching CSS definitions for new custom classes.",
@@ -1992,34 +2167,31 @@ class GlassSession:
             )
         elif kind == "pdf":
             # Domain adapter prepares and verifies candidates; the journal publishes them.
+            def _rewrite_source_prose(candidate_text: str, lint_report: dict) -> str:
+                regressions = lint_report.get("regressions") or (
+                    (lint_report.get("files") or [{}])[0].get("findings") or []
+                )
+                rewrite_plan = self._plan(
+                    "Rewrite the newly edited sentence(s) cleanly in full-sentence context to eliminate every flagged deai prose tell while preserving the user's requested meaning: "
+                    + instruction,
+                    {
+                        "regressions": regressions,
+                        "candidate_source": candidate_text,
+                    },
+                    [],
+                    "Return {path,search,replacement} edits against candidate_source. Rewrite whole sentences naturally in plain English instead of swapping isolated tokens or inserting filler glue.",
+                    schema_key="pdf_source",
+                )
+                updated = candidate_text
+                for item in rewrite_plan.get("edits", []):
+                    s = item.get("search", "")
+                    r = item.get("replacement", "")
+                    if s and updated.count(s) == 1:
+                        updated = updated.replace(s, r, 1)
+                return updated
+
             if context["sources"]:
                 src_index, self.rebuild_sources = self._pdf_state()
-
-                def _rewrite_source_prose(
-                    candidate_text: str, lint_report: dict
-                ) -> str:
-                    regressions = lint_report.get("regressions") or (
-                        (lint_report.get("files") or [{}])[0].get("findings") or []
-                    )
-                    rewrite_plan = self._plan(
-                        "Rewrite the newly edited sentence(s) cleanly in full-sentence context to eliminate every flagged deai prose tell while preserving the user's requested meaning: "
-                        + instruction,
-                        {
-                            "regressions": regressions,
-                            "candidate_source": candidate_text,
-                        },
-                        [],
-                        "Return {path,search,replacement} edits against candidate_source. Rewrite whole sentences naturally in plain English instead of swapping isolated tokens or inserting filler glue.",
-                        schema_key="pdf_source",
-                    )
-                    updated = candidate_text
-                    for item in rewrite_plan.get("edits", []):
-                        s = item.get("search", "")
-                        r = item.get("replacement", "")
-                        if s and updated.count(s) == 1:
-                            updated = updated.replace(s, r, 1)
-                    return updated
-
                 result = pdf.apply_source_backed_pdf_edit(
                     self.path,
                     plan["edits"],
@@ -2040,6 +2212,10 @@ class GlassSession:
                     index=orphan_index,
                     summary=plan["summary"],
                     prepare_only=True,
+                    anchor_page=anchor.locator.get("page"),
+                    vault_twin_dir=self._vault_twin_dir(),
+                    print_html=self._print_html,
+                    rewrite=_rewrite_source_prose if allow_rewrite else None,
                 )
             if context["sources"]:
                 result["verifications"]["source_paths"] = [
@@ -2063,7 +2239,7 @@ class GlassSession:
             finally:
                 self.journal.rebuild_callback = rebuild
                 self._invalidate_cache()
-            if context["sources"] and result.get("index") is not None:
+            if result.get("sources") and result.get("index") is not None:
                 with self._cache_lock:
                     cached_sources = result["sources"]
                     if pdf._sha(self.path) == result["index"].sha256:
@@ -2189,7 +2365,9 @@ class GlassSession:
     def _rebuild_pdf(self, prepared, output):
         if getattr(self, "rebuild_sources", None) is None:
             self.rebuild_sources = pdf.discover_pdf_sources(
-                self.path, self.option("source")
+                self.path,
+                self.option("source"),
+                vault_manifest=self._active_vault_manifest(),
             )
         sources = self.rebuild_sources
         bodies = [
@@ -2212,7 +2390,53 @@ class GlassSession:
             )
             for p in css_paths
         )
-        pdf._compile_sources(bodies, css, output, output.parent)
+        # When a selective inverse returns all sources to a recorded complete
+        # state, use its verified PDF bytes instead of generating new metadata.
+        prospective = {str(p): text for p, text in bodies}
+        prospective.update(
+            {
+                str(p): (
+                    Path(prepared[str(p)]).read_text()
+                    if str(p) in prepared
+                    else p.read_text()
+                )
+                for p in css_paths
+                if p.exists() or str(p) in prepared
+            }
+        )
+        for tx in reversed(self.journal.list_transactions()):
+            recorded = {
+                u["path"]: u["after_text"]
+                for u in tx["units"]
+                if u["kind"] == "text_file"
+            }
+            artifact = next(
+                (
+                    u
+                    for u in tx["units"]
+                    if u["kind"] == "binary_artifact" and u["path"] == str(self.path)
+                ),
+                None,
+            )
+            if (
+                artifact
+                and prospective
+                and all(recorded.get(p) == text for p, text in prospective.items())
+            ):
+                output.write_bytes(
+                    self.journal._blob(
+                        artifact["after_sha256"], artifact["after_blob_path"]
+                    )
+                )
+                return
+        pdf._compile_sources(
+            bodies,
+            css,
+            output,
+            output.parent,
+            print_html=self._print_html,
+            offline=all(p.parent == self._vault_twin_dir() for p in sources.paths),
+        )
 
     def undo(self, tx_id=None):
         active = [
@@ -2222,17 +2446,42 @@ class GlassSession:
             if not active:
                 raise GlassError("No active transaction to undo")
             tx_id = active[-1]["tx_id"]
+        rebuild = self.journal.rebuild_callback
         if self.target.kind == "pdf":
+            self._active_vault_manifest()  # Reject unrelated overwrites before rebuilding.
             tx = next((t for t in active if t["tx_id"] == tx_id), None)
             evidence = tx.get("verifications", {}) if tx else {}
-            self.rebuild_sources = pdf.PdfSources(
-                [Path(p) for p in evidence.get("source_paths", [])],
-                {},
-                [Path(p) for p in evidence.get("stylesheets", [])],
+            self.rebuild_sources = (
+                pdf.PdfSources(
+                    [Path(p) for p in evidence.get("source_paths", [])],
+                    {},
+                    [Path(p) for p in evidence.get("stylesheets", [])],
+                )
+                if evidence.get("source_paths")
+                else None
             )
+            units = tx.get("units", []) if tx else []
+            created_sources = any(
+                u["kind"] == "text_file" and not u.get("before_exists", True)
+                for u in units
+            )
+            latest_snapshot = (
+                bool(active)
+                and tx is active[-1]
+                and all(
+                    pdf._sha(Path(u["path"])) == u["after_sha256"]
+                    for u in units
+                    if u["kind"] == "binary_artifact"
+                )
+            )
+            if created_sources or latest_snapshot:
+                self.journal.rebuild_callback = None
         try:
-            return {"transaction": self.journal.undo(tx_id)}
+            transaction = self.journal.undo(tx_id)
+            self._record_pdf_source_sync()
+            return {"transaction": transaction}
         finally:
+            self.journal.rebuild_callback = rebuild
             self._invalidate_cache()
 
 

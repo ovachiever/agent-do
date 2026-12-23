@@ -3,6 +3,20 @@ import { parseCommand } from './protocol.js';
 // Helper to create command JSON string
 const cmd = (obj) => JSON.stringify(obj);
 describe('parseCommand', () => {
+    describe('print PDF', () => {
+        it('keeps legacy requests and accepts print CSS controls', () => {
+            for (const options of [{}, { printBackground: true, preferCSSPageSize: true, scale: 0.88 }, { printBackground: false, preferCSSPageSize: false, scale: 2 }]) {
+                const result = parseCommand(cmd({ id: 'print', action: 'pdf', path: 'out.pdf', ...options }));
+                expect(result.success).toBe(true);
+                expect(result.command).toMatchObject(options);
+            }
+        });
+        it('rejects invalid print controls', () => {
+            for (const options of [{ scale: 0 }, { scale: 2.01 }, { scale: '1' }, { printBackground: 'yes' }, { preferCSSPageSize: 1 }]) {
+                expect(parseCommand(cmd({ id: 'print', action: 'pdf', path: 'out.pdf', ...options })).success).toBe(false);
+            }
+        });
+    });
     describe('daemon control', () => {
         it('should parse a page-independent ping command', () => {
             const result = parseCommand(cmd({ id: 'probe', action: 'ping' }));

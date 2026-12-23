@@ -1,6 +1,21 @@
 import http from 'node:http';
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { BrowserManager } from './browser.js';
+import { executeCommand } from './actions.js';
+describe('PDF print options', () => {
+    it('preserves defaults, CSS geometry, explicit format, and scale', async () => {
+        const pdf = vi.fn().mockResolvedValue(undefined);
+        const browser = { getPage: () => ({ pdf }) };
+        for (const [options, expected] of [
+            [{}, { format: 'Letter', printBackground: true, preferCSSPageSize: false }],
+            [{ preferCSSPageSize: true, scale: 0.88 }, { printBackground: true, preferCSSPageSize: true, scale: 0.88 }],
+            [{ preferCSSPageSize: true, format: 'A4', printBackground: false }, { format: 'A4', printBackground: false, preferCSSPageSize: true }],
+        ]) {
+            await executeCommand({ id: 'print', action: 'pdf', path: 'out.pdf', ...options }, browser);
+            expect(pdf).toHaveBeenLastCalledWith({ path: 'out.pdf', ...expected });
+        }
+    });
+});
 describe('BrowserManager', () => {
     let browser;
     let server;

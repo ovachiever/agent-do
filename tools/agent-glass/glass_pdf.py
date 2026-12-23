@@ -26,7 +26,7 @@ import tempfile
 from typing import Any, Callable, Sequence
 import uuid
 import xml.etree.ElementTree as ET
-from urllib.parse import urljoin
+from urllib.parse import unquote, urljoin, urlsplit
 
 from glass_core import _atomic_bytes, _repo_for, glass_home
 
@@ -1065,7 +1065,11 @@ class PdfSources:
 
 
 def discover_pdf_sources(
-    pdf_path: Path, source: Path | str | None = None, *, index: PdfIndex | None = None
+    pdf_path: Path,
+    source: Path | str | None = None,
+    *,
+    index: PdfIndex | None = None,
+    vault_manifest: Path | None = None,
 ) -> PdfSources:
     path = Path(pdf_path).resolve()
     index = index or index_pdf_document(path)
@@ -1078,6 +1082,14 @@ def discover_pdf_sources(
         if source is None
         else None
     )
+    if (
+        source is None
+        and manifest is None
+        and vault_manifest is not None
+        and not any(p.exists() for p in manifests)
+    ):
+        if vault_manifest.is_file():
+            manifest = vault_manifest
     candidates: list[Path] = []
     styles: list[Path] = []
     ranges: dict[int, Path] = {}
@@ -1095,6 +1107,8 @@ def discover_pdf_sources(
                 if n in ranges:
                     raise PdfError(f"Duplicate manifest page mapping: {n}")
                 ranges[n] = p
+        if len(candidates) == 1 and not ranges:
+            ranges = {n: candidates[0] for n in range(1, index.page_count + 1)}
         styles = [(manifest.parent / p).resolve() for p in data.get("stylesheets", [])]
         if any(not p.is_file() for p in styles):
             raise PdfError("Manifest stylesheet is missing")
@@ -1284,15 +1298,39 @@ def _to_html(path: Path, text: str) -> str:
     return text
 
 
-def print_html_document(client, preview: Path, output: Path) -> None:
+def print_html_document(
+    client, preview: Path, output: Path, *, scale: float | None = None
+) -> None:
     client.request({"action": "navigate", "url": preview.as_uri(), "waitUntil": "load"})
     client.request(
         {
             "action": "evaluate",
-            "script": "document.fonts.ready.then(() => { if ([...document.images].some(i => !i.complete || !i.naturalWidth)) { throw new Error('Print asset failed to load'); } return true; })",
+            "script": """document.fonts.ready.then(() => {
+                if ([...document.images].some(i => !i.complete || !i.naturalWidth)) {
+                    throw new Error('Print asset failed to load');
+                }
+                const root = document.documentElement;
+                if (getComputedStyle(root).getPropertyValue('--glass-print-fit').trim()) {
+                    const transparent = color => color === 'transparent' || color === 'rgba(0, 0, 0, 0)';
+                    const page = document.querySelector('.page');
+                    if (page && transparent(getComputedStyle(root).backgroundColor)
+                            && transparent(getComputedStyle(document.body).backgroundColor)) {
+                        root.style.backgroundColor = getComputedStyle(page).backgroundColor;
+                    }
+                }
+                return true;
+            })""",
         }
     )
-    client.request({"action": "pdf", "path": str(output)})
+    client.request(
+        {
+            "action": "pdf",
+            "path": str(output),
+            "printBackground": True,
+            "preferCSSPageSize": True,
+            **({"scale": scale} if scale is not None else {}),
+        }
+    )
 
 
 def _compile_sources(
@@ -1303,6 +1341,7 @@ def _compile_sources(
     *,
     stylesheets: dict[Path, str] | None = None,
     print_html: Callable[[Path, Path], None] | None = None,
+    offline: bool = False,
 ) -> list[int]:
     if not sources:
         raise PdfError("No source members to compile")
@@ -1321,6 +1360,7 @@ def _compile_sources(
                     directory,
                     stylesheets=stylesheets,
                     print_html=print_html,
+                    offline=offline,
                 )
             )
             members.append(target)
@@ -1358,6 +1398,13 @@ def _compile_sources(
         bodies.append(body)
     body = bodies[0]
     head = '<meta charset="utf-8"><style>' + css + "</style>"
+    if offline:
+        # The browser enforces this even for CSS escapes or nested data assets.
+        head = (
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; '
+            "img-src file: data:; font-src file: data:; style-src 'unsafe-inline'; "
+            "base-uri file:; form-action 'none'\">" + head
+        )
     if not re.search(r"<base\b", body, re.I):
         head = (
             '<base href="'
@@ -1637,6 +1684,29 @@ def _delta_lint_report(
     }
 
 
+def _deai_prose_delta(
+    before: str, candidate: str, source: Path, work: Path, rewrite=None
+):
+    before_file, after_file = work / "before-prose.md", work / "after-prose.md"
+    before_file.write_text(before)
+    baseline = _lint(before_file)
+    after_file.write_text(_lint_prose(source, candidate))
+    report = _delta_lint_report(baseline, _lint(after_file))
+    if not report["clean"] and rewrite is not None:
+        candidate = rewrite(candidate, report)
+        if not isinstance(candidate, str) or not candidate.strip():
+            raise PdfError("Prose rewrite must return nonempty source text")
+        after_file.write_text(_lint_prose(source, candidate))
+        report = _delta_lint_report(baseline, _lint(after_file))
+    if not report["clean"]:
+        raise PdfError(
+            "Edited prose failed deai after the rewrite pass"
+            if rewrite
+            else "Edited prose failed deai; supply one whole-sentence rewrite pass"
+        )
+    return candidate, report
+
+
 def apply_source_backed_pdf_edit(
     pdf_path: Path,
     edits: list[dict[str, str]],
@@ -1667,14 +1737,27 @@ def apply_source_backed_pdf_edit(
     before = {p: p.read_bytes() for p in allowed}
     candidates = {p: data.decode() for p, data in before.items()}
     manifest_data = None
+    vault_redesign = False
     if sources.manifest:
         before[sources.manifest] = sources.manifest.read_bytes()
         manifest_data = json.loads(before[sources.manifest])
+        vault_redesign = manifest_data.get("method") == "vault_print_redesign"
         # Incremental splice requires each member to own one ordered contiguous range.
         expected_page = 1
         entries = manifest_data.get("sources", [])
         if len(entries) != len(sources.paths):
             raise PdfError("Manifest members changed since discovery")
+        single_document = len(entries) == 1 and (
+            isinstance(entries[0], str) or "pages" not in entries[0]
+        )
+        if single_document:
+            item = entries[0]
+            entries = [
+                {
+                    "path": item if isinstance(item, str) else item["path"],
+                    "pages": list(range(1, index.page_count + 1)),
+                }
+            ]
         for p, entry in zip(sources.paths, entries):
             if (
                 not isinstance(entry, dict)
@@ -1695,6 +1778,10 @@ def apply_source_backed_pdf_edit(
             sources.paths
         ):
             raise PdfError("Manifest must map each page and member exactly once")
+        if single_document:
+            # A single source owns the whole document, including sparse pages.
+            # Keep its range implicit as subsequent edits change pagination.
+            manifest_data = None
     if not edits:
         raise PdfError("No source edits supplied")
     for edit in edits:
@@ -1716,22 +1803,9 @@ def apply_source_backed_pdf_edit(
         for i, p in enumerate(sources.paths):
             if candidates[p].encode() == before[p]:
                 continue
-            before_staged = work / f"before-{i}.md"
-            before_staged.write_text(_lint_prose(p, before[p].decode()))
-            before_lint = _lint(before_staged)
-            staged = work / f"source-{i}.md"
-            staged.write_text(_lint_prose(p, candidates[p]))
-            lint = _delta_lint_report(before_lint, _lint(staged))
-            if not lint.get("clean"):
-                if rewrite is None:
-                    raise PdfError(
-                        "Edited prose failed deai; supply one whole-sentence rewrite pass"
-                    )
-                candidates[p] = rewrite(candidates[p], lint)
-                staged.write_text(_lint_prose(p, candidates[p]))
-                lint = _delta_lint_report(before_lint, _lint(staged))
-            if not lint.get("clean"):
-                raise PdfError("Edited prose failed deai after the rewrite pass")
+            candidates[p], lint = _deai_prose_delta(
+                _lint_prose(p, before[p].decode()), candidates[p], p, work, rewrite
+            )
             verifications["deai"][str(p)] = lint
         css = (
             "\n".join(candidates[p] for p in sources.stylesheets)
@@ -1743,6 +1817,9 @@ def apply_source_backed_pdf_edit(
             candidates[p].encode() != before[p] for p in sources.stylesheets
         )
         stylesheet_candidates = {p: candidates[p] for p in sources.stylesheets}
+        if vault_redesign:
+            for p in sources.paths:
+                _validate_redesign_assets(candidates[p], css)
         updated_index = None
         updated_sources = None
         if manifest_data is None:
@@ -1753,6 +1830,21 @@ def apply_source_backed_pdf_edit(
                 work,
                 stylesheets=stylesheet_candidates,
                 print_html=print_html,
+                offline=vault_redesign,
+            )
+            compiled = index_pdf_document(rebuilt)
+            updated_index = (
+                replace(compiled, path=path) if len(sources.paths) == 1 else None
+            )
+            updated_sources = (
+                PdfSources(
+                    list(sources.paths),
+                    {n: sources.paths[0] for n in range(1, compiled.page_count + 1)},
+                    list(sources.stylesheets),
+                    sources.manifest,
+                )
+                if len(sources.paths) == 1
+                else None
             )
         else:
             lossless = (
@@ -1883,6 +1975,322 @@ def apply_source_backed_pdf_edit(
     }
 
 
+def extract_pdf_embedded_images(
+    pdf_path: Path, assets_dir: Path, *, pages: set[int] | None = None
+) -> list[dict[str, Any]]:
+    """Extract original raster artwork with deterministic page-local names."""
+    if not shutil.which("pdftohtml") or pages == set():
+        return []
+    result = []
+    with tempfile.TemporaryDirectory(
+        prefix="images-", dir=_staging_root(pdf_path)
+    ) as name:
+        work = Path(name)
+        xml = work / "images.xml"
+        limits = ["-f", str(min(pages)), "-l", str(max(pages))] if pages else []
+        _run(
+            [
+                "pdftohtml",
+                "-xml",
+                "-hidden",
+                "-zoom",
+                "1",
+                *limits,
+                str(pdf_path),
+                str(xml),
+            ]
+        )
+        for page in ET.parse(xml).getroot().findall("page"):
+            number = int(page.attrib["number"])
+            if pages is not None and number not in pages:
+                continue
+            for k, item in enumerate(page.findall("image"), 1):
+                extracted = (work / item.attrib["src"]).resolve()
+                if not extracted.is_relative_to(work) or not extracted.is_file():
+                    raise PdfError("Embedded image extraction produced an invalid path")
+                filename = f"page-{number}-image-{k}{extracted.suffix.lower()}"
+                _atomic_bytes(assets_dir / filename, extracted.read_bytes())
+                result.append(
+                    {
+                        "page": number,
+                        "src": f"assets/{filename}",
+                        "width": float(item.attrib["width"]),
+                        "height": float(item.attrib["height"]),
+                    }
+                )
+    return result
+
+
+def _validate_redesign_assets(markup: str, css: str) -> None:
+    """Accept offline print content, with CSP as the browser enforcement layer."""
+
+    def asset(value):
+        value = unquote(html.unescape(value)).strip()
+        parts = urlsplit(value)
+        if value.startswith("data:image/") or value.startswith("#"):
+            return
+        if (
+            parts.scheme
+            or parts.netloc
+            or "\\" in value
+            or not value.startswith("assets/")
+        ):
+            raise PdfError(
+                "Redesign assets must use local assets/... URLs; external loads are not allowed"
+            )
+        if ".." in Path(parts.path).parts:
+            raise PdfError("Redesign asset escapes the assets directory")
+
+    def stylesheet(text):
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.S)
+        text = re.sub(
+            r"\\([0-9a-fA-F]{1,6})\s?|\\([^\n\r])",
+            lambda m: chr(int(m[1], 16) or 0xFFFD) if m[1] else m[2],
+            text,
+        )
+        if re.search(r"@import\b", text, re.I):
+            raise PdfError(
+                "Redesign CSS must be self-contained; @import is not allowed"
+            )
+        for match in re.finditer(r"url\(\s*(['\"]?)(.*?)\1\s*\)", text, re.I | re.S):
+            asset(match[2])
+
+    class Assets(HTMLParser):
+        in_style = False
+
+        def handle_starttag(self, tag, attrs):
+            if tag in {"script", "iframe", "object", "embed", "base", "link"}:
+                raise PdfError(
+                    f"Redesign HTML must be self-contained; <{tag}> is not allowed"
+                )
+            attributes = dict(attrs)
+            if tag == "meta" and attributes.get("http-equiv", "").lower() == "refresh":
+                raise PdfError("Redesign HTML cannot navigate during printing")
+            self.in_style = tag == "style" or self.in_style
+            for key, value in attrs:
+                if key.startswith("on") or key in {"srcset", "srcdoc"}:
+                    raise PdfError(f"Unsupported active redesign attribute: {key}")
+                if key in {"src", "poster", "xlink:href"} or (
+                    tag != "a" and key == "href"
+                ):
+                    asset(value or "")
+                if key == "style":
+                    stylesheet(value or "")
+
+        def handle_endtag(self, tag):
+            if tag == "style":
+                self.in_style = False
+
+        def handle_data(self, text):
+            if self.in_style:
+                stylesheet(text)
+
+    parser = Assets()
+    parser.feed(markup)
+    parser.close()
+    stylesheet(css)
+    if re.search(r"</style\b", css, re.I):
+        raise PdfError("Print CSS cannot contain HTML markup")
+
+
+def apply_orphan_pdf_redesign(
+    pdf_path: Path,
+    operation: dict[str, Any],
+    *,
+    index: PdfIndex | None = None,
+    anchor_page: int | None = None,
+    vault_twin_dir: Path | None = None,
+    summary: str = "Redesign PDF pages",
+    prepare_only: bool = False,
+    print_html: Callable[[Path, Path], None] | None = None,
+    rewrite=None,
+) -> dict[str, Any]:
+    path = Path(pdf_path).resolve()
+    index = index or index_pdf_document(path)
+    _assert_unchanged(path, index.sha256)
+    markup, css = operation.get("html"), operation.get("css")
+    if not isinstance(markup, str) or not markup.strip():
+        raise PdfError("redesign_pages requires nonempty HTML")
+    css = "" if css is None else css
+    if not isinstance(css, str):
+        raise PdfError("redesign_pages CSS must be a string")
+    all_pages = list(range(1, index.page_count + 1))
+    pages = operation.get("pages")
+    if pages is None:
+        pages = (
+            [anchor_page]
+            if anchor_page is not None and index.page_count > 1
+            else all_pages
+        )
+    if (
+        not isinstance(pages, list)
+        or not pages
+        or any(type(p) is not int for p in pages)
+        or pages != list(range(pages[0], pages[-1] + 1))
+        or pages[0] < 1
+        or pages[-1] > index.page_count
+    ):
+        raise PdfError("Redesign pages must be a sorted, unique contiguous page range")
+    budget = operation.get("expected_page_count")
+    if budget is not None and (type(budget) is not int or budget < 1):
+        raise PdfError("expected_page_count must be a positive integer")
+    budget = budget or len(pages)
+    first = index.page(pages[0])
+    page_size = (
+        ""
+        if re.search(r"@page\b[^{}]*\{[^}]*\bsize\s*:", css, re.I)
+        else (f"@page {{ size: {first.width_pt}pt {first.height_pt}pt; margin: 0; }}\n")
+    )
+    baseline = (
+        page_size + "*, *::before, *::after { box-sizing: border-box; "
+        "-webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }\n"
+        "html, body { margin: 0; padding: 0; }\nhtml { min-height: 100%; }\n"
+    )
+    root = _staging_root(path)
+    with tempfile.TemporaryDirectory(prefix="redesign-", dir=root) as name:
+        work = Path(name)
+        twin = vault_twin_dir or work
+        doc_html, print_css, manifest = (
+            twin / n for n in ("document.html", "print.css", "glass-sources.json")
+        )
+        markup, lint = _deai_prose_delta(
+            "\n".join(index.page(p).text for p in pages),
+            markup,
+            doc_html,
+            work,
+            rewrite,
+        )
+        _validate_redesign_assets(markup, css)
+        candidate = work / "candidate.pdf"
+        attempts = []
+        for zoom in (1.0, 0.94, 0.88, 0.82, 0.75):
+            effective_css = baseline + css
+            if zoom != 1:
+                # Zoom the content, not the page canvas. Chromium propagates the
+                # body's background to the canvas, keeping full-bleed edges filled.
+                effective_css += f"\nhtml {{ zoom: {zoom}; --glass-print-fit: 1; }}\n"
+            _compile_sources(
+                [(doc_html, markup)],
+                effective_css,
+                candidate,
+                work,
+                print_html=print_html,
+                offline=True,
+            )
+            compiled = index_pdf_document(candidate)
+            attempts.append({"zoom": zoom, "page_count": compiled.page_count})
+            if compiled.page_count <= budget:
+                break
+        if compiled.page_count > budget:
+            raise PdfError(
+                f"Redesign page-budget overflow: {compiled.page_count} pages exceed {budget} after 4 fit passes"
+            )
+        if sum(p.word_count for p in compiled.pages) <= 0:
+            raise PdfError("Redesigned PDF contains no extractable text")
+        full_document = pages == all_pages
+        out = candidate
+        if not full_document:
+            members = []
+            if pages[0] > 1:
+                before_pdf = work / "before.pdf"
+                _slice_pdf(path, list(range(1, pages[0])), before_pdf)
+                members.append(before_pdf)
+            members.append(candidate)
+            if pages[-1] < index.page_count:
+                after_pdf = work / "after.pdf"
+                _slice_pdf(
+                    path, list(range(pages[-1] + 1, index.page_count + 1)), after_pdf
+                )
+                members.append(after_pdf)
+            out = work / "out.pdf"
+            _merge_pdfs(members, out)
+        updated = replace(index_pdf_document(out), path=path)
+        units = []
+        sources = PdfSources([], {})
+        method = "partial_print_redesign"
+        if full_document and vault_twin_dir is not None:
+            method = "vault_print_redesign"
+            manifest_text = (
+                json.dumps(
+                    {
+                        "sources": ["document.html"],
+                        "stylesheets": ["print.css"],
+                        "method": method,
+                    },
+                    indent=2,
+                )
+                + "\n"
+            )
+            for p, text in (
+                (doc_html, markup),
+                (print_css, effective_css),
+                (manifest, manifest_text),
+            ):
+                units.append(
+                    {
+                        "kind": "text_file",
+                        "path": str(p),
+                        "before_exists": p.exists(),
+                        "before_text": p.read_text() if p.exists() else "",
+                        "after_exists": True,
+                        "after_text": text,
+                    }
+                )
+            # The journal has not published these files yet. Describe the exact
+            # single-source binding without exposing a half-published twin.
+            sources = PdfSources(
+                [doc_html],
+                {n: doc_html for n in range(1, updated.page_count + 1)},
+                [print_css],
+                manifest,
+            )
+        units.append(
+            _artifact_unit(path, path.read_bytes(), out.read_bytes(), root / "blobs")
+        )
+        _assert_unchanged(path, index.sha256)
+        verifications = {
+            "method": method,
+            "page_count": updated.page_count,
+            "pdf_sha256": updated.sha256,
+            "fit_attempts": attempts,
+            "deai": lint,
+            "source_paths": list(map(str, sources.paths)),
+            "stylesheets": list(map(str, sources.stylesheets)),
+        }
+        if not prepare_only:
+            originals = {
+                Path(u["path"]): (
+                    Path(u["path"]).read_bytes() if Path(u["path"]).exists() else None
+                )
+                for u in units
+            }
+            written = []
+            try:
+                for unit in units:
+                    destination = Path(unit["path"])
+                    value = (
+                        unit["after_text"].encode()
+                        if unit["kind"] == "text_file"
+                        else out.read_bytes()
+                    )
+                    _atomic_bytes(destination, value)
+                    written.append(destination)
+            except Exception:
+                for destination in reversed(written):
+                    if originals[destination] is None:
+                        destination.unlink(missing_ok=True)
+                    else:
+                        _atomic_bytes(destination, originals[destination])
+                raise
+        return {
+            "summary": summary,
+            "units": units,
+            "index": updated,
+            "sources": sources,
+            "verifications": verifications,
+        }
+
+
 def apply_orphan_pdf_edit(
     pdf_path: Path,
     operations: list[dict[str, Any]],
@@ -1890,12 +2298,30 @@ def apply_orphan_pdf_edit(
     index: PdfIndex | None = None,
     summary: str = "Edit PDF region",
     prepare_only: bool = False,
+    anchor_page: int | None = None,
+    vault_twin_dir: Path | None = None,
+    print_html: Callable[[Path, Path], None] | None = None,
+    rewrite=None,
 ) -> dict[str, Any]:
     path = Path(pdf_path).resolve()
     index = index or index_pdf_document(path)
     _assert_unchanged(path, index.sha256)
     if not operations:
         raise PdfError("No PDF operations supplied")
+    if any(op.get("type") == "redesign_pages" for op in operations):
+        if len(operations) != 1:
+            raise PdfError("redesign_pages must be the only PDF operation in a plan")
+        return apply_orphan_pdf_redesign(
+            path,
+            operations[0],
+            index=index,
+            anchor_page=anchor_page,
+            vault_twin_dir=vault_twin_dir,
+            summary=summary,
+            prepare_only=prepare_only,
+            print_html=print_html,
+            rewrite=rewrite,
+        )
     ops = []
     # Resolve selections against their original page even when preceding
     # structural operations have changed that page's current number.
