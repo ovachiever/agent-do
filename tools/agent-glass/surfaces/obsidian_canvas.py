@@ -180,7 +180,9 @@ def extract_citation(label, token):
         # The core passes a single remaining bracket pair for explicit locators.
         locator = _wiki_locator(value[1:-1])
     else:
-        match = re.fullmatch(r"(Node\s+|Card:\s*|Note:\s*|Wiki:\s*|#)(.+)", value)
+        match = re.fullmatch(
+            r"(Node\s+(?![#\s])|Card:\s*|Note:\s*|Wiki:\s*|#)(.+)", value
+        )
         if not match:
             return None
         prefix, name = match.groups()
@@ -191,7 +193,9 @@ def extract_citation(label, token):
                 (
                     "node_id"
                     if prefix.startswith("Node")
-                    else "card_title" if prefix.startswith("Card") else "heading"
+                    else "card_title"
+                    if prefix.startswith("Card")
+                    else "heading"
                 ): name
             }
     return CitationPill(label, "obsidian_node", locator)
@@ -413,9 +417,174 @@ def resolve_note(path, reference, files=None):
     return None
 
 
-def _frontmatter(text):
-    import yaml
+def _yaml_pairs(pairs):
+    data = {}
+    for key, value in pairs:
+        if key in data:
+            raise GlassError("Duplicate frontmatter keys")
+        data[key] = value
+    return data
 
+
+def _stdlib_yaml_value(source):
+    """Read single-line YAML scalars/lists and JSON flow mappings.
+
+    This is a bounded frontmatter subset, not a general YAML implementation.
+    Unsupported YAML syntax fails closed instead of becoming a different value.
+    """
+    source = source.strip()
+    if not source or source.startswith("#"):
+        return None
+    if source.startswith(('"', "'")):
+        if source[0] == '"':
+            value, end = json.JSONDecoder().raw_decode(source)
+        else:
+            match = re.match(r"'((?:[^']|'')*)'", source)
+            if not match:
+                raise GlassError("Invalid quoted frontmatter value")
+            value, end = match[1].replace("''", "'"), match.end()
+        tail = source[end:]
+        if tail.strip() and not (tail[0].isspace() and tail.lstrip().startswith("#")):
+            raise GlassError("Invalid trailing frontmatter content")
+        return value
+    if source.startswith(("[", "{")):
+        # Scan flow boundaries without splitting commas inside quoted strings
+        # or nested lists. JSON maps are also what the stdlib writer emits.
+        stack, quote_char, parts, start, i = [], None, [], 1, 0
+        while i < len(source):
+            char = source[i]
+            if quote_char:
+                if char == "\\" and quote_char == '"':
+                    i += 2
+                    continue
+                if char == quote_char:
+                    if char == "'" and source[i : i + 2] == "''":
+                        i += 2
+                        continue
+                    quote_char = None
+            elif char in "\"'" and source[:i].rstrip().endswith(("[", "{", ",", ":")):
+                quote_char = char
+            elif char in "[{":
+                stack.append(char)
+            elif char == "#" and source[i - 1].isspace():
+                raise GlassError("Unsupported multiline frontmatter flow collection")
+            elif char in "]}":
+                if not stack or stack.pop() != {"]": "[", "}": "{"}[char]:
+                    raise GlassError("Invalid frontmatter flow collection")
+                if not stack:
+                    tail = source[i + 1 :]
+                    if tail.strip() and not (
+                        tail[0].isspace() and tail.lstrip().startswith("#")
+                    ):
+                        raise GlassError("Invalid trailing frontmatter content")
+                    if source[0] == "{":
+                        return json.loads(
+                            source[: i + 1], object_pairs_hook=_yaml_pairs
+                        )
+                    if source[start:i].strip():
+                        parts.append(source[start:i])
+                    return [_stdlib_yaml_value(part) for part in parts]
+            elif char == "," and len(stack) == 1:
+                if not source[start:i].strip():
+                    raise GlassError("Empty frontmatter list item")
+                parts.append(source[start:i])
+                start = i + 1
+            i += 1
+        raise GlassError("Unterminated frontmatter flow collection")
+    value = re.split(r"\s+#", source, maxsplit=1)[0].rstrip()
+    lowered = value.lower()
+    if lowered in {"null", "~"}:
+        return None
+    if lowered in {"true", "yes", "on", "false", "no", "off"}:
+        return lowered in {"true", "yes", "on"}
+    if re.fullmatch(r"[-+]?\d+", value):
+        return int(value, 8 if re.fullmatch(r"[-+]?0[0-7]+", value) else 10)
+    if re.fullmatch(
+        r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?|[-+]?\d+[eE][-+]?\d+", value
+    ):
+        number = float(value)
+        if math.isfinite(number):
+            return number
+        raise GlassError("Nonfinite frontmatter number")
+    if (
+        value[0] in "&*!|>@`%{}[],"
+        or re.search(r":(?:\s|$)", value)
+        or re.match(r"[-?](?:\s|$)", value)
+        or value in {"-", "?", ".nan", ".inf", "-.inf", "+.inf"}
+    ):
+        raise GlassError("Unsupported YAML frontmatter syntax without PyYAML")
+    return value
+
+
+def _stdlib_frontmatter(source):
+    """Parse block mappings/lists and retain exact top-level edit ranges."""
+    lines, position = [], 0
+    for line in source.splitlines(keepends=True):
+        stripped = line.lstrip(" ")
+        indent = len(line) - len(stripped)
+        if stripped.startswith("\t"):
+            raise GlassError("Invalid YAML frontmatter indentation")
+        if stripped.strip() and not stripped.startswith("#"):
+            lines.append(
+                (indent, stripped.rstrip("\r\n"), position, position + len(line))
+            )
+        position += len(line)
+    spans = {}
+
+    def block(index, indent):
+        is_list = bool(re.match(r"-(?:\s|$)", lines[index][1]))
+        data = [] if is_list else {}
+        while index < len(lines) and lines[index][0] == indent:
+            _, content, start, end = lines[index]
+            if is_list:
+                match = re.fullmatch(r"-(?:\s+(.*))?", content)
+                if not match:
+                    raise GlassError("Invalid YAML frontmatter list")
+                raw = match[1] or ""
+            else:
+                match = re.fullmatch(
+                    r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|[^\s:][^:]*):(?:\s+(.*))?""",
+                    content,
+                )
+                if not match or re.match(r"[-?](?:\s|$)", match[1]):
+                    raise GlassError("Frontmatter must be a YAML mapping")
+                key = _stdlib_yaml_value(match[1])
+                if not isinstance(key, str) or not key or key == "<<":
+                    raise GlassError(
+                        "Frontmatter keys must be strings without YAML merges"
+                    )
+                if key in data:
+                    raise GlassError("Duplicate frontmatter keys")
+                raw = match[2] or ""
+            index += 1
+            if index < len(lines) and lines[index][0] > indent:
+                if raw.strip() and not raw.lstrip().startswith("#"):
+                    raise GlassError("Unsupported multiline YAML frontmatter value")
+                value, index = block(index, lines[index][0])
+                end = lines[index - 1][3]
+            else:
+                value = _stdlib_yaml_value(raw)
+            if is_list:
+                data.append(value)
+            else:
+                data[key] = value
+                if indent == 0:
+                    spans[key] = (start, end)
+        return data, index
+
+    if not lines:
+        return {}, spans
+    if lines[0][0] != 0:
+        raise GlassError("Frontmatter must be a top-level YAML mapping")
+    data, consumed = block(0, 0)
+    if not isinstance(data, dict) or consumed != len(lines):
+        raise GlassError(
+            "Frontmatter must be a YAML mapping with consistent indentation"
+        )
+    return data, spans
+
+
+def _frontmatter(text):
     lines = text.splitlines(keepends=True)
     if not lines or lines[0].rstrip("\r\n") != "---":
         return {}, None, 0
@@ -432,6 +601,15 @@ def _frontmatter(text):
     start, end = len(lines[0]), sum(map(len, lines[:closing]))
     source = text[start:end]
     try:
+        import yaml
+    except ImportError:
+        try:
+            data, spans = _stdlib_frontmatter(source)
+            json.dumps(data, allow_nan=False)
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise GlassError("Invalid or unsupported YAML frontmatter") from exc
+        return data, (start, end, spans), end + len(lines[closing])
+    try:
         data = yaml.safe_load(source) or {}
         tree = yaml.compose(source)
     except yaml.YAMLError as exc:
@@ -446,7 +624,14 @@ def _frontmatter(text):
         json.dumps(data, default=str)
     except (ValueError, TypeError, RecursionError) as exc:
         raise GlassError("Frontmatter contains cyclic or unsupported values") from exc
-    return data, (start, end, tree), end + len(lines[closing])
+    spans = {}
+    for key_node, value_node in tree.value if tree else ():
+        a, b = key_node.start_mark.index, value_node.end_mark.index
+        if source[b - 1 : b] != "\n":
+            line_end = source.find("\n", b)
+            b = line_end + 1 if line_end >= 0 else len(source)
+        spans[key_node.value] = (a, b)
+    return data, (start, end, spans), end + len(lines[closing])
 
 
 def parse_note(text):
@@ -742,47 +927,76 @@ def auto_layout(data, mode="grid", gap_px=48):
 
 
 def _set_frontmatter(text, key, value):
-    import yaml
-
     _string(key, "Frontmatter key", nonempty=True)
     old, span, _ = _frontmatter(text)
     # A single-key serialization replaces only that entry. Other YAML source,
     # comments, styles, ordering, and the note body remain byte-for-byte intact.
     newline = "\r\n" if "\r\n" in text else "\n"
     try:
-        encoded = yaml.safe_dump(
-            {key: value}, allow_unicode=True, sort_keys=False
-        ).replace("\n", newline)
-    except yaml.YAMLError as exc:
-        raise GlassError("Frontmatter value must be YAML serializable") from exc
-    if span is None:
-        return "---" + newline + encoded + "---" + newline + text
-    start, end, tree = span
-    if key not in old:
-        return text[:end] + encoded + text[end:]
-    if not tree:
-        raise GlassError("Cannot locate frontmatter key")
-    pairs = tree.value
-    for i, (key_node, value_node) in enumerate(pairs):
-        if key_node.value != key:
-            continue
-        a = start + key_node.start_mark.index
-        # Stop at this value's final line, retaining comments before next key.
-        b = start + value_node.end_mark.index
-        if b > a and text[b - 1 : b] == "\n":
-            pass
-        else:
-            line_end = text.find("\n", b, end)
-            b = line_end + 1 if line_end >= 0 else end
-        updated = text[:a] + encoded + text[b:]
-        actual, _, _ = _frontmatter(updated)
-        expected = {**old, key: value}
-        if actual != expected:
-            raise GlassError(
-                "Frontmatter edit would alter another key (YAML aliases or merges)"
+        import yaml
+    except ImportError:
+        try:
+
+            def encode(item, plain=False):
+                if isinstance(item, dict):
+                    if any(not isinstance(k, str) for k in item):
+                        raise TypeError("Frontmatter mapping keys must be strings")
+                    return (
+                        "{"
+                        + ", ".join(
+                            encode(k) + ": " + encode(v) for k, v in item.items()
+                        )
+                        + "}"
+                    )
+                if isinstance(item, list):
+                    return "[" + ", ".join(encode(v) for v in item) + "]"
+                if isinstance(item, float) and math.isfinite(item):
+                    # PyYAML's YAML 1.1 resolver requires a decimal point in
+                    # scientific notation, including inside flow collections.
+                    mantissa, exponent, power = repr(item).partition("e")
+                    if exponent and "." not in mantissa:
+                        mantissa += ".0"
+                    return mantissa + exponent + power
+                if (
+                    plain
+                    and isinstance(item, str)
+                    and re.fullmatch(r"[A-Za-z_][\w -]*", item)
+                    and _stdlib_yaml_value(item) == item
+                ):
+                    return item
+                return json.dumps(item, ensure_ascii=False, allow_nan=False)
+
+            encoded = (
+                encode(key, plain=True) + ": " + encode(value, plain=True) + newline
             )
-        return updated
-    raise GlassError("Frontmatter key is not independently editable")
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise GlassError(
+                "Frontmatter value must be JSON serializable without PyYAML"
+            ) from exc
+    else:
+        try:
+            encoded = yaml.safe_dump(
+                {key: value}, allow_unicode=True, sort_keys=False
+            ).replace("\n", newline)
+        except yaml.YAMLError as exc:
+            raise GlassError("Frontmatter value must be YAML serializable") from exc
+    if span is None:
+        updated = "---" + newline + encoded + "---" + newline + text
+    else:
+        start, end, spans = span
+        if key not in old:
+            updated = text[:end] + encoded + text[end:]
+        else:
+            if key not in spans:
+                raise GlassError("Frontmatter key is not independently editable")
+            a, b = spans[key]
+            updated = text[: start + a] + encoded + text[start + b :]
+    actual, _, _ = _frontmatter(updated)
+    if actual != {**old, key: value}:
+        raise GlassError(
+            "Frontmatter edit would alter another key (YAML aliases or merges)"
+        )
+    return updated
 
 
 def mutate_note(text, edits):
@@ -817,7 +1031,9 @@ def mutate_note(text, edits):
             text += (
                 ""
                 if not text or text.endswith(newline * 2)
-                else newline if text.endswith(newline) else newline * 2
+                else newline
+                if text.endswith(newline)
+                else newline * 2
             )
             text += "## " + op["heading"] + newline + op["text"] + newline
         else:
@@ -1280,8 +1496,9 @@ def _canvas_html(data):
     indexed = {n["id"]: n for n in nodes}
     for edge in data.get("edges", []):
         a, b = indexed[edge["fromNode"]], indexed[edge["toNode"]]
-        start, end = _endpoint(a, edge.get("fromSide", "right")), _endpoint(
-            b, edge.get("toSide", "left")
+        start, end = (
+            _endpoint(a, edge.get("fromSide", "right")),
+            _endpoint(b, edge.get("toSide", "left")),
         )
         distance = max(48, abs(end[0] - start[0]) / 2, abs(end[1] - start[1]) / 2)
 
@@ -1294,8 +1511,9 @@ def _canvas_html(data):
             }[side]
             return point[0] + dx * distance, point[1] + dy * distance
 
-        c1, c2 = control(start, edge.get("fromSide", "right")), control(
-            end, edge.get("toSide", "left")
+        c1, c2 = (
+            control(start, edge.get("fromSide", "right")),
+            control(end, edge.get("toSide", "left")),
         )
         d = f"M{start[0]} {start[1]} C{c1[0]} {c1[1]} {c2[0]} {c2[1]} {end[0]} {end[1]}"
         color = COLORS.get(edge.get("color"), edge.get("color", "var(--line)"))
@@ -1307,7 +1525,7 @@ def _canvas_html(data):
             else ""
         )
         parts.append(
-            f'<g role="button" tabindex="0" data-glass-select="edge:{_esc(edge["id"])}" data-glass-label="Edge · {_esc(edge.get("label", edge["id"]))}"><path class="edge" style="stroke:{color}" d="{d}"{markers}/><text x="{(start[0]+end[0])/2}" y="{(start[1]+end[1])/2-8}">{_esc(edge.get("label", ""))}</text></g>'
+            f'<g role="button" tabindex="0" data-glass-select="edge:{_esc(edge["id"])}" data-glass-label="Edge · {_esc(edge.get("label", edge["id"]))}"><path class="edge" style="stroke:{color}" d="{d}"{markers}/><text x="{(start[0] + end[0]) / 2}" y="{(start[1] + end[1]) / 2 - 8}">{_esc(edge.get("label", ""))}</text></g>'
         )
     for node in nodes:
         label = node.get(
@@ -1319,7 +1537,7 @@ def _canvas_html(data):
         x, y, w, h = (node[k] for k in ("x", "y", "width", "height"))
         if node["type"] == "group":
             parts.append(
-                f'<g {attrs}><rect class="group-frame" x="{x}" y="{y}" width="{w}" height="{h}"/><text x="{x+12}" y="{y+22}">{_esc(label)}</text></g>'
+                f'<g {attrs}><rect class="group-frame" x="{x}" y="{y}" width="{w}" height="{h}"/><text x="{x + 12}" y="{y + 22}">{_esc(label)}</text></g>'
             )
         else:
             parts.append(
@@ -1338,9 +1556,9 @@ def studio_state(session):
         data = parse_canvas(text)
         graph = topology(data)
         body = _canvas_html(data)
-        subtitle = f'{len(data.get("nodes", []))} cards · {len(data.get("edges", []))} connections'
+        subtitle = f"{len(data.get('nodes', []))} cards · {len(data.get('edges', []))} connections"
         health = (
-            f'{len(graph["overlaps"])} overlapping pairs'
+            f"{len(graph['overlaps'])} overlapping pairs"
             if graph["overlaps"]
             else "No overlapping cards"
         )
@@ -1373,7 +1591,7 @@ def studio_state(session):
         if links["truncated"]:
             body += "<p>Backlink scan reached its limit. More references may exist.</p>"
         body += "</div></article>"
-        subtitle = f'{len(model["headings"])} sections · {len(model["outgoing"])} links'
+        subtitle = f"{len(model['headings'])} sections · {len(model['outgoing'])} links"
         health = "Vault note"
     return {
         "title": session.path.name,

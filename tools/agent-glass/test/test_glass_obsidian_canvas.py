@@ -142,8 +142,9 @@ class ObsidianTests(unittest.TestCase):
         config = home / ".config/obsidian/obsidian.json"
         config.parent.mkdir(parents=True)
         config.write_text(json.dumps({"vaults": {"abc": {"path": str(self.vault)}}}))
-        with patch.dict(os.environ, {"AGENT_OBSIDIAN_VAULT_PATH": ""}), patch.object(
-            Path, "home", return_value=home
+        with (
+            patch.dict(os.environ, {"AGENT_OBSIDIAN_VAULT_PATH": ""}),
+            patch.object(Path, "home", return_value=home),
         ):
             self.assertEqual(
                 core.classify_target("obsidian://open?vault=abc&file=Roadmap").path,
@@ -181,6 +182,30 @@ class ObsidianTests(unittest.TestCase):
         self.assertEqual(pills[5]["locator"], {"note": "Roadmap", "heading": "Plan"})
         self.assertEqual(core.extract_citations("[ordinary words]"), [])
         self.assertEqual(core.extract_citations("[p. 3]")[0]["kind"], "pdf_region")
+
+    def test_obsidian_and_visual_node_citations_have_disjoint_ownership(self):
+        from surfaces import visual_assets
+
+        with surfaces.temporary_surfaces(
+            obs.SURFACE_ADAPTER,
+            visual_assets.SURFACE_ADAPTER,
+            include_discovered=False,
+        ):
+            pills = core.extract_citations("See [Node n1] and [Node #arrow2].")
+            self.assertEqual(
+                [(pill["kind"], pill["locator"]) for pill in pills],
+                [
+                    ("obsidian_node", {"node_id": "n1"}),
+                    ("visual_region", {"element_id": "arrow2"}),
+                ],
+            )
+        for spacing in (" ", "  ", "\t"):
+            with self.subTest(spacing=spacing):
+                self.assertIsNone(obs.extract_citation("node", f"Node{spacing}#arrow2"))
+                self.assertEqual(
+                    obs.extract_citation("node", f"Node{spacing}n1").locator,
+                    {"node_id": "n1"},
+                )
 
     def test_canvas_validation_fields_ids_and_geometry(self):
         obs.parse_canvas("{}")
@@ -392,6 +417,12 @@ class ObsidianTests(unittest.TestCase):
             "# Note\nBody\n", [{"op": "set_frontmatter", "key": "name", "value": "A"}]
         )
         self.assertEqual(obs.parse_note(added)["frontmatter"], {"name": "A"})
+
+    def test_stdlib_written_frontmatter_reads_in_active_runtime(self):
+        expected = {"big": 1e20, "small": [1e-20], "literal": "true"}
+        with patch.dict(sys.modules, {"yaml": None}):
+            updated = obs._set_frontmatter(self.note.read_text(), "numbers", expected)
+        self.assertEqual(obs.parse_note(updated)["frontmatter"]["numbers"], expected)
 
     def test_note_session_inspect_ask_interact_apply_undo_checkpoint_export(self):
         session = self.session(self.note)
@@ -735,8 +766,11 @@ windowEvents['glass:surface-render']();assert(svg.dataset.bound==='1');
             adapter._target(self.note)
 
     def test_nonvault_canvas_uses_studio_even_when_obsidian_is_installed(self):
-        with patch.object(obs.sys, "platform", "darwin"), patch.object(
-            obs, "find_mac_app", return_value=Path("/Applications/Obsidian.app")
+        with (
+            patch.object(obs.sys, "platform", "darwin"),
+            patch.object(
+                obs, "find_mac_app", return_value=Path("/Applications/Obsidian.app")
+            ),
         ):
             outside = obs.ObsidianDesktopAdapter(path=self.root / "outside.canvas")
             inside = obs.ObsidianDesktopAdapter(path=self.path)
@@ -750,16 +784,20 @@ windowEvents['glass:surface-render']();assert(svg.dataset.bound==='1');
         server.__exit__ = Mock(return_value=False)
         server.url = "http://127.0.0.1:1234"
         for backend, available in (("web", True), ("auto", False)):
-            with patch.dict(
-                os.environ,
-                {"AGENT_DO_GLASS_BACKEND": backend, "AGENT_DO_GLASS_NO_BROWSER": "1"},
-            ), patch.object(
-                surfaces, "SurfaceStudioServer", return_value=server
-            ), patch.object(
-                obs.ObsidianDesktopAdapter, "is_available", return_value=available
-            ), patch(
-                "glass_desktop_app.open_native_document"
-            ) as native:
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "AGENT_DO_GLASS_BACKEND": backend,
+                        "AGENT_DO_GLASS_NO_BROWSER": "1",
+                    },
+                ),
+                patch.object(surfaces, "SurfaceStudioServer", return_value=server),
+                patch.object(
+                    obs.ObsidianDesktopAdapter, "is_available", return_value=available
+                ),
+                patch("glass_desktop_app.open_native_document") as native,
+            ):
                 self.assertEqual(
                     surfaces.open_surface_document(
                         session, SimpleNamespace(), obs.SURFACE_ADAPTER
@@ -767,6 +805,179 @@ windowEvents['glass:surface-render']();assert(svg.dataset.bound==='1');
                     0,
                 )
                 native.assert_not_called()
+
+
+class StdlibFrontmatterTests(unittest.TestCase):
+    def setUp(self):
+        unavailable = patch.dict(sys.modules, {"yaml": None})
+        unavailable.start()
+        self.addCleanup(unavailable.stop)
+
+    def test_scalars_lists_nested_mappings_and_comments(self):
+        note = """---
+title: "A # title" # trailing comment
+author: 'O''Brien'
+plain: Bob's plan # comment
+count: 42
+negative: -7
+ratio: 2.5
+enabled: true
+disabled: false
+missing: null
+empty:
+quoted_number: "42"
+tags: [alpha, 'b, c', "d#e", 2, false, null]
+items:
+  - one
+  - "two: three"
+  - 4
+nested:
+  count: 3
+  items: [1, 2]
+---
+# Body
+Keep this.
+"""
+        parsed = obs.parse_note(note)
+        self.assertEqual(
+            parsed["frontmatter"],
+            {
+                "title": "A # title",
+                "author": "O'Brien",
+                "plain": "Bob's plan",
+                "count": 42,
+                "negative": -7,
+                "ratio": 2.5,
+                "enabled": True,
+                "disabled": False,
+                "missing": None,
+                "empty": None,
+                "quoted_number": "42",
+                "tags": ["alpha", "b, c", "d#e", 2, False, None],
+                "items": ["one", "two: three", 4],
+                "nested": {"count": 3, "items": [1, 2]},
+            },
+        )
+        self.assertIs(type(parsed["frontmatter"]["enabled"]), bool)
+        self.assertIs(type(parsed["frontmatter"]["count"]), int)
+        self.assertEqual(parsed["body"], "# Body\nKeep this.\n")
+
+    def test_rejects_invalid_ambiguous_and_unsupported_yaml(self):
+        for content in (
+            "- list\n",
+            "scalar\n",
+            "42\n",
+            "false\n",
+            "[]\n",
+            "{}\n",
+            "a: 1\na: 2\n",
+            'a: 1\n"a": 2\n',
+            "nested:\n  a: 1\n  a: 2\n",
+            'nested: {"a": 1, "a": 2}\n',
+            "a: [one, two\n",
+            "a: [one,, two]\n",
+            "a: [one, two] extra\n",
+            "a: [one # missing close before comment]\n",
+            "a: - invalid list\n",
+            'a: {"value": NaN}\n',
+            'a: "unclosed\n',
+            "a: 'unclosed\n",
+            'a: "ok" extra\n',
+            "a: value\n  unexpected: child\n",
+            "a:\n\t- item\n",
+            "a:\n  b: 1\n c: 2\n",
+            "a: |\n  multiline\n",
+            "a: *alias\n",
+            "a: &anchor value\n",
+            "a: !!str 42\n",
+            "<<: other\n",
+        ):
+            with self.subTest(content=content), self.assertRaises(core.GlassError):
+                obs.parse_note("---\n" + content + "---\nBody\n")
+        with self.assertRaisesRegex(core.GlassError, "Unterminated"):
+            obs.parse_note("---\na: 1\n")
+
+    def test_edits_preserve_unrelated_source_comments_and_line_endings(self):
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                before = (
+                    '---\ntitle: "Roadmap" # keep quoting\ntags:\n'
+                    "  - one\n  - two\n# keep this comment\n"
+                    "status: draft\n---\n# Body\nUntouched.\n"
+                ).replace("\n", newline)
+                after = obs._set_frontmatter(before, "tags", ["three", "four"])
+                self.assertEqual(
+                    after,
+                    before.replace(
+                        "tags:\n  - one\n  - two\n".replace("\n", newline),
+                        'tags: ["three", "four"]' + newline,
+                    ),
+                )
+                changed = obs._set_frontmatter(after, "status", "ready")
+                self.assertEqual(
+                    changed, after.replace("status: draft", "status: ready")
+                )
+                added = obs._set_frontmatter(
+                    changed, "new", {"count": 3, "items": [1, 2]}
+                )
+                self.assertIn(changed.split("status: ready")[0], added)
+                self.assertEqual(
+                    obs.parse_note(added)["frontmatter"]["new"],
+                    {"count": 3, "items": [1, 2]},
+                )
+                self.assertEqual(
+                    obs.parse_note(added)["body"], obs.parse_note(before)["body"]
+                )
+
+    def test_roundtrip_generated_values_and_quoted_keys(self):
+        for value in (
+            "ready",
+            "true",
+            "",
+            "42",
+            "line\nbreak",
+            'quotes " and # marks',
+            "Unicode café",
+            None,
+            True,
+            False,
+            42,
+            -7,
+            1.5,
+            1e20,
+            [],
+            ["a,b", "[brackets]", 'a"b', "it's", [1, False]],
+            {"brackets": "}]", "items": [1, {"key": "quoted, text"}]},
+        ):
+            with self.subTest(value=value):
+                updated = obs._set_frontmatter("# Body\n", "odd: key", value)
+                self.assertEqual(
+                    obs.parse_note(updated)["frontmatter"], {"odd: key": value}
+                )
+                self.assertEqual(obs.parse_note(updated)["body"], "# Body\n")
+                replaced = obs._set_frontmatter(updated, "odd: key", "replaced")
+                self.assertEqual(
+                    obs.parse_note(replaced)["frontmatter"], {"odd: key": "replaced"}
+                )
+
+    def test_empty_frontmatter_and_no_frontmatter(self):
+        for before in (
+            "# Body\n",
+            "---\n---\n# Body\n",
+            "---\n# comment\n...\n# Body\n",
+        ):
+            with self.subTest(before=before):
+                self.assertEqual(obs.parse_note(before)["frontmatter"], {})
+                after = obs._set_frontmatter(before, "name", "A")
+                self.assertEqual(obs.parse_note(after)["frontmatter"], {"name": "A"})
+                self.assertEqual(obs.parse_note(after)["body"], "# Body\n")
+
+    def test_unsupported_values_fail_before_returning_an_edit(self):
+        cyclic = []
+        cyclic.append(cyclic)
+        for value in ({1, 2}, float("inf"), float("nan"), cyclic):
+            with self.subTest(value=type(value)), self.assertRaises(core.GlassError):
+                obs._set_frontmatter("# Body\n", "value", value)
 
 
 if __name__ == "__main__":
