@@ -695,6 +695,53 @@ class SessionTests(unittest.TestCase):
 
 
 class CLIAndRouterTests(unittest.TestCase):
+    def test_api_timeout_defaults_and_override_reach_provider(self):
+        for model, spec in harness.MODELS.items():
+            for override, expected in (("", spec.timeout), ("0.2", 0.2)):
+                provider = Mock(return_value={"answer": "ok"})
+                router = core.GlassModelRouter(model, harness="api")
+                with (
+                    patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": override}),
+                    patch.dict(
+                        sys.modules, {"ai_router": SimpleNamespace(llm_call=provider)}
+                    ),
+                    patch.object(core, "hydrate_credentials") as hydrate,
+                ):
+                    self.assertEqual(router._call([], {}, [], None), {"answer": "ok"})
+                self.assertEqual(provider.call_args.kwargs["timeout_seconds"], expected)
+                hydrate.assert_called_once()
+
+    def test_invalid_api_timeout_fails_before_credentials_or_provider(self):
+        for value in ("0", "-1", "bad", "nan", "inf", " "):
+            router = core.GlassModelRouter("neon", harness="api")
+            provider = Mock()
+            with (
+                patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": value}),
+                patch.dict(
+                    sys.modules, {"ai_router": SimpleNamespace(llm_call=provider)}
+                ),
+                patch.object(core, "hydrate_credentials") as hydrate,
+            ):
+                with self.assertRaisesRegex(
+                    harness.HarnessError, "positive number of seconds"
+                ):
+                    router._api_call("neon", [], {}, [])
+                with self.assertRaisesRegex(
+                    core.GlassError, "positive number of seconds"
+                ):
+                    router._call([], {}, [], None)
+            hydrate.assert_not_called()
+            provider.assert_not_called()
+
+    def test_pdf_subprocess_default_budget_and_explicit_override(self):
+        with patch.object(
+            pdf.subprocess, "run", return_value=SimpleNamespace(stdout="ok")
+        ) as run:
+            self.assertEqual(pdf._run(["pdf-helper"]), "ok")
+            self.assertEqual(run.call_args.kwargs["timeout"], 300)
+            pdf._run(["pdf-helper"], timeout=12)
+            self.assertEqual(run.call_args.kwargs["timeout"], 12)
+
     def test_parser_and_router_default_and_auto_fallback(self):
         for verb in ("open", "ask", "apply"):
             args = glass.build_parser().parse_args([verb, "binder.pdf"])
@@ -987,6 +1034,49 @@ class OneTurnContracts(unittest.TestCase):
         self.assertEqual(events[-1]["thought"], 'Checking the "heading" now')
         self.assertNotIn("private", json.dumps(events))
         stream.feed({"event": "step_update", "step": {"type": "tool_call"}})
+
+    def test_long_turn_progress_advances_within_every_step_and_completes(self):
+        for count in (1, 4, 16):
+            steps = [{"id": str(n), "label": str(n)} for n in range(count)]
+            for process, scene in sessions.PROCESS_CATALOG.items():
+                fill = scene["gauge_mode"] == "fill"
+                for step in steps:
+                    values = []
+                    for elapsed in (0, 10, 60, 180, 480, 900, 1800):
+                        with patch.object(
+                            sessions.time, "monotonic", return_value=elapsed
+                        ):
+                            state = sessions.compute_progress_state(
+                                steps=steps,
+                                active_step_id=step["id"],
+                                thought="",
+                                started_monotonic=0,
+                                effort="high",
+                                localized=False,
+                                seed="long turn",
+                                process=process,
+                            )
+                        values.append(state["boss_hp"])
+                        self.assertGreater(state["boss_hp"], 0.08)
+                        self.assertLessEqual(state["boss_hp"], 1.0)
+                        if fill:
+                            self.assertLess(state["boss_hp"], 0.95)
+                    with self.subTest(count=count, process=process, step=step["id"]):
+                        for before, after in zip(values, values[1:]):
+                            self.assertGreater(
+                                after if fill else before, before if fill else after
+                            )
+                state = sessions.compute_progress_state(
+                    steps=steps,
+                    active_step_id=None,
+                    thought="",
+                    started_monotonic=0,
+                    effort="high",
+                    localized=False,
+                    seed="done",
+                    process=process,
+                )
+                self.assertEqual(state["boss_hp"], 1.0 if fill else 0.0)
 
     def test_progress_thresholds_completion_and_ticker_cleanup(self):
         steps = [
