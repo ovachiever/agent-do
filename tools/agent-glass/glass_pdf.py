@@ -589,11 +589,12 @@ def _layout_blocks(page: "PdfPage") -> list[PdfBlock]:
             (sorted(rows, key=lambda r: (float(r["y"]), float(r["x"]))), right, bottom)
         )
 
-    cut(
-        lines,
-        page.width_pt - min(36, min(float(r["x"]) for r in lines)),
-        page.height_pt - 36,
-    )
+    left_margin = min(float(r["x"]) for r in lines)
+    observed_right = max(float(r["x"]) + float(r["width"]) for r in lines)
+    symmetric_right = page.width_pt - max(18.0, left_margin)
+    page_right = min(page.width_pt - 18.0, max(observed_right, symmetric_right))
+    observed_bottom = max(float(r["y"]) + float(r["height"]) for r in lines)
+    cut(lines, page_right, max(observed_bottom, page.height_pt - 36))
     blocks = []
     for col, (rows, right, bottom) in enumerate(leaves, 1):
         steps = [
@@ -706,7 +707,11 @@ def _layout_blocks(page: "PdfPage") -> list[PdfBlock]:
             layout = dict(
                 rect,
                 width=max(rect["width"], right - rect["x"]),
-                height=max(rect["height"], measured_step * len(group)),
+                height=max(
+                    rect["height"],
+                    (len(group) - 1) * measured_step
+                    + max(float(r["height"]) for r in group),
+                ),
             )
             block = PdfBlock(
                 f"p{page.page}:b{len(blocks) + len(column_blocks) + 1}",
@@ -725,7 +730,11 @@ def _layout_blocks(page: "PdfPage") -> list[PdfBlock]:
                 group,
             )
             column_blocks.append(block)
-        for block in column_blocks:
+        for index, block in enumerate(column_blocks):
+            if index + 1 < len(column_blocks):
+                # The original box already ends at next_y - original_gap.
+                # Leading belongs between baselines, never below the last line.
+                block.layout_rect_pt["height"] = block.rect_pt["height"]
             kind = _prefix_kind(block.text)
             if kind and len(block.lines) == 1 and not block.hanging_indent_pt:
                 siblings = [
