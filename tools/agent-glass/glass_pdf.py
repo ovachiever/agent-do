@@ -388,7 +388,7 @@ def compact_pdfunite_output(data: bytes) -> bytes:
     return bytes(output)
 
 
-def _run(args: list[str], *, timeout: float = 120, input: str | None = None) -> str:
+def _run(args: list[str], *, timeout: float = 300, input: str | None = None) -> str:
     try:
         result = subprocess.run(
             args,

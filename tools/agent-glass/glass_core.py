@@ -41,6 +41,7 @@ from glass_harness import (
     HarnessError,
     HarnessUnauthenticated,
     WarmHarnessPool,
+    effective_timeout,
     normalize_effort,
     normalize_harness,
     parse_object,
@@ -1859,6 +1860,7 @@ class GlassModelRouter:
             self._warm_pool.close()
 
     def _api_call(self, choice, messages, schema, images, *, require_credentials=False):
+        effective_timeout(MODELS[choice])
         if not self._hydrated:
             hydrate_credentials(self.credential_runner)
             self._hydrated = True
@@ -1879,7 +1881,7 @@ class GlassModelRouter:
         return self._call_api_signature(llm_call, choice, messages, schema, images)
 
     def _call_api_signature(self, call, choice, messages, schema, images):
-        name, default_effort, timeout = MODEL_CHOICES[choice]
+        name, default_effort, _ = MODEL_CHOICES[choice]
         return call(
             "code",
             messages,
@@ -1887,7 +1889,7 @@ class GlassModelRouter:
             images=list(images or []),
             model_override=name,
             effort=normalize_effort(self._effective_effort, "api"),
-            timeout_seconds=timeout,
+            timeout_seconds=effective_timeout(MODELS[choice]),
         )
 
     def _call(self, messages, schema, images, model, on_progress=None):

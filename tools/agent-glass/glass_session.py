@@ -471,17 +471,19 @@ def compute_progress_state(
         }
         for i, step in enumerate(steps)
     ]
+    # Bounded intra-step drift approaches its limit without exhausting the
+    # remaining steps. Long turns keep moving; only completion reaches the end.
+    drift = elapsed_ms / (elapsed_ms + 120000.0)
+    step_count = max(1, len(ids))
     if scene["gauge_mode"] == "fill":
+        base = min(0.95, 0.14 + position / step_count * 0.72)
         gauge_value = (
-            min(0.95, 0.14 + position / max(1, len(ids)) * 0.72 + elapsed_ms / 180000)
-            if active
-            else 1.0
+            base + min(0.21, 0.72 / step_count, 0.95 - base) * drift if active else 1.0
         )
     else:
+        base = max(0.08, 1 - position / step_count * 0.92)
         gauge_value = (
-            max(0.08, 1 - position / max(1, len(ids)) - elapsed_ms / 180000)
-            if active
-            else 0.0
+            base - min(0.21, 0.92 / step_count, base - 0.08) * drift if active else 0.0
         )
     return {
         "type": "progress",

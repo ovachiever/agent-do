@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import atexit
+import math
 import os
 import queue
 import re
@@ -69,7 +70,7 @@ MODELS = {
         "claude-opus-5-5",
         "anthropic/claude-opus-5-5",
         "high",
-        180,
+        900,
     ),
     "sonnet": ModelSpec(
         "Sonnet 5.5",
@@ -77,19 +78,19 @@ MODELS = {
         "claude-sonnet-5-5",
         "anthropic/claude-sonnet-5-5",
         "medium",
-        120,
+        600,
     ),
     "neon": ModelSpec(
-        "Neon", "agy", "gemini-4-neon", "google/gemini-4-neon", "high", 180
+        "Neon", "agy", "gemini-4-neon", "google/gemini-4-neon", "high", 900
     ),
     "carbon": ModelSpec(
-        "Carbon", "agy", "gemini-4-carbon", "google/gemini-4-carbon", "high", 180
+        "Carbon", "agy", "gemini-4-carbon", "google/gemini-4-carbon", "high", 900
     ),
     "astra": ModelSpec(
-        "Astra", "codex", "gpt-6-astra", "openrouter/openai/gpt-6-astra", "high", 180
+        "Astra", "codex", "gpt-6-astra", "openrouter/openai/gpt-6-astra", "high", 900
     ),
     "sol": ModelSpec(
-        "Sol", "codex", "gpt-6-sol", "openrouter/openai/gpt-6.2-sol", "high", 180
+        "Sol", "codex", "gpt-6-sol", "openrouter/openai/gpt-6.2-sol", "high", 900
     ),
 }
 # Preserve the public Glass core mapping's (API model, effort, timeout) shape.
@@ -107,6 +108,24 @@ _ALIASES.update(
     }
 )
 _FLAGSHIPS = {"claude": "opus", "agy": "neon", "codex": "astra"}
+
+
+def effective_timeout(
+    spec: ModelSpec, environ: Mapping[str, str] | None = None
+) -> float:
+    """Resolve the parent-owned turn budget for every Glass transport."""
+    value = (os.environ if environ is None else environ).get("AGENT_DO_GLASS_TIMEOUT")
+    if value is None or value == "":
+        return float(spec.timeout)
+    try:
+        timeout = float(value)
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError()
+    except (TypeError, ValueError, OverflowError):
+        raise HarnessError(
+            "AGENT_DO_GLASS_TIMEOUT must be a positive number of seconds"
+        ) from None
+    return timeout
 
 
 def _format_harness_error(harness: str, raw: Any) -> str:
@@ -189,6 +208,7 @@ def build_clean_harness_env(environ: Mapping[str, str] | None = None) -> dict[st
         if (
             key in names
             or key in API_KEY_VARIABLES
+            or key == "AGENT_DO_GLASS_TIMEOUT"
             or key.startswith("AGENT_DO_COORD_")
         ):
             del env[key]
@@ -261,6 +281,7 @@ def run_harness(
     if harness not in _FLAGSHIPS:
         raise HarnessError("An OAuth CLI harness is required")
     spec = MODELS[key]
+    timeout = effective_timeout(spec)
     effort = normalize_effort(effort, harness, key)
     if harness == "agy" and runner is None and warm_pool is not None:
         return warm_pool.run(
@@ -392,13 +413,13 @@ def run_harness(
                 text=True,
                 capture_output=True,
                 check=False,
-                timeout=spec.timeout,
+                timeout=timeout,
                 env=env,
                 cwd=str(staging),
             )
         except subprocess.TimeoutExpired:
             raise HarnessError(
-                f"{harness} timed out after {spec.timeout} seconds"
+                f"{harness} timed out after {timeout:g} seconds"
             ) from None
         except (OSError, subprocess.SubprocessError):
             raise HarnessError(f"Could not execute the {harness} harness") from None
@@ -675,6 +696,13 @@ class WarmHarnessPool:
     ):
         model = select_model(model, "agy")
         spec = MODELS[model]
+        timeout = effective_timeout(spec)
+        # Explicit budgets (including short test specs) are strict wall clocks.
+        # Normal streams get an idle budget, extended only by live turn events,
+        # and a 30-minute hard ceiling. Startup notifications do not extend it.
+        extend_on_activity = (
+            not os.environ.get("AGENT_DO_GLASS_TIMEOUT") and spec.timeout >= 60
+        )
         effort = normalize_effort(effort, "agy", model)
         contexts = tuple(
             dict.fromkeys(Path(p).expanduser().resolve() for p in context_dirs or ())
@@ -694,7 +722,7 @@ class WarmHarnessPool:
                 raise HarnessError("Glass warm pool is closed")
             turn_lock = self._turn_locks.setdefault(key, threading.RLock())
         with turn_lock:
-            deadline = time.monotonic() + spec.timeout
+            turn_start = None
             for attempt in range(2):
                 worker, reused = self._worker(key, spec, effort, contexts)
                 if _warmup and reused and (worker.briefing or not briefing):
@@ -702,6 +730,14 @@ class WarmHarnessPool:
                 if not _warmup and briefing and not worker.briefing:
                     self.prewarm(model, effort, context_dirs, briefing=briefing)
                     worker, reused = self._worker(key, spec, effort, contexts)
+                if turn_start is None:
+                    # Turn-0 and worker acquisition do not consume this request.
+                    # A stale-worker retry still shares the original turn budget.
+                    turn_start = time.monotonic()
+                    hard_deadline = turn_start + (
+                        max(timeout, 1800.0) if extend_on_activity else timeout
+                    )
+                    deadline = turn_start + timeout
                 worker.turn_seq += 1
                 frames = []
                 produced = False
@@ -775,9 +811,20 @@ class WarmHarnessPool:
                         if remaining <= 0:
                             raise queue.Empty()
                         line = worker.lines.get(timeout=remaining)
+                        now = time.monotonic()
+                        if now >= deadline:
+                            raise queue.Empty()
                         if line is None:
                             raise EOFError()
                         ev = parse_object(line)
+                        if extend_on_activity and ev.get("event") in {
+                            "thinking",
+                            "tool",
+                            "assistant",
+                            "result",
+                            "step_update",
+                        }:
+                            deadline = min(hard_deadline, now + timeout)
                         progress.feed(ev)
                         # Startup notifications are not responses to this turn.
                         if ev.get("event") not in {"init", "system"}:
@@ -841,9 +888,15 @@ class WarmHarnessPool:
                             self._discard(key, worker)
                         return parsed
                 except queue.Empty:
+                    elapsed = time.monotonic() - turn_start
+                    timeout_label = (
+                        str(int(round(elapsed)))
+                        if extend_on_activity
+                        else f"{timeout:g}"
+                    )
                     self._discard(key, worker)
                     raise HarnessError(
-                        f"agy timed out after {spec.timeout} seconds"
+                        f"agy timed out after {timeout_label} seconds"
                     ) from None
                 except (BrokenPipeError, EOFError):
                     self._discard(key, worker)

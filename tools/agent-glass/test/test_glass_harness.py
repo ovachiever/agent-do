@@ -1,5 +1,6 @@
 """Executed transport contracts with fake subprocesses, no model calls."""
 
+import io
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -48,30 +50,30 @@ class SelectionTests(unittest.TestCase):
                 "claude-opus-5-5",
                 "anthropic/claude-opus-5-5",
                 "high",
-                180,
+                900,
             ),
             "sonnet": (
                 "claude",
                 "claude-sonnet-5-5",
                 "anthropic/claude-sonnet-5-5",
                 "medium",
-                120,
+                600,
             ),
-            "neon": ("agy", "gemini-4-neon", "google/gemini-4-neon", "high", 180),
-            "carbon": ("agy", "gemini-4-carbon", "google/gemini-4-carbon", "high", 180),
+            "neon": ("agy", "gemini-4-neon", "google/gemini-4-neon", "high", 900),
+            "carbon": ("agy", "gemini-4-carbon", "google/gemini-4-carbon", "high", 900),
             "astra": (
                 "codex",
                 "gpt-6-astra",
                 "openrouter/openai/gpt-6-astra",
                 "high",
-                180,
+                900,
             ),
             "sol": (
                 "codex",
                 "gpt-6-sol",
                 "openrouter/openai/gpt-6.2-sol",
                 "high",
-                180,
+                900,
             ),
         }
         self.assertEqual(set(harness.MODEL_CHOICES), set(expected))
@@ -148,6 +150,183 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(harness.select_harness("auto", key), "api")
 
 
+class TimeoutTests(unittest.TestCase):
+    def test_effective_timeout_defaults_overrides_and_invalid_values(self):
+        for spec in harness.MODELS.values():
+            for env in ({}, {"AGENT_DO_GLASS_TIMEOUT": ""}):
+                self.assertEqual(
+                    harness.effective_timeout(spec, env), float(spec.timeout)
+                )
+            for value, expected in (("0.2", 0.2), ("1200", 1200.0), (" 3e2 ", 300.0)):
+                self.assertEqual(
+                    harness.effective_timeout(spec, {"AGENT_DO_GLASS_TIMEOUT": value}),
+                    expected,
+                )
+            for value in ("0", "-1", "bad", " ", "nan", "inf", "-inf", "1e999"):
+                with self.subTest(value=value), self.assertRaisesRegex(
+                    harness.HarnessError,
+                    "AGENT_DO_GLASS_TIMEOUT must be a positive number of seconds",
+                ):
+                    harness.effective_timeout(spec, {"AGENT_DO_GLASS_TIMEOUT": value})
+
+    def test_unary_override_applies_to_every_cli_and_stays_in_parent(self):
+        for model, spec in harness.MODELS.items():
+            runner = Mock(side_effect=subprocess.TimeoutExpired(spec.harness, 0.2))
+            with patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": "0.2"}):
+                with self.assertRaisesRegex(
+                    harness.HarnessError, "timed out after 0.2 seconds"
+                ):
+                    harness.run_harness(
+                        spec.harness, model, "high", [], SCHEMA, runner=runner
+                    )
+            self.assertEqual(runner.call_args.kwargs["timeout"], 0.2)
+            self.assertNotIn("AGENT_DO_GLASS_TIMEOUT", runner.call_args.kwargs["env"])
+
+    def test_invalid_override_never_starts_unary_or_warm_worker(self):
+        for value in ("0", "-1", "bad", "nan", "inf", " "):
+            with patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": value}):
+                for model, spec in harness.MODELS.items():
+                    runner = Mock()
+                    with self.assertRaises(harness.HarnessError):
+                        harness.run_harness(
+                            spec.harness, model, "high", [], SCHEMA, runner=runner
+                        )
+                    runner.assert_not_called()
+                pool = harness.WarmHarnessPool()
+                try:
+                    with patch.object(pool, "_worker") as worker, self.assertRaises(
+                        harness.HarnessError
+                    ):
+                        pool.run("neon", "high", [], SCHEMA)
+                    worker.assert_not_called()
+                finally:
+                    pool.close()
+
+
+class WarmDeadlineTests(unittest.TestCase):
+    """Advance a virtual monotonic clock at the stream boundary, without waiting minutes."""
+
+    def run_stream(self, events, *, override="", spec_timeout=900, setup_delay=0):
+        clock = SimpleNamespace(now=100.0)
+        waits = []
+        pending = iter(events)
+
+        class Lines:
+            def get(self, timeout):
+                waits.append(timeout)
+                delay, event = next(pending, (timeout, None))
+                if delay >= timeout:
+                    clock.now += timeout
+                    raise harness.queue.Empty()
+                clock.now += delay
+                return json.dumps(event)
+
+        worker = SimpleNamespace(
+            briefing="",
+            turn_seq=0,
+            lines=Lines(),
+            stderr=[],
+            close=Mock(),
+            process=SimpleNamespace(stdin=io.StringIO()),
+        )
+
+        def acquire(*args):
+            clock.now += setup_delay
+            return worker, False
+
+        def prewarm(*args, **kwargs):
+            clock.now += setup_delay
+            worker.briefing = "Target briefing"
+
+        pool = harness.WarmHarnessPool()
+        try:
+            with (
+                patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": override}),
+                patch.dict(
+                    harness.MODELS,
+                    {"neon": replace(harness.MODELS["neon"], timeout=spec_timeout)},
+                ),
+                patch.object(
+                    harness, "time", SimpleNamespace(monotonic=lambda: clock.now)
+                ),
+                patch.object(pool, "_worker", side_effect=acquire),
+                patch.object(pool, "prewarm", side_effect=prewarm),
+            ):
+                try:
+                    result = pool.run(
+                        "neon",
+                        "high",
+                        [],
+                        SCHEMA,
+                        briefing="Target briefing" if setup_delay else "",
+                    )
+                except harness.HarnessError as exc:
+                    result = str(exc)
+            return result, clock.now - 100, waits, worker.close.called
+        finally:
+            pool.close()
+
+    @staticmethod
+    def result():
+        return {
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": json.dumps(ANSWER)},
+        }
+
+    def test_default_silence_and_startup_notifications_do_not_extend_idle_budget(self):
+        for events in ([], [(800, {"event": "init"})], [(800, {"event": "system"})]):
+            result, elapsed, _, closed = self.run_stream(events)
+            self.assertEqual(result, "agy timed out after 900 seconds")
+            self.assertEqual(elapsed, 900)
+            self.assertTrue(closed)
+
+    def test_live_events_extend_idle_deadline_but_stop_at_hard_cap(self):
+        events = [
+            (400, {"event": name})
+            for name in ("thinking", "tool", "assistant", "step_update")
+        ]
+        result, elapsed, _, closed = self.run_stream(events + [(100, self.result())])
+        self.assertEqual(result, ANSWER)
+        self.assertEqual(elapsed, 1700)
+        self.assertFalse(closed)
+        result, elapsed, waits, closed = self.run_stream(
+            events + [(300, self.result())]
+        )
+        self.assertEqual(result, "agy timed out after 1800 seconds")
+        self.assertEqual(elapsed, 1800)
+        self.assertEqual(waits[-1], 200)
+        self.assertTrue(closed)
+
+    def test_silence_after_activity_reports_actual_elapsed_time(self):
+        result, elapsed, _, closed = self.run_stream([(600, {"event": "assistant"})])
+        self.assertEqual(result, "agy timed out after 1500 seconds")
+        self.assertEqual(elapsed, 1500)
+        self.assertTrue(closed)
+
+    def test_explicit_and_small_spec_deadlines_do_not_slide(self):
+        for kwargs in ({"override": "0.2"}, {"spec_timeout": 0.2}, {"override": "900"}):
+            timeout = float(kwargs.get("override", kwargs.get("spec_timeout")))
+            result, elapsed, _, closed = self.run_stream(
+                [
+                    (timeout * 0.6, {"event": "thinking"}),
+                    (timeout * 0.6, self.result()),
+                ],
+                **kwargs,
+            )
+            self.assertEqual(result, f"agy timed out after {timeout:g} seconds")
+            self.assertAlmostEqual(elapsed, timeout)
+            self.assertTrue(closed)
+
+    def test_worker_acquisition_and_turn_zero_do_not_consume_request_budget(self):
+        result, elapsed, waits, closed = self.run_stream(
+            [(0.15, self.result())], override="0.2", setup_delay=600
+        )
+        self.assertEqual(result, ANSWER)
+        self.assertAlmostEqual(elapsed, 1800.15)
+        self.assertAlmostEqual(waits[0], 0.2)
+        self.assertFalse(closed)
+
+
 class EnvironmentTests(unittest.TestCase):
     def test_all_identity_and_api_variables_removed_without_parent_mutation(self):
         names = [
@@ -162,6 +341,7 @@ class EnvironmentTests(unittest.TestCase):
                 *names,
                 *harness.API_KEY_VARIABLES,
                 "AGENT_DO_COORD_FUTURE_FIELD",
+                "AGENT_DO_GLASS_TIMEOUT",
             ]
         }
         parent.update(
@@ -612,6 +792,17 @@ class WarmPoolTests(unittest.TestCase):
         self.assert_reaped()
         self.call()
         self.assertEqual(len(self.spawned), 2)
+
+    def test_environment_override_bounds_real_pipe_wait_and_is_not_inherited(self):
+        with patch.dict(os.environ, {"AGENT_DO_GLASS_TIMEOUT": "0.2"}):
+            start = time.monotonic()
+            with self.assertRaisesRegex(
+                harness.HarnessError, "timed out after 0.2 seconds"
+            ):
+                self.call("TEST:timeout")
+            self.assertLess(time.monotonic() - start, 3)
+        self.assert_reaped()
+        self.assertNotIn("AGENT_DO_GLASS_TIMEOUT", self.spawned[0][2]["env"])
 
     def test_blocked_stdin_also_obeys_deadline(self):
         def blocked(argv, **kw):
