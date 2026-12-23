@@ -23,6 +23,7 @@ import re
 import secrets
 import stat
 import tempfile
+from collections import deque
 import threading
 import time
 import zipfile
@@ -949,9 +950,7 @@ class FormulaGraph:
             return (
                 self._eval(args[1], sheet, active)
                 if condition
-                else self._eval(args[2], sheet, active)
-                if len(args) == 3
-                else False
+                else self._eval(args[2], sheet, active) if len(args) == 3 else False
             )
         if name in ("IFERROR", "IFNA"):
             if len(args) != 2:
@@ -1476,9 +1475,7 @@ def _set_cell(model, op):
             cell.kind = (
                 "b"
                 if isinstance(value, bool)
-                else "inlineStr"
-                if isinstance(value, str)
-                else "n"
+                else "inlineStr" if isinstance(value, str) else "n"
             )
             if not model.entries and isinstance(value, (str, bool)):
                 if isinstance(value, bool):
@@ -1560,9 +1557,7 @@ def _transform_rows(region, start, count, delete):
         shifted = (
             row - count
             if delete and row >= start + count
-            else row + count
-            if not delete and row >= start
-            else row
+            else row + count if not delete and row >= start else row
         )
         if shifted > 1048576:
             raise ValueError("Row insertion exceeds Excel bounds")
@@ -1791,9 +1786,11 @@ def _apply_ops(model, ops):
                     {
                         "sheet": op["sheet"],
                         "cell": coord,
-                        "formula"
-                        if isinstance(value, str) and value.startswith("=")
-                        else "value": value,
+                        (
+                            "formula"
+                            if isinstance(value, str) and value.startswith("=")
+                            else "value"
+                        ): value,
                     },
                 )
         elif kind in (
@@ -1916,9 +1913,7 @@ def _render(model, before):
                 cell.kind = (
                     "b"
                     if isinstance(cell.value, bool)
-                    else "str"
-                    if isinstance(cell.value, str)
-                    else "n"
+                    else "str" if isinstance(cell.value, str) else "n"
                 )
     if not model.entries:
         stream = io.StringIO(newline="")
@@ -1938,9 +1933,7 @@ def _render(model, before):
                     else (
                         cell.formula
                         if cell.formula is not None
-                        else cell.value
-                        if cell.value is not None
-                        else ""
+                        else cell.value if cell.value is not None else ""
                     )
                 )
             writer.writerow(values)
@@ -2046,9 +2039,11 @@ def cell_snapshot(cell):
         "format_hint": cell.format_hint,
         "kind": cell.kind,
         "raw_text": cell.raw_text,
-        "xml": ET.tostring(cell.element, encoding="unicode")
-        if cell.element is not None
-        else None,
+        "xml": (
+            ET.tostring(cell.element, encoding="unicode")
+            if cell.element is not None
+            else None
+        ),
     }
 
 
@@ -2232,6 +2227,7 @@ class ExcelGlassServer:
         self.lock = threading.RLock()
         # Progress reads must never wait on the workbook/model operation lock.
         self.progress_lock = threading.RLock()
+        self._recent_readings = deque(maxlen=4)
         self._progress = None
         self._progress_request_id = None
         self._last_progress = {
@@ -2296,7 +2292,15 @@ class ExcelGlassServer:
 
     @contextmanager
     def _progress_turn(self, prompt, anchor, request_id=None, *, mode="interact"):
+        from glass_session import select_reading_scene
+
         with self.progress_lock:
+            reading_key = select_reading_scene(
+                prompt + " excel",
+                target_kind="excel",
+                recent_keys=self._recent_readings,
+            )
+            self._recent_readings.append(reading_key)
             self._progress_request_id = request_id
             self._progress_action = None
             self._progress = {
@@ -2311,6 +2315,7 @@ class ExcelGlassServer:
                 "effort": self.glass.router.effective_effort(prompt, anchor),
                 "localized": self.glass.router.localized_request(prompt, anchor),
                 "seed": prompt + " excel",
+                "reading_key": reading_key,
             }
             self._last_progress = {"boss_mode": False}
             if mode == "ask" or self.glass.option("passive", False):

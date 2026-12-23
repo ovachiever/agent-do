@@ -3640,7 +3640,8 @@
     if (next && Array.isArray(next.chat_items)) {
       state.blade = next;
       adoptControls(next.model_controls);
-      if (Object.prototype.hasOwnProperty.call(next, "progress")) setProgress(next.progress);
+      if (Object.prototype.hasOwnProperty.call(next, "progress") &&
+          (next.progress || (!progressCompletionTimer && !progressInteractive))) setProgress(next.progress);
       if (
         !next.chat_items.some(function (item) {
           return item.thread_id === state.replyThread;
@@ -3739,11 +3740,13 @@
   }
 
   let progressTimer = null;
+  let progressCompletionTimer = null;
+  let progressInteractive = false;
   let progressReceived = 0;
   let progressCard = null;
 
   function optimisticProgress() {
-    if (state.progress) return;
+    if (state.progress && state.progress.active) return;
     setProgress({ active: true, elapsed_ms: 0, boss_mode: false, boss_hp: 1,
       boss_name: "Layout Golem", thought: "",
       steps: [
@@ -3754,8 +3757,19 @@
 
   function setProgress(snapshot) {
     const wasActive = Boolean(state.progress);
-    state.progress = snapshot && snapshot.active === true ? snapshot : null;
+    const failed = snapshot && (snapshot.failed || (snapshot.steps || []).some(step => step.state === "failed"));
+    const completed = snapshot && snapshot.active === false && snapshot.boss_mode === true && !failed;
+    // Only a live interactive turn owns a completion hold. Direct API snapshots
+    // retain their synchronous clear contract.
+    if (completed && progressCompletionTimer) return state.progress;
+    clearTimeout(progressCompletionTimer);
+    progressCompletionTimer = null;
+    const hold = completed && (progressInteractive || state.live.state === "applying");
+    progressInteractive = Boolean(snapshot && snapshot.active &&
+      (state.live.state === "applying" || (progressInteractive && state.progress && state.progress.active)));
+    state.progress = snapshot && (snapshot.active === true || hold) ? snapshot : null;
     progressReceived = performance.now();
+    if (hold) progressCompletionTimer = setTimeout(() => setProgress(null), 1250);
     if (!state.progress) {
       clearInterval(progressTimer);
       progressTimer = null;
@@ -3897,7 +3911,7 @@
   function renderProgress() {
     const p = state.progress;
     if (!p || !els) return;
-    const elapsed = Math.max(0, Number(p.elapsed_ms) || 0) + performance.now() - progressReceived;
+    const elapsed = Math.max(0, Number(p.elapsed_ms) || 0) + (p.active ? performance.now() - progressReceived : 0);
     if (!progressCard) {
       progressCard = h("div", { class: "progress-card", role: "status", "aria-live": "polite" },
         h("ul", { class: "progress-steps" }), h("p", { class: "progress-thought" }));
@@ -3933,7 +3947,8 @@
       const name = p.boss_name || "Layout Golem";
       const hp = Math.max(0, Math.min(1, Number.isFinite(p.boss_hp) ? p.boss_hp : 1));
       const fill = p.gauge_mode === "fill";
-      const victory = (fill ? hp >= 1 : hp <= 0) || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; }));
+      const victory = !p.failed && !steps.some(step => step.state === "failed") &&
+        (p.active === false || (fill ? hp >= 1 : hp <= 0) || (steps.length > 0 && steps.every(function (step) { return step.state === "done"; })));
       const key = p.prop_asset || "boss-" + (["hydra", "wyrm", "lich", "specter"].find(function (kind) {
         return name.toLowerCase().includes(kind);
       }) || "golem");
@@ -4351,7 +4366,7 @@
     if (typeof opts.canUndo === "boolean") {
       state.live.canUndo = opts.canUndo;
     }
-    if (state.live.state !== "applying") setProgress(null);
+    if (state.live.state === "error" || (state.live.state !== "applying" && !progressCompletionTimer && !progressInteractive)) setProgress(null);
     settlePending(opts.turnId);
     renderBlade();
     return getLiveSnapshot();

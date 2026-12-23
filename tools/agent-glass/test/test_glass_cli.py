@@ -1136,7 +1136,7 @@ class OneTurnContracts(unittest.TestCase):
         steps = [
             {"id": i, "label": i} for i in ("locate", "think", "verify", "publish")
         ]
-        for elapsed, expected in ((6, False), (9.499, False), (9.5, True)):
+        for elapsed, expected in ((2.999, False), (3.0, True), (6, True)):
             with patch.object(sessions.time, "monotonic", return_value=100 + elapsed):
                 state = sessions.compute_progress_state(
                     steps=steps,
@@ -1151,9 +1151,7 @@ class OneTurnContracts(unittest.TestCase):
             self.assertEqual(state["boss_mode"], expected)
             self.assertEqual(state["boss_name"], "Line-Wrap Hydra")
             self.assertEqual(state["steps"][0]["state"], "done")
-        seed = next(
-            str(n) for n in range(100) if sessions.zlib.crc32(str(n).encode()) % 4 == 0
-        )
+        seed = "reading"
         with patch.object(sessions.time, "monotonic", return_value=106):
             state = sessions.compute_progress_state(
                 steps=steps,
@@ -1167,7 +1165,11 @@ class OneTurnContracts(unittest.TestCase):
         self.assertTrue(state["boss_mode"])
         events = []
         session = SimpleNamespace(
-            router=core.GlassModelRouter(), target=SimpleNamespace(kind="pdf")
+            router=core.GlassModelRouter(),
+            target=SimpleNamespace(kind="pdf"),
+            next_reading_scene=lambda seed: sessions.select_reading_scene(
+                seed, target_kind="pdf"
+            ),
         )
         ticker = sessions._TurnProgress(
             events.append, session, "fit", {"quote": "x"}, mode="apply"
@@ -1196,13 +1198,15 @@ class ProcessStateMachineTests(unittest.TestCase):
             "process": process,
             "thought": "Checking the target.",
             "summary": "Updated target." if action == "edit" else "",
-            "edits": [{"file": "x", "search": "a", "replace": "b"}]
-            if action == "edit"
-            else [],
+            "edits": (
+                [{"file": "x", "search": "a", "replace": "b"}]
+                if action == "edit"
+                else []
+            ),
             "mechanics": "",
-            "answer": "This follows from the supplied evidence."
-            if action == "answer"
-            else "",
+            "answer": (
+                "This follows from the supplied evidence." if action == "answer" else ""
+            ),
             "citations": [],
         }
 
@@ -1226,9 +1230,11 @@ class ProcessStateMachineTests(unittest.TestCase):
                         ids = [step["id"] for step in steps]
                         self.assertEqual(
                             ids,
-                            ["locate", "think", "publish"]
-                            if inquiry
-                            else ["locate", "think", "verify", "publish"],
+                            (
+                                ["locate", "think", "publish"]
+                                if inquiry
+                                else ["locate", "think", "verify", "publish"]
+                            ),
                         )
                         labels = " ".join(row["label"] for row in steps)
                         self.assertIn("Astra", labels)
@@ -1268,11 +1274,11 @@ class ProcessStateMachineTests(unittest.TestCase):
                             )
                             self.assertEqual(
                                 state["scene_family"],
-                                "discovery"
-                                if inquiry
-                                else "craft"
-                                if fill
-                                else "battle",
+                                (
+                                    "discovery"
+                                    if inquiry
+                                    else "craft" if fill else "battle"
+                                ),
                             )
                             scene = sessions.PROCESS_CATALOG[process]
                             for field, key in (
@@ -1422,7 +1428,7 @@ class ProcessStateMachineTests(unittest.TestCase):
                     )
             self.assertEqual(
                 events[0],
-                {"phase": "thinking", "action": response["action"], "thought": ""},
+                {"phase": "think", "action": response["action"], "thought": ""},
             )
             self.assertEqual(events[-1]["process"], process)
             self.assertEqual(events[-1]["thought"], "")
@@ -1473,7 +1479,7 @@ class ProcessStateMachineTests(unittest.TestCase):
             events,
             [
                 {
-                    "phase": "thinking",
+                    "phase": "think",
                     "action": "answer",
                     "process": "explain",
                     "thought": "",
@@ -1483,7 +1489,11 @@ class ProcessStateMachineTests(unittest.TestCase):
 
     def test_t0_modes_and_live_checklist_swap(self):
         session = SimpleNamespace(
-            router=core.GlassModelRouter(), target=SimpleNamespace(kind="pdf")
+            router=core.GlassModelRouter(),
+            target=SimpleNamespace(kind="pdf"),
+            next_reading_scene=lambda seed: sessions.select_reading_scene(
+                seed, target_kind="pdf"
+            ),
         )
         for mode, passive, expected in (
             ("ask", False, "explain"),
@@ -1539,6 +1549,153 @@ class ProcessStateMachineTests(unittest.TestCase):
         model.return_value["process"] = "draft"
         with self.assertRaises(core.GlassError):
             router.ask_socratic("Why?")
+
+
+class TwoActSceneTests(unittest.TestCase):
+    def test_reading_catalog_matches_both_canonical_sources(self):
+        self.assertEqual(len(sessions.READING_CATALOG), 13)
+        self.assertEqual(sessions.READING_CATALOG, sprites.READING_SCENES)
+        self.assertEqual(
+            sessions.READING_CATALOG, sprites.load_sprite_manifest()["reading_scenes"]
+        )
+        for primary in sessions.SURFACE_READING_AFFINITY.values():
+            self.assertEqual(len(set(primary)), 4)
+            self.assertTrue(set(primary) <= sessions.READING_CATALOG.keys())
+
+    @unittest.skipUnless(sys.platform == "darwin", "Apple SDK required")
+    def test_native_manifest_loading_refuses_missing_malformed_and_unsafe(self):
+        from glass_desktop_app import ensure_canvas_glass_binary
+
+        for binary in (pdf.ensure_pdf_glass_binary(), ensure_canvas_glass_binary()):
+            for manifest in (None, "{", json.dumps({"assets": {"../outside": {}}})):
+                with self.subTest(binary=binary.name, manifest=manifest):
+                    with tempfile.TemporaryDirectory() as directory:
+                        if manifest is not None:
+                            (Path(directory) / "sprites.json").write_text(manifest)
+                        result = subprocess.run(
+                            [str(binary), "--self-test"],
+                            capture_output=True,
+                            text=True,
+                            env={**os.environ, "AGENT_DO_GLASS_SPRITES_DIR": directory},
+                        )
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(
+                            "Missing or malformed sprite manifest", result.stdout
+                        )
+
+    def test_surface_weighting_and_all_reading_scenes_are_reachable(self):
+        for target, primary in sessions.SURFACE_READING_AFFINITY.items():
+            choices = [
+                sessions.select_reading_scene(str(i), target_kind=target)
+                for i in range(2100)
+            ]
+            self.assertEqual(set(choices), set(sessions.READING_CATALOG))
+            # Four preferred scenes have 12/21 of the deck's weight, rather
+            # than 4/13. A fixed seed census keeps this test reproducible.
+            fraction = sum(key in primary for key in choices) / len(choices)
+            self.assertGreater(fraction, 0.52, target)
+            self.assertLess(fraction, 0.62, target)
+        for target in ("excel", "numbers", "data_sql"):
+            self.assertEqual(
+                set(sessions.SURFACE_READING_AFFINITY[target]),
+                {"ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"},
+            )
+        for target in ("pdf", "visual_asset", "slides"):
+            self.assertTrue(
+                {"jeweler_loupe", "light_table", "darkroom_tray"}
+                <= set(sessions.SURFACE_READING_AFFINITY[target])
+            )
+
+    def test_identical_turns_rotate_reading_and_stream_into_action(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "page.html"
+            path.write_text("<p>Target</p>")
+            session = sessions.GlassSession(core.classify_target(str(path)))
+            self.addCleanup(session.close)
+            recent = []
+            for process in ("restyle", "fix_layout", "lineage") * 2:
+                events = []
+                ticker = sessions._TurnProgress(events.append, session, "Inspect", {})
+                with patch.object(
+                    sessions.time, "monotonic", return_value=ticker.started + 3
+                ):
+                    with ticker:
+                        reading = events[-1]
+                        key = reading["reading_scene"]
+                        self.assertNotIn(key, recent[-4:])
+                        recent.append(key)
+                        self.assertIsNone(reading["process"])
+                        self.assertTrue(reading["boss_mode"])
+                        self.assertEqual(
+                            reading["actor_asset"],
+                            sessions.READING_CATALOG[key]["actor"],
+                        )
+                        stream = harness._PublicStatusStream(ticker.update)
+                        action = sessions.PROCESS_CATALOG[process]["action"]
+                        for chunk in (
+                            '{"action":' + json.dumps(action),
+                            ',"process":' + json.dumps(process),
+                            ',"thought":"Reading the selected target"',
+                        ):
+                            stream.feed(
+                                {
+                                    "event": "step_update",
+                                    "step_update": {"text_delta": chunk},
+                                }
+                            )
+                        # No finish() call: the live wire alone must morph the scene.
+                        self.assertEqual(events[-1]["process"], process)
+                        self.assertIsNone(events[-1]["reading_scene"])
+                        self.assertEqual(
+                            events[-1]["actor_asset"],
+                            sessions.PROCESS_CATALOG[process]["actor"],
+                        )
+                        for step in ticker.steps[2:]:
+                            ticker.update({"phase": step["id"]})
+                            self.assertTrue(events[-1]["boss_mode"])
+                self.assertFalse(events[-1]["active"])
+                self.assertTrue(events[-1]["boss_mode"])
+            self.assertEqual(len(session._recent_readings), 4)
+
+    def test_step_update_envelopes_case_variants_and_nested_spoofs(self):
+        for envelope in ("step_update", "step", "data"):
+            for delta_key in ("text_delta", "textDelta"):
+                events = []
+                stream = harness._PublicStatusStream(events.append)
+                response = json.dumps(
+                    {
+                        "edits": [
+                            {
+                                "action": "answer",
+                                "process": "lineage",
+                                "text": '"action":"edit","process":"fix_layout"',
+                            }
+                        ],
+                        "answer": '"process":"audit"',
+                        "action": "edit",
+                        "process": "restyle",
+                        "thought": "Checking the selected styles",
+                    }
+                )
+                with patch.object(harness.time, "monotonic", side_effect=range(10000)):
+                    for character in response:
+                        stream.feed(
+                            {"event": "step_update", envelope: {delta_key: character}}
+                        )
+                self.assertEqual(events[-1]["phase"], "think")
+                self.assertEqual(events[-1]["action"], "edit")
+                self.assertEqual(events[-1]["process"], "restyle")
+                self.assertEqual(events[-1]["thought"], "Checking the selected styles")
+                self.assertTrue(
+                    all(e.get("process", "restyle") == "restyle" for e in events)
+                )
+                self.assertTrue(all(e.get("action", "edit") == "edit" for e in events))
+        for key in ("tool_call", "toolCall"):
+            events = []
+            harness._PublicStatusStream(events.append).feed(
+                {"event": "step_update", "step_update": {key: {"name": "inspect"}}}
+            )
+            self.assertEqual(events[0]["phase"], "tool")
 
 
 class BrowserProvisioningTests(unittest.TestCase):
@@ -1845,7 +2002,8 @@ class SpritePackerTests(unittest.TestCase):
             colors = [
                 tuple(
                     pixels[
-                        (y * width + frame * 64 + x) * 4 : (y * width + frame * 64 + x)
+                        (y * width + frame * 64 + x)
+                        * 4 : (y * width + frame * 64 + x)
                         * 4
                         + 3
                     ]

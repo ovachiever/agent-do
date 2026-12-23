@@ -287,7 +287,7 @@
       clearInterval(turn.timer);cancelAnimationFrame(turn.frame);turn.controller.abort();progressTurn=null;
       const snapshot=completed || {...turn.snapshot,active:false,failed:true,thought:'Stopped before completion',steps:turn.snapshot.steps.map(step=>({...step,state:step.state==='active'?'failed':step.state}))};
       renderProgress(snapshot);$('progressConnection').hidden=true;
-      progressHideTimer=setTimeout(()=>{if(!progressTurn)progressCard.hidden=true;},snapshot.failed?2400:800);
+      progressHideTimer=setTimeout(()=>{if(!progressTurn)progressCard.hidden=true;},snapshot.failed?2400:snapshot.boss_mode===true?1350:650);
     }
     function modelMenu(open) { $('modelMenu').hidden=!open;$('modelPill').setAttribute('aria-expanded',String(open)); }
     function modelLabel() { $('modelPill').textContent=modelNames[state.model]+' ⌄';for(const button of document.querySelectorAll('[data-model]'))button.setAttribute('aria-pressed',String(button.dataset.model===state.model)); }

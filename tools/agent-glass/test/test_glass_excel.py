@@ -864,6 +864,32 @@ class ServerTests(FixtureCase):
                 self.assertEqual(len(snapshot["steps"]), 3)
                 self.assertEqual(snapshot["gauge_mode"], "fill")
 
+    def test_reading_history_rotates_on_identical_server_turns(self):
+        from glass_session import READING_CATALOG
+
+        server = excel.ExcelGlassServer(self.path)
+        self.addCleanup(server.close)
+        recent = []
+        for _ in range(6):
+            with server._progress_turn("Inspect", {}):
+                snapshot = server.progress()
+                key = snapshot["reading_scene"]
+                self.assertIn(key, READING_CATALOG)
+                self.assertNotIn(key, recent[-4:])
+                recent.append(key)
+                self.assertFalse(snapshot["boss_mode"])
+                started = server._progress["started_monotonic"]
+                with mock.patch.object(
+                    excel.time, "monotonic", return_value=started + 3
+                ):
+                    self.assertTrue(server.progress()["boss_mode"])
+                server._update_progress({"process": "lineage", "phase": "think"})
+                self.assertIsNone(server.progress()["reading_scene"])
+                self.assertTrue(server.progress()["boss_mode"])
+            self.assertFalse(server.progress()["active"])
+            self.assertTrue(server.progress()["boss_mode"])
+        self.assertEqual(len(server._recent_readings), 4)
+
     def test_progress_rejects_unknown_and_inconsistent_process_events(self):
         server = excel.ExcelGlassServer(self.path)
         anchor = server.glass.anchor("Assumptions!B4")
@@ -1634,9 +1660,9 @@ class ServerTests(FixtureCase):
                     )
                     request = urllib.request.Request(
                         server.url + route,
-                        data=json.dumps({"source_id": source}).encode()
-                        if post
-                        else None,
+                        data=(
+                            json.dumps({"source_id": source}).encode() if post else None
+                        ),
                         headers={
                             "Content-Type": "application/json",
                             "X-Glass-Token": server.token,

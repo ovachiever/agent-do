@@ -2216,7 +2216,14 @@ primitives:
                 self.assertEqual(initial["violations"], [])
                 self.assertEqual(initial["height"], 68)
                 self.assertEqual(initial["pixelated"], "pixelated")
-                self.assertEqual(initial["assetCount"], 21)
+                self.assertEqual(
+                    initial["assetCount"],
+                    len(
+                        json.loads((TOOL / "assets/sprites/sprites.json").read_text())[
+                            "assets"
+                        ]
+                    ),
+                )
                 self.assertEqual(len(result["sceneChecks"]), 13)
                 for scene in result["sceneChecks"]:
                     self.assertTrue(scene["started"], scene)

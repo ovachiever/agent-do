@@ -742,6 +742,7 @@ class ComposerField: NSTextField {
 
 struct TurnProgress {
   let active: Bool
+  let failed: Bool
   let elapsed: Double
   let boss: Bool
   let name: String
@@ -769,6 +770,7 @@ struct TurnProgress {
       })
     else { return nil }
     self.active = active
+    self.failed = d["failed"] as? Bool == true || steps.contains { $0["state"] == "failed" }
     self.elapsed = elapsed
     self.boss = boss
     self.name = name
@@ -800,24 +802,32 @@ struct TurnProgress {
   }
   var seconds: String {
     String(
-      format: "%.1fs", (elapsed / 1000) + max(0, ProcessInfo.processInfo.systemUptime - received))
+      format: "%.1fs",
+      (elapsed / 1000) + (active ? max(0, ProcessInfo.processInfo.systemUptime - received) : 0))
   }
 }
 
 final class BossBattleView: NSView {
-  static let spriteKeys = [
-    "arena-bg", "prism-hero", "prism-slash", "boss-hydra", "boss-wyrm",
-    "boss-golem", "boss-lich", "boss-specter", "archive-bg", "atelier-bg",
-    "scene-explain", "scene-synthesize", "scene-audit", "scene-lineage",
-    "scene-restyle", "scene-structure", "scene-model-data", "scene-draft",
-    "mote-spark", "prop-discovery", "prop-craft",
-  ]
   static let directory =
     ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"].map {
       URL(fileURLWithPath: $0)
     }
     ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
     .appendingPathComponent("assets/sprites")
+  static let spriteKeys: [String] = {
+    let url = directory.appendingPathComponent("sprites.json")
+    guard let data = try? Data(contentsOf: url),
+      let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let assets = manifest["assets"] as? [String: [String: Any]], !assets.isEmpty,
+      assets.keys.allSatisfy({
+        !$0.isEmpty && !$0.contains("/") && !$0.contains("\\") && !$0.contains("\0")
+      })
+    else {
+      emit(["ok": false, "error": "Missing or malformed sprite manifest: \(url.path)"])
+      exit(1)
+    }
+    return assets.keys.sorted()
+  }()
   static let sprites: [String: CGImage] = {
     return Dictionary(
       uniqueKeysWithValues: spriteKeys.compactMap { key in
@@ -887,8 +897,9 @@ final class BossBattleView: NSView {
     actorKey = progress.actorAsset
     moteKey = progress.moteAsset
     victory =
-      (filling ? progress.hp >= 1 : progress.hp <= 0)
-      || (!progress.steps.isEmpty && progress.steps.allSatisfy { $0["state"] == "done" })
+      !progress.failed
+      && (!progress.active || (filling ? progress.hp >= 1 : progress.hp <= 0)
+        || (!progress.steps.isEmpty && progress.steps.allSatisfy { $0["state"] == "done" }))
     health = victory ? (filling ? 1 : 0) : progress.hp
     propAlpha = victory && !filling ? 0.28 : 1
     name.stringValue = victory ? progress.sceneCompletion : progress.name.uppercased()
@@ -994,6 +1005,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   var pendingError: String?
   var progress: TurnProgress?
   var progressTimer: Timer?
+  private(set) var progressCompletionUntil: TimeInterval?
   let progressTime = NSTextField(labelWithString: "")
   let bossBattle = BossBattleView(frame: .zero)
   var working = false
@@ -1465,22 +1477,51 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     working = true
     setProgress(.optimistic)
   }
-  func setProgress(_ next: TurnProgress?) {
-    if progress == nil { bossBattle.reset() }
-    progress = next?.active == true ? next : nil
+  func clearProgress() {
+    progress = nil
+    progressCompletionUntil = nil
     progressTimer?.invalidate()
     progressTimer = nil
-    if progress != nil {
+  }
+  func advanceProgress(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+    if let deadline = progressCompletionUntil, now >= deadline {
+      clearProgress()
+      render()
+    }
+  }
+  func setProgress(_ next: TurnProgress?) {
+    // State/status refreshes and duplicate terminal packets cannot shorten or
+    // extend a completion pose. A new active turn cancels the old deadline.
+    if progressCompletionUntil != nil && (next == nil || next?.active == false) {
+      if next?.failed == true {
+        clearProgress()
+        render()
+      }
+      return
+    }
+    if progress == nil || next?.active == true && progress?.active == false {
+      bossBattle.reset()
+    }
+    progressTimer?.invalidate()
+    progressTimer = nil
+    progressCompletionUntil = nil
+    if let next, next.active || (next.boss && !next.failed) {
+      progress = next
+      if !next.active { progressCompletionUntil = ProcessInfo.processInfo.systemUptime + 1.25 }
       progressTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
-        guard let self, let progress = self.progress else { return }
+        guard let self else { return }
+        self.advanceProgress()
+        guard let progress = self.progress else { return }
         self.progressTime.stringValue = progress.seconds
         if progress.boss { self.bossBattle.tick() }
       }
+    } else {
+      clearProgress()
     }
     render()
   }
   func renderProgress() {
-    guard let progress, progress.active else { return }
+    guard let progress else { return }
     progressTime.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     progressTime.textColor = selectionCyan
     progressTime.stringValue = progress.seconds
@@ -1873,7 +1914,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
   func showStatus(_ kind: String, _ message: String?) {
     let detail = message ?? ""
     working = kind == "editing"
-    if !working { setProgress(nil) }
+    if kind == "error" { clearProgress() } else if !working { setProgress(nil) }
     switch kind {
     case "editing": status.stringValue = detail.isEmpty ? "Working…" : detail
     case "saved": status.stringValue = detail.isEmpty ? "Saved ✓" : detail + " ✓"
@@ -2917,8 +2958,9 @@ func selfTest() throws {
         ($0 as? NSTextField)?.stringValue == "Reading selection and context"
       }) == true, "timer belongs to active row")
   try check(
-    BossBattleView.sprites.count == 21 && BossBattleView.frames["prism-hero"]?.count == 4,
-    "all 21 sprite assets decode and frame strips crop")
+    BossBattleView.sprites.count == BossBattleView.spriteKeys.count
+      && BossBattleView.frames["prism-hero"]?.count == 4,
+    "all manifest sprite assets decode and frame strips crop")
   for key in BossBattleView.spriteKeys {
     try check(
       BossBattleView.frames[key]?.count == (key.hasSuffix("-bg") ? 1 : 4),
@@ -2966,6 +3008,12 @@ func selfTest() throws {
     try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
   let scenes = manifest["processes"] as! [String: [String: String]]
   try check(scenes.count == 13, "all 13 canonical scenes")
+  try check(
+    (manifest["reading_scenes"] as? [String: Any])?.count == 13,
+    "all 13 canonical reading scenes")
+  try check(
+    Set(BossBattleView.sprites.keys) == Set((manifest["assets"] as! [String: Any]).keys),
+    "every manifest asset decodes")
   for (process, scene) in scenes {
     var command = bossCommand
     for (wire, field) in [
@@ -3044,9 +3092,31 @@ func selfTest() throws {
   finished["active"] = false
   hud.apply(finished)
   draw()
+  let deadline = hud.progressCompletionUntil!
+  try check(
+    hud.progress?.active == false && hud.bossBattle.victory,
+    "completion holds the final pose")
+  try check(
+    abs(deadline - ProcessInfo.processInfo.systemUptime - 1.25) < 0.1,
+    "completion holds for 1.25 seconds")
+  hud.apply(finished)
+  hud.showStatus("saved", "Done")
+  try check(hud.progressCompletionUntil == deadline, "refresh does not reset the hold")
+  hud.advanceProgress(now: deadline - 0.01)
+  try check(hud.progress != nil, "completion remains before deadline")
+  hud.advanceProgress(now: deadline)
+  draw()
   try check(
     hud.progress == nil && hud.progressTimer == nil
-      && all(BossBattleView.self, in: surface).isEmpty, "completion dismisses progress")
+      && all(BossBattleView.self, in: surface).isEmpty, "deadline dismisses progress")
+  hud.apply(finished)
+  hud.beginProgress()
+  hud.advanceProgress(now: deadline + 10)
+  try check(hud.progress?.active == true, "old deadline cannot dismiss a new turn")
+  var failed = finished
+  failed["failed"] = true
+  hud.apply(failed)
+  try check(hud.progress == nil, "failed terminal progress never celebrates")
   hud.beginProgress()
   hud.showStatus("error", "Stopped")
   draw()

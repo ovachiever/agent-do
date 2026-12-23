@@ -752,7 +752,7 @@ class WarmPoolTests(unittest.TestCase):
         self.assertEqual(len(self.spawned), 1)
         self.assertEqual(len(events), 1)
         self.assertEqual(
-            events[0], {"phase": "thinking", "thought": "Checking the selected heading"}
+            events[0], {"phase": "think", "thought": "Checking the selected heading"}
         )
         self.assertIn("Reference the Turn-0 Target Briefing", first["answer"])
         self.assertIn("request #2", first["answer"])

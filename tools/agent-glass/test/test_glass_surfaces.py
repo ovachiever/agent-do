@@ -751,6 +751,58 @@ class SurfaceTests(unittest.TestCase):
                 evaluate("api('/api/state').then(s=>s.target_kind)"), "tiles"
             )
 
+            # Terminal scene visibility is owned by the real completion path.
+            held = evaluate(
+                """(async () => {
+              const turn = beginProgress();
+              endProgress(turn,{active:false,boss_mode:true,failed:false,boss_hp:1,
+                gauge_mode:'fill',scene_completion:'READ!',steps:[]});
+              const immediate = !progressCard.hidden && $('bossName').textContent === 'READ!';
+              await new Promise(resolve=>setTimeout(resolve,900));
+              const retained = !progressCard.hidden;
+              await new Promise(resolve=>setTimeout(resolve,500));
+              return {immediate,retained,dismissed:progressCard.hidden};
+            })()"""
+            )
+            self.assertEqual(
+                held, {"immediate": True, "retained": True, "dismissed": True}
+            )
+
+            evaluate((TOOL / "inspect-overlay.js").read_text())
+            result = evaluate(
+                """(async () => {
+              const api=window.__AGENT_DO_CANVAS__;
+              api.updateConfig({liveEdit:true});
+              const p={active:true,elapsed_ms:3000,boss_mode:true,boss_name:'Reading',
+                boss_hp:0.4,gauge_mode:'fill',scene_completion:'READ!',thought:'',
+                steps:[{id:'think',label:'Reading target',state:'active'}]};
+              const done={...p,active:false,boss_hp:1,steps:[{id:'think',label:'Read target',state:'done'}]};
+              api.setProgress(p); api.setProgress(done);
+              const directClears=api.getBladeState().progress===null;
+              api.setLiveStatus({state:'applying'});api.setProgress(p);
+              api.setLiveStatus({state:'saved'});api.setBladeState({chat_items:[],progress:null});
+              api.setProgress(done);
+              const immediate=api.getBladeState();
+              api.setBladeState({chat_items:[],progress:null});
+              api.setLiveStatus({state:'saved'});
+              await new Promise(resolve=>setTimeout(resolve,700));
+              const retained=api.getBladeState().bossVisible;
+              api.setProgress(done);
+              await new Promise(resolve=>setTimeout(resolve,650));
+              const dismissed=api.getBladeState().progress===null;
+              api.setLiveStatus({state:'applying'});api.setProgress(p);api.setProgress(done);
+              api.setLiveStatus({state:'saved'});
+              await api.submitPrompt('Next turn');
+              await new Promise(resolve=>setTimeout(resolve,1300));
+              const nextSurvives=api.getBladeState().progress.active && api.getBladeState().progress.elapsed_ms===0;
+              api.setProgress({...done,failed:true});
+              const failureClears=api.getBladeState().progress===null;
+              return {directClears,immediate:immediate.bossVisible && immediate.stream.some(t=>t.includes('READ!')),
+                retained,dismissed,nextSurvives,failureClears};
+            })()"""
+            )
+            self.assertTrue(all(result.values()), result)
+
 
 if __name__ == "__main__":
     unittest.main()

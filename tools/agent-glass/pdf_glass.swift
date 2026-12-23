@@ -2016,7 +2016,7 @@ final class ProgressCard: NSStackView {
   }
   func finish(success: Bool, terminal: TurnProgress? = nil) {
     guard victoryUntil == nil else { return }
-    let encounteredBoss = !boss.isHidden
+    let encounteredBoss = !boss.isHidden || terminal?.bossMode == true
     if let terminal { update(terminal) }
     guard success, encounteredBoss else {
       stop()
@@ -2029,7 +2029,7 @@ final class ProgressCard: NSStackView {
     update(completed)
     boss.isHidden = false
     boss.update(completed, victory: true)
-    victoryUntil = Self.now + 0.36
+    victoryUntil = Self.now + 1.25
     needsDisplay = true
   }
   func stop() {
@@ -2217,6 +2217,12 @@ final class ProgressCard: NSStackView {
     try JSONSerialization.jsonObject(with: Data(contentsOf: manifestURL)) as! [String: Any]
   let scenes = manifest["processes"] as! [String: [String: String]]
   try require(scenes.count == 13, "Expected all 13 process scenes")
+  try require(
+    (manifest["reading_scenes"] as? [String: Any])?.count == 13,
+    "Expected all 13 reading scenes")
+  try require(
+    Set(BossBattleView.sprites.keys) == Set((manifest["assets"] as! [String: Any]).keys),
+    "Every manifest asset must decode")
   var sceneResults = [String: [String: Any]]()
   var scenePixels = Set<Data>()
   for (key, scene) in scenes.sorted(by: { $0.key < $1.key }) {
@@ -4144,6 +4150,9 @@ func fixtureState() -> [String: Any] {
   guard let deadline = encounter.victoryUntil else {
     throw Failure("Victory frame was not scheduled")
   }
+  try require(
+    abs(deadline - ProcessInfo.processInfo.systemUptime - 1.25) < 0.01,
+    "Completion pose must hold for 1.25 seconds")
   try require(
     encounter.boss.victory && encounter.boss.hp == 0 && encounter.elapsed.stringValue == "16.0s"
       && !text(encounter.checklist).contains("○"),

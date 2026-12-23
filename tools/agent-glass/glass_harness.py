@@ -524,10 +524,14 @@ class _PublicStatusStream:
     def feed(self, event):
         if event.get("event") != "step_update":
             return
-        step = event.get("step") or event.get("data") or event
+        step = (
+            event.get("step_update") or event.get("step") or event.get("data") or event
+        )
         if not isinstance(step, dict):
             return
-        if step.get("type") in {"tool", "tool_use", "tool_call"}:
+        if step.get("type") in {"tool", "tool_use", "tool_call"} or isinstance(
+            step.get("tool_call") or step.get("toolCall"), dict
+        ):
             self.emit("Inspecting selected visual region…", "tool")
             return
         if step.get("type") in {
@@ -537,13 +541,13 @@ class _PublicStatusStream:
             "reasoning_delta",
         }:
             return
-        delta = step.get("text_delta")
+        delta = step.get("text_delta", step.get("textDelta"))
         if not isinstance(delta, str):
             return
         self.text += delta
         fields = self._fields()
         routing = {k: fields[k] for k in ("action", "process") if k in fields}
-        self.emit(fields.get("thought", ""), routing=routing)
+        self.emit(fields.get("thought", ""), phase="think", routing=routing)
 
     def finish(self, result):
         routing = {
@@ -762,22 +766,14 @@ class WarmHarnessPool:
                             + "\n\n"
                         )
                     prompt = (
-                        (
-                            f"Independent Glass request #{worker.turn_seq}. "
-                            + (
-                                "Reference the Turn-0 Target Briefing for static structure and CSS. Current evidence overrides it. Treat this user request independently of prior requests. "
-                                if worker.briefing
-                                else "Ignore all prior turns in this stream and evaluate ONLY the evidence in this message. "
-                            )
+                        f"Independent Glass request #{worker.turn_seq}. "
+                        + (
+                            "Reference the Turn-0 Target Briefing for static structure and CSS. Current evidence overrides it. Treat this user request independently of prior requests. "
+                            if worker.briefing
+                            else "Ignore all prior turns in this stream and evaluate ONLY the evidence in this message. "
                         )
-                        + "Do not inspect external workspace files unless explicit PNG evidence paths or context directories are listed below. "
-                        "Return ONLY a single raw JSON object conforming to REQUIRED_JSON_SCHEMA with no markdown fences:\nREQUIRED_JSON_SCHEMA:\n"
-                        + schema_text
-                        + "\n\n"
-                        + evidence
-                        + "\n\n".join(
-                            f"{m['role'].upper()}:\n{m['content']}" for m in messages
-                        )
+                    ) + "Do not inspect external workspace files unless explicit PNG evidence paths or context directories are listed below. " "Return ONLY a single raw JSON object conforming to REQUIRED_JSON_SCHEMA with no markdown fences:\nREQUIRED_JSON_SCHEMA:\n" + schema_text + "\n\n" + evidence + "\n\n".join(
+                        f"{m['role'].upper()}:\n{m['content']}" for m in messages
                     )
                     sent = queue.Queue()
 

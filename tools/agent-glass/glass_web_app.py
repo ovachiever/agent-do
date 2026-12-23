@@ -2849,7 +2849,10 @@ def apply_live_canvas_event(payload: dict[str, Any], session: LiveEditSession) -
             if payload.get("kind") == "ask" or _is_edit_packet(payload):
                 from glass_session import _TurnProgress
                 progress_session = SimpleNamespace(
-                    router=session.glass.model_router(payload), target=session.glass.target)
+                    router=session.glass.model_router(payload),
+                    target=session.glass.target,
+                    next_reading_scene=session.glass.next_reading_scene,
+                )
                 # This surface resolves intent before entering its ask/edit pipeline.
                 # Give the canonical progress owner that same decision so its steps
                 # and scene agree with the phases the pipeline will actually emit.

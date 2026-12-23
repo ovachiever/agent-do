@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from base64 import b64decode
 from dataclasses import asdict
+from collections import deque
+from typing import Sequence
 import json
 import hashlib
 import copy
 import os
 import threading
 import time
-import zlib
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -35,6 +36,7 @@ from glass_core import (
     extract_citations,
 )
 from glass_harness import DEFAULT_MODEL, WarmHarnessPool
+from glass_sprites import READING_SCENES
 import glass_excel as excel
 import glass_pdf as pdf
 from surfaces import surface_for_kind, registered_edit_schemas
@@ -317,6 +319,46 @@ PROCESS_CATALOG = {
 }
 
 
+# The sprite catalog owns scene metadata; the session owns selection and history.
+READING_CATALOG = {key: dict(scene) for key, scene in READING_SCENES.items()}
+SURFACE_READING_AFFINITY = {
+    "pdf": ("jeweler_loupe", "light_table", "darkroom_tray", "microfiche"),
+    "excel": ("ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"),
+    "web": ("jeweler_loupe", "light_table", "microfiche", "clockmaker"),
+    "native": ("jeweler_loupe", "light_table", "clockmaker", "tablet_brush"),
+    "native_app": ("jeweler_loupe", "light_table", "clockmaker", "tablet_brush"),
+    "doc": ("scriptorium", "microfiche", "field_journal", "tablet_brush"),
+    "slides": ("light_table", "jeweler_loupe", "darkroom_tray", "map_dividers"),
+    "word_doc": ("scriptorium", "microfiche", "field_journal", "tablet_brush"),
+    "obsidian_canvas": ("map_dividers", "light_table", "field_journal", "observatory"),
+    "visual_asset": ("jeweler_loupe", "darkroom_tray", "light_table", "observatory"),
+    "data_sql": ("ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"),
+    "numbers": ("ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"),
+    "notebook": ("field_journal", "clockmaker", "apothecary_scale", "scriptorium"),
+    "typesetting": ("scriptorium", "light_table", "jeweler_loupe", "microfiche"),
+    "media_av": ("phonograph_horn", "darkroom_tray", "light_table", "ticker_tape"),
+    "live_comms": ("phonograph_horn", "ticker_tape", "scriptorium", "microfiche"),
+    "extended_ui": ("jeweler_loupe", "clockmaker", "light_table", "observatory"),
+    "spatial_cad": ("map_dividers", "light_table", "observatory", "jeweler_loupe"),
+}
+
+
+def select_reading_scene(
+    seed: str, *, target_kind: str = "doc", recent_keys: Sequence[str] = ()
+) -> str:
+    """Draw deterministically from a 3:1 weighted deck, excluding four recent turns."""
+    recent = set(tuple(recent_keys)[-4:])
+    primary = SURFACE_READING_AFFINITY.get(target_kind, SURFACE_READING_AFFINITY["doc"])
+    deck = [
+        key
+        for key in READING_CATALOG
+        if key not in recent
+        for _ in range(3 if key in primary else 1)
+    ]
+    ticket = int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big")
+    return deck[ticket % len(deck)]
+
+
 def interact_schema(schema_key):
     properties = {
         "action": {"type": "string", "enum": ["edit", "answer"]},
@@ -479,27 +521,16 @@ def compute_progress_state(
     localized,
     seed,
     process=None,
+    reading_key=None,
 ):
     elapsed_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
-    special = (not localized or effort in {"high", "xhigh", "max"}) and zlib.crc32(
-        seed.encode()
-    ) % 4 == 0
-    boss = elapsed_ms >= 9500 or (elapsed_ms >= 6000 and special)
-    # A neutral interact turn has no authoritative process until model routing.
-    scene = (
-        PROCESS_CATALOG[process]
-        if process is not None
-        else {
-            "title": "Reading target",
-            "family": "discovery",
-            "completion": "",
-            "backdrop": "archive-bg",
-            "actor": "scene-explain",
-            "mote": "mote-spark",
-            "prop": "prop-discovery",
-            "gauge_mode": "fill",
-        }
-    )
+    boss = elapsed_ms >= 3000
+    # Routing changes the scene immediately; elapsed time only gates its entrance.
+    if process is None:
+        reading_key = reading_key or select_reading_scene(seed)
+        scene = READING_CATALOG[reading_key]
+    else:
+        scene = PROCESS_CATALOG[process]
     ids = [step["id"] for step in steps]
     active = active_step_id is not None
     position = ids.index(active_step_id) if active_step_id in ids else len(ids)
@@ -534,6 +565,7 @@ def compute_progress_state(
         "boss_name": scene["title"],
         "boss_hp": gauge_value,
         "process": process,
+        "reading_scene": reading_key if process is None else None,
         "scene_family": scene["family"],
         "scene_completion": scene["completion"],
         "backdrop_asset": scene["backdrop"],
@@ -741,11 +773,11 @@ class GlassSession:
                     )
                 )
                 if self._surface and self._surface.rebuild_callback
-                else self._rebuild_pdf
-                if target.kind == "pdf"
-                else None
+                else self._rebuild_pdf if target.kind == "pdf" else None
             ),
         )
+        self._reading_lock = threading.RLock()
+        self._recent_readings = deque(maxlen=4)
         self._cache_lock = threading.RLock()
         self._pdf_cache = None
         self._workbook_cache = None
@@ -755,6 +787,14 @@ class GlassSession:
         self._print_client = None
         self._warm_pool = WarmHarnessPool()
         self.router = router or self.model_router()
+
+    def next_reading_scene(self, seed):
+        with self._reading_lock:
+            key = select_reading_scene(
+                seed, target_kind=self.target.kind, recent_keys=self._recent_readings
+            )
+            self._recent_readings.append(key)
+            return key
 
     def option(self, name, default=None):
         return getattr(self.options, name, default)
@@ -2706,12 +2746,11 @@ class _TurnProgress:
         self.target_kind = session.target.kind
         self.model_title = session.router.model.title()
         self.seed = prompt + " " + self.target_kind
+        self.reading_key = session.next_reading_scene(self.seed)
         self.action = (
             "answer"
             if mode in {"ask", "passive"} or passive
-            else "edit"
-            if mode == "apply"
-            else None
+            else "edit" if mode == "apply" else None
         )
         self.process = (
             "explain"
@@ -2761,11 +2800,12 @@ class _TurnProgress:
             localized=self.localized,
             seed=self.seed,
             process=self.process,
+            reading_key=self.reading_key,
         )
         self.was_boss |= state["boss_mode"]
         state["boss_mode"] = self.was_boss
         if failed:
-            state.update(active=False, boss_hp=0.0)
+            state.update(active=False, failed=True, boss_hp=0.0)
             for step in state["steps"]:
                 if step["state"] == "active":
                     step["state"] = "failed"
