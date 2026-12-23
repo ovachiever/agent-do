@@ -2,11 +2,24 @@
 
 The Ask & Edit companion blade opens an interactive surface over a Web page, iOS Simulator or macOS window, PDF binder, or workbook. Challenge / Ask creates a discussion without changing the target. Apply as Edit makes the requested change after the domain checks pass. Changes supports selective Undo.
 
-| **1. Whole-PDF ask & live progress arena (1x PDF)** | **2. In-place vector PDF rewrite + one-click Undo (2x PDF)** |
-| :---: | :---: |
-| ![Glass Ask & Edit beside 08 - Snickers Salad.pdf while Gemini 4 Neon reads the whole two-column PDF in the pixel-art progress arena](../../assets/agent-do-glass-before.jpg) | ![08 - Snickers Salad.pdf rewritten in place across both columns to double the entire recipe, with typography preserved and an inline Undo receipt](../../assets/agent-do-glass-after.jpg) |
+<table>
+  <tr>
+    <th width="50%">1. Flat standalone PDF + visual redesign ask</th>
+    <th width="50%">2. In-place Print-CSS vector PDF redesign + Undo</th>
+  </tr>
+  <tr>
+    <td><a href="../../assets/agent-do-glass-1-prompt.jpg"><img src="../../assets/agent-do-glass-1-prompt.jpg" alt="Standalone two-column 08 - Snickers Salad.pdf beside Glass while Gemini 4 Neon processes a full visual redesign request in the pixel-art progress arena" width="100%"></a></td>
+    <td><a href="../../assets/agent-do-glass-2-redesign.jpg"><img src="../../assets/agent-do-glass-2-redesign.jpg" alt="08 - Snickers Salad.pdf redesigned on disk into an orchard-green editorial hero banner, warm parchment canvas, pantry checkboxes, and numbered step cards with an inline Undo receipt" width="100%"></a></td>
+  </tr>
+  <tr>
+    <th colspan="2">3. Chained content edit on the redesigned PDF (8 -&gt; 16 apples, updated Step 02 prose math) + stacked selective Undo receipts</th>
+  </tr>
+  <tr>
+    <td colspan="2"><a href="../../assets/agent-do-glass-3-chained.jpg"><img src="../../assets/agent-do-glass-3-chained.jpg" alt="Chained recipe-doubling edit applied directly on top of the redesigned Snickers Salad PDF, updating 8 to 16 apples and Step 02 prose measurements with two independent Undo receipts in History (3)" width="100%"></a></td>
+  </tr>
+</table>
 
-Whole-PDF vector edit on standalone two-column `08 - Snickers Salad.pdf` (no backing source file): `"double this entire recipe"` doubles all six ingredients and updates Steps `02` and `05` in place, keeping multi-run typography intact with a one-click **Undo** receipt.
+Standalone two-column `08 - Snickers Salad.pdf` starts without a backing source file. A full visual redesign gives it an orchard-green header, parchment canvas, pantry checkboxes, and numbered step cards. The next request, `"double this entire recipe"`, updates `8 -> 16` apples and the prose quantities in Steps `02` and `05` while keeping the new design. History (3) shows separate one-click **Undo** receipts for the redesign and follow-up edit. Click any panel to inspect its full 2000px image.
 
 ## Commands
 
@@ -55,7 +68,11 @@ Opening a document asynchronously warms its index and eligible OAuth worker. `AG
 
 ## Verification and persistence
 
-PDF context includes full text for the selected page, its neighbors, and up to four retrieved cross-reference pages for questions or document-wide requests. Other pages carry metadata and a short preview. Coordinate arrays remain inside the Python index. Screenshots are included for raster/OCR evidence, region selections without quoted text, and visual or layout questions and edits; selectable-text wording and numeric questions skip rendering. Page edits include mapped source files and active stylesheets; whole-document edits include all sources. Backing-source edits pass the prose gate and reflow `.glass-sources.json` binders through Print CSS. Standalone orphan PDF operations decompose pages into reading-order layout blocks (`block_id`), preserve vector content through the lossless PDF writer, and support `fit_mode` (`auto`, `single_line`, `wrap`). Block edits preserve multi-run prefix, body, and inline-bold typography (including colored markers, hanging indents, and line spacing) and apply single-pass column-flow vertical shift to following blocks in the same column when replacement text changes height. Explicit region fitting on OCR artwork backed only by raw Markdown notes uses visual region surgery to preserve custom graphics. Cover-and-redraw text replacement is not security redaction.
+PDF context includes full text for the selected page, its neighbors, and up to four retrieved cross-reference pages for questions or document-wide requests. Other pages carry metadata and a short preview. Coordinate arrays remain inside the Python index. Screenshots are included for raster/OCR evidence, region selections without quoted text, and visual or layout questions and edits; selectable-text wording and numeric questions skip rendering. Page edits include mapped source files and active stylesheets; whole-document edits include all sources. Backing-source edits pass the prose gate and reflow `.glass-sources.json` binders through Print CSS.
+
+Standalone orphan PDFs support two editing gears. In-place `replace_rect_text` operations decompose pages into reading-order layout blocks (`block_id`), preserve vector content through the lossless PDF writer, and support `fit_mode` (`auto`, `single_line`, `wrap`). Block edits preserve multi-run prefix, body, and inline-bold typography (including colored markers, hanging indents, and line spacing) and apply single-pass column-flow vertical shift to following blocks in the same column when replacement text changes height. Explicit region fitting on OCR artwork backed only by raw Markdown notes uses visual region surgery to preserve custom graphics. Cover-and-redraw text replacement is not security redaction.
+
+For full visual redesign, `redesign_pages` compiles semantic HTML5 and `@page` Print CSS into a selectable vector PDF with `printBackground` and `preferCSSPageSize` enabled. Page-budget auto-fitting reduces content scale when needed and refuses overflow after four fit passes. Embedded images are extracted for reuse in the new layout. Whole-document redesign stores the editable HTML/CSS twin and extracted assets inside `~/.agent-do/glass/vault/`, leaving no sibling files in the document's folder. Follow-up content and style edits iterate on the stored source. Each applied edit records a separate receipt, and snapshot **Undo** restores the exact prior PDF bytes.
 
 Workbook questions include cross-sheet formula context; explicit visual styling questions also include a rendered selection. Workbook edits use semantic cell data without screenshots. An enterprise formula dependency graph evaluates cell mutations, and a delta integrity gate checks both the in-memory result and serialized workbook before publishing. Untouched, unchanged legacy errors remain visible in the full audit without blocking safe edits. Introduced errors such as `#REF!`, `#VALUE!`, and `#NAME?`, errors in mutated cells, and all cycles block admission. Cell-level Undo restores original rich text and formatting. Structural changes use artifact snapshots and refuse conflicting later changes.
 
