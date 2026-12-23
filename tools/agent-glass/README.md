@@ -2,6 +2,12 @@
 
 The Ask & Edit companion blade opens an interactive surface over a Web page, iOS Simulator or macOS window, PDF binder, or workbook. Challenge / Ask creates a discussion without changing the target. Apply as Edit makes the requested change after the domain checks pass. Changes supports selective Undo.
 
+| **1. Whole-PDF ask & live progress arena (1x PDF)** | **2. In-place vector PDF rewrite + one-click Undo (2x PDF)** |
+| :---: | :---: |
+| ![Glass Ask & Edit beside 08 - Snickers Salad.pdf while Gemini 4 Neon reads the whole two-column PDF in the pixel-art progress arena](../../assets/agent-do-glass-before.jpg) | ![08 - Snickers Salad.pdf rewritten in place across both columns to double the entire recipe, with typography preserved and an inline Undo receipt](../../assets/agent-do-glass-after.jpg) |
+
+Whole-PDF vector edit on standalone two-column `08 - Snickers Salad.pdf` (no backing source file): `"double this entire recipe"` doubles all six ingredients and updates Steps `02` and `05` in place, keeping multi-run typography intact with a one-click **Undo** receipt.
+
 ## Commands
 
 ```bash
@@ -49,7 +55,7 @@ Opening a document asynchronously warms its index and eligible OAuth worker. `AG
 
 ## Verification and persistence
 
-PDF context includes full text for the selected page, its neighbors, and up to four retrieved cross-reference pages for questions or document-wide requests. Other pages carry metadata and a short preview. Coordinate arrays remain inside the Python index. Screenshots are included for raster/OCR evidence, region selections without quoted text, and visual or layout questions and edits; selectable-text wording and numeric questions skip rendering. Page edits include mapped source files and active stylesheets; whole-document edits include all sources. Backing-source edits pass the prose gate and reflow `.glass-sources.json` binders through Print CSS. Orphan PDF operations preserve vector content through the lossless PDF writer and support `fit_mode` (`auto`, `single_line`, `wrap`). Explicit region fitting on OCR artwork backed only by raw Markdown notes uses visual region surgery to preserve custom graphics. Cover-and-redraw text replacement is not security redaction.
+PDF context includes full text for the selected page, its neighbors, and up to four retrieved cross-reference pages for questions or document-wide requests. Other pages carry metadata and a short preview. Coordinate arrays remain inside the Python index. Screenshots are included for raster/OCR evidence, region selections without quoted text, and visual or layout questions and edits; selectable-text wording and numeric questions skip rendering. Page edits include mapped source files and active stylesheets; whole-document edits include all sources. Backing-source edits pass the prose gate and reflow `.glass-sources.json` binders through Print CSS. Standalone orphan PDF operations decompose pages into reading-order layout blocks (`block_id`), preserve vector content through the lossless PDF writer, and support `fit_mode` (`auto`, `single_line`, `wrap`). Block edits preserve multi-run prefix, body, and inline-bold typography (including colored markers, hanging indents, and line spacing) and apply single-pass column-flow vertical shift to following blocks in the same column when replacement text changes height. Explicit region fitting on OCR artwork backed only by raw Markdown notes uses visual region surgery to preserve custom graphics. Cover-and-redraw text replacement is not security redaction.
 
 Workbook questions include cross-sheet formula context; explicit visual styling questions also include a rendered selection. Workbook edits use semantic cell data without screenshots. An enterprise formula dependency graph evaluates cell mutations, and a delta integrity gate checks both the in-memory result and serialized workbook before publishing. Untouched, unchanged legacy errors remain visible in the full audit without blocking safe edits. Introduced errors such as `#REF!`, `#VALUE!`, and `#NAME?`, errors in mutated cells, and all cycles block admission. Cell-level Undo restores original rich text and formatting. Structural changes use artifact snapshots and refuse conflicting later changes.
 
