@@ -182,12 +182,16 @@ class TargetTests(TempCase):
             anchor_kind="test_numbers_cell",
             extract_citation=citation,
         )
-        with temporary_surfaces(adapter):
+        with temporary_surfaces(adapter, include_discovered=False):
             pills = core.extract_citations("[Overview::Revenue!B4] [Overview!B4]")
         self.assertEqual(
             [pill["kind"] for pill in pills], ["test_numbers_cell", "sheet_range"]
         )
         self.assertEqual(pills[0]["locator"]["table"], "Revenue")
+        pills = core.extract_citations("[Overview::Revenue!B4] [Overview!B4]")
+        self.assertEqual(
+            [pill["kind"] for pill in pills], ["numbers_range", "sheet_range"]
+        )
 
 
 class MarginaliaTests(TempCase):

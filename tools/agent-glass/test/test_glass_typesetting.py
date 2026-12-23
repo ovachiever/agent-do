@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 
 TOOL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOL))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import glass_core as core  # noqa: E402
 import glass_session as sessions  # noqa: E402
 import surfaces  # noqa: E402
