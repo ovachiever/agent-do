@@ -1,6 +1,6 @@
 # agent-do glass
 
-The Ask & Edit companion blade opens an interactive surface over a Web page, iOS Simulator or macOS window, PDF binder, or workbook. Challenge / Ask creates a discussion without changing the target. Apply as Edit makes the requested change after the domain checks pass. Changes supports selective Undo.
+The Ask & Edit companion blade covers 16 live surfaces: PDF, Excel, Web, iOS Simulator/macOS, slides, Word/Pages, Obsidian/Canvas, visual assets, databases, Numbers, notebooks, typesetting, media, comms drafts, Android/SwiftUI previews, and CAD. Challenge / Ask creates a discussion without changing the target. Apply as Edit makes a supported change after the domain checks pass. Changes supports selective Undo. The 12 v3 surface plugins share the `GlassSurfaceAdapter` contract in `surfaces/` and the same five CLI verbs as the four core surfaces.
 
 <table>
   <tr>
@@ -46,9 +46,44 @@ agent-do glass undo model.xlsx --checkpoint "Forecast approved"
 agent-do glass undo model.xlsx --revert original
 agent-do glass undo model.xlsx --revert cp-12345678
 agent-do glass undo model.xlsx --export shared.xlsx --from original
+agent-do glass open deck.pptx
+agent-do glass ask proposal.docx "Which claims need evidence?"
+agent-do glass open ideas.canvas
+agent-do glass inspect artwork.svg --json
+agent-do glass ask warehouse.sqlite "Which tables reference orders?"
+agent-do glass open budget.numbers
+agent-do glass ask analysis.ipynb "Which variables feed the final plot?"
+agent-do glass open paper.typ
+agent-do glass ask interview.mp4 "Summarize the supplied transcript"
+agent-do glass open comms://mail
+agent-do glass open android://emulator-5554
+agent-do glass inspect bracket.scad --json
 ```
 
-The five verbs are `open`, `inspect`, `ask`, `apply`, and `undo`. A bare target, `--ios`, or `--app` selects `open`. Open, Ask and Apply accept `--harness auto|claude|agy|codex|api`, `--model opus|sonnet|neon|carbon|astra|sol`, and `--effort auto|low|medium|high|xhigh|max`. The default model is Gemini 4 Neon (`neon`), with `auto` routing through the installed `agy` OAuth CLI. Auto prefers the model's installed OAuth CLI; API uses protected credentials. An explicit harness rejects incompatible models; omitting the model selects that harness's flagship. Omitted effort uses adaptive `auto` selection for the request and target. All four interactive surfaces expose the same controls. Native commands accept the question or instruction before `--ios` / `--app`. Select accepts PDF pages and rectangles (`p14:40,80,240,100`), quoted PDF lines (`p14:'Revenue'`), workbook ranges (`'Burn Plan'!B4:F19`), source locations (`src/App.tsx:42`), or DOM/AX selectors.
+The five verbs are `open`, `inspect`, `ask`, `apply`, and `undo`. A bare target, `--ios`, or `--app` selects `open`. Open, Ask and Apply accept `--harness auto|claude|agy|codex|api`, `--model opus|sonnet|neon|carbon|astra|sol`, and `--effort auto|low|medium|high|xhigh|max`. The default model is Gemini 4 Neon (`neon`), with `auto` routing through the installed `agy` OAuth CLI. Auto prefers the model's installed OAuth CLI; API uses protected credentials. An explicit harness rejects incompatible models; omitting the model selects that harness's flagship. Omitted effort uses adaptive `auto` selection for the request and target. Interactive hosts share these model controls. Native commands accept the question or instruction before `--ios` / `--app`. Select accepts PDF pages and rectangles (`p14:40,80,240,100`), quoted PDF lines (`p14:'Revenue'`), workbook ranges (`'Burn Plan'!B4:F19`), source locations (`src/App.tsx:42`), or DOM/AX selectors. Plugins supply their own selection and citation grammars.
+
+## Surface matrix
+
+The 16 entries below count iOS Simulator/macOS as one core surface and Android/SwiftUI previews as one v3 surface. A supported target does not imply every format supports writes. Adapters refuse operations outside their edit grammar or without the required native application, compiler, or verifier.
+
+| Surface | Targets | Host and verified operations |
+| :--- | :--- | :--- |
+| PDF documents and binders | `.pdf`, `--source`, `.glass-sources.json` | Native PDFKit; source reflow, vector text edits and Print-CSS redesign with snapshot Undo. |
+| Microsoft Excel | `.xlsx` | Native Excel companion or loopback studio; formula lineage and integrity-gated cell edits. |
+| Web pages | `http://`, `https://`, `--watch` | Shadow-DOM HUD; source-mapped questions and verified source edits. |
+| iOS Simulator / macOS | `--ios`, `--app` | Accessibility HUD; source edits verified through the app's existing reload setup. |
+| Slide decks | `.pptx`, `.key` | PowerPoint/Keynote companions and loopback slide studio; shape text, notes and supported layout edits. Keynote directory packages are read-only. |
+| Word processors | `.docx`, `.pages` | Word/Pages companions; Word Tracked Changes use native `<w:ins>` / `<w:del>` records. Offline Pages previews and directory bundles are read-only. |
+| Knowledge and spatial canvases | `.canvas`, Obsidian vault `.md`, `obsidian://` | JSON Canvas 1.0, Obsidian companion and `[[WikiLink]]` citation pills; verified note and canvas edits. |
+| Standalone visual assets | `.svg`, `.png`, `.jpg`, `.jpeg`, `.webp` | SVG vector surgery/redesign and raster region studio. |
+| Databases and tabular files | `.sqlite`, `.sqlite3`, `.db`, `.duckdb`, `.parquet`, `.sql`; `sqlite://`, `duckdb://`, `postgres://`, `data://` | Schema and query inspection; inode-preserving SQLite, SQL-file and transactional PostgreSQL mutations with Undo. DuckDB, Parquet, `:memory:` and `data://` queries remain read-only. |
+| Apple Numbers | `.numbers` | Numbers.app multi-table canvas companion and `[Sheet::Table!Range]` citations. Writes require Numbers and a single-file package; directory bundles are read-only. |
+| Computational notebooks | `.ipynb` | nbformat v4 cell inspection, Python AST variable lineage and verified cell edits. |
+| Typesetting split binder | `.tex`, `.ltx`, `.typ` | LaTeX/Typst source and compiled PDF with SyncTeX navigation; LaTeX compilation uses `-no-shell-escape`. |
+| Time-based media | `.mp4`, `.mov`, `.m4v`, `.webm`, `.mp3`, `.m4a`, `.wav` | HTML5 audio/video timeline, supplied transcript citations (`[MM:SS]`, `[HH:MM:SS]`) and verified FFmpeg/WAV cuts. |
+| Live comms drafts | `comms://mail`, `comms://outlook`, `comms://superhuman`, `comms://slack`, `.eml` | Read-only thread Q&A and strictly unsent compose drafting. Draft prose must pass `deai`; Glass does not send messages. |
+| Extended app UI | `android://`, `xcode-preview://` | Android Emulator UIAutomator HUD and SwiftUI Preview source bridge. |
+| Parametric 3D and CAD | `.scad`, `.stl`, `.obj`, `.glb`, `.gltf`, `.step`, `.stp` | Mesh, manifold and volume analysis with an isometric viewer; verified OpenSCAD and supported mesh edits. GLB/glTF metadata inspection is read-only. |
 
 Web `--watch` processes interactive events; `--passive` permits questions while blocking edits. Native and PDF windows run until closed. Local files are required for PDF and workbook operations.
 
@@ -90,15 +125,18 @@ The PDF Threads tab has per-thread dismiss buttons and Clear Threads, which also
 
 ## Streaming progress arena
 
-Live turn telemetry drives 13 pixel-art scenes on airy smoked glass with a shared masthead and contrast-safe text platters. Discovery and Craft gauges fill; Boss Encounter gauges drain. Elapsed stage timers and checklists follow the running turn.
+The Two-Act scene engine has **13 Reading + 13 Action scenes** backed by **40 sprite assets**. The arena appears at `3.0s`. While an interactive request is still being routed, Act I shows a Reading & Analysis vignette. Selection weights scenes by surface and excludes the session's four most recent reading scenes. As `step_update` events stream the operation's routing, the arena morphs into the corresponding Act II scene without waiting for the final answer. Explicit Ask/Apply modes and requests routed before `3.0s` can enter directly in Act II.
+
+Live turn telemetry drives the shared masthead, contrast-safe text platters, elapsed stage timers and checklists. Reading, Discovery and Craft gauges fill; Boss Encounter gauges drain. Scene choice expresses the current operation, not a separate model call.
 
 | Family | Scenes |
 | :--- | :--- |
-| Discovery | The Arcane Archive, The Star Cartographer, The Truth Lantern, The Crystal Still |
-| Craft | The Prism Atelier, The Arcane Architect, The Clockwork Ledger, The Rune Scribe |
-| Boss Encounters | Line-Wrap Hydra, Slop Wyrm, Layout Golem, Formula Lich, Drift Specter |
+| Act I: Reading & Analysis | Candlelit Scriptorium, The Jeweler's Loupe, The Microfiche Reel, Ticker-Tape Telegraph, Drafting Light-Table, Apothecary's Balance, Observatory Telescope, Botanist's Field Journal, Clockmaker's Escapement, Darkroom Safelight Tray, Cartographer's Map, Phonograph Listening Horn, Archaeology Brush & Tablet |
+| Act II: Discovery | The Arcane Archive, The Star Cartographer, The Truth Lantern, The Crystal Still |
+| Act II: Craft | The Prism Atelier, The Arcane Architect, The Clockwork Ledger, The Rune Scribe |
+| Act II: Boss Encounters | Line-Wrap Hydra, Slop Wyrm, Layout Golem, Formula Lich, Drift Specter |
 
-`glass_session.py` owns process routing and progress metadata; `glass_sprites.py` owns the scene asset catalog. Native PDF/app, Web, and workbook renderers consume the shared progress state.
+`glass_session.py` owns reading selection, process routing and progress metadata; `glass_harness.py` forwards streamed routing updates. `glass_sprites.py` and `assets/sprites/sprites.json` own the scene catalog and assets. Native PDF/app, Web, workbook and plugin-studio renderers consume the shared progress state.
 
 ## Versions and the shared blade contract
 
@@ -124,6 +162,25 @@ Keys are loaded through the protected credential path only when a model call is 
 ## Ownership
 
 `glass.py` owns CLI parsing; `glass_session.py` connects domain adapters, threads and transactions. `glass_core.py` owns target/anchor parsing, model routing and the journal; `glass_harness.py` owns OAuth transports and their read-only context directories. `glass_pdf.py` / `pdf_glass.swift` own PDF operations; `glass_excel.py` / `excel_glass_ui.html` own workbook operations and the loopback studio. `glass_desktop_app.py` owns the native document host and `ExcelDesktopAdapter`; `glass_web_app.py` / `inspect-overlay.js` own Web and native editing. `app_glass.swift` is the single native AX/window inspector and HUD source, shared with Design audit through `agent-design/design_native_bridge.py`.
+
+`surfaces/__init__.py` owns `GlassSurfaceAdapter`, plugin discovery and the shared loopback studio; `surfaces/_studio_ui.html` renders its blade. Each plugin owns target matching, context, selections, citation parsing, edit verification and host hooks for its domain:
+
+| Plugin | Surface |
+| :--- | :--- |
+| `slides.py` | PowerPoint and Keynote |
+| `word_docs.py` | Word and Pages |
+| `obsidian_canvas.py` | Obsidian notes and JSON Canvas |
+| `visual_assets.py` | SVG and raster images |
+| `data_sql.py` | Databases and tabular files |
+| `numbers.py` | Apple Numbers |
+| `notebooks.py` | Jupyter notebooks |
+| `typesetting.py` | LaTeX and Typst |
+| `media_av.py` | Audio, video and transcripts |
+| `live_comms.py` | Threads and unsent drafts |
+| `extended_ui.py` | Android and SwiftUI previews |
+| `spatial_cad.py` | Parametric models and meshes |
+
+Plugins register through `SURFACE_ADAPTER` or `SURFACE_ADAPTERS`. Discovery rejects conflicting kinds, suffixes, schemes, anchor kinds and edit schemas. Importing a plugin opens no documents and calls no models; runtime hooks perform those operations through `GlassSession`.
 
 [agent-do design](../agent-design/README.md) owns `init`, `asset`, and `audit`: generate the specification and assets, edit through Glass, then audit the result.
 

@@ -330,7 +330,7 @@ SURFACE_READING_AFFINITY = {
     "doc": ("scriptorium", "microfiche", "field_journal", "tablet_brush"),
     "slides": ("light_table", "jeweler_loupe", "darkroom_tray", "map_dividers"),
     "word_doc": ("scriptorium", "microfiche", "field_journal", "tablet_brush"),
-    "obsidian_canvas": ("map_dividers", "light_table", "field_journal", "observatory"),
+    "obsidian": ("map_dividers", "light_table", "field_journal", "observatory"),
     "visual_asset": ("jeweler_loupe", "darkroom_tray", "light_table", "observatory"),
     "data_sql": ("ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"),
     "numbers": ("ticker_tape", "apothecary_scale", "clockmaker", "map_dividers"),

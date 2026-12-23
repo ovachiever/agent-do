@@ -62,7 +62,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [gh](#gh) | GitHub issues, pull requests, reviews, and merges | mixed | 32 |
 | [ghidra](#ghidra) | Ghidra reverse engineering automation | read | 4 |
 | [git](#git) | Guarded local Git operations for staged commits, worktrees, snapshots, conflicts, and recovery | mixed | 31 |
-| [glass](#glass) | Question and edit Web, apps, PDFs and workbooks | mixed | 5 |
+| [glass](#glass) | Ask and edit across 16 document, data, media, CAD, comms-draft and app surfaces | mixed | 5 |
 | [handbrake](#handbrake) | Transcode production video (MOV/MKV) to MP4 via HandBrakeCLI: probe a file's titles and streams, list encode presets, transcode single files or whole directories with skip/overwrite handling, and verify .mp4 outputs | mixed | 7 |
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
@@ -1224,7 +1224,7 @@ Concurrency: `mixed`
 
 - `watch`: One-shot signal-diff watcher: watch [--items mn-a,mn-b] [--boards path1,path2] [--branches main,staging] [--cadence 8] [--init-baseline | --once] [--state-dir \<dir>] [--json]; initialize before arming in the background, exits 0 on change (--once exits 1 when quiet); watches assigned worker drops, reports, presence and branch refs, renewing only SELF at most every three minutes
 - `lead`: Responsibility routing: lead directory; use work sync for outbox reconciliation, work ask for questions, and manna submit for returns; resolves canonical Manna responsibility, records deduplicated catch-up drops, preserves dispatched recipients, and leaves unavailable leads pending
-- `work`: Durable work exchanges: work dispatch-bind \<item> --parent-lead \<id> records the authenticated launching Lead for unappointed routing; work sync materializes Manna submissions/corrections and transfers as coord-wake/1 obligations; work ask \<item> --operation \<id> --note \<text> [--reply-to \<drop>] preserves authorship and reply relations; acknowledgment is not resolution
+- `work`: Durable work exchanges: work dispatch-bind \<item> --parent-lead \<id> records the authenticated launching Lead for unappointed routing; work continue \<item> [--note \<text>] lets an authenticated Lead/operator resume the active claimant; drops --wake retries Codex capacity aborts after 15s and 45s, then alerts the routing Lead; work sync materializes Manna submissions/corrections and transfers as coord-wake/1 obligations; work ask \<item> --operation \<id> --note \<text> [--reply-to \<drop>] preserves authorship and reply relations; acknowledgment is not resolution
 - `project`: Canonical project storage (coord-project/1): project inspect | project migrate|recover|rollback --operation \<id>; uncontended git boards promote to shared common-Git storage automatically; explicit migration handles contended cutovers, rollback freezes mutations while retaining newer records and legacy-writer fences; remote mutation uses authenticated host execution at the recorded authority
 - `touch`: Renew current agent presence lease and report active peers
 - `whoami`: Show current coordination identity, session, pid, runtime and identity_health (session-identity-health/1); beneath an observed Codex process with its thread id and a coord override, inconsistent or unavailable identity evidence exits 2 before registration or work writes; under the Antigravity CLI it adds native_identity (the bound conversation, or unbound with the reason) and exits 2 where nobody can be identified (a process that ran two conversations, a command marked with another conversation, a runtime started beneath agy, the terminal sandbox, or a Manna that does not state the identity contract)
@@ -1283,6 +1283,8 @@ agent-do coord drop add .dev/fix-me.md --for builder-a --note "please fix" --act
 agent-do coord drop add .dev/mn-261c29/approval.md --for-item mn-261c29 --allows "write the migration file; local build and test" --excludes "applying it to staging or production" --authorized-by "operator, 2026-10-30 16:20 UTC"
 # who is the worker on this item and did they read my drop
 agent-do coord worker mn-261c29
+# as the Lead, continue an interrupted worker in its existing claim and worktree
+agent-do coord work continue mn-261c29 --note "Finish remaining verification and closure"
 # as a host adapter, list the wake demands open action drops raise
 agent-do coord drops --wake --json
 # as a host adapter, claim a wake demand and record that the instruction was submitted
@@ -2165,13 +2167,20 @@ agent-do git sweep
 
 ### glass
 
-Question and edit Web, apps, PDFs and workbooks
+Ask and edit across 16 document, data, media, CAD, comms-draft and app surfaces
 
 Concurrency: `mixed`
 
 **Capabilities**
 
-- open Web and native Simulator/macOS overlays, PDFKit binders and a loopback workbook studio
+- open 16 live surfaces through five verbs, with PDFKit, Excel, Web and Simulator/macOS hosts plus 12 GlassSurfaceAdapter plugins
+- work with PowerPoint/Keynote slides, Word/Pages documents with Word Tracked Changes, Obsidian notes and JSON Canvas, SVG/raster assets, and Apple Numbers tables
+- inspect databases and tabular files; apply verified SQLite, SQL-file and transactional PostgreSQL edits with Undo; keep DuckDB, Parquet, in-memory and data:// queries read-only
+- inspect Python variable lineage and edit notebook cells; compile LaTeX/Typst split binders with SyncTeX and a LaTeX no-shell-escape gate
+- inspect audio/video timelines and supplied transcript citations; verify FFmpeg/WAV cuts
+- read comms threads and prepare strictly unsent, deai-gated drafts in Mail, Outlook, Superhuman and Slack
+- inspect Android Emulator and SwiftUI Preview sources, analyze CAD mesh geometry, and verify supported OpenSCAD and mesh edits
+- show Two-Act pixel-art progress with 13 Reading and 13 Action scenes, 40 sprite assets, a 3.0s entrance and streamed routing into Discovery, Craft or Boss Encounters
 - inspect DOM/AX landmarks, PDF headings and workbook formula precedents with persistent threads and transaction history
 - ask multimodal questions without mutating the target; promote a discussion into an explicit edit
 - apply verified source edits, PDF vector operations or integrity-gated workbook mutations and selectively undo independent transactions
@@ -2202,6 +2211,30 @@ agent-do glass apply model.xlsx "Set growth to 5 percent" --select "Assumptions!
 agent-do glass http://localhost:3000 --watch
 # open Simulator Glass
 agent-do glass --ios --metro
+# open a slide deck
+agent-do glass open deck.pptx
+# question a Word document
+agent-do glass ask proposal.docx "Which claims need evidence?"
+# open an Obsidian canvas
+agent-do glass open ideas.canvas
+# inspect vector artwork
+agent-do glass inspect artwork.svg --json
+# trace database relations
+agent-do glass ask warehouse.sqlite "Which tables reference orders?"
+# open a Numbers workbook
+agent-do glass open budget.numbers
+# trace notebook variables
+agent-do glass ask analysis.ipynb "Which variables feed the final plot?"
+# open a typesetting binder
+agent-do glass open paper.typ
+# question a media transcript
+agent-do glass ask interview.mp4 "Summarize the supplied transcript"
+# open an unsent Mail draft companion
+agent-do glass open comms://mail
+# inspect Android UI
+agent-do glass inspect android://emulator-5554 --json
+# inspect a parametric model
+agent-do glass inspect bracket.scad --json
 ```
 
 **Credentials**

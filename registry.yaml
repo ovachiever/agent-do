@@ -108,10 +108,23 @@ tools:
         - composite
         - own_state
   glass:
-    description: 'Question and edit Web, apps, PDFs and workbooks'
+    description: 'Ask and edit across 16 document, data, media, CAD, comms-draft and app surfaces'
     capabilities:
-    - open Web and native Simulator/macOS overlays, PDFKit binders and a loopback workbook
-      studio
+    - open 16 live surfaces through five verbs, with PDFKit, Excel, Web and Simulator/macOS
+      hosts plus 12 GlassSurfaceAdapter plugins
+    - work with PowerPoint/Keynote slides, Word/Pages documents with Word Tracked Changes,
+      Obsidian notes and JSON Canvas, SVG/raster assets, and Apple Numbers tables
+    - inspect databases and tabular files; apply verified SQLite, SQL-file and transactional
+      PostgreSQL edits with Undo; keep DuckDB, Parquet, in-memory and data:// queries read-only
+    - inspect Python variable lineage and edit notebook cells; compile LaTeX/Typst split
+      binders with SyncTeX and a LaTeX no-shell-escape gate
+    - inspect audio/video timelines and supplied transcript citations; verify FFmpeg/WAV cuts
+    - read comms threads and prepare strictly unsent, deai-gated drafts in Mail, Outlook,
+      Superhuman and Slack
+    - inspect Android Emulator and SwiftUI Preview sources, analyze CAD mesh geometry,
+      and verify supported OpenSCAD and mesh edits
+    - show Two-Act pixel-art progress with 13 Reading and 13 Action scenes, 40 sprite
+      assets, a 3.0s entrance and streamed routing into Discovery, Craft or Boss Encounters
     - inspect DOM/AX landmarks, PDF headings and workbook formula precedents with persistent
       threads and transaction history
     - ask multimodal questions without mutating the target; promote a discussion into
@@ -153,6 +166,30 @@ tools:
       command: agent-do glass http://localhost:3000 --watch
     - intent: open Simulator Glass
       command: agent-do glass --ios --metro
+    - intent: open a slide deck
+      command: agent-do glass open deck.pptx
+    - intent: question a Word document
+      command: agent-do glass ask proposal.docx "Which claims need evidence?"
+    - intent: open an Obsidian canvas
+      command: agent-do glass open ideas.canvas
+    - intent: inspect vector artwork
+      command: agent-do glass inspect artwork.svg --json
+    - intent: trace database relations
+      command: agent-do glass ask warehouse.sqlite "Which tables reference orders?"
+    - intent: open a Numbers workbook
+      command: agent-do glass open budget.numbers
+    - intent: trace notebook variables
+      command: agent-do glass ask analysis.ipynb "Which variables feed the final plot?"
+    - intent: open a typesetting binder
+      command: agent-do glass open paper.typ
+    - intent: question a media transcript
+      command: agent-do glass ask interview.mp4 "Summarize the supplied transcript"
+    - intent: open an unsent Mail draft companion
+      command: agent-do glass open comms://mail
+    - intent: inspect Android UI
+      command: agent-do glass inspect android://emulator-5554 --json
+    - intent: inspect a parametric model
+      command: agent-do glass inspect bracket.scad --json
     routing:
       discover_keywords:
       - glass

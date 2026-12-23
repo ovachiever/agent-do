@@ -113,6 +113,15 @@ def plan(text="Beta\n"):
     }
 
 
+class ShippedSurfaceTests(unittest.TestCase):
+    def test_every_shipped_surface_has_reading_affinity(self):
+        with surfaces.temporary_surfaces(include_discovered=True):
+            self.assertLessEqual(
+                {surface.kind for surface in surfaces.registered_surfaces()},
+                set(sessions.SURFACE_READING_AFFINITY),
+            )
+
+
 class SurfaceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

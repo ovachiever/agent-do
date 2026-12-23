@@ -52,9 +52,14 @@ agent-do manna dispatch --ready
 agent-do coord peers --active-only
 agent-do manna serve --open
 
-# Ask & Edit beside live PDFs, Excel workbooks, Web pages, and Simulator/macOS apps
+# Ask & Edit across 16 surfaces: documents, data, media, drafts, CAD and apps
 agent-do glass binder.pdf
 agent-do glass model.xlsx
+agent-do glass deck.pptx
+agent-do glass analysis.ipynb
+agent-do glass warehouse.sqlite
+agent-do glass interview.mp4
+agent-do glass bracket.scad
 agent-do glass --ios --metro
 agent-do glass --app MyApp
 agent-do glass http://localhost:3000 --watch --harness auto --model opus --effort high
@@ -83,7 +88,7 @@ agent-do find playwright
 | **Leaked credentials:** API keys end up in `.env` files, shell history, command arguments, or model transcripts. | **OS-keychain injection (`creds`):** Secrets stay in macOS Keychain, Linux Secret Service (`0600` local fallback), or Windows Credential Manager and enter only the target tool's child process. |
 | **Parallel agent collisions:** Two terminals pick up the same task, overwrite the same files, or stall behind a worker that crashed an hour ago. | **Authenticated work board + kernel-verified presence (`manna` + `coord`):** Cryptographic claims, live PID + start-time checks, path-contention interrupts, and isolated `tmux` worktree dispatch. |
 | **Recognizable AI UI templates:** Prompt-to-CSS produces generic cards, weak contrast, broken mobile line wraps, and blind CSS guessing. | **Closed-loop frontend engine (`design`):** Root `DESIGN.md` OKLCH/WCAG tokens, 50 material archetypes, and a 63-rule DOM + spatial vision gate. |
-| **Detached document and UI edits:** Copying screenshots, formulas, and page text into chat loses the live target and its change history. | **Ask & Edit companion (`glass`):** A smoked-glass blade beside native PDFKit, Microsoft Excel, Web, and iOS Simulator/macOS surfaces. Target a region, cell, or element; ask questions, apply verified edits, and selectively Undo. A 13-scene pixel-art arena streams turn progress. |
+| **Detached document and UI edits:** Copying screenshots, formulas, and page text into chat loses the live target and its change history. | **Ask & Edit companion (`glass`):** A smoked-glass blade across 16 document, data, media, draft, CAD and app surfaces. Target a region, cell, or element; ask questions, apply supported verified edits, and selectively Undo. |
 | **AI filler in docs & repo mess:** Agents ship em-dash chains and buzzwords in docs/PDFs, or leave behind scratch files, broken doc links, and hardcoded local paths. | **Turn-end prose & repository hygiene gates (`deai` + `hygiene`):** `370` human-calibrated prose rules (with `--pool` manuscript pooling and 3-sentence rewrite context) across `.md`/`.pdf`/`.docx`/`.pptx`, plus sub-100ms leak, scratch-sprawl, code-safety, doc-link, and Git `pre-commit`/`pre-push` guards. |
 | **Context bloat from memory dumps:** Injecting thousands of tokens of old lessons at session start wastes context and gets ignored mid-turn. | **Zero-dump sensor tripwires (`zpc`):** Zero bytes injected at startup; leased, code-anchored warnings fire right before a matching command, file path, or prompt. |
 
@@ -106,7 +111,7 @@ Running five or ten agents against one repository requires separating *what work
 
 ### 2. Design and Interactive Glass (`agent-do design` + `agent-do glass`)
 
-`agent-do glass` puts one **Ask & Edit** companion blade beside four live surfaces: PDF documents, Microsoft Excel workbooks, Web pages, and iOS Simulator/macOS apps. Ask a non-mutating question about the selection or request an edit that passes the target's verification gate. `agent-do design` supplies the frontend specification, assets, and audit through `init`, `asset`, and `audit`.
+`agent-do glass` puts one **Ask & Edit** companion blade across 16 live document, data, media, comms-draft, CAD and app surfaces. Ask a non-mutating question about the selection or request a supported edit that passes the target's verification gate. `agent-do design` supplies the frontend specification, assets, and audit through `init`, `asset`, and `audit`.
 
 <table>
   <tr>
@@ -151,13 +156,33 @@ agent-do design audit http://localhost:3000 --json
 - **Shadow-DOM Web HUD (`agent-do glass http://localhost:3000 --watch`):** Source maps connect element selections to source; `Cmd+K` opens whole-page chat. Scrub live design tokens or apply multi-file CSS/TSX patches with source verification and live reload.
 - **iOS Simulator / macOS Accessibility HUD (`agent-do glass --ios --metro`, `agent-do glass --app MyApp`):** AX-tree selection connects the live app to its sources. CSS/TSX/Swift edits use the application's existing Fast Refresh, Metro, or Swift Inject setup for reload verification.
 
-**13-scene pixel-art progress arena.** Live turn telemetry animates an airy smoked-glass workspace with contrast-safe text platters, fill/drain gauges, and elapsed stage timers:
+**16 live Glass surfaces, five verbs.** The four core surfaces above and 12 v3 plugins use `open`, `inspect`, `ask`, `apply`, and `undo`. The plugins share `GlassSurfaceAdapter` in `tools/agent-glass/surfaces/`, with domain-specific selections, citations and verification:
+
+| v3 surface | Targets and behavior |
+| :--- | :--- |
+| Slide decks | `.pptx` / `.key`, PowerPoint/Keynote companions and a loopback slide studio. |
+| Word processors | `.docx` / `.pages`, native companions and Word Tracked Changes (`<w:ins>` / `<w:del>`). |
+| Knowledge and spatial canvases | Obsidian vault `.md` notes, JSON Canvas 1.0 `.canvas` files, an Obsidian companion and `[[WikiLink]]` citation pills. |
+| Visual assets | `.svg` vector surgery/redesign and `.png` / `.jpg` / `.webp` region editing. |
+| Databases and tabular files | SQLite, DuckDB, Parquet, SQL files and `sqlite://` / `duckdb://` / `postgres://` / `data://` targets. Verified SQLite, SQL-file and transactional PostgreSQL edits support Undo; DuckDB, Parquet, `:memory:` and `data://` stay read-only. |
+| Apple Numbers | `.numbers` multi-table canvas companion with `[Sheet::Table!Range]` citations; writes require Numbers.app and a single-file package. |
+| Computational notebooks | `.ipynb` nbformat v4, Python AST variable lineage and verified cell edits. |
+| Typesetting split binder | `.tex` / `.ltx` LaTeX and `.typ` Typst, compiled PDF and SyncTeX navigation; LaTeX runs with `-no-shell-escape`. |
+| Time-based media | MP4/MOV/M4V/WebM video and MP3/M4A/WAV audio, HTML5 timeline, supplied transcript citations and verified FFmpeg/WAV cuts. |
+| Live comms drafts | `comms://mail`, `comms://outlook`, `comms://superhuman`, `comms://slack` and `.eml`; read-only thread Q&A and strictly unsent, `deai`-gated compose drafting. |
+| Extended app UI | `android://` Emulator UIAutomator HUD and `xcode-preview://` SwiftUI Preview source bridge. |
+| Parametric 3D and CAD | `.scad` / `.stl` / `.obj` / `.glb` / `.gltf` / `.step` / `.stp`, mesh/manifold/volume analysis, isometric viewer and verified OpenSCAD or supported mesh edits. GLB/glTF inspection is read-only. |
+
+Native apps and compilers are required where the adapter uses them for verification. See the [Glass surface matrix](tools/agent-glass/README.md#surface-matrix) for format-specific write limits and ownership.
+
+**Two-Act pixel-art progress arena: 13 Reading + 13 Action scenes, 40 sprite assets.** The arena appears at `3.0s`. While an interactive request is still being routed, Act I shows a surface-weighted Reading & Analysis vignette, excluding the session's four most recent reading scenes. Streamed `step_update` routing moves it into Act II as the operation becomes known. Explicit Ask/Apply modes and requests routed before the entrance can begin in Act II. Live turn telemetry drives contrast-safe text platters, fill/drain gauges and elapsed stage timers:
 
 | Family | Scenes |
 | :--- | :--- |
-| Discovery | The Arcane Archive, The Star Cartographer, The Truth Lantern, The Crystal Still |
-| Craft | The Prism Atelier, The Arcane Architect, The Clockwork Ledger, The Rune Scribe |
-| Boss Encounters | Line-Wrap Hydra, Slop Wyrm, Layout Golem, Formula Lich, Drift Specter |
+| Act I: Reading & Analysis | Candlelit Scriptorium, The Jeweler's Loupe, The Microfiche Reel, Ticker-Tape Telegraph, Drafting Light-Table, Apothecary's Balance, Observatory Telescope, Botanist's Field Journal, Clockmaker's Escapement, Darkroom Safelight Tray, Cartographer's Map, Phonograph Listening Horn, Archaeology Brush & Tablet |
+| Act II: Discovery | The Arcane Archive, The Star Cartographer, The Truth Lantern, The Crystal Still |
+| Act II: Craft | The Prism Atelier, The Arcane Architect, The Clockwork Ledger, The Rune Scribe |
+| Act II: Boss Encounters | Line-Wrap Hydra, Slop Wyrm, Layout Golem, Formula Lich, Drift Specter |
 
 **Cross-lab model selector and warm OAuth streams.** Switch between Gemini 4 Neon / Carbon (`agy`), Claude Opus / Sonnet (`claude`), GPT-6 Astra / Sol (`codex`), or direct API credentials. `--harness auto|claude|agy|codex|api`, `--model`, and `--effort` select the route. Opening PDF/workbook documents prewarms eligible `agy` workers in a persistent NDJSON/OAuth stream pool for multi-turn use; other harnesses retain their own transports. Provider caching and measured latency determine the speed benefit.
 
