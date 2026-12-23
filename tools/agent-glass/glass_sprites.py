@@ -46,6 +46,125 @@ for _key, _title, _prop in (
     }
 
 
+READING_SCENES = {}
+for _key, _title, _completion, _backdrop, _actor, _prop in (
+    (
+        "scriptorium",
+        "Candlelit Scriptorium",
+        "READ!",
+        "archive-bg",
+        "read-scriptorium",
+        "prop-study-stack",
+    ),
+    (
+        "jeweler_loupe",
+        "The Jeweler's Loupe",
+        "EXAMINED!",
+        "study-desk-bg",
+        "read-loupe",
+        "prop-specimen-stand",
+    ),
+    (
+        "microfiche",
+        "The Microfiche Reel",
+        "INDEXED!",
+        "archive-bg",
+        "read-microfiche",
+        "prop-chart-easel",
+    ),
+    (
+        "ticker_tape",
+        "Ticker-Tape Telegraph",
+        "DECODED!",
+        "study-desk-bg",
+        "read-telegraph",
+        "prop-specimen-stand",
+    ),
+    (
+        "light_table",
+        "Drafting Light-Table",
+        "MEASURED!",
+        "study-desk-bg",
+        "read-lighttable",
+        "prop-chart-easel",
+    ),
+    (
+        "apothecary_scale",
+        "Apothecary's Balance",
+        "WEIGHED!",
+        "darkroom-lab-bg",
+        "read-apothecary",
+        "prop-specimen-stand",
+    ),
+    (
+        "observatory",
+        "Observatory Telescope",
+        "SIGHTED!",
+        "observatory-bg",
+        "read-telescope",
+        "prop-discovery",
+    ),
+    (
+        "field_journal",
+        "Botanist's Field Journal",
+        "CATALOGED!",
+        "study-desk-bg",
+        "read-botanist",
+        "prop-study-stack",
+    ),
+    (
+        "clockmaker",
+        "Clockmaker's Escapement",
+        "CALIBRATED!",
+        "darkroom-lab-bg",
+        "read-clockmaker",
+        "prop-specimen-stand",
+    ),
+    (
+        "darkroom_tray",
+        "Darkroom Safelight Tray",
+        "DEVELOPED!",
+        "darkroom-lab-bg",
+        "read-darkroom",
+        "prop-chart-easel",
+    ),
+    (
+        "map_dividers",
+        "Cartographer's Map",
+        "PLOTTED!",
+        "observatory-bg",
+        "read-cartographer",
+        "prop-chart-easel",
+    ),
+    (
+        "phonograph_horn",
+        "Phonograph Listening Horn",
+        "TRANSCRIBED!",
+        "study-desk-bg",
+        "read-phonograph",
+        "prop-study-stack",
+    ),
+    (
+        "tablet_brush",
+        "Archaeology Brush & Tablet",
+        "UNEARTHED!",
+        "archive-bg",
+        "read-archaeology",
+        "prop-study-stack",
+    ),
+):
+    READING_SCENES[_key] = {
+        "family": "discovery",
+        "title": _title,
+        "completion": _completion,
+        "backdrop": _backdrop,
+        "actor": _actor,
+        "mote": "mote-spark",
+        "prop": _prop,
+        "gauge_mode": "fill",
+    }
+
+
 def load_sprite_manifest() -> dict:
     return json.loads((SPRITES_DIR / "sprites.json").read_text())
 
@@ -58,6 +177,17 @@ def scene_for_process(process_key: str) -> dict:
         asset = manifest["assets"][scene[field]]
         if resolve_sprite_file(asset["filename"]) is None:
             raise ValueError(f"Missing or unsafe {field} for {process_key}")
+    return scene
+
+
+def scene_for_reading(reading_key: str) -> dict:
+    """Resolve a reading vignette; unknown or incomplete scenes fail closed."""
+    manifest = load_sprite_manifest()
+    scene = dict(manifest["reading_scenes"][reading_key])
+    for field in ("backdrop", "actor", "mote", "prop"):
+        asset = manifest["assets"][scene[field]]
+        if resolve_sprite_file(asset["filename"]) is None:
+            raise ValueError(f"Missing or unsafe {field} for {reading_key}")
     return scene
 
 

@@ -143,7 +143,172 @@
       "gauge_mode": "drain"
     }
   },
+  "reading_scenes": {
+    "scriptorium": {
+      "family": "discovery",
+      "title": "Candlelit Scriptorium",
+      "completion": "READ!",
+      "backdrop": "archive-bg",
+      "actor": "read-scriptorium",
+      "mote": "mote-spark",
+      "prop": "prop-study-stack",
+      "gauge_mode": "fill"
+    },
+    "jeweler_loupe": {
+      "family": "discovery",
+      "title": "The Jeweler's Loupe",
+      "completion": "EXAMINED!",
+      "backdrop": "study-desk-bg",
+      "actor": "read-loupe",
+      "mote": "mote-spark",
+      "prop": "prop-specimen-stand",
+      "gauge_mode": "fill"
+    },
+    "microfiche": {
+      "family": "discovery",
+      "title": "The Microfiche Reel",
+      "completion": "INDEXED!",
+      "backdrop": "archive-bg",
+      "actor": "read-microfiche",
+      "mote": "mote-spark",
+      "prop": "prop-chart-easel",
+      "gauge_mode": "fill"
+    },
+    "ticker_tape": {
+      "family": "discovery",
+      "title": "Ticker-Tape Telegraph",
+      "completion": "DECODED!",
+      "backdrop": "study-desk-bg",
+      "actor": "read-telegraph",
+      "mote": "mote-spark",
+      "prop": "prop-specimen-stand",
+      "gauge_mode": "fill"
+    },
+    "light_table": {
+      "family": "discovery",
+      "title": "Drafting Light-Table",
+      "completion": "MEASURED!",
+      "backdrop": "study-desk-bg",
+      "actor": "read-lighttable",
+      "mote": "mote-spark",
+      "prop": "prop-chart-easel",
+      "gauge_mode": "fill"
+    },
+    "apothecary_scale": {
+      "family": "discovery",
+      "title": "Apothecary's Balance",
+      "completion": "WEIGHED!",
+      "backdrop": "darkroom-lab-bg",
+      "actor": "read-apothecary",
+      "mote": "mote-spark",
+      "prop": "prop-specimen-stand",
+      "gauge_mode": "fill"
+    },
+    "observatory": {
+      "family": "discovery",
+      "title": "Observatory Telescope",
+      "completion": "SIGHTED!",
+      "backdrop": "observatory-bg",
+      "actor": "read-telescope",
+      "mote": "mote-spark",
+      "prop": "prop-discovery",
+      "gauge_mode": "fill"
+    },
+    "field_journal": {
+      "family": "discovery",
+      "title": "Botanist's Field Journal",
+      "completion": "CATALOGED!",
+      "backdrop": "study-desk-bg",
+      "actor": "read-botanist",
+      "mote": "mote-spark",
+      "prop": "prop-study-stack",
+      "gauge_mode": "fill"
+    },
+    "clockmaker": {
+      "family": "discovery",
+      "title": "Clockmaker's Escapement",
+      "completion": "CALIBRATED!",
+      "backdrop": "darkroom-lab-bg",
+      "actor": "read-clockmaker",
+      "mote": "mote-spark",
+      "prop": "prop-specimen-stand",
+      "gauge_mode": "fill"
+    },
+    "darkroom_tray": {
+      "family": "discovery",
+      "title": "Darkroom Safelight Tray",
+      "completion": "DEVELOPED!",
+      "backdrop": "darkroom-lab-bg",
+      "actor": "read-darkroom",
+      "mote": "mote-spark",
+      "prop": "prop-chart-easel",
+      "gauge_mode": "fill"
+    },
+    "map_dividers": {
+      "family": "discovery",
+      "title": "Cartographer's Map",
+      "completion": "PLOTTED!",
+      "backdrop": "observatory-bg",
+      "actor": "read-cartographer",
+      "mote": "mote-spark",
+      "prop": "prop-chart-easel",
+      "gauge_mode": "fill"
+    },
+    "phonograph_horn": {
+      "family": "discovery",
+      "title": "Phonograph Listening Horn",
+      "completion": "TRANSCRIBED!",
+      "backdrop": "study-desk-bg",
+      "actor": "read-phonograph",
+      "mote": "mote-spark",
+      "prop": "prop-study-stack",
+      "gauge_mode": "fill"
+    },
+    "tablet_brush": {
+      "family": "discovery",
+      "title": "Archaeology Brush & Tablet",
+      "completion": "UNEARTHED!",
+      "backdrop": "archive-bg",
+      "actor": "read-archaeology",
+      "mote": "mote-spark",
+      "prop": "prop-study-stack",
+      "gauge_mode": "fill"
+    }
+  },
   "assets": {
+    "study-desk-bg": {
+      "filename": "study-desk-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "c0988cfb27f712fed1e3ea45cae611f2421a763c18241a2f9072c65decdffd57",
+      "source_sha256": "7e5f9439731b3e8167dcc3ba2450ab517caa475717eed854e010040e3df79fdd",
+      "generation_attempt": 1
+    },
+    "observatory-bg": {
+      "filename": "observatory-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "89587cb62a4cb1c63ed141ac21c50e6c1acba0faaaca5e37735f9ae1454ea1ad",
+      "source_sha256": "9e5d35fb6c31dab6ed7c13bfe2207c511556530a6f098d9f6f9b95ebaebab555",
+      "generation_attempt": 1
+    },
+    "darkroom-lab-bg": {
+      "filename": "darkroom-lab-bg.png",
+      "width": 560,
+      "height": 112,
+      "frame_width": 560,
+      "frame_height": 112,
+      "frame_count": 1,
+      "sha256": "22039d4c74c6dcb72930151f8302e0ab531b3bc825ca62a00a17ad54004726d0",
+      "source_sha256": "269988f1ba23f8b6b8bc3539314e3c1474e1bc4703d374446d9f330ed54c75a1",
+      "generation_attempt": 1
+    },
     "arena-bg": {
       "filename": "arena-bg.png",
       "width": 560,
@@ -175,6 +340,171 @@
       "frame_count": 1,
       "sha256": "ad09b70d7d92c90a440ce628417686abb04dd308f05e9d653049320be333181b",
       "source_sha256": "db84a8d7c8de7633900db54d0aa5fe72cdd988f1ed8b8fef73a69a4514660e48",
+      "generation_attempt": 1
+    },
+    "read-scriptorium": {
+      "filename": "read-scriptorium.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "ff21a070834600b211658e9ea20146f2c755cd2ce97102f608e8420f5e73537c",
+      "source_sha256": "9ca0ee8817ae5370921e841b186493a2aba31e82fe9199dab08e1be1b511b2c5",
+      "generation_attempt": 1
+    },
+    "read-microfiche": {
+      "filename": "read-microfiche.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "490ca9ffb243249c094dee4820218133f26e8dba33753f006c16c14e5a472276",
+      "source_sha256": "804a12c32f6da4660ee4421b26ddeffbad120358b73fbb1ce780cec65913c6af",
+      "generation_attempt": 1
+    },
+    "read-telegraph": {
+      "filename": "read-telegraph.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "23e8853d7efb6d1a24ffa394c158294f49cfcd69a6a6afe0d86f076f7e50b411",
+      "source_sha256": "7bd6aa33a59e6e0d8a5fa3c3c4e71edf16a40257d312b670d19410325050c4ea",
+      "generation_attempt": 1
+    },
+    "read-lighttable": {
+      "filename": "read-lighttable.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "5f5a8516b18d5b2cb4b73318d9703a9c3bc0a0b1241ae14e11f4b1c8563d6d76",
+      "source_sha256": "a4636afac0f1e65f96f38184bb047d6c3522afe92c01c403caeb08913a3e5ca7",
+      "generation_attempt": 2
+    },
+    "read-apothecary": {
+      "filename": "read-apothecary.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "baef52243af9ac075766dbb68fcff81bb309406f13ec4856955bfe5b3de9e5e8",
+      "source_sha256": "c6c7a7710d0e9ad15747e3a7dceb44c0f948fd2aa3b39402d521f7ed8e0621ce",
+      "generation_attempt": 1
+    },
+    "read-telescope": {
+      "filename": "read-telescope.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "af8f4614d0d498d88f3fe42fc18a9b3f26607c8e1885f46c99b139fc4da2bc95",
+      "source_sha256": "c138422e94bd6d45dd0ec18b262e5643f0eb11b096916d1bb8b28b9a58e03d5e",
+      "generation_attempt": 1
+    },
+    "read-botanist": {
+      "filename": "read-botanist.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "0866a727eb0532a75263f6d54765adf23e07c2cfea011df1f0c3c6c35d869880",
+      "source_sha256": "8f43ba12bdc4acb6fe5616ffc64af8365e5b05bbe69b5c69b796e07a2ce5cc39",
+      "generation_attempt": 1
+    },
+    "read-clockmaker": {
+      "filename": "read-clockmaker.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "c321f516070bfad64b2fe05fe49da404e2a3b6f292626b67b3de99a2e11942e8",
+      "source_sha256": "f72a4fa8b8c180630db769cf5cd1eace351ef9c17cceffe3189b6ae513b86863",
+      "generation_attempt": 1
+    },
+    "read-darkroom": {
+      "filename": "read-darkroom.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "6f34d6d4a94e86668cb1f80c793b5508f9fabd7c322cd634585134a363041f72",
+      "source_sha256": "409644107714ea0d87055b443cafc4cec6e18c6fd773d124fae83142b21498c8",
+      "generation_attempt": 1
+    },
+    "read-cartographer": {
+      "filename": "read-cartographer.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "5d1487513b47ff1ce79041d61a7357d02930245b161edfb647d76a87a598d9c9",
+      "source_sha256": "b3993c4c03f5b0d6cb750bdbc272796a5747a4b454eda193ca8b0cc93f136806",
+      "generation_attempt": 1
+    },
+    "read-phonograph": {
+      "filename": "read-phonograph.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "d48339026902988addbb521456e7ac900b1f523c87c52ddfe9bdb76e631be042",
+      "source_sha256": "ce0f28b29b380d98a3bee9d74417208655497a6d93b707ac29390e53787cce43",
+      "generation_attempt": 1
+    },
+    "read-archaeology": {
+      "filename": "read-archaeology.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "4fcec815212abca593a4a7d4fc64f091d1dfe7ab3b2ae7cb14d68501aebb034e",
+      "source_sha256": "af330bf0eeafad6d2ac3e839d77424ed2e5e27146048f68d319a84805551ec0c",
+      "generation_attempt": 1
+    },
+    "prop-study-stack": {
+      "filename": "prop-study-stack.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "bd0835124110256f1247bf86a27ac2f17a1b151f8fe085982a67d8c571eed14d",
+      "source_sha256": "0728c14bc67daa7d7145be4f77e5dd16f674f619e867656b84caae557c8093c5",
+      "generation_attempt": 3
+    },
+    "prop-specimen-stand": {
+      "filename": "prop-specimen-stand.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "d2044826abeeea40eb74da77c30e80b151299a4ffd857768f45986a7a4b7c363",
+      "source_sha256": "c8bf3faf908549b7c63fcc2bc3420218e67bfc62fbabed33e0d471c2e547e052",
+      "generation_attempt": 3
+    },
+    "prop-chart-easel": {
+      "filename": "prop-chart-easel.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "f790e125be27540d6179a38d21947a8d5977f17ed3a09ea108ad0c2125676677",
+      "source_sha256": "66bc93496595f78adb21895b9c500ab69ab5ec33e74b128c9d26af2d0f4e5cd3",
       "generation_attempt": 1
     },
     "scene-explain": {
@@ -374,6 +704,17 @@
       "sha256": "c63ac24d3ad8f85691a553f3ab327e1780d0563d0a6f5352fa4c76bf58b0e8d9",
       "source_sha256": "315980b8801db20a9ec316e67c445f69071dc556d1fb5fd5c6060c3da0e514d7",
       "generation_attempt": 1
+    },
+    "read-loupe": {
+      "filename": "read-loupe.png",
+      "width": 256,
+      "height": 64,
+      "frame_width": 64,
+      "frame_height": 64,
+      "frame_count": 4,
+      "sha256": "15ddb26e391d501a5bdaa5c5f82a94ce84b0f2f32d83b1846802ee923e33d921",
+      "source_sha256": "f4e59829dc3a86c3c64f8312008075b42bee7511ffa723a202cdb6494afba27c",
+      "generation_attempt": 2
     }
   }
 }

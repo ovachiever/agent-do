@@ -1713,19 +1713,26 @@ struct TurnProgress {
 
 /// The bundled sprite strips are decoded once, then cropped and drawn without interpolation.
 final class BossBattleView: NSView {
-  static let assetNames = [
-    "arena-bg", "archive-bg", "atelier-bg", "prism-hero", "prism-slash", "mote-spark",
-    "scene-explain", "scene-synthesize", "scene-audit", "scene-lineage",
-    "scene-restyle", "scene-structure", "scene-model-data", "scene-draft",
-    "boss-hydra", "boss-wyrm", "boss-golem", "boss-lich", "boss-specter",
-    "prop-discovery", "prop-craft",
-  ]
   static let spriteDirectory: URL = {
     if let path = ProcessInfo.processInfo.environment["AGENT_DO_GLASS_SPRITES_DIR"] {
       return URL(fileURLWithPath: path)
     }
     return URL(fileURLWithPath: #filePath).deletingLastPathComponent()
       .appendingPathComponent("assets/sprites")
+  }()
+  static let assetNames: [String] = {
+    let url = spriteDirectory.appendingPathComponent("sprites.json")
+    guard let data = try? Data(contentsOf: url),
+      let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+      let assets = manifest["assets"] as? [String: [String: Any]], !assets.isEmpty,
+      assets.keys.allSatisfy({
+        !$0.isEmpty && !$0.contains("/") && !$0.contains("\\") && !$0.contains("\0")
+      })
+    else {
+      emit(["ok": false, "error": "Missing or malformed sprite manifest: \(url.path)"])
+      exit(1)
+    }
+    return assets.keys.sorted()
   }()
   static let sprites: [String: CGImage] = {
     var images = [String: CGImage]()

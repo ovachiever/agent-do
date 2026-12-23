@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 
-from glass_sprites import PROCESS_SCENES, SPRITES_DIR
+from glass_sprites import PROCESS_SCENES, READING_SCENES, SPRITES_DIR
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "google/gemini-nano-banana-3"
@@ -26,6 +26,22 @@ BOSSES = {
     "Drift Specter": "boss-specter",
 }
 SUBJECTS = {
+    "read-scriptorium": "Candlelit Scriptorium scholar facing RIGHT, sapphire robe, silver spectacles and amber sash, holding a leather codex and quill directly in hand. Poses: reading closed-in codex; opening luminous pages; tracing a passage with quill; lifting the fully read open codex.",
+    "read-loupe": "Jeweler facing RIGHT, sapphire waistcoat, silver apron and amber cuffs, holding a brass jeweler's loupe and blue gemstone directly in hand. Poses: lifting gemstone; bringing loupe to eye; leaning forward examining facets; lowering loupe with gemstone gleaming.",
+    "read-microfiche": "Microfiche archivist facing RIGHT, sapphire coat, silver collar and amber gloves, holding a compact brass microfiche viewer with attached reel directly in hand. Poses: inspecting reel; feeding reel into viewer; peering into cyan-lit viewer; turning indexed reel with satisfied posture.",
+    "read-telegraph": "Telegraph analyst facing RIGHT, sapphire vest, silver sleeves and amber visor, holding a compact brass telegraph and attached ticker spool directly in hand. Poses: studying spool; pulling a short connected paper strip; leaning toward decoded abstract marks; holding up the indexed strip still attached to the spool.",
+    "read-lighttable": "Drafting analyst facing RIGHT, sapphire smock, silver cuffs and amber belt, holding a portable cyan light-table board and brass ruler directly in hand. Poses: cradling dim board; tilting illuminated tracing board; measuring parchment with ruler; presenting aligned glowing drawing.",
+    "read-apothecary": "Apothecary facing RIGHT, sapphire tunic, silver apron and amber scarf, holding a miniature brass balance with attached pans directly in hand. Poses: inspecting tilted balance; adjusting one pan; watching pans settle level; raising balanced specimen with gentle cyan glint.",
+    "read-telescope": "Observatory astronomer facing RIGHT, sapphire star cloak, silver trim and amber cap, holding a brass telescope directly in hand. Poses: examining collapsed telescope; extending telescope; sighting upward through eyepiece; lowering telescope and consulting a small chart held against the body.",
+    "read-botanist": "Botanist facing RIGHT, sapphire field jacket, silver satchel and amber hat, holding a field journal and attached pressed leaf directly in hand. Poses: studying leaf on journal; opening field notes; sketching leaf with quill; displaying cataloged leaf across open journal.",
+    "read-clockmaker": "Clockmaker facing RIGHT, sapphire overalls, silver spectacles and amber apron, holding a brass escapement mechanism and precision tool directly in hand. Poses: inspecting small gear assembly; raising assembly to spectacles; adjusting escapement with tool; displaying calibrated cyan-lit mechanism.",
+    "read-darkroom": "Darkroom technician facing RIGHT, sapphire coat, silver gloves and amber goggles, holding a small developing tray with print and tongs directly in hand. Poses: inspecting dim tray; rocking tray gently; lifting connected print edge with tongs; tilting developed cyan-and-amber image toward eye.",
+    "read-cartographer": "Cartographer facing RIGHT, sapphire cape, silver cuffs and amber belt, holding a parchment map board and brass dividers directly in hand. Poses: studying rolled map against board; opening map; measuring distance with dividers; displaying plotted cyan route on map.",
+    "read-phonograph": "Listening archivist facing RIGHT, sapphire frock coat, silver collar and amber ear cushion, holding a compact brass phonograph with attached listening horn directly in hand. Poses: inspecting cylinder; turning attached crank; leaning ear toward horn; holding indexed cylinder against the phonograph.",
+    "read-archaeology": "Archaeologist facing RIGHT, sapphire expedition coat, silver clasp and amber scarf, holding a stone tablet and soft brush directly in hand. Poses: inspecting dusty tablet; brushing its upper edge; carefully revealing cyan carved abstract shapes; displaying cleaned tablet close to chest.",
+    "prop-study-stack": "Carved wooden lectern-pedestal holding stacked leather-bound codices, brass inkwell and glowing cyan bookmark ribbons connected to the stand. Poses: resting codex stack; ribbon lifting; pages fanning with cyan-gold glint; illuminated open spread. One connected primary silhouette per pose, zero detached floating islands.",
+    "prop-specimen-stand": "Brass laboratory bench pedestal holding crystalline vials, ticker-tape spool and swiveling magnifying arm connected as one silhouette. Poses: resting instruments; lens arm swiveling; crystal chiming with cyan glow; aligned radiant specimen. One connected primary silhouette per pose, zero detached floating islands.",
+    "prop-chart-easel": "Carved tabletop map and blueprint easel with pinned parchment scroll, brass divider arm and warm amber clip lamp connected as one silhouette. Poses: pinned parchment; divider pivoting; cyan grid lines lighting across parchment; radiant indexed chart. One connected primary silhouette per pose, zero detached floating islands.",
     "scene-explain": "Prism Scholar facing RIGHT: sapphire-and-silver robed scholar with glowing cyan tome. Poses: reading open book; turning luminous page with cyan spark; raising hand channeling rune light; holding radiant codex high.",
     "scene-synthesize": "Star Cartographer facing RIGHT: sapphire navigator in starry cloak with brass sextant and glowing scroll. Poses: sighting through sextant; unrolling star map; projecting cyan astrolabe arc rightward; raising completed constellation chart.",
     "scene-audit": "Truth Investigator facing RIGHT: cloaked sapphire detective with cyan lantern and brass magnifying lens. Poses: sweeping lantern low; raising lantern beam forward; peering through lens with gold glint; holding blazing truth lantern aloft.",
@@ -102,6 +118,15 @@ BACKDROP_COMPOSITION = (
     "Fully opaque background."
 )
 BACKDROPS = {
+    "study-desk-bg": STYLE
+    + "Wide cozy midnight-sapphire and warm mahogany scholar's reading room (#071122 to #173256), warm amber banker lamps, tall wooden bookcases and starlight study windows. "
+    + BACKDROP_COMPOSITION,
+    "observatory-bg": STYLE
+    + "Wide midnight-sapphire brass dome observatory (#050D1A to #122B4E), open starlit dome slit, celestial brass rings and indigo star charts. "
+    + BACKDROP_COMPOSITION,
+    "darkroom-lab-bg": STYLE
+    + "Wide cozy midnight-sapphire and warm amber safelight workshop (#08101E to #182B49), glowing amber safelight lamps, glass specimen shelves and hanging inspection frames. "
+    + BACKDROP_COMPOSITION,
     "arena-bg": ARENA_PROMPT,
     "archive-bg": STYLE
     + "Wide midnight-sapphire arcane crystal observatory and starlit candlelit library (#060E1C to #142F54), glowing cyan bookcases and arched star windows. "
@@ -127,6 +152,13 @@ def prompt_for(key: str) -> str:
     return (
         STYLE
         + SUBJECTS[key]
+        + (
+            " Cozy non-combat studying vignette, sapphire/silver/amber artisan attire. "
+            "Signature reading instrument held directly in hand in every pose. "
+            "One connected primary silhouette per pose, zero detached floating islands. "
+            if key.startswith("read-")
+            else ""
+        )
         + (
             " Completely flat solid uniform #FF00FF pure magenta background. "
             "Exactly ONE horizontal row of FOUR well-separated full-body side-view "
@@ -395,6 +427,7 @@ def build(
         "frame_count": 4,
         "bosses": BOSSES,
         "processes": PROCESS_SCENES,
+        "reading_scenes": READING_SCENES,
         "assets": assets,
     }
     (staged / "sprites.json").write_text(json.dumps(manifest, indent=2) + "\n")

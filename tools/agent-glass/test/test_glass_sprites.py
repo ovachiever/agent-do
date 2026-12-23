@@ -98,9 +98,9 @@ def read_rgba_png(path):
 
 
 class AssetTests(unittest.TestCase):
-    def test_all_21_assets_and_battle_bytes(self):
+    def test_all_assets_and_battle_bytes(self):
         manifest = sprites.load_sprite_manifest()
-        self.assertEqual(len(manifest["assets"]), 21)
+        self.assertEqual(len(manifest["assets"]), len(build.ASSET_KEYS))
         self.assertEqual(set(manifest["assets"]), set(build.ASSET_KEYS))
         for key, asset in manifest["assets"].items():
             with self.subTest(key=key):
@@ -192,6 +192,149 @@ class AssetTests(unittest.TestCase):
         scene["title"] = "mutated"
         self.assertNotEqual(sprites.scene_for_process(key)["title"], "mutated")
 
+    def test_reading_resolution(self):
+        expected = {
+            "scriptorium": (
+                "Candlelit Scriptorium",
+                "READ!",
+                "archive-bg",
+                "read-scriptorium",
+                "prop-study-stack",
+            ),
+            "jeweler_loupe": (
+                "The Jeweler's Loupe",
+                "EXAMINED!",
+                "study-desk-bg",
+                "read-loupe",
+                "prop-specimen-stand",
+            ),
+            "microfiche": (
+                "The Microfiche Reel",
+                "INDEXED!",
+                "archive-bg",
+                "read-microfiche",
+                "prop-chart-easel",
+            ),
+            "ticker_tape": (
+                "Ticker-Tape Telegraph",
+                "DECODED!",
+                "study-desk-bg",
+                "read-telegraph",
+                "prop-specimen-stand",
+            ),
+            "light_table": (
+                "Drafting Light-Table",
+                "MEASURED!",
+                "study-desk-bg",
+                "read-lighttable",
+                "prop-chart-easel",
+            ),
+            "apothecary_scale": (
+                "Apothecary's Balance",
+                "WEIGHED!",
+                "darkroom-lab-bg",
+                "read-apothecary",
+                "prop-specimen-stand",
+            ),
+            "observatory": (
+                "Observatory Telescope",
+                "SIGHTED!",
+                "observatory-bg",
+                "read-telescope",
+                "prop-discovery",
+            ),
+            "field_journal": (
+                "Botanist's Field Journal",
+                "CATALOGED!",
+                "study-desk-bg",
+                "read-botanist",
+                "prop-study-stack",
+            ),
+            "clockmaker": (
+                "Clockmaker's Escapement",
+                "CALIBRATED!",
+                "darkroom-lab-bg",
+                "read-clockmaker",
+                "prop-specimen-stand",
+            ),
+            "darkroom_tray": (
+                "Darkroom Safelight Tray",
+                "DEVELOPED!",
+                "darkroom-lab-bg",
+                "read-darkroom",
+                "prop-chart-easel",
+            ),
+            "map_dividers": (
+                "Cartographer's Map",
+                "PLOTTED!",
+                "observatory-bg",
+                "read-cartographer",
+                "prop-chart-easel",
+            ),
+            "phonograph_horn": (
+                "Phonograph Listening Horn",
+                "TRANSCRIBED!",
+                "study-desk-bg",
+                "read-phonograph",
+                "prop-study-stack",
+            ),
+            "tablet_brush": (
+                "Archaeology Brush & Tablet",
+                "UNEARTHED!",
+                "archive-bg",
+                "read-archaeology",
+                "prop-study-stack",
+            ),
+        }
+        manifest = sprites.load_sprite_manifest()
+        self.assertEqual(set(sprites.READING_SCENES), set(expected))
+        self.assertEqual(manifest["reading_scenes"], sprites.READING_SCENES)
+        self.assertEqual(len(manifest["processes"]), 13)
+        for key, identity in expected.items():
+            with self.subTest(key=key), patch.object(
+                sprites, "load_sprite_manifest", return_value=manifest
+            ):
+                scene = sprites.scene_for_reading(key)
+                self.assertEqual(
+                    tuple(
+                        scene[k]
+                        for k in ("title", "completion", "backdrop", "actor", "prop")
+                    ),
+                    identity,
+                )
+                self.assertEqual(scene["family"], "discovery")
+                self.assertEqual(scene["gauge_mode"], "fill")
+                self.assertEqual(scene["mote"], "mote-spark")
+                for field in ("backdrop", "actor", "mote", "prop"):
+                    self.assertIsNotNone(
+                        sprites.resolve_sprite_file(
+                            manifest["assets"][scene[field]]["filename"]
+                        )
+                    )
+                scene["title"] = "mutated"
+                self.assertEqual(manifest["reading_scenes"][key]["title"], identity[0])
+                self.assertEqual(sprites.scene_for_reading(key)["title"], identity[0])
+        with self.assertRaises(KeyError):
+            sprites.scene_for_reading("unknown")
+
+    def test_reading_resolution_fails_closed(self):
+        for field in ("backdrop", "actor", "mote", "prop"):
+            for filename in ("../outside.png", "missing.png"):
+                with self.subTest(field=field, filename=filename):
+                    manifest = sprites.load_sprite_manifest()
+                    asset_key = manifest["reading_scenes"]["scriptorium"][field]
+                    manifest["assets"][asset_key]["filename"] = filename
+                    with patch.object(
+                        sprites, "load_sprite_manifest", return_value=manifest
+                    ):
+                        with self.assertRaisesRegex(ValueError, field):
+                            sprites.scene_for_reading("scriptorium")
+            manifest = sprites.load_sprite_manifest()
+            del manifest["assets"][manifest["reading_scenes"]["scriptorium"][field]]
+            with patch.object(sprites, "load_sprite_manifest", return_value=manifest):
+                with self.assertRaises(KeyError):
+                    sprites.scene_for_reading("scriptorium")
+
     def test_urls_and_path_boundaries(self):
         urls = sprites.sprite_data_urls()
         self.assertEqual(set(urls), set(build.ASSET_KEYS))
@@ -201,7 +344,7 @@ class AssetTests(unittest.TestCase):
                 (sprites.SPRITES_DIR / f"{key}.png").read_bytes(),
             )
         urls.clear()
-        self.assertEqual(len(sprites.sprite_data_urls()), 21)
+        self.assertEqual(len(sprites.sprite_data_urls()), len(build.ASSET_KEYS))
         for name in (
             "../arena-bg.png",
             "sub/arena-bg.png",
@@ -279,7 +422,7 @@ class BuilderTests(unittest.TestCase):
                     if name != "scene-audit.png":
                         self.assertEqual((output / name).read_bytes(), data)
                 build.build(force=True, media_call=media, run=self.run_native)
-                self.assertEqual(len(calls), 22)
+                self.assertEqual(len(calls), 1 + len(build.ASSET_KEYS))
                 self.assertTrue(all(c["model"] == build.MODEL for c in calls))
 
     def test_corrupt_asset_blocks_before_generation(self):

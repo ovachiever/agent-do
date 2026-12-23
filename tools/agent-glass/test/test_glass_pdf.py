@@ -1914,7 +1914,8 @@ class PdfIntegration(unittest.TestCase):
             (sprites / source.name).write_bytes(source.read_bytes())
         with patch.dict(os.environ, {"AGENT_DO_GLASS_SPRITES_DIR": str(sprites)}):
             self.assertEqual(
-                len(self.native("--self-test")["progress_visual"]["assets"]), 21
+                len(self.native("--self-test")["progress_visual"]["assets"]),
+                len(json.loads((originals / "sprites.json").read_text())["assets"]),
             )
             # A broken override must fail the asset self-test, not silently use bundled art.
             (sprites / "boss-lich.png").write_bytes(b"not a PNG")
@@ -1926,6 +1927,35 @@ class PdfIntegration(unittest.TestCase):
             "Missing or invalid sprite asset: boss-lich",
             json.loads(result.stdout)["error"],
         )
+
+    def test_sprite_manifest_is_required_and_fails_closed(self):
+        for index, content in enumerate(
+            (
+                None,
+                "not json",
+                "{}",
+                '{"assets": []}',
+                '{"assets": {}}',
+                '{"assets": {"../escape": {}}}',
+            )
+        ):
+            with self.subTest(content=content):
+                sprites = self.work / f"invalid-sprites-{index}"
+                sprites.mkdir()
+                if content is not None:
+                    (sprites / "sprites.json").write_text(content)
+                with patch.dict(
+                    os.environ, {"AGENT_DO_GLASS_SPRITES_DIR": str(sprites)}
+                ):
+                    result = subprocess.run(
+                        [str(self.binary), "--self-test"],
+                        capture_output=True,
+                        text=True,
+                    )
+                self.assertNotEqual(result.returncode, 0)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["ok"])
+                self.assertIn("Missing or malformed sprite manifest", report["error"])
 
     def test_live_engine_state_renders_in_the_companion_blade(self):
         environment = patch.dict(
@@ -2876,9 +2906,9 @@ class PdfIntegration(unittest.TestCase):
                     patch.object(
                         pdf.shutil,
                         "which",
-                        side_effect=lambda name: None
-                        if name == missing
-                        else which(name),
+                        side_effect=lambda name: (
+                            None if name == missing else which(name)
+                        ),
                     ),
                     patch.object(
                         pdf, "index_pdf_document", wraps=pdf.index_pdf_document
