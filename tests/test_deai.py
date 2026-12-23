@@ -39,7 +39,7 @@ class DeaiTests(unittest.TestCase):
                                   env={**os.environ, "AGENT_DO_HOME": home})
 
     def test_complete_migration_and_lexicon_receipt(self):
-        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [268, 80, 20])
+        self.assertEqual([sum(r["tier"] == t for r in self.catalog["rules"]) for t in (1, 2, 3)], [270, 80, 20])
         source = ROOT / "tools/agent-deai/ai-speak-lexicon.md"
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                          self.catalog["provenance"]["files"]["voice/ai-speak-lexicon.md"])
@@ -116,6 +116,164 @@ class DeaiTests(unittest.TestCase):
                     self.assertFalse(result["clean"])
                     self.assertEqual({f["rule"] for f in result["findings"]}, {"clean-sheet"})
                     self.assertEqual(result["findings"][0]["tier"], 1)
+
+    def test_temporal_staging_rules_are_tier_one_without_pack_exemptions(self):
+        expected = {
+            "faux-mundane-weekday": "faux-mundane weekday staging",
+            "nocturnal-clock-cliche": "nocturnal 2/3 a.m. clock staging",
+        }
+        rules = {r["id"]: r for r in self.catalog["rules"]}
+        for rule_id, label in expected.items():
+            self.assertEqual(rules[rule_id]["tier"], 1)
+            self.assertEqual(rules[rule_id]["label"], label)
+            for register in deai.REGISTERS:
+                with self.subTest(rule=rule_id, register=register):
+                    exempted = {r for entry in self.packs[register]["whitelist"]
+                                for r in entry["rules"]}
+                    self.assertNotIn(rule_id, exempted)
+
+    def test_faux_mundane_weekday_staging_flags_all_days_and_registers(self):
+        days = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        forms = (
+            "on a {day} morning", "on a {day} afternoon", "on a {day} evening",
+            "on a {day} night", "on a {day}", "it's a {day} morning",
+            "it’s a {day} morning", "its a {day} morning", "was a {day} afternoon",
+            "for a {day}", "by a {day}", "until a {day}", "during a {day}",
+            "A {day} morning", "She waited. A {day} afternoon",
+            "some {day}", "any given {day}", "any given {day} nights",
+            "a random {day}", "an ordinary {day} morning", "a rainy {day} evening",
+            "some quiet {day}", "any typical {day}", "one unremarkable {day}",
+            "that grey {day}", "this arbitrary {day}", "ordinary {day}s",
+            "your {day}-morning self", "{day}-afternoon", "{day}-evening", "{day}-night",
+            "the {day} morning test", "the {day} afternoon reality",
+            "the {day} evening feeling", "the {day} night problem",
+        )
+        for register in deai.REGISTERS:
+            for day in days:
+                for form in forms:
+                    text = form.format(day=day)
+                    for variant in (text, text.upper(), text.lower()):
+                        with self.subTest(register=register, text=variant):
+                            result = self.lint(variant, register)
+                            self.assertFalse(result["clean"])
+                            finding = next(f for f in result["findings"]
+                                           if f["rule"] == "faux-mundane-weekday")
+                            self.assertEqual(finding["tier"], 1)
+
+    def test_faux_mundane_weekday_calendars_stay_clean_in_every_register(self):
+        days = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+        forms = (
+            "Let's sync on {day} morning.", "Let's meet on {day} morning.",
+            "The deploy failed last {day} afternoon.", "Deployed last {day} afternoon.",
+            "Runs every {day} morning at 9.", "Runs every {day} morning.",
+            "Our {day} morning standup and the Wednesday afternoon deploy passed.",
+            "{day}, December 23",
+        )
+        allowed = [form.format(day=day) for day in days for form in forms] + [
+            "Our Tuesday morning standup and the Thursday afternoon release passed.",
+        ]
+        for register in deai.REGISTERS:
+            for text in allowed:
+                with self.subTest(register=register, text=text):
+                    self.assertTrue(self.lint(text, register)["clean"])
+
+    def test_weekday_ranges_preserve_the_existing_from_to_policy(self):
+        # Lead ruling for mn-c693ea: preserve the measured from-to rule, which
+        # already flags these short ranges in all; neither new ban may fire.
+        for register in deai.REGISTERS:
+            for text in ("Please review from Monday to Friday.", "From Monday to Friday"):
+                with self.subTest(register=register, text=text):
+                    result = self.lint(text, register)
+                    ids = {f["rule"] for f in result["findings"]}
+                    self.assertTrue(ids.isdisjoint({"faux-mundane-weekday", "nocturnal-clock-cliche"}))
+                    self.assertEqual(ids, {"from-to"} if register == "all" else set())
+                    if register != "all":
+                        self.assertTrue(result["clean"])
+
+    def test_nocturnal_clock_staging_flags_in_every_register(self):
+        flagged = (
+            "at 3 a.m.", "at 2am", "at 2 AM", "lying awake at 3 a.m.",
+            "when an alert fires at 2am", "at 2:47 a.m.", "at 3:14 AM",
+            "1:38 AM", "4:12 a.m.", "the 3 a.m. spiral", "a 2am thought",
+            "that 2:00 a.m. page", "your 3am brain", "my 2am thought",
+            "our 3-am meeting", "their 2 a.m. page", "his 3am thought",
+            "her 2am thought", "its 3am face", "those 2am pages",
+            "2:47 a.m. UTC", "the 3 a.m. UTC spiral",
+        )
+        for register in deai.REGISTERS:
+            for text in flagged:
+                with self.subTest(register=register, text=text):
+                    result = self.lint(text, register)
+                    self.assertFalse(result["clean"])
+                    finding = next(f for f in result["findings"]
+                                   if f["rule"] == "nocturnal-clock-cliche")
+                    self.assertEqual(finding["tier"], 1)
+
+    def test_nocturnal_clock_minute_boundaries_in_every_register(self):
+        # Exhaust the minute domain: only quarter hours pass for these stamps.
+        for register in deai.REGISTERS:
+            for hour in range(1, 5):
+                for minute in range(60):
+                    for hour_text in (str(hour), f"{hour:02}"):
+                        text = f"Recorded at {hour_text}:{minute:02} a.m."
+                        with self.subTest(register=register, text=text):
+                            result = self.lint(text, register)
+                            if minute in (0, 15, 30, 45):
+                                self.assertTrue(result["clean"])
+                            else:
+                                self.assertIn("nocturnal-clock-cliche",
+                                              {f["rule"] for f in result["findings"]})
+
+    def test_nocturnal_clock_operational_times_stay_clean_in_every_register(self):
+        allowed = (
+            "The nightly backup runs at 2:00 a.m. UTC.",
+            "Runs at 2:00 a.m. UTC.", "Maintenance window: 2:00 AM to 4:00 AM EST.",
+            "Window from 2:00 AM to 4:00 AM EST.",
+            "Cron fires at 3:15 a.m. and 3:30 a.m.",
+            "Fires at 3:15 a.m. and 3:30 a.m.", "Scheduled at 2 AM UTC.",
+            "Runs at 2 AM UTC.", "2026-12-23T02:14:09Z", "2026-12-23T02:47:00Z",
+            "Runs at 12:47 a.m.", "Runs at 5:47 a.m.", "Runs at 2:47 p.m.",
+            "Runs at 2:00 a.m.", "Runs at 3:00 AM.", "at 2amazing", "the 3amazing",
+        )
+        for register in deai.REGISTERS:
+            for text in allowed:
+                with self.subTest(register=register, text=text):
+                    self.assertTrue(self.lint(text, register)["clean"])
+
+    def test_nocturnal_clock_timezones_prevent_period_backtracking(self):
+        zones = ("UTC", "GMT", "ET", "CT", "MT", "PT", "EST", "EDT", "CST", "CDT",
+                 "MST", "MDT", "PST", "PDT")
+        for register in deai.REGISTERS:
+            for zone in zones:
+                for stamp in ("2 AM", "3am", "2 a.m.", "3 a.m.", "2 a.m", "3am."):
+                    for gap in (" ", "\n"):
+                        text = f"Runs at {stamp}{gap}{zone}."
+                        with self.subTest(register=register, text=text):
+                            self.assertTrue(self.lint(text, register)["clean"])
+            for text in ("at 2 a.m. UTCish", "at 3am ETcetera", "at 3 a.m. Tomorrow"):
+                with self.subTest(register=register, text=text):
+                    self.assertIn("nocturnal-clock-cliche", self.ids(text, register))
+
+    def test_temporal_staging_reasoned_waivers_are_visible_in_every_register(self):
+        cases = {
+            "faux-mundane-weekday": "On a Tuesday morning.",
+            "nocturnal-clock-cliche": "At 3 a.m.",
+        }
+        reason = "verbatim passage from the source under review"
+        for register in deai.REGISTERS:
+            for rule_id, passage in cases.items():
+                text = f"<!-- deai-allow {rule_id}: {reason} -->\n{passage}\n"
+                with self.subTest(register=register, rule=rule_id):
+                    result = self.lint(text, register)
+                    self.assertTrue(result["clean"])
+                    self.assertEqual(result["findings"], [])
+                    self.assertNotIn("refused_waivers", result)
+                    self.assertEqual(len(result["waivers"]), 1)
+                    waiver = result["waivers"][0]
+                    self.assertEqual(waiver["rule"], rule_id)
+                    self.assertEqual(waiver["reason"], reason)
+                    self.assertEqual(waiver["scope"], "line")
+                    self.assertEqual(waiver["waived_occurrences"], 1)
 
     def test_clean_sheet_literal_physical_uses_pass_cleanly(self):
         allowed = (

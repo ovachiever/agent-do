@@ -220,6 +220,23 @@ exact cut guidance. The validator requires member rates to sum (`math.fsum`) to
 the ceiling and members to rebuild the rule pattern. Technical packs (`default`
 and `product-answer`) exempt the bank; `briefing` enforces it.
 
+## Weekday and nocturnal clock staging
+
+`faux-mundane-weekday` and `nocturnal-clock-cliche` are Tier-1 house bans in all
+five registers, with no register exemptions. The weekday rule covers indefinite
+staging, mundane modifiers, hyphenated weekday-part compounds, and abstract
+framing across all seven weekdays. Definite and recurring calendar phrases such
+as `on Tuesday morning`, `last Wednesday afternoon`, and `every Friday morning`
+remain legal.
+
+The clock rule covers odd-minute stamps from 1 through 4 a.m. (excluding minutes
+00, 15, 30, and 45), attributive 2/3 a.m. phrases, and bare `at 2am` / `at 3am`.
+Non-attributive `:00` times and ISO timestamps remain legal. Bare whole-hour times
+also remain legal with UTC, GMT, ET, CT, MT, PT, EST, EDT, CST, CDT, MST, MDT, PST,
+or PDT, including dotted `a.m.` spellings. These exemptions apply to the bare
+whole-hour form; odd-minute and attributive forms still flag. Reasoned
+`deai-allow` waivers work for both rules and appear in the receipt.
+
 ## Adding a measured tell
 
 **2026-12-16 construction calibration.** Seven rules use the pinned 96,697-word
@@ -231,7 +248,7 @@ function words, and `clause-pileup` (60), a sentence span with at least 45 words
 and three commas. These remain measured rate rules. The zero-count rule uses
 the existing one-hit corpus floor. Technical packs exempt `alongside` and the
 three syntax rules; all other packs enforce all seven. The other three filler
-conjunctions remain active everywhere. The catalog contains 352 rules.
+conjunctions remain active everywhere. The catalog contains 370 rules (270 Tier 1, 80 Tier 2, and 20 Tier 3).
 
 Measure the proposed pattern on a corpus whose provenance you can attest:
 

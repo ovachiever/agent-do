@@ -5,7 +5,7 @@
     "commit": "71c1c20b768dfbaa921fdcedf6b2620959dd1c98",
     "files": {
       "scripts/lint-ai-speak.py": "5db8e758046e98dbbf18e1038c9a99b3024dc4879ff1805940b52fec10e7cb34",
-      "voice/ai-speak-lexicon.md": "d6c488962a476ac9c8465d03de735d4c26a6f6b6369550534138b773bf4bea1a"
+      "voice/ai-speak-lexicon.md": "ce82f321d5de03d0dc1527b4d314ef8c7790048706a0e592c9676e1233ff4483"
     },
     "imported_on": "2026-09-18"
   },
@@ -5984,6 +5984,20 @@
       "label": "clause pileup: >=45-word multi-comma sentence",
       "pattern": "(?:^|(?<=[.!?\\n]\\s)|(?<=\\n))(?=[^\\n.!?;]*,[^\\n.!?;]*,[^\\n.!?;]*,)(?:[A-Za-z0-9'\\u2019-]+[^\\n.!?;A-Za-z0-9'\\u2019-]+){44,}[A-Za-z0-9'\\u2019-]+",
       "evidence": "Measured 2026-12-16 on paste-cleaned reference-human-corpus: 60 hits / 96,697 prose words (6.20494948136964/10k). Stateless overuse signal; not an absolute ban."
+    },
+    {
+      "id": "faux-mundane-weekday",
+      "tier": 1,
+      "label": "faux-mundane weekday staging",
+      "pattern": "\\b(?:on|it['\\u2019]s|its|was|for|by|until|during)\\s+a\\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\\s+(?:mornings?|afternoons?|evenings?|nights?))?\\b|(?:^|(?<=[.!?\\n]\\s))a\\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\\s+(?:morning|afternoon|evening|night)\\b|\\b(?:some|any\\s+given)\\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\\s+(?:mornings?|afternoons?|evenings?|nights?))?\\b|\\b(?:a|an|some|any|one|that|this)\\s+(?:random|ordinary|regular|average|typical|normal|mundane|unremarkable|uneventful|quiet|rainy|grey|gray|bleak|dreary|dull|arbitrary)\\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)(?:\\s+(?:mornings?|afternoons?|evenings?|nights?))?\\b|\\b(?:random|ordinary|mundane|unremarkable|arbitrary)\\s+(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)s?(?:\\s+(?:mornings?|afternoons?|evenings?|nights?))?\\b|\\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)-(?:morning|afternoon|evening|night)\\b|\\b(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\\s+(?:morning|afternoon|evening|night)\\s+(?:test|reality|truth|version|self|life|world|texture|feeling|problem|litmus)\\b",
+      "evidence": "house; editorial policy 2026-12-23 (mn-c693ea): indefinite, faux-mundane, compound, and abstract weekday staging across all seven weekdays and five registers; definite/recurring calendars remain legal; ai-speak-lexicon.md, Tier 1"
+    },
+    {
+      "id": "nocturnal-clock-cliche",
+      "tier": 1,
+      "label": "nocturnal 2/3 a.m. clock staging",
+      "pattern": "\\b0?[1-4]:(?!(?:00|15|30|45)\\b)[0-5][0-9]\\s*a\\.?m\\.?(?!\\w)|\\b(?:a|the|your|my|our|their|his|her|its|that|those)\\s+[23](?::00)?[- ]*a\\.?m\\.?(?!\\w)|\\bat\\s+[23]\\s*a\\.?m\\.?(?!\\w)(?!\\.?\\s*(?:UTC|GMT|ET|CT|MT|PT|EST|EDT|CST|CDT|MST|MDT|PST|PDT)\\b)",
+      "evidence": "house; editorial policy 2026-12-23 (mn-c693ea): odd-minute 1-4 a.m. stamps, attributive 2/3 a.m., and bare at 2/3 a.m.; quarter-hour, non-attributive :00, bare whole-hour with listed timezone, and ISO operational times remain legal; ai-speak-lexicon.md, Tier 1"
     }
   ]
 }
