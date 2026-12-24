@@ -1,4 +1,10 @@
-"""Inspect, question, edit and selectively undo Web, native apps, PDFs and workbooks."""
+"""Open, inspect, ask, apply and undo across 16 Glass surfaces.
+
+Work with PDF documents, Excel workbooks, Web pages, iOS Simulator/macOS apps,
+slide decks, Word/Pages documents, Obsidian/Canvas, SVG/raster visual assets,
+databases/SQL, Apple Numbers, Jupyter notebooks, LaTeX/Typst, audio/video media,
+comms drafts, Android/SwiftUI previews and parametric 3D/CAD.
+"""
 
 from __future__ import annotations
 

@@ -199,7 +199,9 @@ Registries merge with higher priority overwriting lower:
 
 ## Design and Glass ownership
 
-`agent-do design` owns specification/token generation, assets, and visual audits (`init`, `asset`, `audit`). `agent-do glass` owns interactive Web, native app, PDF and workbook workflows (`open`, `inspect`, `ask`, `apply`, `undo`). The CLI and HUDs use `MarginaliaStore` and `TransactionJournal` in `tools/agent-glass/glass_core.py`. Domain adapters verify candidates before journal publication; Undo preserves independent edits and refuses overlapping transactions.
+`agent-do design` owns specification/token generation, assets, and visual audits (`init`, `asset`, `audit`). `agent-do glass` owns 16 live surfaces through five verbs (`open`, `inspect`, `ask`, `apply`, `undo`). Four core engines serve PDF, Excel, Web, and iOS Simulator/macOS. The auto-discovered `GlassSurfaceAdapter` plugins in `tools/agent-glass/surfaces/` serve slide decks, Word/Pages, Obsidian/Canvas, SVG/raster visual assets, databases/SQL, Apple Numbers, Jupyter notebooks, LaTeX/Typst, audio/video media, live comms drafts, Android/SwiftUI previews, and parametric 3D/CAD.
+
+`SurfaceStudioServer` provides the loopback studio host; `DesktopDocumentAdapter` defines the native document companion contract. The CLI, HUDs, and surface plugins share `MarginaliaStore` and `TransactionJournal` in `tools/agent-glass/glass_core.py`. Domain adapters verify candidates before journal publication; Undo preserves independent edits and refuses overlapping transactions.
 
 `tools/agent-design/design_native_bridge.py` provides the shared native capture seam. Both tools compile the same `tools/agent-glass/app_glass.swift` for AX inspection, window discovery and HUD transport. No duplicate native inspector or retired Canvas command remains.
 

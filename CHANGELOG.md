@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- `agent-do glass` provides an Ask & Edit visual companion across PDFKit documents, native Microsoft Excel, Web pages, and iOS Simulator/macOS apps:
+- `agent-do glass` provides an Ask & Edit visual companion across 16 live surfaces:
+  - Four core surfaces cover PDFKit documents, native Microsoft Excel, Web pages, and iOS Simulator/macOS apps. Twelve auto-discovered `GlassSurfaceAdapter` plugins under `tools/agent-glass/surfaces/` cover slide decks, Word/Pages, Obsidian/Canvas, SVG/raster visual assets, databases/SQL, Apple Numbers, Jupyter notebooks, LaTeX/Typst, audio/video media, live comms drafts, Android/SwiftUI previews, and parametric 3D/CAD. All share the five verbs (`open`, `inspect`, `ask`, `apply`, `undo`), marginalia, and transaction history.
   - Native Excel hosting uses `ExcelDesktopAdapter`, LaunchServices, and indexed AppleEvents to open or reuse workbooks, track active-space window geometry, adhere the companion panel, read selections, flush unsaved edits, and navigate citations. Plain-English answers remain separate from an expandable Formula Mechanics drawer labeled How it works.
   - Enterprise formula graph evaluation and delta integrity gating verify workbook edits before publication. Untouched, unchanged legacy errors remain auditable; introduced errors, errors in mutated cells, and cycles block edits.
-  - An airy smoked-glass masthead and contrast-safe platters frame a 13-scene pixel-art progress arena: four Discovery scenes, four Craft scenes, and five Boss Encounters, with fill/drain gauges and elapsed stage timers.
+  - A smoked-glass masthead and contrast-safe platters frame the Two-Act streaming pixel-art progress arena: 13 Reading + 13 Action scenes backed by 40 sprites. At `3.0s`, pending routing shows surface-weighted Reading & Analysis vignettes that exclude the four most recent reading scenes. Live `step_update` routing morphs the arena into 13 Action scenes: four Discovery, four Craft, and five Boss Encounters, with fill/drain gauges and elapsed stage timers. Explicit Ask/Apply modes and routing completed before `3.0s` can enter Act II directly.
   - PDF/workbook open prewarms eligible `agy` workers in a persistent NDJSON/OAuth stream pool. Model controls select Gemini Neon/Carbon, Claude Opus/Sonnet, GPT Astra/Sol, or protected API routes.
   - Source-backed PDF reflow uses a prose delta gate and lossless page splicing with compaction. Orphan PDF edits preserve vector content through region surgery. Original seals, deterministic selective Undo, named checkpoints, and clean exports share the xattr + SHA-256 document vault across moves and renames.
 
