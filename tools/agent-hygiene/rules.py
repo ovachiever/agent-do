@@ -197,19 +197,31 @@ MODEL_ROLE_COUNT_RE = re.compile(
 
 
 def canonical_doc(path):
-    return path in DOCS or (path.startswith("docs/") and path.endswith(".md"))
+    from doc_parity import eligible
+
+    parts = PurePosixPath(path).parts
+    return (
+        bool(parts)
+        and eligible(path)
+        and (parts[-1] in DOCS or ("docs" in parts[:-1] and path.endswith(".md")))
+    )
 
 
 def evergreen_doc(path):
     if not canonical_doc(path):
         return False
+    return not voice_exempt_doc(path)
+
+
+def voice_exempt_doc(path):
+    """Historical documents can describe change without evergreen voice rules."""
     pure = PurePosixPath(path)
     name = pure.name.lower()
     if any(token in name for token in HISTORICAL_DOC_TOKENS):
-        return False
+        return True
     if re.match(r"^\d{4}-\d{2}-\d{2}[-_]", name):
-        return False
-    return not any(part.lower() in HISTORICAL_DOC_DIRS for part in pure.parts[:-1])
+        return True
+    return any(part.lower() in HISTORICAL_DOC_DIRS for part in pure.parts[:-1])
 
 
 def inventory_source(path):
@@ -441,28 +453,37 @@ def scan_identity(commit, author, committer, profile):
     return findings
 
 
+MARKDOWN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*(?:\n|$)", re.M)
+MARKDOWN_QUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n|$)", re.M)
+
+
 def _mask_markdown(text, mask_inline_code=False, mask_blockquotes=False):
-    masked, fence = [], None
-    for line in text.splitlines(keepends=True):
-        match = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
-        if match:
-            token = match.group(1)
+    # Walk fence markers, not every prose line. Preserve exact newline counts.
+    fence, start, cursor, chunks = None, 0, 0, []
+    if "```" in text or "~~~" in text:
+        for match in MARKDOWN_FENCE.finditer(text):
+            token = match[1]
             if fence is None:
-                fence = token
+                fence, start = token, match.start()
             elif token[0] == fence[0] and len(token) >= len(fence):
-                fence = None
-            masked.append("\n" if line.endswith("\n") else "")
-        elif fence or (mask_blockquotes and line.lstrip().startswith(">")):
-            masked.append("\n" if line.endswith("\n") else "")
-        else:
-            masked.append(line)
-    clean = "".join(masked)
-    clean = re.sub(
-        r"<!--.*?(?:-->|$)", lambda m: "\n" * m.group().count("\n"), clean, flags=re.S
-    )
-    if mask_inline_code:
-        clean = re.sub(r"`[^`\n]+`", lambda m: "x" * len(m.group()), clean)
-    return clean
+                chunks.extend(
+                    (text[cursor:start], "\n" * text.count("\n", start, match.end()))
+                )
+                cursor, fence = match.end(), None
+        if fence:
+            chunks.extend((text[cursor:start], "\n" * text.count("\n", start)))
+            cursor = len(text)
+        chunks.append(text[cursor:])
+        text = "".join(chunks)
+    if mask_blockquotes and ">" in text:
+        text = MARKDOWN_QUOTE.sub(lambda m: "\n" if m[0].endswith("\n") else "", text)
+    if "<!--" in text:
+        text = re.sub(
+            r"<!--.*?(?:-->|$)", lambda m: "\n" * m[0].count("\n"), text, flags=re.S
+        )
+    if mask_inline_code and "`" in text:
+        text = re.sub(r"`[^`\n]+`", lambda m: "x" * len(m[0]), text)
+    return text
 
 
 def _count_yaml_section_keys(text, section):
@@ -485,6 +506,8 @@ def _count_yaml_section_keys(text, section):
 def _mentioned_hook_dirs(text):
     # Match bare `hooks/<dir>/` tokens (excluding `hooks/<dir>/<file>` script citations)
     # and ASCII directory-tree children under a `├── hooks/` / `└── hooks/` block.
+    if "hooks/" not in text:
+        return set()
     mentioned = {
         match.group(1)
         for match in re.finditer(
@@ -494,7 +517,7 @@ def _mentioned_hook_dirs(text):
     }
     in_hooks_tree = False
     for line in text.splitlines():
-        if re.search(r"[├└]──\s+hooks/\s*(?:#.*)?$", line):
+        if "hooks/" in line and re.search(r"[├└]──\s+hooks/\s*(?:#.*)?$", line):
             in_hooks_tree = True
             continue
         if in_hooks_tree:
@@ -506,7 +529,17 @@ def _mentioned_hook_dirs(text):
     return mentioned
 
 
-def discover_inventory(paths, read_text):
+def discover_inventory(paths, read_text, profile=None):
+    from doc_parity import build_inventory
+
+    cache = {}
+    source_reader = read_text
+
+    def read_text(path):
+        if path not in cache:
+            cache[path] = source_reader(path)
+        return cache[path]
+
     inventory = {
         "runtimes": [],
         "hook_dirs": [],
@@ -549,6 +582,7 @@ def discover_inventory(paths, read_text):
             roles = 0
         if roles > 0:
             inventory["model_role_count"] = roles
+    inventory.update(build_inventory(path_set, read_text, profile))
     return inventory
 
 
@@ -563,6 +597,22 @@ def scan_evergreen_voice(path, text):
     seen = set()
     hits = []
     for number, line in enumerate(clean.splitlines(), 1):
+        lower = line.lower()
+        if not (
+            "now" in lower
+            or "added" in lower
+            or "introduced" in lower
+            or "deprecated" in lower
+            or "removed" in lower
+            or "new" in lower
+            or "as" in lower
+            or "starting" in lower
+            or "newly" in lower
+            or "recently" in lower
+            or "previously" in lower
+            or "formerly" in lower
+        ):
+            continue
         for pattern in CHANGELOG_VOICE_PATTERNS:
             for match in pattern.finditer(line):
                 span = (number, match.start() + 1)
@@ -591,7 +641,12 @@ def _parse_number_token(raw):
 
 
 def scan_doc_inventory(path, text, inventory=None, profile=None):
-    if not evergreen_doc(path):
+    from doc_parity import active_text, scan_doc_parity
+
+    if not canonical_doc(path):
+        return []
+    text = active_text(path, text)
+    if not text:
         return []
     inventory = inventory or {}
     profile = profile or {}
@@ -609,6 +664,8 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
     if runtimes:
         expected = len(runtimes)
         for number, line in enumerate(prose.splitlines(), 1):
+            if "runtime" not in line.lower():
+                continue
             for match in RUNTIME_COUNT_RE.finditer(line):
                 token = (
                     match.group("count")
@@ -650,7 +707,7 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
                     )
 
     hook_dirs = inventory.get("hook_dirs") or []
-    if hook_dirs:
+    if hook_dirs and PurePosixPath(path).name.lower() != "changelog.md":
         mentioned = _mentioned_hook_dirs(no_comments)
         if len(mentioned & set(hook_dirs)) >= 4:
             for missing in sorted(set(hook_dirs) - mentioned):
@@ -670,6 +727,8 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
     tool_count = inventory.get("tool_count")
     if tool_count:
         for number, line in enumerate(no_comments.splitlines(), 1):
+            if "tools" not in line.lower():
+                continue
             for match in TOOL_COUNT_RE.finditer(line):
                 token = (
                     match.group("qualified")
@@ -694,6 +753,8 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
     role_count = inventory.get("model_role_count")
     if role_count:
         for number, line in enumerate(no_comments.splitlines(), 1):
+            if "roles" not in line.lower():
+                continue
             for match in MODEL_ROLE_COUNT_RE.finditer(line):
                 actual = int(match.group("roles") or match.group("cap_roles"))
                 if actual != role_count:
@@ -745,6 +806,7 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
                             remediation=remediation,
                         )
                     )
+    hits.extend(scan_doc_parity(path, inventory))
     return hits
 
 

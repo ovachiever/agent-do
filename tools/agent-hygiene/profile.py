@@ -158,6 +158,11 @@ def parse_config(text):
             raise ValueError(
                 "Configuration uses YAML types outside the portable subset"
             )
+    return validate_config(result)
+
+
+def validate_config(result):
+    """Validate the portable policy schema independently of its serialization."""
     if not isinstance(result, dict):
         raise ValueError("Configuration must be a mapping")
     for key in (
@@ -197,6 +202,49 @@ def parse_config(text):
                     )
     if "visibility" in result and result["visibility"] not in ("public", "private"):
         raise ValueError("visibility must be public or private")
+    if "inventories" in result:
+        if not isinstance(result["inventories"], list):
+            raise ValueError("inventories must be a list")
+        names = set()
+        for item in result["inventories"]:
+            if not isinstance(item, dict):
+                raise ValueError("inventories entries must be mappings")
+            for field in ("name", "source"):
+                if not isinstance(item.get(field), str) or not item[field].strip():
+                    raise ValueError(
+                        "inventories." + field + " must be a nonempty string"
+                    )
+            if item["name"] in names:
+                raise ValueError("Duplicate inventory name: " + item["name"])
+            names.add(item["name"])
+            if item.get("kind") not in ("glob", "json_keys", "yaml_keys"):
+                raise ValueError(
+                    "inventories.kind must be glob, json_keys or yaml_keys"
+                )
+            for field in ("nouns", "exclude"):
+                value = item.get(field, [])
+                if (
+                    not isinstance(value, list)
+                    or any(not isinstance(x, str) or not x.strip() for x in value)
+                    or (field == "nouns" and not value)
+                ):
+                    raise ValueError(
+                        "inventories." + field + " must be a list of nonempty strings"
+                    )
+            for field in ("entity", "key"):
+                if field in item and (
+                    not isinstance(item[field], str) or not item[field].strip()
+                ):
+                    raise ValueError(
+                        "inventories." + field + " must be a nonempty string"
+                    )
+            if "require_members" in item and not isinstance(
+                item["require_members"], bool
+            ):
+                raise ValueError("inventories.require_members must be boolean")
+            for pattern in [item["source"], *item.get("exclude", [])]:
+                if pattern.startswith("/") or ".." in pattern.split("/"):
+                    raise ValueError("inventories paths must be repository relative")
     return result
 
 
@@ -239,6 +287,7 @@ def resolve(root, visibility=None, repo_config=None):
         if root
         else {}
     )
+    validate_config(repo)
     posture, source = (
         visibility or repo.get("visibility"),
         "cli" if visibility else "repo",
@@ -297,6 +346,7 @@ def resolve(root, visibility=None, repo_config=None):
         "public_emails": user.get("public_emails", []) + repo.get("public_emails", []),
         "waivers": repo.get("waivers", []),
         "doc_facts": repo.get("doc_facts", []),
+        "inventories": repo.get("inventories", []),
         "allow_paths": repo.get("allow_paths", []),
         "discovered": {"username": username, "hostname": hostname, "git_email": email},
     }
