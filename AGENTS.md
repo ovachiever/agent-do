@@ -48,7 +48,7 @@ Applies to `agent-do/`.
 - Keep unrelated non-engineering language out of this file.
 - Use the nearest scoped `AGENTS.md` before changing a deeper package, app, or subsystem.
 - Prefer small, local changes and validate through the manifest that owns the touched code.
-- Quality tools: `design` checks UI, `deai` checks prose, and `hygiene` checks repository files and documentation links. Hygiene records session-owned tool changes and checks them at Stop; bootstrap and SessionStart install its Git guards.
+- Quality tools: `design` checks UI, `deai` checks prose, and `hygiene` checks repository files, deep documentation/CLI parity and branch-horizon coupled-doc review. Hygiene records session-owned tool changes and triggers doc checks for structural additions at Stop across all seven runtimes; bootstrap and SessionStart install its Git guards.
 - Every registry tool declares a `contracts:` block mapping each command verb to the five beats (Connect → Snapshot → Interact → Verify → Save), with `attributes:` flags (`destructive`, `long_running`, `polymorphic`, `composite`, `sensitive`, `passthrough`, `own_state`) for verbs a single beat cannot express. Draft with `agent-do harness contracts propose --tool <name>`; validate with `agent-do harness contracts validate`. The gate runs in `./test.sh` and CI, enforces full coverage (no tool may merge without a block), and requires zero warnings. Companion subcommands: `contracts surface` (machine-readable safety buckets for parallel scheduling), `contracts drift` (registry promises vs each tool's `--help`), and `contracts audit` (bounded behavioral probe of the read surface).
 
 ## Work Tracking

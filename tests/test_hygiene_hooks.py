@@ -32,6 +32,8 @@ def load(name, path):
 gate = load("hygiene_gate", "hooks/claude/agent-do-hygiene-stop-gate.py")
 agy = load("hygiene_agy", "hooks/antigravity/agent_do_antigravity_lifecycle.py")
 opencode = load("hygiene_opencode", "hooks/opencode/agent-do-opencode-hook.py")
+amp = load("hygiene_amp", "hooks/amp/agent-do-amp-hook.py")
+droid = load("hygiene_droid", "hooks/droid/droid_compat.py")
 codex_start = load("hygiene_codex_start", "hooks/codex/agent-do-session-start.py")
 
 
@@ -73,6 +75,55 @@ class HygieneHooks(unittest.TestCase):
         ledger.record(body)
         (self.repo / name).write_text("value = 2\n")
         ledger.record({**body, "hook_event_name": "PostToolUse"})
+
+    def test_public_module_addition_and_cli_edit_trigger_documentation_gate(self):
+        directory = self.repo / "tools/agent-widget"
+        (directory / "surfaces").mkdir(parents=True)
+        (directory / "README.md").write_text("# Widget\n2 surfaces.\n")
+        for name in ("alpha", "beta"):
+            (directory / f"surfaces/{name}.py").write_text("value = 1\n")
+        cli = directory / "widget.py"
+        cli.write_text(
+            'import argparse\nparser = argparse.ArgumentParser(description="2 surfaces")\n'
+        )
+        self.git("add", "tools")
+        self.git("commit", "-qm", "public surface fixture")
+        for case in ("created_untracked", "cli_edit"):
+            with self.subTest(case=case):
+                self.start(case)
+                name = (
+                    "tools/agent-widget/surfaces/gamma.py"
+                    if case == "created_untracked"
+                    else "tools/agent-widget/widget.py"
+                )
+                body = self.payload(
+                    case,
+                    "PreToolUse",
+                    tool_name="Write",
+                    tool_input={"file_path": name},
+                )
+                ledger.record(body)
+                (self.repo / name).write_text(
+                    "value = 3\n"
+                    if case == "created_untracked"
+                    else 'import argparse\nparser = argparse.ArgumentParser(description="9 surfaces")\n'
+                )
+                ledger.record({**body, "hook_event_name": "PostToolUse"})
+                _, manifest = ledger.manifest(ledger.session_key(body))
+                if case == "created_untracked":
+                    self.assertIn(name, manifest["created_untracked"])
+                with patch.object(
+                    gate.subprocess, "Popen", wraps=subprocess.Popen
+                ) as popen:
+                    answer = gate.run(self.payload(case))
+                self.assertIn("--check-docs", popen.call_args.args[0])
+                self.assertEqual(answer["decision"], "block")
+                rule = (
+                    "stale-doc-inventory"
+                    if case == "created_untracked"
+                    else "cli-help-doc-drift"
+                )
+                self.assertIn(rule, answer["reason"])
 
     def test_turn_created_scratch_blocks_then_move_to_ignored_directory_clears(self):
         self.start()
@@ -389,18 +440,28 @@ class HygieneHooks(unittest.TestCase):
         self.assertIn("renamed.py", manifest["touched"])
         self.assertIn("source.py", manifest["deleted_or_moved"])
 
-    def test_five_runtime_stop_payloads_reach_real_gate(self):
+    def test_seven_runtime_stop_payloads_reach_real_gate(self):
         def only_hygiene(root, name, seconds, payload, cwd, env):
             if name == "agent-do-hygiene-stop-gate.py":
                 return gate.run(payload)
             return {}
 
-        for runtime in ("claude", "codex", "cursor", "agy", "opencode"):
+        for runtime in (
+            "claude",
+            "codex",
+            "cursor",
+            "agy",
+            "opencode",
+            "droid",
+            "T-amp",
+        ):
             with self.subTest(runtime=runtime):
                 self.start(runtime)
                 self.write(session=runtime)
                 if runtime in {"claude", "codex", "cursor"}:
-                    payload = self.payload(runtime, "stop" if runtime == "cursor" else "Stop")
+                    payload = self.payload(
+                        runtime, "stop" if runtime == "cursor" else "Stop"
+                    )
                     if runtime == "cursor":
                         payload["conversation_id"] = payload.pop("session_id")
                         payload["workspace_roots"] = [payload.pop("cwd")]
@@ -410,15 +471,80 @@ class HygieneHooks(unittest.TestCase):
                         self.assertIn("followup_message", answer)
                 elif runtime == "agy":
                     with patch.object(agy, "run_script", side_effect=only_hygiene):
-                        answer = agy.run(ROOT, "Stop", {"terminationReason": "NO_TOOL_CALL"}, runtime,
-                                         self.repo, dict(os.environ), None, {})
+                        answer = agy.run(
+                            ROOT,
+                            "Stop",
+                            {"terminationReason": "NO_TOOL_CALL"},
+                            runtime,
+                            self.repo,
+                            dict(os.environ),
+                            None,
+                            {},
+                        )
                         self.assertEqual(answer["decision"], "continue")
-                        release = agy.run(ROOT, "Stop", {"terminationReason": "NO_TOOL_CALL", "continuationActive": True},
-                                          runtime, self.repo, dict(os.environ), None, {})
+                        release = agy.run(
+                            ROOT,
+                            "Stop",
+                            {
+                                "terminationReason": "NO_TOOL_CALL",
+                                "continuationActive": True,
+                            },
+                            runtime,
+                            self.repo,
+                            dict(os.environ),
+                            None,
+                            {},
+                        )
                         self.assertNotEqual((release or {}).get("decision"), "continue")
+                elif runtime == "droid":
+                    with (
+                        patch.object(
+                            hook_runner, "run_script", side_effect=only_hygiene
+                        ),
+                        patch.object(
+                            droid,
+                            "identity_updates",
+                            return_value={"AGENT_DO_COORD_SESSION": runtime},
+                        ),
+                    ):
+                        answer = droid.run("Stop", self.payload(runtime), ROOT)
+                        self.assertEqual(answer["decision"], "block")
+                elif runtime == "T-amp":
+                    with (
+                        patch.object(
+                            hook_runner, "run_script", side_effect=only_hygiene
+                        ),
+                        patch.object(amp, "pulse"),
+                        patch.object(amp, "child_env", return_value=dict(os.environ)),
+                    ):
+                        answer = amp.handle(
+                            "Stop",
+                            {
+                                "sessionID": runtime,
+                                "cwd": str(self.repo),
+                                "outcome": "succeeded",
+                            },
+                        )
+                        self.assertIn("continue", answer)
+                        self.assertTrue(answer["hygieneContinuation"])
                 else:
-                    with patch.object(hook_runner, "run_script", side_effect=only_hygiene), patch.object(opencode, "pulse"), patch.object(opencode, "child_env", return_value=dict(os.environ)):
-                        answer = opencode.handle("Stop", {"sessionID": runtime, "cwd": str(self.repo), "outcome": "succeeded"})
+                    with (
+                        patch.object(
+                            hook_runner, "run_script", side_effect=only_hygiene
+                        ),
+                        patch.object(opencode, "pulse"),
+                        patch.object(
+                            opencode, "child_env", return_value=dict(os.environ)
+                        ),
+                    ):
+                        answer = opencode.handle(
+                            "Stop",
+                            {
+                                "sessionID": runtime,
+                                "cwd": str(self.repo),
+                                "outcome": "succeeded",
+                            },
+                        )
                         self.assertIn("continue", answer)
                 (self.repo / "debug_tmp.py").unlink()
 

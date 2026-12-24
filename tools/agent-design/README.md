@@ -69,11 +69,11 @@ Native audit combines unanchored Neon vision, ten native geometry rules and PNG 
 
 Swift PostToolUse and Stop checks share the existing UI classifier: a repository must contain `DESIGN.md`, and existing Swift files must import SwiftUI or UIKit. Generated native tokens and package manifests are excluded. Test files and fixtures also stay outside the UI gate. The touch ledger remains the shared record of edits.
 
-## Automatic 5-Runtime Hook Loop
+## Automatic 7-Runtime Hook Loop
 
-Frontend enforcement runs automatically across **Claude Code, Codex, Cursor, Antigravity CLI, and OpenCode 2.x** with zero user flags:
+Frontend enforcement runs automatically across **Claude Code, Codex, Cursor, Antigravity CLI, OpenCode 2.x, Factory Droid, and Sourcegraph Amp** with zero user flags:
 
-1. **`SessionStart`** (`hooks/claude/agent-do-session-start.sh`, `hooks/codex/agent-do-session-start.py`, `hooks/cursor/`, `hooks/antigravity/`, `hooks/opencode/`): Detects frontend frameworks and `DESIGN.md` status (`locked`, `exploring`, or `missing`) and injects the compact design contract.
+1. **`SessionStart`** (`hooks/claude/`, `hooks/codex/`, `hooks/cursor/`, `hooks/antigravity/`, `hooks/opencode/`, `hooks/droid/`, `hooks/amp/`): Detects frontend frameworks and `DESIGN.md` status (`locked`, `exploring`, or `missing`) and injects the compact design contract.
 2. **`UserPromptSubmit` / `PreInvocation`** (`hooks/claude/agent-do-prompt-router.py`): Classifies blank-canvas vs. locked UI prompts and injects Gear 1 or Gear 2 instructions.
 3. **`PostToolUse` / `afterFileEdit`** (`hooks/claude/agent-do-design-check.py` + `agent-do-touch-ledger.py`): Records touched UI paths in `lib/touch_ledger.py` under `fcntl.flock` and runs `agent-do design audit --fast <file>` in under 100ms after every UI file write.
 4. **`Stop`** (`hooks/claude/agent-do-design-stop-gate.py`): Reads `touch_ledger.peek(session_key)`. When UI files were modified without a fresh clean audit receipt (`~/.agent-do/design/receipts/<session_key>.json` newer than `latest_ui_touch_mtime`), issues a single-bounce continuation (`stop_hook_active` / `loop_count` guarded) instructing the agent to run `agent-do design audit <live_url> --json` and fix any findings before stopping.

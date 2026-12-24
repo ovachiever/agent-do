@@ -65,7 +65,6 @@ PARTITION = re.compile(
     re.I,
 )
 HAS_NUMBER = re.compile(r"\b(?:\d+|" + "|".join(NUMBERS) + r")\b")
-IDENTIFIER = re.compile(r"[\w@][\w./@-]*")
 
 MODIFIERS = frozenset(
     "live bundled registered supported built-in canonical native interactive total cli top-level available public".split()
@@ -336,6 +335,7 @@ def _unquote(text):
     return text
 
 
+@lru_cache(maxsize=16)
 def _catalog(path, text):
     """Read just the catalog's scalar summary/list/map fields, including YAML folds.
 
@@ -515,11 +515,21 @@ def _rust(path, text, entity):
     return out
 
 
+def cli_manifest_source(path):
+    """Files whose text participates in static CLI or manifest extraction."""
+    p = PurePosixPath(path)
+    return eligible(path) and (
+        p.name in ("package.json", "Cargo.toml", "pyproject.toml", "registry.yaml")
+        or p.suffix in SOURCE_EXT | {".sh", ".bash", ".cjs"}
+        or (path.startswith(("bin/", "tools/")) and not p.suffix)
+    )
+
+
 def extract_cli_and_manifest_surfaces(paths, read_text):
     """Statically extract summaries and provable command sets from a tree."""
     out = []
     for path in sorted(paths):
-        if not eligible(path):
+        if not cli_manifest_source(path):
             continue
         p = PurePosixPath(path)
         entity, _ = entity_for(path)
@@ -530,18 +540,11 @@ def extract_cli_and_manifest_surfaces(paths, read_text):
             and p.parts[0] not in ("src",)
         ):
             entity = path.rsplit(".", 1)[0]
-        if (
-            p.name
-            not in ("package.json", "Cargo.toml", "pyproject.toml", "registry.yaml")
-            and p.suffix not in SOURCE_EXT | {".sh", ".bash"}
-            and not (path.startswith(("bin/", "tools/")) and not p.suffix)
-        ):
-            continue
         text = read_text(path) or ""
         if not text:
             continue
         if path == "registry.yaml":
-            out.extend(_catalog(path, text))
+            out.extend(copy.deepcopy(_catalog(path, text)))
         elif p.name == "package.json":
             try:
                 data = json.loads(text)
@@ -725,6 +728,31 @@ def _prose(text, inline=True):
     return text.replace("**", "").replace("__", "")
 
 
+def inventory_count_context(before, after, *, singular=False):
+    """Reject bounds, subsets and attributive nouns rather than invent totals."""
+    if re.search(
+        r"\b(?:at least|at most|up to|first|top|last|next|more than|less than|over|under|about|roughly|approximately|as)\s*$",
+        before,
+        re.I,
+    ) or re.search(r"(?:\d\s*(?:-|\.\.|to|of)\s*|\b(?:and|or)\s+)$", before, re.I):
+        return False
+    if re.match(
+        r"\s+(?:of|per|each|that|which|were|was|asked|use|uses|measure|measures)\b",
+        after,
+        re.I,
+    ):
+        return False
+    # A singular inventory noun must be the head of the quantified phrase.
+    # In "one runtime selector", selector is the head, not runtime.
+    return not singular or bool(
+        re.match(
+            r"\s*(?:$|[.,;:!?|)]|(?:and|but|with|for|in|across)\b)",
+            after,
+            re.I,
+        )
+    )
+
+
 def count_claims(text, entity=""):
     """Yield semantic metrics, excluding examples, bounds, ranges and subsets."""
     if not HAS_NUMBER.search(text.lower()):
@@ -757,19 +785,9 @@ def count_claims(text, entity=""):
         if any(start <= m.start() < end for start, end in covered):
             continue
         before, after = clean[: m.start()], clean[m.end() :]
-        if re.search(
-            r"(?:at least|at most|up to|first|top|last|next|more than|less than|over|under|about|roughly|approximately)\s*$",
-            before,
-            re.I,
-        ):
-            continue
-        if re.search(r"(?:\d\s*(?:-|\.\.|to|of)\s*|\b(?:and|or)\s+)$", before, re.I):
-            continue
-        if re.match(
-            r"\s+(?:of|per|each|that|which|were|was|asked|use|uses|measure|measures)\b",
-            after,
-            re.I,
-        ):
+        noun = m["noun"].lower()
+        singular = noun not in SINGULAR and "-" not in m[0]
+        if not inventory_count_context(before, after, singular=singular):
             continue
         qualifier = m["qualifier"].lower().split()
         if any(
@@ -788,6 +806,9 @@ def count_claims(text, entity=""):
                 "a",
                 "an",
                 "from",
+                "more",
+                "other",
+                "additional",
             )
             for x in qualifier
         ):
@@ -802,7 +823,7 @@ def count_claims(text, entity=""):
             )
             if partition:
                 qualifier = partition[1].lower().split()
-        if noun not in SINGULAR and "-" not in m[0]:
+        if noun not in SINGULAR and "-" not in m[0] and _number(m["number"]) != 1:
             continue
         claims.append(
             (
@@ -873,21 +894,16 @@ REFERENCE = re.compile(
 )
 
 
-def _named(text, aliases, heading=False):
-    if (
-        not heading
-        and "`" not in text
-        and "agent-" not in text
-        and "/" not in text
-        and "**" not in text
-    ):
+def _named(text, aliases):
+    """Only explicit identifiers own a summary, never words inside prose."""
+    if not any(token in text for token in ("`", "agent-", "/", "**")):
         return set()
     result = set()
-    candidates = [text] if heading else [m[0] for m in REFERENCE.finditer(text)]
-    for candidate in candidates:
-        for m in IDENTIFIER.finditer(candidate):
-            alias = m[0].rstrip("/.").lower()
-            result.update(aliases.get(alias, ()))
+    for match in REFERENCE.finditer(text):
+        candidate = match[0].strip("`*").rstrip("/.").lower()
+        command = re.match(r"^agent-do\s+([\w-]+)(?:\s|$)", candidate)
+        alias = command[1] if command else candidate
+        result.update(aliases.get(alias, ()))
     return result
 
 
@@ -910,7 +926,7 @@ def doc_units(path, text, entities, index=None, include_qualitative=True):
             heading_scopes = [
                 (depth, e) for depth, e in heading_scopes if depth < level
             ]
-            named = _named(heading[2], index, heading=True)
+            named = _named(heading[2], index)
             heading_scopes.append(
                 (level, next(iter(named)) if len(named) == 1 else None)
             )
@@ -923,7 +939,7 @@ def doc_units(path, text, entities, index=None, include_qualitative=True):
             continue
         # A sentence containing two named entities is intentionally ambiguous.
         for unit in re.split(r"(?<=[.!?;])\s+(?=[A-Z`])", line):
-            named = _named(unit, index, heading=bool(heading))
+            named = _named(unit, index)
             if len(named) > 1:
                 continue
             inherited = (
@@ -1330,17 +1346,32 @@ def build_inventory(paths, read_text, profile=None, *, include_qualitative=False
                     r"\b("
                     + NUMBER
                     + r")\s+(?:(?:"
-                    + "|".join(MODIFIERS)
+                    + "|".join(
+                        re.escape(alias)
+                        for alias in sorted(
+                            MODIFIERS | entities[unit["entity_id"]]["aliases"],
+                            key=len,
+                            reverse=True,
+                        )
+                    )
                     + r")\s+)*"
-                    + re.escape(noun)
-                    + r"\b",
+                    + "("
+                    + "|".join(
+                        re.escape(form)
+                        for form in sorted(
+                            {noun, SINGULAR.get(noun, noun)}, key=len, reverse=True
+                        )
+                    )
+                    + r")\b",
                     re.I,
                 )
                 for match in pattern.finditer(clean):
-                    if _number(match[1]) != inv["count"] and not re.search(
-                        r"(?:at least|up to|first|top)\s*$",
+                    if match[2] != noun and _number(match[1]) != 1:
+                        continue
+                    if _number(match[1]) != inv["count"] and inventory_count_context(
                         clean[: match.start()],
-                        re.I,
+                        clean[match.end() :],
+                        singular=match[2] != noun,
                     ):
                         findings.append(
                             _hit(
@@ -1456,18 +1487,30 @@ def scan_cli_parity(inventory):
     return list(inventory.get("cli_findings", []))
 
 
-def scan_doc_parity(path, inventory):
+def scan_doc_parity(path, inventory, *, include_cli=True):
     return list(inventory.get("parity_by_path", {}).get(path, [])) + list(
-        inventory.get("cli_by_doc", {}).get(path, [])
+        inventory.get("cli_by_doc", {}).get(path, []) if include_cli else []
     )
 
 
-def scan_branch_coupling(paths, read_text, changed_paths, base_paths, base_read_text):
+def scan_branch_coupling(
+    paths,
+    read_text,
+    changed_paths,
+    base_paths,
+    base_read_text,
+    *,
+    profile=None,
+    base_profile=None,
+    raw=False,
+):
     """Evaluate public surface deltas, not ordinary implementation edits."""
     from rules import apply_waivers
 
-    current = build_inventory(paths, read_text, include_qualitative=True)
-    base = build_inventory(base_paths, base_read_text, include_qualitative=True)
+    current = build_inventory(paths, read_text, profile, include_qualitative=True)
+    base = build_inventory(
+        base_paths, base_read_text, base_profile, include_qualitative=True
+    )
     changed_paths = set(changed_paths)
     expanded = set()
     for path in set(paths) ^ set(base_paths):
@@ -1486,21 +1529,41 @@ def scan_branch_coupling(paths, read_text, changed_paths, base_paths, base_read_
 
     def signatures(graph):
         result = defaultdict(set)
-        for s in graph["surfaces"]:
-            if s["surface_kind"] in ("cli_commands", "manifest_commands"):
-                result[s["entity_id"]].add(("commands", tuple(s["subcommands"])))
-        for c in graph["claims"]:
-            if _rank(c, graph["entities"]) < 3:
-                result[c["entity_id"]].add((c["qualifier"], c["noun"], c["value"]))
+        for surface in graph["surfaces"]:
+            if surface["surface_kind"] == "manifest":
+                result[surface["entity_id"]].add(
+                    (
+                        "manifest",
+                        " ".join(surface["summary_text"].split()),
+                        json.dumps(
+                            {
+                                key: surface[key]
+                                for key in ("name", "bins", "workspaces")
+                                if key in surface
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                )
+            if surface["surface_kind"] in ("cli_commands", "manifest_commands"):
+                result[surface["entity_id"]].add(
+                    ("commands", tuple(surface["subcommands"]))
+                )
+        for claim in graph["claims"]:
+            if claim["surface_kind"] != "doc":
+                result[claim["entity_id"]].add(
+                    (claim["qualifier"], claim["noun"], claim["value"])
+                )
         return result
 
     before, after = signatures(base), signatures(current)
     for entity in set(before) | set(after):
         if before[entity] != after[entity]:
-            # Only outgoing changes may trigger coupling.
+            # Documentation repairs cannot manufacture a public source delta.
+            # Both snapshots participate so removed CLI/manifest surfaces count.
             if any(
-                s["entity_id"] == entity and s["path"] in changed_paths
-                for s in current["surfaces"] + current["units"]
+                surface["entity_id"] == entity and surface["path"] in changed_paths
+                for surface in current["surfaces"] + base["surfaces"]
             ):
                 expanded.add(entity)
     findings, seen = [], set()
@@ -1549,6 +1612,11 @@ def scan_branch_coupling(paths, read_text, changed_paths, base_paths, base_read_
             )
     result = []
     for hit in findings:
-        remaining, _ = apply_waivers([hit], current["texts"].get(hit["path"], ""), {})
+        if raw:
+            result.append(hit)
+            continue
+        remaining, _ = apply_waivers(
+            [hit], current["texts"].get(hit["path"], ""), profile or {}
+        )
         result.extend(remaining)
     return sorted(result, key=lambda h: (h["path"], h["line"], h["message"]))

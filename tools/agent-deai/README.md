@@ -240,7 +240,7 @@ whole-hour form; odd-minute and attributive forms still flag. Reasoned
 ## Adding a measured tell
 
 **2026-12-16 construction calibration.** Seven rules use the pinned 96,697-word
-paste-cleaned corpus: `triad` now counts a comma list of three or more items as
+paste-cleaned corpus: `triad` counts a comma list of three or more items as
 one full-span hit (16 human hits). Four Tier-2 rules measure filler conjunctions:
 `as-well-as` (10), `alongside` (8), `along-with` (1), and `together-with` (0).
 Tier 3 adds `and-and-chain` (20), a three-word conjunction chain excluding common

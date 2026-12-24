@@ -67,7 +67,7 @@ verify beats are read-only; connect, interact, and save verbs write.
 | [hardware](#hardware) | Unified hardware device control across serial, bluetooth, USB, printers, and MIDI | mixed | 6 |
 | [harness](#harness) | Observable agent-do harness inventory, evidence, and change-manifest front door | mixed | 8 |
 | [homekit](#homekit) | HomeKit/smart home control | mixed | 3 |
-| [hygiene](#hygiene) | Deterministic repository hygiene checks and enforcing Git guards | mixed | 4 |
+| [hygiene](#hygiene) | Offline repository hygiene and enforcing Git guards | mixed | 4 |
 | [ide](#ide) | Control VS Code/Cursor editor | read | 5 |
 | [image](#image) | Image processing | mixed | 3 |
 | [ios](#ios) | Control iOS Simulator | mixed | 10 |
@@ -2436,16 +2436,16 @@ agent-do homekit set 'Living Room' on
 
 ### hygiene
 
-Deterministic repository hygiene checks and enforcing Git guards
+Offline repository hygiene and enforcing Git guards
 
 Concurrency: `mixed`
 
 **Capabilities**
 
-- detect source leaks, scratch-file sprawl, unsafe code patterns, broken documentation links, and public history identity findings
-- check session-owned turn manifests without attributing unrelated dirty files to the caller
-- report all findings and explicit reasoned waivers without truncation
-- install idempotent pre-commit and pre-push guards that preserve existing hooks
+- detect leaks, scratch sprawl, unsafe code, broken links and public-history identity findings
+- check deep docs, Unreleased and offline CLI help against structural and declarative inventories
+- detect cross-doc contradictions and enforce branch-horizon coupled-doc review in chain-safe Git guards
+- scan session-owned deltas and report all findings and reasoned waivers
 
 **Commands**
 
@@ -2457,9 +2457,9 @@ Concurrency: `mixed`
 **Examples**
 
 ```bash
-# check changed repository files and documentation links
+# check changed files and documentation parity
 agent-do hygiene lint --check-docs --json
-# audit all tracked and non-ignored untracked files for public release
+# audit repository files for public release
 agent-do hygiene audit --public --json
 # install repository Git guards
 agent-do hygiene guard install

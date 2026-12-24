@@ -88,6 +88,7 @@ class TestCIPlan(unittest.TestCase):
         self.assertEqual(hygiene_plan.tier, "targeted")
         self.assertIn("tests/test_hygiene.py", hygiene_plan.suites)
         self.assertIn("tests/test_hygiene_hooks.py", hygiene_plan.suites)
+        self.assertIn("tests/test_hygiene_doc_parity.py", hygiene_plan.suites)
         self.assertFalse(hygiene_plan.needs_browser)
 
         zpc_hook_plan = plan_ci(
@@ -100,6 +101,21 @@ class TestCIPlan(unittest.TestCase):
         self.assertNotIn("tools/agent-design/test/test_audit.py", zpc_hook_plan.suites)
         self.assertNotIn("tests/test_coord_v2.py", zpc_hook_plan.suites)
         self.assertFalse(zpc_hook_plan.needs_browser)
+
+    def test_hygiene_gate_and_inventory_authorities_select_parity_suite(self) -> None:
+        for path in (
+            "hooks/claude/agent-do-hygiene-stop-gate.py",
+            ".hygiene.yaml",
+            "lib/runtimes.json",
+            "lib/launch-identity.json",
+            "registry.yaml",
+            "models.yaml",
+        ):
+            with self.subTest(path=path):
+                plan = plan_ci(REPO_ROOT, changed_files=[path])
+                self.assertIn("tests/test_hygiene.py", plan.suites)
+                self.assertIn("tests/test_hygiene_hooks.py", plan.suites)
+                self.assertIn("tests/test_hygiene_doc_parity.py", plan.suites)
 
     def test_browser_and_design_tools_enable_playwright(self) -> None:
         design_plan = plan_ci(

@@ -392,6 +392,13 @@ def plan_ci(
     lib_to_tools: dict[str, set[str]] | None = None
 
     for path in norm_files:
+        # These authorities feed the shared documentation graph. The Stop gate
+        # also needs the complete hygiene suites, not just its adapter tests.
+        if path in {
+            ".hygiene.yaml", "registry.yaml", "models.yaml", "lib/runtimes.json",
+            "lib/launch-identity.json", "hooks/claude/agent-do-hygiene-stop-gate.py",
+        }:
+            selected |= _match_tool_suites("hygiene", suites, corpora)
         if is_docs_only_path(path):
             continue
 

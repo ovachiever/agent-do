@@ -304,21 +304,21 @@ tools:
       interact:
       - guard install
   hygiene:
-    description: Deterministic repository hygiene checks and enforcing Git guards
+    description: Offline repository hygiene and enforcing Git guards
     capabilities:
-    - detect source leaks, scratch-file sprawl, unsafe code patterns, broken documentation links, and public history identity findings
-    - check session-owned turn manifests without attributing unrelated dirty files to the caller
-    - report all findings and explicit reasoned waivers without truncation
-    - install idempotent pre-commit and pre-push guards that preserve existing hooks
+    - detect leaks, scratch sprawl, unsafe code, broken links and public-history identity findings
+    - check deep docs, Unreleased and offline CLI help against structural and declarative inventories
+    - detect cross-doc contradictions and enforce branch-horizon coupled-doc review in chain-safe Git guards
+    - scan session-owned deltas and report all findings and reasoned waivers
     commands:
       init: 'init [--public|--private] [--org-token TOKEN] [--rig-token TOKEN] [--public-email EMAIL] [--write-repo] [--json]'
       lint: 'lint [paths...] [--staged|--unpushed|--turn-manifest PATH] [--check-docs] [--rev-range RANGE] [--public|--private] [--json]'
       audit: 'audit [--history] [--rev-range RANGE] [--max-commits N] [--check-docs] [--public|--private] [--json]'
       guard: 'guard check|install|status|remove [--hook pre-commit|pre-push|all] [--stdin-file PATH] [--json]'
     examples:
-    - intent: check changed repository files and documentation links
+    - intent: check changed files and documentation parity
       command: agent-hygiene lint --check-docs --json
-    - intent: audit all tracked and non-ignored untracked files for public release
+    - intent: audit repository files for public release
       command: agent-hygiene audit --public --json
     - intent: install repository Git guards
       command: agent-hygiene guard install

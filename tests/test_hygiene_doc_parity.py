@@ -48,6 +48,62 @@ def glass_fixture():
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_cached_catalog_is_content_bound_and_returned_surfaces_are_owned(self):
+        source = "tools:\n  widget:\n    description: 3 surfaces\n"
+        first = parity.extract_cli_and_manifest_surfaces(
+            ["registry.yaml"], lambda _: source
+        )
+        first[0]["summary_text"] = "changed by caller"
+        again = parity.extract_cli_and_manifest_surfaces(
+            ["registry.yaml"], lambda _: source
+        )
+        changed = parity.extract_cli_and_manifest_surfaces(
+            ["registry.yaml"], lambda _: source.replace("3", "4")
+        )
+        self.assertEqual(again[0]["summary_text"], "3 surfaces")
+        self.assertEqual(changed[0]["summary_text"], "4 surfaces")
+        self.assertEqual(rules._mask_markdown("one `runtime`"), "one `runtime`")
+        self.assertEqual(rules._mask_markdown("one `runtime`", True), "one xxxxxxxxx")
+
+    def test_singular_inventory_heads_and_entity_qualified_counts(self):
+        for entity, noun in (
+            ("widget", "surface"),
+            ("mailer", "route"),
+            ("viewer", "plugin"),
+        ):
+            for number in ("1", "one"):
+                with self.subTest(entity=entity, noun=noun, number=number):
+                    claim = parity.count_claims(f"{number} {entity} {noun}", entity)
+                    self.assertEqual(
+                        [(q, n, v) for q, n, v, _ in claim], [("", noun, 1)]
+                    )
+                    files = {
+                        f"tools/agent-{entity}/README.md": f"# {entity}\n{number} {entity} {noun}.\n",
+                        **{
+                            f"tools/agent-{entity}/{noun}s/{name}.py": ""
+                            for name in ("a", "b")
+                        },
+                    }
+                    self.assertIn(
+                        "stale-doc-inventory", {h["rule"] for h in findings(files)}
+                    )
+                    files[f"tools/agent-{entity}/README.md"] = (
+                        f"# {entity}\n2 {entity} {noun}s.\n"
+                    )
+                    self.assertEqual(findings(files), [])
+        for prose in (
+            "one of three surfaces",
+            "1 or 3 surfaces",
+            "one more surface",
+            "one runtime selector",
+            "one plugin factory",
+            "one route handler",
+            "count this item as one core surface",
+            "at most one route",
+        ):
+            with self.subTest(prose=prose):
+                self.assertEqual(parity.count_claims(prose), [])
+
     def test_deep_docs_and_segment_exclusions(self):
         for path in (
             "packages/web/README.md",
@@ -389,6 +445,91 @@ class CouplingTests(unittest.TestCase):
             current, current.__getitem__, changed, base, base.__getitem__
         )
 
+    def test_documentation_only_repair_does_not_fan_out_review(self):
+        base = self.base()
+        base["tools/view/README.md"] = "# View\n1 surface.\n"
+        current = dict(base, **{"tools/view/README.md": "# View\n2 surfaces.\n"})
+        self.assertTrue(findings(base))
+        self.assertEqual(findings(current), [])
+        self.assertEqual(self.scan(base, current, {"tools/view/README.md"}), [])
+        current["README.md"] = "`view` has 2 surfaces.\n"
+        self.assertEqual(
+            self.scan(base, current, {"tools/view/README.md", "README.md"}), []
+        )
+
+    def test_manifest_capability_changes_require_review_but_version_edits_do_not(self):
+        base = self.base()
+        base["registry.yaml"] = (
+            "tools:\n  view:\n    description: Document previews\n    capabilities:\n    - render documents\n    commands:\n      open: open\n"
+        )
+        current = dict(
+            base,
+            **{
+                "registry.yaml": base["registry.yaml"].replace(
+                    "render documents", "render charts"
+                )
+            },
+        )
+        self.assertIn(
+            "ARCHITECTURE.md",
+            {h["path"] for h in self.scan(base, current, {"registry.yaml"})},
+        )
+        base["tools/view/package.json"] = (
+            '{"name":"view","version":"1.0.0","description":"Document previews"}'
+        )
+        current = dict(
+            base,
+            **{
+                "tools/view/package.json": base["tools/view/package.json"].replace(
+                    "1.0.0", "1.0.1"
+                )
+            },
+        )
+        self.assertEqual(self.scan(base, current, {"tools/view/package.json"}), [])
+
+    def test_generic_words_do_not_claim_tool_entities(self):
+        for entity in ("git", "context", "spec", "live", "learn", "design"):
+            with self.subTest(entity=entity):
+                files = {
+                    f"tools/agent-{entity}/README.md": f"# {entity}\n3 commands.\n",
+                    "ARCHITECTURE.md": f"## Limits by {entity}\nThis {entity} has 8 commands.\nUse `{entity} helper` to proceed.\n",
+                }
+                inventory = graph(files)
+                self.assertEqual(findings(files), [])
+                units = parity.doc_units(
+                    "ARCHITECTURE.md", files["ARCHITECTURE.md"], inventory["entities"]
+                )
+                self.assertTrue(all(unit["entity_id"] == "@repo" for unit in units))
+                for identifier in (
+                    f"`{entity}`",
+                    f"`agent-{entity}`",
+                    f"`agent-do {entity}`",
+                    f"tools/agent-{entity}",
+                ):
+                    files["ARCHITECTURE.md"] = f"## {identifier}\n8 commands.\n"
+                    self.assertTrue(
+                        any(
+                            h["rule"] == "cross-doc-contradiction"
+                            for h in findings(files)
+                        )
+                    )
+
+    def test_cli_count_change_and_removal_trigger_coupled_review(self):
+        base = self.base()
+        path = "tools/view/cli.py"
+        base[path] = (
+            'import argparse\np = argparse.ArgumentParser(description="2 surfaces")\n'
+        )
+        for current in (
+            dict(base, **{path: base[path].replace("2", "3")}),
+            {p: t for p, t in base.items() if p != path},
+        ):
+            with self.subTest(current=current):
+                self.assertIn(
+                    "ARCHITECTURE.md",
+                    {h["path"] for h in self.scan(base, current, {path})},
+                )
+
     def test_internal_fix_requires_no_document_churn(self):
         base = self.base()
         current = dict(base, **{"tools/view/surfaces/a.py": "value = 2\n"})
@@ -605,6 +746,8 @@ class LiveRepositoryTests(unittest.TestCase):
         )
         parity._python.cache_clear()
         parity._rust.cache_clear()
+        parity._catalog.cache_clear()
+        rules._mask_markdown.cache_clear()
         elapsed_runs = []
         for _ in range(2):
             start = time.perf_counter()
@@ -628,12 +771,7 @@ class LiveRepositoryTests(unittest.TestCase):
         print(
             f"Live parity: cold={elapsed_runs[0]:.3f}s second_snapshot={elapsed_runs[1]:.3f}s docs={sum(rules.canonical_doc(p) for p in paths)}"
         )
-        # Exact pre-existing debt approved by the lead; repairs may remove it.
-        allowed = {
-            ("tools/agent-deai/README.md", "changelog-voice-in-evergreen-doc"),
-            ("tools/agent-design/README.md", "stale-doc-inventory"),
-        }
-        self.assertEqual([h for h in hits if (h["path"], h["rule"]) not in allowed], [])
+        self.assertEqual(hits, [])
 
 
 if __name__ == "__main__":

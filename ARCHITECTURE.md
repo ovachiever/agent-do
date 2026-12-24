@@ -628,6 +628,16 @@ Canonical hooks live in the repo (`hooks/claude/`, `hooks/codex/`, `hooks/cursor
 
 Session, prompt, and post-tool hooks are non-blocking context injectors; `PreToolUse` defaults to advisory nudges; and `Stop` hooks (`agent-do-coord-doorbell.py` for unacknowledged obligations, `agent-do-design-stop-gate.py` for unaudited UI edits in the per-session `touch_ledger`, `agent-do-prose-stop-gate.py` for documents from the current turn that still carry `deai` findings in `prose_turn_ledger`, and `agent-do-hygiene-stop-gate.py` for turn-owned repository and documentation hygiene findings in `hygiene_turn_ledger`) emit bounded `decision: "block"` continuations when action is required before ending a turn.
 
+`agent-do hygiene` uses one documentation trigger for staged, working-tree and
+session-owned Stop checks across all seven runtimes. Deep canonical documents,
+active Unreleased notes, manifests and offline CLI help share an entity graph
+with structural and declarative inventories. Staged checks read index blobs;
+`--unpushed` and `pre-push` read outgoing commit trees and their policy. Public
+surface changes require review of coupled summaries across the branch diff,
+and `doc_rot` findings block both Git gates. Source-located waivers retain
+attributed receipts.
+
+
 ### SessionStart (`hooks/claude/agent-do-session-start.sh`)
 
 Resolves agent-do (PATH → `~/.local/bin` symlink → breadcrumb → script-relative repo fallback for bare checkouts), then:

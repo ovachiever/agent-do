@@ -144,7 +144,8 @@ def check(root, hook, visibility=None, stdin_file=None):
             result["findings"] = [
                 hit
                 for hit in result["findings"]
-                if hit["rule"]
+                if hit["category"] == "doc_rot"
+                or hit["rule"]
                 in (
                     "secret-literal",
                     "machine-user-path",

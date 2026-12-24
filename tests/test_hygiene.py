@@ -693,6 +693,220 @@ class RepositoryTests(unittest.TestCase):
             '#!/bin/sh\ncat > push-input\nprintf "%s\\n" "$@" > push-args\n',
         )
 
+    def widget_fixture(self, waiver=""):
+        self.write("tools/agent-widget/README.md", "# Widget\n1 widget surface.\n")
+        self.write("tools/agent-widget/surfaces/alpha.py", "value = 1\n")
+        self.write(
+            "tools/agent-widget/widget.py",
+            'import argparse\nparser = argparse.ArgumentParser(description="1 widget surface")\n',
+        )
+        self.write("ARCHITECTURE.md", "`agent-widget` provides 1 widget surface.\n")
+        self.write(
+            "CLAUDE.md",
+            "# Guide\n"
+            + waiver
+            + "## agent-widget\nThe widget tool renders previews.\n",
+        )
+        self.write(
+            "CHANGELOG.md",
+            "# Changelog\n## Unreleased\nThe widget tool renders previews.\n",
+        )
+        self.commit()
+        return self.git("rev-parse", "HEAD").stdout.strip()
+
+    def expand_widget(self):
+        self.write("tools/agent-widget/surfaces/beta.py", "value = 2\n")
+        self.write("tools/agent-widget/README.md", "# Widget\n2 widget surfaces.\n")
+        self.commit("Second surface")
+        self.write("tools/agent-widget/surfaces/gamma.py", "value = 3\n")
+        self.write("tools/agent-widget/README.md", "# Widget\n3 widget surfaces.\n")
+        self.commit("Third surface")
+
+    def test_branch_horizon_blocks_bare_remote_push_and_accepts_reviewed_docs(self):
+        base = self.widget_fixture()
+        remote = self.base / "remote.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("push", "-qu", "origin", "HEAD:refs/heads/main")
+        self.git("push", "-q", "origin", "HEAD:refs/heads/temp-branch")
+        self.expand_widget()
+        expected = {
+            "cross-doc-contradiction",
+            "cli-help-doc-drift",
+            "stale-coupled-doc",
+        }
+        for extra in (
+            (),
+            ("--rev-range", base + "..HEAD"),
+            ("--rev-range", base + "...HEAD"),
+        ):
+            with self.subTest(extra=extra):
+                report, _ = self.cli("lint", "--unpushed", *extra, code=1)
+                self.assertTrue(expected <= {h["rule"] for h in report["findings"]})
+                self.assertEqual(report["checked_commits"], 2)
+                self.assertEqual(report["checked_docs"], 4)
+        self.cli("guard", "install", code=0)
+        blocked = self.git("push", "origin", "HEAD:refs/heads/main", ok=False)
+        self.assertNotEqual(blocked.returncode, 0)
+        for rule in expected:
+            self.assertIn(rule, blocked.stdout + blocked.stderr)
+        self.assertEqual(self.git("rev-parse", "origin/main").stdout.strip(), base)
+        # A deletion has no outgoing tree, even with a stale local HEAD.
+        self.git("push", "-q", "origin", ":refs/heads/temp-branch")
+        self.write("ARCHITECTURE.md", "`agent-widget` provides 3 widget surfaces.\n")
+        self.write(
+            "tools/agent-widget/widget.py",
+            'import argparse\nparser = argparse.ArgumentParser(description="3 widget surfaces")\n',
+        )
+        self.write(
+            "CLAUDE.md",
+            "# Guide\n## agent-widget\n"
+            "<!-- hygiene-allow: stale-coupled-doc -- Qualitative summary remains accurate. -->\n"
+            "The widget tool renders previews.\n",
+        )
+        self.write(
+            "CHANGELOG.md",
+            "# Changelog\n## Unreleased\nThe widget tool provides 3 widget surfaces.\n",
+        )
+        self.commit("Review coupled summaries")
+        self.cli("lint", "--unpushed", code=0)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/main")
+
+    def test_snapshot_cli_and_declarative_inventory_waivers(self):
+        self.write(
+            ".hygiene.yaml",
+            "visibility: public\ninventories:\n"
+            "  - name: widgets\n    kind: json_keys\n    source: config/widgets.json\n"
+            "    entity: widget\n    nouns: [surfaces]\n",
+        )
+        self.write("config/widgets.json", '{"alpha": {}, "beta": {}, "gamma": {}}')
+        self.write("tools/agent-widget/README.md", "# Widget\n3 widget surfaces.\n")
+        cli_path = "tools/agent-widget/widget.py"
+        stale = (
+            "import argparse\n"
+            "# hygiene-allow: cli-help-doc-drift -- Intentional historical help fixture.\n"
+            'parser = argparse.ArgumentParser(description="1 widget surface")\n'
+        )
+        self.write(cli_path, stale)
+        self.git("add", ".")
+        # Poison every working-tree input. Staged reads must use the index.
+        self.write(cli_path, stale.replace("# hygiene-allow:", "# example:"))
+        self.write("config/widgets.json", '{"alpha": {}}')
+        self.write(".hygiene.yaml", "visibility: public\n")
+        report, _ = self.cli("lint", "--staged", code=0)
+        self.assertEqual(
+            [(w["path"], w["rule"]) for w in report["waivers"]],
+            [(cli_path, "cli-help-doc-drift")],
+        )
+        self.git("commit", "-qm", "Snapshot fixture")
+        report, _ = self.cli("lint", "--unpushed", code=0)
+        self.assertEqual(
+            [(w["path"], w["rule"]) for w in report["waivers"]],
+            [(cli_path, "cli-help-doc-drift")],
+        )
+        self.assertEqual(report["findings"], [])
+        # A README directive cannot waive a CLI finding at the same line number.
+        self.write(
+            "tools/agent-widget/README.md",
+            "# Widget\n"
+            "<!-- hygiene-allow: cli-help-doc-drift -- Wrong source attribution fixture. -->\n"
+            "3 widget surfaces.\n",
+        )
+        self.git("add", cli_path, "tools/agent-widget/README.md")
+        report, _ = self.cli("lint", "--staged", code=1)
+        self.assertEqual(
+            sum(h["rule"] == "cli-help-doc-drift" for h in report["findings"]), 1
+        )
+        self.assertEqual(report["waivers"], [])
+
+    def test_outgoing_refs_use_their_own_tree_and_record_coupling_waivers(self):
+        waiver = "<!-- hygiene-allow: stale-coupled-doc -- Qualitative summary remains accurate. -->\n"
+        base = self.widget_fixture(waiver)
+        self.write(
+            ".hygiene.yaml",
+            "visibility: public\nwaivers:\n"
+            "  - rule: stale-coupled-doc\n    path: CHANGELOG.md\n"
+            "    reason: Release note belongs to the coordinated release.\n",
+        )
+        self.commit()
+        base = self.git("rev-parse", "HEAD").stdout.strip()
+        self.expand_widget()
+        self.write("ARCHITECTURE.md", "`agent-widget` provides 3 widget surfaces.\n")
+        self.write(
+            "tools/agent-widget/widget.py",
+            'import argparse\nparser = argparse.ArgumentParser(description="3 widget surfaces")\n',
+        )
+        self.commit()
+        target = self.git("rev-parse", "HEAD").stdout.strip()
+        self.write(".hygiene.yaml", "visibility: public\n")
+        self.write("ARCHITECTURE.md", "`agent-widget` provides 8 widget surfaces.\n")
+        self.commit("Different local HEAD")
+        refs = (
+            f"refs/heads/a {target} refs/heads/a {base}\n"
+            f"refs/heads/b {target} refs/heads/b {base}\n"
+        )
+        report, _ = self.cli("guard", "check", "--hook", "pre-push", input=refs, code=0)
+        self.assertEqual(report["checked_docs"], 4)
+        self.assertEqual(
+            {(w["path"], w["scope"]) for w in report["waivers"]},
+            {("CLAUDE.md", "inline"), ("CHANGELOG.md", "repo")},
+        )
+        self.assertEqual(len(report["waivers"]), 2)
+        self.cli("lint", "--unpushed", code=1)
+
+    def test_new_branch_uses_local_remote_base_and_unborn_has_no_docs(self):
+        base = self.widget_fixture()
+        self.git("update-ref", "refs/remotes/origin/main", base)
+        self.expand_widget()
+        target = self.git("rev-parse", "HEAD").stdout.strip()
+        for ref_lines in (None, f"refs/heads/new {target} refs/heads/new {'0' * 40}\n"):
+            if ref_lines is None:
+                report, _ = self.cli("lint", "--unpushed", code=1)
+            else:
+                report, _ = self.cli(
+                    "guard", "check", "--hook", "pre-push", input=ref_lines, code=1
+                )
+            self.assertEqual(report["checked_commits"], 2)
+            self.assertIn("stale-coupled-doc", {h["rule"] for h in report["findings"]})
+        unborn = self.base / "unborn"
+        self.git("init", "-q", str(unborn))
+        result = self.command(
+            [sys.executable, "-S", str(TOOL), "lint", "--unpushed", "--json"],
+            cwd=unborn,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["checked_docs"], 0)
+        self.assertEqual(report["checked_commits"], 0)
+
+    def test_structural_additions_and_cli_edits_trigger_docs_without_deletions(self):
+        self.widget_fixture()
+        self.write("tools/agent-widget/surfaces/beta.py", "value = 2\n")
+        for mode in ((), ("--staged",)):
+            if mode:
+                self.git("add", "tools/agent-widget/surfaces/beta.py")
+            report, _ = self.cli("lint", *mode, code=1)
+            self.assertGreater(report["checked_docs"], 0)
+            self.assertIn(
+                "stale-doc-inventory", {h["rule"] for h in report["findings"]}
+            )
+        self.write(
+            "tools/agent-widget/widget.py",
+            'import argparse\nparser = argparse.ArgumentParser(description="7 widget surfaces")\n',
+        )
+        manifest = self.base / "turn.json"
+        manifest.write_text(
+            json.dumps(
+                {
+                    "touched": ["tools/agent-widget/widget.py"],
+                    "created_untracked": [],
+                    "deleted_or_moved": [],
+                }
+            )
+        )
+        report, _ = self.cli("lint", "--turn-manifest", str(manifest), code=1)
+        self.assertIn("cli-help-doc-drift", {h["rule"] for h in report["findings"]})
+
     def test_hook_custom_path_and_linked_worktree(self):
         self.git("config", "core.hooksPath", ".custom-hooks")
         self.cli("guard", "install", code=0)

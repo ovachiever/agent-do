@@ -2,8 +2,8 @@
 
 `agent-do hygiene` performs deterministic local checks for leaked credentials or
 machine details, repository clutter, unsafe source shortcuts, documentation rot
-(broken relative links, temporal changelog phrasing in evergreen docs, and stale
-counts or member inventories against live registries), and unpublished history.
+(broken relative links, release phrasing in evergreen docs, stale inventories,
+contradictory summaries, and unreviewed coupled docs), and unpublished history.
 It uses Python's standard library, invokes local
 Git, and makes no network requests. Python 3.10 or later is the supported runtime;
 the modules also import on Python 3.9. PyYAML is optional.
@@ -79,7 +79,7 @@ same subset is enforced whether PyYAML is installed or absent.
 | `lint path...` | Explicit files, or tracked/non-ignored files beneath an explicit directory. |
 | `lint` | Modified, staged and non-ignored untracked working files. |
 | `lint --staged` | Immutable index blobs from one NUL-delimited raw diff; source shortcuts only on added lines. |
-| `lint --unpushed` | Every changed blob in outgoing commits, plus commit messages, identities and tree paths. |
+| `lint --unpushed` | Outgoing history plus documentation and CLI parity in each outgoing commit tree, with coupled-doc review across the branch diff. |
 | `lint --turn-manifest file.json` | Only the manifest's touched/created paths, with source shortcuts limited to lines added relative to HEAD. |
 | `audit` | Every tracked file plus non-ignored untracked path clutter and canonical documentation. |
 | `audit --history` | The audit above plus all commits reachable from HEAD. |
@@ -90,9 +90,12 @@ blobs still receive path checks; textual content rules apply to text blobs.
 Audit checks index content for a tracked file missing from disk. It does not
 interpret non-ignored untracked application content as published source.
 
-Staged scans read `.hygiene.yaml` from the index, so unstaged policy edits cannot
-change the staged gate. Default and explicit-path scans inspect the working
-tree. Use `--staged` to test exactly what a commit would contain.
+Staged scans read every document, manifest, CLI source and inventory from the
+index, including `.hygiene.yaml`. Outgoing documentation checks read those inputs
+from each pushed commit tree and use its repository policy. Working-tree edits
+cannot waive findings in either snapshot. Default and explicit-path scans inspect
+the working tree. Git blobs are batch-read locally; source code is never executed
+to discover help text.
 
 The manifest is a repository-relative path object:
 
@@ -106,16 +109,23 @@ The manifest is a repository-relative path object:
 
 Manifest paths must stay inside the repository. The manifest identifies the
 calling session's files; it does not provide a per-line baseline for concurrent
-edits to the same file. Deleted/moved paths, changes to canonical docs, and
-changes to inventory sources (`lib/runtimes.json`, `lib/launch-identity.json`,
-`registry.yaml`, `models.yaml`, `.hygiene.yaml`, and `hooks/<runtime>/*`)
-automatically request a documentation check across staged, working-tree, and
-turn-manifest scans.
+edits to the same file. Deleted/moved paths, deep canonical docs, manifests and
+inventory sources automatically request documentation checks. Sources include
+`lib/runtimes.json`, `lib/launch-identity.json`, `registry.yaml`, `models.yaml`,
+`.hygiene.yaml`, `package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod` and
+`hooks/<runtime>/*`. Added public modules and edits to CLI parser sources also
+trigger parity. Ordinary edits to existing implementation files keep the narrow
+file scan. These triggers serve working-tree lint, staged `pre-commit`, and the
+shared Stop gate across Claude Code, Codex, Cursor, Antigravity CLI, OpenCode 2.x,
+Factory Droid and Sourcegraph Amp.
 
 Unpushed selection uses `@{u}..HEAD`, or commits not reachable from origin remote
-refs when no upstream exists. `--rev-range A..B` supplies an explicit range.
-The pre-push gate instead uses Git's actual stdin ref updates, including new
-branches, multiple updates and deletions. Removing a secret in a later commit
+refs when no upstream exists. `--rev-range A..B` checks B against A; `A...B`
+uses their merge base. Branch coupling uses the upstream commit, or the merge
+base with locally available origin HEAD/main/master when no upstream exists.
+The pre-push gate uses Git's actual stdin ref updates and each remote old tip.
+New branches use the same local merge-base fallback; without a base, current
+parity still runs. Branch deletions have no outgoing documentation to check. Removing a secret in a later commit
 does not erase the earlier outgoing occurrence.
 
 ## Findings and waivers
@@ -129,14 +139,17 @@ definitions in network-validation source modules are permitted; IP-classificatio
 tests require a visible waiver. Source shortcut rules skip test source paths.
 Ignored `.dev/` is the local scratch area; tracking clutter there still reports it.
 
-Canonical documentation consists of the root README, AGENTS, CLAUDE, ARCHITECTURE,
-CONTRIBUTING, SECURITY and CHANGELOG Markdown files, plus Markdown under `docs/`.
+Canonical discovery includes README, AGENTS, CLAUDE, ARCHITECTURE, CONTRIBUTING,
+SECURITY and CHANGELOG Markdown files at every eligible depth, plus Markdown
+under `docs/`. Dependencies, build outputs, fixtures, archives and private work
+directories stay outside the documentation graph. `CHANGELOG.md ## Unreleased`
+participates in active parity; released sections remain historical.
 Link checks ignore fenced code, HTML comments, external URLs, same-file anchors
 and template paths. Relative targets must exist inside the repository. Staged
 scans resolve targets against the index tree, including staged deletions.
 
 Evergreen canonical documentation (every canonical doc except `CHANGELOG.md`,
-release notes, migration guides, and dated ADR/history paths) also receives two
+release notes, migration guides, and dated ADR/history paths) receives
 freshness checks under `doc_rot`:
 
 - `changelog-voice-in-evergreen-doc`: flags temporal release-delta phrasing
@@ -149,6 +162,39 @@ freshness checks under `doc_rot`:
   hook directories, tool counts against `registry.yaml`, model-role counts
   against `models.yaml`, and optional repository `.hygiene.yaml` `doc_facts`
   (`path` glob with `must_contain` and/or `forbid` string lists).
+
+`doc_parity.py` connects documentation, manifests, CLI help and structural
+inventories by entity. Its offline parsers read Python argparse/Click/Typer,
+JavaScript/TypeScript Commander, Rust Clap, Go Cobra and shell usage text.
+Incomplete command extraction does not claim a complete command catalog.
+
+- `cross-doc-contradiction` reports conflicting count claims for the same entity
+  and metric across its canonical summaries.
+- `cli-help-doc-drift` locates stale help claims in the CLI source itself, where
+  its inline or file waiver is evaluated. It appears once per occurrence.
+- `stale-doc-inventory` also checks public module groups, workspace manifests and
+  declarative inventories, independently of this repository's tool catalog.
+- `stale-coupled-doc` compares the branch base with the outgoing tree. Public
+  module additions/removals and changed public command/count surfaces require
+  review of untouched related summaries, including qualitative sections and
+  `CHANGELOG.md ## Unreleased`. Documentation-only repairs and internal implementation edits do not require
+  coupled-document churn; current parity still applies. A reasoned waiver can record why a summary remains valid.
+
+Repository `.hygiene.yaml` can declare inventories using `glob`, `json_keys` or
+`yaml_keys`. Each entry names a source and the nouns its documentation uses;
+optional `entity`, `key`, `exclude` and `require_members` fields refine scope.
+For example:
+
+```yaml
+inventories:
+  - name: widget surfaces
+    kind: glob
+    source: tools/agent-widget/surfaces/*.py
+    entity: widget
+    nouns: [surfaces]
+    exclude: [tools/agent-widget/surfaces/test_*.py]
+    require_members: false
+```
 
 Waivers require a rule and a reason containing at least eight non-whitespace
 characters. Inline comments apply to the same or following line. File directives
@@ -200,8 +246,9 @@ Installation refuses symlink hooks, non-shell hooks, or malformed/duplicate
 managed markers. It validates both hook files before writing either. `remove`
 removes only its managed blocks. `status` reports whether each block is present.
 
-Pre-commit blocks leakage, sprawl and broken documentation references. Pre-push
-blocks leakage and public identity/workflow violations in outgoing history.
+Pre-commit blocks leakage, sprawl and all `doc_rot` findings. Pre-push blocks
+`doc_rot` in outgoing trees and branch coupling, plus leakage and public
+identity/workflow violations in outgoing history.
 Source-shortcut findings remain available through lint/audit but do not block
 these Git gates. Runtime scan failures block both gates.
 
@@ -217,8 +264,9 @@ scan. This flag affects guard checks only.
 ## Verification
 
 ```sh
-python3 tests/test_hygiene.py
-ruff check tools/agent-hygiene tests/test_hygiene.py
+python3 -S tests/test_hygiene_doc_parity.py
+python3 -m unittest tests/test_hygiene.py tests/test_hygiene_hooks.py
+ruff check tools/agent-hygiene tests/test_hygiene.py tests/test_hygiene_doc_parity.py
 ```
 
 The focused suite executes isolated temporary Git repositories and a local bare

@@ -33,27 +33,23 @@ def lint(root: str, manifest: dict) -> dict:
             handle.name,
             "--json",
         ]
-        canonical_docs = {
-            "README.md",
-            "AGENTS.md",
-            "CLAUDE.md",
-            "ARCHITECTURE.md",
-            "CONTRIBUTING.md",
-            "SECURITY.md",
-            "CHANGELOG.md",
-        }
-        inventory_sources = {
-            "lib/runtimes.json",
-            "lib/launch-identity.json",
-            "registry.yaml",
-            "models.yaml",
-            ".hygiene.yaml",
-        }
+        sys.path.insert(0, str(ROOT / "tools/agent-hygiene"))
+        import rules
+
+        def triggers(path):
+            target = Path(root) / path
+            text = (
+                target.read_text(errors="replace")
+                if target.is_file() and not target.is_symlink()
+                else ""
+            )
+            status = (
+                "created_untracked" if path in manifest["created_untracked"] else None
+            )
+            return rules.doc_trigger_path(path, status, text)
+
         if manifest["deleted_or_moved"] or any(
-            path in canonical_docs
-            or path in inventory_sources
-            or (path.startswith("docs/") and path.endswith(".md"))
-            or (path.startswith("hooks/") and path.count("/") >= 2)
+            triggers(path)
             for path in manifest["touched"] + manifest["created_untracked"]
         ):
             command.append("--check-docs")

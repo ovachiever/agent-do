@@ -68,9 +68,10 @@ order:
 The shared touch recorder also records hygiene baselines at prompt entry and
 before tools, then attributes edits and shell output after tools. The Stop
 gate checks this session's turn manifest with `agent-do hygiene lint` and
-checks documentation links after canonical document edits or tracked file
-moves and deletions. Overlapping shell output without a clear owner stays
-unattributed; Git guards still check staged content.
+checks deep documentation and CLI parity after canonical doc changes, public
+module additions, CLI/manifest edits, moves and deletions. Overlapping shell
+output without a clear owner stays unattributed. Git guards check staged
+content and outgoing commit trees, including branch-horizon coupled-doc review.
 
 The gate blocks at most twice, with the second block requiring fewer findings.
 A clean result clears the ledger. A waiver receipt or residual-findings

@@ -252,8 +252,9 @@ still check staged content. A runtime without a session identity does not
 share a ledger keyed only by directory.
 
 `agent-do-hygiene-stop-gate.py` calls `agent-do hygiene lint --turn-manifest`
-with the session's touched, created, and deleted paths. Canonical document
-edits and tracked deletions or moves add `--check-docs`. A quiet turn performs
+with the session's touched, created, and deleted paths. Deep canonical docs,
+public module additions, CLI/manifest edits and tracked deletions or moves add
+`--check-docs` for documentation, inventory and offline CLI parity. A quiet turn performs
 no Git scan or linter invocation. Tool recorders never block or lint mid-turn.
 
 The first dirty Stop blocks with every file:line finding. A second block
@@ -268,10 +269,13 @@ Claude and Codex register prompt, pre/post tool, and Stop events. Cursor uses
 `PreInvocation`, both tool events, and `Stop`; its hygiene gate retains its
 progress counter during continuations. OpenCode's plugin waits for queued
 post-tool recording before the next pre-tool snapshot or Stop, including when
-a tool reports failure after modifying files.
+a tool reports failure after modifying files. Factory Droid and Sourcegraph Amp
+use the same structural-change predicate and bounded Stop gate.
 
 Bootstrap and SessionStart run `agent-do hygiene guard install` inside Git
 repositories. Installation preserves existing pre-commit and pre-push hooks.
+Both gates enforce `doc_rot`; pre-push reads outgoing trees and checks
+branch-horizon coupled-document review with source-attributed waiver receipts.
 SessionStart setup is silent best effort; explicit bootstrap reports failure.
 `AGENT_DO_HYGIENE=0` opts out of automatic setup and turn checks. Verification:
 `python3 tests/test_hygiene.py` and `python3 tests/test_hygiene_hooks.py`.

@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 
+import doc_parity
 import profile as policy
 import rules
 
@@ -193,66 +194,210 @@ def doc_target(root, path, target, tree=None):
     return candidate.exists()
 
 
-def check_docs(root, entries, profile, result, staged=False):
-    docs = sorted(path for path in entries if rules.canonical_doc(path))
-    inventory_files = [
-        p
-        for p in ("lib/runtimes.json", "registry.yaml", "models.yaml")
-        if p in entries and entries[p][0] in ("100644", "100755")
-    ]
-    data = (
-        blobs(
-            root,
-            [
-                entries[p][1]
-                for p in docs + inventory_files
-                if entries[p][0] in ("100644", "100755")
-            ],
-        )
-        if staged
-        else {}
+def tree_entries(root, revision):
+    result = {}
+    for row in policy.git(root, "ls-tree", "-rz", revision).split(b"\0"):
+        if row:
+            header, path = row.split(b"\t", 1)
+            mode, _, oid = header.split()
+            result[os.fsdecode(path)] = (mode.decode(), oid.decode())
+    return result
+
+
+def snapshot_reader(root, entries, profile=None):
+    """Batch the inventory's text inputs; cache any additional snapshot reads."""
+    sources = {
+        spec["source"]
+        for spec in (profile or {}).get("inventories", [])
+        if spec["kind"] != "glob"
+    }
+    data = blobs(
+        root,
+        [
+            oid
+            for path, (mode, oid) in entries.items()
+            if mode in ("100644", "100755")
+            and (
+                rules.canonical_doc(path)
+                or rules.inventory_source(path)
+                or doc_parity.cli_manifest_source(path)
+                or path in sources
+            )
+        ],
     )
 
-    def read_inventory_text(rel_path):
-        if staged:
-            oid = entries.get(rel_path, ("", ""))[1]
-            return decode(data.get(oid, b""))
-        target = root / rel_path
-        if not target.exists() or target.is_symlink():
+    def read(path):
+        mode, oid = entries.get(path, ("", ""))
+        if mode not in ("100644", "100755"):
             return ""
-        return decode(target.read_bytes())
+        if oid not in data:
+            data.update(blobs(root, [oid]))
+        return decode(data[oid])
 
-    visible_paths = (
-        set(entries)
+    return read
+
+
+def disk_text(root, path):
+    target = root / path
+    if not target.is_file() or target.is_symlink():
+        return ""
+    return decode(target.read_bytes())
+
+
+def check_docs(root, entries, profile, result, staged=False, read_snapshot_text=None):
+    snapshot = staged or read_snapshot_text is not None
+    read = read_snapshot_text or (
+        snapshot_reader(root, entries, profile)
         if staged
-        else {p for p in entries if (root / p).exists() and not (root / p).is_symlink()}
+        else lambda path: disk_text(root, path)
     )
-    inventory = rules.discover_inventory(visible_paths, read_inventory_text)
-    for path in docs:
-        if entries[path][0] not in ("100644", "100755"):
+    visible_paths = {
+        path
+        for path, (mode, _) in entries.items()
+        if mode in ("100644", "100755")
+        and (snapshot or ((root / path).is_file() and not (root / path).is_symlink()))
+    }
+    inventory = rules.discover_inventory(visible_paths, read, profile=profile)
+    for path in sorted(visible_paths):
+        if not rules.canonical_doc(path):
             continue
-        file = root / path
-        if staged:
-            text = decode(data[entries[path][1]])
-        elif not file.exists():
-            continue
-        elif file.is_symlink():
-            continue
-        else:
-            text = decode(file.read_bytes())
+        text = read(path)
         result["checked_docs"] += 1
         record(
             result,
             rules.scan_docs(
                 path,
                 text,
-                lambda p, t: doc_target(root, p, t, entries if staged else None),
+                lambda p, t: doc_target(root, p, t, entries if snapshot else None),
                 inventory=inventory,
                 profile=profile,
+                include_cli=False,
             ),
             text,
             profile,
         )
+    for hit in doc_parity.scan_cli_parity(inventory):
+        record(result, [hit], read(hit["path"]), profile)
+
+
+def resolve_commit(root, revision):
+    return (
+        policy.git(
+            root, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"
+        )
+        .decode()
+        .strip()
+    )
+
+
+def remote_base(root, target):
+    for ref in (
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+    ):
+        try:
+            remote = resolve_commit(root, ref)
+            return policy.git(root, "merge-base", remote, target).decode().strip()
+        except ValueError:
+            continue
+    return None
+
+
+def push_updates(ref_lines):
+    updates = []
+    for line in ref_lines.splitlines():
+        fields = line.split()
+        if len(fields) != 4 or any(
+            not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", fields[i])
+            for i in (1, 3)
+        ):
+            raise ValueError("Malformed pre-push ref input")
+        _, local, _, remote = fields
+        if set(local) != {"0"}:
+            updates.append((local, remote if set(remote) != {"0"} else None))
+    return updates
+
+
+def revision_range(root, value):
+    match = re.fullmatch(r"([^\s]+?)(\.{2,3})([^\s]+)", value)
+    if not match or value.startswith("-"):
+        raise ValueError("--rev-range requires A..B or A...B")
+    base, target = resolve_commit(root, match[1]), resolve_commit(root, match[3])
+    if match[2] == "...":
+        base = policy.git(root, "merge-base", base, target).decode().strip()
+    return target, base
+
+
+def outgoing_pairs(root, args, ref_lines):
+    if ref_lines is not None:
+        return sorted(
+            {
+                (
+                    resolve_commit(root, target),
+                    resolve_commit(root, base) if base else remote_base(root, target),
+                )
+                for target, base in push_updates(ref_lines)
+            },
+            key=lambda pair: (pair[0], pair[1] or ""),
+        )
+    if args.rev_range:
+        return [revision_range(root, args.rev_range)]
+    try:
+        target = resolve_commit(root, "HEAD")
+    except ValueError:
+        return []
+    try:
+        base = resolve_commit(root, "@{u}")
+    except ValueError:
+        base = remote_base(root, target)
+    return [(target, base)]
+
+
+def tree_profile(root, entries, read, args, fallback):
+    if ".hygiene.yaml" not in entries:
+        return fallback
+    if entries[".hygiene.yaml"][0] not in ("100644", "100755"):
+        raise ValueError("Repository hygiene policy must be a regular file")
+    return policy.resolve(
+        root, args.visibility, policy.parse_config(read(".hygiene.yaml"))
+    )
+
+
+def check_outgoing_docs(root, args, ref_lines, profile, result):
+    snapshots = {}
+
+    def snapshot(oid):
+        if oid not in snapshots:
+            entries = tree_entries(root, oid)
+            read = snapshot_reader(root, entries, profile)
+            selected_profile = tree_profile(root, entries, read, args, profile)
+            snapshots[oid] = entries, read, selected_profile
+        return snapshots[oid]
+
+    checked = set()
+    for target, base in outgoing_pairs(root, args, ref_lines):
+        entries, read, selected_profile = snapshot(target)
+        if target not in checked:
+            check_docs(root, entries, selected_profile, result, read_snapshot_text=read)
+            checked.add(target)
+        if base and base != target:
+            base_entries, base_read, base_profile = snapshot(base)
+            changed = names(
+                policy.git(root, "diff", "--name-only", "-z", base, target, "--")
+            )
+            hits = doc_parity.scan_branch_coupling(
+                entries,
+                read,
+                changed,
+                base_entries,
+                base_read,
+                profile=selected_profile,
+                base_profile=base_profile,
+                raw=True,
+            )
+            for hit in hits:
+                record(result, [hit], read(hit["path"]), selected_profile)
 
 
 def revisions(root, args, ref_lines=None):
@@ -266,24 +411,16 @@ def revisions(root, args, ref_lines=None):
             return []
         return policy.git(root, *options, "HEAD", "--").decode().splitlines()
     if args.rev_range:
-        if not re.fullmatch(
-            r"[^\s]+\.\.[^\s]+", args.rev_range
-        ) or args.rev_range.startswith("-"):
-            raise ValueError("--rev-range requires A..B")
-        return policy.git(root, "rev-list", args.rev_range, "--").decode().splitlines()
+        target, base = revision_range(root, args.rev_range)
+        return (
+            policy.git(root, "rev-list", base + ".." + target, "--")
+            .decode()
+            .splitlines()
+        )
     if ref_lines is not None:
         commits = set()
-        for line in ref_lines.splitlines():
-            fields = line.split()
-            if len(fields) != 4 or any(
-                not re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", fields[i])
-                for i in (1, 3)
-            ):
-                raise ValueError("Malformed pre-push ref input")
-            _, local, _, remote = fields
-            if set(local) == {"0"}:
-                continue
-            if set(remote) == {"0"}:
+        for local, remote in push_updates(ref_lines):
+            if remote is None:
                 selected = policy.git(
                     root, "rev-list", local, "--not", "--remotes=origin", "--"
                 )
@@ -386,10 +523,10 @@ def scan(args, root, ref_lines=None):
     if args.unpushed or args.history:
         scan_history(root, revisions(root, args, ref_lines), profile, result)
         if args.unpushed:
+            check_outgoing_docs(root, args, ref_lines, profile, result)
             return finish(result)
     if args.staged:
         rows = changes(root, "diff", "--cached")
-        check_docs_flag |= any(row["status"] in ("D", "R") for row in rows)
         data = blobs(
             root,
             [
@@ -401,11 +538,13 @@ def scan(args, root, ref_lines=None):
         )
         for row in rows:
             path = row["path"]
-            check_docs_flag |= rules.canonical_doc(path) or rules.inventory_source(path)
-            if row["status"] == "D":
-                continue
             text = decode(data.get(row["new"], b""))
             old = decode(data.get(row["old"], b""))
+            check_docs_flag |= rules.doc_trigger_path(
+                path, row["status"], text
+            ) or rules.doc_trigger_path(path, text=old)
+            if row["status"] == "D":
+                continue
             result["checked_files"] += 1
             record(
                 result,
@@ -459,6 +598,13 @@ def scan(args, root, ref_lines=None):
             selected.update(
                 names(policy.git(root, "diff", "--cached", "--name-only", "-z"))
             )
+        structural_status = {path: "??" for path in untracked}
+        for row in changes(root, "diff", "--cached"):
+            structural_status[row["path"]] = row["status"]
+        if manifest:
+            structural_status.update(
+                {path: "created_untracked" for path in manifest["created_untracked"]}
+            )
         baseline = {}
         baseline_symlinks = set()
         if manifest:
@@ -475,6 +621,16 @@ def scan(args, root, ref_lines=None):
                         if mode == b"120000":
                             baseline_symlinks.add(os.fsdecode(path))
             baseline_data = blobs(root, baseline.values())
+        prior_data = blobs(
+            root,
+            [
+                entries[path][1]
+                for path in selected
+                if path in entries
+                and entries[path][0] in ("100644", "100755")
+                and doc_parity.cli_manifest_source(path)
+            ],
+        )
         missing_data = blobs(
             root,
             [
@@ -489,8 +645,9 @@ def scan(args, root, ref_lines=None):
         )
         for path in sorted(selected):
             file = root / path
-            check_docs_flag |= rules.canonical_doc(path) or rules.inventory_source(path)
+            check_docs_flag |= rules.doc_trigger_path(path, structural_status.get(path))
             if not file.exists() and not file.is_symlink():
+                check_docs_flag = True
                 oid = entries.get(path, ("", ""))[1]
                 if oid not in missing_data:
                     continue
@@ -503,6 +660,16 @@ def scan(args, root, ref_lines=None):
                     if file.is_symlink()
                     else file.read_bytes()
                 )
+            if not file.is_symlink():
+                check_docs_flag |= rules.doc_trigger_path(path, text=decode(content))
+                prior_oid = entries.get(path, ("", ""))[1]
+                check_docs_flag |= rules.doc_trigger_path(
+                    path, text=decode(prior_data.get(prior_oid, b""))
+                )
+                if path in baseline:
+                    check_docs_flag |= rules.doc_trigger_path(
+                        path, text=decode(baseline_data[baseline[path]])
+                    )
             # A metadata-only touch has no turn delta. Compare raw Git content
             # and link kind so decoding cannot hide a real byte or target change.
             if (

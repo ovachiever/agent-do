@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+from functools import lru_cache
 import ipaddress
 import json
 from pathlib import PurePosixPath
@@ -225,12 +226,30 @@ def voice_exempt_doc(path):
 
 
 def inventory_source(path):
-    if path in INVENTORY_SOURCES:
+    if path in INVENTORY_SOURCES or PurePosixPath(path).name in (
+        "package.json",
+        "Cargo.toml",
+        "pyproject.toml",
+        "go.mod",
+    ):
         return True
     parts = PurePosixPath(path).parts
     return (
         len(parts) >= 3 and parts[0] == "hooks" and not parts[1].startswith((".", "_"))
     )
+
+
+def doc_trigger_path(path, status=None, text=""):
+    """One structural-change predicate shared by Git, turn lint and Stop."""
+    from doc_parity import extract_cli_and_manifest_surfaces, public_module
+
+    if status in ("D", "R", "deleted_or_moved"):
+        return True
+    if canonical_doc(path) or inventory_source(path):
+        return True
+    if status in ("A", "??", "created_untracked") and public_module(path):
+        return True
+    return bool(text and extract_cli_and_manifest_surfaces([path], lambda _: text))
 
 
 def is_test(path):
@@ -457,6 +476,7 @@ MARKDOWN_FENCE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})[^\n]*(?:\n|$)", re.M)
 MARKDOWN_QUOTE = re.compile(r"^[ \t]*>[^\n]*(?:\n|$)", re.M)
 
 
+@lru_cache(maxsize=64)
 def _mask_markdown(text, mask_inline_code=False, mask_blockquotes=False):
     # Walk fence markers, not every prose line. Preserve exact newline counts.
     fence, start, cursor, chunks = None, 0, 0, []
@@ -640,7 +660,7 @@ def _parse_number_token(raw):
     return int(token) if token.isdigit() else NUMBER_WORDS[token]
 
 
-def scan_doc_inventory(path, text, inventory=None, profile=None):
+def scan_doc_inventory(path, text, inventory=None, profile=None, *, include_cli=True):
     from doc_parity import active_text, scan_doc_parity
 
     if not canonical_doc(path):
@@ -806,11 +826,11 @@ def scan_doc_inventory(path, text, inventory=None, profile=None):
                             remediation=remediation,
                         )
                     )
-    hits.extend(scan_doc_parity(path, inventory))
+    hits.extend(scan_doc_parity(path, inventory, include_cli=include_cli))
     return hits
 
 
-def scan_docs(path, text, exists, inventory=None, profile=None):
+def scan_docs(path, text, exists, inventory=None, profile=None, *, include_cli=True):
     clean = _mask_markdown(text)
     findings = []
     for match in re.finditer(r"!?\[[^\]\n]*\]\(([^\n]*?)\)", clean):
@@ -835,7 +855,9 @@ def scan_docs(path, text, exists, inventory=None, profile=None):
             )
         )
     findings.extend(scan_evergreen_voice(path, text))
-    findings.extend(scan_doc_inventory(path, text, inventory, profile))
+    findings.extend(
+        scan_doc_inventory(path, text, inventory, profile, include_cli=include_cli)
+    )
     return findings
 
 
