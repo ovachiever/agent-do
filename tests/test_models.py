@@ -8,19 +8,27 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 from models import (  # noqa: E402
+    ModelConfigError,
     apply_doctor_fixes,
+    candidates,
     doctor_report,
     generation_params,
+    input_token_budget,
     load_config,
+    model_family,
+    output_token_ceiling,
     parse_model_ref,
     resolve,
+    runtime_author_family,
 )
 
 
@@ -71,7 +79,251 @@ def fixture_config(path: Path) -> None:
     )
 
 
+class CrossLabModelsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_model_family_tracks_lab_through_gateway(self) -> None:
+        cases = [
+            ("openrouter", "openai/gpt-6.2-sol", "openai"),
+            ("openrouter", "anthropic/claude-opus-5-5", "anthropic"),
+            ("openrouter", "google/gemini-4-neon", "google"),
+            (" OpenRouter ", " Vendor-X/model ", "vendor-x"),
+            ("google", "gemini-4-neon", "google"),
+            (" Anthropic ", "custom-name", "anthropic"),
+            ("openai", "custom-name", "openai"),
+            ("custom", "claude-test", "anthropic"),
+            ("custom", "gpt-test", "openai"),
+            ("custom", "o1", "openai"),
+            ("custom", "o3-mini", "openai"),
+            ("custom", "o4-mini", "openai"),
+            ("custom", "gemini-test", "google"),
+            (" Vendor-X ", "unknown", "vendor-x"),
+        ]
+        for provider, model, family in cases:
+            with self.subTest(provider=provider, model=model):
+                self.assertEqual(model_family(provider, model), family)
+
+    def test_runtime_families_cover_registry_and_explicit_precedence(self) -> None:
+        families = {
+            "claude": "anthropic",
+            "droid": "anthropic",
+            "codex": "openai",
+            "cursor": "openai",
+            "opencode": "openai",
+            "amp": "openai",
+            "antigravity": "google",
+        }
+        registry = json.loads((ROOT / "lib/runtimes.json").read_text())
+        self.assertEqual(set(families), set(registry["runtimes"]))
+        for runtime, family in families.items():
+            with self.subTest(runtime=runtime):
+                self.assertEqual(
+                    runtime_author_family(
+                        f" {runtime.upper()} ", {"AGENT_DO_HOOK_RUNTIME": "unknown"}
+                    ),
+                    family,
+                )
+                self.assertEqual(
+                    runtime_author_family(
+                        environ={
+                            "AGENT_DO_HOOK_RUNTIME": runtime,
+                            "CODEX_THREAD_ID": "stale",
+                            "ANTIGRAVITY_CONVERSATION_ID": "stale",
+                        }
+                    ),
+                    family,
+                )
+        self.assertEqual(runtime_author_family("agy", {}), "google")
+        self.assertIsNone(runtime_author_family("unknown", {"CODEX_THREAD_ID": "id"}))
+        self.assertIsNone(runtime_author_family(environ={}))
+        with patch.dict(os.environ, {"CODEX_THREAD_ID": "id"}):
+            self.assertEqual(runtime_author_family(), "openai")
+            self.assertIsNone(runtime_author_family(environ={}))
+
+    def test_runtime_environment_identity_and_precedence(self) -> None:
+        identities = {
+            "ANTIGRAVITY_CONVERSATION_ID": "google",
+            "CODEX_THREAD_ID": "openai",
+            "OPENCODE_SESSION_ID": "openai",
+            "CURSOR_SESSION_ID": "openai",
+            "CURSOR_TRACE_ID": "openai",
+            "AMP_THREAD_ID": "openai",
+            "AMP_CURRENT_THREAD_ID": "openai",
+            "CLAUDE_SESSION_ID": "anthropic",
+            "CLAUDECODE": "anthropic",
+            "DROID_SESSION_ID": "anthropic",
+            "FACTORY_SESSION_ID": "anthropic",
+        }
+        for key, family in identities.items():
+            with self.subTest(key=key):
+                self.assertEqual(
+                    runtime_author_family(
+                        " ",
+                        {
+                            key: "id",
+                            "AGENT_DO_HOOK_RUNTIME": "unknown",
+                        },
+                    ),
+                    family,
+                )
+                self.assertIsNone(runtime_author_family(environ={key: " "}))
+        self.assertEqual(
+            runtime_author_family(
+                environ={
+                    "ANTIGRAVITY_CONVERSATION_ID": "id",
+                    "CODEX_THREAD_ID": "id",
+                    "CLAUDE_SESSION_ID": "id",
+                }
+            ),
+            "google",
+        )
+        self.assertEqual(
+            runtime_author_family(
+                environ={
+                    "CODEX_THREAD_ID": "id",
+                    "CLAUDE_SESSION_ID": "id",
+                }
+            ),
+            "openai",
+        )
+
+    def test_steward_authority_and_rival_ordering(self) -> None:
+        config = load_config()
+        self.assertEqual(len(config["roles"]), 9)
+        for role in ("steward_intake", "steward_board"):
+            policy = config["roles"][role]
+            self.assertEqual(
+                policy["chain"][:3],
+                [
+                    "anthropic/claude-opus-5-5",
+                    "openrouter/openai/gpt-6.2-sol",
+                    "google/gemini-4-neon",
+                ],
+            )
+            self.assertEqual(policy["timeout"], 180)
+            self.assertEqual(
+                policy["generation"], {"effort": "high", "thinking": "adaptive"}
+            )
+            original = candidates(role)
+            for family, first_families in (
+                ("anthropic", ["openai", "google"]),
+                ("openai", ["anthropic", "google"]),
+                ("google", ["anthropic", "openai"]),
+            ):
+                with self.subTest(role=role, family=family):
+                    rival = [c for c in original if c["family"] != family]
+                    same = [c for c in original if c["family"] == family]
+                    preferred = candidates(
+                        role, exclude_families={f" {family.upper()} ", " "}
+                    )
+                    self.assertEqual(preferred, rival + same)
+                    self.assertEqual(
+                        [c["family"] for c in preferred[:2]], first_families
+                    )
+                    self.assertEqual(
+                        candidates(
+                            role,
+                            exclude_families={family},
+                            strict_family_exclusion=True,
+                        ),
+                        rival,
+                    )
+                    self.assertEqual(resolve(role, exclude_families={family}), rival[0])
+
+    def test_explicit_override_and_environment_have_distinct_authority(self) -> None:
+        override = "anthropic/custom-model"
+        with patch.dict(os.environ, {"AGENT_DO_MODEL_STEWARD_INTAKE": override}):
+            preferred = candidates("steward_intake", exclude_families={"anthropic"})
+            self.assertEqual(preferred[0]["family"], "openai")
+            explicit = candidates(
+                "steward_intake",
+                model_override=override,
+                exclude_families={"anthropic"},
+            )
+            self.assertEqual(explicit[0]["model"], "custom-model")
+            self.assertEqual(explicit[1]["family"], "openai")
+            self.assertEqual(sum(c["model"] == "custom-model" for c in explicit), 1)
+            strict = candidates(
+                "steward_intake",
+                model_override=override,
+                exclude_families={"anthropic"},
+                strict_family_exclusion=True,
+            )
+            self.assertTrue(all(c["family"] != "anthropic" for c in strict))
+        self.assertEqual(
+            candidates(
+                "steward_intake",
+                model_override="google/custom",
+                exclude_families={"anthropic"},
+            )[0]["model"],
+            "custom",
+        )
+
+    def test_strict_exhaustion_and_optional_exclusion(self) -> None:
+        excluded = {"anthropic", "openai", "google"}
+        self.assertEqual(
+            candidates(
+                "steward_intake",
+                exclude_families=excluded,
+                strict_family_exclusion=True,
+            ),
+            [],
+        )
+        with self.assertRaises(ModelConfigError):
+            resolve(
+                "steward_intake",
+                exclude_families=excluded,
+                strict_family_exclusion=True,
+            )
+        original = candidates("steward_intake")
+        self.assertEqual(
+            candidates("steward_intake", exclude_families=excluded), original
+        )
+        self.assertEqual(candidates("steward_intake", exclude_families={" "}), original)
+
+    def test_declared_token_limits_and_invalid_authority(self) -> None:
+        self.assertEqual(input_token_budget("anthropic", "claude-opus-5-5"), 750000)
+        self.assertEqual(output_token_ceiling("anthropic", "claude-opus-5-5"), 128000)
+        config = {
+            "models": {"vendor/model": {"max_input_tokens": 101, "max_tokens": 23}}
+        }
+        self.assertEqual(input_token_budget("vendor", "model", config=config), 75)
+        self.assertEqual(
+            input_token_budget("vendor", "model", fraction=1, config=config), 101
+        )
+        self.assertEqual(output_token_ceiling("vendor", "model", config=config), 23)
+        for helper in (input_token_budget, output_token_ceiling):
+            with self.assertRaises(ModelConfigError):
+                helper("anthropic", "undeclared")
+            with self.assertRaises(ModelConfigError):
+                helper("anthropic", "claude-opus-5-5", config={})
+        for invalid in (None, True, False, 0, -1, 1.5, "100"):
+            for field, helper in (
+                ("max_input_tokens", input_token_budget),
+                ("max_tokens", output_token_ceiling),
+            ):
+                with (
+                    self.subTest(field=field, invalid=invalid),
+                    self.assertRaises(ModelConfigError),
+                ):
+                    helper(
+                        "vendor",
+                        "model",
+                        config={"models": {"vendor/model": {field: invalid}}},
+                    )
+        for fraction in (0, -0.1, 1.1, float("nan"), float("inf"), True, "0.75", None):
+            with self.subTest(fraction=fraction), self.assertRaises(ModelConfigError):
+                input_token_budget("vendor", "model", fraction=fraction, config=config)
+
+
 def main() -> None:
+    result = unittest.TextTestRunner().run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(CrossLabModelsTests)
+    )
+    require(result.wasSuccessful(), "cross-lab model tests failed")
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "models.yaml"
         fixture_config(config)
@@ -170,8 +422,10 @@ def main() -> None:
                     or "explicit_model = eval_config.get('model')" in eval_source
                 )
                 and (
-                    'os.environ["AGENT_DO_MODEL_DEEP"] = str(explicit_model)' in eval_source
-                    or "os.environ['AGENT_DO_MODEL_DEEP'] = explicit_model" in eval_source
+                    'os.environ["AGENT_DO_MODEL_DEEP"] = str(explicit_model)'
+                    in eval_source
+                    or "os.environ['AGENT_DO_MODEL_DEEP'] = explicit_model"
+                    in eval_source
                 ),
                 "agent-eval must preserve explicit model values and resolve only its default",
             )
@@ -488,7 +742,7 @@ def check_bundled_chains_and_preview_doctor_guard(tmp: Path) -> None:
     records = bundled.get("models") or {}
     expected_primaries = {
         "fast": "openrouter/openai/gpt-6.1-terra",
-        "steward_intake": "openrouter/openai/gpt-6.1-terra",
+        "steward_intake": "anthropic/claude-opus-5-5",
         "steward_board": "anthropic/claude-opus-5-5",
         "vision": "google/gemini-4-neon",
         "code": "anthropic/claude-sonnet-5-5",
@@ -637,7 +891,9 @@ def check_role_timeouts(tmp: Path) -> None:
     def fake_call(provider: str):
         def _call(role, model, messages, **kwargs):
             captured.append((provider, role, kwargs["timeout_seconds"]))
-            return ai_router.LLMResponse(text="{}", provider=provider, model=model, raw=None)
+            return ai_router.LLMResponse(
+                text="{}", provider=provider, model=model, raw=None
+            )
 
         return _call
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from base64 import b64decode, b64encode
+from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from models import (
     candidates,
     generation_params,
     load_config,
+    model_family,
     model_record,
     parse_model_ref,
     resolve,
@@ -104,6 +106,7 @@ class LLMResponse:
     provider: str
     model: str
     raw: Any
+    family: str = ""
 
 
 def _plain_content(content: Any) -> str:
@@ -793,6 +796,8 @@ def llm_call(
     max_retries: int = DEFAULT_CLIENT_RETRIES,
     effort: str | None = None,
     model_override: str | None = None,
+    exclude_families: Collection[str] | None = None,
+    strict_family_exclusion: bool = False,
 ) -> LLMResponse:
     """Call an internal role, crossing providers only on model-not-found.
 
@@ -800,12 +805,18 @@ def llm_call(
     (falling back to DEFAULT_CLIENT_TIMEOUT_SECONDS); an explicit number wins.
     `model_override` optionally prepends one `provider/model` ref ahead of the
     configured role chain while preserving the role's fallback chain and policy.
+    `exclude_families` prefers rival labs, or forbids same-lab calls when strict.
     """
     if timeout_seconds is None:
         timeout_seconds = role_timeout_seconds(role)
     chain = [
         selected
-        for selected in candidates(role, model_override=model_override)
+        for selected in candidates(
+            role,
+            model_override=model_override,
+            exclude_families=exclude_families,
+            strict_family_exclusion=strict_family_exclusion,
+        )
         if (
             selected["provider"] == "anthropic"
             and anthropic is not None
@@ -823,6 +834,18 @@ def llm_call(
         or (selected["provider"] == "google" and os.environ.get("GOOGLE_API_KEY"))
     ]
     if not chain:
+        if strict_family_exclusion:
+            excluded = sorted(
+                {
+                    str(f).strip().lower()
+                    for f in (exclude_families or ())
+                    if str(f).strip()
+                }
+            )
+            raise RuntimeError(
+                f"no rival-lab candidate with configured credentials and SDK can serve "
+                f"model role '{role}'; excluded families: {', '.join(excluded) or '(none)'}"
+            )
         raise RuntimeError(
             f"no configured provider credential and SDK can serve model role '{role}'"
         )
@@ -833,55 +856,27 @@ def llm_call(
             _report_fallback(role, failed, selected)
             failed = None
         try:
-            if selected["provider"] == "anthropic":
-                return _anthropic_call(
-                    role,
-                    selected["model"],
-                    messages,
-                    json_schema=json_schema,
-                    images=images or [],
-                    max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds,
-                    max_retries=max_retries,
-                    effort=effort,
-                )
-            if selected["provider"] == "openai":
-                return _openai_call(
-                    role,
-                    selected["model"],
-                    messages,
-                    json_schema=json_schema,
-                    images=images or [],
-                    max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds,
-                    max_retries=max_retries,
-                    effort=effort,
-                )
-            if selected["provider"] == "openrouter":
-                return _openrouter_call(
-                    role,
-                    selected["model"],
-                    messages,
-                    json_schema=json_schema,
-                    images=images or [],
-                    max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds,
-                    max_retries=max_retries,
-                    effort=effort,
-                )
-            if selected["provider"] == "google":
-                return _google_call(
-                    role,
-                    selected["model"],
-                    messages,
-                    json_schema=json_schema,
-                    images=images or [],
-                    max_tokens=max_tokens,
-                    timeout_seconds=timeout_seconds,
-                    max_retries=max_retries,
-                    effort=effort,
-                )
-            raise RuntimeError(f"unsupported model provider: {selected['provider']}")
+            call = {
+                "anthropic": _anthropic_call,
+                "openai": _openai_call,
+                "openrouter": _openrouter_call,
+                "google": _google_call,
+            }[selected["provider"]]
+            response = call(
+                role,
+                selected["model"],
+                messages,
+                json_schema=json_schema,
+                images=images or [],
+                max_tokens=max_tokens,
+                timeout_seconds=timeout_seconds,
+                max_retries=max_retries,
+                effort=effort,
+            )
+            response.family = selected.get("family") or model_family(
+                selected["provider"], selected["model"]
+            )
+            return response
         except Exception as exc:
             if not _model_not_found(exc):
                 raise

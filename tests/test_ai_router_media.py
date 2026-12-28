@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +20,155 @@ sys.path.insert(0, str(ROOT / "lib"))
 import ai_router  # noqa: E402
 import models  # noqa: E402
 import quantities  # noqa: E402
+
+
+class CrossLabRoutingTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.dict(os.environ, {}, clear=True))
+        self.stack.enter_context(patch.object(ai_router, "anthropic", object()))
+        self.stack.enter_context(patch.object(ai_router, "openai", object()))
+        self.calls = []
+        self.missing_families = set()
+        for provider in ("anthropic", "openai", "openrouter", "google"):
+            self.stack.enter_context(
+                patch.object(
+                    ai_router, f"_{provider}_call", side_effect=self.fake_call(provider)
+                )
+            )
+
+    def fake_call(self, provider):
+        def call(role, model, messages, **kwargs):
+            self.calls.append((provider, model, kwargs))
+            if models.model_family(provider, model) in self.missing_families:
+                error = RuntimeError("model not found")
+                error.status_code = 404
+                raise error
+            return ai_router.LLMResponse("ok", provider, model, None)
+
+        return call
+
+    def test_rival_selected_with_anthropic_credentials_present(self) -> None:
+        for key, provider, model, family in (
+            ("OPENROUTER_API_KEY", "openrouter", "openai/gpt-6.2-sol", "openai"),
+            ("GOOGLE_API_KEY", "google", "gemini-4-neon", "google"),
+        ):
+            with (
+                self.subTest(provider=provider),
+                patch.dict(
+                    os.environ,
+                    {
+                        "ANTHROPIC_API_KEY": "test",
+                        key: "test",
+                        "AGENT_DO_MODEL_STEWARD_INTAKE": "anthropic/claude-opus-5-5",
+                    },
+                    clear=True,
+                ),
+            ):
+                response = ai_router.llm_call(
+                    "steward_intake", [], exclude_families={"anthropic"}
+                )
+                self.assertEqual(
+                    (response.provider, response.model, response.family),
+                    (provider, model, family),
+                )
+                self.assertEqual(self.calls[-1][2]["timeout_seconds"], 180)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_strict_missing_credentials_or_sdk_never_calls_same_lab(self) -> None:
+        with (
+            patch.dict(
+                os.environ, {"ANTHROPIC_API_KEY": "test", "OPENAI_API_KEY": "test"}
+            ),
+            patch.object(ai_router, "openai", None),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "steward_intake.*excluded families: anthropic"
+            ):
+                ai_router.llm_call(
+                    "steward_intake",
+                    [],
+                    model_override="anthropic/custom",
+                    exclude_families={" Anthropic "},
+                    strict_family_exclusion=True,
+                )
+        self.assertEqual(self.calls, [])
+
+    def test_fallback_exhausts_all_rivals_before_same_lab(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "ANTHROPIC_API_KEY": "test",
+                "OPENAI_API_KEY": "test",
+                "OPENROUTER_API_KEY": "test",
+                "GOOGLE_API_KEY": "test",
+            },
+        ):
+            self.missing_families = {"openai", "google"}
+            response = ai_router.llm_call(
+                "steward_intake", [], exclude_families={"anthropic"}
+            )
+        self.assertEqual(response.family, "anthropic")
+        expected = models.candidates("steward_intake", exclude_families={"anthropic"})
+        first_same = next(
+            i for i, c in enumerate(expected) if c["family"] == "anthropic"
+        )
+        self.assertEqual(
+            [(p, m) for p, m, _ in self.calls],
+            [(c["provider"], c["model"]) for c in expected[: first_same + 1]],
+        )
+
+    def test_strict_exhaustion_never_falls_back_to_author(self) -> None:
+        with patch.dict(
+            os.environ, {"ANTHROPIC_API_KEY": "test", "OPENROUTER_API_KEY": "test"}
+        ):
+            self.missing_families = {"openai"}
+            with self.assertRaisesRegex(RuntimeError, "model chain exhausted"):
+                ai_router.llm_call(
+                    "steward_intake",
+                    [],
+                    exclude_families={"anthropic"},
+                    strict_family_exclusion=True,
+                )
+        self.assertTrue(self.calls)
+        self.assertTrue(all(p == "openrouter" for p, _, _ in self.calls))
+
+    def test_explicit_override_wins_only_in_preference_mode(self) -> None:
+        with patch.dict(
+            os.environ, {"ANTHROPIC_API_KEY": "test", "OPENROUTER_API_KEY": "test"}
+        ):
+            preferred = ai_router.llm_call(
+                "steward_intake",
+                [],
+                model_override="anthropic/custom",
+                exclude_families={"anthropic"},
+            )
+            strict = ai_router.llm_call(
+                "steward_intake",
+                [],
+                model_override="anthropic/custom",
+                exclude_families={"anthropic"},
+                strict_family_exclusion=True,
+            )
+        self.assertEqual((preferred.model, preferred.family), ("custom", "anthropic"))
+        self.assertEqual(strict.family, "openai")
+
+    def test_family_receipt_compatibility_and_cap_tokens(self) -> None:
+        self.assertEqual(
+            ai_router.LLMResponse("ok", "openrouter", "openai/test", None).family, ""
+        )
+        with (
+            patch.dict(os.environ, {"OPENROUTER_API_KEY": "test"}),
+            patch.object(
+                ai_router,
+                "candidates",
+                return_value=[{"provider": "openrouter", "model": "openai/test"}],
+            ),
+        ):
+            self.assertEqual(ai_router.llm_call("steward_intake", []).family, "openai")
+        with patch.object(ai_router, "load_config", return_value={}):
+            self.assertEqual(ai_router._cap_tokens("openai", "test", 42), 42)
 
 
 class ModelsMediaAuthorityTests(unittest.TestCase):

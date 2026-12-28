@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import tempfile
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -102,6 +103,71 @@ def parse_model_ref(value: str) -> tuple[str, str]:
     return provider, model
 
 
+def model_family(provider: str, model: str) -> str:
+    """Identify the model's lab independently of its transport provider."""
+    provider = provider.strip().lower()
+    model = model.strip().lower()
+    if provider in {"anthropic", "openai", "google"}:
+        return provider
+    if provider == "openrouter" and "/" in model:
+        return model.split("/", 1)[0].strip()
+    if model.startswith("claude-"):
+        return "anthropic"
+    if model.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    if model.startswith("gemini-"):
+        return "google"
+    return provider
+
+
+def runtime_author_family(
+    runtime: str | None = None, environ: Mapping[str, str] | None = None
+) -> str | None:
+    """Resolve the author lab from an explicit runtime or active host identity."""
+    families = {
+        "claude": "anthropic",
+        "droid": "anthropic",
+        "codex": "openai",
+        "cursor": "openai",
+        "opencode": "openai",
+        "amp": "openai",
+        "antigravity": "google",
+        "agy": "google",
+    }
+    if runtime and runtime.strip():
+        return families.get(runtime.strip().lower())
+    env = os.environ if environ is None else environ
+    hook_family = families.get(env.get("AGENT_DO_HOOK_RUNTIME", "").strip().lower())
+    if hook_family:
+        return hook_family
+    for family, identities in (
+        ("google", ("ANTIGRAVITY_CONVERSATION_ID",)),
+        (
+            "openai",
+            (
+                "CODEX_THREAD_ID",
+                "OPENCODE_SESSION_ID",
+                "CURSOR_SESSION_ID",
+                "CURSOR_TRACE_ID",
+                "AMP_THREAD_ID",
+                "AMP_CURRENT_THREAD_ID",
+            ),
+        ),
+        (
+            "anthropic",
+            (
+                "CLAUDE_SESSION_ID",
+                "CLAUDECODE",
+                "DROID_SESSION_ID",
+                "FACTORY_SESSION_ID",
+            ),
+        ),
+    ):
+        if any(env.get(name, "").strip() for name in identities):
+            return family
+    return None
+
+
 def _retired(config: dict[str, Any], provider: str, model: str) -> bool:
     retired = config.get("retired") or {}
     values = retired.get(provider) if isinstance(retired, dict) else []
@@ -114,6 +180,46 @@ def model_record(config: dict[str, Any], provider: str, model: str) -> dict[str,
         return {}
     record = records.get(f"{provider}/{model}") or records.get(model) or {}
     return record if isinstance(record, dict) else {}
+
+
+def _declared_token_limit(
+    provider: str, model: str, field: str, config: dict[str, Any] | None
+) -> int:
+    cfg = load_config() if config is None else config
+    limit = model_record(cfg, provider, model).get(field)
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+        raise ModelConfigError(
+            f"{provider}/{model} must declare a positive integer {field}"
+        )
+    return limit
+
+
+def input_token_budget(
+    provider: str,
+    model: str,
+    *,
+    fraction: float = 0.75,
+    config: dict[str, Any] | None = None,
+) -> int:
+    """Reserve a fraction of the declared input context, without guessing limits."""
+    if (
+        not isinstance(fraction, (int, float))
+        or isinstance(fraction, bool)
+        or not 0 < fraction <= 1.0
+    ):
+        raise ModelConfigError(
+            "input token budget fraction must be greater than 0 and at most 1"
+        )
+    return int(
+        _declared_token_limit(provider, model, "max_input_tokens", config) * fraction
+    )
+
+
+def output_token_ceiling(
+    provider: str, model: str, *, config: dict[str, Any] | None = None
+) -> int:
+    """Return the declared output limit, refusing missing or invalid authority."""
+    return _declared_token_limit(provider, model, "max_tokens", config)
 
 
 def _candidate_refs(
@@ -153,7 +259,13 @@ def _candidate_refs(
     return refs
 
 
-def candidates(role: str, *, model_override: str | None = None) -> list[dict[str, Any]]:
+def candidates(
+    role: str,
+    *,
+    model_override: str | None = None,
+    exclude_families: Collection[str] | None = None,
+    strict_family_exclusion: bool = False,
+) -> list[dict[str, Any]]:
     config = load_config()
     resolved: list[dict[str, Any]] = []
     for provider, model in _candidate_refs(role, config, model_override=model_override):
@@ -163,19 +275,47 @@ def candidates(role: str, *, model_override: str | None = None) -> list[dict[str
             {
                 "provider": provider,
                 "model": model,
+                "family": model_family(provider, model),
                 "role": role,
                 "capabilities": copy.deepcopy(model_record(config, provider, model)),
             }
         )
-    return resolved
+    excluded = {
+        str(f).strip().lower() for f in (exclude_families or ()) if str(f).strip()
+    }
+    if not excluded:
+        return resolved
+    rival = [c for c in resolved if c["family"] not in excluded]
+    if strict_family_exclusion:
+        return rival
+    same_lab = [c for c in resolved if c["family"] in excluded]
+    # A caller's explicit selection wins in preference mode; environment policy
+    # remains subject to rival-first ordering just like the configured chain.
+    if model_override and model_override.strip():
+        provider, model = parse_model_ref(model_override)
+        if same_lab and (same_lab[0]["provider"], same_lab[0]["model"]) == (
+            provider,
+            model,
+        ):
+            return [same_lab[0], *rival, *same_lab[1:]]
+    return rival + same_lab
 
 
-def resolve(role: str) -> dict[str, Any]:
+def resolve(
+    role: str,
+    *,
+    exclude_families: Collection[str] | None = None,
+    strict_family_exclusion: bool = False,
+) -> dict[str, Any]:
     if role not in VALID_ROLES:
         raise ModelConfigError(
             f"unknown model role '{role}'; expected one of: {', '.join(VALID_ROLES)}"
         )
-    available = candidates(role)
+    available = candidates(
+        role,
+        exclude_families=exclude_families,
+        strict_family_exclusion=strict_family_exclusion,
+    )
     if available:
         return available[0]
     raise ModelConfigError(
