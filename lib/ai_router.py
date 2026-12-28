@@ -30,6 +30,7 @@ from models import (
     ROOT_DIR,
     candidates,
     generation_params,
+    input_token_budget,
     load_config,
     model_family,
     model_record,
@@ -798,6 +799,7 @@ def llm_call(
     model_override: str | None = None,
     exclude_families: Collection[str] | None = None,
     strict_family_exclusion: bool = False,
+    input_tokens: int | None = None,
 ) -> LLMResponse:
     """Call an internal role, crossing providers only on model-not-found.
 
@@ -806,9 +808,19 @@ def llm_call(
     `model_override` optionally prepends one `provider/model` ref ahead of the
     configured role chain while preserving the role's fallback chain and policy.
     `exclude_families` prefers rival labs, or forbids same-lab calls when strict.
+    `input_tokens` is an optional caller-supplied conservative token count of
+    the complete request (including schema/media). When supplied, admit each
+    credential-ready candidate against its own models.yaml input budget.
+    Oversized requests fail before transport, including after a 404 fallback.
     """
     if timeout_seconds is None:
         timeout_seconds = role_timeout_seconds(role)
+    if input_tokens is not None and (
+        isinstance(input_tokens, bool)
+        or not isinstance(input_tokens, int)
+        or input_tokens < 0
+    ):
+        raise ValueError("input_tokens must be a nonnegative integer")
     chain = [
         selected
         for selected in candidates(
@@ -852,6 +864,13 @@ def llm_call(
     last_error: Exception | None = None
     failed: dict[str, Any] | None = None
     for selected in chain:
+        if input_tokens is not None:
+            budget = input_token_budget(selected["provider"], selected["model"])
+            if input_tokens > budget:
+                raise ValueError(
+                    f"{role}: complete input requires {input_tokens} tokens; "
+                    f"{selected['provider']}/{selected['model']} budget is {budget}"
+                )
         if failed is not None:
             _report_fallback(role, failed, selected)
             failed = None

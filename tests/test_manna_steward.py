@@ -593,7 +593,7 @@ def test_steward_roles_support_configured_effort_and_structured_outputs() -> Non
         config = models.load_config()
         for role, effort in (
             ("fast", "low"),
-            ("steward_intake", "medium"),
+            ("steward_intake", "high"),
             ("steward_board", "high"),
         ):
             require(role in models.VALID_ROLES, f"{role} not admitted")
@@ -2225,7 +2225,7 @@ def test_ripple_surfaces_stay_in_the_named_feature_slice() -> None:
         )
 
 
-def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
+def test_project_reality_context_extracts_full_read_only_evidence() -> None:
     with tempfile.TemporaryDirectory() as raw:
         root = Path(raw)
         (root / ".manna").mkdir()
@@ -2234,6 +2234,8 @@ def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
             "\n".join("Architecture " + "x" * 90 for _ in range(100))
         )
         (root / "CLAUDE.md").write_text("fallback architecture")
+        for name in ("README.md", "ARCHITECTURE.md", "DESIGN.md"):
+            (root / name).write_text((name + " full vision\n") * 150)
         order = [f"mn-{i:06d}" for i in range(35)]
         (root / ".manna/handoff-order.yaml").write_text(
             yaml.safe_dump({"version": 1, "items": order})
@@ -2296,7 +2298,16 @@ def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
             "updated_at": "2026-11-30T01:00:00+01:00",
             "live_surfaces": ["staging_db"],
         }
-        issues = closed + [row]
+        active = [
+            {
+                "id": f"active-{i}",
+                "type": "track" if i % 2 else "item",
+                "status": ("open", "blocked", "in_progress")[i % 3],
+                "description": "scope" * 200,
+            }
+            for i in range(40)
+        ]
+        issues = closed + [row] + active
         before_hashes = (
             steward.board_state_hash(issues),
             steward.item_content_hash(row),
@@ -2310,18 +2321,22 @@ def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
             root, issues, now="2026-12-01T00:00:00Z"
         )
         header = reality.header
-        brief = header["repo_brief"]
         require(
-            brief["source"] == "AGENTS.md"
-            and brief["truncated"]
-            and len(brief["excerpt"]) <= 3000
-            and len(brief["excerpt"].splitlines()) <= 80,
-            "architecture excerpt must respect both bounds",
+            header["active_board"] == active,
+            "every active item and track, with full fields",
+        )
+        docs = header["repo_docs"]
+        require(
+            len(docs) == 5
+            and all(text == (root / name).read_text() for name, text in docs.items())
+            and len(docs["AGENTS.md"]) > 3000
+            and len(docs["AGENTS.md"].splitlines()) > 80,
+            "all vision docs must survive without line or character cuts",
         )
         require(
             header["handoff_order"]["total"] == 35
-            and len(header["handoff_order"]["slots"]) == 30,
-            "bounded Lead priority excerpt",
+            and len(header["handoff_order"]["slots"]) == 35,
+            "complete Lead priority order",
         )
         record = steward.compact_record(row, None, {}, reality)
         require(
@@ -2346,10 +2361,10 @@ def test_project_reality_context_extracts_bounded_read_only_evidence() -> None:
         memory = header["project_memory"]
         require(
             memory["decisions"]["active_total"] == 24
-            and len(memory["decisions"]["items"]) == 20
+            and len(memory["decisions"]["items"]) == 24
             and memory["decisions"]["items"][0]["id"] == "dec-000023"
-            and "truncated" in memory["decisions"]["items"][0]["chosen"],
-            "active recent decisions bounded",
+            and memory["decisions"]["items"][0]["chosen"] == "x" * 900,
+            "all active decisions and full fields",
         )
         require(
             [r["id"] for r in memory["positions"]["items"]] == ["pos-active"],
@@ -2379,7 +2394,7 @@ def test_project_reality_context_degrades_without_optional_sources() -> None:
         )
         require(
             reality.handoff_slots == {}
-            and reality.header["repo_brief"] == {}
+            and reality.header["repo_docs"] == {}
             and reality.header["recent_commits"] == []
             and list(root.iterdir()) == [],
             "bare directory must stay empty and degrade cleanly",
@@ -2401,7 +2416,7 @@ def test_project_reality_context_degrades_without_optional_sources() -> None:
         ):
             fallback = steward.ProjectRealityContext.build(root, [])
         require(
-            fallback.header["repo_brief"]["source"] == "CLAUDE.md"
+            fallback.header["repo_docs"] == {"CLAUDE.md": "Architecture fallback"}
             and fallback.handoff_slots == {}
             and fallback.header["recent_commits"] == []
             and fallback.header["project_memory"]["positions"]["items"][0]["id"]
@@ -2429,15 +2444,10 @@ def test_project_reality_reaches_intake_and_board_payloads() -> None:
         calls = []
 
         def llm(role, messages, **kwargs):
-            if role == "steward_board":
-                require(
-                    kwargs.get("timeout_seconds") == 180.0,
-                    "whole-board review needs its bounded high-effort deadline",
-                )
-            else:
-                require(
-                    "timeout_seconds" not in kwargs, "intake retains the router default"
-                )
+            require(
+                kwargs.get("timeout_seconds") == 180.0,
+                "both architect calls use the explicit review deadline",
+            )
             calls.append((role, json.loads(messages[1]["content"])))
             return SimpleNamespace(
                 text=json.dumps({"work_kind": "build", "readiness": "ready"}),
@@ -2650,10 +2660,270 @@ def test_prerequisite_hold_bracketed_field_checks_and_feature_prefixes() -> None
         )
 
 
+def test_architect_source_family_upgrade_and_codebase_drift() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        board = Board(
+            Path(tmp),
+            files={
+                "src/owner.py": "def owner():\n    return 1\n",
+                "src/caller.py": "from owner import owner\nowner()\n",
+                "src/blob.py": "\0binary",
+                "Cargo.lock": "ignored lock",
+            },
+        )
+        item = board.create(
+            "Repair owner",
+            "Edit src/owner.py and inspect `owner()` plus src/blob.py and Cargo.lock.",
+        )
+        row = next(r for r in steward.load_board_issues(board.repo) if r["id"] == item)
+        path = board.repo / row["prompt"]
+        original = path.read_bytes()
+        old_digest = row["handoff_digest"]
+        recursion_probe = board.home / "unexpected-child"
+        python_probe = board.home / "python-probe"
+        python_probe.write_text(f"#!/bin/sh\nprintf child > '{recursion_probe}'\n")
+        python_probe.chmod(0o755)
+        board.ai_env["AGENT_DO_PYTHON"] = str(python_probe)
+        (board.repo / "src/owner.py").write_text(
+            "def owner():\n    return 2\n" + "# full source\n" * 400
+        )
+        board.git("add", "src/owner.py")
+        board.git("commit", "-qm", "Change the owner since drafting")
+        revision = steward.read_handoff(board.repo, row["prompt"]).replace(
+            "## Work order\n",
+            "## Work order\n\nRepair the authoritative owner and all callers. Test a clean environment and counterfactual failure.\n",
+        )
+        calls = []
+
+        def answer(role, messages, **kwargs):
+            payload = json.loads(messages[1]["content"])
+            if role == "steward_intake":
+                calls.append((payload, kwargs))
+                value = {
+                    "work_kind": "build",
+                    "readiness": "ready",
+                    "paths": ["src/owner.py"],
+                    "handoff_verdict": "upgrade_handoff",
+                    "upgrade_rationale": "Fix the owner",
+                    "upgraded_handoff_body": revision,
+                }
+            else:
+                value = {"circuits": [], "missing_blockers": [], "findings": []}
+            return SimpleNamespace(
+                provider="openrouter",
+                model="openai/gpt-6.2-sol",
+                text=json.dumps(value),
+            )
+
+        def run(**kwargs):
+            with (
+                mock.patch.dict(os.environ, board.ai_env, clear=True),
+                mock.patch("ai_router.llm_call", side_effect=answer),
+            ):
+                return steward.run(board.repo, items=[item], **kwargs)
+
+        # Crash after native reseal but before Python's catalog commit. The
+        # native transaction must already have saved the revision markers.
+        with mock.patch.object(
+            steward, "_commit_entry", side_effect=RuntimeError("interrupted after seal")
+        ):
+            try:
+                run(author_runtime="claude")
+            except RuntimeError as exc:
+                require(str(exc) == "interrupted after seal", str(exc))
+            else:
+                raise AssertionError("interruption did not exercise catalog boundary")
+        receipt = run(author_runtime="claude")
+        require(
+            receipt["intake"]["targets"] == 0,
+            "restart must not repeat an already sealed revision",
+        )
+        require(receipt.get("fresh") and not receipt["intake"]["errors"], str(receipt))
+        payload, options = calls[0]
+        code = payload["ticket"]["codebase"]
+        require(
+            code["sources"]["src/owner.py"]
+            == (board.repo / "src/owner.py").read_text(),
+            "full target source",
+        )
+        require(
+            "src/caller.py" in code["caller_paths"]
+            and "owner()" in code["sources"]["src/caller.py"],
+            "direct callers",
+        )
+        require(
+            "return 2" in code["changes_since_draft"]
+            and "return 1" in code["changes_since_draft"],
+            "draft diff",
+        )
+        require(
+            "src/blob.py" not in code["sources"]
+            and "Cargo.lock" not in code["sources"],
+            "binary/lock exclusions",
+        )
+        require(
+            options["exclude_families"] == {"anthropic"}
+            and options["strict_family_exclusion"] is True,
+            "strict rival lab",
+        )
+        entry = board.catalog()["items"][item]
+        require(entry["author_family"] == "anthropic", "author persisted")
+        updated = board.manna("show", item)["issue"]
+        require(
+            updated["handoff_digest"] != old_digest
+            and entry["steward_revised_to"] == updated["handoff_digest"],
+            "new seal catalog binding",
+        )
+        archive = (
+            board.repo
+            / f".handoff/.archive/steward-revisions/{item}-{old_digest[7:19]}.md"
+        )
+        require(archive.read_bytes() == original, "exact original archive")
+        require(
+            f"base_commit: {board.git('rev-parse', 'HEAD').strip()}"
+            in path.read_text(),
+            "new base commit",
+        )
+        require(steward.is_board_warm(board.repo), "upgrade must leave board warm")
+        require(
+            not recursion_probe.exists(),
+            "internal seal must never launch recursive intake",
+        )
+        require(run()["intake"]["targets"] == 0, "no second automatic intake")
+        first_revision = path.read_bytes()
+        run(force=True)
+        require(
+            path.read_bytes() == first_revision,
+            "forced intake must not rewrite its own draft",
+        )
+        old_hash = entry["codebase_hash"]
+        (board.repo / "src/owner.py").write_text("def owner():\n    return 3\n")
+        board.git("add", "src/owner.py")
+        board.git("commit", "-qm", "New owner behavior")
+        issues = steward.load_board_issues(board.repo)
+        require(
+            any(
+                r["id"] == item
+                for r in steward.stale_rows(issues, board.catalog(), root=board.repo)
+            ),
+            "code drift is stale",
+        )
+        require(
+            board.state()["steward"]["needs_warm"], "Rust sees Python codebase drift"
+        )
+        plan_probe = board.home / "plan-intake"
+        plan_python = board.home / "plan-python"
+        plan_python.write_text(
+            f"#!/bin/sh\nprintf invoked > '{plan_probe}'\nprintf '{{\"ran\":true}}'\n"
+        )
+        plan_python.chmod(0o755)
+        original_env = board.env
+        board.env = {**board.ai_env, "AGENT_DO_PYTHON": str(plan_python)}
+        try:
+            board.manna("plan", "--json")
+        finally:
+            board.env = original_env
+        require(plan_probe.exists(), "plan must request intake for codebase drift")
+        require(
+            not steward.is_board_warm(board.repo), "drift must invalidate board warmth"
+        )
+        require(run()["intake"]["written"] == 1, "new code allows one revision")
+        require(
+            board.catalog()["items"][item]["codebase_hash"] != old_hash,
+            "new codebase bound",
+        )
+        revised = path.read_bytes()
+        board.manna("claim", item)
+        run(force=True)
+        require(
+            path.read_bytes() == revised, "claimed/in_progress handoffs cannot change"
+        )
+
+
+def test_architect_refuses_invalid_upgrade_and_budget_overflow() -> None:
+    with (
+        mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "test"}, clear=True),
+        mock.patch("ai_router.input_token_budget", return_value=8),
+        mock.patch("ai_router._openrouter_call") as call,
+    ):
+        try:
+            steward._model_call(
+                "steward_intake", [{"role": "user", "content": "large context"}], {}
+            )
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(
+                "context overflow must refuse before calling the model"
+            )
+        call.assert_not_called()
+    with tempfile.TemporaryDirectory() as tmp:
+        board = Board(Path(tmp))
+        item = board.create("Repair source", "Edit src/hostlink/agent.py")
+        row = next(r for r in steward.load_board_issues(board.repo) if r["id"] == item)
+        path = board.repo / row["prompt"]
+        original = path.read_bytes()
+        ctx = steward.IntakeContext.build(board.repo, [row], steward.empty_catalog())
+        entry = steward.build_entry(row, {"work_kind": "build"}, ctx, model=None)
+        try:
+            steward._apply_handoff_upgrade(
+                row, entry, {"upgraded_handoff_body": "# bad body"}, ctx
+            )
+        except steward.CatalogError:
+            pass
+        else:
+            raise AssertionError("malformed handoff accepted")
+        require(path.read_bytes() == original, "invalid proposal never touches disk")
+        body = steward.read_handoff(board.repo, row["prompt"])
+        board.manna("claim", item)
+        try:
+            with mock.patch.dict(os.environ, board.ai_env, clear=True):
+                steward._apply_handoff_upgrade(
+                    row, entry, {"upgraded_handoff_body": body}, ctx
+                )
+        except steward.CatalogError:
+            pass
+        else:
+            raise AssertionError("claim race accepted")
+        require(
+            path.read_bytes() == original,
+            "claim race never exposes an unsealed proposal",
+        )
+
+
+def test_already_shipped_blocks_readiness() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        board = Board(Path(tmp))
+        item = board.create("Implement source", "Edit src/hostlink/agent.py")
+        row = next(r for r in steward.load_board_issues(board.repo) if r["id"] == item)
+        ctx = steward.IntakeContext.build(board.repo, [row], steward.empty_catalog())
+        response = SimpleNamespace(
+            provider="openrouter",
+            model="openai/gpt-6.2-sol",
+            text=json.dumps(
+                {
+                    "handoff_verdict": "already_shipped",
+                    "upgrade_rationale": "HEAD implements every deliverable",
+                    "readiness": "ready",
+                }
+            ),
+        )
+        with mock.patch("ai_router.llm_call", return_value=response):
+            entry = steward.intake_item(row, ctx)
+        require(
+            entry["readiness"] == "needs_spec"
+            and any(f["kind"] == "stale_or_shipped" for f in entry["findings"]),
+            "shipped work blocks workers",
+        )
+
+
 def main() -> None:
+    test_architect_source_family_upgrade_and_codebase_drift()
+    test_architect_refuses_invalid_upgrade_and_budget_overflow()
+    test_already_shipped_blocks_readiness()
     test_prerequisite_hold_bracketed_field_checks_and_feature_prefixes()
     test_ripple_surfaces_stay_in_the_named_feature_slice()
-    test_project_reality_context_extracts_bounded_read_only_evidence()
+    test_project_reality_context_extracts_full_read_only_evidence()
     test_project_reality_context_degrades_without_optional_sources()
     test_project_reality_reaches_intake_and_board_payloads()
     test_shared_surfaces_inference()

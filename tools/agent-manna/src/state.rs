@@ -1198,7 +1198,7 @@ fn derive(inputs: DeriveInputs<'_>) -> Result<Value, String> {
     let steward_catalog = crate::steward::load_catalog(root);
     let staffing_cache =
         crate::staffing::StaffingClassificationCache::from_catalog(steward_catalog.catalog());
-    let steward_snapshot = crate::steward::resolve_steward_snapshot_from(&steward_catalog, issues);
+    let steward_snapshot = crate::steward::resolve_steward_snapshot_from(root, &steward_catalog, issues);
     let responsibility = crate::responsibility::directory(
         root,
         issues,
@@ -1698,7 +1698,7 @@ fn wave_assignment_state(root: &Path, issues: &[Issue]) -> Result<Value, String>
         .unwrap_or_default();
     let (federation, relations) = federation_state(root, issues);
     let catalog = crate::steward::load_catalog(root);
-    let steward = crate::steward::resolve_steward_snapshot_from(&catalog, issues);
+    let steward = crate::steward::resolve_steward_snapshot_from(root, &catalog, issues);
     let staffing_cache =
         crate::staffing::StaffingClassificationCache::from_catalog(catalog.catalog());
     let staffing = load_staffing_policy();

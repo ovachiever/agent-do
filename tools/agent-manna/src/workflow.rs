@@ -250,6 +250,8 @@ struct PairTransaction {
     document: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sync: Option<HandoffSyncTransaction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steward_entry: Option<crate::steward::CatalogItem>,
     integrity: String,
 }
 
@@ -2814,6 +2816,25 @@ fn validate_transaction(
     transaction: &PairTransaction,
     key: &[u8],
 ) -> Result<(), String> {
+    if let Some(entry) = &transaction.steward_entry {
+        let before = transaction
+            .before
+            .as_ref()
+            .ok_or("Steward revision has no before row")?;
+        let after = transaction
+            .after
+            .as_ref()
+            .ok_or("Steward revision has no after row")?;
+        if transaction.action != PairAction::Rebind
+            || transaction.archive.is_none()
+            || entry.content_hash != crate::steward::item_content_hash(after)
+            || entry.steward_revised_from != before.handoff_digest
+            || entry.steward_revised_to != after.handoff_digest
+            || entry.work_kind == crate::steward::WorkKind::Check
+        {
+            return Err("Steward catalog entry does not bind this revision".into());
+        }
+    }
     if transaction.version != WORKFLOW_VERSION {
         return Err(format!(
             "unsupported pair transaction version {}",
@@ -2894,7 +2915,6 @@ fn validate_transaction(
                 return Err("rebind transaction is missing a board row".to_string());
             };
             if transaction.document.is_none()
-                || transaction.archive.is_some()
                 || !pairable(before.issue_type)
                 || !pairable(after.issue_type)
                 || before.prompt != after.prompt
@@ -2903,6 +2923,18 @@ fn validate_transaction(
                 return Err(
                     "rebind transaction has an invalid shape or lifecycle delta".to_string()
                 );
+            }
+            if let Some(archive) = &transaction.archive {
+                if before.issue_type != IssueType::Item
+                    || before.claimed_by.is_some()
+                    || !matches!(before.status, IssueStatus::Open | IssueStatus::Blocked)
+                    || Path::new(archive) != steward_archive_path(before)?
+                {
+                    return Err(
+                        "Steward revision requires an unclaimed paired item and canonical archive"
+                            .into(),
+                    );
+                }
             }
             (after, true, false)
         }
@@ -4251,7 +4283,59 @@ fn execute_transaction(
                 )
             })?;
             store.recover_replace_issue_with(before, after, || {
-                install_transaction_document(base, handoff, document)
+                let catalog_write = if let Some(entry) = &transaction.steward_entry {
+                    let mut catalog = match crate::steward::load_catalog(base) {
+                        crate::steward::CatalogLoad::Absent => {
+                            crate::steward::StewardCatalog::empty()
+                        }
+                        crate::steward::CatalogLoad::Present(catalog)
+                            if catalog.invalid_items.is_empty() =>
+                        {
+                            catalog
+                        }
+                        _ => {
+                            return Err(
+                                "Cannot revise a handoff with an invalid Steward catalog".into()
+                            )
+                        }
+                    };
+                    catalog.items.insert(after.id.clone(), entry.clone());
+                    Some(catalog.to_canonical_json()?)
+                } else {
+                    None
+                };
+                if let Some(archive) = &transaction.archive {
+                    // This callback runs under the row mutation lock. A claim
+                    // or seal that won first fails the before-row comparison.
+                    let path = safe_relative_path(base, handoff, false)?;
+                    let current = fs::read_to_string(base.join(path)).map_err(|e| e.to_string())?;
+                    let archive = safe_relative_path(base, Path::new(archive), true)?;
+                    if current != document {
+                        validate_document(before, &current)?;
+                        safe_create_dir_all(base, archive.parent().unwrap())?;
+                        let target = base.join(&archive);
+                        if target.exists() {
+                            if fs::read_to_string(&target).map_err(|e| e.to_string())? != current {
+                                return Err("Steward archive collision".into());
+                            }
+                        } else {
+                            atomic_write(&target, current.as_bytes(), false)?;
+                        }
+                    } else {
+                        // Crash recovery never completes a revision whose
+                        // original bytes were not durably archived first.
+                        let original =
+                            fs::read_to_string(base.join(&archive)).map_err(|e| e.to_string())?;
+                        validate_document(before, &original)?;
+                    }
+                }
+                install_transaction_document(base, handoff, document)?;
+                if let Some(text) = catalog_write {
+                    // The loop-prevention markers must survive a Python
+                    // process dying after seal but before its catalog commit.
+                    atomic_write_replace(&base.join(crate::steward::STEWARD_CATALOG_FILE), &text)?;
+                }
+                Ok(())
             })?;
         }
         PairAction::Rename => {
@@ -4641,6 +4725,7 @@ fn sync_handoff_presentation_with_order(
             readme_before,
             readme_after: plan.readme,
         }),
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -4799,6 +4884,7 @@ pub fn create_paired_issue(
         archive: None,
         document: Some(document),
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -4832,6 +4918,7 @@ pub fn attach_handoff(
         archive: None,
         document: Some(document),
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -4869,6 +4956,7 @@ pub fn detach_handoff(
         archive: Some(archive.to_string_lossy().into_owned()),
         document: None,
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -4893,6 +4981,7 @@ pub fn delete_paired_issue(
         archive: Some(archive.to_string_lossy().into_owned()),
         document: None,
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)
@@ -4932,6 +5021,7 @@ fn commit_rebind(
         archive: None,
         document: Some(document),
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -4952,6 +5042,75 @@ pub fn seal_handoff(
         .map_err(|error| format!("failed to read {}: {}", relative.display(), error))?;
     let document = update_frontmatter_for_issue(&existing, issue)?;
     commit_rebind(base, store, config, issue, issue, document)
+}
+
+fn steward_archive_path(issue: &Issue) -> Result<PathBuf, String> {
+    let digest = issue
+        .handoff_digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "Steward revision requires an existing seal".to_string())?;
+    Ok(PathBuf::from(format!(
+        ".handoff/.archive/steward-revisions/{}-{}.md",
+        issue.id,
+        &digest[..12]
+    )))
+}
+
+/// Replace a sealed, unclaimed draft via the ordinary recoverable pair
+/// transaction. No intermediate unsealed file is exposed to claim/dispatch.
+pub fn seal_steward_revision(
+    base: &Path,
+    store: &MannaStore,
+    config: &WorkflowConfig,
+    issue: &Issue,
+    expected_digest: &str,
+    expected_head: &str,
+    body: &str,
+    mut entry: Option<crate::steward::CatalogItem>,
+) -> Result<Issue, String> {
+    if issue.issue_type != IssueType::Item
+        || issue.claimed_by.is_some()
+        || !matches!(issue.status, IssueStatus::Open | IssueStatus::Blocked)
+        || issue.handoff_digest.as_deref() != Some(expected_digest)
+    {
+        return Err("Steward revision lost its unclaimed draft precondition".into());
+    }
+    let head = current_base_commit(base);
+    if !expected_head.is_empty() && head != expected_head {
+        return Err("Codebase changed during Steward review".into());
+    }
+    let relative = canonical_handoff_path(base, config, issue, issue.prompt.as_deref())?;
+    preflight_handoff(base, &relative)?;
+    let original = fs::read_to_string(base.join(&relative)).map_err(|e| e.to_string())?;
+    validate_document(issue, &original)?;
+    let (mut frontmatter, _) = split_handoff(&original)?;
+    frontmatter.base_commit = head;
+    let document = render_document(&frontmatter, &body.replace('\u{2014}', ": "))?;
+    let (after, document) = prepare_bound_issue(issue, document)?;
+    validate_document(&after, &document)?;
+    if let Some(entry) = &mut entry {
+        entry.content_hash = crate::steward::item_content_hash(&after);
+        entry.steward_revised_from = issue.handoff_digest.clone();
+        entry.steward_revised_to = after.handoff_digest.clone();
+        entry.readiness = crate::steward::Readiness::Ready;
+    }
+    let transaction = PairTransaction {
+        version: WORKFLOW_VERSION,
+        action: PairAction::Rebind,
+        issue_id: issue.id.clone(),
+        before: Some(issue.clone()),
+        after: Some(after.clone()),
+        handoff: relative.to_string_lossy().into_owned(),
+        archive: Some(steward_archive_path(issue)?.to_string_lossy().into_owned()),
+        document: Some(document),
+        sync: None,
+        steward_entry: entry,
+        integrity: String::new(),
+    };
+    run_transaction(base, store, config, transaction)?;
+    Ok(after)
 }
 
 /// Give a track that has no pair an existing document at its canonical path:
@@ -4990,6 +5149,7 @@ pub fn adopt_handoff(
         archive: None,
         document: Some(document),
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -5088,6 +5248,7 @@ fn upgrade_legacy_handoff(
         archive: None,
         document: Some(document),
         sync: None,
+        steward_entry: None,
         integrity: String::new(),
     };
     run_transaction(base, store, config, transaction)?;
@@ -6133,6 +6294,110 @@ mod tests {
     }
 
     #[test]
+    fn steward_revision_archives_and_seals_without_mutating_a_claim() {
+        let (temp, store, config) = setup();
+        let row = create_paired_issue(
+            temp.path(),
+            &store,
+            &config,
+            &issue("mn-aabbcc", "Repair owner"),
+            None,
+        )
+        .unwrap();
+        let path = temp.path().join(row.prompt.as_ref().unwrap());
+        let original = fs::read_to_string(&path).unwrap();
+        let (_, body) = split_handoff(&original).unwrap();
+        let upgraded = body.replace(
+            "## Work order\n",
+            "## Work order\n\nRepair the canonical owner.\n",
+        );
+        let revised = seal_steward_revision(
+            temp.path(),
+            &store,
+            &config,
+            &row,
+            row.handoff_digest.as_deref().unwrap(),
+            "",
+            &upgraded,
+            None,
+        )
+        .unwrap();
+        assert_ne!(row.handoff_digest, revised.handoff_digest);
+        assert_eq!(
+            fs::read_to_string(temp.path().join(steward_archive_path(&row).unwrap())).unwrap(),
+            original
+        );
+        validate_handoff(temp.path(), &config, &revised).unwrap();
+        let before_claim = fs::read(&path).unwrap();
+        let owner =
+            SessionIdentity::from_token("worker", "0123456789abcdef0123456789abcdef").unwrap();
+        store.claim_issue(&row.id, &owner).unwrap();
+        // Use the pre-claim snapshot: transaction CAS, not merely an early
+        // status check, must reject this stale decision without touching files.
+        assert!(seal_steward_revision(
+            temp.path(),
+            &store,
+            &config,
+            &revised,
+            revised.handoff_digest.as_deref().unwrap(),
+            "",
+            &upgraded,
+            None
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), before_claim);
+        assert_eq!(
+            store.load_issues().unwrap()[0].claimed_by.as_deref(),
+            Some("worker")
+        );
+    }
+
+    #[test]
+    fn steward_revision_preserves_unsealed_human_edits_and_refuses_wrong_base() {
+        let (temp, store, config) = setup();
+        let row = create_paired_issue(
+            temp.path(),
+            &store,
+            &config,
+            &issue("mn-aabbcc", "Repair owner"),
+            None,
+        )
+        .unwrap();
+        let path = temp.path().join(row.prompt.as_ref().unwrap());
+        let original = fs::read_to_string(&path).unwrap();
+        let (_, body) = split_handoff(&original).unwrap();
+        assert!(seal_steward_revision(
+            temp.path(),
+            &store,
+            &config,
+            &row,
+            row.handoff_digest.as_deref().unwrap(),
+            "changed-head",
+            body,
+            None
+        )
+        .is_err());
+        fs::write(&path, format!("{original}\nHuman edit\n")).unwrap();
+        let edited = fs::read(&path).unwrap();
+        assert!(seal_steward_revision(
+            temp.path(),
+            &store,
+            &config,
+            &row,
+            row.handoff_digest.as_deref().unwrap(),
+            "",
+            body,
+            None
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), edited);
+        assert!(!temp
+            .path()
+            .join(steward_archive_path(&row).unwrap())
+            .exists());
+    }
+
+    #[test]
     fn interrupted_board_init_recovers_before_identity_and_is_byte_stable() {
         let temp = TempDir::new().unwrap();
         Command::new("git")
@@ -7165,6 +7430,7 @@ mod tests {
             archive: None,
             document: Some(document),
             sync: None,
+            steward_entry: None,
             integrity: String::new(),
         };
         let key = load_recovery_key(temp.path(), true).unwrap();
@@ -7194,6 +7460,7 @@ mod tests {
             archive: Some(".handoff/.archive/mn-abc123-bound-project.md".to_string()),
             document: None,
             sync: None,
+            steward_entry: None,
             integrity: String::new(),
         };
         let key = [7_u8; 32];
@@ -7218,6 +7485,7 @@ mod tests {
             archive: Some(".handoff/.archive/mn-abc123-forged.md".to_string()),
             document: None,
             sync: None,
+            steward_entry: None,
             integrity: "hmac-sha256:00".to_string(),
         };
         fs::write(&path, serde_yaml::to_string(&transaction).unwrap()).unwrap();
@@ -7304,6 +7572,7 @@ mod tests {
             archive: None,
             document: Some(stale_document),
             sync: None,
+            steward_entry: None,
             integrity: String::new(),
         };
         let path = write_transaction(temp.path(), &config, &transaction).unwrap();
@@ -7342,6 +7611,7 @@ mod tests {
             archive: None,
             document: Some(document),
             sync: None,
+            steward_entry: None,
             integrity: String::new(),
         };
         write_transaction(temp.path(), &config, &transaction).unwrap();
@@ -7375,6 +7645,7 @@ mod tests {
             archive: None,
             document: Some(document),
             sync: None,
+            steward_entry: None,
             integrity: String::new(),
         };
         write_transaction(temp.path(), &config, &transaction).unwrap();
@@ -7805,6 +8076,7 @@ mod tests {
                 .unwrap(),
                 readme_after: plan.readme.clone(),
             }),
+            steward_entry: None,
             integrity: String::new(),
         };
         let journal = write_transaction(temp.path(), &config, &transaction).unwrap();
@@ -7866,6 +8138,7 @@ mod tests {
             archive: None,
             document: None,
             sync: Some(sync.clone()),
+            steward_entry: None,
             integrity: String::new(),
         };
         write_transaction(temp.path(), &config, &transaction).unwrap();

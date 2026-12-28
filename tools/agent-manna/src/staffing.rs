@@ -1929,6 +1929,11 @@ intents:
             issue.id.clone(),
             CatalogItem {
                 content_hash: cfg.issue_classification_hash(&issue),
+                author_family: None,
+                codebase_hash: None,
+                codebase_paths: None,
+                steward_revised_from: None,
+                steward_revised_to: None,
                 work_kind: WorkKind::Build,
                 display_title: "Prove native control".into(),
                 summary: "Proves native harness control.".into(),

@@ -22,6 +22,9 @@ from contextlib import contextmanager
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools/agent-manna/serve'))
+import steward  # noqa: E402
+
 REGISTRY = json.loads((ROOT / 'lib/runtimes.json').read_text())
 if REGISTRY['contract'] != 'agent-do-runtimes/1':
     raise ValueError('Unsupported runtime registry')
@@ -657,6 +660,35 @@ def reap_one(root, item_id, issue, target):
     return {'id': item_id, 'working_directory': str(path), 'branch': branch, 'sessions': killed, **settlement}
 
 
+def join_steward(root, item_id):
+    """Join the board's serialized intake, then require a current answer.
+
+    The subprocess shares Steward's run lock with detached seal-time intake.
+    A timeout, failed intake, or a moving codebase must never launch a worker.
+    """
+    if not steward._ai_enabled():
+        return False
+
+    def current():
+        rows = {r['id']: r for r in steward.load_board_issues(root)}
+        row = rows.get(item_id)
+        entry = steward.load_catalog(root)['items'].get(item_id, {})
+        if not row:
+            return False
+        return (entry.get('content_hash') == steward.item_content_hash(row)
+                and bool(entry.get('codebase_hash'))
+                and not steward.stale_rows([row], {'items': {item_id: entry}}, root=root))
+
+    if current():
+        return False
+    result = run([sys.executable, ROOT / 'tools/agent-manna/serve/steward.py',
+                  '--board', root, '--item', item_id, '--json'],
+                 cwd=root, timeout=180, check=False)
+    if result.returncode or not current():
+        raise Refused(f'{item_id}: Steward intake did not produce a current catalog entry')
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='agent-do manna')
     commands = parser.add_subparsers(dest='verb', required=True)
@@ -697,6 +729,14 @@ def main(argv=None):
                 validate_id(item_id)
                 if item_id not in rows:
                     raise Refused(f'{item_id}: absent from canonical state')
+                if not args.plan_only:
+                    try:
+                        joined = join_steward(root, item_id)
+                    except steward.CatalogError as exc:
+                        raise Refused(str(exc)) from exc
+                    if joined:
+                        state = core(binary, 'state', cwd=root)
+                        rows = {r['id']: r for r in state['all']}
                 plans.append(launch_plan(root, rows[item_id], core(binary, 'show', item_id, cwd=root), args))
             payload.update(mode='plan' if args.plan_only else 'dispatched', board_root=str(root))
             if args.plan_only:
@@ -705,6 +745,10 @@ def main(argv=None):
                 payload['launched'] = []
                 for plan in plans:
                     # Recheck the canonical issue and seal after any preceding launch.
+                    try:
+                        join_steward(root, plan['id'])
+                    except steward.CatalogError as exc:
+                        raise Refused(str(exc)) from exc
                     fresh = core(binary, 'state', cwd=root)
                     row = next((r for r in fresh['all'] if r['id'] == plan['id']), {})
                     current = launch_plan(root, row, core(binary, 'show', plan['id'], cwd=root), args)
