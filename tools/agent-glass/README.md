@@ -87,6 +87,8 @@ The 16 entries below count iOS Simulator/macOS as one core surface and Android/S
 
 Web `--watch` processes interactive events; `--passive` permits questions while blocking edits. Native and PDF windows run until closed. Local files are required for PDF and workbook operations.
 
+`--ios` and `--metro` attach to Xcode 27+ Device Hub or Xcode 26 and earlier Simulator windows. Device Hub inspection uses the device screen and excludes the host sidebar, toolbar and action bar.
+
 Workbook `open` selects its host through `AGENT_DO_GLASS_EXCEL_BACKEND`:
 
 | Backend | Behavior |

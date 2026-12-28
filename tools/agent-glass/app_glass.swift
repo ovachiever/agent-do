@@ -27,10 +27,16 @@ func box(_ frame: CGRect, _ content: CGRect) -> [Int] {
     frame.maxY / content.height, frame.maxX / content.width,
   ].map { Int((min(1, max(0, $0)) * 1000).rounded()) }
 }
+func isSimulatorHost(_ ownerName: String) -> Bool {
+  ["simulator", "device hub", "devicehub"].contains(ownerName.lowercased())
+}
+func isOSContentGroup(_ role: String, _ subrole: String, frame: CGRect, bounds: CGRect) -> Bool {
+  role == "AXGroup" && subrole.lowercased().hasSuffix("oscontentgroup")
+    && frame.width >= 100 && frame.height >= 100 && bounds.contains(frame)
+}
 func contentRect(_ window: CGRect, simulator: Bool, candidates: [CGRect]) -> CGRect {
   let valid = candidates.filter {
     $0.width >= 100 && $0.height >= 100 && window.contains($0)
-      && $0.height < window.height && $0.minY > window.minY
   }
   if simulator, let viewport = valid.max(by: { $0.width * $0.height < $1.width * $1.height }) {
     return viewport
@@ -41,6 +47,25 @@ func contentRect(_ window: CGRect, simulator: Bool, candidates: [CGRect]) -> CGR
   return CGRect(
     x: window.minX, y: window.minY + titlebar, width: window.width,
     height: max(0, window.height - titlebar))
+}
+func contentHierarchy(
+  _ bounds: CGRect, simulator: Bool, rows: [[String: Any]], viewports: [CGRect],
+  osContentGroups: [(path: String, frame: CGRect)]
+) -> (frame: CGRect, elements: [[String: Any]], measured: Bool) {
+  // Titlebar heuristics apply only to unnamed legacy viewports. An explicit OS
+  // content group remains authoritative even when it touches a window edge.
+  let candidates =
+    osContentGroups.isEmpty
+    ? viewports.filter { $0.height < bounds.height && $0.minY > bounds.minY }
+    : osContentGroups.map(\.frame)
+  let content = contentRect(bounds, simulator: simulator, candidates: candidates)
+  let contentPath = osContentGroups.first(where: { $0.frame == content })?.path
+  let elements = rows.filter { row in
+    guard let path = contentPath else { return true }
+    let id = row["id"] as? String ?? ""
+    return id == path || id.hasPrefix(path + ".")
+  }
+  return (content, elements, simulator && candidates.contains(content))
 }
 func decode(_ line: String) throws -> [String: Any] {
   guard let data = line.data(using: .utf8),
@@ -120,6 +145,7 @@ func windows(matchingArguments: Bool = true) -> [[String: Any]] {
     CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
     as? [[String: Any]] ?? []
   let screens = NSScreen.screens.map { cocoa($0.visibleFrame) }
+  var axWindowsByPID: [Int: [AXUIElement]] = [:]
   return rows.compactMap { row in
     guard (row[kCGWindowLayer as String] as? Int) == 0,
       let raw = row[kCGWindowBounds as String] as? [String: Any],
@@ -127,9 +153,22 @@ func windows(matchingArguments: Bool = true) -> [[String: Any]] {
       bounds.height >= 120
     else { return nil }
     let owner = row[kCGWindowOwnerName as String] as? String ?? ""
-    let title = row[kCGWindowName as String] as? String ?? ""
+    var title = row[kCGWindowName as String] as? String ?? ""
     let pid = row[kCGWindowOwnerPID as String] as? Int ?? 0
     let id = row[kCGWindowNumber as String] as? Int ?? 0
+    if title.isEmpty && isSimulatorHost(owner) && AXIsProcessTrusted() {
+      if axWindowsByPID[pid] == nil {
+        let app = AXUIElementCreateApplication(pid_t(pid))
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        axWindowsByPID[pid] = attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
+      }
+      let matches = axWindowsByPID[pid, default: []].filter {
+        let frame = axFrame($0)
+        return abs(frame.minX - bounds.minX) < 2 && abs(frame.minY - bounds.minY) < 2
+          && abs(frame.width - bounds.width) < 2 && abs(frame.height - bounds.height) < 2
+      }
+      if matches.count == 1 { title = axText(matches[0], kAXTitleAttribute) }
+    }
     if matchingArguments, let filter = argument("--app"),
       !owner.localizedCaseInsensitiveContains(filter)
         && !title.localizedCaseInsensitiveContains(filter)
@@ -227,10 +266,11 @@ func axText(_ element: AXUIElement, _ key: String) -> String {
 }
 func hierarchy(_ target: [String: Any]) -> [String: Any] {
   let bounds = jsonRect(target["bounds"])
-  let simulator = (target["owner_name"] as? String) == "Simulator"
+  let simulator = isSimulatorHost(target["owner_name"] as? String ?? "")
   let trusted = AXIsProcessTrusted()
   var rows: [[String: Any]] = []
   var viewports: [CGRect] = []
+  var osContentGroups: [(path: String, frame: CGRect)] = []
   if trusted, let pid = target["pid"] as? Int {
     let app = AXUIElementCreateApplication(pid_t(pid))
     AXUIElementSetMessagingTimeout(app, 0.25)
@@ -254,6 +294,9 @@ func hierarchy(_ target: [String: Any]) -> [String: Any] {
         let label = axText(node, kAXDescriptionAttribute)
         let identifier = axText(node, kAXIdentifierAttribute)
         let frame = axFrame(node)
+        if simulator && isOSContentGroup(role, subrole, frame: frame, bounds: bounds) {
+          osContentGroups.append((path, frame))
+        }
         let signature = (title + " " + label + " " + identifier + " " + subrole).lowercased()
         if simulator && (role == "AXGroup" || role == "AXImage")
           && ["device", "display", "screen", "canvas"].contains(where: { signature.contains($0) })
@@ -282,8 +325,12 @@ func hierarchy(_ target: [String: Any]) -> [String: Any] {
       walk(matches[0], 0, "0")
     }
   }
-  let content = contentRect(bounds, simulator: simulator, candidates: viewports)
-  rows = rows.map { row in
+  let truncated = rows.count >= 1500
+  let scoped = contentHierarchy(
+    bounds, simulator: simulator, rows: rows, viewports: viewports, osContentGroups: osContentGroups
+  )
+  let content = scoped.frame
+  rows = scoped.elements.map { row in
     var copy = row
     let frame = jsonRect(row["frame"])
     copy["frame"] = rectJSON(frame.offsetBy(dx: -content.minX, dy: -content.minY))
@@ -292,8 +339,8 @@ func hierarchy(_ target: [String: Any]) -> [String: Any] {
   return [
     "trusted": trusted, "window_bounds": rectJSON(bounds), "content_bounds": rectJSON(content),
     "content_bounds_source": simulator
-      ? (viewports.isEmpty ? "titlebar_estimate" : "accessibility") : "window",
-    "elements": rows, "truncated": rows.count >= 1500,
+      ? (scoped.measured ? "accessibility" : "titlebar_estimate") : "window",
+    "elements": rows, "truncated": truncated,
   ]
 }
 
@@ -1855,7 +1902,7 @@ class HUD: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
     if event.charactersIgnoringModifiers == "\\" {
       toggleCollapsed()
     } else if event.charactersIgnoringModifiers == "k",
-      target["owner_name"] as? String != "Simulator"
+      !isSimulatorHost(target["owner_name"] as? String ?? "")
     {
       askWholeScreen()
     }
@@ -2071,6 +2118,53 @@ func selfTest() throws {
   }
   let window = CGRect(x: 100, y: 50, width: 400, height: 800)
   let viewport = CGRect(x: 110, y: 90, width: 380, height: 740)
+  for owner in ["Simulator", "Device Hub", "DeviceHub", "DEVICE HUB", "simulator"] {
+    try check(isSimulatorHost(owner), "simulator host: " + owner)
+  }
+  try check(!isSimulatorHost("Finder"), "desktop host")
+  let hub = CGRect(x: 100, y: 50, width: 1100, height: 800)
+  let hubPhone = CGRect(x: 600, y: 140, width: 284.5, height: 618)
+  let canvas = CGRect(x: 340, y: 90, width: 850, height: 740)
+  for subrole in [
+    "iOSContentGroup", "tvOSContentGroup", "watchOSContentGroup",
+    "xrOSContentGroup", "visionOSContentGroup", "IOSCONTENTGROUP",
+  ] {
+    try check(isOSContentGroup("AXGroup", subrole, frame: hubPhone, bounds: hub), subrole)
+  }
+  try check(
+    !isOSContentGroup("AXToolbar", "iOSContentGroup", frame: hubPhone, bounds: hub),
+    "OS content requires group role")
+  try check(
+    !isOSContentGroup("AXGroup", "canvas.screen", frame: canvas, bounds: hub),
+    "canvas is not authoritative OS content")
+  try check(
+    !isOSContentGroup("AXGroup", "iOSContentGroup", frame: .zero, bounds: hub),
+    "reject empty OS content")
+  try check(
+    !isOSContentGroup("AXGroup", "iOSContentGroup", frame: hubPhone, bounds: window),
+    "reject OS content outside selected window")
+  let hubRows: [[String: Any]] = [
+    ["id": "0.0", "identifier": "TableRow.Device.UDID"],
+    ["id": "0.1", "role": "AXToolbar"],
+    ["id": "0.2", "subrole": "iOSContentGroup"],
+    ["id": "0.2.0", "role": "AXButton"],
+    ["id": "0.20", "identifier": "com.apple.devicekit.actionbar.control.home"],
+  ]
+  let scoped = contentHierarchy(
+    hub, simulator: true, rows: hubRows, viewports: [canvas],
+    osContentGroups: [("0.2", hubPhone)])
+  try check(scoped.frame == hubPhone && scoped.measured, "OS content outranks hub canvas")
+  try check(
+    scoped.elements.compactMap { $0["id"] as? String } == ["0.2", "0.2.0"],
+    "exclude sidebar, toolbar and actionbar, including path-prefix siblings")
+  let legacy = contentHierarchy(
+    window, simulator: true, rows: hubRows, viewports: [viewport], osContentGroups: [])
+  try check(legacy.frame == viewport && legacy.elements.count == hubRows.count, "legacy viewport")
+  let edgeContent = contentHierarchy(
+    hub, simulator: true, rows: hubRows, viewports: [canvas], osContentGroups: [("0.2", hub)])
+  try check(
+    edgeContent.frame == hub && edgeContent.elements.count == 2,
+    "edge-aligned OS content still excludes host chrome")
   try check(contentRect(window, simulator: true, candidates: [viewport]) == viewport, "AX viewport")
   try check(contentRect(window, simulator: true, candidates: []).minY == 88, "titlebar offset")
   try check(contentRect(window, simulator: false, candidates: []) == window, "desktop bounds")
