@@ -115,9 +115,9 @@ find_python_runtime() {
 
     if [[ "$source" == "discovered" ]]; then
         candidates=(
+            "$REPO_DIR/.venv/bin/python"
             "$(command -v python3 2>/dev/null || true)"
             "${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}"
-            "$REPO_DIR/.venv/bin/python"
             /opt/homebrew/bin/python3
             /usr/local/bin/python3
             /home/linuxbrew/.linuxbrew/bin/python3

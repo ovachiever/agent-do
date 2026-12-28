@@ -890,6 +890,7 @@ def extract_write_paths(
 ) -> list[str]:
     """Keep the ticket's edit floor, without turning cited inputs into writes."""
     found: list[str] = []
+    excluded = _non_target_paths(text, index)
     for match in PATH_TOKEN_RE.finditer(text):
         norm = normalize_path(
             match.group(1),
@@ -897,7 +898,7 @@ def extract_write_paths(
             explicit_text_paths=explicit_text_paths,
             allow_new_untracked=True,
         )
-        if not norm:
+        if not norm or _path_is_excluded(norm, excluded):
             continue
         prefix = text[: match.start()]
         mutation = MUTATION_PATH_RE.search(prefix)
@@ -907,6 +908,86 @@ def extract_write_paths(
             continue
         found.append(norm)
     return _dedupe(found)
+
+
+def _path_is_excluded(path: str, excluded: set[str]) -> bool:
+    return any(path == p or path.startswith(p.rstrip("/") + "/") for p in excluded)
+
+
+def _non_target_paths(text: str, index: RepoIndex) -> set[str]:
+    """Separate prohibitions and command citations from editable deliverables.
+
+    A path listed as a deliverable or explicitly edited stays a target even
+    when verification also names it. Prohibitions always take precedence.
+    """
+    prohibited: set[str] = set()
+    commands: set[str] = set()
+    deliverables: set[str] = set()
+    verification_level = None
+    shell_fence = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        heading = re.match(r"^(#{1,6})\s+(.+)", stripped)
+        if heading and not shell_fence:
+            level = len(heading[1])
+            if verification_level is not None and level <= verification_level:
+                verification_level = None
+            if re.search(
+                r"\b(?:verification|validation|checks|tests)\b", heading[2], re.I
+            ):
+                verification_level = level
+        fence = re.match(r"^(```+|~~~+)\s*(\w*)", stripped)
+        if fence:
+            shell_fence = not shell_fence and fence[2] in {
+                "bash",
+                "sh",
+                "shell",
+                "zsh",
+                "console",
+            }
+            continue
+        paths = extract_mentioned_paths(line, index)
+        if re.search(
+            r"\b(?:do\s+not|don't|never)\s+(?:touch|edit|modify|change|update)\b",
+            line,
+            re.I,
+        ):
+            prohibited.update(paths)
+            continue
+        if (
+            shell_fence
+            or verification_level is not None
+            or re.match(
+                r"^(?:[-*]\s+|\d+[.)]\s+)?(?:run|execute|verify|validate|check)\b",
+                stripped,
+                re.I,
+            )
+        ):
+            commands.update(paths)
+            if shell_fence or verification_level is not None:
+                continue
+        # Parenthetical tool invocations and explanatory prose are citations,
+        # not additional members of a bullet's deliverable list.
+        bullet = re.match(r"^(?:[-*]|\d+[.)])\s+", stripped)
+        list_body = stripped[bullet.end() :] if bullet else ""
+        first_path = PATH_TOKEN_RE.search(list_body)
+        listing = bool(
+            first_path and not list_body[: first_path.start()].strip("`\"' ")
+        )
+        for match in PATH_TOKEN_RE.finditer(line):
+            prefix = line[: match.start()]
+            explicit_edit = re.search(
+                r"\b(?:edit|update|modify|rewrite|patch|create|delete|remove|synchronize|sync|regenerate|repair)\b",
+                prefix,
+                re.I,
+            )
+            if explicit_edit and "(" in prefix[explicit_edit.end() :]:
+                explicit_edit = None
+            if explicit_edit or (listing and "(" not in prefix):
+                norm = normalize_path(match[1], index)
+                if norm:
+                    deliverables.add(norm)
+    return prohibited | (commands - deliverables)
 
 
 def _common_dir_depth(a: str, b: str) -> int:
@@ -1684,7 +1765,8 @@ def build_entry(
                 )
                 if norm:
                     paths.append(norm)
-    paths = _dedupe(paths)
+    excluded = _non_target_paths(source_text, ctx.index)
+    paths = [p for p in _dedupe(paths) if not _path_is_excluded(p, excluded)]
 
     shared: list[str] = infer_shared_surfaces(paths, ctx.index, source_text)
     if work_kind != "check":
@@ -1798,6 +1880,26 @@ def _model_call(
 
 LOCKFILES = {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "uv.lock"}
 NON_CODE_SUFFIXES = {".md", ".txt", ".rst", ".yaml", ".yml", ".json", ".toml", ".lock"}
+AMBIGUOUS_ENTRYPOINTS = {
+    "main",
+    "run",
+    "init",
+    "new",
+    "default",
+    "render",
+    "require",
+    "set",
+    "get",
+    "open",
+    "close",
+}
+CALLER_FANOUT_LIMIT = 25
+
+
+def _distinctive_identifier(name: str) -> bool:
+    return "_" in name or bool(
+        re.search(r"[A-Z]", name[1:]) and re.search(r"[a-z]", name)
+    )
 
 
 def _source_symbols(sources: dict[str, str], handoff: str) -> list[str]:
@@ -1813,12 +1915,11 @@ def _source_symbols(sources: dict[str, str], handoff: str) -> list[str]:
         if "." in identifier or "::" in identifier:
             if Path(identifier).suffix in NON_CODE_SUFFIXES:
                 continue
-            leaf = re.split(r"::|\.", identifier)[-1]
-            if len(leaf) >= 4:
+            parts = re.split(r"::|\.", identifier)
+            leaf = parts[-1]
+            if len(parts) == 2 and len(leaf) >= 4 and _distinctive_identifier(leaf):
                 names.add(leaf)
-        elif "_" in identifier or (
-            re.search(r"[A-Z]", identifier[1:]) and re.search(r"[a-z]", identifier)
-        ):
+        elif _distinctive_identifier(identifier):
             names.add(identifier)
     explicit = names.copy()
     for path, text in sources.items():
@@ -1836,16 +1937,25 @@ def _source_symbols(sources: dict[str, str], handoff: str) -> list[str]:
             except SyntaxError:
                 continue
         else:
+            # Preserve quoted strings while removing shell/Python-style and
+            # C-style comments before declaration matching.
+            code = re.sub(
+                r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|(/\*[\s\S]*?\*/|//[^\n]*|\#[^\n]*)""",
+                lambda match: match[1]
+                if match[1] is not None
+                else "\n" * match[0].count("\n"),
+                text,
+            )
             declared = set(
                 re.findall(
                     r"\b(?:pub\s+)?(?:async\s+)?(?:fn|func|function|def|class|struct|enum|interface|trait)\s+([A-Za-z_][A-Za-z_0-9]{2,})",
-                    text,
+                    code,
                 )
             )
         names.update(
             name for name in declared if not name.startswith("_") or name in explicit
         )
-    return sorted(names)
+    return sorted(names - AMBIGUOUS_ENTRYPOINTS)
 
 
 def _source_context(
@@ -1857,8 +1967,13 @@ def _source_context(
         text, ctx.index, explicit_text_paths=set(mentioned), read_only_paths=set()
     )
     previous = ctx.previous_entries.get(str(row["id"]), {})
+    excluded = _non_target_paths(text, ctx.index)
     paths = sorted(
-        set(mentioned + writes + (previous.get("footprint") or {}).get("paths", []))
+        p
+        for p in set(
+            mentioned + writes + (previous.get("footprint") or {}).get("paths", [])
+        )
+        if not _path_is_excluded(p, excluded)
     )
     targets = {
         p
@@ -1866,6 +1981,7 @@ def _source_context(
         if any(
             p == target or p.startswith(target.rstrip("/") + "/") for target in paths
         )
+        and not _path_is_excluded(p, excluded)
     }
     sources = {}
     skipped = []
@@ -1896,6 +2012,7 @@ def _source_context(
     names = _source_symbols(sources, handoff)
     callers: set[str] = set()
     references: dict[str, None] = {}
+    high_fanout_symbols = []
     if names and ctx.index.head:
         proc = subprocess.run(
             [
@@ -1909,7 +2026,6 @@ def _source_context(
                 ctx.index.head,
                 "--",
                 ".",
-                *[f":(exclude,literal){path}" for path in sorted(targets)],
                 *[f":(exclude,glob)**/{name}" for name in sorted(LOCKFILES)],
                 ":(exclude,glob)**/*.lock",
             ],
@@ -1920,6 +2036,11 @@ def _source_context(
         if proc.returncode not in {0, 1}:
             raise CatalogError("Could not inspect direct callers at HEAD")
         # -z separates path and line number without quoting unusual filenames.
+        symbol_pattern = re.compile(
+            r"(?<!\w)(?:" + "|".join(map(re.escape, names)) + r")(?!\w)"
+        )
+        symbol_files: dict[str, set[str]] = defaultdict(set)
+        matches = []
         remaining = proc.stdout
         while remaining:
             qualified, _, remaining = remaining.partition(b"\0")
@@ -1928,10 +2049,25 @@ def _source_context(
             path = qualified.decode("utf-8").removeprefix(ctx.index.head + ":")
             if path not in ctx.index.blobs:
                 continue
-            callers.add(path)
-            references[
-                f"{path}:{number.decode('ascii')}: {line.decode('utf-8', errors='replace')}"
-            ] = None
+            text = line.decode("utf-8", errors="replace")
+            matched_symbols = set(symbol_pattern.findall(text))
+            for symbol in matched_symbols:
+                symbol_files[symbol].add(path)
+            if path not in targets:
+                matches.append((path, number.decode("ascii"), text, matched_symbols))
+        high_fanout = {
+            symbol
+            for symbol, files in symbol_files.items()
+            if len(files) > CALLER_FANOUT_LIMIT
+        }
+        high_fanout_symbols = [
+            {"symbol": symbol, "file_count": len(symbol_files[symbol])}
+            for symbol in sorted(high_fanout)
+        ]
+        for path, number, text, matched_symbols in matches:
+            if matched_symbols - high_fanout:
+                callers.add(path)
+                references[f"{path}:{number}: {text}"] = None
     diff = ""
     prompt = row.get("prompt")
     if prompt and (ctx.root / prompt).resolve().is_relative_to(ctx.root.resolve()):
@@ -1965,6 +2101,7 @@ def _source_context(
         "already_in_repo_docs": already_in_repo_docs,
         "caller_paths": sorted(callers),
         "caller_references": list(references),
+        "high_fanout_symbols": high_fanout_symbols,
         "skipped_binary_or_lockfiles": skipped,
         "changes_since_draft": diff,
     }

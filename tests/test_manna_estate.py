@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -578,6 +579,42 @@ class WrapperContractTests(unittest.TestCase):
         result = self.run_estate("--json")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("pinned Python runtime is not Python 3.10+ with PyYAML", result.stderr)
+
+    def test_unpinned_discovery_prefers_repo_venv_and_preserves_explicit_authority(self) -> None:
+        fixture = Path(self.tmp.name) / "runtime repository"
+        wrapper = fixture / "tools/agent-manna/agent-manna"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_bytes(self.wrapper.read_bytes())
+        wrapper.chmod(0o755)
+        core = wrapper.parent / "target/debug/manna-core"
+        core.parent.mkdir(parents=True)
+        core.write_text("#!/bin/sh\nexit 0\n")
+        core.chmod(0o755)
+        repo_python = fixture / ".venv/bin/python"
+        path_python = fixture / "bin/python3"
+        for interpreter, label in ((repo_python, "repo"), (path_python, "path")):
+            interpreter.parent.mkdir(parents=True)
+            interpreter.write_text(
+                '#!/bin/sh\nif [ "$1" = "-c" ]; then\n'
+                f'  exec {shlex.quote(sys.executable)} "$@"\nfi\n'
+                f"printf '%s\\n' {shlex.quote(label)}\n"
+            )
+            interpreter.chmod(0o755)
+        state = fixture / "state"
+        env = {**self.env, "AGENT_DO_HOME": str(state),
+               "PATH": str(path_python.parent) + os.pathsep + os.environ["PATH"]}
+
+        def invoke():
+            return subprocess.run([str(wrapper), "estate", "--json"], env=env,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+
+        self.assertEqual(invoke(), "repo")
+        self.assertEqual((state / "python-path").read_text().strip(), str(repo_python))
+        env["AGENT_DO_PYTHON"] = str(path_python)
+        self.assertEqual(invoke(), "path")
+        env.pop("AGENT_DO_PYTHON")
+        (state / "python-path").write_text(str(path_python) + "\n")
+        self.assertEqual(invoke(), "path")
 
 
 if __name__ == "__main__":

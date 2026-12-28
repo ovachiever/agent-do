@@ -2852,11 +2852,68 @@ def test_architect_source_family_upgrade_and_codebase_drift() -> None:
         )
 
 
+def test_target_ownership_separates_commands_and_prohibitions() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {
+            "docs/guide.md": "Full guide\n",
+            "bin/generate.py": "def generator_owner(): pass\n",
+            "tools/protected.py": "def protected_owner(): pass\n",
+            "tests/check.py": "def verification_owner(): pass\n",
+            "source.py": "def source_owner(): pass\n",
+            "agent-do": "echo dispatch\n",
+        }
+        board = Board(Path(tmp), files=files)
+        handoff = """## Inputs
+- `docs/guide.md` (`bin/generate.py`)
+- Do NOT touch `tools/protected.py`.
+## Work order
+Update docs/guide.md.
+Run bin/generate.py and edit source.py.
+- `./agent-do`
+## Verification
+```bash
+python tests/check.py
+python bin/generate.py
+./agent-do check
+```
+## Completion
+Keep the deliverables intact.
+"""
+        row = {
+            "id": "mn-roles",
+            "title": "Update documentation",
+            "description": handoff,
+        }
+        ctx = steward.IntakeContext.build(board.repo, [row], steward.empty_catalog())
+        code = steward._source_context(row, handoff, ctx)
+        expected = {"docs/guide.md", "source.py", "agent-do"}
+        require(
+            set(code["paths"]) == expected, f"editable targets only: {code['paths']}"
+        )
+        require(
+            set(code["sources"]) == expected,
+            "command and prohibited source not expanded",
+        )
+        require(
+            not code["caller_references"], "excluded declarations never seed callers"
+        )
+        entry = steward.build_entry(row, {"paths": list(files)}, ctx, model=None)
+        require(
+            set(entry["footprint"]["paths"]) == expected,
+            "model cannot restore excluded ownership",
+        )
+        code = steward._source_context(row, handoff + "\nEdit tools/.\n", ctx)
+        require(
+            "tools/protected.py" not in code["sources"],
+            "a parent target cannot restore prohibited descendants",
+        )
+
+
 def test_source_symbols_require_code_evidence() -> None:
     names = steward._source_symbols(
         {
             "owner.py": "def public():\n    def nested(): pass\nasync def async_owner(): pass\nclass Thing: pass\ndef _hidden(): pass\ndef _named(): pass\n",
-            "owner.rs": "pub async fn rust_owner() {}\ntrait HostTrait {}\n",
+            "owner.rs": "pub async fn rust_owner() {}\ntrait HostTrait {}\n// fn comment_fake() {}\n/* class CommentFake {} */\n# function shell_fake\n",
             **{
                 f"guide{suffix}": "def prose(): pass\n"
                 for suffix in steward.NON_CODE_SUFFIXES
@@ -2864,7 +2921,8 @@ def test_source_symbols_require_code_evidence() -> None:
         },
         "`lint` `hygiene` `manna` staying(strictly) covering(foo) "
         "`FooBar` fooBar HTTPServer foo_bar module.symbol Type::method "
-        "`invoke(...)` `_named` module.go README.md registry.yaml app.swift",
+        "`invoke(...)` `_named` module.go README.md registry.yaml app.swift "
+        "hygiene.commands.lint module.code_symbol Type::callMethod `main()`",
     )
     require(
         set(names)
@@ -2879,8 +2937,8 @@ def test_source_symbols_require_code_evidence() -> None:
             "fooBar",
             "HTTPServer",
             "foo_bar",
-            "symbol",
-            "method",
+            "code_symbol",
+            "callMethod",
             "invoke",
         },
         f"only declarations and explicit code symbols: {names}",
@@ -2902,7 +2960,10 @@ def test_doc_handoff_context_stays_bounded_to_targets() -> None:
         for n in range(320):
             files[f"src/unrelated_{n:03}.py"] = (
                 "# lint hygiene manna staying covering documentation_only\n"
-                "release_notes()\n" + "# unrelated content\n" * 2000
+                "release_notes()\n"
+                + ("boundary_25()\n" if n < 25 else "")
+                + ("boundary_26()\n" if n < 26 else "")
+                + "# unrelated content\n" * 2000
             )
         board = Board(Path(tmp), files=files)
         handoff = (
@@ -2933,17 +2994,27 @@ def test_doc_handoff_context_stays_bounded_to_targets() -> None:
         # An explicitly cited symbol needs reference lines, never full caller blobs.
         with mock.patch.object(steward.subprocess, "run", wraps=subprocess.run) as run:
             code = steward._source_context(
-                row, handoff + " Inspect `release_notes`.", ctx
+                row,
+                handoff + " Inspect `release_notes`, `boundary_25`, and `boundary_26`.",
+                ctx,
             )
         reads = [c for c in run.call_args_list if c.args[0][1] == "cat-file"]
         require(len(reads) == 4, "read target blobs only, not 320 caller files")
         require(
-            len(code["caller_paths"]) == 320 and len(code["caller_references"]) == 320,
-            "all reference lines retained",
+            len(code["caller_paths"]) == 25 and len(code["caller_references"]) == 25,
+            "all specific reference lines retained",
         )
         require(
-            code["caller_references"][0] == "src/unrelated_000.py:2: release_notes()",
+            code["caller_references"][0] == "src/unrelated_000.py:3: boundary_25()",
             "path and line provenance",
+        )
+        require(
+            code["high_fanout_symbols"]
+            == [
+                {"symbol": "boundary_26", "file_count": 26},
+                {"symbol": "release_notes", "file_count": 320},
+            ],
+            "ambiguous fanout reported explicitly at the 25-file boundary",
         )
         require(
             set(code["sources"]) == {"registry.yaml", "docs/TOOLS.md"},
@@ -3062,6 +3133,7 @@ def test_already_shipped_blocks_readiness() -> None:
 
 
 def main() -> None:
+    test_target_ownership_separates_commands_and_prohibitions()
     test_source_symbols_require_code_evidence()
     test_doc_handoff_context_stays_bounded_to_targets()
     test_model_call_estimates_complete_messages_and_schema()

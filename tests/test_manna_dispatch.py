@@ -211,6 +211,24 @@ class Plans(unittest.TestCase):
             self.assertEqual(d.main(['dispatch', self.item['id'], '--json']), 2)
         launch.assert_not_called()
         self.assertIn('Steward intake', json.loads(out.getvalue())['error'])
+        self.assertIn('failed', json.loads(out.getvalue())['error'])
+
+    def test_steward_join_reports_json_errors_and_stderr(self):
+        for stdout, stderr, code, expected in (
+            (json.dumps({'intake': {'errors': [{'id': self.item['id'], 'error': 'input budget exceeded'}]}}), '', 1, 'input budget exceeded'),
+            (json.dumps({'error': 'catalog lock refused'}), '', 1, 'catalog lock refused'),
+            (json.dumps({'board': {'error': 'board review failed'}}), '', 0, 'board review failed'),
+            ('not json', 'missing module yaml', 1, 'missing module yaml'),
+            ('startup failed', '', 1, 'startup failed'),
+            (json.dumps({'intake': {'errors': [None]}, 'fresh': False}), '', 0, 'current catalog entry'),
+        ):
+            with self.subTest(expected=expected), \
+                 patch.object(d.steward, '_ai_enabled', return_value=True), \
+                 patch.object(d.steward, 'load_board_issues', return_value=[]), \
+                 patch.object(d.steward, 'load_catalog', return_value={'items': {}}), \
+                 patch.object(d, 'run', return_value=subprocess.CompletedProcess([], code, stdout, stderr)):
+                with self.assertRaisesRegex(d.Refused, expected):
+                    d.join_steward(self.root, self.item['id'])
 
     def test_caller_socket_selection_for_dispatch_and_reap(self):
         path = self.root / 'caller.sock'

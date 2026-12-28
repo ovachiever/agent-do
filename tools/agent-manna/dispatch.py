@@ -685,7 +685,26 @@ def join_steward(root, item_id):
                   '--board', root, '--item', item_id, '--json'],
                  cwd=root, timeout=180, check=False)
     if result.returncode or not current():
-        raise Refused(f'{item_id}: Steward intake did not produce a current catalog entry')
+        details = []
+        try:
+            receipt = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            receipt = None
+        if isinstance(receipt, dict):
+            details.append(receipt.get('error'))
+            intake = receipt.get('intake')
+            if isinstance(intake, dict) and isinstance(intake.get('errors'), list):
+                details.extend(error.get('error') for error in intake['errors']
+                               if isinstance(error, dict))
+            board = receipt.get('board')
+            if isinstance(board, dict):
+                details.append(board.get('error'))
+        detail = '; '.join(dict.fromkeys(value.strip() for value in details
+                                        if isinstance(value, str) and value.strip()))
+        if not detail:
+            detail = result.stderr.strip() or (result.stdout.strip() if receipt is None else '')
+        suffix = f': {detail}' if detail else ''
+        raise Refused(f'{item_id}: Steward intake did not produce a current catalog entry{suffix}')
     return True
 
 
