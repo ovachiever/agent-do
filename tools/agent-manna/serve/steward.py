@@ -14,7 +14,7 @@ One pipeline writes the git-tracked steward catalog (`steward-catalog/3`):
    `findings`. It runs on `manna sync`, and after an intake that leaves every
    ticket current.
 
-Rows bind ticket content and committed target/caller blobs. Intake uses the
+Rows bind ticket content and committed target blobs. Intake uses the
 configured `steward_intake` role with strict author-family exclusion; both
 input admission and output limits come from models.yaml.
 
@@ -29,6 +29,7 @@ transaction to archive, reseal, and persist revision markers together.
 from __future__ import annotations
 
 import argparse
+import ast
 import concurrent.futures
 import contextlib
 import fcntl
@@ -1768,12 +1769,12 @@ def _model_call(
 ) -> Any:
     """Send full context with admission at the router's candidate boundary.
 
-    UTF-8 bytes are a conservative token upper bound, including the schema.
+    Estimate tokens from the complete UTF-8 payload, including the schema.
     Refuse oversized context explicitly, never silently cut evidence. The
     router checks the actual selected model, including on provider fallback.
     """
     from ai_router import llm_call
-    from models import candidates, output_token_ceiling
+    from models import candidates, estimate_tokens, output_token_ceiling
 
     excluded = {author_family} if author_family else None
     chain = candidates(role, exclude_families=excluded, strict_family_exclusion=True)
@@ -1782,7 +1783,7 @@ def _model_call(
     # Output is clamped again by the router for the actual provider candidate;
     # do not drag the flagship down to a legacy fallback's output allowance.
     ceiling = max(output_token_ceiling(c["provider"], c["model"]) for c in chain)
-    size = len(json.dumps([messages, schema], ensure_ascii=False).encode("utf-8"))
+    size = estimate_tokens(json.dumps([messages, schema], ensure_ascii=False))
     return llm_call(
         role,
         messages,
@@ -1796,6 +1797,55 @@ def _model_call(
 
 
 LOCKFILES = {"Cargo.lock", "package-lock.json", "pnpm-lock.yaml", "uv.lock"}
+NON_CODE_SUFFIXES = {".md", ".txt", ".rst", ".yaml", ".yml", ".json", ".toml", ".lock"}
+
+
+def _source_symbols(sources: dict[str, str], handoff: str) -> list[str]:
+    """Find declarations and explicit code identifiers, never prose call shapes."""
+    names = set(re.findall(r"`([A-Za-z_][A-Za-z_0-9]*)\([^`]*\)`", handoff))
+    for match in re.finditer(
+        r"(?<![\w./-])[A-Za-z_][A-Za-z_0-9]*(?:(?:::|\.)[A-Za-z_][A-Za-z_0-9]*)*(?![\w./-])",
+        handoff,
+    ):
+        identifier = match.group()
+        if SOURCE_FILENAME_RE.fullmatch(identifier):
+            continue
+        if "." in identifier or "::" in identifier:
+            if Path(identifier).suffix in NON_CODE_SUFFIXES:
+                continue
+            leaf = re.split(r"::|\.", identifier)[-1]
+            if len(leaf) >= 4:
+                names.add(leaf)
+        elif "_" in identifier or (
+            re.search(r"[A-Z]", identifier[1:]) and re.search(r"[a-z]", identifier)
+        ):
+            names.add(identifier)
+    explicit = names.copy()
+    for path, text in sources.items():
+        if Path(path).suffix in NON_CODE_SUFFIXES:
+            continue
+        if Path(path).suffix == ".py":
+            try:
+                declared = {
+                    node.name
+                    for node in ast.parse(text).body
+                    if isinstance(
+                        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+                    )
+                }
+            except SyntaxError:
+                continue
+        else:
+            declared = set(
+                re.findall(
+                    r"\b(?:pub\s+)?(?:async\s+)?(?:fn|func|function|def|class|struct|enum|interface|trait)\s+([A-Za-z_][A-Za-z_0-9]{2,})",
+                    text,
+                )
+            )
+        names.update(
+            name for name in declared if not name.startswith("_") or name in explicit
+        )
+    return sorted(names)
 
 
 def _source_context(
@@ -1817,42 +1867,12 @@ def _source_context(
             p == target or p.startswith(target.rstrip("/") + "/") for target in paths
         )
     }
-    # Explicitly named functions/types, whether code-quoted or call syntax.
-    symbols = sorted(
-        set(
-            re.findall(
-                r"`([A-Za-z_][A-Za-z_0-9]*)(?:\([^`]*\))?`|\b([A-Za-z_][A-Za-z_0-9]*)\(",
-                handoff,
-            )
-        )
-    )
-    names = sorted({name for pair in symbols for name in pair if name})
-    callers: set[str] = set()
-    if names and ctx.index.head:
-        proc = subprocess.run(
-            [
-                "git",
-                "grep",
-                "-Ilz",
-                "-F",
-                "-w",
-                *[arg for name in names for arg in ("-e", name)],
-                ctx.index.head,
-                "--",
-            ],
-            cwd=ctx.root,
-            capture_output=True,
-            check=False,
-        )
-        if proc.returncode not in {0, 1}:
-            raise CatalogError("Could not inspect direct callers at HEAD")
-        callers = {
-            p.decode("utf-8").split(":", 1)[1] for p in proc.stdout.split(b"\0") if p
-        }
     sources = {}
     skipped = []
-    for path in sorted(targets | callers):
-        if path not in ctx.index.blobs or Path(path).name in LOCKFILES:
+    already_in_repo_docs = []
+    repo_docs = (ctx.reality.header.get("repo_docs") or {}) if ctx.reality else {}
+    for path in sorted(targets):
+        if Path(path).name in LOCKFILES or Path(path).suffix == ".lock":
             skipped.append(path)
             continue
         blob = subprocess.run(
@@ -1864,9 +1884,54 @@ def _source_context(
         try:
             if b"\0" in blob:
                 raise UnicodeError("binary")
-            sources[path] = blob.decode("utf-8")
+            content = blob.decode("utf-8")
         except UnicodeError:
             skipped.append(path)
+            continue
+        if repo_docs.get(path) == content:
+            already_in_repo_docs.append(path)
+        else:
+            sources[path] = content
+
+    names = _source_symbols(sources, handoff)
+    callers: set[str] = set()
+    references: dict[str, None] = {}
+    if names and ctx.index.head:
+        proc = subprocess.run(
+            [
+                "git",
+                "grep",
+                "-In",
+                "-z",
+                "-F",
+                "-w",
+                *[arg for name in names for arg in ("-e", name)],
+                ctx.index.head,
+                "--",
+                ".",
+                *[f":(exclude,literal){path}" for path in sorted(targets)],
+                *[f":(exclude,glob)**/{name}" for name in sorted(LOCKFILES)],
+                ":(exclude,glob)**/*.lock",
+            ],
+            cwd=ctx.root,
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode not in {0, 1}:
+            raise CatalogError("Could not inspect direct callers at HEAD")
+        # -z separates path and line number without quoting unusual filenames.
+        remaining = proc.stdout
+        while remaining:
+            qualified, _, remaining = remaining.partition(b"\0")
+            number, _, remaining = remaining.partition(b"\0")
+            line, _, remaining = remaining.partition(b"\n")
+            path = qualified.decode("utf-8").removeprefix(ctx.index.head + ":")
+            if path not in ctx.index.blobs:
+                continue
+            callers.add(path)
+            references[
+                f"{path}:{number.decode('ascii')}: {line.decode('utf-8', errors='replace')}"
+            ] = None
     diff = ""
     prompt = row.get("prompt")
     if prompt and (ctx.root / prompt).resolve().is_relative_to(ctx.root.resolve()):
@@ -1897,7 +1962,9 @@ def _source_context(
         "head": ctx.index.head,
         "paths": paths,
         "sources": sources,
-        "caller_paths": sorted(callers - targets),
+        "already_in_repo_docs": already_in_repo_docs,
+        "caller_paths": sorted(callers),
+        "caller_references": list(references),
         "skipped_binary_or_lockfiles": skipped,
         "changes_since_draft": diff,
     }
@@ -2010,8 +2077,8 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
     author_family = (
         runtime_author_family(ctx.author_runtime) if ctx.author_runtime else None
     ) or previous.get("author_family")
-    source_context = _source_context(row, handoff_text, ctx)
     reality = ctx.reality or ProjectRealityContext.build(ctx.root, [row])
+    source_context = _source_context(row, handoff_text, replace(ctx, reality=reality))
     ticket = {
         "id": str(row["id"]),
         "type": issue_type(row),
@@ -2063,11 +2130,7 @@ def intake_item(row: dict[str, Any], ctx: IntakeContext) -> dict[str, Any]:
     if author_family:
         entry["author_family"] = author_family
     entry["codebase_paths"] = sorted(
-        set(
-            source_context["paths"]
-            + entry["footprint"]["paths"]
-            + source_context["caller_paths"]
-        )
+        set(source_context["paths"] + entry["footprint"]["paths"])
     )
     entry["codebase_hash"] = item_codebase_hash(
         ctx.root, entry["codebase_paths"], ctx.index

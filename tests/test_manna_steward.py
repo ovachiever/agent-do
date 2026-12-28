@@ -2748,7 +2748,8 @@ def test_architect_source_family_upgrade_and_codebase_drift() -> None:
         )
         require(
             "src/caller.py" in code["caller_paths"]
-            and "owner()" in code["sources"]["src/caller.py"],
+            and "src/caller.py:2: owner()" in code["caller_references"]
+            and "src/caller.py" not in code["sources"],
             "direct callers",
         )
         require(
@@ -2797,6 +2798,17 @@ def test_architect_source_family_upgrade_and_codebase_drift() -> None:
             "forced intake must not rewrite its own draft",
         )
         old_hash = entry["codebase_hash"]
+        (board.repo / "src/caller.py").write_text("owner()\n# caller-only change\n")
+        board.git("add", "src/caller.py")
+        board.git("commit", "-qm", "Unrelated caller change")
+        require(
+            steward.is_board_warm(board.repo),
+            "caller-only drift must not stale the ticket",
+        )
+        require(
+            "src/caller.py" not in entry["codebase_paths"],
+            "caller references must not expand target invalidation",
+        )
         (board.repo / "src/owner.py").write_text("def owner():\n    return 3\n")
         board.git("add", "src/owner.py")
         board.git("commit", "-qm", "New owner behavior")
@@ -2838,6 +2850,138 @@ def test_architect_source_family_upgrade_and_codebase_drift() -> None:
         require(
             path.read_bytes() == revised, "claimed/in_progress handoffs cannot change"
         )
+
+
+def test_source_symbols_require_code_evidence() -> None:
+    names = steward._source_symbols(
+        {
+            "owner.py": "def public():\n    def nested(): pass\nasync def async_owner(): pass\nclass Thing: pass\ndef _hidden(): pass\ndef _named(): pass\n",
+            "owner.rs": "pub async fn rust_owner() {}\ntrait HostTrait {}\n",
+            **{
+                f"guide{suffix}": "def prose(): pass\n"
+                for suffix in steward.NON_CODE_SUFFIXES
+            },
+        },
+        "`lint` `hygiene` `manna` staying(strictly) covering(foo) "
+        "`FooBar` fooBar HTTPServer foo_bar module.symbol Type::method "
+        "`invoke(...)` `_named` module.go README.md registry.yaml app.swift",
+    )
+    require(
+        set(names)
+        == {
+            "public",
+            "async_owner",
+            "Thing",
+            "_named",
+            "rust_owner",
+            "HostTrait",
+            "FooBar",
+            "fooBar",
+            "HTTPServer",
+            "foo_bar",
+            "symbol",
+            "method",
+            "invoke",
+        },
+        f"only declarations and explicit code symbols: {names}",
+    )
+
+
+def test_doc_handoff_context_stays_bounded_to_targets() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        files = {
+            "README.md": "# Guide\ndef documentation_only(): pass\n",
+            "AGENTS.md": "# Instructions\n",
+            "registry.yaml": "name: manna\n",
+            "docs/TOOLS.md": "# Tools\n",
+            "Cargo.lock": "release_notes()\n",
+            "nested/uv.lock": "release_notes()\n",
+            "nested/package-lock.json": "release_notes()\n",
+            "nested/binary.dat": "\0release_notes()\n",
+        }
+        for n in range(320):
+            files[f"src/unrelated_{n:03}.py"] = (
+                "# lint hygiene manna staying covering documentation_only\n"
+                "release_notes()\n" + "# unrelated content\n" * 2000
+            )
+        board = Board(Path(tmp), files=files)
+        handoff = (
+            "Update `lint`, `hygiene`, `manna` covering(all tools), staying(strictly scoped). "
+            "Edit README.md, AGENTS.md, registry.yaml, docs/TOOLS.md."
+        )
+        row = {"id": "mn-docs", "title": "Documentation", "description": handoff}
+        ctx = steward.IntakeContext.build(board.repo, [row], steward.empty_catalog())
+        with mock.patch.object(steward.subprocess, "run", wraps=subprocess.run) as run:
+            code = steward._source_context(row, handoff, ctx)
+        require(
+            set(code["sources"]) == {"registry.yaml", "docs/TOOLS.md"},
+            "only nonduplicated targets",
+        )
+        require(
+            code["already_in_repo_docs"] == ["AGENTS.md", "README.md"],
+            "repo docs included once",
+        )
+        require(
+            not code["caller_paths"] and not code["caller_references"],
+            "prose must not select callers",
+        )
+        require(
+            not any(c.args[0][1] == "grep" for c in run.call_args_list),
+            "prose must not trigger grep",
+        )
+
+        # An explicitly cited symbol needs reference lines, never full caller blobs.
+        with mock.patch.object(steward.subprocess, "run", wraps=subprocess.run) as run:
+            code = steward._source_context(
+                row, handoff + " Inspect `release_notes`.", ctx
+            )
+        reads = [c for c in run.call_args_list if c.args[0][1] == "cat-file"]
+        require(len(reads) == 4, "read target blobs only, not 320 caller files")
+        require(
+            len(code["caller_paths"]) == 320 and len(code["caller_references"]) == 320,
+            "all reference lines retained",
+        )
+        require(
+            code["caller_references"][0] == "src/unrelated_000.py:2: release_notes()",
+            "path and line provenance",
+        )
+        require(
+            set(code["sources"]) == {"registry.yaml", "docs/TOOLS.md"},
+            "caller blobs excluded",
+        )
+        require(
+            all(code["sources"][p] == files[p] for p in code["sources"]),
+            "full target text retained",
+        )
+
+        # A working-tree doc differing from HEAD cannot replace its target blob.
+        (board.repo / "README.md").write_text("Local uncommitted guide\n")
+        ctx = steward.IntakeContext.build(board.repo, [row], steward.empty_catalog())
+        code = steward._source_context(row, handoff, ctx)
+        require(
+            code["sources"]["README.md"] == files["README.md"],
+            "deduplicate by exact content, not filename",
+        )
+        require(
+            code["already_in_repo_docs"] == ["AGENTS.md"],
+            "changed guidance must retain both versions",
+        )
+
+
+def test_model_call_estimates_complete_messages_and_schema() -> None:
+    from models import estimate_tokens
+
+    messages = [{"role": "user", "content": "é🙂" * 100}]
+    schema = {"type": "object", "description": "full schema" * 100}
+    with mock.patch("ai_router.llm_call") as call:
+        steward._model_call("steward_intake", messages, schema)
+    payload = json.dumps([messages, schema], ensure_ascii=False)
+    require(
+        call.call_args.kwargs["input_tokens"] == estimate_tokens(payload),
+        "shared estimator includes schema",
+    )
+    require(call.call_args.args[1] == messages, "messages remain complete")
+    require(call.call_args.kwargs["json_schema"] == schema, "schema remains complete")
 
 
 def test_architect_refuses_invalid_upgrade_and_budget_overflow() -> None:
@@ -2918,6 +3062,9 @@ def test_already_shipped_blocks_readiness() -> None:
 
 
 def main() -> None:
+    test_source_symbols_require_code_evidence()
+    test_doc_handoff_context_stays_bounded_to_targets()
+    test_model_call_estimates_complete_messages_and_schema()
     test_architect_source_family_upgrade_and_codebase_drift()
     test_architect_refuses_invalid_upgrade_and_budget_overflow()
     test_already_shipped_blocks_readiness()

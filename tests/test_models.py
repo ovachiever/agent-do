@@ -21,6 +21,7 @@ from models import (  # noqa: E402
     apply_doctor_fixes,
     candidates,
     doctor_report,
+    estimate_tokens,
     generation_params,
     input_token_budget,
     load_config,
@@ -283,6 +284,22 @@ class CrossLabModelsTests(unittest.TestCase):
             candidates("steward_intake", exclude_families=excluded), original
         )
         self.assertEqual(candidates("steward_intake", exclude_families={" "}), original)
+
+    def test_token_estimator_utf8_and_rounding(self) -> None:
+        for payload, expected in (
+            ("", 0),
+            (b"", 0),
+            ("a", 1),
+            ("abc", 1),
+            ("abcd", 2),
+            ("abcdef", 2),
+            ("abcdefg", 3),
+            ("é", 1),
+            ("🙂", 2),
+            (b"\xff\x00\xfe\x01", 2),
+        ):
+            with self.subTest(payload=payload):
+                self.assertEqual(estimate_tokens(payload), expected)
 
     def test_declared_token_limits_and_invalid_authority(self) -> None:
         self.assertEqual(input_token_budget("anthropic", "claude-opus-5-5"), 750000)

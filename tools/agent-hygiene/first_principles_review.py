@@ -460,9 +460,8 @@ def build_review_packet(root, manifest, paths, environ=None, contents=None):
         "CALLERS AND SIBLING ADAPTERS\n" + _caller_map(root, paths, contents, old)
     )
     evidence = "\n\n".join(sections)
-    # One UTF-8 byte per token is conservative for all supported tokenizers.
     # Refuse an oversized complete packet instead of silently truncating evidence.
-    if len((SYSTEM_PROMPT + evidence).encode()) > budget:
+    if models.estimate_tokens(SYSTEM_PROMPT + evidence) > budget:
         raise ValueError(
             "Complete review evidence exceeds the configured model input budget"
         )

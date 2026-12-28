@@ -194,6 +194,15 @@ def _declared_token_limit(
     return limit
 
 
+def estimate_tokens(payload: str | bytes) -> int:
+    """Estimate prose, JSON, and code tokens at three UTF-8 bytes per token.
+
+    This conservative sizing heuristic is not an exact tokenizer count.
+    """
+    data = payload.encode("utf-8") if isinstance(payload, str) else payload
+    return (len(data) + 2) // 3
+
+
 def input_token_budget(
     provider: str,
     model: str,

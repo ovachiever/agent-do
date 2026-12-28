@@ -251,6 +251,21 @@ class FirstPrinciplesReview(unittest.TestCase):
                 )
                 self.assertEqual(budget.call_args.kwargs["fraction"], 0.75)
 
+    def test_packet_admission_uses_token_estimate_with_exact_boundary(self):
+        self.substantive()
+        packet = review.build_review_packet(self.root, self.manifest, ["source.py"], {})
+        payload = "".join(message["content"] for message in packet["messages"])
+        tokens = models.estimate_tokens(payload)
+        self.assertLess(tokens, len(payload.encode("utf-8")))
+        with patch.object(models, "input_token_budget", return_value=tokens):
+            admitted = review.build_review_packet(
+                self.root, self.manifest, ["source.py"], {}
+            )
+        self.assertEqual(admitted["messages"], packet["messages"])
+        with patch.object(models, "input_token_budget", return_value=tokens - 1):
+            with self.assertRaisesRegex(ValueError, "Complete review evidence"):
+                review.build_review_packet(self.root, self.manifest, ["source.py"], {})
+
     def test_oversized_packet_is_not_silently_truncated(self):
         self.substantive()
         with patch.object(models, "input_token_budget", return_value=10):
