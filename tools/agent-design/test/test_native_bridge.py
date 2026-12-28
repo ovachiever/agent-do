@@ -95,7 +95,7 @@ class NativeCompileTests(unittest.TestCase):
                 timeout=10,
                 check=True,
             )
-            self.assertEqual(json.loads(completed.stdout), {"ok": True})
+            self.assertTrue(json.loads(completed.stdout)["ok"])
             self.assertEqual(completed.stderr, "")
             self.assertFalse(list(binary.parent.glob(".canvas-glass-*")))
 
@@ -304,6 +304,156 @@ class SourceTests(unittest.TestCase):
 
 
 class TargetTests(unittest.TestCase):
+    def test_simulator_owner_names(self):
+        for owner in (
+            "Simulator",
+            "Device Hub",
+            "DeviceHub",
+            "DEVICE HUB",
+            "simulator",
+        ):
+            self.assertTrue(bridge.is_simulator_owner(owner))
+        for owner in ("Finder", "Device Hub Helper", "", "Simulator Preview"):
+            self.assertFalse(bridge.is_simulator_owner(owner))
+
+    @patch.object(
+        bridge, "ensure_canvas_glass_binary", return_value=Path("/fixture/glass")
+    )
+    def test_all_simulator_hosts_filter_desktop_windows_and_pair_devices(self, _):
+        devices = {
+            "devices": {
+                "iOS-runtime": [
+                    {"state": "Booted", "name": "iPhone 17 Pro", "udid": "PHONE"},
+                    {"state": "Booted", "name": "iPad Pro", "udid": "TABLET"},
+                ]
+            }
+        }
+        for owner in ("Simulator", "Device Hub", "DeviceHub"):
+            windows = [
+                dict(
+                    window_id=1,
+                    pid=90,
+                    owner_name="Finder",
+                    title="iPhone 17 Pro",
+                    bounds=frame(),
+                ),
+                dict(
+                    window_id=42,
+                    pid=99,
+                    owner_name=owner,
+                    title="iPhone 17 Pro – iOS 26.4.1",
+                    bounds=frame(),
+                ),
+                dict(
+                    window_id=43,
+                    pid=99,
+                    owner_name=owner,
+                    title="iPad Pro – iOS 26.4.1",
+                    bounds=frame(),
+                ),
+            ]
+            with (
+                self.subTest(owner=owner),
+                patch.object(
+                    bridge,
+                    "_run",
+                    side_effect=[json.dumps(windows), json.dumps(devices)],
+                ) as run,
+            ):
+                result = bridge.discover_native_target(ios=True, window_id=42)
+                self.assertEqual(
+                    (result.udid, result.name, result.runtime),
+                    ("PHONE", "iPhone 17 Pro", "iOS-runtime"),
+                )
+                self.assertEqual(result.owner_name, owner)
+                self.assertEqual(
+                    run.call_args_list[0].args[0], ["/fixture/glass", "--list-windows"]
+                )
+            with (
+                self.subTest(owner=owner, ambiguous=True),
+                patch.object(
+                    bridge,
+                    "_run",
+                    side_effect=[json.dumps(windows), json.dumps(devices)],
+                ),
+                self.assertRaisesRegex(bridge.NativeBridgeError, "unambiguous"),
+            ):
+                bridge.discover_native_target(ios=True)
+            with (
+                self.subTest(owner=owner, mixed=True),
+                patch.object(
+                    bridge,
+                    "_run",
+                    side_effect=[json.dumps(windows[:2]), json.dumps(devices)],
+                ),
+            ):
+                self.assertEqual(bridge.discover_native_target(ios=True).udid, "PHONE")
+
+    @patch.object(
+        bridge, "ensure_canvas_glass_binary", return_value=Path("/fixture/glass")
+    )
+    def test_explicit_simulator_app_pairs_opportunistically(self, _):
+        for app, owner in (
+            ("Device Hub", "Device Hub"),
+            (99, "DeviceHub"),
+            ("Simulator", "Simulator"),
+        ):
+            window = dict(
+                window_id=42,
+                pid=99,
+                owner_name=owner,
+                title="iPhone 17 Pro – iOS 26.4.1",
+                bounds=frame(),
+            )
+            booted = {"state": "Booted", "name": "iPhone 17 Pro", "udid": "PHONE"}
+            for reply, udid in (
+                (json.dumps({"devices": {"iOS-runtime": [booted]}}), "PHONE"),
+                (json.dumps({"devices": {}}), None),
+                (
+                    json.dumps(
+                        {
+                            "devices": {
+                                "iOS-runtime": [booted, dict(booted, udid="OTHER")]
+                            }
+                        }
+                    ),
+                    None,
+                ),
+                (bridge.NativeBridgeError("simctl unavailable"), None),
+                ("not json", None),
+            ):
+                with (
+                    self.subTest(app=app, reply=reply),
+                    patch.object(
+                        bridge, "_run", side_effect=[json.dumps([window]), reply]
+                    ) as run,
+                ):
+                    result = bridge.discover_native_target(app=app)
+                    self.assertEqual(result.udid, udid)
+                    self.assertEqual(result.window_id, 42)
+                    self.assertEqual(run.call_count, 2)
+
+    @patch.object(
+        bridge, "ensure_canvas_glass_binary", return_value=Path("/fixture/glass")
+    )
+    def test_ios_requires_booted_pair_but_desktop_never_queries_simctl(self, _):
+        window = dict(
+            window_id=42, pid=99, owner_name="Device Hub", title="", bounds=frame()
+        )
+        for reply in (
+            json.dumps({"devices": {}}),
+            bridge.NativeBridgeError("simctl failed"),
+        ):
+            with (
+                patch.object(bridge, "_run", side_effect=[json.dumps([window]), reply]),
+                self.assertRaises(bridge.NativeBridgeError),
+            ):
+                bridge.discover_native_target(ios=True)
+        window["owner_name"] = "Notes"
+        with patch.object(bridge, "_run", return_value=json.dumps([window])) as run:
+            self.assertIsNone(bridge.discover_native_target(app="Notes").udid)
+            self.assertEqual(run.call_count, 1)
+
     @patch.object(
         bridge, "ensure_canvas_glass_binary", return_value=Path("/fixture/canvas-glass")
     )

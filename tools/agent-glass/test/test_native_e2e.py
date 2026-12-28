@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, redirect_stdout, redirect_stderr
+from dataclasses import replace
 import io
 import json
 import os
@@ -284,6 +285,24 @@ class NativeIntegrationTests(unittest.TestCase):
         ):
             with self.subTest(argv=argv):
                 self.assertNotEqual((glass.main(argv) if argv[0] == "open" else design.main(argv)), 0)
+
+    def test_simulator_and_device_hub_open_and_audit(self):
+        for owner in ("Simulator", "Device Hub", "DeviceHub"):
+            native = replace(self.target, owner_name=owner)
+            with self.subTest(owner=owner), patch.object(
+                canvas, "discover_native_target", return_value=native
+            ), patch.object(audit, "discover_native_target", return_value=native):
+                self.closed = False
+                self.events = [{"kind": "closed"}]
+                self.assertEqual(glass.main(["open", "--ios"]), 0)
+                self.assertTrue(self.closed)
+                self.output.seek(0)
+                self.output.truncate()
+                self.assertEqual(design.main(["audit", "--ios", "--no-vision", "--json"]), 0)
+                report = json.loads(self.output.getvalue())
+                receipt = json.loads(Path(report["receipt_path"]).read_text())
+                self.assertTrue(receipt["clean"])
+                self.assertEqual(receipt["rules_checked"], 10)
 
     def test_glass_annotations_edit_and_undo_tsx_and_swift(self):
         for ext, content in (

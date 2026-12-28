@@ -6,6 +6,43 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+resolve_simulator_app_path() {
+    if [[ -n "${AGENT_DO_SIMULATOR_APP:-}" ]]; then
+        printf '%s\n' "$AGENT_DO_SIMULATOR_APP"
+        return
+    fi
+    local dev_dir candidate
+    dev_dir="$(xcode-select -p 2>/dev/null)" || dev_dir=""
+    if [[ -n "$dev_dir" ]]; then
+        for candidate in "$(dirname "$dev_dir")/Applications/DeviceHub.app" \
+                         "$dev_dir/Applications/Simulator.app"; do
+            if [[ -d "$candidate" ]]; then
+                printf '%s\n' "$candidate"
+                return
+            fi
+        done
+    fi
+    for candidate in /Applications/Xcode.app/Contents/Applications/DeviceHub.app \
+                     /Applications/Xcode.app/Contents/Developer/Applications/Simulator.app; do
+        if [[ -d "$candidate" ]]; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
+    return 0
+}
+
+resolve_simulator_process_name() {
+    local sim_app
+    sim_app="$(resolve_simulator_app_path)"
+    if [[ "${sim_app##*/}" == "DeviceHub.app" ]] || \
+       { pgrep -x DeviceHub >/dev/null 2>&1 && ! pgrep -x Simulator >/dev/null 2>&1; }; then
+        printf '%s\n' 'Device Hub'
+    else
+        printf '%s\n' 'Simulator'
+    fi
+}
+
 show_help() {
     cat << 'EOF'
 agent-ios - Complete iOS Simulator control
@@ -184,7 +221,13 @@ cmd_boot() {
 
     echo "Booting simulator..."
     xcrun simctl boot "$udid" 2>/dev/null || true
-    open -a Simulator
+    local sim_app
+    sim_app="$(resolve_simulator_app_path)"
+    if [[ -n "$sim_app" ]]; then
+        open -a "$sim_app"
+    else
+        open -b com.apple.dt.Devices 2>/dev/null || open -a Simulator
+    fi
 
     # Wait for boot with visual feedback
     for i in {1..30}; do
@@ -502,17 +545,26 @@ cmd_tap() {
         echo "Tapped at ($x, $y) [simctl]"
     else
         # Fallback to AppleScript click
-        osascript << EOF
-tell application "Simulator" to activate
+        local sim_app sim_process
+        sim_app="$(resolve_simulator_app_path)"
+        sim_process="$(resolve_simulator_process_name)"
+        osascript - "${sim_app:-$sim_process}" "$sim_process" "$x" "$y" << 'APPLESCRIPT'
+on run argv
+set simApp to item 1 of argv
+set simProcess to item 2 of argv
+set tapX to (item 3 of argv) as number
+set tapY to (item 4 of argv) as number
+tell application simApp to activate
 delay 0.3
 tell application "System Events"
-    tell process "Simulator"
+    tell process simProcess
         set frontmost to true
         delay 0.1
-        click at {$x, $y}
+        click at {tapX, tapY}
     end tell
 end tell
-EOF
+end run
+APPLESCRIPT
         echo "Tapped at ($x, $y) [applescript]"
     fi
 }
@@ -530,22 +582,14 @@ cmd_swipe() {
         return 1
     fi
 
-    # Try simctl io input first
-    if xcrun simctl io "$udid" input swipe "$x1" "$y1" "$x2" "$y2" 2>/dev/null; then
+    if command -v idb &>/dev/null && \
+       idb ui swipe --udid "$udid" --duration "$duration" "$x1" "$y1" "$x2" "$y2" 2>/dev/null; then
+        echo "Swiped from ($x1,$y1) to ($x2,$y2) [idb]"
+    elif xcrun simctl io "$udid" input swipe "$x1" "$y1" "$x2" "$y2" 2>/dev/null; then
         echo "Swiped from ($x1,$y1) to ($x2,$y2)"
     else
-        # Fallback to AppleScript drag
-        osascript << EOF
-tell application "Simulator" to activate
-delay 0.2
-tell application "System Events"
-    tell process "Simulator"
-        set frontmost to true
-        -- Perform drag gesture
-    end tell
-end tell
-EOF
-        echo "Swiped from ($x1,$y1) to ($x2,$y2)"
+        echo "Error: Swipe failed; neither idb nor simctl could perform the gesture" >&2
+        return 1
     fi
 }
 
@@ -601,8 +645,22 @@ cmd_shake() {
     local udid=$(require_booted) || return 1
     xcrun simctl io "$udid" input shake 2>/dev/null || {
         # Fallback via menu
-        osascript -e 'tell application "Simulator" to activate' \
-                  -e 'tell application "System Events" to keystroke "z" using {control down, command down}'
+        local sim_app sim_process
+        sim_app="$(resolve_simulator_app_path)"
+        sim_process="$(resolve_simulator_process_name)"
+        osascript - "${sim_app:-$sim_process}" "$sim_process" << 'APPLESCRIPT'
+on run argv
+set simApp to item 1 of argv
+set simProcess to item 2 of argv
+tell application simApp to activate
+tell application "System Events"
+    tell process simProcess
+        set frontmost to true
+        keystroke "z" using {control down, command down}
+    end tell
+end tell
+end run
+APPLESCRIPT
     }
     echo "Device shaken"
 }

@@ -25,6 +25,11 @@ from urllib.parse import unquote, urljoin, urlparse, urlunparse
 from urllib.request import urlopen
 
 TOOL = Path(__file__).resolve().parent
+SIMULATOR_OWNERS = frozenset({"simulator", "device hub", "devicehub"})
+
+
+def is_simulator_owner(owner_name: str) -> bool:
+    return owner_name.casefold() in SIMULATOR_OWNERS
 
 
 class NativeBridgeError(RuntimeError):
@@ -93,16 +98,27 @@ def discover_native_target(
     if ios and app is not None:
         raise NativeBridgeError("Choose ios or app, not both")
     args = [str(ensure_canvas_glass_binary()), "--list-windows"]
-    if ios:
-        args += ["--app", "Simulator"]
-    elif app is not None:
+    if app is not None:
         args += ["--pid" if str(app).isdigit() else "--app", str(app)]
     windows = json.loads(_run(args))
+    if ios:
+        windows = [w for w in windows if is_simulator_owner(w.get("owner_name", ""))]
     if window_id is not None:
         windows = [w for w in windows if w["window_id"] == window_id]
     device: dict[str, Any] = {}
-    if ios:
-        data = json.loads(_run(["xcrun", "simctl", "list", "devices", "booted", "-j"]))
+    if ios or (
+        app is not None
+        and len(windows) == 1
+        and is_simulator_owner(windows[0].get("owner_name", ""))
+    ):
+        try:
+            data = json.loads(
+                _run(["xcrun", "simctl", "list", "devices", "booted", "-j"])
+            )
+        except (NativeBridgeError, json.JSONDecodeError):
+            if ios:
+                raise
+            data = {"devices": {}}
         devices = [
             dict(d, runtime=runtime)
             for runtime, rows in data["devices"].items()
@@ -119,7 +135,7 @@ def discover_native_target(
             windows, device = [pairs[0][0]], pairs[0][1]
         elif len(devices) == 1 and len(windows) == 1:
             device = devices[0]
-        else:
+        elif ios:
             raise NativeBridgeError(
                 "No unambiguous booted Simulator/window pair; specify window_id"
             )
