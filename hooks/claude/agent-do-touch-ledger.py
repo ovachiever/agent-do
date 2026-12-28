@@ -102,7 +102,16 @@ def _consume_first_code_edit(
     has_code = False
     for raw_path in recorded:
         p = Path(raw_path)
-        if ".handoff" in p.parts or ".manna" in p.parts:
+        if ".manna" in p.parts:
+            continue
+        if ".handoff" in p.parts:
+            if (
+                p.suffix.lower() == ".md"
+                and p.name != "README.md"
+                and ".archive" not in p.parts
+            ):
+                has_code = True
+                break
             continue
         if (
             p.suffix.lower() in _CODE_EDIT_SUFFIXES

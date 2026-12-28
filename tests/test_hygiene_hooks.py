@@ -18,6 +18,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "tests"))
 import hygiene_turn_ledger as ledger  # noqa: E402
 import hook_runner  # noqa: E402
 
@@ -45,7 +46,7 @@ class HygieneHooks(unittest.TestCase):
         self.repo = self.base / "project"
         self.repo.mkdir()
         self.env = patch.dict(os.environ, {"AGENT_DO_HOME": str(self.base / "state"),
-                                         "AGENT_DO_HYGIENE": "1", "AGENT_DO_REPO": str(ROOT)})
+                                         "AGENT_DO_HYGIENE": "1", "AGENT_DO_AI": "0", "AGENT_DO_REPO": str(ROOT)})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.git("init", "-q")
@@ -75,6 +76,101 @@ class HygieneHooks(unittest.TestCase):
         ledger.record(body)
         (self.repo / name).write_text("value = 2\n")
         ledger.record({**body, "hook_event_name": "PostToolUse"})
+
+    def review_edit(self, text="def owner(value):\n    if value:\n        return value\n    return None\n", session="a"):
+        body = self.payload(session, "PreToolUse", tool_name="Write", tool_input={"file_path": "source.py"})
+        ledger.record(body)
+        (self.repo / "source.py").write_text(text)
+        ledger.record({**body, "hook_event_name": "PostToolUse"})
+
+    def test_review_pass_inline_and_receipt_reuse(self):
+        import ai_router
+        from test_first_principles_review import response
+        self.start()
+        self.review_edit()
+        key = ledger.session_key(self.payload())
+        _, manifest = ledger.manifest(key)
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", return_value=response()) as call:
+            self.assertEqual(gate.run(self.payload()), {})
+            self.assertIsNone(ledger.load_state(key))
+            result = gate.review.review_manifest(self.repo, manifest)
+            self.assertTrue(result["executed"])
+            self.assertEqual(call.call_count, 1)
+
+    def test_review_blocks_once_rechecks_changed_bytes_and_preserves_continuation(self):
+        import ai_router
+        from test_first_principles_review import BLOCK, response
+        for fixed in (True, False):
+            with self.subTest(fixed=fixed):
+                self.start()
+                self.review_edit()
+                with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", return_value=response(BLOCK)) as call:
+                    first = gate.run(self.payload(event="stop"))
+                    self.assertEqual(first["decision"], "block")
+                    self.assertIn("source.py:2 [first-principles-shortcut]", first["reason"])
+                    self.assertIn("Fix the shared owner", first["reason"])
+                    self.assertEqual(first["reason"], first["followup_message"])
+                    ledger.record(self.payload(event="UserPromptSubmit", prompt=first["reason"]))
+                    self.assertTrue(ledger.load_state(ledger.session_key(self.payload()))["review_blocked"])
+                    self.review_edit(f"def owner(value):\n    if value is None:\n        return None\n    return value + {0 if fixed else 1}\n")
+                    if fixed:
+                        call.return_value = response()
+                    second = gate.run(self.payload())
+                    self.assertEqual(call.call_count, 2)
+                    if fixed:
+                        self.assertEqual(second, {})
+                    else:
+                        self.assertIn("one-review-block limit reached", second["systemMessage"])
+                    self.assertIsNone(ledger.load_state(ledger.session_key(self.payload())))
+
+    def test_unchanged_review_block_releases_without_another_call(self):
+        import ai_router
+        from test_first_principles_review import BLOCK, response
+        self.start()
+        self.review_edit()
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", return_value=response(BLOCK)) as call:
+            self.assertEqual(gate.run(self.payload())["decision"], "block")
+            self.assertIn("one-review-block limit reached", gate.run(self.payload())["systemMessage"])
+            self.assertEqual(call.call_count, 1)
+
+    def test_timeout_manual_cli_receipt_releases_unchanged_second_stop(self):
+        import ai_router
+        import hygiene
+        from test_first_principles_review import response
+        self.start()
+        self.review_edit()
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", side_effect=TimeoutError) as call:
+            first = gate.run(self.payload())
+            self.assertIn("22s inline Stop budget", first["reason"])
+            self.assertIn("agent-do hygiene lint --review --json", first["reason"])
+            self.assertLessEqual(call.call_args.kwargs["timeout_seconds"], 22.0)
+        manifest_path = self.base / "turn.json"
+        manifest_path.write_text(json.dumps(ledger.manifest(ledger.session_key(self.payload()))[1]))
+        with patch.object(hygiene, "root_path", return_value=self.repo), patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", return_value=response()) as call, contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(hygiene.main(["lint", "--review", "--turn-manifest", str(manifest_path), "--json"]), 0)
+            self.assertEqual(call.call_args.kwargs["timeout_seconds"], 120.0)
+            self.assertEqual(gate.run(self.payload()), {})
+            self.assertEqual(call.call_count, 1)
+
+    def test_second_timeout_or_error_releases_and_first_provider_error_warns(self):
+        import ai_router
+        self.start()
+        self.review_edit()
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", side_effect=TimeoutError):
+            self.assertEqual(gate.run(self.payload())["decision"], "block")
+            self.review_edit("def owner(value): return value\n")
+            self.assertIn("one-review-block limit reached", gate.run(self.payload())["systemMessage"])
+        self.start()
+        self.review_edit()
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", side_effect=RuntimeError("secret")):
+            self.assertIn("unavailable", gate.run(self.payload())["systemMessage"])
+
+    def test_static_findings_never_spend_review_call(self):
+        self.start()
+        self.write()
+        with patch.object(gate.review, "review_manifest") as call:
+            self.assertEqual(gate.run(self.payload())["decision"], "block")
+            call.assert_not_called()
 
     def test_public_module_addition_and_cli_edit_trigger_documentation_gate(self):
         directory = self.repo / "tools/agent-widget"
@@ -528,6 +624,16 @@ class HygieneHooks(unittest.TestCase):
         self.assertIn("source.py", manifest["deleted_or_moved"])
 
     def test_seven_runtime_stop_payloads_reach_real_gate(self):
+        self.check_seven_runtime_stop_payloads()
+
+    def test_seven_runtime_stop_payloads_reach_architectural_review(self):
+        import ai_router
+        from test_first_principles_review import BLOCK, response
+        with patch.object(ai_router, "ai_requested", return_value=True), patch.object(ai_router, "llm_call", return_value=response(BLOCK)) as call:
+            self.check_seven_runtime_stop_payloads(review_mode=True)
+            self.assertEqual(call.call_count, 7)
+
+    def check_seven_runtime_stop_payloads(self, review_mode=False):
         def only_hygiene(root, name, seconds, payload, cwd, env):
             if name == "agent-do-hygiene-stop-gate.py":
                 return gate.run(payload)
@@ -544,7 +650,10 @@ class HygieneHooks(unittest.TestCase):
         ):
             with self.subTest(runtime=runtime):
                 self.start(runtime)
-                self.write(session=runtime)
+                if review_mode:
+                    self.review_edit(session=runtime)
+                else:
+                    self.write(session=runtime)
                 if runtime in {"claude", "codex", "cursor"}:
                     payload = self.payload(
                         runtime, "stop" if runtime == "cursor" else "Stop"
@@ -633,7 +742,8 @@ class HygieneHooks(unittest.TestCase):
                             },
                         )
                         self.assertIn("continue", answer)
-                (self.repo / "debug_tmp.py").unlink()
+                if not review_mode:
+                    (self.repo / "debug_tmp.py").unlink()
 
     def test_codex_recorder_executes_canonical_ledger(self):
         command = [sys.executable, str(ROOT / "hooks/codex/agent-do-touch-ledger.py")]

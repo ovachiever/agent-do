@@ -612,11 +612,14 @@ def scan(args, root, ref_lines=None):
         baseline = {}
         baseline_symlinks = set()
         if manifest:
-            base_ref = manifest["baseline_head"] if "baseline_head" in manifest else "HEAD"
+            base_ref = (
+                manifest["baseline_head"] if "baseline_head" in manifest else "HEAD"
+            )
             try:
                 raw = (
                     policy.git(root, "ls-tree", "-rz", base_ref)
-                    if base_ref is not None else b""
+                    if base_ref is not None
+                    else b""
                 )
             except ValueError:
                 raw = b""
@@ -714,6 +717,44 @@ def scan(args, root, ref_lines=None):
         }
     if check_docs_flag:
         check_docs(root, entries, profile, result, args.staged)
+    if (
+        getattr(args, "review", False)
+        and not result["findings"]
+        and not result["errors"]
+    ):
+        import first_principles_review
+
+        review_manifest = manifest
+        if args.paths:
+            review_manifest = {
+                "touched": sorted(selected),
+                "created_untracked": [],
+                "deleted_or_moved": [],
+            }
+        try:
+            review = first_principles_review.review_turn_or_diff(
+                root, review_manifest, timeout_seconds=120.0
+            )
+        except (TimeoutError, subprocess.TimeoutExpired):
+            review = {"executed": False, "verdict": "block", "skipped": "timeout"}
+            result["errors"].append(
+                "Architectural review exceeded the 120s budget; no receipt recorded"
+            )
+        result["review"] = {
+            key: review.get(key)
+            for key in ("executed", "verdict", "model", "family", "skipped")
+        }
+        for hit in review.get("findings", []):
+            result["findings"].append(
+                rules.finding(
+                    "code_slop",
+                    "first-principles-shortcut",
+                    hit["path"],
+                    line=hit["line"],
+                    message=hit["message"],
+                    remediation=hit["remediation"],
+                )
+            )
     return finish(result)
 
 
@@ -760,6 +801,12 @@ def parser():
             child.add_argument("--rev-range")
             child.add_argument("--history", action="store_true")
             child.add_argument("--max-commits", type=int)
+            if name == "lint":
+                child.add_argument(
+                    "--review",
+                    action="store_true",
+                    help="review substantive interactive changes with a rival model lab",
+                )
     return cli
 
 
@@ -800,6 +847,10 @@ def main(argv=None):
 
             result = guard.run(args, root)
         else:
+            if getattr(args, "review", False) and (args.staged or args.unpushed):
+                raise ValueError(
+                    "--review requires working-tree inputs, not --staged or --unpushed"
+                )
             if args.paths and (args.staged or args.unpushed or args.turn_manifest):
                 raise ValueError("Explicit paths cannot be combined with an input mode")
             if args.rev_range and not args.unpushed:

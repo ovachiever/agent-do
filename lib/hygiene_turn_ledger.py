@@ -116,7 +116,8 @@ def _fresh(root: str) -> dict:
             "baseline_deleted": baseline["deleted"], "head": baseline["head"],
             "touched": [], "created_untracked": [], "deleted_or_moved": [],
             "pending": {}, "owned_stamps": {}, "shell_invocations": 0, "bounce_count": 0,
-            "last_total_findings": None, "started_ns": time.time_ns()}
+            "last_total_findings": None, "review_blocked": False, "review_digest": None,
+            "started_ns": time.time_ns()}
 
 
 def _relative(raw: str, cwd: str, root: str) -> str | None:
@@ -173,7 +174,7 @@ def record(payload: dict) -> None:
         state = _load(key)
         if event in PROMPTS:
             prompt = str(payload.get("prompt") or "")
-            if state and state["bounce_count"] and GATE_MARKER in prompt:
+            if state and (state["bounce_count"] or state.get("review_blocked")) and GATE_MARKER in prompt:
                 return
             _save(key, _fresh(root))
             return
@@ -260,4 +261,13 @@ def record_block(key: str, total: int) -> None:
         if state:
             state["bounce_count"] += 1
             state["last_total_findings"] = total
+            _save(key, state)
+
+
+def record_review_block(key: str, digest: str | None) -> None:
+    with locked():
+        state = _load(key)
+        if state:
+            state["review_blocked"] = True
+            state["review_digest"] = digest
             _save(key, state)

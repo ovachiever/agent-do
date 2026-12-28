@@ -11,9 +11,12 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "lib"))
+sys.path.insert(0, str(ROOT / "tools/agent-hygiene"))
+import first_principles_review as review  # noqa: E402
 
 
 def lint(root: str, manifest: dict) -> dict:
@@ -84,9 +87,69 @@ def lint(root: str, manifest: dict) -> dict:
         return result
 
 
+def _review_turn(key: str, state: dict, manifest: dict, event: str, remaining: float):
+    import hygiene_turn_ledger as ledger
+
+    digest = None
+    try:
+        with review.review_deadline(remaining):
+            needed, paths = review.needs_architectural_review(state["root"], manifest)
+            if not needed:
+                return None
+            digest, _ = review.review_snapshot(state["root"], manifest, paths)
+            if review.cached_receipt(digest):
+                return None
+            if state.get("review_blocked") and digest == state.get("review_digest"):
+                result = {
+                    "verdict": "block",
+                    "summary": "Source and test contents are unchanged.",
+                }
+            else:
+                result = review.review_manifest(
+                    state["root"], manifest, timeout_seconds=min(22.0, remaining)
+                )
+            if (
+                result["verdict"] == "pass"
+                and result.get("skipped") != "review_unavailable"
+            ):
+                return None
+            if result.get("skipped") == "review_unavailable":
+                detail = "Rival-lab architectural review was unavailable; no clean review receipt was recorded."
+            else:
+                detail = "\n".join(
+                    f"{f['path']}:{f['line']} [first-principles-shortcut] {f['message']} "
+                    f"Remediation: {f['remediation']}"
+                    for f in result.get("findings", [])
+                ) or result.get("summary", "Architectural review blocked.")
+            unavailable = result.get("executed") is False
+    except (TimeoutError, subprocess.TimeoutExpired):
+        detail = (
+            "rival-lab architectural review exceeded the 22s inline Stop budget; "
+            "run `agent-do hygiene lint --review --json` (120s budget) to complete "
+            "the first-principles check and record the receipt before finishing."
+        )
+        unavailable = False
+    except (OSError, ValueError):
+        detail = "Rival-lab architectural review was unavailable; no clean review receipt was recorded."
+        unavailable = True
+    if state.get("review_blocked") or unavailable:
+        ledger.clear_turn(key)
+        limit = (
+            " (one-review-block limit reached)" if state.get("review_blocked") else ""
+        )
+        return {"systemMessage": f"{ledger.GATE_MARKER}{limit}: {detail}"}
+    ledger.record_review_block(key, digest)
+    reason = f"{ledger.GATE_MARKER}: {detail}"
+    answer = {"decision": "block", "reason": reason}
+    if event == "stop":
+        answer["followup_message"] = reason
+    return answer
+
+
 def run(payload: dict) -> dict:
     import hygiene_turn_ledger as ledger
 
+    started = time.monotonic()
     if os.environ.get("AGENT_DO_HYGIENE") == "0":
         return {}
     event = payload.get("hook_event_name") or "Stop"
@@ -110,6 +173,11 @@ def run(payload: dict) -> dict:
         }
     findings = result["findings"]
     if not findings:
+        answer = _review_turn(
+            key, state, manifest, event, 26.0 - (time.monotonic() - started)
+        )
+        if answer is not None:
+            return answer
         ledger.clear_turn(key)
         waivers = result.get("waivers", [])
         if waivers:

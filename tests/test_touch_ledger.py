@@ -520,5 +520,21 @@ class NativeDesignHookTests(unittest.TestCase):
         )
 
 
+class FirstEditWorkOrders(unittest.TestCase):
+    def test_active_work_order_consumes_first_edit_once_and_metadata_does_not(self):
+        from unittest.mock import patch
+        hook = _load("first_edit_work_orders", HOOK)
+        ledger = _load("first_edit_touch_ledger", LIB / "touch_ledger.py")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"AGENT_DO_HOME": directory}):
+            payload = {"session_id": "first-edit", "cwd": directory}
+            hook._arm_turn(ledger, payload)
+            for path in (".manna/issues.jsonl", ".handoff/README.md", ".handoff/.archive/old.md", ".handoff/config.py", "docs/guide.md"):
+                self.assertFalse(hook._consume_first_code_edit(ledger, payload, [path]), path)
+            self.assertTrue(hook._consume_first_code_edit(ledger, payload, [".handoff/mn-123456-example.md"]))
+            self.assertFalse(hook._consume_first_code_edit(ledger, payload, ["source.py"]))
+            hook._arm_turn(ledger, payload)
+            self.assertTrue(hook._consume_first_code_edit(ledger, payload, ["source.py"]))
+
+
 if __name__ == "__main__":
     unittest.main()
