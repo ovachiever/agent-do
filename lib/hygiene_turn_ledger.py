@@ -112,6 +112,7 @@ def snapshot(root: str) -> dict:
 def _fresh(root: str) -> dict:
     baseline = snapshot(root)
     return {"root": root, "baseline_untracked": baseline["untracked"],
+            "baseline_tracked": baseline["tracked"],
             "baseline_deleted": baseline["deleted"], "head": baseline["head"],
             "touched": [], "created_untracked": [], "deleted_or_moved": [],
             "pending": {}, "owned_stamps": {}, "shell_invocations": 0, "bounce_count": 0,
@@ -228,7 +229,8 @@ def record(payload: dict) -> None:
                         owned -= peer_owned - explicit
         for field, paths in (
             ("touched", owned),
-            ("created_untracked", owned & (set(after["untracked"]) - set(state["baseline_untracked"]))),
+            ("created_untracked", owned - set(state.get("baseline_tracked", []))
+             - set(state.get("baseline_untracked", []))),
             ("deleted_or_moved", owned & (deleted - set(state["baseline_deleted"]))),
         ):
             state[field] = sorted(set(state[field]) | paths)
@@ -247,6 +249,8 @@ def manifest(key: str) -> tuple[dict | None, dict]:
             exists = os.path.lexists(root / path)
             if exists == (field != "deleted_or_moved"):
                 result[field].append(path)
+    if any(result.values()):
+        result["baseline_head"] = state.get("head")
     return state, result
 
 

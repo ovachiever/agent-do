@@ -568,6 +568,10 @@ def scan(args, root, ref_lines=None):
                 for k in ("touched", "created_untracked", "deleted_or_moved")
             ):
                 raise ValueError("Turn manifest requires three lists of paths")
+            if manifest.get("baseline_head") is not None and not isinstance(
+                manifest["baseline_head"], str
+            ):
+                raise ValueError("Turn manifest baseline_head must be a string or null")
             # Manifest paths are repository-relative, independent of the hook cwd.
             for item in manifest["touched"] + manifest["created_untracked"]:
                 selected.add(local_path(root, str(root / item)))
@@ -608,8 +612,12 @@ def scan(args, root, ref_lines=None):
         baseline = {}
         baseline_symlinks = set()
         if manifest:
+            base_ref = manifest["baseline_head"] if "baseline_head" in manifest else "HEAD"
             try:
-                raw = policy.git(root, "ls-tree", "-rz", "HEAD")
+                raw = (
+                    policy.git(root, "ls-tree", "-rz", base_ref)
+                    if base_ref is not None else b""
+                )
             except ValueError:
                 raw = b""
             for row in raw.split(b"\0"):

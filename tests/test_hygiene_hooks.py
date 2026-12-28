@@ -219,6 +219,93 @@ class HygieneHooks(unittest.TestCase):
         self.tool("a", "PostToolUse", "remove-and-commit")
         self.assertIn("README.md:3", gate.run(self.payload())["reason"])
 
+    def test_committed_turn_edits_still_block_stop(self):
+        for name in ("source.py", "new_source.py"):
+            with self.subTest(path=name):
+                self.start()
+                baseline = self.git("rev-parse", "HEAD").stdout.decode().strip()
+                command = f"generate {name} && git add {name} && git commit -m change"
+                self.tool("a", "PreToolUse", command)
+                (self.repo / name).write_text("requests.get(url, verify=False)\n")
+                self.git("add", name)
+                self.git("commit", "-qm", "change")
+                self.tool("a", "PostToolUse", command)
+                state, manifest = ledger.manifest(ledger.session_key(self.payload()))
+                self.assertEqual(manifest["baseline_head"], baseline)
+                self.assertNotEqual(baseline, self.git("rev-parse", "HEAD").stdout.decode().strip())
+                self.assertIn(name, manifest["touched"])
+                self.assertEqual(name in manifest["created_untracked"], name == "new_source.py")
+                self.assertEqual(name in state["baseline_tracked"], name == "source.py")
+                result = gate.lint(str(self.repo), manifest)
+                self.assertEqual(result["checked_files"], 1)
+                answer = gate.run(self.payload())
+                self.assertEqual(answer["decision"], "block")
+                self.assertIn("tls-verification-disabled", answer["reason"])
+
+    def test_commit_in_later_tool_keeps_turn_baseline_and_added_lines(self):
+        (self.repo / "source.py").write_text("# TODO: implement legacy\nvalue = 1\n")
+        self.git("add", "source.py")
+        self.git("commit", "-qm", "legacy fixture")
+        self.start()
+        body = self.payload(event="PreToolUse", tool_name="Edit", tool_input={"file_path": "source.py"})
+        ledger.record(body)
+        (self.repo / "source.py").write_text(
+            "# TODO: implement legacy\nvalue = 2\nrequests.get(url, verify=False)\n"
+        )
+        ledger.record({**body, "hook_event_name": "PostToolUse"})
+        self.tool("a", "PreToolUse", "git add source.py && git commit -m change")
+        self.git("add", "source.py")
+        self.git("commit", "-qm", "change")
+        self.tool("a", "PostToolUse", "git add source.py && git commit -m change")
+        answer = gate.run(self.payload())
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("tls-verification-disabled", answer["reason"])
+        self.assertNotIn("unfinished-placeholder-stub", answer["reason"])
+
+    def test_first_commit_during_turn_uses_empty_baseline(self):
+        self.repo = self.base / "unborn"
+        self.repo.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.org")
+        self.git("config", "core.hooksPath", str(self.base / "empty-hooks"))
+        self.start()
+        self.tool("a", "PreToolUse", "generate-and-commit")
+        (self.repo / "source.py").write_text("# TODO: implement\n")
+        self.git("add", "source.py")
+        self.git("commit", "-qm", "first commit")
+        self.tool("a", "PostToolUse", "generate-and-commit")
+        _, manifest = ledger.manifest(ledger.session_key(self.payload()))
+        self.assertIn("baseline_head", manifest)
+        self.assertIsNone(manifest["baseline_head"])
+        self.assertEqual(manifest["created_untracked"], ["source.py"])
+        answer = gate.run(self.payload())
+        self.assertEqual(answer["decision"], "block")
+        self.assertIn("unfinished-placeholder-stub", answer["reason"])
+
+    def test_preexisting_untracked_committed_in_turn_is_not_new(self):
+        (self.repo / "existing.py").write_text("value = 1\n")
+        self.start()
+        self.tool("a", "PreToolUse", "edit-and-commit")
+        (self.repo / "existing.py").write_text("value = 2\n")
+        self.git("add", "existing.py")
+        self.git("commit", "-qm", "existing file")
+        self.tool("a", "PostToolUse", "edit-and-commit")
+        _, manifest = ledger.manifest(ledger.session_key(self.payload()))
+        self.assertEqual(manifest["touched"], ["existing.py"])
+        self.assertEqual(manifest["created_untracked"], [])
+
+    def test_read_only_turn_omits_baseline_and_never_invokes_lint(self):
+        self.start()
+        self.tool("a", "PreToolUse", "cat source.py")
+        self.tool("a", "PostToolUse", "cat source.py")
+        _, manifest = ledger.manifest(ledger.session_key(self.payload()))
+        self.assertFalse(any(manifest.values()))
+        self.assertNotIn("baseline_head", manifest)
+        with patch.object(gate, "lint") as lint:
+            self.assertEqual(gate.run(self.payload()), {})
+        lint.assert_not_called()
+
     def test_delete_and_rename_check_canonical_document_links(self):
         for command in ("rm source.py", "mv source.py renamed.py"):
             with self.subTest(command=command):
