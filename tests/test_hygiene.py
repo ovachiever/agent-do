@@ -56,6 +56,12 @@ class RuleTests(unittest.TestCase):
             "sk-live-" + "C" * 30,
             "AIza" + "D" * 35,
             "sk_live_" + "E" * 24,
+            "npm_" + "A" * 36,
+            "pypi-AgEIcHlwaS5vcmc" + "B" * 50,
+            "hf_" + "C" * 34,
+            "gsk_" + "D" * 48,
+            "r8_" + "E" * 36,
+            "lin_api_" + "F" * 36,
             "https://fixture:credential@service.invalid",
         ]
         for value in values:
@@ -63,6 +69,14 @@ class RuleTests(unittest.TestCase):
                 findings = rules.scan_text("app.py", value, fixture_profile())
                 self.assertIn("secret-literal", {x["rule"] for x in findings})
                 self.assertNotIn(value, json.dumps(findings))
+
+    def test_vendor_token_length_boundaries(self):
+        for prefix, minimum in (("npm_", 36), ("pypi-AgEIcHlwaS5vcmc", 50),
+                                ("hf_", 34), ("gsk_", 48), ("r8_", 36), ("lin_api_", 36)):
+            with self.subTest(prefix=prefix):
+                self.assertNotIn("secret-literal", self.ids(prefix + "A" * (minimum - 1)))
+                self.assertNotIn("secret-literal", self.ids("word" + prefix + "A" * minimum))
+        self.assertNotIn("secret-literal", self.ids("npm_" + "A" * 37))
 
     def test_basic_auth_placeholders(self):
         for value in (
@@ -163,6 +177,175 @@ class RuleTests(unittest.TestCase):
             rules.scan_path(".manna/config.yaml", fixture_profile("private"), True), []
         )
         self.assertEqual(rules.scan_path(".env", fixture_profile(), False), [])
+
+    def test_tracked_secret_and_runtime_paths(self):
+        paths = ["config/.env.staging", "config/.env.production.local", "config/.env.secret"]
+        paths += ["config/" + name for name in ("id_rsa", "id_ed25519", "id_ecdsa", "id_dsa")]
+        paths += ["config/signing" + suffix for suffix in (".pem", ".key", ".p12", ".pfx", ".keystore")]
+        paths += ["data/live" + suffix for suffix in (
+            ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm", ".sqlite3-wal", ".sqlite3-shm"
+        )]
+        for path in paths:
+            with self.subTest(path=path):
+                self.assertEqual(
+                    [hit["rule"] for hit in rules.scan_path(path, fixture_profile(), True)],
+                    ["committed-env-or-build-dir"],
+                )
+                self.assertEqual(rules.scan_path(path, fixture_profile(), False), [])
+        for name in (".env.example", ".env.sample", ".env.template", ".env.defaults",
+                     ".env.dist", ".env.schema", ".env.staging.example", ".env.dev.sample",
+                     ".env.prod.template", ".env.prod.dist", ".env.dev.schema"):
+            self.assertEqual(rules.scan_path("config/" + name, fixture_profile(), True), [])
+        for path in ("tests/cert.pem", "test/fixture.key", "__tests__/id_ed25519"):
+            self.assertEqual(rules.scan_path(path, fixture_profile(), True), [])
+
+    def test_complete_conflicts_and_added_marker_lines(self):
+        opening, separator, closing = "<" * 7 + " HEAD", "=" * 7, ">" * 7 + " branch"
+        text = "\n".join(("before", opening, "ours", separator, "theirs", closing))
+        for path in ("src/app.py", "config.txt", "docs/conflict.md"):
+            with self.subTest(path=path):
+                hits = rules.scan_text(path, text, fixture_profile())
+                self.assertEqual([(hit["rule"], hit["line"]) for hit in hits],
+                                 [("unresolved-merge-conflict", 2)])
+                for added in ({2}, {4}, {6}):
+                    self.assertIn("unresolved-merge-conflict", self.ids(text, path, added=added))
+                self.assertNotIn("unresolved-merge-conflict", self.ids(text, path, added={3, 5}))
+        for invalid in (opening, "\n".join((opening, "ours", closing)),
+                        text.replace(separator, "=" * 8), text.replace(closing, ">" * 7),
+                        "\n".join(" " + line for line in text.splitlines())):
+            self.assertNotIn("unresolved-merge-conflict", self.ids(invalid))
+        self.assertNotIn("unresolved-merge-conflict", self.ids(text, "tests/fixture.py"))
+        self.assertEqual(rules.scan_text("app.py", text, fixture_profile(), tracked=False), [])
+        self.assertEqual(rules.scan_text("app.py", text, fixture_profile(), code=False), [])
+
+    def test_conflict_diff3_and_fenced_markdown(self):
+        markers = ["<" * 7 + " HEAD", "ours", "|" * 7 + " base", "ancestor",
+                   "=" * 7, "theirs", ">" * 7 + " branch"]
+        conflict = "\n".join(markers)
+        self.assertIn("unresolved-merge-conflict", self.ids(conflict))
+        for fence in ("```", "~~~"):
+            text = fence + "text\n" + conflict + "\n" + fence + "\n"
+            self.assertNotIn("unresolved-merge-conflict", self.ids(text, "docs/example.md"))
+            hits = rules.scan_text("docs/example.md", text + conflict, fixture_profile())
+            self.assertEqual([hit["line"] for hit in hits], [10])
+
+    def test_gate_bypass_added_lines_and_waivers(self):
+        for path in ("bin/check.sh", ".github/workflows/ci.yml",
+                     ".github/workflows/ci.yaml", "Makefile", "Justfile"):
+            for command in ("AGENT_DO_HYGIENE=0", "AGENT_DO_PROSE_LINT='0'",
+                            'AGENT_DO_DESIGN_STOP_GATE="0"', "git commit -m change --no-verify",
+                            "git push origin main --no-verify"):
+                with self.subTest(path=path, command=command):
+                    if path.endswith((".yml", ".yaml")):
+                        command = "run: " + command
+                    self.assertIn("gate-bypass-in-repo", self.ids(command, path, added={1}))
+                    self.assertNotIn("gate-bypass-in-repo", self.ids(command, path, added={2}))
+        for command in ("AGENT_DO_HYGIENE=1", "AGENT_DO_HYGIENE=01", "git commit -m change",
+                        "OTHER_AGENT_DO_HYGIENE=0"):
+            self.assertNotIn("gate-bypass-in-repo", self.ids(command))
+        for path in ("tests/test_gate.py", "docs/gates.md", "config.yml"):
+            self.assertNotIn("gate-bypass-in-repo", self.ids("AGENT_DO_HYGIENE=0", path))
+        text = "# hygiene-allow: gate-bypass-in-repo -- Explicit isolated gate fixture.\nAGENT_DO_HYGIENE=0\n"
+        remaining, waived = rules.apply_waivers(
+            rules.scan_text("bin/check.sh", text, fixture_profile()), text, fixture_profile()
+        )
+        self.assertEqual(remaining, [])
+        self.assertEqual([hit["rule"] for hit in waived], ["gate-bypass-in-repo"])
+
+    def test_executable_gate_bypass_syntax(self):
+        cases = {
+            "build.py": [
+                'os.environ["AGENT_DO_HYGIENE"] = "0"',
+                'os.putenv("AGENT_DO_PROSE_LINT", "0")',
+                'os.environ.update({"AGENT_DO_DESIGN_STOP_GATE": "0"})',
+                'subprocess.run(["git", "commit", "--no-verify"])',
+                'subprocess.run("git push --no-verify", shell=True)',
+                'subprocess.run(["task"], env={"AGENT_DO_HYGIENE": "0"})',
+                'from subprocess import run as launch\nlaunch(["git", "push", "--no-verify"])',
+                'import os as system\nsystem.environ["AGENT_DO_HYGIENE"] = "0"',
+                'os.system("env AGENT_DO_HYGIENE=0 task")',
+            ],
+            "build.js": [
+                'process.env.AGENT_DO_HYGIENE = "0";',
+                'process.env["AGENT_DO_PROSE_LINT"] = "0";',
+                'child_process.execSync("git commit --no-verify");',
+                'spawn("git", ["push", "--no-verify"]);',
+                'execFile("task", [], {env: {AGENT_DO_HYGIENE: "0"}});',
+            ],
+            "build.ts": ['process.env.AGENT_DO_DESIGN_STOP_GATE = "0";'],
+            "build.rs": [
+                'std::env::set_var("AGENT_DO_HYGIENE", "0");',
+                'Command::new("task").env("AGENT_DO_HYGIENE", "0").status();',
+                'Command::new("git").args(["commit", "--no-verify"]).status();',
+                'Command::new("git").arg("push").arg("--no-verify").status();',
+            ],
+            "build.go": [
+                'os.Setenv("AGENT_DO_HYGIENE", "0")',
+                'exec.Command("git", "push", "--no-verify").Run()',
+            ],
+            "build.sh": [
+                'export AGENT_DO_HYGIENE=0',
+                'env AGENT_DO_PROSE_LINT="0" task',
+                'echo ready; git commit --no-verify',
+                'task && AGENT_DO_DESIGN_STOP_GATE=0 next',
+            ],
+            "Makefile": ['build:\n\t@git commit --no-verify'],
+            ".github/workflows/ci.yml": [
+                'env:\n  AGENT_DO_HYGIENE: "0" # disabled',
+                'steps:\n  - run: |\n      git push --no-verify',
+                'steps:\n  - run: "AGENT_DO_HYGIENE=0 task"',
+            ],
+        }
+        for path, examples in cases.items():
+            for text in examples:
+                with self.subTest(path=path, text=text):
+                    self.assertIn("gate-bypass-in-repo", self.ids(text, path))
+
+    def test_gate_bypass_prose_comments_and_reads_are_not_execution(self):
+        cases = {
+            "help.py": [
+                '"""Respects AGENT_DO_PROSE_LINT=0 opt-out.\nNever run git commit --no-verify.\n"""',
+                'messages = ["AGENT_DO_PROSE_LINT=0 disables this advisory hook."]',
+                'print("emergency bypass AGENT_DO_HYGIENE=0; checks were not run.", file=sys.stderr)',
+                '# Never run git commit --no-verify\nvalue = os.environ.get("AGENT_DO_HYGIENE")',
+                'subprocess.run(["echo", "git commit --no-verify"])',
+                'subprocess.run(["git", "commit", "--", "--no-verify"])',
+                'os.environ["AGENT_DO_HYGIENE"] = "1"',
+            ],
+            "help.js": [
+                '// process.env.AGENT_DO_HYGIENE = "0";\nconsole.log("git commit --no-verify");',
+                '/* spawn("git", ["commit", "--no-verify"]) */',
+                'const value = process.env.AGENT_DO_HYGIENE;',
+                'console.log("exec ( ignored");',
+                'spawn("echo", ["git", "commit", "--no-verify"]);',
+            ],
+            "help.rs": [
+                '// Command::new("git").args(["commit", "--no-verify"]);',
+                'println!("AGENT_DO_HYGIENE=0");',
+                'std::env::var("AGENT_DO_HYGIENE");',
+            ],
+            "help.go": [
+                'fmt.Println("git push --no-verify")',
+                'os.Getenv("AGENT_DO_HYGIENE")',
+            ],
+            "help.sh": [
+                '# Never run git commit --no-verify',
+                'echo "AGENT_DO_HYGIENE=0 disables the gate"',
+                'printf "%s" "git commit --no-verify"',
+                'echo ";" git commit --no-verify',
+                '"AGENT_DO_HYGIENE=0"',
+                'git commit -- --no-verify',
+            ],
+            ".github/workflows/ci.yml": [
+                '# run: git push --no-verify',
+                'name: git commit --no-verify',
+                'run: echo "AGENT_DO_HYGIENE=0"',
+            ],
+        }
+        for path, examples in cases.items():
+            for text in examples:
+                with self.subTest(path=path, text=text):
+                    self.assertNotIn("gate-bypass-in-repo", self.ids(text, path))
 
     def test_source_residue_and_added_lines(self):
         for text in (
@@ -575,6 +758,40 @@ class RepositoryTests(unittest.TestCase):
         result, _ = self.cli("lint", "--turn-manifest", str(manifest), code=1)
         self.assertEqual(result["checked_docs"], 1)
         self.assertEqual(result["findings"][0]["rule"], "broken-doc-reference")
+
+    def test_turn_manifest_baseline_validation_and_missing_commit(self):
+        self.write("src/app.py", "# TODO: implement\n")
+        self.commit()
+        manifest = self.base / "turn.json"
+        body = {"touched": ["src/app.py"], "created_untracked": [], "deleted_or_moved": []}
+        for baseline in (False, 42, [], {}):
+            with self.subTest(baseline=baseline):
+                manifest.write_text(json.dumps({**body, "baseline_head": baseline}))
+                result, _ = self.cli("lint", "--turn-manifest", str(manifest), code=2)
+                self.assertIn("baseline_head", str(result["errors"]))
+        for baseline in (None, "missing-turn-start-ref"):
+            with self.subTest(baseline=baseline):
+                manifest.write_text(json.dumps({**body, "baseline_head": baseline}))
+                result, _ = self.cli("lint", "--turn-manifest", str(manifest), code=1)
+                self.assertEqual(result["checked_files"], 1)
+                self.assertIn("unfinished-placeholder-stub", {hit["rule"] for hit in result["findings"]})
+        # Legacy producers omit baseline_head and retain their HEAD comparison.
+        manifest.write_text(json.dumps(body))
+        result, _ = self.cli("lint", "--turn-manifest", str(manifest), code=0)
+        self.assertEqual(result["checked_files"], 0)
+
+    def test_staged_conflicts_and_gate_bypasses_use_index(self):
+        conflict = "\n".join(("<" * 7 + " HEAD", "ours", "=" * 7, "theirs", ">" * 7 + " branch"))
+        self.write("src/app.py", conflict)
+        self.write(".github/workflows/ci.yml", "steps:\n  - run: git commit --no-verify\n")
+        self.git("add", "src/app.py", ".github/workflows/ci.yml")
+        self.write("src/app.py", "value = 1\n")
+        self.write(".github/workflows/ci.yml", "steps: []\n")
+        result, _ = self.cli("lint", "--staged", code=1)
+        self.assertEqual(
+            {hit["rule"] for hit in result["findings"]},
+            {"unresolved-merge-conflict", "gate-bypass-in-repo"},
+        )
 
     def test_staged_deletion_uses_index_doc_targets(self):
         self.write("target.txt", "target")

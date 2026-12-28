@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import ast
+from bisect import bisect_left
 from functools import lru_cache
 import ipaddress
 import json
 from pathlib import PurePosixPath
 import re
+import shlex
 from urllib.parse import unquote, urlsplit
 
 CATEGORIES = ("leakage", "sprawl", "code_slop", "doc_rot", "history")
@@ -47,6 +50,9 @@ SECRETS = re.compile(
     r"|\bxox[baprs]-[A-Za-z0-9-]{10,}|\bAKIA[0-9A-Z]{16}\b"
     r"|\bsk-ant-[A-Za-z0-9_-]{10,}|\bsk-(?:proj|live)-[A-Za-z0-9_-]{10,}"
     r"|\bAIza[0-9A-Za-z_-]{35}\b|\bsk_live_[A-Za-z0-9]{10,}"
+    r"|\bnpm_[A-Za-z0-9]{36}\b|\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}\b"
+    r"|\bhf_[A-Za-z0-9]{34,}\b|\bgsk_[A-Za-z0-9]{48,}\b"
+    r"|\br8_[A-Za-z0-9]{36,}\b|\blin_api_[A-Za-z0-9]{36,}\b"
     r"|https?://[^\s/@:'\"<>()\[\]{}\\]+:[^\s/@'\"<>()\[\]{}\\]+@[^\s/'\"<>()\\]+"
 )
 IP = re.compile(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?(?![\w.])")
@@ -69,6 +75,7 @@ SLOP = {
         r"\bverify\s*=\s*False\b|\bCERT_NONE\b|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0\b|\bcurl\b[^\n]*(?:\s-k\b|\s--insecure\b)"
     ),
 }
+GATE_VARIABLES = {"AGENT_DO_HYGIENE", "AGENT_DO_PROSE_LINT", "AGENT_DO_DESIGN_STOP_GATE"}
 INLINE = re.compile(r"\b(?:python3?|node)\s+(?:-c|-e)\s+\"((?:\\.|[^\"\\])*)\"", re.S)
 EXPANSION = re.compile(r"(?<!\\)(?:\\\\)*\$[A-Za-z_{]")
 HISTORICAL_DOC_TOKENS = (
@@ -313,10 +320,255 @@ def placeholder_secret(value):
     )
 
 
+def _bypassed_argv(argv):
+    return (
+        len(argv) >= 3 and argv[0] == "git" and argv[1] in ("commit", "push")
+        and "--no-verify" in argv[2:argv.index("--") if "--" in argv else len(argv)]
+    )
+
+
+def _shell_bypass_lines(text):
+    """Inspect shell command words, never quoted messages or comment bodies."""
+    def bypassed(command):
+        words = [value for value, _ in command]
+        index = 0
+        environment_command = False
+        while index < len(words) and words[index] in {"export", "env", "then", "do", "if", "!"}:
+            environment_command |= words[index] in {"export", "env"}
+            index += 1
+        while index < len(words) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", words[index], re.S):
+            if not environment_command and not re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", command[index][1]):
+                break
+            key, value = words[index].split("=", 1)
+            if key in GATE_VARIABLES and value == "0":
+                return True
+            index += 1
+        return _bypassed_argv(words[index:])
+
+    hits, pending = set(), []
+    for number, line in enumerate(text.splitlines(), 1):
+        pending.append(line)
+        if line.endswith(chr(92)):
+            continue
+        lexer = shlex.shlex("\n".join(pending), posix=False, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        try:
+            words = list(lexer)
+        except ValueError:
+            # Keep multiline quoted strings together, including quoted prose.
+            continue
+        command = []
+        for word in words + [";"]:
+            if word and all(char in ";&|()" for char in word):
+                if bypassed(command):
+                    hits.update(range(number - len(pending) + 1, number + 1))
+                command = []
+            else:
+                # Keep quoted punctuation distinct from command separators.
+                try:
+                    decoded = shlex.split(word)
+                except ValueError:
+                    decoded = []
+                command.append((decoded[0] if len(decoded) == 1 else word, word))
+        pending = []
+    return hits
+
+
+def _python_bypass_lines(text):
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update({x.asname or x.name: x.name for x in node.names})
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            aliases.update({x.asname or x.name: node.module + "." + x.name for x in node.names})
+
+    def name(node):
+        if isinstance(node, ast.Name):
+            return aliases.get(node.id, node.id)
+        if isinstance(node, ast.Attribute):
+            return name(node.value) + "." + node.attr
+        return ""
+
+    def literal(node):
+        try:
+            return ast.literal_eval(node)
+        except (ValueError, TypeError):
+            return None
+
+    def disabled_env(node):
+        return isinstance(node, ast.Dict) and any(
+            isinstance(literal(key), str) and literal(key) in GATE_VARIABLES
+            and literal(value) == "0" for key, value in zip(node.keys, node.values)
+        )
+
+    hits = set()
+    execution = {"subprocess." + method for method in (
+        "run", "Popen", "call", "check_call", "check_output", "getoutput", "getstatusoutput"
+    )} | {"os.system", "os.popen", "asyncio.create_subprocess_shell", "asyncio.create_subprocess_exec"}
+    for node in ast.walk(tree):
+        bypass = False
+        if isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            bypass = literal(node.value) == "0" and any(
+                isinstance(target, ast.Subscript) and name(target.value) == "os.environ"
+                and literal(target.slice) in GATE_VARIABLES
+                for target in targets
+                if isinstance(target, ast.Subscript) and isinstance(literal(target.slice), str)
+            )
+        if isinstance(node, ast.Call):
+            called = name(node.func)
+            if called in {"os.putenv", "os.environ.__setitem__"} and len(node.args) >= 2:
+                key = literal(node.args[0])
+                bypass = isinstance(key, str) and key in GATE_VARIABLES and literal(node.args[1]) == "0"
+            if called == "os.environ.update":
+                bypass = any(disabled_env(arg) for arg in node.args) or any(
+                    kw.arg in GATE_VARIABLES and literal(kw.value) == "0" for kw in node.keywords
+                )
+            if called in execution:
+                bypass |= any(kw.arg == "env" and disabled_env(kw.value) for kw in node.keywords)
+                command = node.args[0] if node.args else next(
+                    (kw.value for kw in node.keywords if kw.arg == "args"), None
+                )
+                value = literal(command)
+                if isinstance(value, str):
+                    bypass |= bool(_shell_bypass_lines(value))
+                elif isinstance(value, (list, tuple)):
+                    bypass |= _bypassed_argv(value)
+                if called == "asyncio.create_subprocess_exec":
+                    bypass |= _bypassed_argv([literal(arg) for arg in node.args])
+        if bypass:
+            hits.update(range(node.lineno, node.end_lineno + 1))
+    return hits
+
+
+_CODE_TOKENS = re.compile(
+    r"(?P<comment>//[^\n]*|/\*[\s\S]*?\*/)"
+    r'|(?P<string>"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`[^`]*`)'
+    r"|(?P<name>[A-Za-z_$][\w$]*)|(?P<punct>\S)"
+)
+
+
+def _compiled_bypass_lines(text):
+    """Closed literal env/execution forms in JS/TS, Rust and Go token streams."""
+    tokens = []
+    source_offset, source_line = 0, 1
+    for match in _CODE_TOKENS.finditer(text):
+        source_line += text.count("\n", source_offset, match.start())
+        source_offset = match.start()
+        if match.lastgroup == "comment":
+            continue
+        value = match.group()
+        if match.lastgroup == "string":
+            # Decode only the shared literal escapes; foreign-language literals
+            # must never be parsed as Python code or leak parser warnings.
+            value = re.sub(r"\\(['\"\\])", r"\1", value[1:-1])
+            value = json.dumps(value)
+        tokens.append((value, source_line))
+    # Canonical token spelling removes comments while keeping strings indivisible.
+    stream = " ".join(value for value, _ in tokens)
+    offsets = []
+    cursor = 0
+    for value, line in tokens:
+        offsets.append((cursor, cursor + len(value), line))
+        cursor += len(value) + 1
+    starts = [start for start, _, _ in offsets]
+    code_starts = {start: i for i, (start, _, _) in enumerate(offsets)
+                   if not tokens[i][0].startswith('"')}
+    key = "(?:" + "|".join(sorted(GATE_VARIABLES)) + ")"
+    patterns = (
+        rf'\bprocess \. env (?:\. {key}|\[ "{key}" \]) = "0"',
+        rf'\b(?:os \. Setenv|(?:std : : )?env : : set_var) \( "{key}" , "0"',
+        rf'\. env \( "{key}" , "0"',
+    )
+    hits = set()
+    for pattern in patterns:
+        for match in re.finditer(pattern, stream):
+            if match.start() not in code_starts:
+                continue
+            hits.update(line for _, line in tokens[code_starts[match.start()]:bisect_left(starts, match.end())])
+    # Parse balanced call arguments rather than treating arbitrary string contents
+    # as executable commands. This includes Rust's literal arg/args builder chain.
+    call = re.compile(r'\b(?:execSync|exec|execFile|execFileSync|spawn|spawnSync|exec \. Command|Command : : new) \(')
+    for match in call.finditer(stream):
+        if match.start() not in code_starts:
+            continue
+        start_index = bisect_left(starts, match.end())
+        if start_index == len(tokens):
+            continue
+        depth, end_index = 1, start_index
+        for end_index in range(start_index, len(tokens)):
+            value = tokens[end_index][0]
+            depth += (value == "(") - (value == ")")
+            if depth == 0:
+                break
+        selected = tokens[start_index:end_index]
+        if match.group().startswith("Command : : new"):
+            cursor = end_index + 1
+            while cursor + 2 < len(tokens) and tokens[cursor][0] == "." and tokens[cursor + 1][0] in {"arg", "args"}:
+                cursor += 3
+                depth = 1
+                while cursor < len(tokens) and depth:
+                    value = tokens[cursor][0]
+                    depth += (value == "(") - (value == ")")
+                    if depth:
+                        selected.append(tokens[cursor])
+                    cursor += 1
+        values = [json.loads(value) for value, _ in selected if value.startswith('"')]
+        env_disabled = re.search(rf'\benv : \{{[^}}]*"?{key}"? : "0"', " ".join(value for value, _ in selected))
+        if values and (bool(_shell_bypass_lines(values[0])) or _bypassed_argv(values) or env_disabled):
+            hits.update(line for _, line in selected)
+    return hits
+
+
+def gate_bypass_lines(path, text):
+    suffix = PurePosixPath(path).suffix
+    if suffix == ".py":
+        return _python_bypass_lines(text)
+    if suffix in {".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs", ".rs", ".go"}:
+        return _compiled_bypass_lines(text)
+    if suffix in {".yml", ".yaml"}:
+        hits, run_indent = set(), None
+        for number, line in enumerate(text.splitlines(), 1):
+            indent = len(line) - len(line.lstrip())
+            entry = re.match(r"\s*(AGENT_DO_\w+)\s*:\s*['\"]?0['\"]?\s*(?:#.*)?$", line)
+            if entry and entry[1] in GATE_VARIABLES:
+                hits.add(number)
+            run = re.match(r"\s*(?:-\s*)?run:\s*(.*)", line)
+            if run:
+                body = run[1]
+                run_indent = indent if body in {"|", ">", "|-", ">-"} else None
+                if run_indent is None:
+                    if body.startswith(("'", '"')) and body[-1:] == body[:1]:
+                        body = body[1:-1]
+                    if _shell_bypass_lines(body):
+                        hits.add(number)
+            elif run_indent is not None:
+                if line.strip() and indent <= run_indent:
+                    run_indent = None
+                elif _shell_bypass_lines(line):
+                    hits.add(number)
+        return hits
+    if PurePosixPath(path).name in {"Makefile", "Justfile"}:
+        text = re.sub(r"(?m)^(\s*)[@+-]+", r"\1", text)
+    return _shell_bypass_lines(text)
+
+
 def scan_text(path, text, profile, tracked=True, added=None, code=True, category=None):
     hits = []
     lines = text.splitlines()
     check_code = code and source_file(path, text) and not is_test(path)
+    check_gate = code and not is_test(path) and (
+        check_code
+        or PurePosixPath(path).name in {"Makefile", "Justfile"}
+        or (
+            PurePosixPath(path).parent == PurePosixPath(".github/workflows")
+            and path.endswith((".yml", ".yaml"))
+        )
+    )
 
     def hit(rule, number, column, kind="leakage"):
         # Do not reproduce credentials, private addresses or machine identities in logs.
@@ -382,6 +634,27 @@ def scan_text(path, text, profile, tracked=True, added=None, code=True, category
                 match = regex.search(line)
                 if match:
                     hit(rule, number, match.start() + 1, "code_slop")
+    if check_gate:
+        for number in sorted(gate_bypass_lines(path, text)):
+            if added is None or number in added:
+                hit("gate-bypass-in-repo", number, 1, "code_slop")
+    if code and tracked and not is_test(path):
+        conflict_text = _mask_markdown(text) if path.endswith(".md") else text
+        opening = separator = None
+        for number, line in enumerate(conflict_text.splitlines(), 1):
+            if line.startswith("<" * 7 + " "):
+                opening, separator = number, None
+            elif opening is not None:
+                if line == "=" * 7 or line.startswith(
+                    ("=" * 7 + " ", "|" * 7 + " ")
+                ):
+                    separator = number
+                elif line.startswith(">" * 7 + " "):
+                    if separator is not None and (
+                        added is None or bool({opening, separator, number} & added)
+                    ):
+                        hit("unresolved-merge-conflict", opening, 1, "code_slop")
+                    opening = separator = None
     if check_code:
         spans = [(match.start(1), match.group(1)) for match in INLINE.finditer(text)]
         # Unquoted interpreter heredocs, including `cat <<EOF | python3`.
@@ -436,8 +709,25 @@ def scan_path(path, profile, tracked):
     ):
         rules.append("root-scratch-clutter")
     if tracked:
+        env_file = name == ".env" or (
+            name.startswith(".env.")
+            and name not in {
+                ".env.example", ".env.sample", ".env.template",
+                ".env.defaults", ".env.dist", ".env.schema",
+            }
+            and not name.endswith((".example", ".sample", ".template", ".dist", ".schema"))
+        )
+        private_key = not is_test(path) and (
+            name in {"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
+            or name.endswith((".pem", ".key", ".p12", ".pfx", ".keystore"))
+        )
         if (
-            name in (".env", ".env.local", ".env.production")
+            env_file
+            or private_key
+            or name.endswith((
+                ".db-wal", ".db-shm", ".sqlite-wal", ".sqlite-shm",
+                ".sqlite3-wal", ".sqlite3-shm",
+            ))
             or name.endswith(".pyc")
             or any(x in (".venv", "node_modules", "__pycache__") for x in parts[:-1])
         ):
