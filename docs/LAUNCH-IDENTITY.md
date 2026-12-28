@@ -4,6 +4,14 @@ What a launcher must do so that the agent it starts is itself in Manna and coord
 
 The machine-readable form is [`lib/launch-identity.json`](../lib/launch-identity.json). This page explains it. `tests/test_antigravity_identity.py` builds its leaked environment from that file's `clear` list, so the list is exercised, not just declared.
 
+Steward also uses runtime identity to record an original `author_family` for
+strict rival-lab intake routing. `lib/models.py` maps Claude/Droid to Anthropic,
+Codex/Cursor/OpenCode/Amp to OpenAI, and Antigravity/agy to Google. This is review
+provenance, not an ownership credential. Sync and dispatch preserve the draft's
+recorded author family; the worker's claim still requires its authenticated
+Manna identity. Clearing inherited runtime markers prevents a parent's identity
+from being mistaken for the child's runtime context.
+
 ## Executable launch check (mn-ff9415)
 
 Run `agent-do manna identity --preflight --json` **inside the final child environment, before starting its runtime**. The command uses the clear-list compiled from `lib/launch-identity.json`; its `launch_contract_digest` identifies those exact bytes. It never resolves a session, reads or writes identity/Coord stores, queries processes, changes an environment, or starts an agent. It works outside a repository and without a session identity.

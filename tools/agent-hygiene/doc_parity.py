@@ -4,6 +4,10 @@ Surfaces are dictionaries carrying entity_id, path, line, surface_kind,
 summary_text and subcommands. Parser completeness is explicit: a partial parser
 must never be compared as a complete command catalog. All findings use rules'
 public schema; the graph and branch evaluator accept immutable tree readers.
+
+This module owns deterministic doc_rot checks. hygiene.py selects the snapshot,
+including a turn manifest's baseline_head; first_principles_review.py owns the
+separate optional architectural review. Model calls do not enter this graph.
 """
 
 from __future__ import annotations

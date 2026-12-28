@@ -143,18 +143,23 @@ never deletes a drop, and `status` shows the open ones with their stage.
 
 ### Canonical board, divergent copies
 
-`manna` roots `.manna/` at the current directory
-(`tools/agent-manna/src/store.rs`, `MannaStore::new(".")`), so a worktree
-carries its own copy of the tracked board, frozen at the branch's commit. coord
-already resolves the canonical board through `git rev-parse --git-common-dir`
-(`canonical_board_root` in `tools/agent-coord`). This tool applies the same
-rule: every `manna` and `coord` call runs at the checkout that owns the common
+Manna resolves linked worktrees through the validated Git layout and primary
+board (`tools/agent-manna/src/store.rs` and `federation.rs`). Managed Integration
+uses the canonical root from the common Git directory: every `manna` and `coord`
+call runs at the checkout that owns the common
 git dir, whatever directory the caller is in; `workspace add` from inside a
 worktree reports `via_worktree: true` and the canonical root. Worker copies are
 never written, and a submission whose diff against the target touches
 `.manna/` or `.handoff/` is refused at `submit` and again at landing
 (`board_paths`): board edits (claims, seals, handoffs) belong to the canonical
-checkout, as today.
+checkout.
+
+Steward handoff upgrades belong to this canonical board boundary. Before a
+worker claims an item, the core can archive and reseal an eligible draft while
+recording its review markers under the board lock. Enabled dispatch joins
+current intake before launch. A review's `codebase_hash` describes committed
+target blobs; it does not replace integration checks against the candidate tree
+or authorize a worker to submit board files.
 
 ### Config trust and integration authority
 

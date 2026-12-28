@@ -102,6 +102,15 @@ verified during staging, the integration contract pinned character for
 character across every lane that consumes it, numbered verification, and the
 completion block (close on receipts without turn-end diary quotas).
 
+Steward intake reviews sealed drafts against committed target source and direct
+caller evidence, with the original author's model lab strictly excluded. It can
+archive and reseal an unclaimed draft through the core transaction. Dispatch
+with AI enabled waits for current ticket and codebase hashes before launch;
+read the canonical sealed handoff after claiming, rather than an earlier copy.
+Worker turns retain deterministic hygiene checks and are exempt from the
+interactive architectural Stop review. See the
+[Steward contract](tools/agent-manna/README.md#steward-handoff-review).
+
 If `manna init` classifies an existing nonempty board as legacy, do not create
 pairs by hand. Run `agent-do manna migrate` once with the repository owner’s
 authorization. It admits the complete board through the recoverable migration

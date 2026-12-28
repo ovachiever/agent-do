@@ -4,6 +4,10 @@
 The HTTP estate and the CLI deliberately call the same derivation function.
 Starting, probing, or even having a serve daemon is therefore irrelevant to
 this read path: the registry and each registered board are the inputs.
+
+Steward freshness comes from canonical state, including committed target drift
+for unclaimed paired items. Reading the estate does not run intake, revise a
+handoff or satisfy the dispatch-time Steward join.
 """
 
 from __future__ import annotations

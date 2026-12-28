@@ -70,6 +70,11 @@ contains its commit SHA and committed `Work-Item`, `Model`, `Effort`, and
 one nonempty value. Missing fields, ambiguous values, no commits, or unavailable
 local branch refs stop creation before any GitHub call.
 
+Steward's `author_family` records the draft author's lab for handoff review.
+Its reviewer `model` and `codebase_hash` describe that review's source evidence.
+These catalog fields do not supply contribution trailers or attest who authored
+a commit; PR declarations continue to use the committed provenance above.
+
 For declarations, `--head` must name a local branch. Fork-qualified heads are
 supported only without `--declare`. Base resolution prefers `origin/<base>`
 when origin matches the target repository, otherwise the local base branch.

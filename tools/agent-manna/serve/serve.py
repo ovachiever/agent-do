@@ -10,6 +10,10 @@ runs this and hands the link over.
 Agents do not read from this server. The page renders the canonical
 `manna state --json` contract; the only file it writes is its own registry
 under $AGENT_DO_HOME/manna/serve/.
+
+Rendered Steward freshness includes committed target drift for unclaimed paired
+items. Board reads do not start rival-lab intake or revise handoffs; review and
+the pre-launch join belong to Steward's write and dispatch paths.
 """
 
 from __future__ import annotations
