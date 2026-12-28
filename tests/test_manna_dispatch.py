@@ -154,6 +154,64 @@ class Plans(unittest.TestCase):
             with self.assertRaises(d.Refused):
                 d.validate_id(value)
 
+    def test_dispatch_joins_steward_and_launches_the_resealed_digest(self):
+        (self.root / '.manna').mkdir()
+        old_digest = self.item['handoff_digest']
+        board_file = self.root / '.manna/issues.jsonl'
+        board_file.write_text(json.dumps(self.item) + '\n')
+        joined = []
+
+        def intake(argv, **kwargs):
+            self.assertEqual(kwargs['timeout'], 180)
+            self.assertFalse(kwargs['check'])
+            joined.append(argv)
+            path = self.root / self.item['prompt']
+            text = path.read_text().replace(old_digest, "''") + 'Upgraded owner work.\n'
+            digest = 'sha256:' + hashlib.sha256(text.encode()).hexdigest()
+            path.write_text(text.replace("binding: ''", 'binding: ' + digest))
+            self.item['handoff_digest'] = digest
+            board_file.write_text(json.dumps(self.item) + '\n')
+            catalog = d.steward.empty_catalog()
+            catalog['items'][self.item['id']] = {
+                'content_hash': d.steward.item_content_hash(self.item),
+                'codebase_hash': d.steward.item_codebase_hash(self.root, [], d.steward.RepoIndex.from_files([])),
+                'codebase_paths': [], 'work_kind': 'build', 'readiness': 'ready',
+                'display_title': self.item['title'], 'footprint': {'paths': []},
+            }
+            (self.root / d.steward.CATALOG_REL).write_text(json.dumps(catalog))
+            return subprocess.CompletedProcess(argv, 0, '{}', '')
+
+        def core(binary, verb, *args, **kwargs):
+            if verb == 'state':
+                return {'root': str(self.root), 'all': [{'id': self.item['id'], **self.row}]}
+            return self.shown
+
+        with patch.object(d, 'checkout_root', return_value=self.root), \
+             patch.object(d, 'core_binary', return_value='fixture-core'), \
+             patch.object(d, 'core', side_effect=core), \
+             patch.object(d, 'caller_lead', return_value=(None, None)), \
+             patch.object(d.steward, '_ai_enabled', return_value=True), \
+             patch.object(d, 'run', side_effect=intake), \
+             patch.object(d, 'dispatch_one', return_value={}) as launch, redirect_stdout(io.StringIO()):
+            self.assertEqual(d.main(['dispatch', self.item['id'], '--json']), 0)
+        self.assertEqual(len(joined), 1)
+        plan = launch.call_args.args[1]
+        self.assertIn(self.item['handoff_digest'], plan['brief'])
+        self.assertNotIn(old_digest, plan['brief'])
+
+    def test_failed_steward_join_refuses_before_launch(self):
+        state = {'root': str(self.root), 'all': [{'id': self.item['id'], **self.row}]}
+        with patch.object(d, 'checkout_root', return_value=self.root), \
+             patch.object(d, 'core_binary', return_value='fixture-core'), \
+             patch.object(d, 'core', return_value=state), \
+             patch.object(d, 'caller_lead', return_value=(None, None)), \
+             patch.object(d.steward, '_ai_enabled', return_value=True), \
+             patch.object(d, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'failed')), \
+             patch.object(d, 'dispatch_one') as launch, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(d.main(['dispatch', self.item['id'], '--json']), 2)
+        launch.assert_not_called()
+        self.assertIn('Steward intake', json.loads(out.getvalue())['error'])
+
     def test_caller_socket_selection_for_dispatch_and_reap(self):
         path = self.root / 'caller.sock'
         server = socket.socket(socket.AF_UNIX)
@@ -324,7 +382,8 @@ class Plans(unittest.TestCase):
 
     def test_opencode_preflight_refusals(self):
         home, binary, plugin, adapter = self.opencode_home()
-        check = lambda effort='high': d.opencode_preflight(str(binary), 'openai/gpt-6-astra', effort)
+        def check(effort='high'):
+            return d.opencode_preflight(str(binary), 'openai/gpt-6-astra', effort)
         check()
         for version in ('1.14.3', 'opencode v1.99.0'):
             binary.write_text(f'#!/bin/sh\necho "{version}"\n')

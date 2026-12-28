@@ -522,6 +522,8 @@ enum HandoffCommands {
     Seal {
         /// Issue ID (e.g., mn-abc123)
         id: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Give an existing track its dispatch work order (idempotent; adopts a document already at the canonical path)
     Attach {
@@ -2306,7 +2308,7 @@ fn unbind_session_claim(store: &MannaStore, issue_id: &str, session: &SessionIde
     );
 }
 
-fn cmd_handoff_seal(id: String) -> ! {
+fn cmd_handoff_seal(id: String, json: bool) -> ! {
     let store = MannaStore::new(&board_root());
     if !store.is_initialized() {
         output_error(
@@ -2341,12 +2343,44 @@ fn cmd_handoff_seal(id: String) -> ! {
     if let Err(error) = issue.require_owner(&session) {
         output_error(&error, EXIT_USER_ERROR);
     }
-    let sealed = match seal_handoff(&board_root(), &store, config, &issue) {
+    let result = if std::env::var_os("AGENT_DO_STEWARD_INTERNAL_SEAL").is_some_and(|v| v == "1") {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Revision {
+            expected_digest: String,
+            expected_head: String,
+            body: String,
+            entry: steward::CatalogItem,
+        }
+        let revision: Revision =
+            serde_json::from_reader(std::io::stdin()).unwrap_or_else(|error| {
+                output_error(
+                    &format!("Invalid Steward revision: {error}"),
+                    EXIT_USER_ERROR,
+                )
+            });
+        manna_core::workflow::seal_steward_revision(
+            &board_root(),
+            &store,
+            config,
+            &issue,
+            &revision.expected_digest,
+            &revision.expected_head,
+            &revision.body,
+            Some(revision.entry),
+        )
+    } else {
+        seal_handoff(&board_root(), &store, config, &issue)
+    };
+    let sealed = match result {
         Ok(issue) => issue,
         Err(error) => output_error(&error, EXIT_SYSTEM_ERROR),
     };
     // A new seal is new work-order text: the row's catalog entry is stale.
     steward::spawn_item_intake(&board_root(), &sealed);
+    if json {
+        output_success_json(IssueData::new(sealed));
+    }
     output_success(IssueData::new(sealed));
 }
 
@@ -2581,6 +2615,11 @@ fn cmd_plan(
     json: bool,
 ) -> ! {
     let root = board_root();
+    // Plan is an intake boundary like sync. State remains a read-only
+    // snapshot; planning refreshes drifted targets before packing workers.
+    let store = MannaStore::new(&root);
+    let issues = store.load_issues().unwrap_or_else(|error| handle_manna_error(error));
+    steward::run_board_intake(&root, &issues);
     let state =
         match manna_core::state::derive_linked_state(&root, &plan_state_options(), &linked) {
             Ok(state) => state,
@@ -4760,7 +4799,7 @@ fn main() {
         Commands::Sync => cmd_sync(),
         Commands::Abandon { id } => cmd_abandon(id),
         Commands::Handoff { command } => match command {
-            HandoffCommands::Seal { id } => cmd_handoff_seal(id),
+            HandoffCommands::Seal { id, json } => cmd_handoff_seal(id, json),
             HandoffCommands::Attach { id } => cmd_handoff_attach(id),
         },
         Commands::Federation { command } => match command {

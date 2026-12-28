@@ -76,6 +76,56 @@ class CrossLabRoutingTests(unittest.TestCase):
                 self.assertEqual(self.calls[-1][2]["timeout_seconds"], 180)
         self.assertEqual(len(self.calls), 2)
 
+    def test_input_budget_uses_actual_credential_ready_model(self) -> None:
+        with (
+            patch.dict(os.environ, {"GOOGLE_API_KEY": "test"}),
+            patch.object(
+                ai_router, "input_token_budget", return_value=750000
+            ) as budget,
+        ):
+            response = ai_router.llm_call(
+                "steward_intake",
+                [],
+                input_tokens=700000,
+                exclude_families={"anthropic"},
+                strict_family_exclusion=True,
+            )
+        self.assertEqual(response.provider, "google")
+        budget.assert_called_once_with(response.provider, response.model)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_input_overflow_refuses_before_transport_including_fallback(self) -> None:
+        with (
+            patch.dict(
+                os.environ, {"OPENROUTER_API_KEY": "test", "GOOGLE_API_KEY": "test"}
+            ),
+            patch.object(ai_router, "input_token_budget", side_effect=[750000, 150000]),
+        ):
+            self.missing_families = {"openai"}
+            with self.assertRaisesRegex(
+                ValueError, "complete input requires 700000.*budget is 150000"
+            ):
+                ai_router.llm_call(
+                    "steward_intake",
+                    [],
+                    input_tokens=700000,
+                    exclude_families={"anthropic"},
+                    strict_family_exclusion=True,
+                )
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][0], "openrouter")
+
+    def test_legacy_calls_do_not_opt_into_input_admission(self) -> None:
+        with (
+            patch.dict(os.environ, {"GOOGLE_API_KEY": "test"}),
+            patch.object(ai_router, "input_token_budget") as budget,
+        ):
+            ai_router.llm_call("steward_intake", [])
+            budget.assert_not_called()
+        for invalid in (-1, True, 1.5, "10"):
+            with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+                ai_router.llm_call("steward_intake", [], input_tokens=invalid)
+
     def test_strict_missing_credentials_or_sdk_never_calls_same_lab(self) -> None:
         with (
             patch.dict(

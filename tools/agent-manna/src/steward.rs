@@ -130,6 +130,16 @@ pub struct ItemFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct CatalogItem {
     pub content_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codebase_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codebase_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steward_revised_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steward_revised_to: Option<String>,
     pub work_kind: WorkKind,
     pub display_title: String,
     pub summary: String,
@@ -681,10 +691,93 @@ fn normalize_resolved_entry(issue: &Issue, raw: &CatalogItem) -> CatalogItem {
 }
 
 pub fn resolve_steward_snapshot(root: &Path, issues: &[Issue]) -> StewardSnapshot {
-    resolve_steward_snapshot_from(&load_catalog(root), issues)
+    resolve_steward_snapshot_from(root, &load_catalog(root), issues)
 }
 
-pub fn resolve_steward_snapshot_from(load: &CatalogLoad, issues: &[Issue]) -> StewardSnapshot {
+pub fn resolve_steward_snapshot_from(
+    root: &Path,
+    load: &CatalogLoad,
+    issues: &[Issue],
+) -> StewardSnapshot {
+    let mut snapshot = resolve_catalog_snapshot(load, issues);
+    if let CatalogLoad::Present(catalog) = load {
+        let blobs = head_blobs(root);
+        for issue in issues {
+            if let Some(entry) = catalog.items.get(&issue.id) {
+                if codebase_stale(issue, entry, &blobs) {
+                    if let Some(resolved) = snapshot.items.get_mut(&issue.id) {
+                        if resolved.fresh {
+                            snapshot.stale_items += 1;
+                        }
+                        resolved.fresh = false;
+                    }
+                    snapshot.fresh = false;
+                    snapshot.needs_warm = true;
+                }
+            }
+        }
+    }
+    snapshot
+}
+
+fn head_blobs(root: &Path) -> BTreeMap<String, String> {
+    let Ok(output) = Command::new("git")
+        .args(["ls-tree", "-rz", "--full-tree", "HEAD"])
+        .current_dir(root)
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter_map(|line| {
+            let (metadata, path) = line.split_once('\t')?;
+            let parts: Vec<_> = metadata.split_whitespace().collect();
+            (parts.len() == 3 && parts[1] == "blob")
+                .then(|| (path.to_string(), parts[2].to_string()))
+        })
+        .collect()
+}
+
+fn codebase_stale(issue: &Issue, entry: &CatalogItem, blobs: &BTreeMap<String, String>) -> bool {
+    if issue.claimed_by.is_some()
+        || !matches!(issue.status, IssueStatus::Open | IssueStatus::Blocked)
+        || issue.prompt.is_none()
+        || issue.handoff_digest.is_none()
+    {
+        return false;
+    }
+    let Some(expected) = &entry.codebase_hash else {
+        return false;
+    };
+    let paths = entry
+        .codebase_paths
+        .as_ref()
+        .unwrap_or(&entry.footprint.paths);
+    let mut expanded = BTreeMap::new();
+    for path in paths {
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        let members: Vec<_> = blobs
+            .iter()
+            .filter(|(p, _)| p.starts_with(&prefix))
+            .collect();
+        if members.is_empty() {
+            expanded.insert(
+                path.clone(),
+                blobs.get(path).cloned().unwrap_or_else(|| "missing".into()),
+            );
+        } else {
+            expanded.extend(members.into_iter().map(|(p, oid)| (p.clone(), oid.clone())));
+        }
+    }
+    let material: String = expanded
+        .iter()
+        .map(|(path, oid)| format!("{path}\0{oid}\n"))
+        .collect();
+    &short_digest(&material) != expected
+}
+
+fn resolve_catalog_snapshot(load: &CatalogLoad, issues: &[Issue]) -> StewardSnapshot {
     let open_rows: Vec<&Issue> = issues
         .iter()
         .filter(|issue| issue.status != IssueStatus::Done)
@@ -966,21 +1059,26 @@ fn intake_command(root: &Path) -> Option<Command> {
 /// the board lock when the model answers. Nothing is started while the
 /// row's catalog entry already describes its current text.
 pub fn spawn_item_intake(root: &Path, issue: &Issue) {
+    if std::env::var_os("AGENT_DO_STEWARD_INTERNAL_SEAL").is_some_and(|v| v == "1") {
+        return;
+    }
     if issue.status == IssueStatus::Done {
         return;
     }
     if let CatalogLoad::Present(catalog) = load_catalog(root) {
-        if catalog
-            .items
-            .get(&issue.id)
-            .is_some_and(|entry| entry.content_hash == item_content_hash(issue))
-        {
+        if catalog.items.get(&issue.id).is_some_and(|entry| {
+            entry.content_hash == item_content_hash(issue)
+                && !codebase_stale(issue, entry, &head_blobs(root))
+        }) {
             return;
         }
     }
     let Some(mut command) = intake_command(root) else {
         return;
     };
+    if let Some(runtime) = author_runtime(&std::env::vars().collect()) {
+        command.arg("--author-runtime").arg(runtime);
+    }
     let _ = command
         .arg("--item")
         .arg(&issue.id)
@@ -988,6 +1086,40 @@ pub fn spawn_item_intake(root: &Path, issue: &Issue) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+fn author_runtime(env: &HashMap<String, String>) -> Option<String> {
+    let known = [
+        "antigravity",
+        "codex",
+        "opencode",
+        "cursor",
+        "amp",
+        "droid",
+        "claude",
+    ];
+    if let Some(runtime) = env.get("AGENT_DO_HOOK_RUNTIME") {
+        if known.contains(&runtime.as_str()) {
+            return Some(runtime.clone());
+        }
+    }
+    for (runtime, names) in [
+        ("antigravity", &["ANTIGRAVITY_CONVERSATION_ID"][..]),
+        ("codex", &["CODEX_THREAD_ID"][..]),
+        ("opencode", &["OPENCODE_SESSION_ID"][..]),
+        ("cursor", &["CURSOR_SESSION_ID", "CURSOR_TRACE_ID"][..]),
+        ("amp", &["AMP_THREAD_ID", "AMP_CURRENT_THREAD_ID"][..]),
+        ("droid", &["DROID_SESSION_ID", "FACTORY_SESSION_ID"][..]),
+        ("claude", &["CLAUDE_SESSION_ID", "CLAUDECODE"][..]),
+    ] {
+        if names
+            .iter()
+            .any(|name| env.get(*name).is_some_and(|v| !v.trim().is_empty()))
+        {
+            return Some(runtime.to_string());
+        }
+    }
+    None
 }
 
 /// `manna sync`: bring the whole catalog current and wait for it. Every
@@ -1045,6 +1177,11 @@ mod tests {
     fn entry(issue: &Issue, circuit: &str) -> CatalogItem {
         CatalogItem {
             content_hash: item_content_hash(issue),
+            author_family: None,
+            codebase_hash: None,
+            codebase_paths: None,
+            steward_revised_from: None,
+            steward_revised_to: None,
             work_kind: WorkKind::Build,
             display_title: issue.title.clone(),
             summary: "One sentence.".to_string(),
@@ -1068,6 +1205,45 @@ mod tests {
             model: Some("openrouter/openai/gpt-6.1-terra".to_string()),
             updated_at: Some("2026-12-03T05:00:00Z".to_string()),
         }
+    }
+
+    #[test]
+    fn author_provenance_covers_all_registered_runtimes() {
+        for (runtime, names) in [
+            ("antigravity", vec!["ANTIGRAVITY_CONVERSATION_ID"]),
+            ("codex", vec!["CODEX_THREAD_ID"]),
+            ("opencode", vec!["OPENCODE_SESSION_ID"]),
+            ("cursor", vec!["CURSOR_SESSION_ID", "CURSOR_TRACE_ID"]),
+            ("amp", vec!["AMP_THREAD_ID", "AMP_CURRENT_THREAD_ID"]),
+            ("droid", vec!["DROID_SESSION_ID", "FACTORY_SESSION_ID"]),
+            ("claude", vec!["CLAUDE_SESSION_ID", "CLAUDECODE"]),
+        ] {
+            for name in names {
+                let mut env = HashMap::from([(name.into(), "identity".into())]);
+                assert_eq!(author_runtime(&env).as_deref(), Some(runtime));
+                env.insert("AGENT_DO_HOOK_RUNTIME".into(), "claude".into());
+                assert_eq!(author_runtime(&env).as_deref(), Some("claude"));
+            }
+        }
+        assert_eq!(author_runtime(&HashMap::new()), None);
+    }
+
+    #[test]
+    fn codebase_hash_expands_directories_and_preserves_claimed_work() {
+        let mut issue = issue("mn-aaaaaa", "Change source");
+        issue.prompt = Some(".handoff/test.md".into());
+        issue.handoff_digest = Some("sha256:sealed".into());
+        let mut entry = entry(&issue, "");
+        entry.codebase_paths = Some(vec!["src".into(), "future.py".into()]);
+        let mut blobs = BTreeMap::from([("src/owner.py".into(), "abc".into())]);
+        entry.codebase_hash = Some(short_digest("future.py\0missing\nsrc/owner.py\0abc\n"));
+        assert!(!codebase_stale(&issue, &entry, &blobs));
+        blobs.insert("unrelated.py".into(), "other".into());
+        assert!(!codebase_stale(&issue, &entry, &blobs));
+        blobs.insert("src/owner.py".into(), "changed".into());
+        assert!(codebase_stale(&issue, &entry, &blobs));
+        issue.claimed_by = Some("worker".into());
+        assert!(!codebase_stale(&issue, &entry, &blobs));
     }
 
     fn catalog(issues: &[Issue], rows: Vec<(&Issue, &str)>) -> StewardCatalog {
@@ -1184,14 +1360,13 @@ mod tests {
                 legacy.schema = STEWARD_CATALOG_SCHEMA.to_string();
                 legacy.items.get_mut(&a.id).unwrap().content_hash = item_content_hash(&a);
             }
-            let snapshot =
-                resolve_steward_snapshot_from(&CatalogLoad::Present(legacy.clone()), &issues);
+            let snapshot = resolve_catalog_snapshot(&CatalogLoad::Present(legacy.clone()), &issues);
             assert!(snapshot.fresh && snapshot.needs_warm && snapshot.error.is_none());
             assert_eq!(snapshot.stale_items, 0);
             assert!(snapshot.items.values().all(|row| row.fresh));
             let mut edited = b.clone();
             edited.handoff_digest = Some("sha256:changed".into());
-            let changed = resolve_steward_snapshot_from(
+            let changed = resolve_catalog_snapshot(
                 &CatalogLoad::Present(legacy.clone()),
                 &[a.clone(), edited],
             );
@@ -1200,7 +1375,7 @@ mod tests {
         }
         legacy.items.get_mut(&b.id).unwrap().content_hash = item_content_hash(&b);
         legacy.board.hash = board_state_hash(&issues);
-        let warmed = resolve_steward_snapshot_from(&CatalogLoad::Present(legacy), &issues);
+        let warmed = resolve_catalog_snapshot(&CatalogLoad::Present(legacy), &issues);
         assert!(warmed.fresh && !warmed.needs_warm);
     }
 
@@ -1250,7 +1425,7 @@ mod tests {
         let issues = vec![a.clone(), b.clone()];
         let load =
             CatalogLoad::Present(catalog(&issues, vec![(&a, "roster-ux"), (&b, "host-link")]));
-        let fresh = resolve_steward_snapshot_from(&load, &issues);
+        let fresh = resolve_catalog_snapshot(&load, &issues);
         assert!(fresh.present && fresh.fresh && fresh.stale_items == 0);
         assert!(fresh.items["mn-aaaaaa"].fresh && fresh.items["mn-bbbbbb"].fresh);
 
@@ -1264,7 +1439,7 @@ mod tests {
             mutate(&mut edited);
             assert_ne!(item_content_hash(&edited), item_content_hash(&a));
             let after = vec![edited, b.clone()];
-            let stale = resolve_steward_snapshot_from(&load, &after);
+            let stale = resolve_catalog_snapshot(&load, &after);
             assert!(stale.present && !stale.fresh && stale.needs_warm);
             assert_eq!(stale.stale_items, 1);
             assert!(!stale.items["mn-aaaaaa"].fresh);
@@ -1305,7 +1480,7 @@ mod tests {
         let a = issue("mn-aaaaaa", "Add Lead view sorting");
         let issues = vec![a.clone()];
         let load = CatalogLoad::Present(catalog(&issues, vec![(&a, "roster-ux")]));
-        let snapshot = resolve_steward_snapshot_from(&load, &issues);
+        let snapshot = resolve_catalog_snapshot(&load, &issues);
         let row = snapshot.item_value("mn-aaaaaa").unwrap();
         assert_eq!(row["circuit_label"], json!("Roster UX"));
         assert_eq!(row["work_kind"], json!("build"));
@@ -1365,7 +1540,7 @@ mod tests {
         }];
         let load = CatalogLoad::Present(written);
 
-        let open = resolve_steward_snapshot_from(&load, &issues);
+        let open = resolve_catalog_snapshot(&load, &issues);
         assert_eq!(open.missing_blockers.len(), 1);
         assert_eq!(open.missing_blockers[0].id, b.id);
         // No edge exists yet, so the bad_blocker finding has nothing to show.
@@ -1378,7 +1553,7 @@ mod tests {
         );
 
         b.blocked_by = vec![a.id.clone()];
-        let applied = resolve_steward_snapshot_from(&load, &[a.clone(), b.clone(), c.clone()]);
+        let applied = resolve_catalog_snapshot(&load, &[a.clone(), b.clone(), c.clone()]);
         assert!(applied.missing_blockers.is_empty());
         assert!(applied.findings.iter().any(|f| f.kind == "bad_blocker"));
         // Blocker edits do not make the catalog stale.
@@ -1411,7 +1586,7 @@ mod tests {
         ] {
             blocker.status = status.clone();
             let issues = [blocker.clone(), dependent.clone()];
-            let snapshot = resolve_steward_snapshot_from(&load, &issues);
+            let snapshot = resolve_catalog_snapshot(&load, &issues);
             let all: Vec<Value> = issues
                 .iter()
                 .map(|issue| {
