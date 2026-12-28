@@ -13,7 +13,7 @@ All data is stored in `.manna/` directory:
 - `.manna/workflow.yaml` - Strict workflow version and canonical handoff root
 - `.manna/federation.yaml` - Required tracked board identity and optional outbound cross-board relations
 - `.manna/federation-archive/*.yaml` - Tracked manifests retired by an intentional project fork
-- `.manna/steward.json` - Tracked steward catalog (`steward-catalog/2`): per-ticket intake records and the whole-board Steward pass
+- `.manna/steward.json` - Tracked steward catalog (`steward-catalog/3`): per-ticket intake records and the whole-board Steward pass
 - `.manna/transactions/` - Ignored write-ahead journal for interrupted pair changes
 - `.manna/transactions/legacy-board-migration.yaml` - Authenticated whole-board admission journal, present only while migration is pending
 - `.manna/transactions/federation.yaml` - Authenticated federation mutation journal, present only while a write is pending
@@ -610,13 +610,15 @@ the board unchanged and an unmanaged board never has them.
 ## steward.json
 
 `.manna/steward.json` is the git-tracked steward catalog (`schema:
-steward-catalog/2`): what each open row is, and how the board hangs
-together. It travels through Git beside `issues.jsonl` and never changes a
-row in that file (rows and pair-journal digests stay byte-compatible).
+steward-catalog/3`): ticket classification, source freshness and board planning.
+Python writes catalog records; handoff revisions pass through the Rust core's
+recoverable pair transaction, which updates the seal and catalog together.
+Readers accept unchanged v2 rows during a partial upgrade, while `needs_warm`
+requires v3 classification and current codebase evidence.
 
 ```json
 {
-  "schema": "steward-catalog/2",
+  "schema": "steward-catalog/3",
   "board": {
     "hash": "<16 hex>",
     "updated_at": "<ISO8601 UTC>",
@@ -629,12 +631,17 @@ row in that file (rows and pair-journal digests stay byte-compatible).
   "items": {
     "mn-xxxxxx": {
       "content_hash": "<16 hex>",
+      "author_family": "anthropic|openai|google",
+      "codebase_hash": "<16 hex>",
+      "codebase_paths": ["src/owner.py"],
+      "steward_revised_from": "sha256:<prior seal>",
+      "steward_revised_to": "sha256:<current seal>",
       "work_kind": "dream|track|build|verify|check|maintenance|serial_driver",
       "display_title": "clean human title, no [TAG] clutter",
       "summary": "one plain-English sentence of scope",
       "priority": "p0|p1|p2|p3",
       "circuit": "kebab-id or empty",
-      "footprint": {"paths": ["..."], "shared_surfaces": ["..."]},
+      "footprint": {"paths": ["..."], "shared_surfaces": ["..."], "live_surfaces": []},
       "readiness": "ready|needs_spec",
       "staffing": {"intent": "...", "actor": "builder|reviewer|operator",
                    "runtime": "...", "tier": "...", "level": "...", "rationale": "..."},
@@ -652,13 +659,27 @@ fact changed. Rows exist for open rows only; a done or deleted ticket's row
 is pruned on the next write.
 
 **Hashes.** `content_hash` is the first 16 hex characters of SHA-256 over
-`steward-item/2`, the row's id, type, trimmed title, trimmed description, and
+`steward-item/3`, the row's id, type, trimmed title, trimmed description, and
 handoff digest, joined by NUL. A catalog row whose hash differs from its
 ticket is stale: it stays visible, is marked `fresh: false`, and never
 supplies staffing. `board.hash` covers every row that is not a dream,
 whatever its status, by id, type, track, and content hash. Claims, closes,
 and blocker edits leave it alone; adding, removing, rewriting, or re-tracking
-a ticket changes it.
+a ticket changes it. The board hash uses the `steward-board/3` prefix.
+Read freshness also accepts matching v2 hashes; warming requires v3 hashes.
+
+| Per-item field | Contract |
+| --- | --- |
+| `author_family` | Optional original author lab, inferred from the author runtime and preserved by later sync/dispatch intake. Claude/Droid map to `anthropic`; Codex/Cursor/OpenCode/Amp to `openai`; Antigravity/agy to `google`. Unknown authors omit the field. Strict intake routing excludes this family across direct providers and OpenRouter. It is provenance, not a timestamp or freshness hash. |
+| `codebase_paths` | Optional list of reviewed target paths plus the admitted write footprint. Directory targets expand to committed members. Readers use footprint paths when this field is absent. |
+| `codebase_hash` | Optional first 16 hex characters of SHA-256 over sorted `path`, NUL, committed blob ID (or `missing`), newline records. Unclaimed open/blocked paired items become stale when these targets change at HEAD. Unrelated commits and uncommitted edits do not change it; claimed work is exempt from codebase invalidation. Missing hashes require warming for model-reviewed rows and cannot satisfy the enabled dispatch join. |
+| `steward_revised_from`, `steward_revised_to` | Optional prior/current seals written atomically with a Steward revision. An unchanged revised seal is not upgraded again unless its target code changes. |
+
+`caller_references` is evidence in the intake packet, not a stored catalog field.
+It contains `path:line: text` matches for direct callers at the reviewed HEAD.
+`caller_paths`, `high_fanout_symbols`, skipped binary/lockfile paths and target
+diffs since an ancestral draft base accompany it. These are references rather
+than a claim of a complete static call graph.
 
 **Footprint.** `paths` are the files or narrow module directories a builder
 will edit or create, checked against `git ls-files` (a path not tracked yet
@@ -680,17 +701,39 @@ handoff is the model's to judge: a handoff also describes and reports, and a
 phrase match there cannot tell an instruction from a mention. Dreams and umbrella tracks get the row their type implies with no
 model call.
 
-**Writer.** `tools/agent-manna/serve/steward.py` (the `fast` model role,
-`effort: low`) is the only writer, and holds `.manna/board.lock`, the lock
-every issue mutation takes, for each read-modify-write. Model calls happen
-outside the lock; under the lock each answer is re-checked against the
-ticket, and one about text that changed meanwhile is dropped. It never
-overwrites a catalog it cannot read (a merge conflict, another schema).
+**Writer.** `tools/agent-manna/serve/steward.py` uses `steward_intake` for ticket
+review and `steward_board` for board planning. Both configure high effort,
+adaptive thinking and 180-second requests. Their ordered chains in `models.yaml`
+start with Anthropic Opus, OpenAI Sol through OpenRouter and Google Neon.
+Intake strictly excludes `author_family`; the whole-board pass supplies no
+single author exclusion. See [the role and budget contract](README.md#roles-and-budgets)
+for the configured model slugs and runtime mapping.
+
+`estimate_tokens` sizes complete serialized messages and schema at three UTF-8
+bytes per token, rounded up. Every actual provider candidate must admit that
+input within 75% of its declared `max_input_tokens`; evidence is never trimmed
+to fit. `output_token_ceiling` reads the declared output limit and the router
+caps the request per candidate. Missing limits or oversized input refuse.
+
+Catalog writes hold `.manna/board.lock`, which also protects issue mutations.
+Model calls happen outside it; each answer is rechecked against current ticket
+content before writing. Unreadable catalogs, merge conflicts and unsupported
+schemas are refused. A separate run lock serializes detached intake, sync and
+the dispatch join.
+
+An `upgrade_handoff` verdict for an unclaimed open/blocked paired item invokes
+the Rust core, which checks the expected seal and HEAD under the board lock.
+One recoverable transaction archives the original at
+`.handoff/.archive/steward-revisions/<id>-<prior-digest-first-12>.md`, replaces
+the document, seals it and stores its catalog revision markers. Operator checks
+are excluded. `already_shipped` records `needs_spec` and a finding, never closes
+the item; `optimal` keeps the handoff.
 
 - **Per-ticket intake** runs detached after `create`, `update`, `handoff
   seal`, and `handoff attach` for that ticket, when its catalog row is
   missing or stale. It reads the title, the description, the whole handoff
-  (no truncation), and the full `git ls-files` listing. When that leaves
+  (no truncation), the repository index, relevant committed source and direct
+  caller evidence. When that leaves
   every ticket current, the whole-board pass follows.
 - **Whole-board Steward** runs on `manna sync`, which first reads every
   stale ticket and waits for the result. It reads one compact structured
@@ -709,7 +752,7 @@ credential is present.
 
 **Reader.** `manna state --json` emits top-level `steward` (`schema`,
 `catalog`, `present`, `fresh`, `error`, `updated_at`, `model`, `stale_items`,
-`invalid_items`, `circuits` with live `open` counts, `missing_blockers`,
+`invalid_items`, `needs_warm`, `circuits` with live `open` counts, `missing_blockers`,
 `findings`) and a per-row `steward` object (`circuit`, `circuit_label`,
 `touch_paths` = `paths` then `shared_surfaces`, `work_kind`, `display_title`,
 `summary`, `priority`, `footprint`, `readiness`, `fresh`). Missing blockers
@@ -719,6 +762,11 @@ does not parse is skipped and named in `invalid_items`; a file that is not
 this schema is reported in `error` and supplies nothing. `manna lint`
 reports an existing catalog that is not in the Git index as
 `workflow_tracking`.
+
+With AI enabled, dispatch waits up to 180 seconds for serialized intake and
+requires current content and codebase hashes before launch. A failed or timed
+out intake refuses dispatch. A completed join reloads state and verifies the
+seal again; disabled or unconfigured AI skips the join without a review receipt.
 
 ## dispatch_plan (derived, not stored)
 

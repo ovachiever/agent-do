@@ -65,15 +65,28 @@ order:
 
 ## Repository hygiene
 
-The shared touch recorder also records hygiene baselines at prompt entry and
-before tools, then attributes edits and shell output after tools. The Stop
-gate checks this session's turn manifest with `agent-do hygiene lint` and
-checks deep documentation and CLI parity after canonical doc changes, public
-module additions, CLI/manifest edits, moves and deletions. Overlapping shell
-output without a clear owner stays unattributed. Git guards check staged
-content and outgoing commit trees, including branch-horizon coupled-doc review.
+The shared touch recorder pins HEAD at prompt entry and exports it as
+`baseline_head` in this session's turn manifest. Source deltas stay relative to
+that commit even after a mid-turn commit. Legacy manifests without the field
+use HEAD; `null` denotes an unborn baseline. Pre/post tool snapshots attribute
+edits and shell output; overlapping output without a clear owner stays
+unattributed.
 
-The gate blocks at most twice, with the second block requiring fewer findings.
-A clean result clears the ledger. A waiver receipt or residual-findings
-receipt adds context without continuing the turn. `AGENT_DO_HYGIENE=0` opts out.
-SessionStart installs the Git guard idempotently and preserves existing hooks.
+The canonical Stop gate runs `agent-do hygiene lint` on those paths and checks
+deep docs and CLI parity after canonical doc changes, public module additions,
+CLI/manifest edits, moves and deletions. Deterministic findings allow at most
+two blocks, with the second requiring fewer findings. Git guards inspect staged
+content and outgoing trees, including branch-horizon coupled-doc review.
+
+After deterministic lint passes, substantive interactive code can receive
+first-principles review with a rival model lab preferred. Manna worker sessions
+are exempt. Inline review has at most 22 seconds within the hook's 26-second
+internal budget and 30-second runner limit. `agent-do hygiene lint --review
+--json` permits 120 seconds. Clean receipts bind the root, baseline, source and
+touched tests. Architectural review allows one block; an unchanged retry or an
+unavailable review releases with a residual or unavailable receipt, never a
+clean review claim. Receipts alone do not continue the turn.
+
+`AGENT_DO_HYGIENE=0` opts out. SessionStart installs Git guards idempotently and
+preserves existing hooks. The [hygiene contract](../../tools/agent-hygiene/README.md#interactive-architectural-review)
+details eligibility, AI configuration and receipt reuse.

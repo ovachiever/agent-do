@@ -4,14 +4,16 @@
 machine details, repository clutter, unsafe source shortcuts, documentation rot
 (broken relative links, release phrasing in evergreen docs, stale inventories,
 contradictory summaries, and unreviewed coupled docs), and unpublished history.
-It uses Python's standard library, invokes local
-Git, and makes no network requests. Python 3.10 or later is the supported runtime;
-the modules also import on Python 3.9. PyYAML is optional.
+The deterministic scanner uses Python's standard library and local Git without
+network requests. Optional architectural review calls the configured model API
+after checking session eligibility and cached receipts. Python 3.10 or later is
+the supported runtime; the scanner modules also import on Python 3.9. PyYAML is optional.
 
 ```sh
 agent-do hygiene init --public --write-repo
 agent-do hygiene lint --staged --json
 agent-do hygiene lint --turn-manifest .dev/turn.json --json
+agent-do hygiene lint --review --json
 agent-do hygiene lint --unpushed --json
 agent-do hygiene lint --unpushed --rev-range main..HEAD --json
 agent-do hygiene audit --history --json
@@ -80,7 +82,8 @@ same subset is enforced whether PyYAML is installed or absent.
 | `lint` | Modified, staged and non-ignored untracked working files. |
 | `lint --staged` | Immutable index blobs from one NUL-delimited raw diff; source shortcuts only on added lines. |
 | `lint --unpushed` | Outgoing history plus documentation and CLI parity in each outgoing commit tree, with coupled-doc review across the branch diff. |
-| `lint --turn-manifest file.json` | Only the manifest's touched/created paths, with source shortcuts limited to lines added relative to HEAD. |
+| `lint --turn-manifest file.json` | Only the manifest's touched/created paths, with source shortcuts limited to lines added relative to the turn-start `baseline_head`. |
+| `lint --review` | Working-tree checks plus eligible architectural review; accepts a turn manifest, refuses `--staged` and `--unpushed`. |
 | `audit` | Every tracked file plus non-ignored untracked path clutter and canonical documentation. |
 | `audit --history` | The audit above plus all commits reachable from HEAD. |
 
@@ -103,9 +106,17 @@ The manifest is a repository-relative path object:
 {
   "touched": ["src/example.py"],
   "created_untracked": [],
-  "deleted_or_moved": []
+  "deleted_or_moved": [],
+  "baseline_head": null
 }
 ```
+
+`lib/hygiene_turn_ledger.py` records HEAD when the turn starts and exports it as
+`baseline_head` whenever the manifest has paths. A commit during the turn does
+not reset this baseline, so committing a shortcut cannot hide it from Stop.
+The field is a commit string, or `null` for a repository without a starting
+commit (all selected content is added). Legacy manifests without the field
+compare against HEAD. Invalid field types are rejected.
 
 Manifest paths must stay inside the repository. The manifest identifies the
 calling session's files; it does not provide a per-line baseline for concurrent
@@ -138,6 +149,24 @@ Documentation address blocks and loopback addresses are permitted. Exact subnet
 definitions in network-validation source modules are permitted; IP-classification
 tests require a visible waiver. Source shortcut rules skip test source paths.
 Ignored `.dev/` is the local scratch area; tracking clutter there still reports it.
+
+The closed-world rules include these source and path checks in both public and
+private repositories:
+
+| Rule | Category | Evidence and scope |
+| --- | --- | --- |
+| `secret-literal` | `leakage` | Vendor token shapes for GitHub, Slack, AWS, Anthropic, OpenAI, Google, Stripe, npm, PyPI, Hugging Face, Groq, Replicate and Linear; private-key headers and credential-bearing HTTP URLs. Recognized placeholders are excluded and findings redact the literal. |
+| `unresolved-merge-conflict` | `code_slop` | A complete conflict-marker block in tracked non-test content. Markdown examples are masked; delta scans require an added marker line. |
+| `gate-bypass-in-repo` | `code_slop` | Disabling hygiene, prose or design gates in non-test source, Make/Just recipes or GitHub workflows. Delta scans check added bypass lines. |
+| `committed-env-or-build-dir` | `sprawl` | Tracked `.env` and `.env.*` files except named template/example forms, private-key filenames/extensions outside tests, SQLite WAL/SHM sidecars, bytecode and dependency/build directories. |
+
+Environment templates include `.env.example`, `.env.sample`, `.env.template`,
+`.env.defaults`, `.env.dist` and `.env.schema`, plus `.env.*` names ending in
+`.example`, `.sample`, `.template`, `.dist` or `.schema`. Key paths include
+`id_rsa`, `id_ed25519`, `id_ecdsa`, `id_dsa`, `.pem`, `.key`, `.p12`, `.pfx` and
+`.keystore`. Sidecar checks cover `.db`, `.sqlite` and `.sqlite3` with `-wal`
+or `-shm` suffixes. Git guards enforce leakage and sprawl; `code_slop` findings
+remain advisory at Git boundaries and participate in the bounded Stop gate.
 
 Canonical discovery includes README, AGENTS, CLAUDE, ARCHITECTURE, CONTRIBUTING,
 SECURITY and CHANGELOG Markdown files at every eligible depth, plus Markdown
@@ -231,6 +260,53 @@ zero findings. No scores or percentages are assigned.
 
 Exit status is `0` for zero findings and errors, `1` for findings, and `2` for
 usage or runtime errors. Text output includes every finding and honored waiver.
+
+## Interactive architectural review
+
+After deterministic lint passes, the shared Stop gate can review substantive
+interactive code against the authoritative owner, subtraction of obsolete
+paths, caller/runtime parity and independence from the author's machine.
+It runs through the canonical hook in Claude Code, Codex, Cursor, Antigravity
+CLI, OpenCode 2.x, Factory Droid and Sourcegraph Amp.
+
+Manna worker checkouts under `.dev/worktrees/manna-mn-*` are exempt. A session
+whose `MANNA_SESSION_ID` owns an in-progress board item is also exempt. Docs,
+tests, `.handoff/`, `.manna/` and `.dev/` do not trigger review. Source qualifies
+when more than four executable lines change or a control-flow/declaration
+construct is introduced; comment-only and mechanical changes do not qualify.
+Invalid changed source is treated as substantive.
+
+Architectural findings use rule `first-principles-shortcut` in `code_slop` and
+include the source path, line, principle and concrete remediation.
+
+The packet contains repository guidance, the baseline diff, changed source,
+direct callers and sibling adapters. `steward_board` selects a reviewer with
+the author's lab excluded preferentially; unlike Steward intake, this path
+does not request strict family exclusion. Full evidence must fit 75% of the
+selected model's declared input context using `estimate_tokens`, or the review
+reports unavailable. `AGENT_DO_HYGIENE_AI` follows the router's AI enablement
+policy; disabled or unconfigured AI skips review without a clean receipt.
+
+The hook has a 30-second runner limit and a 26-second internal budget shared
+with deterministic lint (which has a 24-second subprocess limit). Inline review
+receives at most 22 seconds and only the remaining internal budget. A timeout
+requests `agent-do hygiene lint --review --json`, whose review budget is 120
+seconds. That command prefers the live turn's baseline and ownership; without
+a live turn it derives a manifest from working changes and HEAD.
+
+Successful executed passes are stored under `$AGENT_DO_HOME/hygiene/reviews/`
+as JSON keyed by repository root, baseline commit and hashes of changed source
+and touched tests. Receipts include the verdict, summary, findings, reviewer
+model/family and `receipt_key`. A changed snapshot invalidates reuse; a pass
+cannot certify files modified during review. Blocking, skipped and unavailable
+reviews do not produce clean receipts.
+
+Deterministic findings allow at most two Stop blocks, with the second requiring
+fewer findings. Architectural findings or a timeout allow one review block;
+an unchanged retry releases with a residual receipt. Provider or packet errors
+release with an unavailable receipt. Neither release means the review passed.
+A clean executed review, a matching receipt or an ineligible turn clears the
+ledger without another continuation.
 
 ## Git guards
 

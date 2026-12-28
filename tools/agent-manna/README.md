@@ -14,7 +14,7 @@ Traditional issue trackers (Jira, Linear, GitHub Issues) are designed for human 
 - **Session-based claims** - Prevents multiple agents from working on the same issue
 - **Context injection** - Generates context blobs for AI prompts
 - **Git-backed** - JSONL storage that diffs cleanly in version control
-- **Fast** - All operations complete in <100ms
+- **Local reads** - Board inspection does not start model calls
 
 ### Features
 
@@ -25,6 +25,75 @@ Traditional issue trackers (Jira, Linear, GitHub Issues) are designed for human 
 - **Fail-closed claims** when an item's handoff contract drifts
 - **File locking** for concurrent safety
 - **Corruption recovery** for partial writes
+
+## Steward handoff review
+
+`serve/steward.py` writes `.manna/steward.json` (`steward-catalog/3`) with
+per-ticket intake and whole-board planning. The Rust reader checks freshness
+against the ticket and committed target files. [SCHEMA.md](SCHEMA.md#stewardjson)
+defines the stored fields and their freshness rules.
+
+Intake reads the whole work order, project context and relevant source at HEAD.
+`caller_references` supplies direct caller evidence as `path:line: text`, with
+`caller_paths`, skipped binary/lockfile paths and high-fanout symbol diagnostics.
+Target directories expand to committed files. When the draft's base commit is
+an ancestor of HEAD, the packet includes changes to those paths since drafting.
+This evidence is review input; caller references are not catalog entry fields.
+
+### Roles and budgets
+
+Both roles use `effort: high`, adaptive thinking and a 180-second request
+timeout from [models.yaml](../../models.yaml). Their chains begin with
+`anthropic/claude-opus-5-5`, `openrouter/openai/gpt-6.2-sol` and
+`google/gemini-4-neon`. Intake then includes `anthropic/claude-sonnet-5-5` and
+`openrouter/openai/gpt-6.1-terra`; both chains continue through
+`google/gemini-4-carbon`, `anthropic/claude-opus-4-6`, `google/gemini-2.5-pro`,
+`openai/gpt-4.1` and `openrouter/openai/gpt-4.1`.
+
+| Role | Responsibility | Author-family handling |
+| --- | --- | --- |
+| `steward_intake` | Classify one ticket and review its handoff against source. | Strictly exclude the original author's lab, including models reached through OpenRouter. No eligible configured rival means a refusal. |
+| `steward_board` | Curate circuits, missing blockers and findings from active ticket summaries. | No single author family is supplied for the whole-board call. |
+
+`author_family` comes from the author runtime and persists across later sync or
+dispatch calls. The mapping is Claude/Droid to `anthropic`,
+Codex/Cursor/OpenCode/Amp to `openai`, and Antigravity/agy to `google`.
+Unknown authors do not create an invented exclusion. Provider transport does
+not define the lab: OpenRouter's `openai/...` models belong to `openai`.
+
+`estimate_tokens` measures the complete serialized messages and response schema
+at three UTF-8 bytes per token, rounded up. This is an estimate, not a tokenizer
+count. The router checks the payload against 75% of each actual candidate's
+`max_input_tokens`, including candidates reached after provider failure. Missing
+limits or oversized input refuse the request without trimming evidence.
+`output_token_ceiling` reads `max_tokens` from model records; intake requests the
+largest eligible ceiling and the router caps output for the selected model.
+
+### Freshness, revision and dispatch
+
+`content_hash` binds the ticket text and seal. `codebase_hash` binds the committed
+blobs named by `codebase_paths` (or footprint paths for older entries), expanding
+directories and retaining missing targets. An unclaimed open or blocked paired
+item becomes stale when those committed targets change. Unrelated commits and
+uncommitted edits do not invalidate it; a claimed worker's intake is preserved.
+
+Intake can return `optimal`, `upgrade_handoff` or `already_shipped`.
+`already_shipped` records `needs_spec` and a `stale_or_shipped` finding; it does
+not close the ticket. An upgrade applies only to an unclaimed open/blocked item
+with a sealed handoff, excluding operator checks. `manna-core` verifies the
+expected digest and HEAD under the board lock, archives the prior bytes in
+`.handoff/.archive/steward-revisions/`, and replaces the handoff, seal and catalog
+revision markers in one recoverable pair transaction. Python never exposes an
+unsealed draft or writes issue rows itself. `steward_revised_from` and
+`steward_revised_to` prevent repeated upgrades until target code changes.
+
+Detached intake follows ticket creation/update and handoff seal/attach. `manna
+sync` waits for stale-ticket intake and whole-board review. With AI enabled,
+dispatch joins the serialized intake before launch and requires both a current
+content hash and codebase hash. A timeout, failed intake or moving codebase
+refuses dispatch; after a successful join it reloads state and verifies the
+sealed handoff again. Disabled or unconfigured AI skips this join, without
+claiming a review occurred. Ordinary board reads do not start intake.
 
 ## Installation
 

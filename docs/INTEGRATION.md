@@ -242,7 +242,10 @@ Claude Code fires `Stop` every turn, so session retirement belongs on `SessionEn
 `agent-do-touch-ledger.py` records hygiene state at prompt entry, before tools,
 and after tools. It uses `lib/hygiene_turn_ledger.py`, with locked session files
 under `$AGENT_DO_HOME/hooks/hygiene/`. The baseline includes untracked paths,
-deleted paths, and HEAD. No commands or file contents are saved in the ledger.
+deleted paths, and HEAD. A nonempty manifest exports the starting commit as
+`baseline_head`; mid-turn commits do not change it. Legacy manifests without
+that field compare against HEAD, while `null` means no starting commit. No
+commands or file contents are saved in the ledger.
 
 Explicit edits, patches, redirects, and removal or move operands establish
 ownership. Shell output is discovered between that call's pre/post snapshots.
@@ -260,8 +263,29 @@ no Git scan or linter invocation. Tool recorders never block or lint mid-turn.
 The first dirty Stop blocks with every file:line finding. A second block
 requires a lower finding count. No progress, or reaching two blocks, releases
 the turn with a residual-findings receipt. Clean checks clear the ledger and
-emit a receipt only when an explicit `hygiene-allow` waiver was used. Linter
+emit waiver context when an explicit `hygiene-allow` waiver was used. Linter
 errors are reported through the same bounded gate, never described as clean.
+
+After deterministic lint passes, `first_principles_review.py` checks eligible
+substantive interactive source edits. The same canonical gate is wired across
+all seven runtimes below. Manna worker checkouts and sessions with an active
+Manna claim are exempt; documentation, tests and mechanical changes do not
+trigger it. The review prefers a rival lab through `steward_board` and admits
+complete evidence using `estimate_tokens` and model-record context limits.
+
+The runner allows 30 seconds; the hook budgets 26 seconds internally, with
+review capped at 22 seconds after lint. A timeout requests `agent-do hygiene
+lint --review --json`, which gives review 120 seconds and reuses the live turn
+manifest when available. Executed clean receipts under
+`$AGENT_DO_HOME/hygiene/reviews/` bind the repository root, baseline, source and
+touched tests. Changed contents invalidate reuse. Disabled or unconfigured AI
+skips review without recording a clean receipt.
+
+Architectural findings or timeout permit one review continuation. An unchanged
+retry releases with residual context; unavailable reviews release with an
+unavailable receipt. These releases do not certify a pass. See the
+[hygiene review contract](../tools/agent-hygiene/README.md#interactive-architectural-review)
+for packet contents, eligibility and receipt fields.
 
 Claude and Codex register prompt, pre/post tool, and Stop events. Cursor uses
 `beforeSubmitPrompt`, `preToolUse`, `afterFileEdit`, `afterShellExecution`, and

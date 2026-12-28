@@ -280,7 +280,8 @@ Same command checks **router coverage**: every model a `roles.*.chain` can selec
 
 agent-do's own LLM and media calls (intent routing, suggest rerank, hook routing, Manna Steward intake/board planning, ZPC corpus curation, and design assets/vision) never hardcode a model. `models.yaml` is the source of truth; `lib/models.py` resolves it; `lib/ai_router.py` (`llm_call` and `media_call`) executes it. Generated templates and user-selected engines are out of scope by design.
 
-- **Roles**: **8** roles (`fast`, `steward_intake`, `steward_board`, `vision`, `code`, `deep`, `corpus_audit`, `media`) across **4** providers (`anthropic`, `openai`, `openrouter`, `google`). Each declares a provider-qualified candidate `chain` ending in generally available public fallback models, an env override (`AGENT_DO_MODEL_<ROLE>`; `fast` also honors `AGENT_DO_AI_MODEL`), a role-level `generation` policy (effort + thinking mode), and an optional per-request `timeout` in seconds (`vision` 150, `code` 90; `ai_router.llm_call` falls back to 30 when a role declares none and an explicit `timeout_seconds` always wins).
+- **Roles**: **9** roles (`fast`, `steward_intake`, `steward_board`, `vision`, `code`, `page_edit`, `deep`, `corpus_audit`, `media`) across **4** providers (`anthropic`, `openai`, `openrouter`, `google`). Each declares an ordered provider-qualified chain and an environment override (`AGENT_DO_MODEL_<ROLE>`; `fast` also honors `AGENT_DO_AI_MODEL`). Role generation policy maps effort and thinking onto model capabilities. Request timeouts are 180 seconds for both Steward roles, 150 for `vision` and `page_edit`, and 90 for `code`; `llm_call` defaults to 30 when undeclared, and an explicit `timeout_seconds` wins.
+- **Review routing and budgets**: both Steward roles use high effort and adaptive thinking. Intake strictly excludes the original author lab, including that lab's models reached through OpenRouter; the board pass has no single-author exclusion. `estimate_tokens` rounds UTF-8 bytes divided by three up to an estimated token count. Full messages and schema must fit 75% of each selected candidate's declared input context. `output_token_ceiling` supplies model-record output limits, capped again for the actual candidate. Oversized evidence and missing limit records refuse the call.
 - **Resolution** (`models.resolve(role)`): env override first, then the chain in order, skipping anything on the `retired` list. `models.candidates(role)` returns the full usable chain.
 - **Capability records**: per-model entries pin provider, endpoint (`messages`, `responses`, `chat_completions`, or `generate_content`), modalities, token ceilings, and capability maps (thinking types, effort values). `generation_params` maps the role policy onto what the model actually advertises, so an unsupported effort or thinking type is silently dropped rather than sent. Requested `max_tokens` is capped to the model's recorded ceiling.
 - **Cross-provider fallback**: `llm_call` and `media_call` filter the chain to configured providers and walk down the chain on model-not-found (`HTTP 404`/`400`), reporting each fallback to stderr and recording a `model_fallback` telemetry event.
@@ -593,6 +594,21 @@ Walks up from the current directory to the first `.manna/` board; falls back to 
 
 Boards with track rows render a track tree: one section per track, then Untracked (including items whose track edge dangles, so no work line ever vanishes), then Dreams; done items excluded. Zero-track boards keep the by-status render. Output truncates to roughly 4 chars per token against the budget.
 
+### Steward source review and dispatch join
+
+`tools/agent-manna/serve/steward.py` builds intake evidence from complete handoffs,
+committed target source, direct `caller_references` and changes since an ancestral
+draft base. The catalog preserves `author_family` and `codebase_hash`, with
+freshness checked by `src/steward.rs` against committed target blobs. Unrelated
+commits and uncommitted edits do not invalidate intake; claimed work is preserved.
+
+A proposed handoff upgrade enters `manna-core` under the board lock. Expected HEAD
+and seal must still match. The recoverable pair transaction archives the prior
+handoff, replaces and seals it, and stores revision markers together. Only
+unclaimed open/blocked paired items qualify. Enabled dispatch joins serialized
+Steward intake and requires current content and codebase hashes before launch;
+a failed or timed out join refuses launch. Ordinary reads never invoke intake.
+
 ## Coord v2 (tools/agent-coord, Python)
 
 Project-local state-and-interrupt broker for parallel agents. State lives under `<git-dir>/agent-do/coord/` (JSON files plus an `events.jsonl` journal, one flock-guarded lock file); outside a git repo it falls back to `$AGENT_DO_HOME/projects/<path-hash>/coord/`.
@@ -635,8 +651,20 @@ with structural and declarative inventories. Staged checks read index blobs;
 `--unpushed` and `pre-push` read outgoing commit trees and their policy. Public
 surface changes require review of coupled summaries across the branch diff,
 and `doc_rot` findings block both Git gates. Source-located waivers retain
-attributed receipts.
+attributed receipts. Turn manifests carry `baseline_head` from prompt entry, so
+mid-turn commits cannot hide added source shortcuts. Legacy manifests without
+that field compare with HEAD; `null` means no starting commit. Closed-world
+checks cover merge conflicts, gate bypasses, vendor secrets, key/env paths and
+SQLite WAL/SHM sidecars.
 
+After clean deterministic lint, the same seven runtime Stop paths can invoke
+`first_principles_review.py` for substantive interactive code. Manna workers are
+exempt. The 30-second hook has a 26-second internal budget; review receives at
+most 22 seconds after lint. `hygiene lint --review` permits 120 seconds. It
+prefers a rival lab through `steward_board` and stores clean receipts bound to
+the root, baseline, source and touched tests. One architectural block is allowed;
+unavailable reviews and unchanged blocked retries release with explicit residual
+context, never a clean review claim. See [hygiene](tools/agent-hygiene/README.md#interactive-architectural-review).
 
 ### SessionStart (`hooks/claude/agent-do-session-start.sh`)
 

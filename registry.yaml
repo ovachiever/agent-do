@@ -310,9 +310,10 @@ tools:
     - check deep docs, Unreleased and offline CLI help against structural and declarative inventories
     - detect cross-doc contradictions and enforce branch-horizon coupled-doc review in chain-safe Git guards
     - scan session-owned deltas and report all findings and reasoned waivers
+    - review substantive interactive code with a rival lab preferred and cache clean receipts
     commands:
       init: 'init [--public|--private] [--org-token TOKEN] [--rig-token TOKEN] [--public-email EMAIL] [--write-repo] [--json]'
-      lint: 'lint [paths...] [--staged|--unpushed|--turn-manifest PATH] [--check-docs] [--rev-range RANGE] [--public|--private] [--json]'
+      lint: 'lint [paths...] [--staged|--unpushed|--turn-manifest PATH] [--check-docs] [--review] [--rev-range RANGE] [--public|--private] [--json]'
       audit: 'audit [--history] [--rev-range RANGE] [--max-commits N] [--check-docs] [--public|--private] [--json]'
       guard: 'guard check|install|status|remove [--hook pre-commit|pre-push|all] [--stdin-file PATH] [--json]'
     examples:
@@ -5382,6 +5383,7 @@ tools:
       - GOOGLE_API_KEY
     capabilities:
     - track issues and dependencies
+    - review handoffs through cross-lab Steward intake and track committed target drift with codebase_hash
     - durable ticket, track and project lead appointments, explicit independence, generation-fenced transfers, capability-bounded delegation and shared responsibility views (manna-responsibility/1)
     - coordinator-owned closure for managed items (submission distinct from acceptance, pinned integration targets, scoped proof-bound grants, attempt-guarded release, append-only lifecycle audit)
     - declare portable typed relations between autonomous repository boards
